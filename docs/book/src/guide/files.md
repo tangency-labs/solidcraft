@@ -91,6 +91,8 @@ To export a [sketch](sketching.md) with real circles, arcs, and lines, right-cli
 in the **Browser** and choose **Export DXF…** (`sketch.export_dxf`). These become DXF
 `CIRCLE`, `ARC`, and `LINE` entities; a rectangle is four `LINE` entities. Other curves, such as
 splines, are written as short straight `LINE` segments, and construction curves are left out.
+A sketch with nothing else to write is not saved: the export says so instead of making an
+empty file.
 **File → Export Current View as DXF…** instead writes a projected drawing made of straight
 segments, so circles and arcs become segmented curves. See
 [view DXF export](https://github.com/tangency-labs/solidcraft/blob/main/docs/view-dxf.md)
@@ -206,6 +208,13 @@ with a `slicer`, which sends without a dialog. They can start only the slicers i
 list and programs you added under **Custom…**; any other program path is refused, and an AI agent's
 request to save a mesh or send it to a slicer asks first and names the slicer.
 
+**The Linux Flatpak can't open slicers installed on your computer.** It runs in a sandbox, and a
+program added with **Custom…** is started inside that sandbox too. An AppImage slicer doesn't open
+there, because the sandbox has no FUSE, even though SolidCraft says the file was sent
+([#30786](https://github.com/tangency-labs/solidcraft/issues/30786)). Save the file with
+**File → Export 3MF…** instead, and open it from your slicer. Export 3MF saves each body as it
+lies, not turned onto its print face (below), so orient those bodies in the slicer.
+
 A body can have a **print face**: the flat face it should lie on in the slicer. Select the face
 and press **Ctrl+B** (or **Print Face** in the face's right-click menu); press it again to clear
 it. The Send to Slicer window shows the print face of each body being sent in its **Print
@@ -259,6 +268,41 @@ never runs the program to ask. PrusaSlicer 2 is sent the file with `--single-ins
 is started on its own first, SolidCraft waits up to ten seconds for it to be ready, and then sends the
 file. If the version can't be read, the command decides: the `slic3r-app-launcher` launcher is
 treated as PrusaSlicer 3, and any other entry is left as it is.
+
+### Send to App
+
+**Insert → Files → Send to App** sends the
+design to any program you add, in a format that program takes. Unlike Send to Slicer, the list is
+yours: choose **Add app…**, pick the program, give it a name, and say which formats it takes (3MF,
+3MF with face tags, STEP, STL, or **SolidCraft design (.sc)**, a copy of the whole design) and which
+is the default. The window shows the command with sample values before you add it, and every send
+shows the real command in the status line. **Remove** takes an app off the list and leaves the program
+alone. The desktop app only: a browser can't start a program, so there Send to App says so and you
+download the file instead.
+
+The **Arguments** are a list, one per line, not a command line. Each may contain `{file}` (the
+absolute path of the file sent), `{name}` (the design's name as a safe file name), `{dir}` (the
+folder that holds the file) and `{format}` (such as `step`); the default is just `{file}`. They are
+replaced inside the argument and never split, so a name with spaces stays one argument, and no
+shell is ever started. An argument may not start with `{name}`, so a design called `-rf` can never
+become an option: write a value after an option joined to it, `--title={name}`. A shell, a script
+interpreter or a `.bat`, `.cmd`, `.ps1` file can't be added. The program runs in the folder that holds
+the file, with no input.
+
+Files go where Send to Slicer's go (the private send folder, or **Keep in a folder** with the next
+free `-v<N>` and **Replace file**). A `.sc` copy is never replaced by a later send: each send is a
+new `-v<N>` file, and the design you have open is never written. If the program ends within a few
+seconds with an error, the status line says so with its exit code; one that keeps running is left
+running.
+
+Scripts and agents use `file.apps` (the apps you added, and whether each program was found) and
+`file.send_to_app` (`target`, `format?`, `bodies?`, `name?`, `copy_to?`, `copy_overwrite?`, `wait?` in
+milliseconds). The optional `name` sets the file name without extension, with the same validation
+as Send to Slicer. Design copies still add a fresh `-v<N>`; `copy_to` uses the design name instead.
+They can start only an app you added: there is no command that adds a program, and a
+program path is refused as `target`. The reply carries the `command` that was started with its
+real values, and with `wait` the app's `exit_code`. An agent's request asks first and shows the
+command the app would start.
 
 Closed meshes can be rebuilt as solids with the `mesh.convert` command (command palette,
 scripts and the control channel): a mesh with a constant cross-section as analytic planar and
@@ -538,6 +582,36 @@ selections apart, such as `Bracket-71b989e9a18bb966.3mf`. The control channel se
 `ui.prefs {"slicer_file_name": "{design}-{body}"}`. A script names the file itself, with the
 `name` of `file.send_to_slicer`; the preference does not apply to it.
 
+## Also save as STL, 3MF or STEP
+
+Each design can keep STL, 3MF or STEP copies of itself next to its file. **File → Design
+Properties…** has three checkboxes, **Also save as STL**, **Also save as 3MF** and **Also save as
+STEP**. The choice is per design: it is saved in the design file, so it travels with the design
+and other designs are not affected. A design starts with all three off, and designs saved before
+this option existed open with them off.
+
+With one ticked, each time that design is saved to its file (Save, Save As or Save All) SolidCraft
+also exports the whole design in that format to the same folder with the same name: saving
+`Bracket.sc` also writes `Bracket.stl`, `Bracket.3mf` or `Bracket.step`. Each file is what **File →
+Export** writes with nothing selected and its default options; STEP uses the cadmpeg writer while
+**Export STEP and IGES with cadmpeg** is on.
+
+- **A file already there with that name is overwritten.** Each is written to a temporary file
+  first and then replaces the old one in one step, so a failed export never leaves a half-written
+  file in its place.
+- **The save never waits for the exports.** They are written after the design file, in the
+  background. If one fails, the design is still saved, and the status line and Messages name the
+  format and the reason.
+- **Only explicit saves write them.** A design that has never been saved has no file to put them
+  beside, and autosave keeps only its recovery copy, so neither writes any. A design with no
+  bodies writes none either. Files go only to the design's own folder on this computer, never to
+  a network location.
+
+Scripts and agents set the choice with `document.metadata.set {"key": "also_export", "value":
+["stl", "step"]}` (an empty list turns it off). `file.save` and `file.save_as` follow it, and take
+`also_export` to choose for one save (`[]` for none); the reply's `also_exported` lists each file
+and any error.
+
 ## Default folders
 
 **Preferences → Design → Folders** sets where the save dialogs open. Both settings are empty by
@@ -731,6 +805,28 @@ there are several). **Restore** opens the design with its changes, still unsaved
 version** opens its file as last saved, and **Discard** drops the copy. A copy older than the
 design's last save isn't offered. Closing a design inside SolidCraft (its tab's ×, **File → Close**
 or Ctrl+W) still asks **Save changes to <name>?**, and **Don't Save** drops its copy.
+
+## Reference images (canvases)
+
+A canvas is a picture on a plane or face that you trace over in a sketch. On the **Insert** tab's
+Images panel choose **Canvas**, pick a PNG, JPEG or SVG file, then click a plane or face.
+
+**To make the image more or less see-through**, right-click it under **Canvases** in the Browser,
+choose **Edit Canvas** and drag the **Opacity** slider: 0 is invisible, 1 is solid. A new canvas
+starts at 0.5. The same window flips the image and, unless the canvas follows a sketch frame, sets
+its centre, width and angle. If **Edit Canvas** is greyed out, the canvas is locked: right-click it
+and choose **Unlock**.
+
+**To see an image that is behind a body**, make the body see-through instead: right-click the body,
+open **Opacity** and choose a percentage.
+
+To give the image its true size, right-click it, choose **Calibrate**, click two points on it,
+enter the real distance between them and click **Calibrate**.
+
+If **Calibrate** is greyed out in the menu, the canvas is locked or follows a sketch frame. Unlock a
+locked canvas first. A canvas that follows a frame takes its size from the sketch: in **Edit
+Canvas**, either click **Edit Sketch** and resize the frame, or untick **Follow a frame in the
+sketch** and then calibrate.
 
 ## Canvas to Sketch: selected regions and shared tolerance
 

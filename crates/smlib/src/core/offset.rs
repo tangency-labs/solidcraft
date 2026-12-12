@@ -2,7 +2,7 @@
 //! `smlib_shell`, `smlib_offset_faces`, `smlib_thicken`, `smlib_draft` (the fork's
 //! `capi/src/smlib_ops.cpp`) and `smlib_offset_sheet` (`capi/src/smlib_sheets.cpp`), each
 //! solidcore-ops' own ([`solidcore_ops::offset`]) on a copy of its body, its faces picked by
-//! point ([`solidcore_ops::pick::faces`]).
+//! point ([`solidcore_ops::pick::faces`]) or, for Shell, Offset Faces and Draft, given by index.
 //!
 //! The capi's argument checks stay here, so a call they refuse is refused before any kernel
 //! work (a draft direction of some length but not longer than 1e-12 is the kernel's own check,
@@ -32,7 +32,8 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
             why:
                 solidcore_ops::OffsetRefusal::Phrase { .. }
                 | solidcore_ops::OffsetRefusal::DraftConeCloses
-                | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex,
+                | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex
+                | solidcore_ops::OffsetRefusal::SectionOrderLost { .. },
             ..
         } => Error::Refused(error),
         refusal => Error::RefusedWithDiagnostic { refusal, diagnostic },
@@ -115,6 +116,13 @@ fn working_copy(call: &'static str, body: &Body) -> Result<Body> {
     ops_as(call, &[("brep", body)], offset_error, || body.copy())
 }
 
+/// [`working_copy`] with the body's own face order carried through the copy, so a face index in
+/// the body's order names the same face of the copy.
+fn ordered_copy(call: &'static str, body: &Body) -> Result<(Body, solidcore_ops::Order)> {
+    require_finished(call, body)?;
+    ops_as(call, &[("brep", body)], offset_error, || body.copy_with_order(&body.own_order()))
+}
+
 /// `smlib_shell`: the faces nearest `points` (each within `tolerance`) opened, the rest offset
 /// by `thickness` (negative: inward) into a wall; none gives a closed hollow body. An inward
 /// wall of a solid that leaves no cavity is [`Error::WallLeavesNoRoom`], refused before the
@@ -133,8 +141,7 @@ pub(crate) fn shell_faces(body: &Body, open: &[usize], thickness: f64) -> Result
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_shell";
-    require_finished(CALL, body)?;
-    let (w, order) = ops_as(CALL, &[("brep", body)], offset_error, || body.copy_with_order(&body.own_order()))?;
+    let (w, order) = ordered_copy(CALL, body)?;
     match ops_as(CALL, &[("brep", body)], offset_error, || {
         solidcore_ops::offset::shell_with(&w, &order, open, thickness, solidcore_ops::Contract::Closed)
     }) {
@@ -165,11 +172,23 @@ pub(crate) fn offset_faces(body: &Body, points: &[[f64; 3]], tolerance: f64, dis
     if !points_ok(points, false) || !tolerance_ok(tolerance) || !distance_ok(distance) {
         return Err(Error::Argument);
     }
+    let picked = picked_faces("smlib_offset_faces", body, points, tolerance)?;
+    offset_faces_by_index(body, &picked, distance)
+}
+
+/// [`offset_faces`] of `faces`, indices in the body's own order carried through the copy, for an
+/// application that already knows which faces it means: no point is picked again.
+pub(crate) fn offset_faces_by_index(body: &Body, faces: &[usize], distance: f64) -> Result<Body> {
+    if faces.len() > crate::MAX_POINTS || !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
     const CALL: &str = "smlib_offset_faces";
-    let picked = picked_faces(CALL, body, points, tolerance)?;
-    let w = working_copy(CALL, body)?;
-    let order = w.own_order();
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_faces(&w, &order, &picked, distance))?;
+    let (w, order) = ordered_copy(CALL, body)?;
+    // Closed: the input's orientation taken as given and the result tested by topology alone;
+    // SolidCraft checks the feature's body itself, so neither is proved here as well
+    ops_as(CALL, &[("brep", body)], offset_error, || {
+        solidcore_ops::offset::offset_faces_with(&w, &order, faces, distance, solidcore_ops::Contract::Closed)
+    })?;
     Ok(w)
 }
 
@@ -179,7 +198,9 @@ pub(crate) fn transform_face(body: &Body, face: usize, translate: [f64; 3], orig
     require_finished(CALL, body)?;
     ops_as(CALL, &[("brep", body)], offset_error, || {
         let (w, order) = body.copy_with_order(&body.own_order())?;
-        let changed = solidcore_ops::offset::transform_face(&w, &order, face, translate, origin, axis, angle)?;
+        // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
+        let motion = solidcore_ops::offset::Motion { translate, origin, axis, angle };
+        let changed = solidcore_ops::offset::transform_face_with(&w, &order, face, motion, solidcore_ops::Contract::Closed)?;
         Ok((w, changed))
     })
 }
@@ -217,7 +238,8 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     }
     const CALL: &str = "smlib_offset_sheet";
     let w = working_copy(CALL, body)?;
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet(&w, distance))?;
+    // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet_with(&w, distance, solidcore_ops::Contract::Closed))?;
     Ok(w)
 }
 
@@ -259,15 +281,7 @@ pub(crate) fn draft(
     pull: [f64; 3],
     angle: f64,
 ) -> Result<Body> {
-    if !direction_ok(neutral_normal)
-        || !direction_ok(pull)
-        || !points_ok(points, false)
-        || !tolerance_ok(tolerance)
-        || !neutral_origin.iter().all(|x| x.is_finite() && x.abs() <= 1e9)
-        || !angle.is_finite()
-        || angle == 0.0
-        || angle.abs() >= 1.5697963267948966
-    {
+    if !points_ok(points, false) || !tolerance_ok(tolerance) || !draft_ok(neutral_origin, neutral_normal, pull, angle) {
         return Err(Error::Argument);
     }
     const CALL: &str = "smlib_draft";
@@ -275,8 +289,42 @@ pub(crate) fn draft(
         return Err(Error::Argument);
     }
     let picked = picked_faces(CALL, body, points, tolerance)?;
-    let w = working_copy(CALL, body)?;
-    let order = w.own_order();
-    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::draft(&w, &order, &picked, neutral_origin, neutral_normal, pull, angle))?;
+    drafted(body, &picked, neutral_origin, neutral_normal, pull, angle)
+}
+
+/// [`draft`] of `faces`, indices in the body's own order carried through the copy, for an
+/// application that already knows which faces it means: no point is picked again.
+pub(crate) fn draft_faces(
+    body: &Body,
+    faces: &[usize],
+    neutral_origin: [f64; 3],
+    neutral_normal: [f64; 3],
+    pull: [f64; 3],
+    angle: f64,
+) -> Result<Body> {
+    if faces.len() > crate::MAX_POINTS || !draft_ok(neutral_origin, neutral_normal, pull, angle) {
+        return Err(Error::Argument);
+    }
+    if !super::is_manifold_solid(body)? {
+        return Err(Error::Argument);
+    }
+    drafted(body, faces, neutral_origin, neutral_normal, pull, angle)
+}
+
+/// The capi's checks of a draft's plane, pull and angle, before any face is picked.
+fn draft_ok(neutral_origin: [f64; 3], neutral_normal: [f64; 3], pull: [f64; 3], angle: f64) -> bool {
+    direction_ok(neutral_normal)
+        && direction_ok(pull)
+        && neutral_origin.iter().all(|x| x.is_finite() && x.abs() <= 1e9)
+        && angle.is_finite()
+        && angle != 0.0
+        && angle.abs() < 1.5697963267948966
+}
+
+/// The draft itself, on a copy of `body`, of `faces` in the body's own order.
+fn drafted(body: &Body, faces: &[usize], neutral_origin: [f64; 3], neutral_normal: [f64; 3], pull: [f64; 3], angle: f64) -> Result<Body> {
+    const CALL: &str = "smlib_draft";
+    let (w, order) = ordered_copy(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::draft(&w, &order, faces, neutral_origin, neutral_normal, pull, angle))?;
     Ok(w)
 }

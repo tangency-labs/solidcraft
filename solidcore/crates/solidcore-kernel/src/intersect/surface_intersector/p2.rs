@@ -65,6 +65,13 @@
 //!   point, and their trims end on the degenerate boundary, before
 //!   `StepBackFromSingularity` places the singular parameter along the curve's tangent
 //!   (part 1).
+//! - **An end of a grazing curve that cannot be classified (not upstream,
+//!   solidcraft#27907).** `DoBoundaryPlaneTest` types a shared boundary curve from the
+//!   types of its two ends and ignores the status of their `ComputePointValues`. Here an
+//!   end the singularity handling refuses as a tangent contact it cannot trace through
+//!   counts as a point of a tangent curve (`SurfaceIntersector::grazing_end_type`): the
+//!   curve is already found, so the refusal no longer fails the whole intersection. Any
+//!   other error is passed on.
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks (graphics, dumps) and the
 //!   `SM_ASSERT`s (no-ops in release builds).
 
@@ -434,19 +441,18 @@ impl SurfaceIntersector<'_> {
                                 )
                             };
 
-                            // get endPoint SurfaceValues (statuses ignored)
-                            let mut start_pnt = TsectPnt::new();
-                            let mut end_pnt = TsectPnt::new();
-                            self.compute_point_values(k, [s0, s1], &mut start_pnt, None, None)?;
-                            self.compute_point_values(k, [e0, e1], &mut end_pnt, None, None)?;
+                            // get endPoint SurfaceValues (upstream ignores the statuses;
+                            // see `grazing_end_type`)
+                            let start_type = self.grazing_end_type(k, [s0, s1])?;
+                            let end_type = self.grazing_end_type(k, [e0, e1])?;
 
                             // classify IntersectionCurve from its endPoint classifications
-                            let ty = if start_pnt.point_type == IntersectionPointType::Coincidence
-                                && end_pnt.point_type == IntersectionPointType::Coincidence
+                            let ty = if start_type == IntersectionPointType::Coincidence
+                                && end_type == IntersectionPointType::Coincidence
                             {
                                 TsectCurveType::Coincident
-                            } else if start_pnt.point_type >= IntersectionPointType::TangentCurve
-                                && end_pnt.point_type >= IntersectionPointType::TangentCurve
+                            } else if start_type >= IntersectionPointType::TangentCurve
+                                && end_type >= IntersectionPointType::TangentCurve
                             {
                                 TsectCurveType::Tangent
                             } else {
@@ -470,6 +476,34 @@ impl SurfaceIntersector<'_> {
         // no pair of surface natural boundaries were found to be grazing
         let _ = OP_BPT;
         Ok(BoundaryPlaneTestResult::Unknown)
+    }
+
+    /// The type of the point at `uv_values`, an end of a boundary curve that
+    /// [`SurfaceIntersector::do_boundary_plane_test`] found lying on both surfaces
+    /// ([`SurfaceIntersector::compute_point_values`] with no previous point). Not upstream
+    /// (solidcraft#27907): an end where the normals are parallel and the singularity
+    /// handling finds no direction to pursue ([`IntersectFailure::Tangent`]) is a point of
+    /// a tangent curve. That refusal says a curve cannot be traced through the contact,
+    /// and none is traced here: the curve through the point is the boundary the two
+    /// surfaces share, and they are tangent at this point of it. An advanced
+    /// intersector reports every failure of its singularity handling as that refusal
+    /// and keeps the failure as its cause, so only a refusal with no other cause
+    /// counts ([`is_tangent_refusal`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`SurfaceIntersector::compute_point_values`] but that refusal.
+    fn grazing_end_type(
+        &self,
+        k: &Kernel,
+        uv_values: [Point2; 2],
+    ) -> Result<IntersectionPointType> {
+        let mut point = TsectPnt::new();
+        match self.compute_point_values(k, uv_values, &mut point, None, None) {
+            Ok(()) => Ok(point.point_type),
+            Err(e) if is_tangent_refusal(&e) => Ok(IntersectionPointType::TangentCurve),
+            Err(e) => Err(e),
+        }
     }
 
     /// Evaluates the intersection point at the UV points `uv_values` into `point`
@@ -1013,6 +1047,12 @@ impl SurfaceIntersector<'_> {
         // points coincide, and their tangents are not the surfaces' crossing direction): the
         // run becomes one span when that span passes the trace's accuracy test.
         let (pnts, run_deviation, run_angle, dropped) = self.collapse_end_runs(k, pnts)?;
+        // Not upstream (#30534): any remaining Hermite span whose four Bezier control points
+        // all lie within `SmBSplineCurve::Test #15`'s internal-pole tolerance (`ZONE_TOL_3D / 10`)
+        // would fail `Bad Repeated CPts` on the resulting B-spline. Merge each such sub-pole span
+        // into its neighbour when the merged span still passes `span_keeps_accuracy`.
+        let (pnts, pole_deviation, pole_angle, pole_dropped) = self.collapse_pole_spans(k, pnts)?;
+        let dropped = dropped + pole_dropped;
         let Some(first) = pnts.first() else {
             return Ok(());
         };
@@ -1026,8 +1066,8 @@ impl SurfaceIntersector<'_> {
         ];
 
         // init curve statistics
-        let mut max_deviation = first.deviation.max(run_deviation);
-        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle);
+        let mut max_deviation = first.deviation.max(run_deviation).max(pole_deviation);
+        let mut max_angle = first.tangent_plane_angle_rad.max(run_angle).max(pole_angle);
         let mut curve_type = if first.point_type == IntersectionPointType::TangentCurve {
             TsectCurveType::Tangent
         } else {
@@ -1255,6 +1295,73 @@ impl SurfaceIntersector<'_> {
         Ok((kept, deviation, angle, dropped))
     }
 
+    /// Not upstream (#30534): drops interior trace points bounding any cubic Hermite span whose
+    /// four Bezier control points all lie within `SmBSplineCurve::Test #15`'s internal-pole
+    /// tolerance (`ZONE_TOL_3D / 10`), whenever merging the sub-pole span into an adjacent span
+    /// passes [`Self::run_span_keeps_accuracy`]. Endpoints and C0 corner marks (`#18488`) are
+    /// never dropped, and traces with no sub-pole span are returned unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation and unported operations from [`SurfaceIntersector::span_keeps_accuracy`].
+    fn collapse_pole_spans(
+        &self,
+        k: &Kernel,
+        mut pnts: Vec<TsectPnt>,
+    ) -> Result<(Vec<TsectPnt>, f64, f64, usize)> {
+        let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+        let (mut deviation, mut angle, mut dropped) = (0.0_f64, 0.0_f64, 0usize);
+
+        while pnts.len() >= 3 {
+            k.check_cancelled(OP_FLUSH)?;
+            let mut drop_idx: Option<usize> = None;
+            let last_idx = pnts.len() - 1;
+            for i in 0..last_idx {
+                let (Some(a), Some(b)) = (pnts.get(i), pnts.get(i + 1)) else {
+                    break;
+                };
+                if b.corner || !span_is_internal_pole(a, b, pole_tol) {
+                    continue;
+                }
+                // Prefer dropping the interior end of this sub-pole span that merges cleanly
+                // into its neighbour without dropping either trace endpoint or either side of a
+                // C0 corner mark (`#18488`).
+                if i > 0 && !a.corner {
+                    if let Some(prev) = pnts.get(i - 1) {
+                        if self.run_span_keeps_accuracy(k, prev, b)? {
+                            drop_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if i + 1 < last_idx {
+                    if let Some(next) = pnts.get(i + 2) {
+                        if !next.corner && self.run_span_keeps_accuracy(k, a, next)? {
+                            drop_idx = Some(i + 1);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(idx) = drop_idx else {
+                break;
+            };
+            if let Some(removed) = pnts.get(idx) {
+                deviation = deviation.max(removed.deviation);
+                angle = angle.max(removed.tangent_plane_angle_rad);
+            }
+            let mut next_pnts = Vec::new();
+            for (i, p) in pnts.into_iter().enumerate() {
+                if i != idx {
+                    next_pnts.push(p);
+                }
+            }
+            pnts = next_pnts;
+            dropped += 1;
+        }
+        Ok((pnts, deviation, angle, dropped))
+    }
+
     /// [`SurfaceIntersector::span_keeps_accuracy`] for a run: an error other than cancellation or
     /// an unported operation (the test can't be evaluated) is "does not pass", so the run stays.
     fn run_span_keeps_accuracy(&self, k: &Kernel, a: &TsectPnt, b: &TsectPnt) -> Result<bool> {
@@ -1264,7 +1371,24 @@ impl SurfaceIntersector<'_> {
             Ok(pass) => Ok(pass),
         }
     }
+}
 
+/// Whether the cubic Hermite span from `a` to `b` produces four Bezier control points that
+/// all lie within `pole_tol` of `p1` (the exact condition checked by
+/// `BSplineCurve::has_internal_pole` / `SmBSplineCurve::Test #15 Bad Repeated CPts`).
+fn span_is_internal_pole(a: &TsectPnt, b: &TsectPnt, pole_tol: f64) -> bool {
+    let scale = b.curve_parameter - a.curve_parameter;
+    if !scale.is_finite() {
+        return false;
+    }
+    let p1 = a.crv_pos();
+    let p4 = b.crv_pos();
+    let p2 = p1 + a.crv_deriv() * (scale / 3.0);
+    let p3 = p4 - b.crv_deriv() * (scale / 3.0);
+    p1.closer_than(pole_tol, p2) && p1.closer_than(pole_tol, p3) && p1.closer_than(pole_tol, p4)
+}
+
+impl SurfaceIntersector<'_> {
     /// The point values at the offset surface / offset surface / plane intersection
     /// for the fillet edge parameter `parameter` (`ComputeLawPointValues`): the plane
     /// through the edge curve point with the curve tangent (or the interpolated
@@ -1892,6 +2016,16 @@ fn set3<T>(a: &mut [T; 3], i: usize, v: T) {
         1 => a[1] = v,
         _ => a[2] = v,
     }
+}
+
+/// Whether `e` is the refusal of a tangent contact that cannot be traced through
+/// ([`IntersectFailure::Tangent`]) and nothing else: it keeps no cause, or its cause is
+/// such a refusal too. An advanced intersector's `compute_point_values` reports any
+/// failure of its singularity handling as that refusal with the failure as its cause; an
+/// evaluation that failed there is not a tangent contact.
+fn is_tangent_refusal(e: &SolidError) -> bool {
+    e.intersect_failure() == Some(&IntersectFailure::Tangent)
+        && e.cause().is_none_or(is_tangent_refusal)
 }
 
 /// `ComputeSingularityPoint` (virtual) on points outside the arena: the basic
@@ -2566,6 +2700,44 @@ mod tests {
         assert_eq!(mults, vec![4, 3, 4]);
     }
 
+    /// #30534: a crossing trace whose final spans shrink below `SmBSplineCurve::Test #15`'s
+    /// internal-pole tolerance (`ZONE_TOL_3D / 10 = 1e-6`) collapses those sub-pole spans so
+    /// the flushed B-spline has no `Bad Repeated CPts`, while keeping normal crossing spans.
+    #[test]
+    fn a_crossing_sub_pole_span_is_collapsed_to_avoid_repeated_cpts() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let mut si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        trace_along_x(
+            k,
+            &mut si,
+            &[
+                0.0,
+                0.5,
+                1.0 - 5.0e-6,
+                1.0 - 1.5e-6,
+                1.0 - 3.0e-7,
+                1.0 - 7.0e-8,
+                1.0,
+            ],
+            false,
+        );
+        let mut out = TsectCurves::default();
+        si.flush_curve(k, &mut out).unwrap();
+        assert_eq!(out.curves_3d.len(), 1);
+        let crate::curve::curve::CurveKind::BSpline(bs) = out.curves_3d[0].kind() else {
+            panic!("expected BSplineCurve");
+        };
+        let pole_tol = crate::geom::tol::ZONE_TOL_3D / 10.0;
+        assert!(
+            !bs.has_internal_pole(k, pole_tol).unwrap(),
+            "flushed curve must not retain sub-pole spans"
+        );
+        let (knots, _) = out.curves_3d[0].knots(k, None).unwrap();
+        assert_eq!(knots, vec![0.0, 0.5, 1.0 - 5.0e-6, 1.0 - 1.5e-6, 1.0]);
+    }
+
     #[test]
     fn unique_points() {
         let k = &Kernel::default();
@@ -2574,6 +2746,54 @@ mod tests {
         let mut q = p.clone();
         q.curve_pv[0] = Vec3::new(0.0, 0.0, 1e-4);
         assert!(!is_point_unique(k, Vec3::new(0.0, 0.0, 0.0), &[&q], &[], 1e-3).unwrap());
+    }
+
+    /// Only the refusal of a tangent contact counts as one: bare, or reported for a
+    /// refusal of the singularity handling. The same refusal reported for another
+    /// failure (an evaluation that failed) does not.
+    #[test]
+    fn a_tangent_refusal_with_another_cause_is_not_one() {
+        let refusal = || SolidError::intersect(OP_SING, IntersectFailure::Tangent);
+        let wrap = |cause| {
+            Failure::new(OP_SING, IntersectFailure::Tangent)
+                .caused_by(cause)
+                .into_error()
+        };
+        assert!(is_tangent_refusal(&refusal()));
+        assert!(is_tangent_refusal(&wrap(refusal())));
+        let other = SolidError::intersect(OP_SING, IntersectFailure::Failed("evaluation"));
+        assert!(!is_tangent_refusal(&other));
+        assert!(!is_tangent_refusal(&wrap(other)));
+    }
+
+    /// Two unit squares in the plane z = 0 that share the edge y = 1, 0 <= x <= 1: the
+    /// boundary test answers with that edge, a tangent curve from (0, 1, 0) to (1, 1, 0).
+    /// The normals are parallel at both ends, where the basic intersector refuses the
+    /// point; that refusal used to fail the test.
+    #[test]
+    fn two_coplanar_squares_sharing_an_edge_graze_in_that_edge() {
+        let k = &Kernel::default();
+        let a = plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let b = plane([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let si = SurfaceIntersector::new(k, &a, &d, &b, &d, false).unwrap();
+        let mut p1 = PatchBoundaryBoundingPlanes::new(d);
+        let mut p2 = PatchBoundaryBoundingPlanes::new(d);
+        let mut out = TsectCurves::default();
+        let bbox = Extent3d::from_bounds(0.0, 0.0, 0.0, 1.0, 2.0, 0.0);
+        let r = si.do_boundary_plane_test(k, &mut p1, &mut p2, 1e-3, &bbox, &mut out);
+        assert_eq!(r.unwrap(), BoundaryPlaneTestResult::Graze);
+        assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
+        let edge = &out.curves_3d[0];
+        let (knots, _) = edge.knots(k, None).unwrap();
+        let mut ends =
+            [knots[0], knots[knots.len() - 1]].map(|t| edge.evaluate_point(k, t).unwrap());
+        ends.sort_by(|p, q| p.x.total_cmp(&q.x));
+        for (end, x) in ends.iter().zip([0.0, 1.0]) {
+            assert!((*end - Vec3::new(x, 1.0, 0.0)).length() < 1e-12, "{end:?}");
+        }
+        let mid = edge.evaluate_point(k, 0.5 * (knots[0] + knots[knots.len() - 1]));
+        assert!((mid.unwrap() - Vec3::new(0.5, 1.0, 0.0)).length() < 1e-12);
     }
 
     #[test]

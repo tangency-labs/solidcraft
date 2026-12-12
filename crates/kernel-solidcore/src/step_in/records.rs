@@ -59,6 +59,10 @@ pub struct ImportRecords {
 pub struct NativeRecordBody<'a> {
     pub name: String,
     pub body: &'a crate::Body,
+    /// Unresolved import or repair defects associated with this body, forwarded into the packed
+    /// import records so `document.inspect` and feature warnings retain them across insert,
+    /// update, and cold reload.
+    pub issues: Vec<ImportIssue>,
 }
 
 impl Clone for ImportRecords {
@@ -279,17 +283,25 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
         single_root: records.tree.len() == 1,
         ..ImportReport::default()
     };
-    let mut warnings = records.warnings.clone();
+    let mut warnings = Vec::with_capacity(records.warnings.len());
     for w in &records.warnings {
-        report.issues.push(ImportIssue {
-            kind: IssueKind::File,
-            item: None,
-            part: String::new(),
-            paths: Vec::new(),
-            faces: 0,
-            times: 1,
-            detail: w.clone(),
-        });
+        if records.native
+            && let Some((item, kind, faces, part, detail)) = decode_native_issue(w, &records.bodies)
+        {
+            warnings.push(detail.to_string());
+            report.issues.push(ImportIssue { kind, item: Some(item), part, paths: Vec::new(), faces, times: 1, detail: detail.to_string() });
+        } else {
+            warnings.push(w.clone());
+            report.issues.push(ImportIssue {
+                kind: IssueKind::File,
+                item: None,
+                part: String::new(),
+                paths: Vec::new(),
+                faces: 0,
+                times: 1,
+                detail: w.clone(),
+            });
+        }
     }
     // Pass 1: build every distinct original body (`copy_of.is_none()`) in parallel.
     let native = records.native;
@@ -514,6 +526,7 @@ fn renumbered(nodes: &[StepNode], kept: &[Option<usize>], made: &[ImportedBody])
             left_out.sort_by_key(|l| l.at);
             StepNode {
                 name: n.name.clone(),
+                occurrence: n.occurrence.clone(),
                 transform: n.transform,
                 metadata: n.metadata.clone(),
                 bodies,
@@ -561,6 +574,9 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let path = vec![product_name.to_string()];
     let mut record_bodies = Vec::with_capacity(bodies.len());
     let mut imported_bodies = Vec::with_capacity(bodies.len());
+    let mut record_warnings = Vec::new();
+    let mut imp_warnings = Vec::new();
+    let mut issues = Vec::new();
     let mut solids = 0usize;
     for (k, entry) in bodies.iter().enumerate() {
         entry.body.require_brep("linked design body")?;
@@ -586,6 +602,21 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         let body = body.with_unchecked_faces(unchecked.clone());
         if !sheet {
             solids += 1;
+        }
+        for issue in &entry.issues {
+            let detail =
+                if issue.detail.is_empty() { format!("solid '{}': {}", entry.name, issue_kind_tag(issue.kind)) } else { issue.detail.clone() };
+            record_warnings.push(encode_native_issue(item, issue.kind, issue.faces, &detail));
+            imp_warnings.push(detail.clone());
+            issues.push(ImportIssue {
+                kind: issue.kind,
+                item: Some(item),
+                part: entry.name.clone(),
+                paths: Vec::new(),
+                faces: issue.faces,
+                times: 1,
+                detail,
+            });
         }
         record_bodies.push(RecordBody {
             name: entry.name.clone(),
@@ -620,6 +651,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     }
     let tree = vec![StepNode {
         name: product_name.to_string(),
+        occurrence: None,
         transform: super::IDENTITY,
         metadata: StepMetadata::default(),
         bodies: (0..imported_bodies.len()).collect(),
@@ -627,11 +659,11 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         left_out: Vec::new(),
         children: Vec::new(),
     }];
-    let report = ImportReport { parts: imported_bodies.len(), solids, single_root: true, ..ImportReport::default() };
+    let report = ImportReport { parts: imported_bodies.len(), solids, issues, single_root: true, ..ImportReport::default() };
     let records = SharedRecords::new(ImportRecords {
         bodies: record_bodies,
         tree: tree.clone(),
-        warnings: Vec::new(),
+        warnings: record_warnings,
         system: String::new(),
         native: true,
         digest: OnceLock::new(),
@@ -641,7 +673,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     let imp = Arc::new(StepImport {
         tree,
         bodies: imported_bodies,
-        warnings: Vec::new(),
+        warnings: imp_warnings,
         report,
         schema: String::new(),
         system: String::new(),
@@ -730,6 +762,61 @@ fn stream_records_digest(records: &ImportRecords) -> Result<RecordsDigest> {
 /// import is (its cache key and its bodies' certificates are of this).
 pub fn records_text(records: &ImportRecords) -> Result<String> {
     serde_json::to_string(records).map_err(|e| KernelError::Invalid(format!("import records: {e}")))
+}
+
+fn issue_kind_tag(kind: IssueKind) -> &'static str {
+    match kind {
+        IssueKind::NotImported => "not_imported",
+        IssueKind::Refused => "refused",
+        IssueKind::ImportedAsSurfaces => "imported_as_surfaces",
+        IssueKind::FaceLeftOut => "face_left_out",
+        IssueKind::OpenBody => "open_body",
+        IssueKind::FacesNotShown => "faces_not_shown",
+        IssueKind::NeedsRepair => "needs_repair",
+        IssueKind::Repaired => "repaired",
+        IssueKind::File => "file",
+    }
+}
+
+fn parse_issue_kind_tag(tag: &str) -> Option<IssueKind> {
+    match tag {
+        "not_imported" => Some(IssueKind::NotImported),
+        "refused" => Some(IssueKind::Refused),
+        "imported_as_surfaces" => Some(IssueKind::ImportedAsSurfaces),
+        "face_left_out" => Some(IssueKind::FaceLeftOut),
+        "open_body" => Some(IssueKind::OpenBody),
+        "faces_not_shown" => Some(IssueKind::FacesNotShown),
+        "needs_repair" => Some(IssueKind::NeedsRepair),
+        "repaired" => Some(IssueKind::Repaired),
+        "file" => Some(IssueKind::File),
+        _ => None,
+    }
+}
+
+/// Encode a body-level [`ImportIssue`] into [`ImportRecords::warnings`] without changing the
+/// `.sc` JSON schema.
+fn encode_native_issue(item: u64, kind: IssueKind, faces: usize, detail: &str) -> String {
+    let tag = issue_kind_tag(kind);
+    if faces == 0 { format!("[body #{item}: {tag}] {detail}") } else { format!("[body #{item}: {tag}, {faces} faces] {detail}") }
+}
+
+/// Decode a body-level [`ImportIssue`] previously encoded by [`encode_native_issue`].
+fn decode_native_issue<'a>(warning: &'a str, bodies: &[RecordBody]) -> Option<(u64, IssueKind, usize, String, &'a str)> {
+    let rest = warning.strip_prefix("[body #")?;
+    let (item_str, rest) = rest.split_once(": ")?;
+    let item: u64 = item_str.parse().ok()?;
+    let idx = usize::try_from(item.checked_sub(1)?).ok()?;
+    let body = bodies.get(idx)?;
+    let (meta, detail) = rest.split_once("] ")?;
+    let (tag, faces) = match meta.split_once(", ") {
+        Some((tag, faces_str)) => {
+            let faces_num = faces_str.strip_suffix(" faces")?;
+            (tag, faces_num.parse::<usize>().ok()?)
+        }
+        None => (meta, 0),
+    };
+    let kind = parse_issue_kind_tag(tag)?;
+    Some((item, kind, faces, body.name.clone(), detail))
 }
 
 /// Where a record body left out would have been, as [`ImportIssue::paths`] (none outside any

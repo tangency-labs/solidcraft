@@ -26,18 +26,22 @@ use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
 use crate::{KernelError, Result, record};
 
 fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib {op}: {what}"), e)
+    crate::smlib_error(format!("SMLib {op}: {what}"), e)
 }
 
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
     crate::failure::translated(e, |e| match e {
-        // Offset Face has no wall: what it moves in is the picked face.
-        SmError::NoRoom if op == "offset faces" => {
-            KernelError::Invalid(format!("{op}: the face moves in too far: it leaves no room inside the body"))
+        // Offset Face has no wall: what it moves in is the picked face. Both are the room test's
+        // answer without its sizes (solidcore-ops' `bare_room`): no cavity shown, which is not a
+        // proof that there is none, so they say "may", as `no_room_words` does.
+        SmError::NoRoom if op == "offset faces" => KernelError::Invalid(format!(
+            "{op}: the face may move in too far: no room could be shown inside the body behind it; try a smaller distance"
+        )),
+        SmError::NoRoom => {
+            KernelError::Invalid(format!("{op}: the wall may be too thick: no room for a cavity could be shown inside the body; try a thinner wall"))
         }
-        SmError::NoRoom => KernelError::Invalid(format!("{op}: the wall is too thick: it leaves no room inside the body")),
         // How much room the wall needs and how much the kernel found (#27213).
         SmError::WallLeavesNoRoom { wall, needs, deepest, unproved } => KernelError::Invalid(no_room_words(op, wall, needs, deepest, unproved)),
         // The walls just meet: thinner they stay apart, thicker they cross and merge.
@@ -119,6 +123,9 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             why: why @ (solidcore_ops::OffsetRefusal::DraftConeCloses | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex),
             ..
         }) => KernelError::Invalid(format!("{op}: {why}")),
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::SectionOrderLost { .. }, .. }) => {
+            KernelError::Invalid(format!("{op}: {why}"))
+        }
         // A tangent blend that cannot follow the moved faces, in solidcore's words (#18575).
         SmError::BlendsNotFollowed { exact: false, why } => KernelError::Failed(format!("not supported yet: SMLib {op}: {why}")),
         SmError::BlendsNotFollowed { exact: true, why } => {
@@ -133,17 +140,19 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
 /// is offset from a point of the body had to be shown to be (`needs`: the wall and half the
 /// kernel's resolution) and what the kernel's search found (`deepest`, not a proof; `unproved`:
 /// a point that deep found whose distance the kernel could not prove), in mm. The kernel decides
-/// which; this only words it.
+/// which; this only words it. The heading is the same for all three: the search not showing a
+/// cavity is no proof that there is none (solidcore's own words: the room test could not certify
+/// a cavity), so the wall only may be too thick, and a thinner wall is what to try.
 fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved: bool) -> String {
     let mm = crate::blend::trimmed_mm;
     let found = match deepest {
         Some(d) if unproved => format!("; a point {} mm in was found, but its distance from the faces could not be proved", mm(d)),
         Some(d) => format!("; the deepest point the search found is {} mm in", mm(d)),
-        None => "; the search reached no point inside it".to_string(),
+        None => "; the search reached no point inside the body".to_string(),
     };
     format!(
-        "{op}: the wall is too thick: it leaves no room inside the body: a wall of {} mm needs a point more than {} mm in \
-         from the faces the wall follows (the wall and half the kernel's resolution){found}",
+        "{op}: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of {} mm needs a point \
+         more than {} mm in from the faces the wall follows (the wall and half the kernel's resolution){found}; try a thinner wall",
         mm(wall),
         mm(needs)
     )
@@ -158,10 +167,6 @@ fn pick_tolerance(b: &Body) -> f64 {
 /// nearest exact trimmed face, including on a curved wall.
 pub(crate) fn exact_pick_reach(b: &Body) -> f64 {
     2.0 * pick_tolerance(b)
-}
-
-fn points(p: &[Vec3]) -> Vec<[f64; 3]> {
-    p.iter().map(|v| [v.x, v.y, v.z]).collect()
 }
 
 /// Runs `op` on `b` in SMLib, tagged as operand 0, and brings the result back with SMLib's
@@ -198,16 +203,6 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     use crate::validation::Step;
     let step = crate::validation::step();
     let (body, or) = body_from_smlib_ordered(&r)?;
-    if step == Step::Check
-        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
-    {
-        let input = sb.check(CheckLevel::All);
-        if !crate::validation::inherited(&detail, std::slice::from_ref(&input)) {
-            let input = input.is_ok_and(|c| !c.is_valid());
-            let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
-            return Err(failed(name, what, detail));
-        }
-    }
     let history = match (ob, or) {
         (Some(ob), Some(or)) => r.history().map_err(|e| failed(name, "history", e))?.history(&[ob], &or).map(Some).unwrap_or_else(|e| {
             log::debug!(target: "smlib", "{name} history: {e}");
@@ -215,43 +210,77 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
         }),
         _ => None,
     };
+    if step == Step::Check
+        && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
+    {
+        let input = sb.check(CheckLevel::All);
+        // With its history, so what the step carried over untouched may keep the warnings its
+        // input came with (solidcore#3653).
+        let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
+        if !crate::validation::accepts_inherited(with_history.as_ref(), &detail, std::slice::from_ref(&input), &[b]) {
+            let input = input.is_ok_and(|c| !c.is_valid());
+            let what = if input { "SMLib's check refuses the result (the body already fails it)" } else { "SMLib's check refuses the result" };
+            return Err(failed(name, what, detail));
+        }
+    }
     let body = if step == Step::Defer { body.left_unchecked(&format!("SMLib {name}"), &[b]) } else { body };
     Ok((body, history))
 }
 
-/// Resolve the original picks against the trimmed faces and carry their indices into SMLib.
-/// A round wall stored in pieces opens whole, including when the pick falls on its seam.
-fn shell_open_faces(b: &Body, sb: &Brep, order: Option<&Order>, open: &[Vec3]) -> Result<Vec<usize>> {
-    if open.is_empty() {
-        return Ok(Vec::new());
+/// The faces picked at `at`, in `b`'s own order (`input`, for the operation's history) and in
+/// SMLib's (`smlib`, what the operation is given).
+struct PickedFaces {
+    input: Vec<usize>,
+    smlib: Vec<usize>,
+}
+
+/// The faces of `b` picked at `at`: each point resolved once, to the face nearest it by exact
+/// distance to the trimmed faces, then handed to SMLib by index. With `whole_surface`, the faces
+/// on one surface with a picked face join it, so a round wall stored in pieces moves or opens
+/// whole, including when the pick falls on its seam. `sb` is SMLib's form of `b` and `order` its
+/// numbering ([`smlib_body_ordered`]).
+///
+/// SMLib is never given a point to pick again: a point inside a face that ends in a tangent tip
+/// can lie on the face's edge, which SMLib's pick refuses as equally near two faces.
+fn picked_faces(op: &str, b: &Body, sb: &Brep, order: Option<&Order>, at: &[Vec3], whole_surface: bool) -> Result<PickedFaces> {
+    if at.is_empty() {
+        return Ok(PickedFaces { input: Vec::new(), smlib: Vec::new() });
     }
-    // An import that re-shared topology can have different numbering. Pick on its own
-    // canonical record in that case, preserving intentional Split Face boundaries.
-    let canonical;
-    let (body, order) = match order {
-        Some(order) => (b, order),
+    let reach = exact_pick_reach(b);
+    let pick = |body: &Body| -> Result<Vec<usize>> {
+        let mut picked = Vec::new();
+        for &p in at {
+            let face = body.face_within(p, reach)?.ok_or_else(|| KernelError::Invalid(format!("no face at {p}")))?;
+            if !picked.contains(&face) {
+                picked.push(face);
+            }
+        }
+        Ok(if whole_surface { crate::offset::with_same_surface(body, &picked) } else { picked })
+    };
+    let input = pick(b)?;
+    let smlib = match order {
+        Some(order) => in_smlib_order(op, &input, order)?,
         None => {
-            let probe = sb.try_clone().map_err(|e| failed("shell", "copy for face order", e))?;
-            let (record, order) = probe.to_native_ordered().map_err(|e| failed("shell", "face order", e))?;
-            canonical = (Body::from_smlib_record(record)?.with_split_lines(b.splits.clone()), order);
-            (&canonical.0, &canonical.1)
+            // An import that re-shared topology can have different numbering. Pick on its own
+            // canonical record in that case, preserving intentional Split Face boundaries.
+            let probe = sb.try_clone().map_err(|e| failed(op, "copy for face order", e))?;
+            let (record, order) = probe.to_native_ordered().map_err(|e| failed(op, "face order", e))?;
+            let canonical = Body::from_smlib_record(record)?.with_split_lines(b.splits.clone());
+            in_smlib_order(op, &pick(&canonical)?, &order)?
         }
     };
-    let reach = exact_pick_reach(b);
-    let mut picked = Vec::new();
-    for &p in open {
-        let face = body.face_within(p, reach)?.ok_or_else(|| KernelError::Invalid(format!("no face at {p}")))?;
-        if !picked.contains(&face) {
-            picked.push(face);
-        }
+    Ok(PickedFaces { input, smlib })
+}
+
+/// `faces`, numbered as the record `order` was read from, in SMLib's order.
+fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>> {
+    if order.faces.is_empty() {
+        return Ok(faces.to_vec());
     }
-    let mut opened = crate::offset::with_same_surface(body, &picked);
-    if !order.faces.is_empty() {
-        for face in &mut opened {
-            *face = order.faces.iter().position(|f| f == face).ok_or_else(|| KernelError::Failed("shell: missing selected face".into()))?;
-        }
-    }
-    Ok(opened)
+    faces
+        .iter()
+        .map(|face| order.faces.iter().position(|f| f == face).ok_or_else(|| KernelError::Failed(format!("{op}: missing selected face"))))
+        .collect()
 }
 
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
@@ -261,7 +290,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     }
     b.require_brep("shell")?;
     let (sb, order) = smlib_body_ordered(b)?;
-    let opened = shell_open_faces(b, &sb, order.as_ref(), open)?;
+    let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
@@ -403,7 +432,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                 format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
             }
             Why::WallsMeetAcross { largest, .. } => format!(
-                "the wall reaches half the width between two opposite faces (of a boss, for example); the largest wall that fits there is {} mm",
+                "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
             ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
@@ -415,15 +444,18 @@ fn shell_refusal_cause(failure: &SmError) -> String {
     }
 }
 
-/// [`crate::offset_faces`] through SMLib: the faces `chosen` (indices in `b`'s face order)
-/// moved `distance` along their outward normals. The moved faces are the faces themselves,
-/// moved (Modified).
-pub(crate) fn offset_faces(b: &Body, chosen: &[usize], distance: f64) -> Result<Body> {
-    let at = face_points("offset faces", b, chosen)?;
-    let tol = pick_tolerance(b);
-    let pts = points(&at);
-    let (r, h) = run("offset faces", b, None, |s| s.offset_faces(&pts, tol, distance))?;
-    Ok(moved_faces(r, h, b, chosen))
+/// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface
+/// with them ([`picked_faces`]), moved `distance` along their outward normals. The moved faces
+/// are the faces themselves, moved (Modified); they are returned too, in `b`'s face order.
+pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
+    const NAME: &str = "offset faces";
+    b.require_brep(NAME)?;
+    let (sb, order) = smlib_body_ordered(b)?;
+    let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
+    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
+    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    Ok((moved_faces(r, h, b, &picked.input), picked.input))
 }
 
 fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
@@ -440,7 +472,7 @@ fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]
 
 /// Retrim a single support. Resolve the pick on the original body, without healing away
 /// split faces, and carry that exact face into the tagged copy in its native order.
-pub(crate) fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
+pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Result<Body> {
     const NAME: &str = "transform face";
     let _span = solidcraft_profile::span("kernel", "transform_face");
     b.require_brep(NAME)?;
@@ -562,84 +594,32 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
     Ok(r.with_checked_history(h, &record::counts(&[b])))
 }
 
-/// [`crate::draft`] through SMLib: the faces under the points `at` (flat, parallel to `pull`)
+/// [`crate::draft`] through SMLib: the faces picked at `at` ([`picked_faces`]; flat, parallel to `pull`)
 /// tilted by `angle` about their lines on `neutral`, leaning in going along `pull`; the faces
 /// around them extended or trimmed to meet them. A tilted face is the face itself (Modified).
 /// A face SMLib can't draft (neither flat nor a cone or cylinder about the pull, or a plane not
 /// parallel to it) is "not supported yet", naming which.
 pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
-    if !angle.is_finite() || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
-        return Err(KernelError::Invalid("draft angle must be between −90° and 90°".into()));
+    // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
+    if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
+        return Err(KernelError::Invalid("draft angle must be between −90° and 90°, and not 0°".into()));
     }
     let pull = pull.normalized().ok_or_else(|| KernelError::Invalid("pull direction".into()))?;
     let normal = neutral.normal().normalized().ok_or_else(|| KernelError::Invalid("neutral plane".into()))?;
     if normal.dot(pull).abs() < 1e-9 {
         return Err(KernelError::Failed("the neutral plane is parallel to the pull direction".into()));
     }
-    let chosen = faces_under(b, at)?;
-    let tol = pick_tolerance(b);
-    let pts = points(&face_points("draft", b, &chosen)?);
-    let o = neutral.origin;
-    let (r, h) = run("draft", b, None, |s| s.draft(&pts, tol, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle))?;
-    Ok(moved_faces(r, h, b, &chosen))
-}
-
-/// The face of `b` under each point: the face of the nearest triangle, within the picking reach.
-fn faces_under(b: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
-    let reach = pick_tolerance(b);
-    let mesh = b.mesh(&crate::MeshTolerance::chord((b.size() * 1e-3).max(1e-3)))?;
-    let mut out: Vec<usize> = Vec::new();
-    for p in at {
-        let near = mesh
-            .triangles
-            .iter()
-            .zip(&mesh.tri_face)
-            .filter_map(|(t, f)| mesh.tri(t).map(|[x, y, z]| (solidcraft_geom::compare::closest_on_triangle(*p, x, y, z).dist(*p), *f as usize)))
-            .min_by(|x, y| x.0.total_cmp(&y.0));
-        match near {
-            Some((d, f)) if d < reach => {
-                if !out.contains(&f) {
-                    out.push(f);
-                }
-            }
-            _ => return Err(KernelError::Invalid(format!("no face at {p}"))),
-        }
-    }
-    Ok(out)
-}
-
-/// A point inside each face `faces` of `b`, on the face itself: SMLib's own
-/// (`SmFace::CalculateAnInternalPoint`), as SMLib takes the face nearest each point (#21721).
-/// Where the record numbers SMLib's faces, `faces` alone are asked: a face elsewhere on the body
-/// that SMLib finds no point inside (a flat-flank thread's) does not refuse the operation.
-fn face_points(op: &str, b: &Body, faces: &[usize]) -> Result<Vec<Vec3>> {
+    const NAME: &str = "draft";
+    b.require_brep(NAME)?;
     let (sb, order) = smlib_body_ordered(b)?;
-    let vecs = |pts: Vec<[f64; 3]>| pts.into_iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect::<Vec<_>>();
-    let missing = |f: &usize| KernelError::Failed(format!("{op}: face {f} has no point inside it"));
-    let Some(o) = order else {
-        // Numbered apart from its record: the SMLib face of each kernel face is the one each point lies on.
-        let inside = vecs(sb.face_points().map_err(|e| failed(op, "a point inside each face", e))?);
-        let reach = exact_pick_reach(b);
-        let mut found = vec![None; faces.len()];
-        for p in &inside {
-            if found.iter().all(Option::is_some) {
-                break;
-            }
-            if let Some(g) = b.face_within(*p, reach)? {
-                for (slot, f) in found.iter_mut().zip(faces) {
-                    if *f == g {
-                        slot.get_or_insert(*p);
-                    }
-                }
-            }
-        }
-        return faces.iter().zip(found).map(|(f, p)| p.ok_or_else(|| missing(f))).collect();
-    };
-    let smlib_faces: Vec<usize> = faces
-        .iter()
-        .map(|f| if o.faces.is_empty() { Some(*f) } else { o.faces.iter().position(|c| c == f) }.ok_or_else(|| missing(f)))
-        .collect::<Result<_>>()?;
-    Ok(vecs(sb.face_points_of(&smlib_faces).map_err(|e| failed(op, "a point inside each chosen face", e))?))
+    let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, false)?;
+    let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
+    let o = neutral.origin;
+    let r = tagged
+        .draft_faces(&picked.smlib, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle)
+        .map_err(|e| refused(NAME, None, e))?;
+    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    Ok(moved_faces(r, h, b, &picked.input))
 }
 
 fn area([a, b, c]: &[Vec3; 3]) -> f64 {

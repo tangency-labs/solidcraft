@@ -36,11 +36,15 @@
 //!   is cut at the leader's knots it crosses, and its feet's box at the faces' knot lines,
 //!   each part enclosed on its own pieces (exact there) and the hull taken: the
 //!   definition piecewise, whatever the net. A part whose feet cross a knot line takes
-//!   the direct enclosure, not the centred form. The net's piece only seeds the feet.
+//!   the direct enclosure, not the centred form. The net's piece only seeds the feet,
+//!   except where a part's feet's box crosses a face's knot line below `C^2` at order 2 or
+//!   more and is not proved there (T-4812, a support's tangent extension seam): that part
+//!   takes the face's piece at the net's piece's middle station, continued, the fork's
+//!   reading, on the station invariant (`on_the_held_pieces`).
 
 use super::certificate::{
-    crosses_a_knot, gn_enclose_over_using, is_foot_past_domain_end, knot_cuts, no_part_of_the_box,
-    partials_hull, EndContinuation, NurbsCurve, SpanAt,
+    crosses_a_knot, gn_enclose_on_held_pieces, gn_enclose_over_using, is_foot_past_domain_end,
+    knot_cuts, no_part_of_the_box, partials_hull, Enclosure, EndContinuation, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::interval::{cmax, cmin, Ivl};
@@ -473,7 +477,8 @@ fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
 /// removed, refitted or edited is enclosed on its definition all the same (#2570); `(ku,
 /// kv)` names the net's piece whose middle station seeds the feet. Refused where the feet's
 /// box crosses a face's knot line below [`super::certificate::FEET_BOX_CONTINUITY`] for
-/// `lk >= 2` (for `lk <= 1` such a box is taken cell by cell,
+/// `lk >= 2` and the face's piece the net's piece holds does not prove it either
+/// (`on_the_held_pieces`; for `lk <= 1` such a box is taken cell by cell,
 /// [`super::certificate::gn_enclose_over`], and refused by name, `Unsupported`, only where a
 /// cell is not decided, two feet are apart or the box runs past the knots), or a box lies
 /// past a face's or the leader's knots.
@@ -589,13 +594,17 @@ fn partials_on(
         Err(e) if is_foot_past_domain_end(&e) => return Err(e),
         // the feet across a knot line below C^2, refused by name (cell by cell, #14284)
         Err(e @ SolidError::Unsupported { .. }) => return Err(e),
-        // the enclosure not proved over the feet's box (a narrower box may prove it)
-        Ok(None) => {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionNotProved(SectionProof::Enclosure),
-            ))
-        }
+        // the enclosure not proved over the feet's box (a narrower box may prove it); across a
+        // face's knot line below C^2, on the face's piece the net's piece holds (T-4812)
+        Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, lk)? {
+            Some(e) => e,
+            None => {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                ))
+            }
+        },
         // any other failure of the enclosure, kept as the cause
         Err(e) => {
             return Err(
@@ -702,6 +711,76 @@ fn partials_on(
     Ok((out, crossed))
 }
 
+/// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
+/// and its first feet's box crosses a face's knot line below
+/// [`super::certificate::FEET_BOX_CONTINUITY`] (T-4812): each such face on the one
+/// polynomial piece that holds the feet at the net's piece `kk`'s middle station, continued
+/// over the box ([`super::certificate::gn_enclose_on_held_pieces`]). `None` for any other
+/// part: no such line, or the part's middle outside the net's piece.
+///
+/// Why every foot over the part lies in that piece. The net is built with a station
+/// wherever a foot crosses a knot line of a face it rolls on, and its knots are those
+/// stations (the station invariant [`super::certificate::span_at`] relies on for a net
+/// face), so between two of its knots the feet stay on one polynomial piece of each face:
+/// the one they are in at the piece's middle station, which lies strictly between two
+/// stations and so on no line. The part is that piece of the net, up to the box padding:
+/// its middle is inside the piece's range (to the stations' placement tolerance), so it
+/// reaches past a station by at most half its width, as the caller's feet's box does. Past
+/// a station the face's piece continued is what the net's piece continued is (the
+/// certificate's own reading of a net face past a knot of its box), and up to it the
+/// piece's polynomial is the face, so every foot is a root of the continued system;
+/// Krawczyk's operator proves that system's root unique in the box, so it encloses the
+/// feet, and their s-series is the one-sided one the net's piece takes. A root off the
+/// piece's closed span is not on the face and is refused. Without a knot line below
+/// `C^2` in the box, or at order 1 or less (the cell path), nothing changes.
+#[allow(clippy::too_many_arguments)]
+fn on_the_held_pieces(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    at: &SpanAt,
+    lk: usize,
+) -> Result<Option<Enclosure>> {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
+        return Ok(None);
+    };
+    let (e0, e1) = (d.a[0] + d.b[0] * k0, d.a[0] + d.b[0] * k1);
+    let (lo, hi) = (cmin(e0, e1), cmax(e0, e1));
+    let pad = 1.0e-12 * (1.0 + cmax(lo.abs(), hi.abs()));
+    let m = at.s.mid();
+    if !(m >= lo - pad && m <= hi + pad) {
+        return Ok(None);
+    }
+    let [x0, _, _] = piece.ax;
+    let [u0, v0, u1, v1] = x0;
+    let [n0, n1] = &d.sup_n;
+    gn_enclose_on_held_pieces(
+        k,
+        [n0, n1],
+        &d.leader,
+        at,
+        d.r,
+        d.side,
+        lk,
+        d.ends,
+        [[u0, v0], [u1, v1]],
+    )
+}
+
+/// Smooth centred-form data returned alongside [`definition_partials_over_box_centred`]
+/// when the box stays on one leader piece and crosses no support knot line, so both `mid`
+/// (order `lk` at exact `(u_mid, v_mid)`) and `wide` (order `lk + 1` over the box) certify a
+/// `C^{lk+1}` mean-value bound directly.
+pub(crate) struct CentredPartials {
+    pub(crate) mid: Partials<Ivl>,
+    pub(crate) wide: Partials<Ivl>,
+    pub(crate) u_mid: f64,
+    pub(crate) v_mid: f64,
+}
+
 /// `sm_DefinitionPartialsOverBox`: [`definition_partials_naive`] in the centred form where
 /// the box has room and one order more is held: the partials at the middle plus the next
 /// order's over the box times the box's half widths (the mean value theorem), within the
@@ -727,27 +806,55 @@ pub fn definition_partials_over_box(
     vb: f64,
     lk: usize,
 ) -> Result<Partials<Ivl>> {
+    Ok(definition_partials_over_box_centred(k, d, net, ku, kv, ua, ub, va, vb, lk)?.0)
+}
+
+/// [`definition_partials_over_box`], also returning the underlying smooth midpoint and
+/// next-order box partials ([`CentredPartials`]) when the box lies on a single leader
+/// piece without crossing any support knot line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn definition_partials_over_box_centred(
+    k: &Kernel,
+    d: &mut GnDefFace<'_>,
+    net: &Nurbs,
+    ku: usize,
+    kv: usize,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+) -> Result<(Partials<Ivl>, Option<CentredPartials>)> {
     crate::profile::profile_scope!(k, "blend::certificate::definition_partials_over_box");
     if !(lk < MAX_S && (ub > ua || vb > va)) {
-        return definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk);
+        return Ok((
+            definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk)?,
+            None,
+        ));
     }
     let kk = if d.swapped { kv } else { ku };
     let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let parts = leader_parts(d, s)?;
+    let single_mid = (parts.len() == 1).then_some((0.5 * (ua + ub), 0.5 * (va + vb)));
     let mut out: Option<Partials<Ivl>> = None;
-    for (part, leader) in leader_parts(d, s)? {
-        let p = centred_on(k, d, net, kk, part, leader, t, lk)?;
+    let mut centred: Option<CentredPartials> = None;
+    for (part, leader) in parts {
+        let (p, c) = centred_on_with(k, d, net, kk, part, leader, t, lk, single_mid)?;
+        if single_mid.is_some() {
+            centred = c;
+        }
         out = Some(match out {
             None => p,
             Some(h) => partials_hull(h, &p, lk),
         });
     }
-    out.ok_or_else(|| no_part_of_the_box(OP))
+    Ok((out.ok_or_else(|| no_part_of_the_box(OP))?, centred))
 }
 
 /// [`definition_partials_over_box`] on one part `s x t` (`s` on the leader's piece
 /// `leader`).
 #[allow(clippy::too_many_arguments)]
-fn centred_on(
+fn centred_on_with(
     k: &Kernel,
     d: &mut GnDefFace<'_>,
     net: &Nurbs,
@@ -756,17 +863,34 @@ fn centred_on(
     leader: usize,
     t: Ivl,
     lk: usize,
-) -> Result<Partials<Ivl>> {
+    exact_uv_mid: Option<(f64, f64)>,
+) -> Result<(Partials<Ivl>, Option<CentredPartials>)> {
     let (wide, crossed) = partials_on(k, d, net, kk, s, leader, t, lk + 1, lk)?;
     if crossed {
-        return Ok(wide);
+        return Ok((wide, None));
     }
-    let (sm, tm) = (s.mid(), t.mid());
-    let (mid, _) = partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk)?;
-    // the part's half widths in (u, v): s = A + B p
-    let dp = (s - Ivl::from(sm)) / Ivl::from(d.b[0]);
-    let dq = (t - Ivl::from(tm)) / Ivl::from(d.b[1]);
-    let (du, dv) = if d.swapped { (dq, dp) } else { (dp, dq) };
+    let (s_mid, t_mid, du, dv, kept_uv) = if let Some((u_mid, v_mid)) = exact_uv_mid {
+        let (pm, qm) = if d.swapped {
+            (Ivl::from(v_mid), Ivl::from(u_mid))
+        } else {
+            (Ivl::from(u_mid), Ivl::from(v_mid))
+        };
+        let sm = Ivl::from(d.a[0]) + Ivl::from(d.b[0]) * pm;
+        let tm = Ivl::from(d.a[1]) + Ivl::from(d.b[1]) * qm;
+        // Exact offsets in (u, v) from (u_mid, v_mid); use box_st's s, t mapped back if
+        // needed, or directly when d.b is non-zero.
+        let dp = (s - sm) / Ivl::from(d.b[0]);
+        let dq = (t - tm) / Ivl::from(d.b[1]);
+        let (du, dv) = if d.swapped { (dq, dp) } else { (dp, dq) };
+        (sm, tm, du, dv, Some((u_mid, v_mid)))
+    } else {
+        let (sm, tm) = (s.mid(), t.mid());
+        let dp = (s - Ivl::from(sm)) / Ivl::from(d.b[0]);
+        let dq = (t - Ivl::from(tm)) / Ivl::from(d.b[1]);
+        let (du, dv) = if d.swapped { (dq, dp) } else { (dp, dq) };
+        (Ivl::from(sm), Ivl::from(tm), du, dv, None)
+    };
+    let (mid, _) = partials_on(k, d, net, kk, s_mid, leader, t_mid, lk, lk)?;
     let mut out = Partials::default();
     for a in 0..=lk {
         for b in 0..=(lk - a) {
@@ -802,5 +926,11 @@ fn centred_on(
             out.set(a, b, V3 { x, y, z });
         }
     }
-    Ok(out)
+    let extra = kept_uv.map(|(u_mid, v_mid)| CentredPartials {
+        mid,
+        wide,
+        u_mid,
+        v_mid,
+    });
+    Ok((out, extra))
 }

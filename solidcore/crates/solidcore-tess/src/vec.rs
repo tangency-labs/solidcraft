@@ -12,15 +12,12 @@ const EPS: f64 = 1e-9;
 #[allow(clippy::len_without_is_empty)]
 pub(crate) trait VecExt: Sized {
     fn dot(self, o: Self) -> f64;
-    #[cfg_attr(not(test), allow(dead_code))] // the simplifier's tests
     fn cross(self, o: Self) -> Self;
     fn len2(self) -> f64;
     fn len(self) -> f64;
     fn dist(self, o: Self) -> f64;
     /// The unit vector, `None` when shorter than 1e-9 or not finite.
     fn normalized(self) -> Option<Self>;
-    fn min(self, o: Self) -> Self;
-    fn max(self, o: Self) -> Self;
     /// Distance from this point to the segment `a`–`b`.
     fn dist_to_segment(self, a: Self, b: Self) -> f64;
     /// Whether every coordinate is finite.
@@ -53,12 +50,6 @@ macro_rules! vec_ext {
             fn normalized(self) -> Option<$v> {
                 let l = self.len();
                 (l > EPS && l.is_finite()).then(|| self / l)
-            }
-            fn min(self, o: $v) -> $v {
-                <$v>::new(self.x.min(o.x), self.y.min(o.y), self.z.min(o.z))
-            }
-            fn max(self, o: $v) -> $v {
-                <$v>::new(self.x.max(o.x), self.y.max(o.y), self.z.max(o.z))
             }
             fn is_finite(self) -> bool {
                 self.x.is_finite() && self.y.is_finite() && self.z.is_finite()

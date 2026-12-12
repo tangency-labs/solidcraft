@@ -1,7 +1,7 @@
 //! Context-menu actions for camera navigation, visibility, and section views.
 
 use crate::SolveApp;
-use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename, strs};
+use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename};
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -104,9 +104,17 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         "ui.origin" => app.set_origin_shown(!app.origin_shown()),
         "ui.unsection" => drop(app.run("inspect.section", json!({"clear": true}))),
         "ui.analysisVisible" => crate::browser::set_analysis_shown(app, app.session.section_folder.is_some()),
+        "ui.nameDimension" => {
+            if let Some(constraint) = p.get("constraint").and_then(Value::as_str) {
+                crate::dim_view::name_driven(app, constraint);
+            }
+        }
         "ui.sectionView" => {
-            if let Some(face) = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok()) {
-                section_view(app, face);
+            // A face, or an origin or construction plane by its name (#28448).
+            let face = p.get("face").and_then(|f| serde_json::from_value::<Sel>(f.clone()).ok());
+            let plane = p.get("plane").and_then(Value::as_str).map(|name| Sel::Plane { name: name.to_string(), feature: None });
+            if let Some(on) = face.or(plane) {
+                section_view(app, on);
             }
         }
         // Removing a section's last plane turns it off.
@@ -215,7 +223,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.restoreView" => {
             if let Some(v) = p.get("view").and_then(Value::as_str) {
-                crate::browser::restore_view(app, v);
+                if p.get("saved").and_then(Value::as_bool) == Some(true) {
+                    crate::browser::restore_saved_view(app, v);
+                } else {
+                    crate::browser::restore_view(app, v);
+                }
             }
         }
         "ui.updateView" => {
@@ -233,13 +245,26 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_group_contents(app, group, scope);
             }
         }
+        "ui.bodiesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_bodies_folder(app, component, scope);
+            }
+        }
+        "ui.sketchesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_sketches_folder(app, component, scope);
+            }
+        }
         "ui.originAll" => {
             app.set_origin_shown(true);
             let _ = app.run("browser.visibility", json!({ "items": ["O", "X", "Y", "Z", "XY", "XZ", "YZ"], "visible": true }));
         }
         "ui.originPart" => {
             let show = p.get("show").and_then(Value::as_bool).unwrap_or(true);
-            let keys = strs(p, "keys");
+            // A construction item goes by its feature id (a number), an origin item by its name:
+            // a name may also be a body's (#28152).
+            let keys: Vec<&Value> =
+                p.get("keys").and_then(Value::as_array).map(|a| a.iter().filter(|k| k.is_string() || k.is_u64()).collect()).unwrap_or_default();
             if !keys.is_empty() {
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }
@@ -297,24 +322,26 @@ fn ids_of(p: &Value, k: &str) -> Option<Vec<u64>> {
     (!ids.is_empty()).then_some(ids)
 }
 
-/// Section View on a face: the Section Analysis dialog on the face's plane (its outward normal,
-/// unflipped, so a positive distance cuts into the part). With a section on (its planes shown or
+/// Section View on a face, or on an origin or construction plane: the Section Analysis dialog
+/// on the face's plane (its outward normal, unflipped, so a positive distance cuts into the
+/// part) or on the plane itself. With a section on (its planes shown or
 /// hidden) the plane joins it, keeping the section's hatch: at 0 it hides nothing more, and moved in it cuts away its
 /// own side as well, the other planes' cuts staying.
-fn section_view(app: &mut SolveApp, face: Sel) {
+fn section_view(app: &mut SolveApp, on: Sel) {
     let adding = !app.session.section.is_empty() || !app.session.section_hidden.is_empty();
     let section_hatch = app.session.section_hatch;
     app.start_section_edit();
     if let Some(d) = app.dialog.as_mut()
-        && let crate::dialogs::Kind::Section { add, flip, hatch, .. } = &mut d.kind
+        && let crate::dialogs::Kind::Section { add, flip, hatch, edit, .. } = &mut d.kind
     {
-        // A new section, beside any on show; it starts with their hatch.
-        (*add, *flip) = (true, false);
+        // A new section, beside any on show; it starts with their hatch. It replaces no plane:
+        // a recalled dialog may still hold the plane it edited last.
+        (*add, *flip, *edit) = (true, false, None);
         if adding {
             *hatch = section_hatch;
         }
         if let Some(plane) = d.inputs.first_mut() {
-            plane.items = vec![face];
+            plane.items = vec![on];
         }
     }
 }

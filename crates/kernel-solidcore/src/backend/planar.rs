@@ -60,6 +60,10 @@ impl Planar for Solidcore {
         sketch_arc::left_side_inside_circle(centre, radius, sweep, c, r, tol)
     }
 
+    fn shorter_piece_middle(&self, c: [f64; 2], r: f64, toward: [f64; 2], x: [f64; 2]) -> Option<[f64; 2]> {
+        sketch_arc::shorter_piece_middle(c, r, toward, x)
+    }
+
     fn joint_turn(&self, before: [f64; 2], after: [f64; 2]) -> Result<f64, PlanarRefused> {
         joint_turn::joint_turn(before, after).map_err(|e| PlanarRefused(e.to_string()))
     }
@@ -109,5 +113,53 @@ impl Planar for Solidcore {
 
     fn plane_point(&self, plane: &Plane, point: Vec2) -> Vec3 {
         constraint::plane_point(plane, point)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_ops::{constraint, footprint, joint_turn as turn, sketch_arc};
+
+    #[test]
+    fn the_adapters_planar_helpers_are_solidcore_ops() {
+        let (a, b, c) = ([0.0, 0.0], [4.0, 0.0], [2.0, 2.0]);
+        assert_eq!(Solidcore.circumcentre(a, b, c), sketch_arc::circumcentre(a, b, c));
+        let arc = [[[5.0, 0.0], [4.0, 3.0]], [[4.0, 3.0], [3.0, 4.0]], [[3.0, 4.0], [0.0, 5.0]]];
+        assert_eq!(Solidcore.lines_on_circle(&arc, 1e-9), sketch_arc::lines_on_circle(&arc, 1e-9));
+        assert!(Solidcore.lines_on_circle(&arc, 1e-9).is_some_and(|(centre, r)| Solidcore.distance(centre, a) < 1e-9 && (r - 5.0).abs() < 1e-9));
+        assert_eq!(Solidcore.three_point_circle(a, b, c), sketch_arc::three_point_circle(a, b, c));
+        assert_eq!(Solidcore.arc_third_point(a, b, c, Some(3.0), None), sketch_arc::arc_third_point(a, b, c, Some(3.0), None));
+        assert_eq!(Solidcore.tangent_arc_centre(a, b, [0.0, 1.0]), sketch_arc::tangent_arc_centre(a, b, [0.0, 1.0]));
+        assert_eq!(Solidcore.joint_turn([1.0, 0.0], [0.0, 1.0]).ok(), turn::joint_turn([1.0, 0.0], [0.0, 1.0]).ok());
+        assert_eq!(Solidcore.on_line(c, a, [1.0, 1.0], 1e-9), sketch_arc::on_line(c, a, [1.0, 1.0], 1e-9));
+        assert_eq!(Solidcore.on_line(c, a, b, 1e-9), sketch_arc::on_line(c, a, b, 1e-9));
+        assert_eq!(Solidcore.distance(a, b), sketch_arc::distance(a, b));
+        assert_eq!(Solidcore.left_side_along_line(a, [2.0, 0.0], a, b, 1e-9), sketch_arc::left_side_along_line(a, [2.0, 0.0], a, b, 1e-9));
+        assert_eq!(Solidcore.left_side_along_line(a, [2.0, 0.0], a, b, 1e-9), Some(true));
+        let quarter = std::f64::consts::FRAC_PI_2;
+        assert_eq!(
+            Solidcore.left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9),
+            sketch_arc::left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9)
+        );
+        assert_eq!(Solidcore.left_side_inside_circle(a, 2.0, quarter, a, 2.0, 1e-9), Some(true));
+        let square = vec![vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]];
+        let region = std::slice::from_ref(&square);
+        for path in [vec![[5.0, 5.0]], vec![[-5.0, 5.0], [15.0, 5.0]], vec![[0.0, -5.0], [0.0, 15.0]]] {
+            assert_eq!(Solidcore.path_runs_inside(&path, region, 0.1), footprint::path_runs_inside(&path, region, 0.1));
+        }
+        let xy = Plane::XY;
+        let tilted = Plane { origin: Vec3::new(1.0, 2.0, 3.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        for plane in [&xy, &tilted] {
+            assert_eq!(Solidcore.plane_normal(plane), constraint::plane_normal(plane));
+            assert_eq!(Solidcore.plane_point(plane, Vec2::new(2.0, -1.0)), constraint::plane_point(plane, Vec2::new(2.0, -1.0)));
+            assert_eq!(Solidcore.arc_circle_points([1.0, 1.0], [3.0, 1.0], plane), constraint::arc_circle_points([1.0, 1.0], [3.0, 1.0], plane));
+            assert_eq!(Solidcore.same_plane(plane, &tilted), constraint::same_plane(plane, &tilted));
+        }
+        let (o, x, y) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(Solidcore.circle_points(o, x, y, 2.5, 0.3), constraint::circle_points(o, x, y, 2.5, 0.3));
+        // a refusal carries solidcore's words whole
+        let words = turn::joint_turn([0.0, 0.0], [0.0, 1.0]).unwrap_err().to_string();
+        assert_eq!(Solidcore.joint_turn([0.0, 0.0], [0.0, 1.0]), Err(PlanarRefused(words)));
     }
 }

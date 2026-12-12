@@ -257,12 +257,18 @@ pub struct SweepResult {
     pub touching_at_start: Vec<[String; 2]>,
     /// Where the bodies of each of `touching_at_start` sit, in the same order.
     pub touching_parts: Vec<[PartPlace; 2]>,
+    /// Pairs of `touching_at_start` with bodies that only turned about their own axis of
+    /// revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn
+    /// cannot take them further into each other.
+    pub turning_in_place: Vec<[String; 2]>,
     /// The time budget asked for, in seconds, or `null`.
     pub budget_s: Option<f64>,
     /// Whether a budget ran out before the sweep was done.
     pub budget_exceeded: bool,
     /// Which: `time`, `samples`, `bisections` (the contact is reported but not refined to
-    /// `refine`), `intersections` or `work`; `null`: none.
+    /// `refine`), `intersections` or `work`; `null`: none. With any stop (a contact, a limit, a
+    /// loop or none), `time`, `samples`, `intersections` or `work` can also mean that a pair
+    /// touching at the start was not checked exactly, so it may go in before that stop.
     pub budget_ran_out: Option<&'static str>,
     /// Whether the design was left where the sweep stopped (`apply`, and it moved).
     pub applied: bool,
@@ -273,7 +279,3 @@ pub struct SweepResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "joint_sweep_tests.rs"]
-mod tests;

@@ -102,7 +102,12 @@ const OP_CERTIFY: &str = "blend::fillet_section::GnSectionFsg::certify";
 /// just under the round's tube, the case the stall stop above was added for; measured
 /// 2026-11-15, release build) is not refused either: its two certificates take 23 halvings
 /// of 209 and 19 of 188, and it builds the same body, to every printed digit, with the budget
-/// lifted. A budget predicted from each span's own bound (a halving
+/// lifted. The longest measured round, a curvature-continuous fillet along a car body's 6.4 m
+/// shoulder (`solidcore-ops/tests/fillet_sheets_long_run.rs`, measured 2026-12-09 with the
+/// budget lifted), certifies after 928 halvings on 130 first spans, 7.1 per first span, in six
+/// rounds, and builds (G2 with both sheets). Under two levels per first span its budget was
+/// 518 and it was refused at 301 halvings; four levels give it 2,078 (2.24 times). A budget
+/// predicted from each span's own bound (a halving
 /// divides a proved span's bound by 16, the Hermite remainder's `h^4`) was tried before #16652
 /// and did not refuse that round: once proved, its spans converge at that rate, so the
 /// prediction allowed its whole cost. Counted, not timed: the kernel has no clock, and a count
@@ -110,10 +115,15 @@ const OP_CERTIFY: &str = "blend::fillet_section::GnSectionFsg::certify";
 pub const GN_HALVING_BUDGET: usize = 128;
 
 /// The halvings a G^n section certificate may make per first span, beyond
-/// [`GN_HALVING_BUDGET`]: three, two full levels of halving (a span halved, then both its
-/// halves), so a long round that needs two levels on every first span builds on the per-span
-/// part alone, however many first spans it has.
-pub const GN_HALVINGS_PER_SPAN: usize = 3;
+/// [`GN_HALVING_BUDGET`]: fifteen, four full levels of halving (1 + 2 + 4 + 8: a span halved,
+/// then its halves, its quarters and its eighths), so a long round that needs four levels on
+/// every first span builds on the per-span part alone, however many first spans it has. Four,
+/// not two: the 6.4 m shoulder round (see [`GN_HALVING_BUDGET`]) needs 7.1 halvings per first
+/// span, more than the 3 of two levels; with three levels (7) it would fit only through the
+/// fixed part, by 1.12 times. Each level divides a proved span's bound by 16 or more in the
+/// typical case (the Hermite remainder's `h^4`), so four levels cover a first span up to
+/// 16^4 = 65,536 times over its target.
+pub const GN_HALVINGS_PER_SPAN: usize = 15;
 
 /// The fork's stop: a certificate past this many stations is refused
 /// ([`crate::error::blend::BlendFailure::NotCertified`]), whatever its halvings.
@@ -384,6 +394,9 @@ const GN_W_MEMO: usize = 65536;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThumbweightMemo {
     roots: BTreeMap<(usize, u64), f64>,
+    /// The area integral's series in w at a thumbweight ([`gn_area_series`]), by order and
+    /// w's bits: not the fork's, which sums it again at every station.
+    series: BTreeMap<(usize, u64), Tay<f64>>,
 }
 
 impl ThumbweightMemo {
@@ -448,6 +461,27 @@ pub(crate) fn gn_equal_area_w(k: &Kernel, order: usize, u: f64) -> Result<f64> {
     Ok(w)
 }
 
+/// `sm_GnAreaSum(n, sm_TayOf(w, 1))`: `I(w + x)`'s Taylor series in x (`d_m = I^(m)(w) / m!`),
+/// each order and w summed once in an operation and kept in the kernel's
+/// [`ThumbweightMemo`] (the fork sums it again at every station). The sum is a pure
+/// function of exactly the key (the order and w's bits), so a kept series is the series a
+/// new sum gives: the memo cannot change a result. A station's w is a root the memo keeps
+/// ([`gn_equal_area_w`]), so stations on a wedge of one angle (a boss's or a hole's rim)
+/// share one sum.
+pub(crate) fn gn_area_series(k: &Kernel, order: usize, w: f64) -> Tay<f64> {
+    let key = (order, w.to_bits());
+    if let Some(&d) = k.blend_w_memo.borrow().series.get(&key) {
+        return d;
+    }
+    let d = gn_area_sum(order, Tay::of_terms(w, 1.0));
+    let mut memo = k.blend_w_memo.borrow_mut();
+    if memo.series.len() >= GN_W_MEMO {
+        memo.series.clear();
+    }
+    memo.series.insert(key, d);
+    d
+}
+
 /// `sm_GnEqualAreaWSolve`: the thumbweight at which the order-n section takes off what
 /// the ball's circle does, for half the angle u between the ball's radii
 /// ([`GnSectionFsg::equal_area_thumbweight`]): the root of `I(w) = target(u)`.
@@ -490,7 +524,7 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
 fn gn_station_thumbweight(k: &Kernel, n: usize, rr: f64, st: &mut GnStation) -> Result<()> {
     let u = gn_half_angle(&gn_wedge_cos::<f64>(&st.f, &st.v, rr, 1));
     let w = gn_equal_area_w(k, n, u.at(0))?;
-    let d = gn_area_sum(n, Tay::of_terms(w, 1.0));
+    let d = gn_area_series(k, n, w);
     let falls = d.at(1) < 0.0;
     if !falls {
         // "the section's area does not fall with its thumbweight"
@@ -2227,16 +2261,20 @@ impl GnSectionFsg {
                     next.push(*a);
                     for &dk in &inner {
                         let q = 2 * f + c;
-                        // (on the line's spans the feet's other parameter is in at either station)
-                        let other = q ^ 1;
-                        let kinks = turns
-                            && (knot_line_turns(nf, c, dk, param(a, other, 0, 0))
-                                || knot_line_turns(nf, c, dk, param(b, other, 0, 0)));
                         let xa = param(a, q, 0, 0);
                         let xb = param(b, q, 0, 0);
                         if !crosses_knot(xa, xb, dk) {
                             continue;
                         }
+
+                        // Only a crossing station needs the interval turn test.
+                        // (on the line's spans the feet's other parameter is in at either station)
+                        let other = q ^ 1;
+                        let turns_at = |station| {
+                            k.work_counters.add_blend_knot_line_check();
+                            knot_line_turns(nf, c, dk, param(station, other, 0, 0))
+                        };
+                        let kinks = turns && (turns_at(a) || turns_at(b));
                         // the parameter where that foot is on the knot line: the secant,
                         // kept in its bracket. Every trial station is solved on the piece
                         // the foot moves into (xb's side of the line), carried back past the
@@ -3143,8 +3181,8 @@ mod tests {
 
     /// The certificate's work budget ([`GN_HALVING_BUDGET`], [`GN_HALVINGS_PER_SPAN`]): the
     /// ball of radius 2 at the root of a cylinder of radius 8 standing on a plane (as in
-    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-3 after halving `h` = 15
-    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 3` beyond the
+    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-4 after halving `h` = 29
+    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 15` beyond the
     /// per-span allowance) it builds the same certificate; with one less the round that would
     /// pass it is refused as not certified ([`BlendFailure::NotCertified`], status `SM_ERR`),
     /// and no fallback may swallow the refusal. On its own thread with a larger stack: the
@@ -3153,14 +3191,14 @@ mod tests {
     fn a_certificate_past_its_work_budget_is_refused_not_certified() {
         std::thread::Builder::new()
             .stack_size(64 << 20)
-            .spawn(|| work_budget_case(1, 1e-3))
+            .spawn(|| work_budget_case(1, 1e-4))
             .unwrap()
             .join()
             .unwrap();
     }
 
     /// A round that halves every first span through two full levels builds on the per-span
-    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], three halvings per first span): the
+    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], fifteen halvings per first span): the
     /// same ball with 15 knots inserted in its centre line (16 first spans, the same geometry)
     /// at 1e-6 halves each first span and then both its halves, 48 halvings, and builds with
     /// the fixed part [`GN_HALVING_BUDGET`] set to 0. That is the budget a round on many first
@@ -3176,7 +3214,7 @@ mod tests {
                 built.unwrap();
                 let first = g.certified_spans - g.halvings;
                 assert_eq!((first, g.halvings), (16, 3 * 16));
-                assert_eq!(GN_HALVINGS_PER_SPAN, 3);
+                assert_eq!(GN_HALVINGS_PER_SPAN, 15);
             })
             .unwrap()
             .join()
@@ -3206,14 +3244,44 @@ mod tests {
             .unwrap();
     }
 
-    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
-    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
-    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    /// The fillet foot stays at z = 2 on the cylinder. Its knot at z = 5 is never crossed.
+    #[test]
+    fn a_fillet_foot_skips_the_turn_test_for_a_knot_line_it_never_crosses() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let tol = 1e-3;
+                let (built, section) =
+                    round_at_cylinder_root(&k, 4, tol, 1.0, GN_HALVING_BUDGET, &[0.0, 0.5, 1.0]);
+                assert!(built.unwrap().procedural_blend().is_some());
+                assert!(section.certified_bound <= 0.1 * tol);
+                assert_eq!(k.work_counters.blend_knot_line_checks(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     fn budget_round(
         knots: usize,
         tol: f64,
         scale: f64,
         budget: usize,
+    ) -> (Result<Surface>, GnSectionFsg) {
+        round_at_cylinder_root(&Kernel::default(), knots, tol, scale, budget, &[0.0, 1.0])
+    }
+
+    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
+    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
+    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    fn round_at_cylinder_root(
+        k: &Kernel,
+        knots: usize,
+        tol: f64,
+        scale: f64,
+        budget: usize,
+        wall_knots: &[f64],
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -3236,17 +3304,20 @@ mod tests {
             })
             .unwrap()
         };
-        let surface = |du: usize, dv: usize, cps: &[Point3], weights: Option<&[f64]>| {
+        let surface = |du: usize, v_knots: &[f64], cps: &[Point3], weights: Option<&[f64]>| {
+            let mut v_multiplicities = vec![1; v_knots.len()];
+            v_multiplicities[0] = 2;
+            *v_multiplicities.last_mut().unwrap() = 2;
             Surface::from(
                 BSplineSurface::create_canonical(&CanonicalSurfaceData {
                     u_degree: du,
-                    v_degree: dv,
+                    v_degree: 1,
                     control_points: cps,
                     form: BSplineSurfaceForm::Unspecified,
                     u_multiplicities: &[du + 1, du + 1],
-                    v_multiplicities: &[dv + 1, dv + 1],
+                    v_multiplicities: &v_multiplicities,
                     u_knots: &[0.0, 1.0],
-                    v_knots: &[0.0, 1.0],
+                    v_knots,
                     knot_type: KnotType::Unspecified,
                     weights,
                     uv_domain: None,
@@ -3259,7 +3330,7 @@ mod tests {
         let w = 20.0 * c;
         let plate = surface(
             1,
-            1,
+            &[0.0, 1.0],
             &[
                 Point3::new(-w, -w, 0.0),
                 Point3::new(-w, w, 0.0),
@@ -3274,13 +3345,12 @@ mod tests {
             .into_iter()
             .zip([1.0, h, 1.0])
         {
-            for z in [0.0, 10.0] {
-                cps.push(Point3::new(c * p.0, c * p.1, c * z));
+            for &v in wall_knots {
+                cps.push(Point3::new(c * p.0, c * p.1, c * (10.0 * v)));
                 ws.push(wi);
             }
         }
-        let cylinder = surface(2, 1, &cps, Some(&ws));
-        let k = Kernel::default();
+        let cylinder = surface(2, wall_knots, &cps, Some(&ws));
         let id = [1.0, 0.0];
         let mut center = quarter(3, rc * c, 2.0 * c, id, id);
         let inner: Vec<f64> = (1..knots).map(|i| i as f64 / knots as f64).collect();
@@ -3301,7 +3371,7 @@ mod tests {
         assert_eq!(g.halving_budget, GN_HALVING_BUDGET);
         g.halving_budget = budget;
         let built = g.build_with_radius(
-            &k,
+            k,
             &center,
             [&mut rail1, &mut rail2],
             tol * c,

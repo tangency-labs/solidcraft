@@ -22,6 +22,7 @@ pub mod line_family;
 
 use crate::math::det;
 use std::f64::consts::{FRAC_PI_2, TAU};
+use std::fmt;
 
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::Ellipse;
@@ -31,6 +32,7 @@ use crate::eval::Frame;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::Bounded;
 use crate::geom::extent1d::Extent1d;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
@@ -465,7 +467,7 @@ impl Seg2 {
             return false;
         };
         let controls = [p0, p1, p2, p3];
-        let mut hull = crate::geom::extent2d::Extent2d::new();
+        let mut hull = Extent2d::new();
         for p in controls {
             hull.add_point(p);
         }
@@ -903,6 +905,31 @@ pub fn conic_factor(w: f64) -> Option<(f64, f64)> {
     (f.is_finite()).then_some((f, gamma(64) * terms))
 }
 
+/// The arc-to-chord region of a rational quadratic arc of weight `w`: its area over the control
+/// triangle's, `f`, and its centroid's share of the median from the chord's midpoint to the apex,
+/// `w^2 (f - 2/3) / ((w^2 - 1) f)` (slices `2 sqrt(c y^2 - 2 y + 1)`, `c = 1 - 1/w^2`).
+pub fn conic_segment(w: f64) -> Option<(f64, f64)> {
+    let (f, _) = conic_factor(w)?;
+    let e = 1.0 - w;
+    let lifted = if e.abs() <= 0.5 {
+        // (f - 2/3) / e = -2/3 + 2 w sum_{k >= 1} 2 (k + 1) (2 e)^(k - 1) B(k + 3, k + 1)
+        let mut beta = 1.0 / 20.0; // k = 1: 3! 1! / 5!
+        let mut power = 1.0;
+        let mut sum = 0.0;
+        for k in 1..60u32 {
+            let kf = f64::from(k);
+            sum += 2.0 * (kf + 1.0) * power * beta;
+            power *= 2.0 * e;
+            beta *= (kf + 3.0) * (kf + 1.0) / ((2.0 * kf + 4.0) * (2.0 * kf + 5.0));
+        }
+        (-2.0 / 3.0 + 2.0 * w * sum) / -(1.0 + w)
+    } else {
+        (f - 2.0 / 3.0) / (w * w - 1.0)
+    };
+    let share = w * w * lifted / f;
+    share.is_finite().then_some((f, share))
+}
+
 /// The Bernstein coefficients of the product of two Bernstein polynomials (Farin §5.2), and a
 /// bound on their rounding.
 pub(crate) fn product(a: &[f64], b: &[f64]) -> Option<(Vec<f64>, f64)> {
@@ -1057,12 +1084,15 @@ impl Loop2 {
     /// Whether each segment ends within `tol` of where the next starts, round the loop.
     #[must_use]
     pub fn is_closed(&self, tol: f64) -> bool {
-        !self.segs.is_empty()
-            && self
-                .segs
-                .iter()
-                .zip(self.segs.iter().cycle().skip(1))
-                .all(|(a, b)| a.end().distance(b.start()) <= tol)
+        !self.segs.is_empty() && self.first_open_join(tol).is_none()
+    }
+
+    /// Index of the first segment whose end does not meet the following segment's start.
+    fn first_open_join(&self, tol: f64) -> Option<usize> {
+        self.segs
+            .iter()
+            .zip(self.segs.iter().cycle().skip(1))
+            .position(|(a, b)| !(a.end().distance(b.start()) <= tol))
     }
 
     /// Whether the loop holds `p` by the even–odd rule, decided exactly with the half-open
@@ -1593,10 +1623,16 @@ pub fn sections_back_to_back(
 
 /// Why a profile is refused ([`check_regions`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProfileRefusal {
-    /// A loop without segments, not closed within its distance, or more segments than
-    /// [`MAX_SEGMENTS`] in all.
-    Budget,
+    /// More than [`MAX_SEGMENTS`] segments. The check stops as soon as the count crosses the limit.
+    SegmentBudget(ProfileSegmentBudget),
+    /// A loop without segments.
+    EmptyLoop(ProfileEmptyLoop),
+    /// A segment ends too far from the start of the next segment, including the join back to the first.
+    OpenLoop(ProfileOpenLoop),
+    /// The loop closure tolerance is negative or not finite after scaling.
+    ClosureTolerance,
     /// A line or arc not finite or of no length, or an arc of no positive radius or one that
     /// does not build at the zone tolerance given (its whole circle within it, its `|sweep|` past
     /// [`largest_arc_sweep`] or at most [`smallest_arc_sweep`], or within 0.01 degrees short of a
@@ -1604,6 +1640,87 @@ pub enum ProfileRefusal {
     LineOrArc,
     /// A free-form segment not finite or of no length, or a conic weight not positive.
     FreeForm,
+}
+
+/// The count that crossed the planar profile segment limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileSegmentBudget {
+    counted: usize,
+}
+
+impl ProfileSegmentBudget {
+    /// Segments counted up to and including the loop that crossed the limit.
+    #[must_use]
+    pub const fn counted(&self) -> usize {
+        self.counted
+    }
+}
+
+/// The location of an empty loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileEmptyLoop {
+    number: usize,
+}
+
+impl ProfileEmptyLoop {
+    /// One-based loop number across the supplied regions, with each outer loop first.
+    #[must_use]
+    pub const fn number(&self) -> usize {
+        self.number
+    }
+}
+
+/// The location of a gap in a loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileOpenLoop {
+    number: usize,
+    after_segment: usize,
+}
+
+impl ProfileOpenLoop {
+    /// One-based loop number across the supplied regions, with each outer loop first.
+    #[must_use]
+    pub const fn number(&self) -> usize {
+        self.number
+    }
+
+    /// One-based number of the segment before the gap.
+    #[must_use]
+    pub const fn after_segment(&self) -> usize {
+        self.after_segment
+    }
+}
+
+impl fmt::Display for ProfileRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SegmentBudget(limit) => {
+                write!(
+                    f,
+                    "at least {} segments, past the limit of {MAX_SEGMENTS}. Simplify the profile.",
+                    limit.counted()
+                )
+            }
+            Self::EmptyLoop(empty) => {
+                write!(f, "loop {} is empty. Remove it or give it a closed boundary.", empty.number())
+            }
+            Self::OpenLoop(open) => {
+                write!(
+                    f,
+                    "loop {} does not close after segment {}. Join the adjacent ends.",
+                    open.number(),
+                    open.after_segment()
+                )
+            }
+            Self::ClosureTolerance => {
+                f.write_str("the loop closure tolerance must be non-negative and stay finite when multiplied by ten")
+            }
+            Self::LineOrArc => {
+                f.write_str("lines and circular arcs must be finite and of some length")
+            }
+            Self::FreeForm => f.write_str("free-form segments must be finite and of some length"),
+        }
+    }
 }
 
 /// The loops of `regions` checked: each closed within ten times `tol`, the segments within
@@ -1616,21 +1733,33 @@ pub enum ProfileRefusal {
 ///
 /// # Errors
 ///
-/// The [`ProfileRefusal`] that applies first. A `zone_tol` that is not finite and positive
+/// The [`ProfileRefusal`] that applies first. The closure distance `10 * tol` must be finite
+/// and non-negative. A `zone_tol` that is not finite and positive
 /// refuses every arc ([`ProfileRefusal::LineOrArc`]).
 pub fn check_regions<'a>(
     regions: impl Iterator<Item = &'a Region2>,
     tol: f64,
     zone_tol: f64,
 ) -> std::result::Result<(), ProfileRefusal> {
+    let closure_tol = tol * 10.0;
+    if !closure_tol.is_finite() || closure_tol < 0.0 {
+        return Err(ProfileRefusal::ClosureTolerance);
+    }
     let zone_ok = zone_tol.is_finite() && zone_tol > 0.0;
     let mut count = 0usize;
     let finite = |p: Point2| finite2(p) && p.x.abs() < 1e9 && p.y.abs() < 1e9;
     let apart = |a: Point2, b: Point2| a.distance(b) > 1e-12;
-    for lp in regions.flat_map(Region2::loops) {
+    for (index, lp) in regions.flat_map(Region2::loops).enumerate() {
         count = count.saturating_add(lp.segs.len());
-        if count > MAX_SEGMENTS || lp.segs.is_empty() {
-            return Err(ProfileRefusal::Budget);
+        if count > MAX_SEGMENTS {
+            return Err(ProfileRefusal::SegmentBudget(ProfileSegmentBudget {
+                counted: count,
+            }));
+        }
+        if lp.segs.is_empty() {
+            return Err(ProfileRefusal::EmptyLoop(ProfileEmptyLoop {
+                number: index + 1,
+            }));
         }
         for s in &lp.segs {
             let ok = match *s {
@@ -1671,8 +1800,11 @@ pub fn check_regions<'a>(
                 });
             }
         }
-        if !lp.is_closed(tol * 10.0) {
-            return Err(ProfileRefusal::Budget);
+        if let Some(join) = lp.first_open_join(closure_tol) {
+            return Err(ProfileRefusal::OpenLoop(ProfileOpenLoop {
+                number: index + 1,
+                after_segment: join + 1,
+            }));
         }
     }
     Ok(())
@@ -1749,6 +1881,44 @@ pub fn to_local(frame: &Frame, q: Point3) -> Point2 {
     let (o, x, y, _) = axes(frame);
     let d = q - o;
     Vec2::new(d.dot(x), d.dot(y))
+}
+
+/// Pad the narrow axis of a backing plane when a transverse outer edge spans
+/// that axis and its endpoint tolerance zones are distinct. The caller keeps
+/// the original bounds as the face's trim domain.
+#[must_use]
+pub fn plane_support_bounds(
+    frame: &Frame,
+    mut bounds: Extent2d,
+    outer: &[Point3],
+    seam_tol: f64,
+    endpoint_zone: f64,
+    coincidence_tol: f64,
+) -> Extent2d {
+    let u_is_narrow = bounds.x_length() < bounds.y_length();
+    let width = bounds.x_length().min(bounds.y_length());
+    if width <= seam_tol
+        && outer
+            .iter()
+            .zip(outer.iter().cycle().skip(1))
+            .any(|(&a, &b)| {
+                let delta = to_local(frame, b) - to_local(frame, a);
+                let (across, along) = if u_is_narrow {
+                    (delta.x.abs(), delta.y.abs())
+                } else {
+                    (delta.y.abs(), delta.x.abs())
+                };
+                across > along && across > 2. * endpoint_zone && width - across <= coincidence_tol
+            })
+    {
+        let margin = if u_is_narrow {
+            Vec2::new(seam_tol, 0.)
+        } else {
+            Vec2::new(0., seam_tol)
+        };
+        bounds.expand_absolute_vec(margin);
+    }
+    bounds
 }
 
 /// `q`'s height above `frame`: `(q - o).n`.
