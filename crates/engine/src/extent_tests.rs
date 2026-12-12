@@ -2862,3 +2862,24 @@ fn extrude_to_the_cut_face_of_a_split_ends_on_it() {
     let expected = PI * 9.0 * 15.0;
     assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
 }
+
+/// The extrude still ends on the cut face when a body made before the split later gets a face
+/// through the same point: a block whose top is raised from z = 4 to z = 5 under the To point.
+/// The build looked the end up again as the nearest face over all bodies, and at a tie the
+/// earlier body won, so the block's top, a face along the extrusion, could become the end.
+#[test]
+fn extrude_to_the_cut_face_of_a_split_keeps_it_when_another_body_reaches_the_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "stop_height", "expression": "4 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [8, 15, 0], "length": 4, "width": 4, "height": "stop_height", "body_name": "Stop"}));
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1", "offset": -5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [17, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "to": [10, 17, 5], "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "parameters.change", json!({"name": "stop_height", "expression": "5 mm"}));
+    let volume = volume_of(&mut s, "Pin");
+    let expected = PI * 9.0 * 15.0;
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}

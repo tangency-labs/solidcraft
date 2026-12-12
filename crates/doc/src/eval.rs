@@ -28109,6 +28109,12 @@ fn object_face(st: &ModelState, name: Option<&str>, p: Vec3, normal: Option<Vec3
         if let Some(piece) = crate::name_lookup::nearest_split_face_piece(st, n, p) {
             return Some(piece);
         }
+        // The cut face both halves of a split keep, named on each at the point and on one plane
+        // (#31138): either half's face is the end. Not the nearest face at the point, which can
+        // be another body's face through the same point, earlier in the body list.
+        if let Some(hit) = crate::name_lookup::coplanar_level_face(st, n, p) {
+            return Some((hit.body, hit.face));
+        }
     }
     face_at(st, p, normal)
 }
