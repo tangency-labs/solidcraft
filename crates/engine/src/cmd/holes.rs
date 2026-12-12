@@ -435,9 +435,18 @@ fn one_hole(
         .into_iter()
         .fold(0.0, f64::max);
     let deviation = host_deviation(b, faces, entry, into, widest);
+    let recorded = thread_from_state(threads, entry, into, hi - lo);
     let (source_feature, thread) = match source_of(doc, b, narrowest, sources) {
-        Some((f, t)) => (Some(f), t.or_else(|| thread_from_state(threads, entry, into, hi - lo))),
-        None => (None, thread_from_state(threads, entry, into, hi - lo)),
+        // A copy a body mirror made keeps the hole's face names, so it traces to the Hole
+        // feature, but its thread turns the other way: the hand is the evaluated thread's.
+        Some((f, Some(mut t))) => {
+            if let Some(r) = recorded {
+                t.hand = r.hand;
+            }
+            (Some(f), Some(t))
+        }
+        Some((f, None)) => (Some(f), recorded),
+        None => (None, recorded),
     };
     let hole = Hole {
         body: b.name.clone(),
