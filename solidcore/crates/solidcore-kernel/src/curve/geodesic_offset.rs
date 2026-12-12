@@ -134,10 +134,7 @@ pub fn geodesic_offset(
     fitted(
         k,
         |count| {
-            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-            let steps = (count - 1) as f64;
-            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-            let params: Vec<f64> = (0..count).map(|i| ivl.evaluate(i as f64 / steps)).collect();
+            let params = station_params(&ivl, count);
             let mut ends = Vec::new();
             let mut tangents = Vec::new();
             for &t in &params {
@@ -170,6 +167,56 @@ pub fn geodesic_offset(
         |t| Ok(shoot.end_at(t)?.0),
         tolerance,
     )
+}
+
+/// The parameters of `count` stations evenly spread over `ivl`, its ends included: where
+/// [`geodesic_offset`] shoots its geodesics.
+#[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
+fn station_params(ivl: &Extent1d, count: usize) -> Vec<f64> {
+    let steps = count.saturating_sub(1) as f64;
+    (0..count).map(|i| ivl.evaluate(i as f64 / steps)).collect()
+}
+
+/// The farthest `offset` (what [`geodesic_offset`] made of `curve` over `interval` with these
+/// arguments) lies from the ends of the geodesics shot at the quarter points of its spans
+/// between stations: a second reading between the stations, either side of the middles
+/// [`GeodesicOffset::worst`] reads, which a bulge of the fit away from the middles passes.
+/// Measured, not proved.
+///
+/// # Errors
+/// As [`geodesic_offset`]'s for one station.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_offset_between(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    offset: &GeodesicOffset,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+) -> Result<f64> {
+    let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
+    let params = station_params(interval, offset.stations);
+    gap_at_quarters(k, &offset.curve, &params, |t| Ok(shoot.end_at(t)?.0))
+}
+
+/// The farthest `fit` lies from `truth` at the quarter points of the spans between `params`.
+fn gap_at_quarters(
+    k: &Kernel,
+    fit: &Curve,
+    params: &[f64],
+    mut truth: impl FnMut(f64) -> Result<Point3>,
+) -> Result<f64> {
+    let mut worst = 0.0_f64;
+    for (a, b) in params.iter().zip(params.iter().skip(1)) {
+        for f in [0.25, 0.75] {
+            let t = a + f * (b - a);
+            worst = worst.max(fit.evaluate_point(k, t)?.distance(truth(t)?));
+        }
+    }
+    Ok(worst)
 }
 
 /// The cubic B-spline through the points `stations(count)` gives at its parameters, measured at
@@ -770,10 +817,15 @@ impl Shoot<'_> {
                 }
             };
             let mut knot = self.first_knot(s, next, (left / hh).min(1.5))?;
-            if out && knot.is_none() {
-                // a side nearer than the knots' margin (a sliver of a long step): the step
-                // still stops there, as only a state on the side moving out ends the geodesic
-                knot = self.side_on_way(s, next);
+            if out {
+                // the side the step runs out across, where it comes before the first knot: one
+                // nearer than the knots' margin (a sliver of a long step) is still cut at, as
+                // only a state on the side moving out ends the geodesic
+                if let Some(side) = self.side_on_way(s, next) {
+                    if knot.is_none_or(|(f, _, _)| side.0 < f) {
+                        knot = Some(side);
+                    }
+                }
             }
             if let Some((f, axis, at)) = knot {
                 // where the step meets the knot: Newton's rule on the parameter along the

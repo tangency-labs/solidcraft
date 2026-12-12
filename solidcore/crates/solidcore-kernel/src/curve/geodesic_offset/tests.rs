@@ -558,6 +558,37 @@ fn a_geodesic_a_sliver_from_the_box_stops_at_its_side() {
     assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-8, "{end:?}");
 }
 
+/// The same sliver below the top, a thousandth of a radian short of the wall's quarter knot
+/// (its rational circle's, at 90 degrees) and leaving at 45 degrees round and up: the first step
+/// (6250 long) meets the knot a millionth of the way along, past the knots' margin, and the top
+/// before it, a quarter of a billionth of the way, inside the margin. The step is cut at the
+/// top, the nearer, and the geodesic stops there, sqrt 2 millionths long (unrolled, a straight
+/// line at 45 degrees); not cut at the knot, past the top, as leaving the surface.
+#[test]
+fn a_side_within_the_margin_comes_before_a_knot_beyond_it() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let phi = std::f64::consts::FRAC_PI_2 - 1e-3;
+    let (c, sn) = (det::cos(phi), det::sin(phi));
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0 * c, 5.0 * sn, 10.0 - 1e-6),
+        Vec3::new(-sn, c, 1.0),
+        100_000.0,
+        1e-7,
+    )
+    .unwrap();
+    let ivl = g.curve.natural_interval();
+    let run = 2f64.sqrt() * 1e-6;
+    assert!((ivl.max() - run).abs() <= 1e-8, "{ivl:?}");
+    let end = g.curve.evaluate_point(&k, ivl.max()).unwrap();
+    let th = phi + 1e-6 / 5.0;
+    let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 10.0);
+    assert!(end.distance(want) <= 1e-8, "{end:?} vs {want:?}");
+}
+
 /// The Runge-Kutta march polls the kernel at every step (its analytic evaluations take none):
 /// the helix 8 long polls at least once per step of its first settled shot (16 steps, doubled
 /// at least once), and a tank of fuel that runs out within the march stops the geodesic as out
@@ -675,4 +706,38 @@ fn a_geodesic_along_a_side_of_the_box_runs_its_length() {
         let want = Vec3::new(5.0 * det::cos(at / 5.0), 5.0 * det::sin(at / 5.0), 0.0);
         assert!(p.distance(want) <= 1e-6, "{at}: {p:?} vs {want:?}");
     }
+}
+
+/// A fit that agrees with the truth at its stations and its spans' middles and bulges between:
+/// the line from (0, 0, 0) to (1, 0, 0) against the truth `(t, 0.01 sin 4 pi t, 0)` (zero at
+/// every quarter of [0, 1]), stations at 0, 1/2 and 1. The middles (1/4, 3/4) read no gap; the
+/// spans' quarter points (1/8, 3/8, 5/8, 7/8) read the bulge, 0.01.
+#[test]
+fn the_quarter_points_read_a_bulge_the_middles_miss() {
+    let k = Kernel::default();
+    let line = Curve::from(
+        crate::primitive::api_curves::create_line_segment(Point3::ZERO, Point3::new(1.0, 0.0, 0.0))
+            .unwrap(),
+    );
+    let ivl = line.natural_interval();
+    let at = |t: f64| (t - ivl.min()) / (ivl.max() - ivl.min());
+    let truth = |t: f64| -> Result<Point3> {
+        let p = line.evaluate_point(&k, t)?;
+        Ok(p + Vec3::new(
+            0.0,
+            0.01 * det::sin(4.0 * std::f64::consts::PI * at(t)),
+            0.0,
+        ))
+    };
+    let params = station_params(&ivl, 3);
+    for (a, b) in params.iter().zip(params.iter().skip(1)) {
+        let mid = 0.5 * (a + b);
+        let gap = line
+            .evaluate_point(&k, mid)
+            .unwrap()
+            .distance(truth(mid).unwrap());
+        assert!(gap <= 1e-12, "{gap}");
+    }
+    let gap = gap_at_quarters(&k, &line, &params, truth).unwrap();
+    assert!((gap - 0.01).abs() <= 1e-12, "{gap}");
 }
