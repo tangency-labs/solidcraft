@@ -82,7 +82,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{sweep::SweepFailure, Result, SolidError};
 use crate::math::{Point2, Vec2, Vec3, EFF_ZERO_SQRT};
-use crate::prism::profile::{casteljau, Seg2, H2};
+use crate::prism::profile::{casteljau, conic_segment, cross2, Seg2, H2};
 
 mod folds;
 pub mod handles;
@@ -575,21 +575,92 @@ fn split_at(s: &Seg2, t: f64) -> Option<(Seg2, Seg2)> {
     }
 }
 
+/// How many times its own length a loop must lie from the plane's origin before its area and
+/// centre are summed about its first point rather than the origin.
+const FAR_LOOP: f64 = 100.0;
+
+/// A segment's length, or no less than it (a Bézier's control polygon).
+fn reach(s: &Seg2) -> f64 {
+    match *s {
+        Seg2::Line { a, b } => dist(a, b),
+        Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
+        Seg2::Cubic { p0, p1, p2, p3 } => dist(p0, p1) + dist(p1, p2) + dist(p2, p3),
+        Seg2::Conic { a, apex, b, .. } => dist(a, apex) + dist(apex, b),
+        Seg2::Bezier { n, p } => p
+            .windows(2)
+            .take(usize::from(n))
+            .map(|w| match *w {
+                [a, b] => dist(a, b),
+                _ => 0.0,
+            })
+            .sum(),
+    }
+}
+
+/// The loop, and the point it was moved by so that sums about the origin keep their precision.
+/// About the plane's origin, a loop far from it for its size has terms of the distance squared
+/// (and cubed), whose rounding swamps its area and centre: that loop is moved so that its first
+/// point is the origin. A nearer loop stays where it is, and the point is zero: its sums, and
+/// the ties they decide between equally good pairings, are the ones saved designs were built by.
+fn about_start(segs: &[Seg2]) -> (Vec<Seg2>, Vec2) {
+    let mut moved = segs.to_vec();
+    let Some(o) = segs.first().map(Seg2::start) else {
+        return (moved, Vec2::ZERO);
+    };
+    let length: f64 = segs.iter().map(reach).sum();
+    if dist(o, Vec2::ZERO) <= FAR_LOOP * length {
+        return (moved, Vec2::ZERO);
+    }
+    for s in &mut moved {
+        s.translate(o * -1.0);
+    }
+    (moved, o)
+}
+
 /// A loop's signed area (counter-clockwise positive).
 pub(super) fn signed_area(segs: &[Seg2]) -> f64 {
-    segs.iter()
+    about_start(segs)
+        .0
+        .iter()
         .map(|s| s.area_term().map_or(f64::NAN, |(a, _)| a))
         .sum()
 }
 
+/// A conic's first moments in closed form (its chord's plus its region's), or `None` when the
+/// segment is not a conic or its weight is out of range for the closed form (then the caller
+/// integrates numerically; the area is undefined there too, so the centre is the vertex mean).
+fn conic_moments(s: &Seg2, chord: &impl Fn(Point2, Point2) -> (f64, f64)) -> Option<(f64, f64)> {
+    let Seg2::Conic { a, apex, b, w } = *s else {
+        return None;
+    };
+    let (f, share) = conic_segment(w)?;
+    let (x, y) = chord(a, b);
+    let mid = (a + b) * 0.5;
+    let c = mid + (apex - mid) * share;
+    let region = cross2(apex - a, b - a) * 0.5 * f;
+    Some((x + region * c.x, y + region * c.y))
+}
+
 /// A loop's centroid by area; with no area, the mean of its vertices.
 pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
+    let (local, o) = about_start(segs);
     let area = signed_area(segs);
     let (mut sx, mut sy) = (0.0, 0.0);
-    for s in segs {
+    let chord = |a: Point2, b: Point2| {
+        (
+            (b.y - a.y) / 6.0 * (a.x * a.x + a.x * b.x + b.x * b.x),
+            -(b.x - a.x) / 6.0 * (a.y * a.y + a.y * b.y + b.y * b.y),
+        )
+    };
+    for s in &local {
         if let Seg2::Line { a, b } = *s {
-            sx += (b.y - a.y) / 6.0 * (a.x * a.x + a.x * b.x + b.x * b.x);
-            sy -= (b.x - a.x) / 6.0 * (a.y * a.y + a.y * b.y + b.y * b.y);
+            let (x, y) = chord(a, b);
+            sx += x;
+            sy += y;
+        } else if let Some((x, y)) = conic_moments(s, &chord) {
+            // Exact: a high weight crowds the arc into a sliver of its parameter range.
+            sx += x;
+            sy += y;
         } else {
             sx += integrate(|t| {
                 let (p, d) = (s.point_at(t), derivative(s, t));
@@ -603,11 +674,11 @@ pub(super) fn centroid(segs: &[Seg2]) -> Point2 {
     }
     let c = Vec2::new(sx * (1.0 / area), sy * (1.0 / area));
     if area.abs() > 0.0 && finite(c) {
-        return c;
+        return o + c;
     }
-    let n = segs.len().max(1) as f64;
-    let sum = segs.iter().fold(Vec2::ZERO, |acc, s| acc + s.start());
-    sum * (1.0 / n)
+    let n = local.len().max(1) as f64;
+    let sum = local.iter().fold(Vec2::ZERO, |acc, s| acc + s.start());
+    o + sum * (1.0 / n)
 }
 
 /// Whether the loop is one full circle: arcs of one centre and radius, each starting where the
@@ -4872,6 +4943,77 @@ mod tests {
         }
     }
 
+    /// #22856: a conic over a 20 x 10 rectangle; centres from a dense polygon and Archimedes.
+    #[test]
+    fn a_high_weight_conic_keeps_its_area_centre() {
+        for (w, y) in [
+            (999.0, 0.833_273_297_235),
+            (1.5, -0.785_126_169_625),
+            (1.0, -1.4),
+        ] {
+            let segs = [
+                Seg2::Conic {
+                    a: p(0.0, 0.0),
+                    apex: p(10.0, 20.0),
+                    b: p(20.0, 0.0),
+                    w,
+                },
+                line((20.0, 0.0), (20.0, -10.0)),
+                line((20.0, -10.0), (0.0, -10.0)),
+                line((0.0, -10.0), (0.0, 0.0)),
+            ];
+            let c = centroid(&segs);
+            assert!(
+                (c.x - 10.0).abs() < 1e-9 && (c.y - y).abs() < 1e-9,
+                "w = {w}: centre {c:?}, expected (10, {y})"
+            );
+        }
+    }
+
+    /// The 20 x 10 rectangle capped by a conic of weight `w`, shifted by `by`.
+    fn conic_capped_rectangle(w: f64, by: (f64, f64)) -> [Seg2; 4] {
+        let q = |x: f64, y: f64| p(x + by.0, y + by.1);
+        [
+            Seg2::Conic {
+                a: q(0.0, 0.0),
+                apex: q(10.0, 20.0),
+                b: q(20.0, 0.0),
+                w,
+            },
+            line((20.0 + by.0, by.1), (20.0 + by.0, -10.0 + by.1)),
+            line((20.0 + by.0, -10.0 + by.1), (by.0, -10.0 + by.1)),
+            line((by.0, -10.0 + by.1), (by.0, by.1)),
+        ]
+    }
+
+    /// A weight outside the closed form's window (1e-9 < w < 1e9) has no area, so the centre is
+    /// the mean of the loop's vertices, and the closed-form moments are `None` there.
+    #[test]
+    fn an_out_of_window_conic_weight_has_no_area_so_the_centre_is_the_vertex_mean() {
+        let chord = |_: Point2, _: Point2| (0.0, 0.0);
+        let huge = conic_capped_rectangle(1e200, (0.0, 0.0));
+        assert!(conic_moments(&huge[0], &chord).is_none());
+        let inside = conic_capped_rectangle(999.0, (0.0, 0.0));
+        assert!(conic_moments(&inside[0], &chord).is_some());
+        let c = centroid(&huge);
+        assert!(
+            (c.x - 10.0).abs() < 1e-9 && (c.y + 5.0).abs() < 1e-9,
+            "centre {c:?}, expected the vertex mean (10, -5)"
+        );
+    }
+
+    /// A conic loop far from the origin: the centre is the unshifted centre plus the shift, to
+    /// within 1e-6 (the shift's own rounding, about 1e6 * 2e-16 per operation, with margin).
+    #[test]
+    fn a_conic_loop_far_from_the_origin_keeps_its_area_centre() {
+        let shift = 1e6;
+        let c = centroid(&conic_capped_rectangle(999.0, (shift, shift)));
+        assert!(
+            (c.x - (shift + 10.0)).abs() < 1e-6 && (c.y - (shift + 0.833_273_297_235)).abs() < 1e-6,
+            "centre {c:?}"
+        );
+    }
+
     /// A rectangle lofted to the same rectangle with its corners rounded (radius 4), both orders:
     /// each corner runs to a point near the middle of its rounded corner, and the rounded
     /// corners' ends split the rectangle's sides next to the corners (12 vertices each).
@@ -4951,6 +5093,53 @@ mod tests {
             );
         }
         assert!(m[1].from.iter().all(|f| f == &[0]));
+    }
+
+    /// A small triangle lofted to a circle far from its sketch's origin matches as it does at the
+    /// origin. The loop's area and centre were summed about the origin, whose terms are the
+    /// distance squared (and cubed): their rounding moved the centre the circle's breaks are
+    /// read from, so the breaks turned (by a third of a turn at 100 m), and at 10 km the match
+    /// was refused.
+    #[test]
+    fn a_small_section_far_from_the_origin_matches_as_at_the_origin() {
+        let tri = |o: Vec2| {
+            let at = |x: f64, y: f64| (o.x + x, o.y + y);
+            poly(&[at(-0.2, -0.06), at(0.24, -0.1), at(0.02, 0.2)])
+        };
+        let circle = |o: Vec2| {
+            vec![Seg2::Arc {
+                center: o,
+                radius: 0.15,
+                start: 0.3,
+                sweep: 2.0 * PI,
+            }]
+        };
+        let run = |o: Vec2| {
+            match_loft_sections(&[at(0.0, tri(o)), at(1.0, circle(o))], 100).map(|m| {
+                m.iter()
+                    .map(|s| starts(s).iter().map(|q| *q - o).collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let near = run(Vec2::ZERO).unwrap();
+        for far in [1e3, 1e5, 1e6, 1e7] {
+            let got = run(p(far, -0.7 * far));
+            let Ok(got) = got else {
+                panic!("{far} mm away: refused {got:?}");
+            };
+            assert_eq!(
+                got.iter().map(Vec::len).collect::<Vec<_>>(),
+                near.iter().map(Vec::len).collect::<Vec<_>>(),
+                "{far} mm away"
+            );
+            let drift = near
+                .iter()
+                .flatten()
+                .zip(got.iter().flatten())
+                .map(|(a, b)| dist(*a, *b))
+                .fold(0.0, f64::max);
+            assert!(drift < 1e-6, "{far} mm away: a vertex moved by {drift}");
+        }
     }
 
     /// A segment of no length (a corner drawn twice) has no vertex of its own: the loft pairs the

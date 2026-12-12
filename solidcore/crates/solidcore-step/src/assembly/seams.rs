@@ -396,6 +396,11 @@ fn restarted(surface: &BSurface, s: f64, period: f64, require_exact: bool) -> Op
             return None;
         }
         pts.extend(b.get(1..)?.iter().copied());
+        // Translation by a period can round distinct knots to the same value: for
+        // example (pi + one ULP) + 2*pi == pi + 2*pi. Remove the resulting
+        // zero-support basis functions and their controls before storing the patch.
+        // This changes no point of the translated spline, including its weights.
+        solidcore_ops::pcurve::drop_unsupported_knots(p, &mut k, &mut pts);
         if k.len() != pts.len() + p + 1 || knots.as_ref().is_some_and(|x| *x != k) {
             return None;
         }
