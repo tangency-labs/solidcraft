@@ -670,6 +670,10 @@ struct Acts {
 pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     app.parts_library.shown = Some(ui.max_rect());
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::workshop::browser::panel(app, ui) {
+        return;
+    }
     let mut acts = Acts::default();
     let top = ui.cursor().top();
     let t = Tokens::get();
@@ -1159,6 +1163,13 @@ pub(crate) fn takes_esc(ctx: &egui::Context) -> bool {
 /// `subfolder` of it, or `insert` a listed part (`at` mm, default the origin). Returns the card's
 /// state and what the shown folder lists.
 pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    match p.get("index_fixture") {
+        Some(serde_json::Value::Bool(true)) => crate::workshop::browser::fixture(app)?,
+        Some(serde_json::Value::Object(o)) => crate::workshop::browser::fixture_items(app, o.get("items").unwrap_or(&serde_json::Value::Null))?,
+        _ => {}
+    }
+
     if let Some(folder) = p.get("folder").and_then(serde_json::Value::as_str) {
         if !Path::new(folder).is_dir() {
             return Err(format!("{folder} is not a folder"));
