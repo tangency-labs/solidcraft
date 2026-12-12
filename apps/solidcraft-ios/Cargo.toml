@@ -1,0 +1,22 @@
+[package]
+name = "solidcraft-ios"
+description = "SPIKE: SolidCraft on iPadOS (eframe native on UIKit, wgpu Metal). Throwaway, branch spike/ipad-native."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "solidcraft-ios"
+path = "src/main.rs"
+
+[dependencies]
+solidcraft-engine = { workspace = true, features = ["solidcore"] }
+solidcraft-engine-app = { workspace = true, features = ["solidcore"] }
+solidcraft-ui-egui = { workspace = true, features = ["solidcore"] }
+solidcraft-viewport-gpu = { workspace = true }
+solidcraft-look = { workspace = true }
+eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
+egui = { workspace = true }
+log = { workspace = true }
+winit = { version = "0.30", default-features = false }
