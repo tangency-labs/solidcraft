@@ -2418,7 +2418,14 @@ fn is_topological_with(
                 .and_then(|r| r.surface.as_ref())
                 .is_some_and(|s| s.step_uv_domain().u_interval().length() >= 360.0 - EFF_ZERO_SQRT)
         });
+        // Not upstream (#14423): across sweeps only between two parts of a turn. A face that is
+        // already a whole turn is covered, or covers, within its own sweep as upstream: across
+        // sweeps the drops of its boundary, which runs all the way round, can take the merged
+        // sweep past one turn.
+        let across = k.caches.cover_across_sweeps.get() && !whole_before.contains(&true);
+        let sweeps = k.caches.cover_across_sweeps.replace(across);
         let covered = cover_other_coincident_face(k, b, face1, face2_, approx_tol, false);
+        k.caches.cover_across_sweeps.set(sweeps);
         k.caches.refit_raising_trims.set(refit);
         let (dist, keep, merged) = match covered {
             Ok(r) => r,
@@ -2437,7 +2444,7 @@ fn is_topological_with(
         } else {
             whole_before[1]
         };
-        if !was_whole && k.caches.cover_across_sweeps.get() {
+        if !was_whole && across {
             whole_turn_seam(k, b, e, [face1, face2_], kept)?;
         }
         out.merged_face_domain = Some(merged);
@@ -2515,7 +2522,11 @@ fn whole_turn_seam(
     if on_seam(a) {
         return Ok(());
     }
-    let window = Extent2d::from_bounds(a, step.min().y, a + 360.0, step.max().y);
+    // Not upstream (#14423): the turn that ends at the edge's angle taken in [0, 360), so the
+    // sweep stays within the +-360 degrees a cone's analytic domain allows; the turn starting
+    // there runs past 360 wherever the edge lies past the angle 0.
+    let end = a.rem_euclid(360.0);
+    let window = Extent2d::from_bounds(end - 360.0, step.min().y, end, step.max().y);
     b.face_mut(kept)?
         .surface
         .as_mut()
