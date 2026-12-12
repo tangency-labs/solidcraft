@@ -8,7 +8,8 @@
 //! and in the same order, so its results are bit-identical; solidcore's tests pin that.
 //!
 //! It also thins a triangle mesh for drawing ([`simplify`], display levels of detail), which an
-//! application with no kernel needs as much as one with a kernel.
+//! application with no kernel needs as much as one with a kernel, and thins one along its face
+//! outlines without moving a face off its place ([`feature_simplify`]).
 #![forbid(unsafe_code)]
 
 pub mod aabb2;
@@ -23,6 +24,7 @@ pub mod det;
 pub mod drawing_break;
 pub mod eigen;
 pub mod exact;
+pub mod feature_simplify;
 pub mod forms;
 pub mod frame;
 pub mod hash;
