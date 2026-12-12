@@ -267,23 +267,29 @@ fn inset_passes(
 }
 
 /// The opening's plane where the inset by `wall` of an edge of `b` passes it (module
-/// docs, "How it is decided"); `None` where none is proved to.
-fn passes_opening(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Option<Plane>> {
+/// docs, "How it is decided"); `None` where none is proved to. The edges are read on a
+/// measurement copy, made once the body is known to reach past the plane: reading an
+/// edge's sector and a vertex's normal may build UV points, which the ordinary offset
+/// must not inherit where the construction declines.
+fn passes_opening(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Option<Plane>> {
     let Some(p) = opening_plane(k, b, open)? else {
         return Ok(None);
     };
     if !reaches_past(k, b, open, p)? {
         return Ok(None);
     }
-    for e in bp1::edges(b, None)? {
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    for e in bp1::edges(&probe, None)? {
         k.check_cancelled(OP)?;
-        let &[a, c] = edge::faces(b, e, None)?.as_slice() else {
+        let &[a, c] = edge::faces(&probe, e, None)?.as_slice() else {
             continue;
         };
         if open.contains(&a) || open.contains(&c) {
             continue;
         }
-        if inset_passes(k, b, e, [a, c], p, wall)? || inset_passes(k, b, e, [c, a], p, wall)? {
+        if inset_passes(k, &mut probe, e, [a, c], p, wall)?
+            || inset_passes(k, &mut probe, e, [c, a], p, wall)?
+        {
             return Ok(Some(p));
         }
     }
@@ -367,11 +373,8 @@ pub(super) fn cavity(
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Option<Brep>> {
     let wall = -options.offset.distance;
-    // decided on a measurement copy: reading an edge's sector and a vertex's normal may
-    // build UV points, which the ordinary offset must not inherit where this declines;
-    // and a query the decision cannot answer declines it, as a refused step below does
-    let mut probe = source.clone_standing_for_self_keeping_definitions()?;
-    let decided = match passes_opening(k, &mut probe, open, wall) {
+    // a query the decision cannot answer declines it, as a refused step below does
+    let decided = match passes_opening(k, source, open, wall) {
         Ok(decided) => decided,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => None,
@@ -410,7 +413,8 @@ pub(super) fn cavity(
             Some(first) => {
                 let Some(both) = declined(as_it_came(k, |k| {
                     privately(k, |k| boolean_union(k, first, made))
-                }))? else {
+                }))?
+                else {
                     return Ok(None);
                 };
                 Some(both)
