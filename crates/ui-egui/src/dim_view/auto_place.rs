@@ -18,7 +18,6 @@
 use cad_geom::label_place;
 use cad_values::Vec2;
 use egui::{Pos2, Rect};
-use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{DimFrame, DimLayout, default_text_offset, dim_layout_reaching};
 
 /// What the spot must keep clear of, as drawn this frame (screen points).

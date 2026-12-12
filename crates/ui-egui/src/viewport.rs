@@ -5651,6 +5651,10 @@ fn remembered_primary_press(ui: &egui::Ui, canvas: egui::Id, on_canvas: bool, na
     }
     let key = (ui.ctx().viewport_id(), canvas);
     let (down, released, origin) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.press_origin()));
+    // A Primary press this frame begins a new press, even at the old one's origin (a Space pan
+    // that came back to it): it starts with its own eligibility (#29994 review).
+    let pressed_now =
+        ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. })));
     PRESS.with(|presses| {
         let mut presses = presses.borrow_mut();
         let mine = presses.iter().position(|press| press.key == key);
@@ -5660,7 +5664,7 @@ fn remembered_primary_press(ui: &egui::Ui, canvas: egui::Id, on_canvas: bool, na
                 match mine.and_then(|i| presses.get_mut(i)) {
                     // the press already remembered keeps the canvas it began on, and stays
                     // the view's once it drove it
-                    Some(press) if press.origin == o => press.navigated |= navigating,
+                    Some(press) if press.origin == o && !pressed_now => press.navigated |= navigating,
                     Some(press) => *press = fresh,
                     None => presses.push(fresh),
                 }
@@ -5671,6 +5675,19 @@ fn remembered_primary_press(ui: &egui::Ui, canvas: egui::Id, on_canvas: bool, na
         }
         presses.iter().find(|press| press.key == key).and_then(|press| (press.on_canvas && !press.navigated).then_some(press.origin))
     })
+}
+
+/// Whether this frame's last Primary release ends the press remembered now: no Primary press
+/// follows it in the frame. A release batched before a fresh press ended the press before, and
+/// must not move a value under the new one (#29994 review).
+fn primary_release_ends_press(ui: &egui::Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, .. } => Some(!*pressed),
+            _ => None,
+        })
+    })
+    .unwrap_or(false)
 }
 
 /// Where Primary was last released this frame, from its release event: egui's pointer position
@@ -12010,6 +12027,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !held
         && crate::dim_view::dragged().is_none()
         && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id())
+        && primary_release_ends_press(ui)
         && let (Some(a), Some(r)) = (held_from, released_at)
         && solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
             .is_ok_and(|d| d.value > f64::from(click_reach))
@@ -12890,7 +12908,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && moved_from_press
         && crate::dim_view::dragged().is_none()
         && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id())
-        && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        // only a press that never drove the view, kept across its frames: a Space pan whose
+        // Space is let go while Primary is still held is no value drag (#29994 review)
+        && let Some(a) = held_from
         && let Some(q) = active_sketch_point(app, &proj, a)
     {
         let on_geometry =

@@ -3168,7 +3168,10 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
     // Where each glyph goes: beside its entity (to its left, away from the line), every entity
     // of a two-entity constraint getting one; glyphs that would overlap step along. A glyph
     // that would sit on a dimension's value goes to the other side of its line.
-    let dim_texts: Vec<egui::Rect> = crate::dim_view::text_rects().into_iter().map(|(_, r)| r.expand(2.0)).collect();
+    // The value being placed too: drawn this frame before the glyphs, where automatic placement
+    // put it against last frame's glyphs, so no glyph steps onto it (#29994 review).
+    let dim_texts: Vec<egui::Rect> =
+        crate::dim_view::text_rects().into_iter().map(|(_, r)| r).chain(crate::dim_view::draft_text()).map(|r| r.expand(2.0)).collect();
     let on_dim = |p: Pos2| {
         let r = egui::Rect::from_center_size(p, egui::vec2(glyph, glyph));
         dim_texts.iter().any(|d| d.intersects(r))
