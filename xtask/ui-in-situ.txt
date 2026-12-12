@@ -177,7 +177,6 @@ crates/ui-egui/src/toolbar.rs::file_menu
 crates/ui-egui/src/toolbar.rs::menu_drop
 crates/ui-egui/src/toolbar.rs::quick_access_bar
 crates/ui-egui/src/toolbar.rs::ribbon_tabs
-crates/ui-egui/src/toolbar.rs::selection_filter_items
 crates/ui-egui/src/toolbar_custom.rs::confirm_reset_all
 crates/ui-egui/src/toolbar_custom.rs::window
 crates/ui-egui/src/update.rs::show

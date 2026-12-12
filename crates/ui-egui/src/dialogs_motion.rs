@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
 use solidcraft_engine::{AutomaticExplode, Session};
-use solidcraft_panel_layout::form::CardDelete;
+use solidcraft_ui_intent::form::CardDelete;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
@@ -1311,7 +1311,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                 && host.expanded("contact_collisions", "Collisions", true)
             {
                 let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-                use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
+                use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
                 let body = if let Some(e) = c.get("error").and_then(Value::as_str) {
                     Field::error_status("error", solidcraft_ui_text::tr_label(e))
                 } else if hits.is_empty() {
@@ -1424,7 +1424,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         }
     }
     // Playback: to start, step back, play/stop, step on, to end; loop and speed.
-    use solidcraft_panel_layout::form::Transport;
+    use solidcraft_ui_intent::form::Transport;
     let mut action = None;
     let speeds = SPEEDS.map(|(_, label)| label);
     host.show([Field::section(

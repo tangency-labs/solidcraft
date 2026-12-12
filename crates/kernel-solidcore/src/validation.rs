@@ -354,7 +354,7 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
         if line.ends_with("failed tests:") || line.ends_with("failed test:") {
             continue;
         }
-        let end = [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().unwrap_or(line.len());
+        let end = [line.find(" ("), line.find(" [owner"), line.find(" [edge")].into_iter().flatten().min().unwrap_or(line.len());
         let name = line.get(..end)?.trim_end();
         name.contains("::Test #").then_some(())?;
         names.push(name);
@@ -861,8 +861,14 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
     // "AssertValid skipped" says why the second half of the check did not run: not a test failed.
     for line in check.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")) {
         // The test's name ends where its values or its owner start.
-        let name = [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().map_or(line, |end| line.get(..end).unwrap_or(line)).trim_end();
-        let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.strip_suffix(']')).map(str::trim).filter(|o| !o.is_empty());
+        let name = [line.find(" ("), line.find(" [owner"), line.find(" [edge")]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(line, |end| line.get(..end).unwrap_or(line))
+            .trim_end();
+        let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.split_once(']')).map(|(owner, _)| owner.trim()).filter(|o| !o.is_empty());
+        let edge = line.rsplit_once("[edge ").and_then(|(_, rest)| rest.split_once(']')).and_then(|(n, _)| n.trim().parse::<u32>().ok());
         let i = match tests.iter().position(|t| t.name == name) {
             Some(i) => i,
             None => {
@@ -870,7 +876,7 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
                     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
                     digits.parse().ok()
                 });
-                tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), times: 0 });
+                tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), edges: Vec::new(), times: 0 });
                 tests.len() - 1
             }
         };
@@ -878,6 +884,9 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
             t.times += 1;
             if let Some(owner) = owner.filter(|o| !t.owners.iter().any(|known| known == o)) {
                 t.owners.push(owner.to_string());
+            }
+            if let Some(edge) = edge.filter(|e| !t.edges.contains(e)) {
+                t.edges.push(edge);
             }
         }
     }
@@ -998,7 +1007,7 @@ mod tests {
                 t.number.map(|n| n.to_string()),
                 t.name.split_once("Test #").map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect())
             );
-            assert!(t.owners.iter().all(|o| lines.iter().any(|l| l.starts_with(&t.name) && l.ends_with(&format!("[owner {o}]")))), "{t:?}");
+            assert!(t.owners.iter().all(|o| lines.iter().any(|l| l.starts_with(&t.name) && l.contains(&format!("[owner {o}]")))), "{t:?}");
         }
         assert!(failure.to_string().starts_with(&format!("{} failed test", report.failures)), "{failure}");
         assert_eq!(failing_check(&good).unwrap(), None, "the box passes");
@@ -1046,6 +1055,33 @@ mod tests {
             !inherited(&detail(spline), &[Ok(report(spline)), Err(solidcraft_smlib::Error::Argument)]),
             "an operand whose check could not run refuses, whatever the other one fails"
         );
+    }
+
+    /// A check line that carries only an edge tag (no values, no owner) still gives the plain test name.
+    #[test]
+    fn a_line_tagged_with_an_edge_gives_the_plain_test_name() {
+        let names = test_names("1 failed test:\nSmEdge::Test #61 Valid: Bad Edge [edge 7]").expect("a test line");
+        assert_eq!(names, ["SmEdge::Test #61 Valid: Bad Edge"]);
+    }
+
+    #[test]
+    fn a_failed_test_on_an_edge_keeps_its_owner_and_counts_with_the_others() {
+        let line = |edge: u32| {
+            format!(
+                "SmEdge::Test #61 Valid: Bad Edge fails pE->ValidateGeometry(FALSE) check [owner SmEdge] [edge {edge}]
+"
+            )
+        };
+        let check = solidcraft_smlib::CheckReport { failures: 2, text: line(4) + &line(17) };
+        let failure = check_failure_of(&check).unwrap();
+        assert_eq!(failure.tests.len(), 1, "{failure:?}");
+        let test = &failure.tests[0];
+        assert_eq!((test.number, test.times, test.owners.as_slice()), (Some(61), 2, &["SmEdge".to_string()][..]));
+        assert_eq!(test.name, "SmEdge::Test #61 Valid: Bad Edge fails pE->ValidateGeometry(FALSE) check");
+        assert_eq!(test.edges, [4, 17]);
+        assert!(failure.to_string().ends_with("(×2) on edges 4, 17"), "{failure}");
+        let many = solidcraft_smlib::CheckReport { failures: 10, text: (0..10).map(line).collect() };
+        assert!(check_failure_of(&many).unwrap().to_string().ends_with("(×10) on edges 0, 1, 2, 3, 4, 5, 6, 7 and 2 more"));
     }
 
     #[test]
@@ -1540,7 +1576,10 @@ mod tests {
         let again = crate::repair(&part.clone(), &opts).expect_err("refused again");
         assert_eq!(again, first);
         // A check given that is not the part's own is not the record's verdict.
-        let other = CheckFailure { failures: 1, tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), times: 1 }] };
+        let other = CheckFailure {
+            failures: 1,
+            tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }],
+        };
         let fresh = box_with_a_slow_edge();
         let _ = crate::tolerance_heal::heal_given_check(&fresh, Some(&other));
         assert_eq!(tried(&fresh).tolerance.map(|h| h.on), Some(Some(other.clone())), "kept with the check it decided on");

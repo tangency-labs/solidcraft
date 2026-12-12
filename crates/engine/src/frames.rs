@@ -34,9 +34,12 @@ enum K {
     /// under it, where it is shown, then from that body's component into the active one as the
     /// design places them, so a placement not captured yet or a pose counts once.
     SheetPoints,
-    /// A direction the feature reads in its own component's frame and turns into the frame of
-    /// the body it works on itself: turned with the active component's frame, not with the
-    /// command's first pick as `Dir`. Split Face's sweep along 3D curves.
+    /// Split Face's tool face, `{body, point}`: the point read in the frame of the faces the
+    /// command splits, the body by its own name (`Mapper::tool_face`).
+    ToolFace,
+    /// A direction turned with the active component's frame, not with the command's first pick
+    /// as `Dir`: Split Face's sweep, which its 3D-curve branch takes from the feature's component
+    /// into the frame of the body it splits itself.
     ActiveDir,
     /// A direction: turned with the command's frame.
     Dir,
@@ -152,10 +155,13 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
         "solid.scale" => &[("origin", Moved), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
-        // Split Face finds its faces and its tool face where they are shown, and its plane in the
-        // frame of the faces picked. The sketch it may split with is read in the sketch's own
+        // Split Face finds its faces where they are shown, and its plane in the frame of the faces
+        // picked. Its tool face's point goes into that frame too: the split cuts with the tool's
+        // surface as the tool body has it, so a tool face is found only on a body placed with the
+        // faces (a tool on a part placed apart is refused, as it was, rather than cutting where
+        // that part was made). The sketch it may split with is read in the sketch's own
         // component.
-        "solid.split_face" => &[("faces", Picks), ("plane", Plane), ("tool", Picks), ("direction", ActiveDir), ("body", Body)],
+        "solid.split_face" => &[("faces", Picks), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)],
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
@@ -627,6 +633,29 @@ impl Mapper<'_> {
             }
             _ => None,
         }
+    }
+
+    /// [`K::ToolFace`]: `{body, point}`, the point into the frame of the faces the command splits
+    /// (their first pick's, else the body it names), the body by its own name. With neither (faces
+    /// given by name alone) the point stays as given, so a tool moved from where it was made is
+    /// not found there, as before picks were mapped.
+    fn tool_face(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        let o = v.as_object()?;
+        let tool = o.get("body").and_then(Value::as_str);
+        let mut out = o.clone();
+        if let (Some(at), Some(frame)) = (o.get("point").and_then(crate::params::vec3), self.limit_frame(body)) {
+            if !is_identity(&frame) && mat_inverse(&frame).is_none() {
+                refuse("a component placement cannot be inverted, so the tool point cannot be mapped into its frame");
+                return None;
+            }
+            if let Some(mapped) = self.local_point(&frame, at) {
+                out.insert("point".into(), mapped);
+            }
+        }
+        if let Some(own) = tool.and_then(|b| self.own_name(b)) {
+            out.insert("body".into(), Value::String(own));
+        }
+        Some(Value::Object(out))
     }
 
     /// The frame a limit point or plane goes into: that of the command's first pick, else of the
@@ -1254,7 +1283,7 @@ fn wrapped<'a>(value: &'a Value, depth: usize, out: &mut Vec<KeptPick<'a>>) {
 /// - every wrapped reference of a command that makes construction geometry, sketches, solids or
 ///   surfaces ([`KEEPING`]): construction references, model axes, reference edges.
 ///
-/// Not the picks the table sends into the frame of the body picked (`Pick`, `Picks`, `Plane`):
+/// Not the picks the table sends into the frame of the body picked (`Pick`, `Picks`, `ToolFace`, `Plane`):
 /// those go through the placement shown and are found on the body itself, wherever it stands.
 /// Nor the face a sketch or a canvas goes on (`HerePlane`), which is captured exactly and
 /// refuses for itself (`cmd::sketch::face::capture`).
@@ -1265,7 +1294,7 @@ fn kept_picks<'a>(id: &str, params: &'a Value, out: &mut Vec<KeptPick<'a>>) {
     let body = given.get("body").and_then(Value::as_str);
     for (key, value) in given {
         match keys.iter().find(|(k, _)| *k == key.as_str()).map(|(_, kind)| *kind) {
-            Some(Pick | Picks | Plane | Body | HerePlane) => {}
+            Some(Pick | Picks | ToolFace | Plane | Body | HerePlane) => {}
             Some(Here) if id.starts_with("sketch.") => match vec3(value) {
                 // A bare point is the pick itself, on the body the command names beside it.
                 Some(p) => out.push((p, body)),
@@ -1667,9 +1696,9 @@ fn map_local_with_input(
     if PICKED_PLANES.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of such a plane: its references include tagged
         // saved forms as well as pick wrappers, so the parsed definition is mapped once here.
-        // The constructor can then name local model picks and retain their exact references.
+        // Its new world picks are named in the world, where they lie, and keep those names.
         // (Run directly, the plane goes into the active frame as a whole: `to_active_frame`.)
-        let plane = crate::cmd::picked_plane(s, id, params).ok()??;
+        let plane = crate::cmd::picked_plane_in(s, id, params, &*s.world_state().ok()?).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPlane { plane };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &kind else { return None };
@@ -1684,7 +1713,7 @@ fn map_local_with_input(
         // include tagged saved forms as well as pick wrappers, so the parsed definition is mapped
         // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
         // put them into the feature's own frame.
-        let def = crate::cmd::picked_axis(s, id, params).ok()??;
+        let def = crate::cmd::picked_axis_in(s, id, params, &*s.world_state().ok()?).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &kind else { return None };
@@ -1696,8 +1725,8 @@ fn map_local_with_input(
     }
     if PICKED_POINTS.contains(&id) && placed(s) {
         // An Edit Feature (`timeline.redefine`) of a point, as of an axis. Its new world picks are
-        // named once they are in the component's frame, by the command (`picked_point_in`).
-        let def = crate::cmd::picked_point_in(s, id, params, &solidcraft_doc::ModelState::default()).ok()??;
+        // named in the world, where they lie, and keep those names in the component's frame.
+        let def = crate::cmd::picked_point_in(s, id, params, &*s.world_state().ok()?).ok()??;
         let mut kind = solidcraft_doc::FeatureKind::ConstructionPoint { def };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
         let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &kind else { return None };
@@ -1842,7 +1871,12 @@ fn map_local_with_input(
             if id == "canvas.insert" && *k == "plane" && v.get("face").is_some() {
                 continue;
             }
-            let is_pick = matches!(kind, Pick | Picks | ToolPicks | Plane | Here | HerePlane);
+            // Split Face ignores its plane when it is given a tool face: that plane must not set
+            // the frame the tool face's point is read in.
+            if id == "solid.split_face" && *k == "plane" && obj.get("tool").is_some_and(|t| !t.is_null()) {
+                continue;
+            }
+            let is_pick = matches!(kind, Pick | Picks | ToolPicks | ToolFace | Plane | Here | HerePlane);
             if is_pick != pass {
                 continue;
             }
@@ -1926,6 +1960,7 @@ fn map_local_with_input(
                     }
                 }
                 Plane => m.limit(v, body.as_deref()),
+                ToolFace => m.tool_face(v, body.as_deref()),
                 Body => m.body(v),
                 BodyPoint => body.as_deref().and_then(|name| {
                     let point = crate::params::vec3(v)?;

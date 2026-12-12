@@ -20,6 +20,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::curves::{CurveAt, CurveOrder};
 
 use crate::decompose::Budget;
+use crate::dims::LinearAxis;
 use crate::linalg::{Mat, Reduced, solve as lin_solve, solve_unless};
 use crate::model::{ConstraintKind, CurveKind, Sketch, TwoCircles};
 #[cfg(feature = "solver-profiling")]
@@ -751,18 +752,19 @@ impl State<'_> {
         let d = self.p(p).dist(cc);
         if inside { r - d } else { d - r }
     }
-    /// What a distance between two circles or arcs measures, as they lie (`circles`).
-    fn circle_circle_gap(&self, a: usize, b: usize, circles: TwoCircles) -> f64 {
+    /// What a distance between two circles or arcs measures, as they lie (`circles`), along
+    /// `axis`.
+    fn circle_circle_gap(&self, a: usize, b: usize, circles: TwoCircles, axis: LinearAxis) -> f64 {
         let (ca, ra) = self.round(a);
         let (cb, rb) = self.round(b);
-        circles.gap(ca.dist(cb), ra, rb)
+        circles.gap(cad_geom::sketch::apart_along(ca, cb, axis.dir()).0, ra, rb)
     }
     /// What a distance between two circles or arcs reads, as they lie: the gap, kept a distance
     /// when a far edge has since moved inside the other circle ([`TwoCircles::measured`]).
-    fn circle_circle_measured(&self, a: usize, b: usize, circles: TwoCircles) -> f64 {
+    fn circle_circle_measured(&self, a: usize, b: usize, circles: TwoCircles, axis: LinearAxis) -> f64 {
         let (ca, ra) = self.round(a);
         let (cb, rb) = self.round(b);
-        circles.measured(ca.dist(cb), ra, rb)
+        circles.measured(cad_geom::sketch::apart_along(ca, cb, axis.dir()).0, ra, rb)
     }
     fn slot_length(&self, a: usize, b: usize) -> f64 {
         let (ca, ra) = self.round(a);
@@ -1130,7 +1132,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
         }
         LineCircleDistance { l, c, value, inside, far } => out.push(s.line_circle_gap(l, c, inside, far) - value),
         PointCircleDistance { p, c, value, inside } => out.push(s.point_circle_gap(p, c, inside) - value),
-        CircleCircleDistance { a, b, value, circles } => out.push(s.circle_circle_gap(a, b, circles) - value),
+        CircleCircleDistance { a, b, value, circles, axis } => out.push(s.circle_circle_gap(a, b, circles, axis) - value),
         // A length within convergence tolerance of zero means the line's two ends meet:
         // the component rows keep both directions constrained even when they do, the way a
         // coincidence does (the same treatment a distance of zero gets above).
@@ -1209,7 +1211,7 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
         }
         LineCircleDistance { l, c, inside, far, .. } => s.line_circle_gap(l, c, inside, far),
         PointCircleDistance { p, c, inside, .. } => s.point_circle_gap(p, c, inside),
-        CircleCircleDistance { a, b, circles, .. } => s.circle_circle_measured(a, b, circles),
+        CircleCircleDistance { a, b, circles, axis, .. } => s.circle_circle_measured(a, b, circles, axis),
         Length { l, .. } => {
             let (a, b) = s.line(l);
             a.dist(b)
@@ -1699,6 +1701,25 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         Block::User(_, ConstraintKind::DistanceY { p, q, value }) if *value > TOL && (s.p(*q).y - s.p(*p).y).abs() <= TOL => {
             let axis = Vec2::new(0.0, 1.0);
             Some(point(*q, axis) - point(*p, axis))
+        }
+        // Two circles measured along x or y: where their centres line up across the axis, open
+        // towards the second centre being past the first along it, as for two points. The gap
+        // between crossing or nested circles shrinks as their centres move apart, so its slope
+        // that way is negative. Only the centres need this: a radius keeps its own slope.
+        Block::User(_, ConstraintKind::CircleCircleDistance { a, b, value, circles, axis }) => {
+            let dir = axis.dir()?;
+            let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => Some(*centre),
+                _ => None,
+            };
+            let (p, q) = (centre(*a)?, centre(*b)?);
+            let apart = circles.centres_apart(*value, s.round(*a).1, s.round(*b).1);
+            let moves = |c: usize| matches!(s.lay.pvar.get(c).copied().flatten(), Some(first) if v == first || v == first + 1);
+            if apart <= TOL || !(moves(p) || moves(q)) || cad_geom::sketch::apart_along(s.p(p), s.p(q), Some(dir)).0 > TOL {
+                return None;
+            }
+            let shrinks = matches!(circles, TwoCircles::Crossing | TwoCircles::Nested);
+            Some(if shrinks { -1.0 } else { 1.0 } * (point(q, dir) - point(p, dir)))
         }
         Block::User(_, ConstraintKind::PointLineDistance { p, l, value }) if *value > TOL => {
             let (a, b) = s.line(*l);
@@ -4285,6 +4306,21 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
             // exchange the inner and outer circle and turn an extruded tube into a disc.
             ConstraintKind::CircleCircleDistance { a, b, circles: TwoCircles::Nested, .. } => {
                 out.push((Orient::RadiusOrder(a, b), vec![*ci]));
+            }
+            // Measured along x or y, the circles keep their sides along it, as the points of a
+            // horizontal or vertical distance do.
+            ConstraintKind::CircleCircleDistance { a, b, value, circles, axis } if !axis.is_aligned() => {
+                let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
+                    Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => Some(*centre),
+                    _ => None,
+                };
+                if let (Some(p), Some(q)) = (centre(a), centre(b))
+                    && (free(p) || free(q))
+                {
+                    let apart = circles.centres_apart(value, s.round(a).1, s.round(b).1);
+                    let side = if axis == LinearAxis::Horizontal { Orient::SideX(p, q, apart) } else { Orient::SideY(p, q, apart) };
+                    out.push((side, vec![*ci]));
+                }
             }
             // The circle stays on its side of the line: the distance is unsigned.
             ConstraintKind::LineCircleDistance { l, c, value, far, .. } => {

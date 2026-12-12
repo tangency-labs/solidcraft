@@ -716,7 +716,7 @@ impl Recheck {
             // An import evaluated again would take its stored body names by this reader's
             // numbering without the realign (#13382): a design whose kept model leaves one out is
             // evaluated whole, which realigns it first.
-            let kept = against.as_ref().and_then(SavedModel::up_to_first_changed).filter(|kept| !evaluates_an_import_again(&design, kept));
+            let kept = against.as_ref().and_then(|saved| saved.up_to_first_changed(&design)).filter(|kept| !evaluates_an_import_again(&design, kept));
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
