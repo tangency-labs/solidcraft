@@ -8316,6 +8316,18 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 }
             }
         }
+        // Split Face by a tool face moves the tool body from its own frame into the frame of the
+        // faces it splits, and cuts there (#30986): moving the tool's placement, or the faces'
+        // body's, relative to the other splits again. Without a named body it splits the one
+        // nearest its faces, so every body's placement is read.
+        FeatureKind::SplitFace { body, tool: Some(t), .. } => {
+            match (st, body) {
+                (_, Some(name)) => reads.placed_body(st, name),
+                (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
+                (None, None) => reads.all = true,
+            }
+            reads.placed_body(st, &t.body);
+        }
         // Split Face by 3D curves moves the curves (from their sketch's frame) and its direction
         // (from its own) into the frame the target body is stored in, its offset included: moving
         // the body, or the sketch's component, relative to this feature splits it again. Without
@@ -30644,9 +30656,23 @@ fn eval_feature_kind(
                     picked_at.push(p.0);
                 }
             }
+            let moved_tool: ModelBody;
             let split_tool = match (tool, sketch) {
                 (Some(t), _) => {
-                    let tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
+                    let mut tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
+                    // The tool cuts where it is shown. Its point is in the frame of the faces it
+                    // splits, so a tool body placed apart from them is moved into that frame
+                    // first; left where it was made, a tool placed less than its pick tolerance
+                    // away was found there and cut there, with no word (#30986).
+                    let (source, target) = (body_world(doc, tb), body_world(doc, &mb));
+                    if source != target {
+                        let inverse = crate::mat_inverse(&target)
+                            .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+                        moved_tool = st
+                            .body_in_frame(tb, &crate::mat_mul(&inverse, &source))
+                            .map_err(|e| DocError::Invalid(format!("the tool body `{}` cannot be moved to where it is shown: {e}", t.body)))?;
+                        tb = &moved_tool;
+                    }
                     let face = crate::appearance::face_index_at(tb, t.point.0)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the tool point", t.body)))?;
                     kernel::SplitTool::Face { body: &tb.body, face }
