@@ -3291,8 +3291,11 @@ fn kept_straight_edge_corner(
 /// line meets a net ([`corner_with_net`]), a plane meets a quadric and a net, or two
 /// nets, and two quadrics meet a net ([`net::plane_quadric_and_net_meet`],
 /// [`net::plane_and_nets_meet`], [`net::quadrics_and_net_meet`]), each at a point proved
-/// the same way; two quadrics that are one surface or parallel (a thread's root cylinder in
-/// half-turn pieces) meet a net in no one point, and the edges' meetings stand.
+/// the same way. When only the plane moves and the kept quadric contains a boundary row
+/// of the kept net through a three-face vertex, the plane crosses that row at the corner
+/// ([`net::Net::kept_quadric_row_corner`]). Two quadrics that are one surface or parallel
+/// (a thread's root cylinder in half-turn pieces) meet a net in no one point, and the
+/// edges' meetings stand.
 ///
 /// A quadric and a net: the edge's normal section, the plane through `p` across the edge's
 /// tangent, meets both at a point proved by Krawczyk's operator for every section of a piece
@@ -4302,8 +4305,21 @@ fn corner(
                     }
                 }
                 (&[x], [q], [n]) => {
-                    let meeting = net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?;
-                    Some(meeting.ok_or_else(refuse)?)
+                    let plane_only_moves = [at.own, Some(*fc), Some(*fd)]
+                        .into_iter()
+                        .zip(three)
+                        .all(|(f, surface)| is_moved(f) == matches!(surface, Exact::Plane(_)));
+                    // With three faces at the vertex the kept pair shares a rail there.
+                    let row = if others.len() == 2 && plane_only_moves {
+                        n.kept_quadric_row_corner(q, x, p)?
+                    } else {
+                        None
+                    };
+                    Some(match row {
+                        Some(reach) => reach,
+                        None => net::plane_quadric_and_net_meet(n, q, x.point, x.raw, p)?
+                            .ok_or_else(refuse)?,
+                    })
                 }
                 (&[x], [], [m, n]) => {
                     let meeting = net::plane_and_nets_meet(m, n, x.point, x.raw, p)?;
