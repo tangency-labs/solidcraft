@@ -832,6 +832,7 @@ pub use tolerance_heal::heal_tolerance_defects;
 pub use tolerance_heal::heals_tolerance_defects;
 pub use tolerance_heal::set_heals_tolerance_defects;
 pub use topo::CylinderFace;
+pub use topo::CylinderStart;
 pub use topo::RunningOn;
 pub use topo::TopoCounts;
 pub use topo::cone_face;

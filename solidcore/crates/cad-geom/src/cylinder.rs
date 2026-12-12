@@ -1,7 +1,7 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, dot, scaled, sub};
+use crate::vector::{add, cross, dot, length_squared, scaled, sub};
 
 /// The point on the wall of the cylinder of `radius` round the unit `axis` through `axis_point`,
 /// between `start` and `end` along the axis, square across from `p`, kept off the rims: where `p`
@@ -48,6 +48,27 @@ pub fn wall_point(
 pub fn y_turned_back(x: [f64; 3], y: [f64; 3], u: f64) -> [f64; 3] {
     let (s, c) = crate::det::sin_cos(u);
     add(scaled(x, s), scaled(y, c))
+}
+
+/// Whether the cylinder built on the unit frame `origin`, `x`, `y` (its axis `x × y`) lies on the
+/// line through `point` along the unit `axis`, and which way its own axis points along that line:
+/// `Some(false)` along `axis`, `Some(true)` against it. `None` when its axis is turned off the
+/// line's (by more than about 4.5e-5 rad), or its origin lies further than `off` from the line.
+#[must_use]
+pub fn frame_on_axis(
+    origin: [f64; 3],
+    x: [f64; 3],
+    y: [f64; 3],
+    point: [f64; 3],
+    axis: [f64; 3],
+    off: f64,
+) -> Option<bool> {
+    let along = dot(cross(x, y), axis);
+    let o = sub(origin, point);
+    let across = sub(o, scaled(axis, dot(o, axis)));
+    // Not finite: not on it.
+    let on = along.abs() >= 1.0 - 1e-9 && length_squared(across) <= off * off;
+    on.then_some(along < 0.0)
 }
 
 /// How far a region reaches from its `centre` across a wall's tangent plane, at the widest: the
@@ -184,6 +205,29 @@ mod tests {
         assert!(
             back.into_iter().zip(b).all(|(p, q)| (p - q).abs() <= 1e-15),
             "{back:?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_on_the_axis_says_which_way_its_own_axis_points() {
+        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        let point = [2.0, 3.0, -7.0];
+        // on the line through `point` along z: its axis x × y along z, y × x against it
+        assert_eq!(
+            frame_on_axis([2.0, 3.0, 5.0], x, y, point, Z, 1e-9),
+            Some(false)
+        );
+        assert_eq!(
+            frame_on_axis([2.0, 3.0, 5.0], y, x, point, Z, 1e-9),
+            Some(true)
+        );
+        // beside the line, or its axis (z × y = -x) square to it
+        assert_eq!(frame_on_axis([2.0, 3.1, 5.0], x, y, point, Z, 1e-9), None);
+        assert_eq!(frame_on_axis([2.0, 3.0, 5.0], Z, y, point, Z, 1e-9), None);
+        // within `off` of the line
+        assert_eq!(
+            frame_on_axis([2.0, 3.0 + 1e-7, 5.0], x, y, point, Z, 1e-6),
+            Some(false)
         );
     }
 

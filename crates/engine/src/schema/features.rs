@@ -2650,8 +2650,8 @@ pub struct ThreadParams {
     #[schemars(with = "bool")]
     pub cone_tip: Option<bool>,
     /// False keeps the start older designs' modelled grooves have, on the world axes; true starts
-    /// the groove on the y axis of the frame the face's cylinder was built on, so it turns with
-    /// the part.
+    /// the groove on the frame the face's cylinder was built on, round the axis on its y axis and
+    /// along it at the end its axis starts from, so it turns with the part.
     /// Default: true.
     #[serde(default, deserialize_with = "start_on_face", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]

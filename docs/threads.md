@@ -210,13 +210,18 @@ A Thread's modelled groove starts round the axis on the y axis of the frame the 
 built on (`solidcraft_kernel::cylinder_start_at`), and a taper thread's crest cone has its seam
 there too. A cylinder or hole built as a primitive puts its seam a little over a third of a right
 angle round from that frame's x axis (`SEAM_ANGLE`), so the groove starts clear of the seam's edge.
-The frame moves and turns with the part, so a shaft threaded and then turned is the same solid as
-the shaft turned and then threaded (#16875). On a cylinder built as a primitive along Z, X or -X,
-the groove starts exactly where threads started before; along -Z, Y or -Y it starts half a turn
-round from there. A Thread saved before has no `start_on_face` and keeps its groove started on the
-world axes, where the thread's axis crossed with world X (world Y for an axis near X) points
-(`crates/doc/src/format/pending/thread-start-on-face.rs`); an edit keeps it. A tapped hole's groove
-still starts on the world axes.
+Along the axis the groove starts at the end the frame's own axis starts from. A thread reads every
+cylinder's axis pointing one way, so on a part turned end over end the frame's axis points against
+it (`CylinderStart::reversed`): the groove is then built along the frame's axis, from that end, with
+every end, runout and taper read from there. The frame moves and turns with the part, so a shaft
+threaded and then turned is the same solid as the shaft turned and then threaded, turned about its
+own axis or end over end (#16875). On a cylinder built as a primitive along Z or X, the groove
+starts exactly where threads started before; along Y it starts half a turn round from there. One
+along -Z, -X or -Y is the one along Z, X or Y turned end over end, and so is its thread. A Thread
+saved before has no `start_on_face` and keeps its groove started on the world axes, where the
+thread's axis crossed with world X (world Y for an axis near X) points, from the lower end of the
+axis as the thread reads it (`crates/doc/src/format/pending/thread-start-on-face.rs`); an edit
+keeps it. A tapped hole's groove still starts on the world axes.
 
 With no class it cuts the service's **basic groove** of its side: the standard's basic profile
 of that side's member between its crest and its root, in an axial half-plane, with straight

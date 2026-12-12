@@ -818,31 +818,48 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
     (c.start.is_finite() && c.end.is_finite()).then_some(c)
 }
 
-/// Where a thread starts round the axis on the cylinder of radius `radius` that `b` has at `p`:
-/// the y axis of the frame the cylinder was built on, a direction square to the axis. A cylinder
-/// or hole built as a primitive starts its circle, and so its seam and its record frame's x axis,
-/// [`crate::build::SEAM_ANGLE`] round from that frame's x axis: its record frame is that frame
-/// turned by `SEAM_ANGLE`, and turned back ([`cad_geom::cylinder::y_turned_back`]) it is the frame
-/// again, exactly across its y axis when it lies on the world axes. It moves and turns with the
-/// body: a thread started from it lands at the same place on the part however the part is placed
-/// (#16875). The face is the nearest cylinder of that radius by exact distance, within the reach
-/// [`cylinder_face_at`] takes (5 % of the body's size). `None` for a mesh body, or where no such
-/// cylinder of the record lies (one held as a spline, or by another kernel).
-pub fn cylinder_start_at(b: &Body, p: Vec3, radius: f64) -> Option<Vec3> {
+/// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CylinderStart {
+    /// Round the axis: the y axis of the frame the cylinder was built on, square to the axis.
+    pub across: Vec3,
+    /// Along the axis: the frame's own axis, the way the cylinder was built, points against
+    /// `cyl.axis`. [`cylinder_face_at`] reads every cylinder with its axis pointing one way, so a
+    /// part turned end over end reads its cylinder the other way round.
+    pub reversed: bool,
+}
+
+/// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the
+/// axis on the y axis of the frame the cylinder was built on, and along it from the end that
+/// frame's axis starts at. A cylinder or hole built as a primitive starts its circle, and so its
+/// seam and its record frame's x axis, [`crate::build::SEAM_ANGLE`] round from that frame's x
+/// axis: its record frame is that frame turned by `SEAM_ANGLE`, and turned back
+/// ([`cad_geom::cylinder::y_turned_back`]) it is the frame again, exactly across its y axis when it
+/// lies on the world axes. It moves and turns with the body: a thread started from it lands at the
+/// same place on the part however the part is placed (#16875). The face is the nearest face of
+/// `cyl`'s cylinder (its radius, on its axis) by exact distance, within the reach
+/// [`cylinder_face_at`] takes (5 % of the body's size), so another cylinder of the same radius
+/// that meets it at an edge is never taken. `None` for a mesh body, or where no such cylinder of
+/// the record lies (one held as a spline, or by another kernel).
+pub fn cylinder_start_at(b: &Body, p: Vec3, cyl: &CylinderFace) -> Option<CylinderStart> {
     if b.is_mesh() {
         return None;
     }
+    let (point, axis) = (<[f64; 3]>::from(cyl.axis_point), <[f64; 3]>::from(*cyl.axis));
+    // Off the axis by more than a rounding: another cylinder.
+    let off_axis = (b.size() * 1e-6).max(1e-9);
     let near = b.faces_within(p, b.size() * 0.05).ok()?;
     near.into_iter()
         .filter_map(|(face, d)| match &b.record().faces.get(face)?.surface {
-            solidcore_record::brep::Surface::Cylinder { frame, radius: r } if (r - radius).abs() <= 1e-9 * (1.0 + radius) => {
-                let [x, y, z] = cad_geom::cylinder::y_turned_back(frame.x_axis, frame.y_axis, crate::build::SEAM_ANGLE);
-                Some((d, Vec3::new(x, y, z)))
+            solidcore_record::brep::Surface::Cylinder { frame, radius } if (radius - cyl.radius).abs() <= 1e-9 * (1.0 + cyl.radius) => {
+                let reversed = cad_geom::cylinder::frame_on_axis(frame.origin, frame.x_axis, frame.y_axis, point, axis, off_axis)?;
+                let across = cad_geom::cylinder::y_turned_back(frame.x_axis, frame.y_axis, crate::build::SEAM_ANGLE);
+                Some((d, CylinderStart { across: Vec3::from(across), reversed }))
             }
             _ => None,
         })
         .min_by(|a, c| a.0.total_cmp(&c.0))
-        .map(|(_, y)| y)
+        .map(|(_, start)| start)
 }
 
 /// Face `face` of a body as a cone from exact B-rep topology: its apex (`axis_point`), unit axis

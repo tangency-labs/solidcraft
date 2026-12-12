@@ -179,9 +179,10 @@ pub(super) struct ThreadAsk<'a> {
     /// ([`ThreadOn::narrow`]), a tapped hole is cut from its drill, and a face too far off the
     /// thread is refused naming the size to make it ([`thread_grooves`]).
     pub face_as_drawn: bool,
-    /// A Thread saved with `start_on_face`: a modelled groove starts round the axis on the y axis
-    /// of the frame the face's cylinder was built on ([`kernel::cylinder_start_at`]), turning with
-    /// the part, not where the axis crossed with a world axis points ([`thread_grooves`]).
+    /// A Thread saved with `start_on_face`: a modelled groove starts on the frame the face's
+    /// cylinder was built on ([`kernel::cylinder_start_at`]), round the axis on its y axis and along
+    /// the axis at the end its own axis starts from, turning with the part; not where the axis
+    /// crossed with a world axis points ([`thread_grooves`]).
     pub start_on_face: bool,
 }
 
@@ -240,9 +241,10 @@ pub(super) struct ThreadOn {
     /// A shoulder keeps the square stop because the kernel couldn't check whether it stays beyond
     /// the face's end.
     shoulder_unchecked: bool,
-    /// Where a modelled groove starts round the axis, from the face's own cylinder
-    /// ([`ThreadAsk::start_on_face`]); None: on the world axes, as older designs' threads do.
-    start: Option<Vec3>,
+    /// Where a modelled groove starts, round the axis and along it, from the face's own cylinder
+    /// ([`ThreadAsk::start_on_face`]); None: on the world axes, from the lower end of its axis, as
+    /// older designs' threads do.
+    start: Option<kernel::CylinderStart>,
 }
 
 /// The size a modelled thread sets its face to ([`ThreadOn::size`]): the point the face was picked
@@ -774,7 +776,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // (`solidcraft_kernel::threads::groove_start_major`): an internal one at its gauge diameter, at
     // its face; an external one at its small end's, its gauge length before the gauge plane.
     let taper_start = groove.filter(|_| taper).map(|g| kernel::threads::groove_start_major(&g));
-    let start = (ask.start_on_face && ask.modeled).then(|| kernel::cylinder_start_at(&mb.body, p, cyl.radius)).flatten();
+    let start = (ask.start_on_face && ask.modeled).then(|| kernel::cylinder_start_at(&mb.body, p, &cyl)).flatten();
     Ok(ThreadOn {
         info,
         thread,
@@ -1025,8 +1027,22 @@ fn thread_grooves(
     steep: SteepFlank,
     ease: [f64; 2],
     taper: Option<(f64, usize)>,
-    start: Option<Vec3>,
+    start: Option<kernel::CylinderStart>,
 ) -> Result<Vec<GrooveShape>> {
+    // The groove starts at the end of the face its cylinder's frame starts at: with the frame's
+    // axis against `t.axis` (a part turned end over end, #16875), it is built along the reversed
+    // axis, every place and end along it read from the other end, so the start lies at the same
+    // place on the part, and its phase with it. The steep flank keeps the way it faces.
+    if let Some(start) = start.filter(|s| s.reversed) {
+        let back = ThreadInfo { axis: -t.axis, start: -t.end, end: -t.start, ..t.clone() };
+        let steep = match steep {
+            SteepFlank::Start => SteepFlank::End,
+            SteepFlank::End => SteepFlank::Start,
+        };
+        let taper = taper.map(|(d0, from)| (d0, 1 - from.min(1)));
+        let start = kernel::CylinderStart { reversed: false, ..start };
+        return thread_grooves(&back, groove, drill, radius, (-face.1, -face.0), [ends[1], ends[0]], steep, [ease[1], ease[0]], taper, Some(start));
+    }
     let (p, base) = (t.pitch, 2.0 * kernel::threads::groove_major_r(groove));
     let lead = p * f64::from(t.starts.max(1));
     let len = t.end - t.start;
@@ -1194,7 +1210,7 @@ fn thread_grooves(
     // Where the groove starts round the axis: on the y axis of the frame the face's cylinder was
     // built on, which turns with the part (#16875); an older design's thread, saved without
     // `start_on_face`, keeps the axis crossed with world X (world Y for an axis near X).
-    let u = start.unwrap_or_else(|| k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
+    let u = start.map(|s| s.across).unwrap_or_else(|| k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
     let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
     let base = t.axis_point + k * s0;
     let hands: &[f64] = match t.hand {
@@ -1531,7 +1547,7 @@ fn groove_tool(
     radius: f64,
     taper: Option<(f64, usize)>,
     continuous_flanks: bool,
-    start: Option<Vec3>,
+    start: Option<kernel::CylinderStart>,
 ) -> Result<Body> {
     let mut grooves = Vec::new();
     for g in thread_grooves(t, groove, drill, radius, (cyl.start, cyl.end), ends, steep, ease, taper, start)? {
@@ -1539,7 +1555,7 @@ fn groove_tool(
         grooves.push(kernel::sweep_helix_radial(&g.plane, &section, g.base, g.axis, g.pitch, g.turns, &g.law, continuous_flanks)?);
     }
     if let Some(taper) = taper
-        && let Some(envelope) = taper_envelope(t, groove, radius, ends, taper, start)?
+        && let Some(envelope) = taper_envelope(t, groove, radius, ends, taper, start.map(|s| s.across))?
     {
         grooves.push(envelope);
     }
