@@ -2,9 +2,11 @@
 //! and components along them ([`segment_direction`], [`component_along`]), the roundoff check of a
 //! continued subdivision control ([`continued_control_within_roundoff`]), a preview's vertex
 //! normals ([`vertex_normals`]), the point transforms ([`numeric`], [`translate`], [`rotate`],
-//! [`scale`]), the rigid or affine map that fits moved controls ([`fit_between`], [`mapped_axes`],
-//! [`vector`]) and the editor's gesture maths ([`view_plane_basis`], [`SnapFrame`],
-//! [`ring_angle`], [`pixel_distance`], [`pixel_component`]).
+//! [`scale`]) and their readouts ([`scale_factors`], [`uniform_factors`],
+//! [`translation_measure`]), soft selection ([`weights`]), the rigid or affine map that fits moved
+//! controls ([`fit_between`], [`mapped_axes`], [`vector`], [`is_rigid_placement`]) and the editor's
+//! gesture maths ([`view_plane_basis`], [`SnapFrame`], [`ring_angle`], [`pixel_distance`],
+//! [`pixel_component`], [`pixel_segment_distance`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's Forms maths is the
 //! one implementation: the solidcore build asks it through its adapter. The stub build has no
@@ -14,6 +16,7 @@
 // The stub build answers without reading the arguments.
 #![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use solidcraft_kernel_api::OpKind;
@@ -252,6 +255,108 @@ pub fn pixel_component(vector: [f32; 2], direction: [f32; 2]) -> f32 {
     }
 }
 
+/// The scale factors along `basis` for a drag of `delta` from a handle `length` away: the same
+/// factors for the transform and its readout.
+pub fn scale_factors(delta: Vec3, length: f64, basis: [Vec3; 3]) -> [f64; 3] {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::scale_factors(delta, length, basis),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::scale_factors", [f64::NAN; 3]),
+    }
+}
+
+/// The uniform scale factors for a drag of `delta` from a handle `length` away in the view plane
+/// of `right` and `up`: the same factors for the transform and its readout.
+pub fn uniform_factors(delta: Vec3, length: f64, right: Vec3, up: Vec3) -> [f64; 3] {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::uniform_factors(delta, length, right, up),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::uniform_factors", [f64::NAN; 3]),
+    }
+}
+
+/// The length of a Form translation `delta` and its components along `basis`.
+pub fn translation_measure(delta: Vec3, basis: [Vec3; 3]) -> (f64, [f64; 3]) {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::translation_measure(delta, basis),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::translation_measure", (f64::NAN, [f64::NAN; 3])),
+    }
+}
+
+/// The most points one soft selection query ([`weights`]) takes: the kernel's.
+#[cfg(feature = "solidcore")]
+pub const MAX_WEIGHT_POINTS: usize = services::form_transform::MAX_WEIGHT_POINTS;
+/// The stub build answers no soft selection query, so it takes no points.
+#[cfg(not(feature = "solidcore"))]
+pub const MAX_WEIGHT_POINTS: usize = 0;
+
+/// A soft selection query ([`weights`]) that was not answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeightError {
+    /// The radius is not usable, or the falloff choice does not exist.
+    InvalidRadius,
+    /// The topology or its coordinates are invalid.
+    InvalidSource,
+    /// The source exceeds the point or face-vertex budget.
+    Limit,
+    /// Refused, in the kernel's words; always in the stub build.
+    Refused(FormRefused),
+}
+
+/// The soft selection weight of each point of `points` near the `seeds`, by distance along the
+/// logical edges of `faces` within `radius`, with falloff `kind`: only `editable` points move and
+/// `locked` points keep a zero weight.
+///
+/// # Errors
+/// [`WeightError`]: a radius, falloff or source the kernel does not take, a source over its
+/// budget; [`WeightError::Refused`] in the stub build.
+pub fn weights(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    seeds: &BTreeSet<usize>,
+    editable: &BTreeSet<usize>,
+    locked: &BTreeSet<usize>,
+    radius: f64,
+    kind: usize,
+) -> Result<BTreeMap<usize, f64>, WeightError> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::weights(points, faces, seeds, editable, locked, radius, kind).map_err(|e| match e {
+            services::form_transform::WeightError::InvalidRadius => WeightError::InvalidRadius,
+            services::form_transform::WeightError::InvalidSource => WeightError::InvalidSource,
+            services::form_transform::WeightError::Limit => WeightError::Limit,
+        }),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(WeightError::Refused(FormRefused(format!("Form soft selection: {NO_KERNEL}")))),
+    }
+}
+
+/// Whether the column-major affine placement `matrix` (columns 0 to 2 the images of x, y and z,
+/// column 3 the translation) is a rigid motion, which keeps a record's topology: no scale, shear
+/// or reflection, every entry finite.
+pub fn is_rigid_placement(matrix: &[[f64; 4]; 4]) -> bool {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::Rigid::of_matrix(matrix).is_some(),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::is_rigid_placement", false),
+    }
+}
+
+/// The distance in pixels from the screen point `p` to the screen segment from `a` to `b`.
+pub fn pixel_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::pixel_segment_distance(p, a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::pixel_segment_distance", f32::NAN),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +393,21 @@ mod tests {
         assert!((ring_angle(axes[1], axes[0], axes[1]) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
         assert_eq!(pixel_distance([0.0, 0.0], [3.0, 4.0]), 5.0);
         assert_eq!(pixel_component([3.0, 4.0], [0.0, 1.0]), 4.0);
+        assert_eq!(scale_factors(Vec3::ZERO, 1.0, axes), [1.0; 3]);
+        assert_eq!(uniform_factors(Vec3::ZERO, 1.0, axes[0], axes[1]), [1.0; 3]);
+        assert_eq!(translation_measure(Vec3::new(3.0, 4.0, 0.0), axes), (5.0, [3.0, 4.0, 0.0]));
+        const { assert!(MAX_WEIGHT_POINTS > 0) };
+        let faces = vec![vec![0, 1, 2]];
+        let all: BTreeSet<usize> = (0..3).collect();
+        let seed = BTreeSet::from([0]);
+        let weighted = weights(&points, &faces, &seed, &all, &BTreeSet::new(), 10.0, 0);
+        assert!(weighted.as_ref().is_ok_and(|w| w.get(&0) == Some(&1.0)), "{weighted:?}");
+        assert_eq!(weights(&points, &faces, &seed, &all, &BTreeSet::new(), f64::NAN, 0), Err(WeightError::InvalidRadius));
+        let mut placement = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+        assert!(is_rigid_placement(&placement));
+        placement[0][0] = 2.0;
+        assert!(!is_rigid_placement(&placement));
+        assert_eq!(pixel_segment_distance([0.0, 3.0], [-1.0, 0.0], [1.0, 0.0]), 3.0);
     }
 
     /// The stub build has no kernel to ask, so it refuses or answers nothing a caller takes.
@@ -309,5 +429,14 @@ mod tests {
         assert!(SnapFrame::axis(x).is_none() && SnapFrame::plane([x, x]).is_none());
         assert!(ring_angle(x, x, x).is_nan());
         assert!(pixel_distance([0.0; 2], [1.0; 2]).is_nan() && pixel_component([0.0; 2], [1.0; 2]).is_nan());
+        assert!(scale_factors(x, 1.0, [x; 3]).iter().all(|f| f.is_nan()));
+        assert!(uniform_factors(x, 1.0, x, x).iter().all(|f| f.is_nan()));
+        assert!(translation_measure(x, [x; 3]).0.is_nan());
+        assert_eq!(MAX_WEIGHT_POINTS, 0);
+        let none = BTreeSet::new();
+        let refused = weights(&[x], &[], &none, &none, &none, 1.0, 0);
+        assert!(matches!(&refused, Err(WeightError::Refused(FormRefused(why))) if why.contains(NO_KERNEL)), "{refused:?}");
+        assert!(!is_rigid_placement(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+        assert!(pixel_segment_distance([0.0; 2], [1.0; 2], [2.0; 2]).is_nan());
     }
 }
