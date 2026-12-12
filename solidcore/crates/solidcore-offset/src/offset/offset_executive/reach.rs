@@ -36,7 +36,7 @@
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, curve_derivs_over_about, NurbsCurve,
 };
-use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::interval::{box3, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
@@ -410,7 +410,8 @@ fn corner_of(a: Tangent, b: Tangent, c: Tangent, tangent_sine: f64) -> Option<Ve
 /// A class a local operation's reach is bounded on: a plane, or a cone (a cylinder for
 /// `tan_angle = 0`) or a sphere, as [`Implicit`] holds them, a bare B-spline net or the offset
 /// of one ([`net::Net`]), or a torus ([`Implicit::Torus`]), whose sections are quartics: it is
-/// bounded only kept, beside a moved plane ([`plane_torus_piece`]), and refused anywhere else.
+/// bounded only kept, beside a moved plane ([`plane_torus_piece`]) or at a corner with a plane
+/// and a quadric ([`quadric::meet`]), and refused anywhere else.
 #[derive(Debug, Clone)]
 enum Exact {
     Plane(Tangent),
@@ -631,6 +632,101 @@ fn past_extent(old: Tangent, new: Tangent, q: &Implicit, tolerance: f64) -> Opti
     } else {
         None
     }
+}
+
+/// Whether the offset plane and cylinder cannot meet in a ball that contains the
+/// entire original edge, its tolerance, the offset distance and the extension
+/// margin. The separation and the edge's reach from the ball centre are both
+/// enclosed, so an empty intersection search alone never identifies a pair as apart.
+pub(super) fn plane_cylinder_apart_near_edge(
+    k: &Kernel,
+    b: &Brep,
+    edge: crate::topology::EdgeId,
+    plane: &Surface,
+    cylinder: &Surface,
+    offset_distance: f64,
+    margin: f64,
+) -> Result<bool> {
+    let tolerance = b.edge(edge)?.tolerance.max(b.tolerance());
+    let (Some(Exact::Plane(plane)), Some(Exact::Quadric(cylinder))) = (
+        exact_class(k, plane, tolerance)?,
+        exact_class(k, cylinder, tolerance)?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(vertex) = edge::start_vertex(b, edge)? else {
+        return Ok(false);
+    };
+    let centre = b.vertex(vertex)?.point;
+    let Some(reach) = edge_hull_radius(k, b, edge, centre)? else {
+        return Ok(false);
+    };
+    let radius =
+        (Ivl::from(reach) + Ivl::from(tolerance) + Ivl::from(offset_distance) + Ivl::from(margin))
+            .hi;
+    Ok(quadric::plane_cylinder_apart_in_ball(
+        plane.point,
+        plane.raw,
+        &cylinder,
+        centre,
+        radius,
+    ))
+}
+
+/// Bound the edge by the whole native spline's positive-weight control hull. Use
+/// `X - w * centre` in one rounding before dividing by `w`, so a translation
+/// does not inflate the rounding bound of the relative control points.
+fn edge_hull_radius(
+    k: &Kernel,
+    b: &Brep,
+    id: crate::topology::EdgeId,
+    centre: Vec3,
+) -> Result<Option<f64>> {
+    let Some(curve) = edge::curve(b, id)? else {
+        return Ok(None);
+    };
+    let line;
+    let base = if let CurveKind::Line(c) = curve.kind() {
+        line = c.base_with_nurb()?;
+        Some(&*line)
+    } else {
+        curve.b_spline_base()
+    };
+    let Some(nurb) = base.and_then(|c| c.gw_nurb()) else {
+        return Ok(None);
+    };
+    let (Some(&lo), Some(&hi)) = (
+        nurb.knots().get(nurb.degree()),
+        nurb.knots().get(nurb.cpts().len()),
+    ) else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, id)?;
+    if nurb.cpts().is_empty() || !(lo <= interval.min() && interval.max() <= hi) {
+        return Ok(None);
+    }
+    let mut radius = 0.0_f64;
+    for cp in nurb.cpts() {
+        k.check_cancelled(LOCAL_OP)?;
+        let w = if cp.w == NOW { 1.0 } else { cp.w };
+        if !w.is_finite() || w <= 0.0 || cp.z == NOZ {
+            return Ok(None);
+        }
+        let delta = |x: f64, anchor: f64| {
+            let shifted = (-anchor).mul_add(w, x);
+            Ivl::outward_ulp(shifted, shifted).div_ulp(Ivl::from(w))
+        };
+        let length = box3::norm([
+            delta(cp.x, centre.x),
+            delta(cp.y, centre.y),
+            delta(cp.z, centre.z),
+        ]);
+        if !length.is_finite() {
+            return Ok(None);
+        }
+        radius = radius.max(length.hi);
+    }
+    Ok(Some(radius))
 }
 
 /// A certified upper bound on the distance from `x` to the surface of class `c` at a point
@@ -4060,7 +4156,8 @@ struct Corner {
 /// cylinders on one axis direction or of a cone and a cylinder on one axis line, or the farther
 /// of the two of a sphere and a cylinder whose axis holds its centre
 /// ([`quadric::Radical::planes`]), otherwise by [`quadric::meet`];
-/// three quadrics nowhere where two are parallel;
+/// three quadrics nowhere where two are parallel; a plane, a kept torus and a quadric by
+/// [`quadric::meet`];
 /// anything else, or a meeting with a net not proved, is `refuse`d), and each moved
 /// surface's distance from the vertex (a moved net's: the farthest meeting found on it
 /// there), are taken into `found`. Decisions about near-parallel pairs record their
@@ -4099,8 +4196,8 @@ fn corner(
         }
         others.push((f, c));
     }
-    // a torus is bounded only kept and beside one plane at an edge: moved, or one of three
-    // surfaces at a corner, it has no bound here
+    // a torus is bounded only kept, beside one plane at an edge or with a plane and a
+    // quadric at a corner: moved, it has no bound here
     let torus_moved = |f: Option<FaceId>, c: &Exact| matches!(c, Exact::Torus(_)) && is_moved(f);
     if torus_moved(at.own, &a) || others.iter().any(|(f, c)| torus_moved(Some(*f), c)) {
         return Err(refuse());
@@ -4117,9 +4214,6 @@ fn corner(
     for (i, (fc, c)) in others.iter().enumerate() {
         for (fd, d) in others.iter().skip(i + 1) {
             let three = [&a, c, d];
-            if three.iter().any(|x| matches!(x, Exact::Torus(_))) {
-                return Err(refuse());
-            }
             let planes: Vec<Tangent> = three
                 .iter()
                 .filter_map(|x| match x {
@@ -4141,9 +4235,33 @@ fn corner(
                     _ => None,
                 })
                 .collect();
+            // a kept torus is bounded at a corner only with a plane and a quadric, below
+            let tori: Vec<Implicit> = three
+                .iter()
+                .filter_map(|x| match x {
+                    Exact::Torus(t) => Some(*t),
+                    _ => None,
+                })
+                .collect();
+            if !tori.is_empty() && (planes.len() != 1 || quadrics.len() != 1) {
+                return Err(refuse());
+            }
             let reach = match (planes.as_slice(), quadrics.as_slice(), nets.as_slice()) {
                 (&[x, y, z], [], []) => corner_of(x, y, z, at.tangent_sine)
                     .map(|meeting| corner_distance(p, meeting, [x, y, z])),
+                // a plane, a kept torus and a quadric (solidcraft#29694: a notch across the rim
+                // of a half torus's flat face): where the torus and the quadric meet in the
+                // plane, proved by Krawczyk's operator as for two quadrics
+                (&[plane], [q], []) => {
+                    let [t] = tori.as_slice() else {
+                        return Err(refuse());
+                    };
+                    let section = quadric::Section::corner(p, plane.point, plane.raw);
+                    match quadric::meet(k, t, q, section, section, Ivl::from(0.0))? {
+                        Some(meeting) => Some(meeting.distance.hi),
+                        None => return Err(refuse()),
+                    }
+                }
                 (&[x, y], [q], []) => {
                     let meeting = corner_with_quadric(p, x, y, q, at.tangent_sine, at.tolerance);
                     match meeting {
@@ -4199,9 +4317,12 @@ fn corner(
                 // the vertex beside the net bound it over their whole length, ends included
                 // (a moved net's shift is the reach of an edge beside it)
                 (&[], [a, c], [n]) => {
-                    if quadric_pair(a, c, at.tolerance).is_some()
-                        && quadric_pair(c, a, at.tolerance).is_some()
-                    {
+                    // (#30105) parallel as the edges and the corners of quadrics take it: a
+                    // piece's axis a few roundings off its neighbour's (the root of a thread on
+                    // a tilted rod, or of an M16 thread along Z) is one surface within the ball
+                    // its decision holds in
+                    if let Some(near) = two_parallel(&[*a, *c], at.tolerance, p) {
+                        horizons.extend(near);
                         for (on, which) in on_nets.iter_mut().zip(&moved_nets) {
                             if which.is_none_or(|w| w == *fc || w == *fd) {
                                 *on = Some(on.unwrap_or(0.0));
@@ -4455,6 +4576,44 @@ mod tests {
     use crate::surface::surface::SurfaceKind;
     use crate::topology::brep::p1 as bp1;
     use crate::topology::EdgeId;
+
+    #[test]
+    fn cancellation_stops_the_edge_hull_diagnostic() {
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        let (body, _) = box_faceuses(&mut k, false);
+        let edge = body.edge_list()[0];
+        let start = edge::start_vertex(&body, edge).unwrap().unwrap();
+        let centre = body.vertex(start).unwrap().point;
+        assert!(edge_hull_radius(&k, &body, edge, centre).unwrap().is_some());
+
+        k.set_cancel_token(CancelToken::after_polls(2));
+        let error = edge_hull_radius(&k, &body, edge, centre).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+    }
+
+    #[test]
+    fn a_plane_cylinder_gap_requires_a_strict_finite_bound() {
+        let cylinder = |axis, radius| Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis,
+            radius,
+            tan_angle: 0.0,
+        };
+        let apart = |z, q: Implicit, reach| {
+            quadric::plane_cylinder_apart_in_ball(Vec3::Z * z, Vec3::Z, &q, Vec3::Z, reach)
+        };
+        let unit = cylinder(Vec3::X, 1.0);
+        assert!(apart(1.25, unit, 2.0));
+        assert!(!apart(1.0, unit, 2.0));
+        assert!(!apart(0.75, unit, 2.0));
+        for reach in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e200] {
+            assert!(!apart(1.25, unit, reach));
+        }
+        assert!(!apart(1.25, cylinder(Vec3::X, 1e200), 2.0));
+        assert!(!apart(1.25, cylinder(Vec3::X * 1e-200, 1.0), 2.0));
+    }
 
     /// The basin's ruled side: rows 46 long at its rim and 20 at its floor.
     #[test]

@@ -154,6 +154,8 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         text: None,
         decimals: None,
         override_text: None,
+        text_height: None,
+        length_format: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet: false,
@@ -3523,6 +3525,39 @@ fn renaming_the_plate_keeps_its_five_dimensions() {
     read_as(&mut s, &five, PLATE);
 }
 
+/// Redo and a drawing's own undo after a rename: the five dimensions still name the body as the
+/// model does.
+#[test]
+fn a_renamed_plates_dimensions_survive_redo_and_drawing_undo() {
+    let (mut s, _, five) = plate_with_five();
+    in_the_model(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+    in_the_model(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "edit.redo", json!({}));
+    let named_base = |s: &mut Session| {
+        for (added, value) in five.iter().zip(PLATE).take(4) {
+            let read = run(s, INSPECT, json!({"dimension": added["dimension"]}));
+            assert_eq!(read["status"], "ok", "{value}: {read}");
+            assert!(!read["record"]["kind"].to_string().contains("Plate"), "{read}");
+        }
+    };
+    named_base(&mut s);
+    // The drawing's last step, which added the fifth, was saved while the body was still the plate.
+    run(&mut s, "edit.undo", json!({}));
+    named_base(&mut s);
+}
+
+/// A body name with a line break is refused, as the drawing's references could not keep it: the
+/// five dimensions still read as the plate's.
+#[test]
+fn a_rename_to_a_name_with_a_line_break_is_refused() {
+    let (mut s, _, five) = plate_with_five();
+    let refused = crate::drawing_scene::tests::with_the_model(&mut s, |s| {
+        s.execute("body.rename", &json!({"body": "Plate", "name": "Base\nPlate"})).expect_err("a line break in a body name")
+    });
+    assert!(refused.to_string().contains("control characters"), "{refused}");
+    read_as(&mut s, &five, PLATE);
+}
+
 /// A point of a reply, `[x, y]`.
 fn xy(v: &Value) -> Vec2 {
     Vec2::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
@@ -3791,6 +3826,23 @@ fn an_inch_dimension_shows_the_decimals_it_asks_for() {
     run(&mut s, "drawing.set", json!({"units": "mm"}));
     reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 0})), 38.1, "38");
     reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 1})), 38.1, "38.1");
+}
+
+/// A half-way inch length rounds as the tolerance beside it does, whatever the conversion left in
+/// its last binary digit. A box 34.925 mm long is 1 3/8 in, which reads back as 1.3749999999999998
+/// in: at 2 decimals it reads "1.38" (with a ±0.005 in tolerance, "1.38 ±0.005"), as 2 3/8 in (60.325
+/// mm, 2.375 in exactly) does "2.38".
+#[test]
+fn a_half_way_inch_dimension_rounds_as_its_tolerance_does() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 34.925, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let view_id = ids::encode(view);
+    let kind = json!({"length": {"edge": [17.4625, 0, 10]}});
+    reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 2})), 34.925, "1.38");
+    let toleranced = json!({"view": view_id, "kind": kind, "decimals": 2, "tolerance": {"plus": 0.005, "minus": 0.005}});
+    reads(&run(&mut s, ADD, toleranced), 34.925, "1.38 ±0.005");
 }
 
 /// In a deferred drawing the layout reads the model as it is now, as `value` and `text` do, while the
@@ -5200,4 +5252,53 @@ fn skew_parallel_and_hostile_intersection_picks_behave_strictly() {
         .unwrap_err()
         .to_string();
     assert!(note_err.contains("end-on"), "{note_err}");
+}
+
+/// #30320: the issue's dome, a profile on YZ whose spline side starts on the axis (from (0, 0)
+/// through (4, 0) and (8, 2) to (12, 5), then up to (12, 8), across to (0, 8) and down the axis),
+/// revolved about Z. Its curved face closes to a point at the origin, the end of one edge only.
+/// On a full section through the axis, that tip is a corner: the dome's height from it to the
+/// centre of the top rim reads 8, the tip saved by its one edge's name as the end of it no other
+/// edge reaches, and reads 8 again after the design is saved and opened.
+#[test]
+fn a_domes_tip_on_its_axis_is_a_corner() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Prof"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [4, 0], [8, 2], [12, 5]]}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 5], [12, 8], [0, 8], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Prof", "axis": "Z"}));
+    run(&mut s, "drawing.create", json!({"template": "iso-a3-part", "projection": "first"}));
+    let (drawing, sheet) = {
+        let d = s.drawing("test").unwrap();
+        (d.id, ids::encode(d.sheets[0].id))
+    };
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "2:1", "position_mm": [100, 180]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({"parent": top["view"], "line": {"kind": "full", "points": [[-20, 0], [20, 0]], "arrows": "left"}, "place": {"at": [260, 180]}}),
+    );
+    let kind = json!({"linear": {"a": [0, 0, 0], "b": {"centre": [12, 0, 8]}, "direction": "vertical"}});
+    let added = run(&mut s, ADD, json!({"view": section["view"], "kind": kind}));
+    reads(&added, 8.0, "8.00");
+    let tip = &added["record"]["kind"]["linear"]["a"];
+    assert_eq!(tip["edges"].as_array().map(Vec::len), Some(1), "the tip, by its one edge: {tip}");
+    assert!(tip.get("centre").is_none() && tip["end_of_first"] == json!("alone"), "{tip}");
+    // The same tip by its one edge, the seam that ends there: the same reference, reading 8.
+    let (body, seam) = {
+        let state = s.model.state();
+        let b = state.bodies.first().unwrap();
+        let at_tip = |p: Option<&Vec3>| p.is_some_and(|p| p.dist(Vec3::ZERO) < 1e-9);
+        let seam = b.mesh().edges.iter().position(|line| at_tip(line.first()) || at_tip(line.last())).unwrap();
+        (b.name.clone(), seam)
+    };
+    let by_edge = json!({"linear": {"a": {"edges": [{"body": body, "index": seam}]}, "b": {"centre": [12, 0, 8]}, "direction": "vertical"}});
+    let by_edge = run(&mut s, ADD, json!({"view": section["view"], "kind": by_edge}));
+    reads(&by_edge, 8.0, "8.00");
+    assert_eq!(by_edge["record"]["kind"]["linear"]["a"], *tip);
+    let mut opened = reopened(&mut s, drawing, "dome-tip.sc");
+    let read = run(&mut opened, INSPECT, json!({"dimension": added["dimension"]}));
+    reads(&read, 8.0, "8.00");
+    assert_eq!(read["record"]["kind"], added["record"]["kind"]);
 }

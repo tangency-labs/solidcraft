@@ -176,6 +176,7 @@ fn mitre_first_reports_the_larger_fit_of_two_size_refusals() {
         face: None,
         why: None,
         builds: false,
+        below: None,
     };
     assert_eq!(larger_fit(too_large(1.5), too_large(2.5)), too_large(2.5));
     assert_eq!(larger_fit(too_large(2.5), too_large(1.5)), too_large(2.5));

@@ -55,6 +55,11 @@ const STEP_LEVEL: i64 = 2;
 fn max_mesh_part() -> usize {
     crate::limits::max_step_bytes()
 }
+/// A Fast save deflates a mesh larger than this, at level 1 ([`part_level`]). A mesh is
+/// coordinates and vertex indices, which deflate to about a third. A design that links a part
+/// placed many times holds one mesh per placement: on the assembly of #24539, 168 MB of linked
+/// meshes deflated to 61 MB in about a second. A smaller mesh is stored, since it saves little.
+const FAST_MESH_DEFLATE_BYTES: usize = 1 << 20;
 /// Every other part is bounded by the file size limit.
 fn max_part() -> usize {
     max_design()
@@ -110,6 +115,12 @@ impl From<solidcraft_format::FormatError> for IoError {
     fn from(e: solidcraft_format::FormatError) -> Self {
         match e {
             solidcraft_format::FormatError::Cancelled => cancelled(),
+            solidcraft_format::FormatError::TooLarge { size, limit } => invalid(format!(
+                "expanded package too large ({} unpacked; the limit is {}). {}",
+                crate::limits::describe(size),
+                crate::limits::describe(limit),
+                crate::limits::how_to_raise()
+            )),
             e => invalid(e),
         }
     }
@@ -422,9 +433,10 @@ fn write_container(
                 let mut metadata = Vec::with_capacity(meshes.len());
                 for mesh in meshes {
                     let bytes = encode_mesh(mesh)?;
-                    // Fast saves store a mesh that fits. One past the file limit is deflated,
-                    // or it could never be saved (#6600). Compact deflates every mesh.
-                    let compress = compression == DesignCompression::Compact || bytes.len() > max_part();
+                    // Fast saves store a small mesh and deflate a large one
+                    // ([`FAST_MESH_DEFLATE_BYTES`], #24539). One past the file limit is always
+                    // deflated, or it could never be saved (#6600). Compact deflates every mesh.
+                    let compress = compression == DesignCompression::Compact || bytes.len() > FAST_MESH_DEFLATE_BYTES || bytes.len() > max_part();
                     let blob = writer.blob(&bytes, "mesh", compress)?;
                     let mut value = replace(mesh, fields([("positions", json!([])), ("triangles", json!([])), ("corner_normals", json!([]))]))
                         .map_err(invalid)?;
@@ -1114,6 +1126,19 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         read_document(&mut self.reader)
     }
 
+    /// [`Self::cache_before_document`], a stale cache's bodies left unread: `Err` with its
+    /// manifest, read and checked as that reads it ([`UnreadStale`]).
+    fn cache_or_stale_manifest(&mut self) -> Option<std::result::Result<(solidcraft_doc::SavedModel, CacheStanding), Value>> {
+        if !self.has_model_cache() {
+            return None;
+        }
+        let document = self.reader.document(max_design()).ok()?;
+        match native_cache::read_manifest(&mut self.reader, &document).ok()? {
+            (manifest, CacheStanding::Stale) => Some(Err(manifest)),
+            (manifest, standing) => native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| Ok((model, standing))),
+        }
+    }
+
     /// [`Self::geometry`] when [`Self::read_document`] follows: it validates the document.
     fn geometry_before_document(&mut self) -> Option<solidcraft_doc::SavedModel> {
         match self.cache_before_document()? {
@@ -1532,21 +1557,70 @@ pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
     Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
 }
 
+/// The model cache another build wrote for a design ([`DesignFile::stale`]), as
+/// [`read_design_file_to_open`] gives it: its manifest read and checked, its bodies not yet. An
+/// open that took the model it keeps for the design uses it for nothing, so it reads it only
+/// where it uses it (#29815), from the same open file.
+pub struct UnreadStale {
+    source: FileSource,
+    manifest: Value,
+}
+
+impl UnreadStale {
+    /// The model, as [`DesignFile::stale`] holds it when read at once: `None` when it cannot be read.
+    pub fn read(self) -> Option<solidcraft_doc::SavedModel> {
+        let mut reader = PackageReader::new(self.source).ok()?;
+        native_cache::decode_geometry(&mut reader, self.manifest).ok()
+    }
+}
+
+/// Another handle on the open file `source`, to read a stale cache later from ([`UnreadStale`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn spare_handle(source: &FileSource) -> Option<FileSource> {
+    source.try_clone().ok()
+}
+
+/// None in a browser, which reads a stale cache at once.
+#[cfg(target_arch = "wasm32")]
+fn spare_handle(_: &FileSource) -> Option<FileSource> {
+    None
+}
+
 /// [`read_design_file`] for opening a design: the document, model, signature presence,
 /// provenance records and (with `verify`) the signature check all come from one open file, so
 /// they describe the same bytes.
 pub fn read_design_file_once(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
-    read_design_file_for(path, notify, verify, false)
+    read_design_file_for(path, notify, verify, false, None)
 }
 
 /// [`read_design_file_once`] for a window, which shows a signed file's model cache while the
 /// design is evaluated from its timeline ([`DesignFile::shown`]). Nothing else reads that cache:
 /// a script's or the CLI's open never decodes it.
 pub fn read_design_file_to_show(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool) -> Result<DesignFile> {
-    read_design_file_for(path, notify, verify, true)
+    read_design_file_for(path, notify, verify, true, None)
 }
 
-fn read_design_file_for(path: &str, notify: Option<impl FnOnce(DesignPreview)>, verify: bool, show_signed: bool) -> Result<DesignFile> {
+/// [`read_design_file_once`], or with `show` [`read_design_file_to_show`], for an open that reads
+/// another build's model cache only where it uses it: an unsigned file's is given unread
+/// ([`UnreadStale`]) rather than in [`DesignFile::stale`].
+pub fn read_design_file_to_open(
+    path: &str,
+    notify: Option<impl FnOnce(DesignPreview)>,
+    verify: bool,
+    show: bool,
+) -> Result<(DesignFile, Option<UnreadStale>)> {
+    let mut unread = None;
+    let file = read_design_file_for(path, notify, verify, show, Some(&mut unread))?;
+    Ok((file, unread))
+}
+
+fn read_design_file_for(
+    path: &str,
+    notify: Option<impl FnOnce(DesignPreview)>,
+    verify: bool,
+    show_signed: bool,
+    unread: Option<&mut Option<UnreadStale>>,
+) -> Result<DesignFile> {
     let _span = solidcraft_profile::span("io", "read_design_file");
     let mut source = open_regular_file(path)?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -1570,12 +1644,25 @@ fn read_design_file_for(path: &str, notify: Option<impl FnOnce(DesignPreview)>, 
             content,
         });
     }
+    let spare = unread.as_ref().and_then(|_| spare_handle(&source));
     let mut reader = DesignContainerReader::new(&mut source)?;
     let signed = reader.has_provenance();
-    let (model, stale, shown) = match if signed && !show_signed { None } else { reader.cache_before_document() } {
-        Some((model, _)) if signed => (None, None, Some(model)),
-        Some((model, CacheStanding::Current)) => (Some(model), None, None),
-        Some((model, CacheStanding::Stale)) => (None, Some(model), None),
+    let cache = match spare.filter(|_| !signed) {
+        // An unsigned file's stale cache, for an open that reads it only where it uses it.
+        Some(spare) => reader.cache_or_stale_manifest().map(|read| read.map_err(|manifest| UnreadStale { source: spare, manifest })),
+        None if signed && !show_signed => None,
+        None => reader.cache_before_document().map(Ok),
+    };
+    let (model, stale, shown) = match cache {
+        Some(Ok((model, _))) if signed => (None, None, Some(model)),
+        Some(Ok((model, CacheStanding::Current))) => (Some(model), None, None),
+        Some(Ok((model, CacheStanding::Stale))) => (None, Some(model), None),
+        Some(Err(stale)) => {
+            if let Some(unread) = unread {
+                *unread = Some(stale);
+            }
+            (None, None, None)
+        }
         None => (None, None, None),
     };
     if let Some(notify) = notify
@@ -3846,6 +3933,7 @@ mod tests {
         };
         let tree = vec![solidcraft_kernel::StepNode {
             name: "block".into(),
+            occurrence: None,
             transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]],
             metadata: Default::default(),
             bodies: vec![0],
@@ -6267,6 +6355,43 @@ mod tests {
         assert!(crate::read_design(&excessive).is_err());
     }
 
+    #[test]
+    fn an_unpacked_size_refusal_names_the_size_the_limit_and_the_remedy() {
+        let mut bomb = write_design_container(&document()).unwrap();
+        let central = bomb.windows(4).position(|v| v == b"PK\x01\x02").unwrap();
+        let name_length = u16::from_le_bytes([bomb[central + 28], bomb[central + 29]]) as usize;
+        let name = String::from_utf8(bomb[central + 46..central + 46 + name_length].to_vec()).unwrap();
+        let size = part_limit(&name) + 1;
+        bomb[central + 24..central + 28].copy_from_slice(&(size as u32).to_le_bytes());
+        let message = crate::read_design(&bomb).unwrap_err().to_string();
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(size as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(part_limit(&name) as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
+    }
+
+    #[test]
+    fn a_total_unpacked_size_refusal_names_the_whole_total() {
+        const MIB: usize = 1 << 20;
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut total = 0;
+        for i in 0..4 {
+            zip.start_file(format!("cache/{i}.bin"), options).unwrap();
+            zip.write_all(&vec![0; 5 * MIB]).unwrap();
+            total += 5 * MIB;
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        crate::limits::test_cap::set(Some(8 * MIB));
+        let limit = max_expanded();
+        let message = crate::read_design(&bytes).unwrap_err().to_string();
+        crate::limits::test_cap::set(None);
+        assert!(message.contains("expanded package too large"), "{message}");
+        assert!(message.contains(&crate::limits::describe(total as u64)), "{message}");
+        assert!(message.contains(&crate::limits::describe(limit as u64)), "{message}");
+        assert!(message.contains(crate::limits::how_to_raise()), "{message}");
+    }
+
     /// Printable text that compresses poorly (93 characters: about 6.5 bits each). No `*`, so
     /// it never ends a STEP comment.
     pub(super) fn noise(length: usize) -> String {
@@ -6506,6 +6631,39 @@ mod tests {
             upgraded.features.iter_mut().for_each(|f| f.least_face_piece_order = true);
             assert_eq!(crate::read_design(&legacy.finish().unwrap().into_inner()).unwrap(), upgraded);
         }
+    }
+
+    /// #24539: a large mesh is deflated by a Fast save too, so a design that links a part placed
+    /// many times does not keep every placement's mesh uncompressed. It reopens unchanged.
+    #[test]
+    fn a_fast_save_deflates_a_large_mesh_and_it_reopens() {
+        let side = 200u32;
+        let positions: Vec<f64> = (0..side * side)
+            .flat_map(|i| {
+                let (x, y) = (f64::from(i % side), f64::from(i / side));
+                [x * 0.5, y * 0.5, f64::from((i % side) * (i / side) % 97) * 0.01]
+            })
+            .collect();
+        let triangles: Vec<u32> = (0..side - 1)
+            .flat_map(|y| (0..side - 1).map(move |x| y * side + x))
+            .flat_map(|v| [v, v + 1, v + side, v + 1, v + side + 1, v + side])
+            .collect();
+        let large = MeshData { name: "Heightfield".into(), positions: positions.into(), triangles: triangles.into(), ..mesh() };
+        let encoded = encode_mesh(&large).unwrap().len();
+        assert!(encoded > FAST_MESH_DEFLATE_BYTES && encoded <= max_part(), "encoded {encoded}");
+        let mut doc = Document::new("Large mesh");
+        doc.add_feature(FeatureKind::MeshImport { file: "heightfield.stl".into(), meshes: vec![large] }, None).unwrap();
+        let bytes = write_design_container_with_compression(&doc, DesignCompression::Fast).unwrap();
+        {
+            let metadata: Value = serde_json::from_slice(&parts(&bytes)["document.json"]).unwrap();
+            let blob = metadata["features"][0]["meshes"][0]["mesh_blob"].as_str().unwrap();
+            let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+            let entry = archive.by_name(blob).unwrap();
+            assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+            assert_eq!(entry.size(), encoded as u64);
+            assert!(entry.compressed_size() < entry.size() / 2, "{} of {} bytes", entry.compressed_size(), entry.size());
+        }
+        assert_eq!(crate::read_design(&bytes).unwrap(), doc);
     }
 
     /// #2721: the limit of a file being imported is the limit of its format, not the design

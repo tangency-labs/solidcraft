@@ -86,7 +86,7 @@ fn deleting_an_independent_base_keeps_the_copied_component() {
     run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Cube"]}));
     let new = copy(&mut s, part)["component"].as_u64().unwrap();
     let base = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap();
-    assert!(!base.inserted && !s.doc.feature_owns_component(base));
+    assert!(base.made_component.is_none() && !s.doc.feature_owns_component(base));
     let (base, others) = (base.id, s.doc.features.iter().filter(|f| f.component == new).count() - 1);
     let (components, occurrences, joints) = (s.doc.components.clone(), s.doc.occurrences.clone(), s.doc.assembly.joints.clone());
     let reply = run(&mut s, "timeline.delete", json!({"feature": base.to_string()}));
@@ -1199,6 +1199,27 @@ fn paste_new_of_an_imported_assembly_copies_its_rigid_group() {
     assert_eq!(s.doc.rigid_group_members(first).len(), s.doc.rigid_group_members(second).len());
     run(&mut s, "component.unlock", json!({"component": import}));
     assert!(s.doc.rigid_group_of(copied).is_some() && s.doc.rigid_group_of(import).is_none());
+}
+
+/// Paste New of an imported assembly: the copied Import records the copied component as the one
+/// it made (#29633), so deleting it takes the copy and its parts, and the original stays whole.
+#[test]
+fn deleting_the_import_of_a_pasted_new_assembly_deletes_only_the_copy() {
+    let path = format!("{}/../../tests/step-conformance/cylinder_twice.step", env!("CARGO_MANIFEST_DIR"));
+    let mut s = Session::default();
+    let original = run(&mut s, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    let kept = (s.doc.components.clone(), s.doc.occurrences.clone(), s.doc.assembly.rigid_groups.clone());
+    let bodies = s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let copied = run(&mut s, "component.paste_new", json!({"component": original}))["component"].as_u64().unwrap();
+    let import_in = |s: &Session, c: u64| s.doc.features.iter().find(|f| f.component == c && f.made_component.is_some()).unwrap().id;
+    let (first, copy) = (import_in(&s, original), import_in(&s, copied));
+    assert_eq!(s.doc.feature(first).unwrap().made_component, Some(original));
+    assert_eq!(s.doc.feature(copy).unwrap().made_component, Some(copied));
+
+    run(&mut s, "timeline.delete", json!({"feature": copy}));
+    assert_eq!((s.doc.components.clone(), s.doc.occurrences.clone(), s.doc.assembly.rigid_groups.clone()), kept);
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), bodies);
+    assert!(s.doc.feature(first).is_some());
 }
 
 /// #11088: Component2 inside Component1 holds a disc (a Ø20 circle on XY extruded 3 mm) and a

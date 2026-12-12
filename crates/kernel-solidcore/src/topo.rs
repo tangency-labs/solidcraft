@@ -11,7 +11,6 @@ use solidcraft_geom::prelude::*;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{Brep, Loop};
 use solidcraft_geom::{Mesh, UnitVec3};
@@ -24,13 +23,7 @@ use crate::history::faces_of;
 use crate::offset::{Surf, surf_from, surf_of};
 use crate::topology::{BodyTopology, TopoLoop, Topology};
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
-pub struct TopoCounts {
-    pub faces: usize,
-    pub edges: usize,
-    pub vertices: usize,
-    pub face_types: BTreeMap<String, usize>,
-}
+pub use solidcraft_kernel_api::measure::TopoCounts;
 
 /// The kind of a face's surface, as counted.
 fn name(s: Option<&Surf>) -> &'static str {
@@ -733,18 +726,7 @@ pub fn merged_topology(b: &Body) -> Result<TopoCounts> {
     })
 }
 
-/// A cylindrical face of a body near a point: where its axis is, which way, its radius, the
-/// extent of the face along the axis (from the axis point), and whether it is a hole (the
-/// material outside the cylinder).
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct CylinderFace {
-    pub axis_point: Vec3,
-    pub axis: UnitVec3,
-    pub radius: f64,
-    pub start: f64,
-    pub end: f64,
-    pub internal: bool,
-}
+pub use solidcraft_kernel_api::picks::CylinderFace;
 
 /// A face's cylinder (its axis pointing the one way for every face of that cylinder), if it
 /// lies on one.
@@ -905,15 +887,6 @@ pub fn cone_face(b: &Body, face: usize) -> Option<(CylinderFace, f64)> {
     }
     let radius = end * half_angle.det_tan();
     (radius.is_finite() && radius > 1e-9).then_some((CylinderFace { axis_point: apex, axis, radius, start, end, internal: !convex }, half_angle))
-}
-
-impl CylinderFace {
-    /// How far `p` is from the face: off its cylinder, and past its ends along the axis.
-    pub fn off(&self, p: Vec3) -> f64 {
-        let v = p - self.axis_point;
-        let along = v.dot(self.axis);
-        ((v - self.axis * along).len() - self.radius).abs() + (self.start - along).max(along - self.end).max(0.0)
-    }
 }
 
 /// Whether any of `b`'s material lies in the ring between radii `r_in` and `r_out` about the

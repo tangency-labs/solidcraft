@@ -56,6 +56,8 @@ use crate::{KernelError, Result, SplitTool, record};
 
 /// Most edge picks.
 const MAX_PICKS: usize = 10_000;
+/// The longest extension by a distance, in mm (a kilometre).
+const MAX_DISTANCE: f64 = 1e6;
 /// How far past its edge, in body sizes, an extension up to a target runs before it is trimmed
 /// back to the target: a target farther than that is not reached.
 const REACH: f64 = 50.0;
@@ -127,8 +129,11 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
         return Err(KernelError::Invalid("an edge point is not finite".into()));
     }
     match opts.limit {
-        ExtendLimit::Distance(d) if !(d.is_finite() && d > 0.0 && d <= 1e6) => {
+        ExtendLimit::Distance(d) if !(d.is_finite() && d > 0.0) => {
             return Err(KernelError::Invalid("the extension distance must be positive".into()));
+        }
+        ExtendLimit::Distance(d) if d > MAX_DISTANCE => {
+            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm")));
         }
         ExtendLimit::Bounds if opts.mode != ExtendMode::Natural => {
             return Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into()));

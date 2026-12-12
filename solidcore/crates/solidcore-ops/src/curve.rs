@@ -48,7 +48,8 @@ use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
 pub use solidcore_record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, PlanePart, PlaneSection,
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget,
+    PlanePart, PlaneSection,
 };
 
 impl crate::session::Answer for solidcore::curve::hermite_curve::CubicStanding {}
@@ -847,6 +848,27 @@ pub fn closest_point_over(
     {
         return Err(Error::Argument);
     }
+    // A non-circular ellipse: cad-geom's certified method (Eberly's root where the range holds
+    // its foot, else a certified branch-and-bound over the range), global where the kernel's
+    // drop solves locally on each piece of its curve cache.
+    let non_circular = matches!(curve, Curve::Ellipse { radii, .. } if radii[0] != radii[1]);
+    if let Some(e) = geom_ellipse(curve).filter(|_| non_circular) {
+        use cad_geom::ellipse_distance::{closest_over, Cancelled, Target};
+        return match closest_over(
+            &e,
+            range,
+            &Target::Point(p.into()),
+            &crate::cancel::is_cancelled,
+        ) {
+            Ok(Some(c)) => Ok(Some(CurvePoint {
+                parameter: c.parameter,
+                point: c.on_ellipse.into(),
+                distance: c.distance,
+            })),
+            Ok(None) => Ok(None),
+            Err(Cancelled) => Err(Error::Cancelled),
+        };
+    }
     let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
     run("curve::closest_point", |k| {
         let made = match from_parameters(k, &record, range) {
@@ -877,6 +899,98 @@ pub fn closest_point_over(
             distance: dropped.distance,
         })))
     })?
+}
+
+/// An ellipse or circle record as cad-geom's ellipse, `origin + radii[0] cos t x + radii[1] sin t
+/// y`: the same parameter. `None` for another curve or one the record's checks refuse.
+fn geom_ellipse(curve: &Curve) -> Option<cad_geom::ellipse_distance::Ellipse> {
+    if check_curve(curve, &mut Budget::input()).is_err() {
+        return None;
+    }
+    let (frame, a, b) = match curve {
+        Curve::Ellipse { frame, radii } => (frame, radii[0], radii[1]),
+        Curve::Circle { frame, radius } => (frame, *radius, *radius),
+        _ => return None,
+    };
+    Some(cad_geom::ellipse_distance::Ellipse::from_frame(
+        frame.origin.into(),
+        frame.x_axis.into(),
+        frame.y_axis.into(),
+        a,
+        b,
+    ))
+}
+
+/// The closest points of `ellipse` (an ellipse or circle record) over `range` of its parameter
+/// (an edge interval, at most one turn) and `target`, with whether they are proved closest
+/// ([`EllipseClosest::certified`], [`EllipseClosest::gap`]): cad-geom's certified method
+/// (`cad_geom::ellipse_distance`). Eberly's root for a point and a closed form for a plane where
+/// the range holds where they come nearest; else a certified Lipschitz branch-and-bound over the
+/// range, the target's nearest point to each point of the ellipse a closed form (a segment, a
+/// circle or arc) or Eberly's (another ellipse). The search asks `cancelled`, and the token over
+/// this thread's ops calls ([`crate::cancel`]), every
+/// [`CANCEL_POLL`](cad_geom::ellipse_distance::CANCEL_POLL) splits.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid ellipse or circle record, a range that is
+/// not an edge interval of it, or a target that is not finite or has no direction where it needs
+/// one (an arc's `angle` outside `(0, 2π]`, its `start` along its normal); [`Error::Cancelled`]
+/// once either says to stop.
+pub fn ellipse_closest(
+    ellipse: &Curve,
+    range: [f64; 2],
+    target: &EllipseTarget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<EllipseClosest> {
+    use cad_geom::ellipse_distance::{closest_over, Cancelled, Target};
+    use cad_geom::UnitVec3;
+    let e = geom_ellipse(ellipse).ok_or(Error::Argument)?;
+    if check_interval(&range, Natural::Periodic).is_err() {
+        return Err(Error::Argument);
+    }
+    let finite = |v: &[f64; 3]| coord_ok(v);
+    let unit = |v: [f64; 3]| UnitVec3::from_unit(v.into()).ok_or(Error::Argument);
+    let target = match target {
+        EllipseTarget::Point { point } if finite(point) => Target::Point((*point).into()),
+        EllipseTarget::Segment { start, end } if finite(start) && finite(end) => {
+            Target::Segment((*start).into(), (*end).into())
+        }
+        EllipseTarget::Arc {
+            center,
+            normal,
+            start,
+            radius,
+            angle,
+        } if finite(center) && finite(start) => Target::arc(
+            (*center).into(),
+            unit(*normal)?,
+            (*start).into(),
+            *radius,
+            *angle,
+        )
+        .ok_or(Error::Argument)?,
+        EllipseTarget::Plane { point, normal } if finite(point) => Target::Plane {
+            point: (*point).into(),
+            normal: unit(*normal)?,
+        },
+        EllipseTarget::Ellipse { curve } => {
+            Target::Ellipse(geom_ellipse(curve).ok_or(Error::Argument)?)
+        }
+        _ => return Err(Error::Argument),
+    };
+    let stop = || cancelled() || crate::cancel::is_cancelled();
+    match closest_over(&e, range, &target, &stop) {
+        Ok(Some(c)) => Ok(EllipseClosest {
+            parameter: c.parameter,
+            on_ellipse: c.on_ellipse.into(),
+            on_target: c.on_target.into(),
+            distance: c.distance,
+            certified: c.certified,
+            gap: c.gap,
+        }),
+        Ok(None) => Err(Error::Argument),
+        Err(Cancelled) => Err(Error::Cancelled),
+    }
 }
 
 /// Point and unit tangent sampled along a free curve at a given arc length
@@ -924,6 +1038,33 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64> {
                 .map_err(crate::error::status),
         )
     })?
+}
+
+/// Exact length of the whole ellipse about `center` that lies in the plane of unit `normal`, its
+/// major axis running to `major_end` and its minor radius `minor_radius`: the frame is
+/// [`cad_geom::frame::ellipse_axes`]'s and the radii its major radius and `minor_radius`,
+/// measured as [`arc_length`] measures an ellipse record over a full turn.
+///
+/// # Errors
+/// [`Error::Argument`] for a `major_end` on `center` (no major direction), a `normal` with no
+/// length, or an ellipse [`arc_length`] refuses.
+pub fn ellipse_length_in_plane(
+    center: [f64; 3],
+    major_end: [f64; 3],
+    normal: [f64; 3],
+    minor_radius: f64,
+) -> Result<f64> {
+    let (x_axis, y_axis, major) =
+        cad_geom::frame::ellipse_axes(center, major_end, normal).ok_or(Error::Argument)?;
+    let ellipse = Curve::Ellipse {
+        frame: solidcore_record::brep::Frame {
+            origin: center,
+            x_axis,
+            y_axis,
+        },
+        radii: [major, minor_radius],
+    };
+    arc_length(&ellipse, Some([0.0, std::f64::consts::TAU]))
 }
 
 /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length from
@@ -1349,6 +1490,38 @@ pub fn stretch_cvs(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// An ellipse in the XY plane, found from its centre, the end of its major axis and the
+    /// plane's normal, is as long as the record ellipse with that frame; equal radii make a
+    /// circle, and a major end on the centre or a normal of no length are refused.
+    #[test]
+    fn an_ellipse_in_a_plane_is_as_long_as_its_record_ellipse() {
+        let (center, normal) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        let len = ellipse_length_in_plane(center, [1.0, 9.0, 3.0], normal, 3.0).unwrap();
+        let record = Curve::Ellipse {
+            frame: solidcore_record::brep::Frame {
+                origin: center,
+                x_axis: [0.0, 1.0, 0.0],
+                y_axis: [-1.0, 0.0, 0.0],
+            },
+            radii: [7.0, 3.0],
+        };
+        let want = arc_length(&record, Some([0.0, std::f64::consts::TAU])).unwrap();
+        assert_eq!(len, want);
+        let circle = ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap();
+        assert!(
+            (circle - 10.0 * std::f64::consts::PI).abs() < 1e-9,
+            "{circle}"
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, center, normal, 3.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, [6.0, 2.0, 3.0], [0.0; 3], 3.0),
+            Err(Error::Argument)
+        );
+    }
 
     /// A line and an arc lying in Z = 0 lie in it over their whole record intervals (the
     /// arc's in radians). The same line tilted out of the plane crosses it once, at its

@@ -296,6 +296,39 @@ impl Plane {
         Ok(off_plane)
     }
 
+    /// Translate the plane and its form without re-fitting its analytic axes.
+    ///
+    /// An exact-mating operation needs the same parameter directions before
+    /// and after movement. Transforming the spline and re-recognising a plane
+    /// can change those directions by rounding even for a pure translation.
+    ///
+    /// # Errors
+    /// A non-finite displacement or a failure to make or translate the spline form.
+    pub fn offset_preserving_frame(&self, distance: f64) -> Result<Self> {
+        let movement = self.position.z_axis() * distance;
+        if ![movement.x, movement.y, movement.z]
+            .into_iter()
+            .all(f64::is_finite)
+        {
+            return Err(SolidError::surface(
+                "plane::offset_preserving_frame",
+                SurfaceFailure::PlaneOffsetDisplacementNotFinite,
+            ));
+        }
+        let mut transform = Axis2Placement::IDENTITY;
+        transform.translate(movement);
+        let mut offset = self.copy();
+        if transform.is_identity(EFF_ZERO) {
+            return Ok(offset);
+        }
+        offset.base_with_nurb()?;
+        offset
+            .base
+            .transform_notifying(&transform, None, &mut |_| Ok(()))?;
+        offset.position.translate(movement);
+        Ok(offset)
+    }
+
     // ---- edits ------------------------------------------------------------------------
 
     /// Scales about the origin (optional, isotropic only) then rotates and moves the
@@ -1977,6 +2010,32 @@ pub(crate) fn global_surface_intersect_into<O: SolutionObject + Copy + PartialEq
 mod tests {
     use super::*;
     use crate::error::SM_ERR_WARNING;
+
+    #[test]
+    fn frame_preserving_offset_moves_both_plane_representations() {
+        let plane = rect();
+        let uv = Point2::new(0.25, 0.75);
+        let before = plane.evaluate_point(uv);
+        for distance in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = plane.offset_preserving_frame(distance).unwrap_err();
+            assert_eq!(
+                error.surface_failure(),
+                Some(&SurfaceFailure::PlaneOffsetDisplacementNotFinite)
+            );
+        }
+        for distance in [0.0, EFF_ZERO * 0.5, EFF_ZERO * 2.0, -0.2] {
+            let offset = plane.offset_preserving_frame(distance).unwrap();
+            let expected = if distance.abs() > EFF_ZERO {
+                distance
+            } else {
+                0.0
+            };
+            let analytic = offset.evaluate_point(uv);
+            let spline = offset.base_with_nurb().unwrap().evaluate_point(uv).unwrap();
+            assert!((analytic.z - before.z - expected).abs() <= f64::EPSILON);
+            assert!((spline.z - analytic.z).abs() <= f64::EPSILON);
+        }
+    }
 
     #[test]
     fn translated_spline_rows_give_one_section_in_either_parameter_direction() {

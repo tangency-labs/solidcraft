@@ -545,6 +545,20 @@ mod mapped_tests {
         same_curve_on(&out, &want, [3.0, 5.0]);
     }
 
+    /// A knot repeated past degree + 1 inside a trim, which the record refuses as "knot
+    /// multiplicity": the control point with no support goes with it.
+    #[test]
+    fn a_trims_interior_knot_run_past_degree_plus_one_is_cut_to_it() {
+        let trim = b::Curve2::Spline {
+            knots: vec![3.0, 3.0, 4.0, 4.0, 4.0, 5.0, 5.0],
+            points: vec![[0.0, 0.0], [1.0, 2.0], [9.0, 9.0], [2.0, -1.0], [3.0, 0.0]],
+        };
+        let want = b::Curve2::Spline { knots: vec![3.0, 3.0, 4.0, 4.0, 5.0, 5.0], points: vec![[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.0, 0.0]] };
+        let out = mapped(&trim, true, [1.0, 0.0], [3.0, 5.0], &|_, _| false, &|_| true).unwrap();
+        check_curve2(&out, &mut Budget::input()).unwrap();
+        assert_eq!(out, want);
+    }
+
     /// A 1.26 µm edge at the start of a straight Bézier whose knots span 1.02e-7 (Siemens NX
     /// writes both, solidcraft#15065) lies on [0, 6.4e-12], and the rest of the curve's edge
     /// starts there, its trim a rounding before it (SMLib's, as handed over). A floor of 1 on the
