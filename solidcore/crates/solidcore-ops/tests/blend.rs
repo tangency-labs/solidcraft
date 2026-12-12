@@ -12104,10 +12104,9 @@ fn the_tangent_end_rib_of_a_round_on_a_ledge_is_certified_to_its_tangent_end() {
                 .iter()
                 .find(|&&f| {
                     let bx = face_bounding_box(&k, &made, f, true).unwrap();
-                    let plane = matches!(
-                        face::surface(&made, f).unwrap().map(|s| s.kind()),
-                        Some(SurfaceKind::Plane(_))
-                    );
+                    let plane = face::surface(&made, f)
+                        .unwrap()
+                        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
                     let beyond = sign * bx.min().x > 30.0 && sign * bx.max().x > 30.0;
                     plane && bx.max().z - bx.min().z > 1.0 && beyond
                 })
