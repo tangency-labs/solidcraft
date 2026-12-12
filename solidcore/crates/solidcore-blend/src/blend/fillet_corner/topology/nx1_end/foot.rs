@@ -14,10 +14,12 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::math::{Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::math::gamma;
 use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{p4::NoObject, Surface, SurfaceKind};
+use crate::surface::surface_cache::p3::definition_bound;
 use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
@@ -197,7 +199,10 @@ pub(super) fn continuation(
         [budget, budget],
         None,
     )?;
-    if !gap.is_some_and(|gap| gap + iso.max_gap_3d <= budget) {
+    // The iso comes from the extended net. Charge its certified distance
+    // to the round's definition and the rounding of the two additions.
+    let bound = definition_bound(&surface);
+    if !gap.is_some_and(|gap| (gap + iso.max_gap_3d + bound) * (1.0 + gamma(2)) <= budget) {
         return Err(outside());
     }
     Ok(Some(Foot {
