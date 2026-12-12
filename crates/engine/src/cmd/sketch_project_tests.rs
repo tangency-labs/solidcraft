@@ -1624,6 +1624,86 @@ fn drawing_on_a_model_vertex_projects_it() {
     assert!(si["constraints"].as_array().unwrap().iter().any(|c| c["type"] == "point_on_curve"), "{si}");
 }
 
+/// A model vertex or edge snapped to while drawing in a sketch of a moved and turned part, or
+/// given as a constraint's operand there, is picked where the world shows it, as
+/// `sketch.project`'s references are: it lands on that corner and that edge. They used to be
+/// looked for at the world point in the part's own frame, and were refused ("the vertex no
+/// longer exists").
+#[test]
+fn drawing_on_a_model_vertex_of_a_moved_part_projects_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [37, -12, 5]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 1, 0], "angle": "30 deg", "origin": [40, 0, 0]}));
+    let frame = s.active_component_frame();
+    let world = |x: f64, y: f64, z: f64| {
+        let p = solidcraft_doc::apply_point(&frame, cad_values::Vec3::new(x, y, z));
+        [p.x, p.y, p.z]
+    };
+    // The part's own XY plane: its top corner (30, 20, 10) projects to (30, 20) there, and a
+    // point on its top front edge to the line y = 0.
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let [x, y, z] = world(30.0, 20.0, 10.0);
+    for corner in [json!({"vertex": [x, y, z]}), json!(format!("vertex:{x},{y},{z}"))] {
+        let r = run(&mut s, "sketch.line", json!({"points": [corner, [60, 45]]}));
+        let l = ids(&r["curves"])[0].clone();
+        let si = inspect(&mut s);
+        let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == l).unwrap()["start"].clone();
+        let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap().clone();
+        assert!(p["link"].is_string(), "{p}");
+        let at = [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()];
+        assert!((at[0] - 30.0).abs() < 1e-6 && (at[1] - 20.0).abs() < 1e-6, "{corner}: {at:?}");
+    }
+    let r = run(&mut s, "sketch.line", json!({"points": [{"on_edge": world(15.0, 0.0, 10.0)}, [15, -15]]}));
+    let l = ids(&r["curves"])[0].clone();
+    let si = inspect(&mut s);
+    let start = si["curves"].as_array().unwrap().iter().find(|c| c["id"] == l).unwrap()["start"].clone();
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == start).unwrap().clone();
+    let at = [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()];
+    assert!((at[0] - 15.0).abs() < 1e-6 && at[1].abs() < 1e-6, "{at:?}");
+    // A constraint's operand on the model is picked in the world alike: a point made coincident
+    // with the corner goes to (30, 20).
+    run(&mut s, "sketch.point", json!({"point": [3, 4], "id": "free"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "free", "b": {"vertex": [x, y, z]}}));
+    let si = inspect(&mut s);
+    let p = si["points"].as_array().unwrap().iter().find(|p| p["id"] == "free").unwrap().clone();
+    let at = [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()];
+    assert!((at[0] - 30.0).abs() < 1e-6 && (at[1] - 20.0).abs() < 1e-6, "{at:?}");
+}
+
+/// A sketch on a face of a part's first placement reads the model where that placement is, even
+/// with another placement of the part active: a snap to the first placement's corner lands on it
+/// as it did before the other placement was activated.
+#[test]
+fn a_face_sketch_snaps_where_its_own_placement_is() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let other = run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let first = s.doc.occurrences.iter().find(|o| o.id != other).unwrap().id;
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": first, "path": [first]}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [15, 10, 10]}, "project_edges": false}));
+    let snapped = |s: &mut Session| {
+        let before: Vec<Value> = inspect(s)["points"].as_array().unwrap().iter().map(|p| p["id"].clone()).collect();
+        run(s, "sketch.point", json!({"point": {"vertex": [30, 20, 10]}}));
+        let si = inspect(s);
+        let p = si["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| !before.contains(&p["id"]) && p["link"].is_string())
+            .unwrap_or_else(|| panic!("{si}"))
+            .clone();
+        [p["at"][0].as_f64().unwrap(), p["at"][1].as_f64().unwrap()]
+    };
+    let at_first = snapped(&mut s);
+    run(&mut s, "component.activate", json!({"component": "Part", "occurrence": other, "path": [other]}));
+    let at_other = snapped(&mut s);
+    assert!((at_first[0] - at_other[0]).abs() < 1e-6 && (at_first[1] - at_other[1]).abs() < 1e-6, "{at_first:?} {at_other:?}");
+}
+
 #[test]
 fn fit_curves_to_a_mesh_section() {
     let mut s = Session::default();
