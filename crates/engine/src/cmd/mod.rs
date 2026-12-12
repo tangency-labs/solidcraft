@@ -9,6 +9,13 @@ macro_rules! created_doc {
     };
 }
 
+/// The params-doc note of a sketch tool that takes `sketch` (see `CommandSpec::allowed_for`).
+macro_rules! sketch_target_doc {
+    () => {
+        "; sketch?: id or name (the sketch to work in; with it the command works with no sketch open; default: the sketch being edited). A snap (\"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", a model vertex or edge) is taken only in the sketch being edited, so give [x,y] in another sketch. While a drawing's sheet sketch is edited, `sketch` may only be that sketch's exact id. `enabled` in engine.commands describes the window's state: it is false while no sketch is open, and a call that names `sketch` still works"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
@@ -20,6 +27,7 @@ macro_rules! planned {
     };
 }
 
+pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
@@ -102,7 +110,7 @@ pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
-pub(crate) use config::put_row;
+pub(crate) use config::{Failures, put_row};
 pub(crate) use construct::GeoForm;
 pub(crate) use construct::GeoFormError;
 pub(crate) use construct::REF as GEO_REF_FORMS;
@@ -111,9 +119,9 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
-pub(crate) use construct::picked_axis;
+pub(crate) use construct::picked_axis_in;
 pub use construct::picked_axis_refs;
-pub(crate) use construct::picked_plane;
+pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
@@ -175,6 +183,7 @@ pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
+pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;

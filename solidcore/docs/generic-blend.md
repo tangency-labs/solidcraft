@@ -535,6 +535,7 @@ root of a scalar or a small system along the trace, solved where it is well cond
 | another spine | corner | Turn, Join, Ball, Roll-over or Setback (§3.2) |
 | its face's boundary: the rail reaches a rim | overflow | the blend kept and trimmed at its crease (§3.4) |
 | a face that cannot hold the ball | fold or room | refused, naming the size that fits (§3.3, §3.5) |
+| the point where its two contacts merge, on the faces' continuations past the edge's ends | closed up | the trace ends there: the continuations only carry the blend to the faces that end it, and past that point there is no blend (the faces are tangent to each other there, and the offsets' intersection branches; `FilletIntersector::closed_up`). Within the edge it is the fading end of §3.1 |
 | another blend's rail on a face both roll on, where their bands only meet | touch | where the rails' intersection proves a point: a vertex on each rail there, placed before the faces are made, so the face between them keeps one loop through the touch ([validity-and-tolerances.md](validity-and-tolerances.md) §4; `fillet_executive/session/touching_rails.rs`). A contact the intersection keeps as a range is not split yet, and bands overlapping by close to the tolerance can still fail where the rails are imprinted on the face (a R6 rail against a straight one, tolerance 4e-5: an overlap of 1e-5 builds, one of 3e-5 can fail) |
 
 ### 3.1 The tangent end
@@ -775,9 +776,14 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
   pocket floor's edge along it), the two faces are given their surface turned into the
   widest gap they leave round the axis and joined across the split, as the shell joins them
-  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Where the seam of a cone or
-  cylinder only touches the chain at a vertex, running on through it (a hole's opening a hair
-  off a cylinder's seam, which the cut leaves touching it within tolerance), the seam's two
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). A piece longer than the blend is
+  joined too where it lies within the reach of the chain's corner at its other end: two chain
+  edges meeting at an angle a under a right angle put the ball against both walls r cot(a / 2)
+  along each, and a seam inside that reach has the corner's blend run on past it (the boss's
+  floor edge meets the pocket wall's at 48.19 degrees, 2.236 r; SolidCraft #30374). Where the
+  seam of a cone or cylinder only touches the chain at a vertex, running on through it (a
+  hole's opening a hair off a cylinder's seam, which the cut leaves touching it within
+  tolerance), the seam's two
   edges lie between the two pieces' blends at the Join whatever the size: the seam is moved off
   the chain whatever the pieces' length (`seam_pieces::seam_touch`; solidcore-ops'
   `tests/blend_seam_band.rs`). Pieces asked at different sizes,
@@ -891,6 +897,25 @@ end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
+A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
+fillets, per the owner (2026-12-10, #2541, #30466). It is a per-fillet choice, the blend's
+`EdgeOverflow` (`FilletSession::set_keep_edges`): `KeepEdges`, the default, or `RollPast`, the crease
+trim above, which a design saved before the choice keeps (SolidCraft's Fillet `overflow`). This applies where the
+round on the continued wall would pass inside the wall's far rim, cutting into the material beyond
+the face it leaves and swallowing that edge. The ball then touches the rim and stays tangent to the
+face it keeps, so the round ends on the body's outline and the edge stays where it is. It rolls on
+the surface tangent to it along the rim: the wall's plane turned about the rim, or its cylinder
+leaned into a cone. Along a
+straight edge the round is still an exact cylinder of the asked radius, its axis `r` from the kept
+face and `r` from the rim.
+
+This is built for a lone round along a straight edge between planes, or along a circular edge
+between a plane square to its axis and a coaxial cylinder, whose ends are cut by planes
+(`crate::blend::fillet_outline`). A round that passes the rim within the tolerance, or whose rail
+stays on its wall, a round wider than both its faces (no ball tangent to one face and through
+the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
+at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
+
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
 under the chamfer, and the chamfer takes exactly what lies in the body. The wall keeps its top as a
@@ -989,6 +1014,7 @@ classification replaced the old try-and-fall-through chain.
 | two cones or cylinders with one touching point | a singular quartic | (12, 2) [9, Thms 19–21] |
 | cone/sphere (sphere/cylinder) with one touching point | a singular quartic | (8, 2) [9, Thm 22] |
 | a round of the ball's radius (its offset collapsed onto its spine, a line or a circle) and a face whose offset crosses that spine (solidcore #2403) | a point | the ball's triangle, (4, 2) |
+| two rounds of the ball's radius whose spines cross: two axes, or an axis or a torus's centre circle and a torus's | a point | the ball's arc between their contact circles, revolved about the line square to both |
 
 A rational spine with a rational radius gives a real rational canal surface [35, Thm 5.1], and a
 rolling ball on a surface with rational offsets along a rational rail is rational [35, §4]; minimal

@@ -103,6 +103,41 @@ fn chat_and_report_keep_japanese_composition_across_logic_polls() {
     }
 }
 
+/// A box that keeps the keyboard asks for it once, not at every frame: asking again restarts the
+/// input method and drops the word being composed (#25765).
+#[test]
+fn a_box_that_keeps_the_keyboard_leaves_the_input_method_alone() {
+    for expression in [false, true] {
+        let ctx = context();
+        let mut text = String::new();
+        let mut draw = |events: Vec<egui::Event>| {
+            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                if expression {
+                    focused_field(ui, &mut text)
+                } else {
+                    focused_text_field(ui, &mut text, "Name")
+                };
+            });
+            (output.platform_output.ime.map(|ime| ime.should_interrupt_composition), text.clone())
+        };
+        for _ in 0..3 {
+            draw(Vec::new());
+        }
+        assert_eq!(draw(Vec::new()).0, Some(false), "expression {expression}: the box is not asked for again");
+        if expression {
+            continue;
+        }
+        let preedit = vec![egui::Event::Ime(egui::ImeEvent::Preedit { text: "ni".into(), active_range_chars: None })];
+        assert_eq!(draw(preedit), (Some(false), "ni".into()), "a word begun");
+        assert_eq!(draw(Vec::new()).0, Some(false), "and kept");
+        assert_eq!(draw(vec![egui::Event::Ime(egui::ImeEvent::Commit("你".into()))]), (Some(false), "你".into()), "and committed");
+        // It still takes the keyboard back from a press elsewhere.
+        draw(pointer(egui::pos2(500.0, 400.0), true));
+        draw(pointer(egui::pos2(500.0, 400.0), false));
+        assert_eq!(draw(typed("a")).1, "你a", "the box keeps the keyboard");
+    }
+}
+
 /// Tab and Shift+Tab into a text box, a value box, a number box and a table cell select their
 /// text, so typing replaces it; a click puts the caret where it lands, as before.
 #[test]

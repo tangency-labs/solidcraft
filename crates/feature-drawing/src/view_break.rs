@@ -6,7 +6,7 @@ use solidcraft_geom::drawing_view::ViewFrame;
 
 use crate::{Refused, Result};
 
-pub use placed::{cut_coordinate, same_shortening_axis, zigzag};
+pub use placed::{CutStroke, MAX_CUT_WORK, cut_coordinate, same_shortening_axis, zigzag};
 
 fn refused(reason: &'static str) -> Refused {
     Refused { operation: "view break", reason }
@@ -35,11 +35,17 @@ pub fn line(frame: &ViewFrame, map: &BreakMap, a: Vec2, b: Vec2) -> Result<Vec<[
     placed::line(&placement(frame)?, map.geometry(), a, b).map_err(invalid)
 }
 
-/// Translate an analytic circular arc only when its whole cut-normal support is
-/// proved to occupy one retained region, or omit it inside one removed band.
-/// Crossings and boundary contacts require curve clipping, which is not supported.
-pub fn arc(frame: &ViewFrame, map: &BreakMap, arc: &Seg2) -> Result<Option<Seg2>> {
+/// Retained pieces of an unbroken circular paper arc, split exactly at the break lines it
+/// crosses, in displayed paper coordinates and the arc's order.
+pub fn arc(frame: &ViewFrame, map: &BreakMap, arc: &Seg2) -> Result<Vec<Seg2>> {
     placed::arc(&placement(frame)?, map.geometry(), arc).map_err(invalid)
+}
+
+/// An unbroken paper stroke cut at the breaks, each retained run in displayed paper
+/// coordinates; curves other than circular arcs as chords within `chord_mm` on paper. It spends
+/// `left`, the view's remaining cutting work (start it at [`MAX_CUT_WORK`]).
+pub fn stroke(frame: &ViewFrame, map: &BreakMap, path: &[Seg2], chord_mm: f64, left: &mut usize) -> Result<CutStroke> {
+    placed::stroke(&placement(frame)?, map.geometry(), path, chord_mm, left).map_err(invalid)
 }
 
 /// A conservative box after clipping the original paper box along the same breaks.
@@ -58,6 +64,12 @@ pub fn marker(frame: &ViewFrame, map: Option<&BreakMap>, original_plane_box: Aab
 /// has no retained area and cannot stand in for a crossing.
 pub fn end_markers(frame: &ViewFrame, map: &BreakMap, parts: &[[Vec2; 2]]) -> Result<Vec<[Vec2; 2]>> {
     placed::end_markers(&placement(frame)?, map.geometry(), parts).map_err(invalid)
+}
+
+/// Break marks of cut strokes ([`stroke`]): their outlines cross a break line only at their cut
+/// points, where a removed part met it, so a stroke that only touches a line is no crossing.
+pub fn cut_end_markers(frame: &ViewFrame, map: &BreakMap, parts: &[[Vec2; 2]], cut_points: &[Vec2]) -> Result<Vec<[Vec2; 2]>> {
+    placed::cut_end_markers(&placement(frame)?, map.geometry(), parts, cut_points).map_err(invalid)
 }
 
 #[cfg(test)]
