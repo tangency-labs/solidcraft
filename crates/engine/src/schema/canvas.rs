@@ -165,7 +165,8 @@ pub struct CanvasEditParams {
     /// Its new width, in mm (above 0, below 1e7); its height follows the image unless `height` is set.
     #[serde(default)]
     pub width: Option<CanvasWidth>,
-    /// Its new explicit height, in mm (above 0, below 1e7), for non-uniform stretching.
+    /// Its new explicit height, in mm (above 0, below 1e7), for non-uniform stretching; or `null`
+    /// to clear it so the height follows the image's aspect again.
     #[serde(default)]
     pub height: Option<CanvasWidth>,
     /// Its new rotation on the plane, in degrees (a number of 1e9 or more is ignored).

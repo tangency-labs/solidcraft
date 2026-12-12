@@ -3511,10 +3511,21 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// the image and their true distance) or straightening it (two points along an edge of the
 /// image and the direction that edge should have, #11989). Live edits of one opening are one
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanvasGripKind {
+    Move,
+    Scale,
+    Rotate,
+    Opacity,
+    FlipH,
+    FlipV,
+    StretchX,
+    StretchY,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CanvasEditDrag {
-    /// 0 move, 1 scale, 2 rotate, 3 opacity, 4 flip_h, 5 flip_v, 6 stretch_x, 7 stretch_y.
-    pub(crate) kind: u8,
+    pub(crate) kind: CanvasGripKind,
     pub(crate) depth: usize,
     pub(crate) pointer: [f64; 2],
     pub(crate) center: [f64; 2],

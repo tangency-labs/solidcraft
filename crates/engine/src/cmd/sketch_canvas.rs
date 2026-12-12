@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("canvas")
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<CanvasEdited>)
-        .params("canvas: id or name; center?, width?, height?, angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
+        .params("canvas: id or name; center?, width?, height?: mm | null (null resets to the image's aspect), angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
     CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch))
         .begins_edit()
         .icon("canvas")
@@ -292,18 +292,25 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     if width.is_some_and(|w| !(w > 1e-6 && w < 1e7)) {
         return Err(bad(cmd, "`width` must be positive"));
     }
-    let height = num(p, "height");
-    if height.is_some_and(|h| !(h > 1e-6 && h < 1e7)) {
-        return Err(bad(cmd, "`height` must be positive"));
-    }
+    let height = match p.get("height") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => {
+            let h = num(p, "height");
+            if h.is_some_and(|h| !(h > 1e-6 && h < 1e7)) {
+                return Err(bad(cmd, "`height` must be positive"));
+            }
+            h.map(Some)
+        }
+    };
     let anchor = anchor_param(p, cmd)?;
     // Unlocking in the same call lets the other changes through.
-    let moves = ["center", "width", "height", "angle", "flip"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let moves = ["center", "width", "angle", "flip"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || height.is_some();
     if (moves || anchor.is_some()) && bool_(p, "locked") != Some(false) {
         refuse_locked(s, i, cmd)?;
     }
     // Clearing the anchor in the same call lets its own placement through.
-    let places = ["center", "width", "height", "angle"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let places = ["center", "width", "angle"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || height.is_some();
     if places && anchor != Some(None) {
         if anchor.is_some() {
             return Err(bad(cmd, "give either `anchor` or `center`, `width` and `angle`: the anchor's sketch places the image"));
@@ -329,7 +336,7 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
         c.width = w;
     }
     if let Some(h) = height {
-        c.height = Some(h);
+        c.height = h;
     }
     if let Some(a) = num(p, "angle") {
         c.angle = a.to_radians();
@@ -367,12 +374,16 @@ fn calibrate(s: &mut Session, p: &Value) -> Result<Value> {
     refuse_anchored(s, i, cmd)?;
     let old = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
     let width = old.width * k;
+    let height = old.height.map(|h| h * k);
     let center = a + (old.center - a) * k;
-    if !(width > 1e-6 && width < 1e7 && width.is_finite() && center.x.is_finite() && center.y.is_finite()) {
+    if !(width > 1e-6 && width < 1e7 && width.is_finite() && center.x.is_finite() && center.y.is_finite())
+        || height.is_some_and(|h| !(h > 1e-6 && h < 1e7 && h.is_finite()))
+    {
         return Err(bad(cmd, "the calibrated canvas size is outside the supported range"));
     }
     let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
     c.width = width;
+    c.height = height;
     c.center = center;
     canvas_reply(cmd, CanvasCalibrated { canvas: c.id, width: c.width, param_warnings: Vec::new() })
 }
@@ -1313,6 +1324,79 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn calibrate_stretched_canvas_preserves_aspect_along_diagonal() {
+        let mut s = Session::default();
+        let id = s
+            .execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "center": [15.0, -10.0], "width": 100.0, "angle": 25.0}))
+            .unwrap()["canvas"]
+            .as_u64()
+            .unwrap();
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 80.0})).unwrap();
+
+        let before = s.doc.canvases[0].clone();
+        assert_eq!(before.height, Some(80.0));
+        let ratio_before = before.height() / before.width;
+        let on_image = |c: &solidcraft_doc::canvas::Canvas, u: f64, v: f64| {
+            let [bl, br, _, tl] = c.corners();
+            bl + (br - bl) * u + (tl - bl) * v
+        };
+        let a_before = on_image(&before, 0.2, 0.25);
+        let b_before = on_image(&before, 0.8, 0.75);
+        let target = 150.0;
+
+        s.execute(
+            "canvas.calibrate",
+            &json!({
+                "canvas": id,
+                "a": [a_before.x, a_before.y],
+                "b": [b_before.x, b_before.y],
+                "distance": target
+            }),
+        )
+        .unwrap();
+
+        let after = &s.doc.canvases[0];
+        assert!(after.height.is_some(), "explicit height remains set and scaled");
+        let a_after = on_image(after, 0.2, 0.25);
+        let b_after = on_image(after, 0.8, 0.75);
+        assert!((a_after.dist(b_after) - target).abs() < 1e-9, "diagonal distance must match entered distance: {}", a_after.dist(b_after));
+        assert!(a_after.dist(a_before) < 1e-9, "point A must stay fixed on the plane");
+        assert!((after.height() / after.width - ratio_before).abs() < 1e-9, "height/width ratio must stay unchanged");
+
+        // Reject calibration when scaled height exceeds supported range even if width stays within it.
+        s.execute("canvas.edit", &json!({"canvas": id, "width": 10.0, "height": 1e6})).unwrap();
+        assert!(s.execute("canvas.calibrate", &json!({"canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": 200.0})).is_err());
+    }
+
+    #[test]
+    fn edit_canvas_height_null_resets_aspect_and_respects_lock_and_anchor() {
+        let mut s = Session::default();
+        let id = s.execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "width": 100.0})).unwrap()["canvas"].as_u64().unwrap();
+        assert_eq!(s.doc.canvases[0].height, None);
+        assert!((s.doc.canvases[0].height() - 50.0).abs() < 1e-9);
+
+        // Stretch height explicitly.
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 90.0})).unwrap();
+        assert_eq!(s.doc.canvases[0].height, Some(90.0));
+        assert!((s.doc.canvases[0].height() - 90.0).abs() < 1e-9);
+
+        // Locked canvas refuses resetting height to null.
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": true})).unwrap();
+        assert!(s.execute("canvas.edit", &json!({"canvas": id, "height": null})).is_err());
+        assert_eq!(s.doc.canvases[0].height, Some(90.0));
+
+        // Unlocking lets height: null clear explicit height back to natural image aspect.
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": false, "height": null})).unwrap();
+        assert_eq!(s.doc.canvases[0].height, None);
+        assert!((s.doc.canvases[0].height() - 50.0).abs() < 1e-9);
+
+        // Anchored canvas also refuses height: null.
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 90.0})).unwrap();
+        s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap();
+        assert!(s.execute("canvas.edit", &json!({"canvas": id, "height": null})).is_err());
     }
 
     /// #18422: a decal on a curved face says the face is curved, not that it no longer exists;

@@ -95,6 +95,8 @@ fn strict_keeps_todays_errors_with_a_canvas() {
         [
             ("canvas.edit", json!({"canvas": c, "width": 0})),
             ("canvas.edit", json!({"canvas": "Canvas1", "width": -1})),
+            ("canvas.edit", json!({"canvas": c, "height": 0})),
+            ("canvas.edit", json!({"canvas": "Canvas1", "height": -1})),
             ("canvas.calibrate", json!({"canvas": c, "b": [1, 0], "distance": 5})),
             ("canvas.calibrate", json!({"canvas": c, "a": [0, 0], "b": [1], "distance": 5})),
             ("canvas.calibrate", json!({"canvas": c, "a": null, "b": [1, 0], "distance": 5})),
@@ -108,7 +110,7 @@ fn strict_keeps_todays_errors_with_a_canvas() {
             ("canvas.straighten", json!({"canvas": c, "a": [0, 0], "b": [1, 0], "angle": 1e12})),
         ]
     };
-    for index in 0..13 {
+    for index in 0..15 {
         let error = |level: ParamCheck| {
             let mut s = crate::schema::tests::session_at(level);
             let c = s.execute("canvas.insert", &json!({"path": png()})).unwrap()["canvas"].as_u64().unwrap();
@@ -183,7 +185,16 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"canvas": 1, "a": [0, 0], "b": [20, 1], "distance": 5}), false),
         ],
     );
-    check(input_schema_for::<CanvasEditParams>(), &[(json!({"canvas": 2, "visible": false}), true), (json!({"visible": false}), false)]);
+    check(
+        input_schema_for::<CanvasEditParams>(),
+        &[
+            (json!({"canvas": 2, "visible": false}), true),
+            (json!({"canvas": 2, "height": 50}), true),
+            (json!({"canvas": 2, "height": null}), true),
+            (json!({"canvas": 2, "height": 0}), false),
+            (json!({"visible": false}), false),
+        ],
+    );
     check(input_schema_for::<CanvasDeleteParams>(), &[(json!({"canvas": "Canvas1"}), true), (json!({}), false)]);
     check(
         input_schema_for::<CanvasToSketchParams>(),
