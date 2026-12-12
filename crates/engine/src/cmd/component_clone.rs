@@ -535,7 +535,7 @@ pub(super) fn build(
     parent_path: Option<Vec<u64>>,
     params: &Value,
 ) -> Result<(Session, Value)> {
-    build_to(s, origin, component, source_occurrence, transform, Destination::New { parent, parent_path }, params).map(|(s, out, _)| (s, out))
+    build_to_retried(s, origin, component, source_occurrence, transform, Destination::New { parent, parent_path }, params).map(|(s, out, _)| (s, out))
 }
 
 /// [`build`] of the contents of `component` of another design (0: the whole design) into
@@ -544,7 +544,7 @@ pub(super) fn build(
 /// its name, part properties, placements and looks. For Break Link, which brings a linked
 /// design's history in.
 pub(super) fn build_into(s: &Session, origin: &Source<'_>, component: u64, into: u64, path: Vec<u64>) -> Result<(Session, Value, Copied)> {
-    build_to(s, origin, component, None, solidcraft_doc::IDENTITY, Destination::Into { component: into, path }, &Value::Null)
+    build_to_retried(s, origin, component, None, solidcraft_doc::IDENTITY, Destination::Into { component: into, path }, &Value::Null)
 }
 
 /// The body of a feature that edits one body at its picked faces, where it names none: it edits the
@@ -711,7 +711,7 @@ fn freeze_body_snapshot(
     Ok((id, face_map))
 }
 
-fn build_to(
+fn build_to_retried(
     s: &Session,
     origin: &Source<'_>,
     component: u64,
@@ -745,12 +745,12 @@ fn build_to_attempt(
     demoted_external: &BTreeSet<u64>,
 ) -> (Result<(Session, Value, Copied)>, Vec<u64>) {
     let mut brought_ids = Vec::new();
-    let res = build_to_inner(s, origin, component, source_occurrence, transform, destination, params, demoted_external, &mut brought_ids);
+    let res = build_to(s, origin, component, source_occurrence, transform, destination, params, demoted_external, &mut brought_ids);
     (res, brought_ids)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_to_inner(
+fn build_to(
     s: &Session,
     origin: &Source<'_>,
     component: u64,
