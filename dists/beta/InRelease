@@ -5,7 +5,7 @@ Acquire-By-Hash: yes
 Architectures: amd64 arm64
 Codename: beta
 Components: main
-Date: Sat, 12 Dec 2026 02:50:13 +0000
+Date: Sat, 12 Dec 2026 04:03:17 +0000
 Description: SolidCraft, open-source parametric 3D CAD (beta)
 Label: SolidCraft
 Origin: SolidCraft
@@ -32,8 +32,8 @@ SHA512:
  1ef2a37c7ae978da72829f4cd3a56666d266d67c3ce6dd69843a2cdc3bc2ccdabae4e994173b9400eb81f8d517bb81fab9425a1da2b8170035e6e2779cd7c0e8              980 main/binary-arm64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCaxy2ZgAKCRD9Jj+V/LjA
-Gm5UAQDaP0rrevep7pOd6JXgGIbmL/TIMjciY4h+Le89+ylJqAEA7xZuYfNDLshS
-iGskhfyUW7q9RfjTEnQ5AX2dZV4UOwA=
-=Knv5
+iHUEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCaxzHhQAKCRD9Jj+V/LjA
+GsLtAP9343zEjDMOEr+5EytwCF9ttdcFfUlliNqR6aU/TwSDrgD/berQ159mdbEj
+iB9ZuX7+NweB5OSr9zwacthRVvHCvgE=
+=djhH
 -----END PGP SIGNATURE-----
