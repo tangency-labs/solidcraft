@@ -845,6 +845,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::PatternRect { .. }) {
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+    } else if matches!(d.kind, Kind::Align { .. }) {
+        enter |= align_rows(app, d, host);
     } else if matches!(d.kind, Kind::Move { .. }) {
         // Object (above), Selection, then the Move Type and its own picks.
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
@@ -1799,6 +1801,55 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
+/// Align (#21331): From, To, Flip and Angle on top; the axes, Object Type and the bodies or
+/// components that move besides the From pick's under Options; the snaps under Advanced.
+fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    picks_range(host, d, &app.session, 1..d.inputs.len().min(3), PickLayout::Inline);
+    let blocked = crate::dialogs_align::flip_blocked(app, d);
+    let Kind::Align { flip, components, axes, angle } = &mut d.kind else { return false };
+    let (mut on, components, mut xyz, mut turn) = (*flip, *components, *axes, angle.clone());
+    // Flip is drawn off and disabled with the reason it has no effect; its ticked value is kept.
+    let mut off = false;
+    let flip_field = Field::toggle("flip", "Flip", if blocked.is_some() { &mut off } else { &mut on }).enabled(blocked.is_none());
+    render(
+        host,
+        [match blocked {
+            Some(why) => flip_field.with_help(solidcraft_ui_text::tr_by_id(why)),
+            None => flip_field,
+        }],
+    );
+    // A turn about the target's direction after the move (#6257).
+    let enter = !components && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none"))]);
+    if let Kind::Align { flip, angle, .. } = &mut d.kind {
+        (*flip, *angle) = (on, turn);
+    }
+    if host.expanded("align_options", "Options", false) {
+        if !components {
+            let [x, y, z] = &mut xyz;
+            render(host, [Field::toggle("x", "X", x), Field::toggle("y", "Y", y), Field::toggle("z", "Z", z)]);
+        }
+        align_object_type_row(d, host);
+        picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+    }
+    // Auto takes what each pick is: a face its plane, a round edge or face its circle, a point
+    // itself. The snaps only change that for a face (its centre, or a joint origin).
+    let snaps = &crate::dialogs_align::SNAPS[..if components { 2 } else { 3 }];
+    if host.expanded("align_advanced", "Advanced", false) {
+        for (label, key) in [("From Snap", "from_snap"), ("To Snap", "to_snap")] {
+            extra_choice(host, &mut d.extra, label, key, key, snaps);
+        }
+    }
+    if let Kind::Align { axes, .. } = &mut d.kind {
+        *axes = xyz;
+    }
+    // A part inside a subassembly placed more than once sits where that shared definition says:
+    // aligning it moves it in every placement.
+    if components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
+        render(host, [Field::warning("shared_alignment", tr(ALIGN_SHARED_WARNING))]);
+    }
+    enter
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
@@ -1962,51 +2013,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
         }
         // The angle turns the plane from its reference, so it shows once one is picked.
-        Kind::Align { flip, components, axes: [ax, ay, az], angle } => {
-            // Where on the picked face or edge to snap: as picked (a face turns to meet
-            // the other, an edge at its middle), its center, a round one's center, or, for bodies,
-            // the joint origin the Joint dialog makes of it (found again as the part changes, #6257).
-            let snaps: &[(&str, &str)] = if *components {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle")]
-            } else {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle"), ("Joint Origin", "origin")]
-            };
-            // A planar To face as the plane it lies in: the moved face comes onto it along its
-            // normal only, without sliding across to the picked point.
-            let to_snaps: &[(&str, &str)] = if *components {
-                snaps
-            } else {
-                &[("As Picked", "picked"), ("Center", "center"), ("Circle Center", "circle"), ("Joint Origin", "origin"), ("Onto Plane", "plane")]
-            };
-            for (label, key, choices) in [("From Snap", "from_snap", snaps), ("To Snap", "to_snap", to_snaps)] {
-                extra_choice(host, &mut d.extra, label, key, key, choices);
-            }
-            if *components {
-                render(host, [Field::section("feature_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
-            } else {
-                // A turn about the target's direction after the move (#6257).
-                enter |= render(host, [Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none"))]);
-                render(
-                    host,
-                    [Field::section(
-                        "feature_options",
-                        "Options",
-                        true,
-                        vec![
-                            Field::toggle("flip", "Flip", flip),
-                            Field::toggle("x", "X", ax),
-                            Field::toggle("y", "Y", ay),
-                            Field::toggle("z", "Z", az),
-                        ],
-                    )],
-                );
-            }
-            // A part inside a subassembly placed more than once sits where that shared
-            // definition says: aligning it moves it in every placement.
-            if *components && align_moves_shared(&app.session, d.inputs.first().map_or(&[], |i| i.items.as_slice())) {
-                render(host, [Field::warning("shared_alignment", tr(ALIGN_SHARED_WARNING))]);
-            }
-        }
+        // Its rows are drawn with its picks (`align_rows`).
+        Kind::Align { .. } => {}
         Kind::BoundaryFill { operation, cells, .. } => {
             render(host, [Field::value("cell_count", "Cells", &cells.len().to_string())]);
             if cells.is_empty() {
