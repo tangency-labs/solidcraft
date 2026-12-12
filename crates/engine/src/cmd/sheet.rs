@@ -245,7 +245,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          left between the bend's sides, 180° less it; the bend table gives both, and a flange's `angle` is always the bend angle); \
          unfold_method?: k_factor|deduction|allowance (where the bends' K-factor comes from: k_factor, default, or worked out from \
          unfold_value, a press brake chart's 90° bend deduction or allowance for this thickness and radius); unfold_value? (length expression); \
-         active?: bool; delete?: bool; material?: text (the material the rule is for, a label saved with it); \
+         active?: bool; delete?: bool (refused while a sheet metal feature uses the rule); material?: text (the material the rule is for, a label saved with it); \
          gauge?: with material, a gauge (16 ga) or metric thickness (1.5 mm) of the standard library (sheet.rule_library): the rule takes its thickness and keeps its own bend radius; \
          its K-factor is the bend model's estimate at the rule's R/T for bend_method?: air|bottoming|coining (default air), said in notes, \
          unless k_factor is given; notes also say when the radius is under the material's published minimum",
@@ -1659,6 +1659,19 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.manage_rules";
     let name = sheet_rule_name(p.get("name").unwrap_or(&Value::Null)).map_err(|why| bad(cmd, why))?.to_string();
     if bool_(p, "delete").unwrap_or(false) {
+        // A feature that kept using a deleted rule would quietly take another rule's thickness.
+        let users = s.doc.sheet_rule_users(&name);
+        if !users.is_empty() && s.doc.sheet.rules.iter().any(|r| r.name == name) {
+            let shown = users.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            let more = if users.len() > 5 { format!(" and {} more", users.len() - 5) } else { String::new() };
+            return Err(bad(
+                cmd,
+                format!(
+                    "the sheet metal rule `{name}` is used by {shown}{more}: give them another rule first \
+                     (a feature that names no rule uses the active rule)"
+                ),
+            ));
+        }
         let doc = s.doc_mut();
         let before = doc.sheet.rules.len();
         doc.sheet.rules.retain(|r| r.name != name);

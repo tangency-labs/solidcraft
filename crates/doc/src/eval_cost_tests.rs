@@ -2763,6 +2763,21 @@ fn saved_pattern_slots_count_toward_the_state_budget() {
     assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
 }
 
+#[test]
+fn a_saved_bodys_text_counts_toward_the_state_budget() {
+    use serde_json::json;
+    let mut doc = Document::new("Long body text");
+    plate_with_holes(&mut doc, 0, 0, 0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(saved.final_state().is_ok());
+    // One body's megabyte of text, held 3,200 times over: each reference clones the text.
+    saved.records["model_bodies"][0]["split_from"] = json!("x".repeat(1 << 20));
+    saved.records["states"][0]["bodies"] = json!(vec![[0, 1]; 3_200]);
+    assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
+}
+
 /// The dirty check and autosave compare the whole document after every edit; a scanned
 /// part's shared triangles must not be read for that. A coordinate that equals nothing (not a
 /// number) shows whether the shared arrays were read: only reading them makes a mesh differ
@@ -3004,6 +3019,7 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let round = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -3037,6 +3053,7 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -3858,6 +3875,7 @@ fn marking(p: Vec3) -> FeatureKind {
         starts: 1,
         ease_out: None,
         to_bottom: false,
+        clearance: None,
         tip: Default::default(),
         chamfer_angle: None,
         chamfer_depth: None,
@@ -6735,6 +6753,7 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(kind, None).unwrap()
 }
@@ -6770,6 +6789,7 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         };
         let fillet = doc.add_feature(kind, None).unwrap();
         // Evaluated apart from the preview (no shared cache): the fast run alone.
@@ -6834,6 +6854,7 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -6944,6 +6965,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7942,6 +7964,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("FilletC"),
         )
@@ -9247,6 +9270,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             turn: Default::default(),
             tangent_chain: false,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         },
         None,
     )
@@ -10851,6 +10875,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("BaseFillet"),
         )
@@ -10975,6 +11000,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("ArmFillet"),
         )
@@ -11282,6 +11308,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
@@ -11585,6 +11612,7 @@ fn bench_placement_reuse_parametric() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some(&format!("Fillet{i}")),
             )
@@ -12402,6 +12430,11 @@ fn fingerprint_before_hole_thread_note(
         "loft-joined-sections".hash(&mut h);
         "loft-pairing-16528".hash(&mut h);
     }
+    if let FeatureKind::Loft { rails, .. } = &f.kind
+        && rails.len() >= 3
+    {
+        "loft-many-rails-joined-25084".hash(&mut h);
+    }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
     {
@@ -12434,9 +12467,10 @@ fn fingerprint_before_hole_thread_note(
     h.finish()
 }
 
-/// #27509: a design saved before the skipped-thread note kept its tapped hole's result, which
-/// has no note. The hole's fingerprint now carries a marker, as saved body copies do, so the
-/// saved result is refused and the hole is evaluated again once, with its note.
+/// #27509: a design saved before a tapped hole's note kept its result, which has no note. The
+/// hole's fingerprint now carries a marker, as saved body copies do, so the saved result is
+/// refused and the hole is evaluated again once, with its note: here the warning of a thread
+/// depth longer than its wall (#30844).
 #[test]
 fn saved_tapped_holes_without_thread_marker_rebuild() {
     let mut doc = Document::new("tapped hole over a bore");
@@ -12450,7 +12484,7 @@ fn saved_tapped_holes_without_thread_marker_rebuild() {
     }
     doc.add_feature(bore, None).unwrap();
     // A tapped hole over the same bore: it removes nothing, and asks for 20 mm of thread on a
-    // wall 8 mm long, so its thread is skipped and the hole says so.
+    // wall 8 mm long, so it threads the whole wall and says so.
     let mut tapped = m8_hole(at, false);
     if let FeatureKind::Hole { thread, thread_depth, .. } = &mut tapped {
         *thread = Some("M8".into());
@@ -12458,7 +12492,7 @@ fn saved_tapped_holes_without_thread_marker_rebuild() {
     }
     let id = doc.add_feature(tapped, None).unwrap();
     let model = built(&doc);
-    let note = "the hole is not threaded: its wall cannot take the thread";
+    let note = "thread depth 20 mm is longer than the 8 mm wall; threaded along the whole wall";
     let warning = model.result(id).unwrap().warning.clone().unwrap_or_default();
     assert!(warning.contains(note), "{warning}");
     let mut saved = model.saved(&doc).unwrap();
@@ -12813,6 +12847,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some("ArmFillet"),
             )
@@ -14047,6 +14082,7 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
                     turn: Default::default(),
                     tangent_chain: true,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some("TooLargeFillet"),
             )
@@ -14088,6 +14124,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         cut_split: None,
         grown: None,
         tab_slot: None,
+        mating: None,
         pattern_left_out: None,
         pattern_body_layout: None,
         member_ends: None,
@@ -14564,6 +14601,7 @@ fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(fillet, Some("CornerFillets")).unwrap();
     for (idx, &[x, y]) in lug_centers.iter().enumerate() {
@@ -14804,6 +14842,45 @@ fn ok_takes_its_previews_round_and_only_checks_it() {
     let other_model = counted(|| elsewhere.evaluate(&rounded));
     assert_eq!((other_model.blends, other_model.unchecked_builds_taken), (1, 0));
     assert_eq!(elsewhere.state().digest(), fresh.state().digest());
+}
+
+/// Applying a face offset can take the exact geometry of its preview, while running the
+/// same validity check and keeping the same model as a fresh build of the feature.
+#[test]
+fn ok_checks_its_previewed_face_offset_without_building_it_again() {
+    if one_core("ok_checks_its_previewed_face_offset_without_building_it_again") {
+        return;
+    }
+    let mut before = Document::new("offset block");
+    block(&mut before, "Block", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    let mut after = before.clone();
+    let offset = after
+        .add_feature(
+            FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(10.0, 10.0, 20.0))], distance: "5".into(), body: Some("Block".into()) },
+            Some("Offset top"),
+        )
+        .unwrap();
+    let mut apply = Model::new();
+    apply.evaluate(&before);
+    let preview = previewed(&apply, &after);
+    let built = preview.result(offset).unwrap();
+    assert!(built.error.is_none() && built.unchecked.as_ref().is_some_and(|b| b.deferred), "{:?}", built.error);
+    let mut fresh = apply.clone();
+    fresh.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    fresh.evaluate(&after);
+    apply.prime_also(&preview);
+    let work = counted(|| apply.evaluate(&after));
+    apply.unprime();
+    assert_eq!((work.unchecked_builds_taken, work.detached_checks, apply.last_recomputed), (1, 1, 0));
+    let applied = apply.result(offset).unwrap();
+    assert!(applied.error.is_none());
+    assert!(applied.unchecked.is_none());
+    assert!(built.results.is_some());
+    assert_eq!(applied.results, built.results);
+    assert_eq!(apply.state().digest(), fresh.state().digest());
+    let state = apply.state();
+    let volume = kernel::measure(&state.bodies[0].body).unwrap().volume;
+    assert!((volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
 }
 
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
@@ -15496,6 +15573,7 @@ fn plate_of_rounded_holes(count: usize) -> Document {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
     let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
@@ -17171,4 +17249,203 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
     doc.features.insert(sketch_at, mirror);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[sketch]), 0);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
+}
+
+/// A stack of parts on face-to-face joints, each part's sketch projecting a plane of the part
+/// below it (a feature that reads placements, where a capture step solves the joints), then a
+/// Capture Position. At those steps the joints name faces of parts not built yet. Returns the
+/// design and the loose part's occurrence the capture moves.
+fn stacked_capture_design(parts: usize) -> (Document, u64) {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("stacked capture lookups");
+    doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
+    let comps: Vec<u64> = (0..parts).map(|k| doc.add_component(Some(&format!("P{k}")), 0).unwrap()).collect();
+    let loose = doc.add_component(Some("Loose"), 0).unwrap();
+    let occ = |doc: &Document, comp: u64| doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    for (k, &comp) in comps.iter().enumerate() {
+        if k > 0 {
+            // A plane of the part below, projected into this part's sketch.
+            let below = comps[k - 1];
+            let plane = doc
+                .add_feature(
+                    FeatureKind::ConstructionPlane {
+                        plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "5 mm".into() },
+                    },
+                    Some(&format!("Plane{k}")),
+                )
+                .unwrap();
+            doc.feature_mut(plane).unwrap().component = below;
+            let mut sk = Sketch::new();
+            let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+            let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+            sk.add_line_pts(p0, p1, None).unwrap();
+            sk.add_link(
+                solidcraft_sketch::LinkKind::Project,
+                solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane },
+                &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
+            )
+            .unwrap();
+            let sk_id =
+                doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some(&format!("S{k}"))).unwrap();
+            doc.feature_mut(sk_id).unwrap().component = comp;
+        }
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(0.0, 0.0, 10.0 * k as f64)),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Box{k}")),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    }
+    let id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(50.0, 0.0, 0.0)),
+                length: "5 mm".into(),
+                width: "5 mm".into(),
+                height: "5 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("LooseBox"),
+        )
+        .unwrap();
+    doc.feature_mut(id).unwrap().component = loose;
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    for k in 1..parts {
+        let pick = Vec3::new(5.0, 5.0, 10.0 * k as f64);
+        let top = joints::face_name_at(&doc, &seed.state(), comps[k - 1], pick, false).unwrap();
+        let bottom = joints::face_name_at(&doc, &seed.state(), comps[k], pick, false).unwrap();
+        let (a, b) = (occ(&doc, comps[k - 1]), occ(&doc, comps[k]));
+        doc.assembly.joints.push(Joint {
+            id: 100 + k as u64,
+            name: format!("J{k}"),
+            kind: if k % 2 == 0 { JointKind::Rigid } else { JointKind::Revolute },
+            a: JointOrigin::new(a, Snap::FaceCenter { pick, face: Some(top), x: None }),
+            b: JointOrigin::new(b, Snap::FaceCenter { pick, face: Some(bottom), x: None }),
+            values: if k % 2 == 0 { Vec::new() } else { vec![0.0] },
+            limits: if k % 2 == 0 { Vec::new() } else { vec![None] },
+            dynamics: Vec::new(),
+            flip: true,
+            offset: 0.0,
+            offset_xy: [0.0; 2],
+            angle: 0.0,
+            suppressed: false,
+            exprs: Default::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+        });
+    }
+    let loose_occ = occ(&doc, loose);
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![CapturedOccurrenceMove {
+                occurrence: loose_occ,
+                space: MoveSpace::Local,
+                translate: ["dx".into(), "0".into(), "0".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: None,
+                path: None,
+            }],
+            joints: vec![CapturedJoint { joint: 101, values: vec![0.3], exprs: Vec::new() }],
+        },
+        Some("Capture"),
+    )
+    .unwrap();
+    doc.occurrences.iter_mut().find(|o| o.id == loose_occ).unwrap().base_transform = Some(IDENTITY);
+    doc.assembly.joints.iter_mut().find(|j| j.id == 101).unwrap().base_values = Some(vec![0.0]);
+    (doc, loose_occ)
+}
+
+/// Joint origins on a part's bodies looked up and not found while `f` runs on this thread.
+fn failed_lookups(f: impl FnOnce()) -> usize {
+    let before = joints::FAILED_LOOKUPS.with(Cell::get);
+    f();
+    joints::FAILED_LOOKUPS.with(Cell::get) - before
+}
+
+/// What an evaluation gave, to compare a model with one evaluated from scratch: each result's
+/// id, fingerprint, error, warning, whether it was skipped and its bodies, then the placements
+/// and joint values the captures resolved.
+type Outcome = (Vec<ResultOutcome>, BTreeMap<u64, Mat>, BTreeMap<u64, CapturedJoint>);
+type ResultOutcome = (u64, u64, Option<String>, Option<String>, bool, Vec<(String, u64, usize, u64)>);
+
+/// [`Outcome`] of `model`.
+fn evaluated_outcome(model: &Model) -> Outcome {
+    let results: Vec<_> = model
+        .results
+        .iter()
+        .map(|r| {
+            let bodies: Vec<_> = r.state.bodies.iter().map(|b| (b.name.clone(), b.component, b.body.face_count(), b.body.size().to_bits())).collect();
+            (r.id, r.fingerprint, r.error.clone(), r.warning.clone(), r.skipped, bodies)
+        })
+        .collect();
+    (results, model.resolved_occurrences().clone(), model.resolved_joints().clone())
+}
+
+#[test]
+fn a_capture_step_looks_for_a_missing_face_once_per_model_state() {
+    let (mut doc, loose_occ) = stacked_capture_design(5);
+    let mut model = Model::new();
+    let first = failed_lookups(|| model.evaluate(&doc));
+    // The faces of the parts above each sketch are not built yet where it is solved.
+    assert!(first > 0, "the joints name faces not built yet at some capture steps");
+    let fresh = |doc: &Document| {
+        let mut cold = Model::new();
+        cold.no_cache = true;
+        cold.evaluate(doc);
+        cold
+    };
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&doc)));
+
+    // A placement change alone: the steps are solved on the same model states again, and the
+    // faces missing from them are not looked for again.
+    doc.set_param("dx", "40 mm", Some("mm"), None).unwrap();
+    let moved = failed_lookups(|| model.evaluate(&doc));
+    assert_eq!(model.last_recomputed, 1, "only the capture is evaluated again");
+    assert_eq!(moved, 0, "the faces found missing on these states are not looked for again (was {first} per evaluation)");
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&doc)));
+    assert!(model.resolved_occurrences().contains_key(&loose_occ));
+
+    // A captured joint value changed, then the design as it was (an undo).
+    let before = doc.clone();
+    if let Some(FeatureKind::CapturePosition { joints, .. }) = doc.features.last_mut().map(|f| &mut f.kind) {
+        joints[0].values = vec![0.6];
+    }
+    assert_eq!(failed_lookups(|| model.evaluate(&doc)), 0);
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&doc)));
+    assert_eq!(failed_lookups(|| model.evaluate(&before)), 0);
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&before)));
+
+    // A joint that names a face no part has: it fails at every step, with the same error.
+    let mut lost = before.clone();
+    if let Some(j) = lost.assembly.joints.iter_mut().find(|j| j.id == 102)
+        && let crate::joints::Snap::FaceCenter { face, .. } = &mut j.b.snap
+    {
+        *face = Some("F999999:top".into());
+    }
+    let first = failed_lookups(|| model.evaluate(&lost));
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&lost)));
+    lost.set_param("dx", "10 mm", Some("mm"), None).unwrap();
+    // Only on the state the capture makes again, where the placements are taken at the end.
+    let again = failed_lookups(|| model.evaluate(&lost));
+    assert!(again <= 1 && first > again, "{again} lookups failed again, {first} the first time");
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&lost)));
+    let solved = joints::solve(&lost, &model.state());
+    assert!(solved.errors.iter().any(|(id, _, _)| *id == 102), "{:?}", solved.errors);
 }

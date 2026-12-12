@@ -1,0 +1,1 @@
+exchange: an imported shell stitch keeps a vertex on a closed face's pole when gluing (#31120)
