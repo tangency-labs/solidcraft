@@ -2415,6 +2415,122 @@ fn a_window_rim_round_runs_through_its_near_tangent_joins() {
     }
 }
 
+/// The three-point arc from `a` to `b` round the side of their chord away from `c`, its half
+/// sweep `half` radians, counter-clockwise; with its radius.
+fn arc_past_chord(a: [f64; 2], b: [f64; 2], c: [f64; 2], half: f64) -> (Curve, f64) {
+    let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+    let (d, u) = ([b[0] - a[0], b[1] - a[1]], [c[0] - m[0], c[1] - m[1]]);
+    let (chord, l) = (det::hypot(d[0], d[1]), det::hypot(u[0], u[1]));
+    let radius = chord / 2.0 / det::sin(half);
+    let back = radius * det::cos(half) / l;
+    let o = [m[0] + u[0] * back, m[1] + u[1] * back];
+    let first = if d[0] * u[1] - d[1] * u[0] > 0.0 {
+        a
+    } else {
+        b
+    };
+    let arc = Curve::Arc {
+        center: [o[0], o[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [(first[0] - o[0]) / radius, (first[1] - o[1]) / radius, 0.0],
+        radius,
+        start: 0.0,
+        end: 2.0 * half,
+    };
+    (arc, radius)
+}
+
+/// #30357: a U-channel, its walls 20 thick, its outline lines and quarter arcs (R 40 inside,
+/// R 60 outside), the inner arcs drawn through three points so that each meets its two lines
+/// `kink` degrees off tangent: past it (`kink` > 0) or short of it. The inner
+/// line-arc-line-arc-line chain of the top is rounded as one. At each join a cylinder and a
+/// torus of one radius turn round a sharp upright edge, mitred: they touch where their rails
+/// cross, where the trace of their intersection stopped short and the result was open ("not a
+/// closed solid"), at some radii and not at others. Now the mitre is made section by section,
+/// as two rounds kept as their definitions are (#23151).
+///
+/// The volume taken off: at `s` from the wall the round is `g(s) = r - sqrt(r^2 - (r - s)^2)`
+/// under the top, along the outline's offset by `s`, so it takes the integral of `g(s) L(s)`
+/// over 0..r, `L` the offset's length. A join is where the line's offset crosses the arc's.
+/// With `x(s) = sqrt((R + s)^2 - (R cos(kink) + s)^2)` the crossing's distance from the foot of
+/// the arc's centre on the line, the line ends `x(s) - x(0)` further on for an arc past
+/// tangent (that much sooner for one short of it), and the arc turns `asin(x(s) / (R + s))`
+/// past its quarter (short of it). With `s = r (1 - cos a)`, `g = r (1 - sin a)`, smooth in `a`.
+#[test]
+fn a_round_runs_through_lines_and_arcs_just_off_tangent() {
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    let channel = |kink: f64| {
+        let quarter = 45.0_f64.to_radians();
+        let inner = quarter + kink.to_radians();
+        let (right, radius) = arc_past_chord([140.0, 40.0], [100.0, 0.0], [100.0, 40.0], inner);
+        let (left, _) = arc_past_chord([-100.0, 0.0], [-140.0, 40.0], [-100.0, 40.0], inner);
+        let (outer_left, _) =
+            arc_past_chord([-160.0, 40.0], [-100.0, -20.0], [-100.0, 40.0], quarter);
+        let (outer_right, _) =
+            arc_past_chord([100.0, -20.0], [160.0, 40.0], [100.0, 40.0], quarter);
+        let profile = [
+            line([140.0, 200.0], [140.0, 40.0]),
+            right,
+            line([100.0, 0.0], [-100.0, 0.0]),
+            left,
+            line([-140.0, 40.0], [-140.0, 200.0]),
+            line([-140.0, 200.0], [-160.0, 200.0]),
+            line([-160.0, 200.0], [-160.0, 40.0]),
+            outer_left,
+            line([-100.0, -20.0], [100.0, -20.0]),
+            outer_right,
+            line([160.0, 40.0], [160.0, 200.0]),
+            line([160.0, 200.0], [140.0, 200.0]),
+        ];
+        let up = [0.0, 0.0, 1.0];
+        let b = extrude(&profile, up, 100.0, 0.0, DraftCorner::default(), true).unwrap();
+        let middle = 40.0 - 40.0 * det::sin(quarter);
+        let picks = [
+            [140.0, 120.0],
+            [140.0 - middle, middle],
+            [0.0, 0.0],
+            [middle - 140.0, middle],
+            [-140.0, 120.0],
+        ];
+        let edges = picks.map(|p| nearest_edge(&b, [p[0], p[1], 100.0]));
+        (b, edges, radius)
+    };
+    // 0.0769 degrees: the issue's arcs, their middle points rounded to 0.1
+    for kink in [0.0, 0.01, 0.0769, 0.1, 0.2, -0.01, -0.0769, -0.1, -0.2] {
+        for r in [5.0, 12.0, 16.0] {
+            let (b, edges, radius) = channel(kink);
+            let before = volume(&b);
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("kink {kink}, r {r}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "kink {kink}, r {r}: {report}");
+            // the walls, the ends and the bottom are 14 faces; the rounds 5 more
+            assert_eq!(b.counts().unwrap()[0], 19, "kink {kink}, r {r}");
+            let t = kink.to_radians();
+            let side = if kink < 0.0 { -1.0 } else { 1.0 };
+            let at = |a: f64| {
+                let s = r * (1.0 - det::cos(a));
+                let (turn, off) = (radius + s, radius * det::cos(t) + s);
+                let x = (turn * turn - off * off).max(0.0).sqrt();
+                let grown = x - radius * det::sin(t).abs();
+                let lines = 2.0 * 160.0 + 200.0 - 4.0 * side * grown;
+                let arcs = turn * (PI + 4.0 * side * det::asin(x / turn));
+                (lines + arcs) * r * (1.0 - det::sin(a)) * r * det::sin(a)
+            };
+            let want = gauss(&at, 0.0, PI / 2.0, 16, 8);
+            let took = before - volume(&b);
+            assert!(
+                rel(took, want) < 1e-8,
+                "kink {kink}, r {r}: {took} off, want {want}"
+            );
+        }
+    }
+}
+
 /// A 40 x 30 x 10 plate with a 10 x 10 x 5 boss on it (x 15..25, y 10..20), the boss's four
 /// base edges rounded r 1: at each upright boss edge two concave rounds turn round the sharp
 /// convex edge. Each base edge gains the spandrel A = (1 - pi/4) r^2 along its 10, and each
