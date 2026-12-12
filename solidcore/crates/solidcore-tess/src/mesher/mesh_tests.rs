@@ -1611,22 +1611,29 @@ fn curved_faces_to_the_chord_alone_take_far_fewer_triangles_no_farther_off() {
     let walls: Vec<u32> = (0..b.faces.len() as u32).filter(|&f| !matches!(b.faces[f as usize].surface, brep::Surface::Plane { .. })).collect();
     assert_eq!(walls.len(), 2, "the tube's two walls");
     let count = |w: &WeldedMesh, curved: bool| w.tri_face.iter().filter(|f| walls.contains(f) == curved).count();
-    // the farthest a wall facet's centroid stands off its cylinder
+    // the farthest any point of a wall facet stands off its own cylinder (#30363 review: the
+    // centroid does not bound it). The radius from the axis is convex over the facet, so its
+    // largest is at a corner, and its least is the facet's projection onto the xy plane at
+    // its point nearest the axis; the facet's cylinder is the one its corners lie on.
     let off = |w: &WeldedMesh| {
         w.triangles
             .iter()
             .zip(&w.tri_face)
             .filter(|(_, f)| walls.contains(f))
             .map(|(t, _)| {
-                let [a, b, c] = t.map(|i| w.positions[i as usize]);
-                let (x, y) = ((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
-                let r = (x * x + y * y).sqrt();
-                (r - 600.0).abs().min((r - 600.75).abs())
+                let [a, b, c] = t.map(|i| {
+                    let v = w.positions[i as usize];
+                    [v.x, v.y, 0.0]
+                });
+                let radius = if (norm(a) - 600.0).abs() < (norm(a) - 600.75).abs() { 600.0 } else { 600.75 };
+                let nearest = norm(closest_on_triangle([0.0; 3], a, b, c));
+                let farthest = norm(a).max(norm(b)).max(norm(c));
+                (radius - nearest).max(farthest - radius)
             })
             .fold(0.0_f64, f64::max)
     };
     let (walls_chord, walls_shaped) = (count(&wc, true), count(&ws, true));
-    // measured: 1410 to the chord against 3878 shaped, the same farthest facet (0.0222)
+    // measured: 1410 to the chord against 3878 shaped
     assert!(2 * walls_chord <= walls_shaped, "walls: {walls_chord} to the chord against {walls_shaped} shaped");
     assert_eq!(count(&wc, false), count(&ws, false), "the planar faces are meshed as shaped");
     // both bounds: within the chord asked, and no farther off than the shaped mesh's facets
