@@ -208,10 +208,11 @@ pub struct Solid {
     /// The record faces turned over because their outer loop runs clockwise about the side the
     /// reader gave them, in increasing order.
     pub turned: Vec<u32>,
-    /// A solid with voids whose outer shell was certified to face out and every void into its
-    /// cavity: its region lists the enclosing shell first, as the file declares it. A kernel
-    /// importing it may keep that order rather than prove it again; whether each void lies inside
-    /// the outer shell is still the modelling check's to say.
+    /// A solid with voids whose outer shell faces out and every void into its cavity, each side
+    /// certified or met by the volume estimate on the side its place gives it: its region lists
+    /// the enclosing shell first, as the file declares it. A kernel importing it may keep that
+    /// order rather than prove it again; whether each void lies inside the outer shell is still
+    /// the modelling check's to say.
     pub enclosing_shell_first: bool,
 }
 
@@ -1635,13 +1636,15 @@ impl<'t> Assembly<'t> {
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
         let mut flipped_shells = false;
-        let mut signs_certified = false;
+        let mut sides_known = false;
         if reoriented {
-            // Parity fixes relative sides only. Certify every shell's absolute side,
-            // including cavities: the traversal's starting face may itself be reversed.
+            // Parity fixes relative sides only. Settle every shell's absolute side, including
+            // cavities: the traversal's starting face may itself be reversed. The volume
+            // estimate keeps the side a shell's place gives it; only a certified opposite side
+            // turns it.
             for shell in 0..brep.shells.len() {
-                let positive = crate::kernel::shell_volume_positive(&brep, shell)?;
                 let cavity = kind == Kind::Voids && shell > 0;
+                let positive = crate::kernel::shell_volume_positive_at_its_place(&brep, shell, cavity)?;
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
                     for side in faces {
@@ -1650,7 +1653,7 @@ impl<'t> Assembly<'t> {
                     flipped_shells = true;
                 }
             }
-            signs_certified = true;
+            sides_known = true;
         } else if matches!(kind, Kind::Solid | Kind::Voids) {
             // The outer shell faces out (encloses positive volume) even where the file writes it
             // consistently: an inside-out solid (#21738) is turned outward. A void's faces face
@@ -1658,11 +1661,12 @@ impl<'t> Assembly<'t> {
             // the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say so: some
             // exporters write .F. over a shell already facing into the cavity (#3730), SolidCraft
             // .T.; read by the flag, such a void added its cavity's volume to the solid's.
-            // Certify each shell's volume sign via the kernel's translation-invariant interval
-            // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
+            // Each shell's side is settled by the kernel's translation-invariant volume estimate
+            // where it supports the side the shell's place gives it, and by its interval enclosure
+            // otherwise, instead of world-origin `face_flux` quadrature (#23913). A shell whose
             // sign cannot be certified is left as read, and with it the body where the outer
             // shell's is not.
-            signs_certified = true;
+            sides_known = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
                 // A solid without voids already has consistent sides. Checking whether it
@@ -1672,10 +1676,10 @@ impl<'t> Assembly<'t> {
                 let sign = if kind == Kind::Solid {
                     crate::kernel::solid_faces_out(&brep, shell)
                 } else {
-                    crate::kernel::shell_volume_positive(&brep, shell)
+                    crate::kernel::shell_volume_positive_at_its_place(&brep, shell, cavity)
                 };
                 let Ok(positive) = sign else {
-                    signs_certified = false;
+                    sides_known = false;
                     if cavity {
                         continue;
                     }
@@ -1767,7 +1771,7 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
-        let enclosing_shell_first = kind == Kind::Voids && signs_certified && brep.shells.len() > 1;
+        let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }
 

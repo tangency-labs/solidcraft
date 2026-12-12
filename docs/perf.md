@@ -49,6 +49,21 @@ patterns, faces) catches that kind; such cases go to solidcore's corpus.
 
 # Design loading
 
+## STEP import: a solid with voids decides its shells' sides on the volume estimate first (2026-12-12)
+
+A solid with voids certified every shell's volume sign with the kernel's enclosure
+(`solidcore_step::kernel::shell_volume_positive`), one enclosure per shell, each on a body
+converted from the whole record. A six-shell part therefore ran six enclosures per read, and an
+import reads a part twice: at the stated tolerance, then at the finer one its smallest feature
+needs. `solidcore_step::kernel::shell_volume_positive_at_its_place` now tries the
+translation-invariant volume estimate first, as `solid_faces_out` has for a solid without voids:
+an estimate that puts the shell on the side its place gives it (the outer shell out, a void into
+its cavity) keeps that side, and only an estimate that does not asks for the certified enclosure,
+which alone turns a shell. A six-shell part whose voids are written as declared runs no enclosure
+per read (`a_solid_with_five_voids_is_oriented_without_an_enclosure`), while a void written
+facing out is still certified and turned. The file's shell order is still declared as kept only
+when every shell's side is known this way (`enclosing_shell_first`).
+
 ## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
 
 SMLib takes a region's first shell as the one enclosing the others. A STEP solid with voids
@@ -59,9 +74,10 @@ through the faces of the outer shell. The work grows with the voids times the ou
 in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
 
 The reader now says when the order is the file's and certain: a solid with voids whose outer
-shell was certified to face out and every void into its cavity
-(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
-with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+shell faces out and every void into its cavity, certified or met by the volume estimate on the
+side its place gives it (`solidcore_step::topology::Solid::enclosing_shell_first`). The import
+then makes SMLib's body with that order kept
+(`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
 test, and the body says its order is proven. A copy of the part moved to another place keeps it
 too. Whether each void really lies inside the outer shell is still the modelling check's to say,
 as for any body.

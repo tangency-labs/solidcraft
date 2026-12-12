@@ -3802,15 +3802,99 @@ fn a_solid_with_a_void() {
     let inner = closed_shell(&mut w, &inner);
     let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
     let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let before = crate::kernel::shell_signs_certified();
     let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "the estimate keeps both shells' sides: no certified enclosure");
     assert_eq!(counts(&s.brep), [3, 2, 12, 24, 16]);
     assert_eq!(s.brep.regions[0], Region { shells: vec![0], void: false });
     assert_eq!(s.brep.regions[1], Region { shells: vec![0, 1], void: false });
     assert_eq!(s.brep.regions[2], Region { shells: vec![1], void: true });
-    // Both shells' sides certified: the region lists the enclosing shell first, as declared.
+    // Both shells' sides met by the volume estimate: the region lists the enclosing shell
+    // first, as declared.
     assert!(s.enclosing_shell_first);
     faces_away(&s.brep, 0, |_| [5.0; 3]);
     // The void's faces face into the cavity, out of the material around it.
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0; 3], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "{p:?} {n:?}");
+        }
+    }
+}
+
+/// A six-shell solid, as a user's part with five voids is: the outer shell out and every void
+/// into its cavity, each side put there by the volume estimate, so the read runs no certified
+/// enclosure at all and still declares the file's shell order.
+#[test]
+fn a_solid_with_five_voids_is_oriented_without_an_enclosure() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let centres = [[1.5, 5.0, 5.0], [3.25, 5.0, 5.0], [5.0, 5.0, 5.0], [6.75, 5.0, 5.0], [8.5, 5.0, 5.0]];
+    let mut voids = Vec::new();
+    for centre in centres {
+        let lo = [centre[0] - 0.5, 4.5, 4.5];
+        let hi = [centre[0] + 0.5, 5.5, 5.5];
+        let inner = box_faces(&mut w, lo, hi, BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
+        let inner = closed_shell(&mut w, &inner);
+        voids.push(w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)")));
+    }
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},({}))", list(&voids)));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "six shells, no certified enclosure");
+    assert_eq!(counts(&s.brep), [7, 6, 36, 72, 48]);
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
+    for (shell, p, n) in sides(&s.brep) {
+        if shell > 0 {
+            let d = sub3(centres[shell - 1], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "shell {shell}: {p:?} {n:?}");
+        }
+    }
+}
+
+/// A void written facing out, as the outer shell faces: the volume estimate does not support
+/// the side its place gives it, so the certified enclosure still runs and turns it into the
+/// cavity.
+#[test]
+fn a_void_written_facing_out_is_turned_by_the_certified_check() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner);
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{inner}))"));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 1, "the void's side, against its place, is certified");
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
+    for (shell, p, n) in sides(&s.brep) {
+        if shell == 1 {
+            let d = sub3([5.0; 3], p);
+            assert!(d[0] * n[0] + d[1] * n[1] + d[2] * n[2] > 0.0, "{p:?} {n:?}");
+        }
+    }
+}
+
+/// A solid with a void whose outer shell's edge uses disagree: the reader turns a face to make
+/// them cancel, and the volume estimate then puts every shell on the side its place gives it,
+/// so the declared order is kept without an enclosure.
+#[test]
+fn a_reoriented_solid_with_a_void_keeps_its_declared_order() {
+    let mut w = W::default();
+    let outer = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle { wrong_edge: true, ..Default::default() }, &mut |_, _| Vec::new());
+    let outer = closed_shell(&mut w, &outer);
+    let inner = box_faces(&mut w, [4.0; 3], [6.0; 3], BoxStyle { flip_faces: true, ..Default::default() }, &mut |_, _| Vec::new());
+    let inner = closed_shell(&mut w, &inner);
+    let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{inner},.F.)"));
+    let solid = w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"));
+    let before = crate::kernel::shell_signs_certified();
+    let s = one_solid(&w.file(&[solid]));
+    assert_eq!(crate::kernel::shell_signs_certified() - before, 0, "the estimate settles both sides after the repair");
+    assert!(s.enclosing_shell_first);
+    faces_away(&s.brep, 0, |_| [5.0; 3]);
     for (shell, p, n) in sides(&s.brep) {
         if shell == 1 {
             let d = sub3([5.0; 3], p);
