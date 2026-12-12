@@ -1,4 +1,6 @@
-//! SolidCraft welds: weld symbol marks and their drawing, and the display bodies of spot, seam and projection welds.
+//! SolidCraft welds: the saved weld settings and their record-to-bodies entry point
+//! ([`weld_build::build_weld`]), the bead builders of every weld type, weld joints and tolerances,
+//! and weld symbol marks and their drawing.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -8,7 +10,33 @@ pub mod symbol_drawing;
 pub mod symbol_mark;
 pub mod symbol_place;
 pub mod up_to;
+pub mod weld;
+pub mod weld_build;
+pub mod weld_edge;
+pub mod weld_fillet;
+pub mod weld_fillet_apart;
+pub mod weld_flare;
+pub mod weld_float;
+pub mod weld_fusion;
+pub mod weld_groove;
+pub mod weld_groove_bent;
+pub mod weld_groove_revolved;
+pub mod weld_joints;
+pub mod weld_passes;
+pub mod weld_plug;
+pub mod weld_process;
 pub mod weld_projection;
 pub mod weld_seam;
 pub mod weld_spot;
+pub mod weld_stake;
+pub mod weld_stud;
+pub mod weld_surfacing;
 pub mod weld_symbol;
+pub mod weld_symbol_place;
+pub mod weld_tab_slot;
+pub mod weld_tack;
+pub mod weld_tolerance;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod weld_motion_tests;
