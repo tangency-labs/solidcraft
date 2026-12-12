@@ -403,9 +403,10 @@ what FieldCraft meshes and simulates). The file is named, never sent (rule 3).
   guest keeps its model and shows that its geometry is not live.
 - The guest answers each with `DesignTaken` or `DesignRefused` and the reason (a design it cannot
   read). The host shows a refusal.
-- With a design given, the guest's own ways of bringing geometry in (New, Open, Import geometry,
-  Import mesh, Read deck) belong to a tool set, `import`, that the host leaves out of the shown
-  tool sets ([Tool sets](#tool-sets)): the geometry comes from the host.
+- With a design given, the guest leaves its own ways of bringing geometry or another model in (New,
+  Open, Open design, Import mesh, Read deck, samples) out of its interface: the geometry comes from
+  the host. Likewise, with `document` agreed, its own Save and Save As: the host's File › Save
+  saves its work. The host need not know which tools those are.
 
 ## Commands
 
