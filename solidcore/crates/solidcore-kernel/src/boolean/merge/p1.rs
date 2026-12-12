@@ -401,15 +401,15 @@ pub(crate) fn region_cannot_take_face(
 
 /// When an unconstrained lookup placed an unmated `other_faceuse` into `found`, whose
 /// `is_void` parity disagrees with `required_void`, check whether exact geometry places the
-/// face into a shared mated region on the `required_void` side instead:
+/// face unanimously into one shared mated region on the `required_void` side instead:
 ///
-/// 1. Check clear-angle mated edges (`find_radial_sector_at_edge`, angle >= 10 deg). If one
-///    classifies into a shared region matching `required_void`, return it. If a clear-angle
-///    mated edge confirms `found` and none confirms `required_void`, keep `found` (for
-///    instance, a void-space partition face whose edges genuinely leave into void).
-/// 2. Otherwise (every mated edge is near-tangent), classify an unmated edge midpoint or an
-///    internal point of the face against `brep`, returning the classified region only if it is
-///    shared by every mated edge and matches `required_void`.
+/// 1. Check every clear-angle mated edge (`find_radial_sector_at_edge`, angle >= 10 deg).
+///    Return a shared region matching `required_void` only when at least one clear-angle
+///    mated edge classifies into it and no clear-angle mated edge disagrees (for instance,
+///    a void-space partition face or an open-loop face straddling solid and void).
+/// 2. Otherwise (every mated edge is near-tangent), classify every unmated edge midpoint and
+///    an internal point of the face against `brep`, returning a shared region matching
+///    `required_void` only when at least one point classifies into it and no point disagrees.
 pub(crate) fn recheck_wrong_void_region(
     k: &Kernel,
     brep: &mut Brep,
@@ -442,8 +442,12 @@ pub(crate) fn recheck_wrong_void_region(
     if want_regions.is_empty() {
         return Ok(None);
     }
-    // Pass 1: check clear-angle mated edges (>= 10 deg, read at the edge alone).
-    let mut confirmed_found = false;
+    // Pass 1: check every clear-angle mated edge (>= 10 deg, read at the edge alone).
+    // Override `found` only when every clear-angle mated edge agrees on one region in
+    // `want_regions`; any edge confirming `found` or a conflicting region leaves `found`
+    // intact (e.g. a partition face in void or an open-loop face straddling both sides).
+    let mut want_hit: Option<RegionId> = None;
+    let mut disagreed = false;
     for &other_eu in &edges {
         let e = eu::edge(other, other_eu)?.ok_or_else(|| {
             SolidError::boolean_null_defect(
@@ -477,19 +481,26 @@ pub(crate) fn recheck_wrong_void_region(
         })?;
         if let Some(r) = eu::shell_region(brep, shell)? {
             if want_regions.contains(&r) {
-                return Ok(Some(r));
-            }
-            if r == found {
-                confirmed_found = true;
+                if want_hit.is_some_and(|prev| prev != r) {
+                    disagreed = true;
+                } else {
+                    want_hit = Some(r);
+                }
+            } else {
+                disagreed = true;
             }
         }
     }
-    if confirmed_found {
+    if disagreed {
         return Ok(None);
     }
-    // Pass 2: every mated edge is near-tangent; classify an unmated edge midpoint or an
-    // internal point of the face against `brep`.
+    if let Some(r) = want_hit {
+        return Ok(Some(r));
+    }
+    // Pass 2: every mated edge is near-tangent; classify every unmated edge midpoint and
+    // an internal point of the face against `brep`, requiring unanimity before overriding.
     let mut query: Option<BrepQuery<'static>> = None;
+    let mut point_want: Option<RegionId> = None;
     for &other_eu in &edges {
         let e = eu::edge(other, other_eu)?.ok_or_else(|| {
             SolidError::boolean_null_defect(
@@ -521,9 +532,11 @@ pub(crate) fn recheck_wrong_void_region(
         if pc.point_class() == PointClassType::Region {
             if let Some(EntityRef::Region(r)) = pc.object() {
                 if want_regions.contains(&r) {
-                    return Ok(Some(r));
-                }
-                if r == found {
+                    if point_want.is_some_and(|prev| prev != r) {
+                        return Ok(None);
+                    }
+                    point_want = Some(r);
+                } else {
                     return Ok(None);
                 }
             }
@@ -539,13 +552,18 @@ pub(crate) fn recheck_wrong_void_region(
             if pc.point_class() == PointClassType::Region {
                 if let Some(EntityRef::Region(r)) = pc.object() {
                     if want_regions.contains(&r) {
-                        return Ok(Some(r));
+                        if point_want.is_some_and(|prev| prev != r) {
+                            return Ok(None);
+                        }
+                        point_want = Some(r);
+                    } else {
+                        return Ok(None);
                     }
                 }
             }
         }
     }
-    Ok(None)
+    Ok(point_want)
 }
 
 /// [`find_brep_region_of_other_face`] constrained to regions bordered by every already-mated

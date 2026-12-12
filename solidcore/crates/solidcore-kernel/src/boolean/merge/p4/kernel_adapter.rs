@@ -1604,17 +1604,19 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                 )?;
                 return Ok(shared.or(found));
             }
-            if let Some(want) = required_void {
-                if let Some(confirmed) = p1::recheck_wrong_void_region(
-                    k,
-                    primary,
-                    other,
-                    faceuse,
-                    &self.merge.intersector,
-                    region,
-                    want,
-                )? {
-                    return Ok(Some(confirmed));
+            if self.merge.intersection_loop_closed != Some(false) {
+                if let Some(want) = required_void {
+                    if let Some(confirmed) = p1::recheck_wrong_void_region(
+                        k,
+                        primary,
+                        other,
+                        faceuse,
+                        &self.merge.intersector,
+                        region,
+                        want,
+                    )? {
+                        return Ok(Some(confirmed));
+                    }
                 }
             }
             return Ok(found);
@@ -1627,6 +1629,9 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             self.merge.intersector.edges.other_to_primary(),
             required_void,
         )
+    }
+    fn set_intersection_loop_closed(&mut self, closed: bool) {
+        self.merge.intersection_loop_closed = Some(closed);
     }
 
     fn propagate_regions(

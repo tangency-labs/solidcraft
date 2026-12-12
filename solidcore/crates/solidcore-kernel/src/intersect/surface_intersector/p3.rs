@@ -1777,6 +1777,19 @@ impl SurfaceIntersector<'_> {
         if !unclipped_step.is_finite() || unclipped_step <= 0.0 {
             return None;
         }
+        // Only analytic pairs involving a torus need this grazing-boundary step
+        // (torus flat-circle tangency against a plane/cylinder boundary, #30927);
+        // other pairs must stop at `clip_line == 0` so open-loop and boundary
+        // handling stay unchanged.
+        let supports = [
+            AnalyticSupport::of(self.surface(SrfIndex::First)),
+            AnalyticSupport::of(self.surface(SrfIndex::Second)),
+        ];
+        if !supports.iter().all(Option::is_some)
+            || !supports.iter().any(|s| matches!(s, Some(Torus { .. })))
+        {
+            return None;
+        }
         let ps_tol = EFF_ZERO_SQRT / 10000.0;
         let mut step = unclipped_step;
         let mut grazing = [false; 2];
