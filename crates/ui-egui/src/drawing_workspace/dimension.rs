@@ -643,7 +643,7 @@ fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
     let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
     // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
     // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
-    let drag = if kind.get("radial").is_some() || kind.get("sphere").is_some() { "text_to_mm" } else { "line_through_mm" };
+    let drag = if kind.get("radial").is_some() || kind.get("flat_radial").is_some() || kind.get("sphere").is_some() { "text_to_mm" } else { "line_through_mm" };
     let mut params = json!({"view": ids::encode(draft.view), "kind": kind});
     params[drag] = json!([at.x, at.y]);
     Some(params)

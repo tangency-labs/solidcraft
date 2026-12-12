@@ -209,10 +209,10 @@ impl FlatFeatures {
         nearest.map(|(c, _)| FlatRef::Hole { at: a(*c) })
     }
 
-    /// The place of one of `kinds` nearest `p`, within `reach` ([`FlatShape::distance`]), the first
+    /// The place of one of `kinds` nearest `p`, within `reach` ([`FlatShape::gap_to`]), the first
     /// of two as near.
     pub fn nearest(&self, p: Vec2, reach: f64, kinds: &[FlatKind]) -> Option<FlatRef> {
-        let found = self.places(kinds).into_iter().map(|(r, shape)| (shape.distance(p), r));
+        let found = self.places(kinds).into_iter().map(|(r, shape)| (shape.gap_to(p), r));
         found.filter(|(d, _)| *d <= reach).min_by(|x, y| x.0.total_cmp(&y.0)).map(|(_, r)| r)
     }
 }
@@ -228,7 +228,7 @@ pub enum FlatShape {
 
 impl FlatShape {
     /// How far `p` is from it: from the line between its ends, from its circle, from its point.
-    pub fn distance(&self, p: Vec2) -> f64 {
+    pub fn gap_to(&self, p: Vec2) -> f64 {
         match self {
             FlatShape::Line([a, b]) => Seg2::Line { a: *a, b: *b }.distance_to(p),
             FlatShape::Circle(c, r) => (c.dist(p) - r).abs(),
