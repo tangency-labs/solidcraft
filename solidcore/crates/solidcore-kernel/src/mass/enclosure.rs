@@ -4676,9 +4676,13 @@ impl<'a> Work<'a> {
         let (a, b) = (a.min(b), a.max(b));
         self.cut_sum(a, b, |s0, s1| self.g_part(face_idx, u, s0, s1))?
             .map(|sum| sum.hi)
-            .ok_or(SolidError::Unsupported {
+            .ok_or_else(|| SolidError::Unsupported {
                 operation: OP,
-                reason: "a surface whose weights are not proved positive along a trim",
+                reason: if self.definition(face_idx).is_some() {
+                    "a definition not enclosed along a trim"
+                } else {
+                    "a surface whose weights are not proved positive along a trim"
+                },
             })
     }
 

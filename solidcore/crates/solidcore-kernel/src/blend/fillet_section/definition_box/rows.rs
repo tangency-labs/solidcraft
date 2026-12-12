@@ -51,6 +51,7 @@ use super::{
     box_st, def_piece_at, definition_partials_naive, leader_parts, partials_on, DefPiece,
     GnDefFace, OP,
 };
+use crate::error::blend::BlendFailure;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 
@@ -334,11 +335,11 @@ pub fn rows_partials(
             whole = false;
             break;
         }
-        match leaf
-            .rows
-            .as_ref()
-            .and_then(|r| r.partials(Ivl::new(lo, hi), t, lk, b, swapped))
-        {
+        let got = match &leaf.rows {
+            Some(r) => r.partials(Ivl::new(lo, hi), t, lk, b, swapped)?,
+            None => None,
+        };
+        match got {
             Some(p) => {
                 out = Some(match out {
                     None => p,
@@ -454,6 +455,10 @@ impl Proved {
     /// The partials over `s x t` (`s` inside the leaf) to total order `lk` in `(u, v)`
     /// (`s = a + b[0] p`, `t = a + b[1] q`, `(u, v) = (q, p)` where `swapped`); `None` where
     /// the weight is not proved positive over the box or an enclosure is not finite.
+    ///
+    /// # Errors
+    ///
+    /// A defect where two enclosures of one coefficient are disjoint ([`taylor_over`]).
     fn partials(
         &self,
         s: Ivl,
@@ -461,77 +466,117 @@ impl Proved {
         lk: usize,
         b: [f64; 2],
         swapped: bool,
-    ) -> Option<Partials<Ivl>> {
-        let (centre, local) = self.over_s(s - Ivl::from(self.mid))?;
-        let st = quotient(&local, t, lk)?;
-        // to (u, v): d^i / dp^i = i! b^i times the normalized coefficient
-        let fact = |slope: f64| {
-            let mut m = [Ivl::from(1.0); OVER];
-            let mut x = Ivl::from(1.0);
-            for (i, slot) in m.iter_mut().enumerate().skip(1) {
-                x = x * Ivl::from(slope) * Ivl::from(i as f64);
-                *slot = x;
-            }
-            m
+    ) -> Result<Option<Partials<Ivl>>> {
+        let Some((centre, local)) = self.over_s(s - Ivl::from(self.mid))? else {
+            return Ok(None);
         };
-        let (fs, ft) = (fact(b[0]), fact(b[1]));
-        let mut out = Partials::with_order(lk);
-        for (i, row) in st.iter().enumerate() {
-            for (j, c) in row.iter().enumerate().take((lk + 1).saturating_sub(i)) {
-                let scale = *fs.get(i)? * *ft.get(j)?;
-                // the centre moves with s alone
-                let mut c = *c;
-                if j == 0 {
-                    for (x, m) in c.iter_mut().zip(&centre) {
-                        *x = *x + *m.get(i)?;
-                    }
-                }
-                let [x, y, z] = c.map(|x| x * scale);
-                let (a, bb) = if swapped { (j, i) } else { (i, j) };
-                out.set(a, bb, V3 { x, y, z });
-            }
-        }
-        let finite = (0..=lk).all(|a| {
-            (0..=lk - a).all(|bb| {
-                let c = out.at(a, bb);
-                c.x.is_finite() && c.y.is_finite() && c.z.is_finite()
-            })
-        });
-        finite.then_some(out)
+        Ok(scaled(&centre, &local, t, lk, b, swapped))
     }
+}
 
-    /// The centre's and the rows' coefficients at every s of `s_m + ds` ([`taylor_over`]).
-    fn over_s(&self, ds: Ivl) -> Option<(Centre<OVER>, Rows<OVER>)> {
+/// [`Proved::partials`] from the centre's and the rows' coefficients over the box's s.
+fn scaled(
+    centre: &Centre<OVER>,
+    local: &Rows<OVER>,
+    t: Ivl,
+    lk: usize,
+    b: [f64; 2],
+    swapped: bool,
+) -> Option<Partials<Ivl>> {
+    let st = quotient(local, t, lk)?;
+    // to (u, v): d^i / dp^i = i! b^i times the normalized coefficient
+    let fact = |slope: f64| {
+        let mut m = [Ivl::from(1.0); OVER];
+        let mut x = Ivl::from(1.0);
+        for (i, slot) in m.iter_mut().enumerate().skip(1) {
+            x = x * Ivl::from(slope) * Ivl::from(i as f64);
+            *slot = x;
+        }
+        m
+    };
+    let (fs, ft) = (fact(b[0]), fact(b[1]));
+    let mut out = Partials::with_order(lk);
+    for (i, row) in st.iter().enumerate() {
+        for (j, c) in row.iter().enumerate().take((lk + 1).saturating_sub(i)) {
+            let scale = *fs.get(i)? * *ft.get(j)?;
+            // the centre moves with s alone
+            let mut c = *c;
+            if j == 0 {
+                for (x, m) in c.iter_mut().zip(centre) {
+                    *x = *x + *m.get(i)?;
+                }
+            }
+            let [x, y, z] = c.map(|x| x * scale);
+            let (a, bb) = if swapped { (j, i) } else { (i, j) };
+            out.set(a, bb, V3 { x, y, z });
+        }
+    }
+    let finite = (0..=lk).all(|a| {
+        (0..=lk - a).all(|bb| {
+            let c = out.at(a, bb);
+            c.x.is_finite() && c.y.is_finite() && c.z.is_finite()
+        })
+    });
+    finite.then_some(out)
+}
+
+impl Proved {
+    /// The centre's and the rows' coefficients at every s of `s_m + ds` ([`taylor_over`]);
+    /// `None` where one is not finite.
+    fn over_s(&self, ds: Ivl) -> Result<Option<(Centre<OVER>, Rows<OVER>)>> {
         let mut centre = self.centre_over;
         for (lq, aq) in centre.iter_mut().zip(&self.centre_at) {
-            taylor_over(lq, aq, ds)?;
+            if taylor_over(lq, aq, ds)?.is_none() {
+                return Ok(None);
+            }
         }
         let mut local = self.over;
         for (lj, aj) in local.iter_mut().zip(&self.at) {
             for (lq, aq) in lj.iter_mut().zip(aj) {
-                taylor_over(lq, aq, ds)?;
+                if taylor_over(lq, aq, ds)?.is_none() {
+                    return Ok(None);
+                }
             }
         }
-        Some((centre, local))
+        Ok(Some((centre, local)))
     }
 }
 
 /// A function's coefficients at every s of `s_m + ds`, in `over`, from those at `s_m` (`at`)
 /// and those over the leaf (`over`, as given): each by Taylor's theorem about `s_m`, the top
 /// term from the top coefficient's range over the leaf, met with its own range over the
-/// leaf; the top one that range. `None` where the two do not meet (both hold the
-/// coefficient, so one is not an enclosure).
-fn taylor_over(over: &mut [Ivl; OVER], at: &[Ivl; AT], ds: Ivl) -> Option<()> {
-    let top = over.last().copied()?;
+/// leaf; the top one that range. `None` where one is not finite.
+///
+/// # Errors
+///
+/// A defect where the two are disjoint: both hold the coefficient, so one of them is not an
+/// enclosure.
+fn taylor_over(over: &mut [Ivl; OVER], at: &[Ivl; AT], ds: Ivl) -> Result<Option<()>> {
+    let Some(top) = over.last().copied() else {
+        return Ok(None);
+    };
     for (a, x) in over.iter_mut().enumerate().take(AT) {
         // sum over i of C(i, a) c_i ds^(i - a), the last from the top's range
         let mut h = top.mul_f64(binom(AT, a));
         for (i, c) in at.iter().enumerate().skip(a).rev() {
             h = h * ds + c.mul_f64(binom(i, a));
         }
-        *x = meet(h, *x)?;
+        match meet(h, *x) {
+            Some(z) => *x = z,
+            None if h.lo <= h.hi && x.lo <= x.hi && cmax(h.lo, x.lo) > cmin(h.hi, x.hi) => {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::Defect {
+                        why: "a leaf's Taylor form and its range of one row coefficient are \
+                              disjoint: both enclose the coefficient over the box's s, so one \
+                              of them is not an enclosure",
+                    },
+                ));
+            }
+            None => return Ok(None),
+        }
     }
-    Some(())
+    Ok(Some(()))
 }
 
 /// The interval both `x` and `y` hold, `None` where they do not meet.
