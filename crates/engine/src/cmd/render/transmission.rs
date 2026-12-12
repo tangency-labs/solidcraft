@@ -2,8 +2,8 @@
 //! Keep wire details here until the CPU contract is published. Never save them.
 use crate::{Result, params::bad};
 use serde::Deserialize;
-use solidcore_record::Vec3;
 use solidcraft_geom::MeshGeom;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_render::{ProductScene, transmission::Transmission};
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
 #[derive(Default, Deserialize)]

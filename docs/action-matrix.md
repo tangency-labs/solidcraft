@@ -10,7 +10,13 @@ The test is [`apps/solidcraft-cli/tests/action_matrix.rs`](../apps/solidcraft-cl
 
 - **Every CI run** (pull requests too) checks a fixed sample, one action in 40 by a stable hash of
   its name, on every design except the slowest to build (the `SLOW` list, and any design that
-  takes more than 8 s to load in costs.json; `action_matrix_sample`, a few minutes).
+  takes more than 8 s to load in costs.json; `action_matrix_sample`, a few minutes). A design not
+  in costs.json yet counts by its bodies (two minutes and a 5 s load for each eight), so one of
+  nine bodies or more is loaded but none of its actions run in the sample until costs.json has it.
+  The copies of a component (bodies named for their placement, `Plate (Plate:12)`) sample as one
+  family, as pieces that share a name do, and a sampled family runs on at most eight of its members
+  (the first in the design's order), so a patterned assembly can't take the sample past its few
+  minutes.
 - **Nightly** (and by hand, Run workflow), the "Action matrix" jobs run the whole matrix in 16
   shards (`action_matrix_shard` with `ACTION_MATRIX_SHARD=k/16`) of about equal cost, cut by
   [`tests/action_matrix/costs.json`](../tests/action_matrix/costs.json): what each design took on a
@@ -288,7 +294,7 @@ make a legacy face sketch there).
 | 2 |  | A helix edge projected along its axis is a point (expected) | `edge.project` 2 | 1 | oracle/50-sweep-tight-bend `Bend/F3:side:c1#1\|F3:side:c1#2~2` |
 | 1 | #566 | Shell after the edit round: a corner whose faces don't meet the same way after the move | `face.shell+edit` 1 | 1 | demo/pi-case `Body1/F4:inner(F2:start#[…])#[F6:side:c2@F7.2]` |
 
-Where the face history stands (`crates/kernel/src/history.rs`, [face attachments](face-attachments.md)):
+Where the face history stands (`crates/kernel-solidcore/src/history.rs`, [face attachments](face-attachments.md)):
 a flat face takes an attached sketch when the body carries an exact source certificate for it
 (extrude caps and sides, boxes, shells' inner walls, STEP faces, sheet metal panels), or else
 when its persistent name follows exact history (a `lineage` certificate): cut walls and floors,

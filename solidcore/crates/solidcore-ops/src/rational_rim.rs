@@ -20,20 +20,10 @@ impl std::fmt::Display for SplineError {
 }
 impl std::error::Error for SplineError {}
 
-fn portable(error: solidcore::SolidError) -> SplineError {
-    use solidcore::error::{nurbs::NurbsFailure, Reason};
+fn portable(error: kernel::Refusal) -> SplineError {
     match error {
-        solidcore::SolidError::Failed(failure) => match failure.reason {
-            Reason::Nurbs(NurbsFailure::Storage | NurbsFailure::Memory) => {
-                SplineError::TooLarge("rational rim proof exceeded its work or span budget".into())
-            }
-            _ => SplineError::Invalid(
-                "rational rim requires finite bounded compatible spline data".into(),
-            ),
-        },
-        _ => SplineError::Invalid(
-            "rational rim requires finite bounded compatible spline data".into(),
-        ),
+        kernel::Refusal::Storage => SplineError::TooLarge(error.reason().into()),
+        kernel::Refusal::Input => SplineError::Invalid(error.reason().into()),
     }
 }
 

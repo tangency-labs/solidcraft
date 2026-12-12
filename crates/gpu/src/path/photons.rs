@@ -303,6 +303,11 @@ pub(super) struct Resources {
     emitted: u32,
     budget: dispatch::Budget,
 }
+// The prepass keeps its original quantum ceiling: photon emission order feeds atomic list
+// insertion, and its tiles carry no per-path scratch that a larger quantum would pay for.
+fn cold_budget() -> dispatch::Budget {
+    dispatch::Budget::starting_at(dispatch::MIN_PATHS, dispatch::LEGACY_MAX_PATHS)
+}
 impl Resources {
     pub(super) fn new(
         context: &Context,
@@ -411,7 +416,7 @@ impl Resources {
             pass: 0,
             cleared: 0,
             emitted: 0,
-            budget: Default::default(),
+            budget: cold_budget(),
         })
     }
     /// Some native drivers specialize a pipeline at its first dispatch for the
@@ -450,7 +455,7 @@ impl Resources {
         self.pass = pass;
         self.cleared = 0;
         self.emitted = 0;
-        self.budget = Default::default();
+        self.budget = cold_budget();
         Ok(())
     }
     pub(super) fn count(&self) -> u32 {
@@ -500,7 +505,7 @@ impl Resources {
             if self.cleared == self.head_count + self.photons {
                 // Clearing is much cheaper than light paths; emission starts
                 // with the original tiny measured controller, never its peak.
-                self.budget = Default::default();
+                self.budget = cold_budget();
             }
         } else {
             self.emitted += count;

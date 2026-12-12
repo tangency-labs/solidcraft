@@ -2,8 +2,7 @@
 //! link, rasterised from the actual egui meshes without a GPU (images in target/plugin-dialog-layout).
 // The shared helper also has a fixed-size `paint` this test does not use.
 #[allow(dead_code)]
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use egui::{ColorImage, TextureId};
 use serde_json::{Value, json};
@@ -66,9 +65,24 @@ fn shot(plugins: &std::path::Path, name: &str, layout: bool, values: Value, fold
     std::fs::write(folder.join("plugin.json"), manifest).unwrap();
     std::fs::write(folder.join("plugin.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
     let mut h = Harness::new();
+    // This session's plugins folder, not the process's: the process's is set once for the whole
+    // test binary, and every later session would list this test's plugin, as the Plugins page of
+    // `plugin_resource_preferences` then did, a row lower.
+    h.use_plugins_dir(plugins.to_path_buf());
     h.app.home.open = false;
     h.call("ui.set", json!({"dark":false}));
-    let opened = h.call("ui.start", json!({"command":"plugin.edit","params":{"plugin":"layoutdemo","entry":"cabinet","params":values}}));
+    // The session finds its plugins on a worker: the command is unavailable until it has, so this
+    // waits as a scenario's `until` does.
+    let start = json!({"command":"plugin.edit","params":{"plugin":"layoutdemo","entry":"cabinet","params":values}});
+    let mut opened = h.call("ui.start", start.clone());
+    for _ in 0..600 {
+        if opened["ok"] == true {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.frames(2);
+        opened = h.call("ui.start", start.clone());
+    }
     assert_eq!(opened["ok"], true, "{opened}");
     h.frames(4);
     assert!(scenario::handle_at("plugin_dialog:field:width").is_some(), "the dialog is open");
@@ -106,7 +120,6 @@ fn plugin_dialog_layout_renders_headings_folds_units_and_help() {
     // Only this test's plugin: never the plugins installed for the person running the tests.
     let plugins = std::env::temp_dir().join(format!("solidcraft-plugin-dialog-layout-{}", std::process::id()));
     std::fs::create_dir_all(&plugins).unwrap();
-    solidcraft_engine::plugin::configure_process_plugins(Some(plugins.clone()), false).unwrap();
     let previous = solidcraft_theme::is_dark();
     solidcraft_theme::set_dark(false);
     shot(&plugins, "before", false, json!({}), None);

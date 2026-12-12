@@ -6,6 +6,9 @@
 //! [`install`] installs all of it. A host that wants only some, or SolidCraft's icons with a few
 //! masters of its own ([`icons::DATA`] in a `solidcraft_ui_kit::icons::IconSet::extended`),
 //! installs the parts instead. SolidCraft's workspace tabs are the app's, not the look's.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 pub mod compass;
 pub mod fonts;

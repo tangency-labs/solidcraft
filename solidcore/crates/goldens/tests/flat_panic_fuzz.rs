@@ -17,7 +17,7 @@ mod panic_fuzz;
 
 use panic_fuzz::{assert_no_findings, fuzz, Family, Rng, Settings};
 use solidcore::CancelToken;
-use step_export::Limits;
+use solidcore_step_export::Limits;
 
 /// The files whose bodies are encoded: the STEP fixtures step-brep's fuzz started from.
 fn bases() -> &'static [&'static [u8]] {
@@ -63,7 +63,8 @@ impl Family for FlatDecode {
     }
 
     fn run(case: FlatCase, _cancel: &CancelToken) {
-        let Ok(model) = step_export::import(bases()[case.base], &Limits::default()) else {
+        let Ok(model) = solidcore_step_export::import(bases()[case.base], &Limits::default())
+        else {
             return;
         };
         for body in &model.bodies {

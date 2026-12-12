@@ -1,0 +1,31 @@
+{
+  "eu": {
+    "browser.joints_in": "{assembly} muntaiako junturak",
+    "cmd.config_rebuild_all": "Berreraiki konfigurazio guztiak",
+    "cmd.library_create": "Liburutegi berria",
+    "cmd.library_entry_add": "Gehitu liburutegiko sarrera",
+    "cmd.library_entry_copy": "Kopiatu liburutegiko sarrera",
+    "cmd.library_entry_edit": "Aldatu liburutegiko sarrera",
+    "cmd.library_entry_list": "Zerrendatu liburutegiko sarrerak",
+    "cmd.library_entry_remove": "Kendu liburutegiko sarrera",
+    "cmd.library_places_add": "Gehitu liburutegi-kokalekua",
+    "cmd.library_places_list": "Zerrendatu liburutegi-kokalekuak",
+    "cmd.library_places_refresh": "Eskaneatu berriro liburutegi-kokalekuak",
+    "cmd.library_places_remove": "Kendu liburutegi-kokalekua",
+    "cmd.library_places_set": "Aldatu liburutegi-kokalekua",
+    "cmd.view_level": "Berdindu ikuspegia",
+    "config.fails_to_rebuild": "Ezin da berreraiki: {features}",
+    "config.rebuild_all": "Berreraiki guztiak",
+    "config.rebuild_all_tip": "Berreraiki konfigurazio guztiak, diseinua aldatu gabe, eta markatu huts egiten edo abisua ematen duten eragiketak edo bozetoak dituztenak",
+    "config.rebuilt_with_warnings": "Abisuekin berreraikita: {features}",
+    "config.sketches_not_solved": "Ebatzi gabeko bozetoa: {sketches}",
+    "sketch_panel.offset_from_new": "Desplazamendua plano berritik neurtzen da, ez bozetoa orain dagoen lekutik.",
+    "sketch_panel.plane_face": "{body} gorputzaren aurpegi bat",
+    "sketch_panel.plane_face_in": "{body} gorputzaren aurpegi bat, hemen: {path}",
+    "ui.angle_plane_use_fixed_plane_explained": "«Erabili plano finkoa» aukerak plano berria aurpegi honen uneko planotik biratzen du. Ez die jarraituko aurpegiaren geroagoko aldaketei.",
+    "ui.fillet_keep_edges_not_yet": "Oraindik ez dago erabilgarri erradio aldakorreko, korda-luzerako edo kurbadurako biribiltzeetan, erradio murriztu edo konikoarekin, ezta hainbat ertz aldi berean hautatuta ere: oraingoz, horiek ertza gainditzen dute.",
+    "ui.fillet_keep_edges_tip": "Ertzaren ondoko aurpegia baino handiagoa den biribiltzea aurpegi horren urruneko ertzean amaitzen da; beraz, ertz hori eta haren haraindiko aurpegia dauden lekuan geratzen dira. Desaktibatuta: biribiltzeak ertza gainditu eta irensten du, aukera hau baino lehen egindako biribiltzeek bezala.",
+    "ui.plugin_preview_working": "Aurrebista sortzen…",
+    "ui.thread_clearance": "Lasaiera"
+  }
+}

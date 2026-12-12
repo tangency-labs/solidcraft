@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{IDENTITY, Mat};
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{affine, points};
 use solidcraft_sketch::{DEFAULT_INK_DIAMETER, MAX_FIT_POINTS, Sketch, WirePoint, WireSpace};
 

@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.fillet_drop_missing_edges": "Drop missing edges and apply",
+    "ui.fillet_missing_edge": "Missing edge at ({point})",
+    "ui.fillet_missing_edges": "Saved edges that no longer exist: {count}. They are in red at the top of Edges. Remove them there, or drop them all and apply."
+  },
+  "ar": {
+    "ui.fillet_drop_missing_edges": "إسقاط الحواف المفقودة والتطبيق",
+    "ui.fillet_missing_edge": "حافة مفقودة عند ({point})",
+    "ui.fillet_missing_edges": "حواف محفوظة لم تعد موجودة: {count}. تظهر باللون الأحمر في أعلى الحواف. أزلها من هناك، أو أسقطها كلها وطبّق."
+  },
+  "de": {
+    "ui.fillet_drop_missing_edges": "Fehlende Kanten verwerfen und anwenden",
+    "ui.fillet_missing_edge": "Fehlende Kante bei ({point})",
+    "ui.fillet_missing_edges": "Gespeicherte Kanten, die nicht mehr existieren: {count}. Sie stehen rot oben unter Kanten. Entfernen Sie sie dort, oder verwerfen Sie alle und wenden Sie an."
+  },
+  "he": {
+    "ui.fillet_drop_missing_edges": "להשמיט את המקצועות החסרים ולהחיל",
+    "ui.fillet_missing_edge": "מקצוע חסר ב-({point})",
+    "ui.fillet_missing_edges": "מקצועות שמורים שכבר לא קיימים: {count}. הם מופיעים באדום בראש המקצועות. אפשר להסיר אותם שם, או להשמיט את כולם ולהחיל."
+  },
+  "ja": {
+    "ui.fillet_drop_missing_edges": "見つからないエッジを外して適用",
+    "ui.fillet_missing_edge": "見つからないエッジ ({point})",
+    "ui.fillet_missing_edges": "存在しなくなった保存済みエッジ: {count}。エッジの一覧の先頭に赤で表示されています。そこで削除するか、すべて外して適用してください。"
+  },
+  "ko": {
+    "ui.fillet_drop_missing_edges": "누락된 모서리를 빼고 적용",
+    "ui.fillet_missing_edge": "누락된 모서리 ({point})",
+    "ui.fillet_missing_edges": "더 이상 존재하지 않는 저장된 모서리: {count}. 모서리 목록 맨 위에 빨간색으로 표시됩니다. 거기서 제거하거나, 모두 빼고 적용하세요."
+  },
+  "vi": {
+    "ui.fillet_drop_missing_edges": "Bỏ các cạnh bị thiếu và áp dụng",
+    "ui.fillet_missing_edge": "Cạnh bị thiếu tại ({point})",
+    "ui.fillet_missing_edges": "Các cạnh đã lưu không còn tồn tại: {count}. Chúng hiện màu đỏ ở đầu danh sách Các cạnh. Hãy xóa chúng ở đó, hoặc bỏ tất cả và áp dụng."
+  },
+  "zh": {
+    "ui.fillet_drop_missing_edges": "去掉缺失的边并应用",
+    "ui.fillet_missing_edge": "缺失的边，位于 ({point})",
+    "ui.fillet_missing_edges": "已不存在的已保存边：{count}。它们以红色显示在边列表顶部。可在那里移除，或全部去掉后应用。"
+  }
+}

@@ -3,15 +3,26 @@
 
 use std::collections::BTreeSet;
 
-use schemars::Schema;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::check::schema_keys;
 use super::features::{BoxParams, ExtrudeParams};
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use super::*;
 use crate::Session;
+
+// The helpers other modules' tests use: one file, also built by tests/unit/schema/.
+#[path = "test_helpers.rs"]
+mod helpers;
+pub(crate) use helpers::*;
+
+/// A new session, for the shared helpers (test_helpers.rs): the lib tests run without the family
+/// crates, so a plain one.
+fn new_session() -> Session {
+    Session::default()
+}
 
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
     serde_json::from_value(v).ok()
@@ -313,7 +324,8 @@ fn extrude_keywords() {
     assert!(parse::<DirectionParam>(json!("flip")).is_some());
     assert!(parse::<DirectionParam>(json!(" symmetric")).is_none(), "not trimmed");
     assert!(parse::<ExtentKeyword>(json!("Through_All")).is_some());
-    assert!(parse::<ExtentKeyword>(json!("to_next")).is_none());
+    assert_eq!(parse::<ExtentKeyword>(json!("To_Next")), Some(ExtentKeyword::ToNext));
+    assert!(parse::<ExtentKeyword>(json!("to_object")).is_none());
     assert!(parse::<ConventionParam>(json!("total_distance")).is_some());
     assert!(parse::<ConventionParam>(json!("Total_Distance")).is_none(), "serde, case-sensitive");
     assert!(parse::<ThinSideParam>(json!(" Two-Sides ")).is_some(), "ThinSide::parse trims and maps '-'");
@@ -322,10 +334,23 @@ fn extrude_keywords() {
 
 #[test]
 fn profiles_match_features_profiles() {
-    for v in [json!("all"), json!("ALL"), json!(0), json!([0, 1]), json!([{"point": [1, 2]}]), json!([["l1", "l2"]]), json!([{"curves": ["l1"]}])] {
+    for v in [
+        json!("all"),
+        json!("ALL"),
+        json!(0),
+        json!([0, 1]),
+        json!([{"point": [1, 2]}]),
+        json!([["l1", "l2"]]),
+        json!([{"curves": ["l1"]}]),
+        // A list that mixes forms is read with the feature's sketch.
+        json!([0, {"point": [1, 2]}]),
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+    ] {
         assert!(parse::<ProfilesParam>(v.clone()).is_some(), "{v}");
     }
-    for v in [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": [1, 2]}])] {
+    for v in
+        [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": "x"}]), json!([0, {"point": [1, 2], "curves": []}])]
+    {
         assert!(parse::<ProfilesParam>(v.clone()).is_none(), "{v}");
     }
     let c = TypedContract::<ExtrudeParams>::new();
@@ -453,31 +478,6 @@ fn present_null_is_refused_but_absent_is_fine() {
         let mut p = json!({"distance": 5});
         p[key] = Value::Null;
         assert!(c.check(&p).is_empty(), "{key}: null");
-    }
-}
-
-/// A box design's drawing, open, checking parameters at `level`, and its source's id: where the
-/// drawing commands' schemas are tested.
-pub(super) fn drawing_session(level: ParamCheck) -> (Session, Value) {
-    let mut s = Session::default();
-    let design = json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"});
-    for (id, p) in [("solid.box", design), ("drawing.create", json!({}))] {
-        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
-    }
-    s.param_check = level;
-    let id = s.execute("drawing.inspect", &json!({})).unwrap_or_else(|e| panic!("{e}"))["sources"][0]["id"].clone();
-    (s, id)
-}
-
-pub(super) fn sketch_rectangle(s: &mut Session) {
-    for (id, p) in [
-        ("sketch.create", json!({"plane": "XY"})),
-        ("sketch.rectangle.center", json!({"center": [0, 0], "corner": [10, 10]})),
-        ("sketch.finish", json!({})),
-    ] {
-        if let Err(e) = s.execute(id, &p) {
-            panic!("{id}: {e}");
-        }
     }
 }
 
@@ -673,106 +673,6 @@ fn ui_prefs_theme_options_output_schema_matches_serialized_reply() {
     assert_eq!(serde_json::to_value(serde_json::from_value::<PrefsReply>(value.clone()).unwrap()).unwrap(), value);
 }
 
-/// Whether `v` conforms to `node` of the schema `root`, for the keywords these schemas use
-/// apart from `pattern`: `type`, `properties`, `required`, `additionalProperties: false`,
-/// `items`, `minItems`, `maxItems`, `uniqueItems`, `enum`, `minLength`, `maxLength`, `minimum`,
-/// `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `anyOf`, `not` and `$ref`. (`integer`
-/// here is what serde reads as one, so `1.0` is not.)
-pub(crate) fn conforms(root: &Value, node: &Value, v: &Value) -> bool {
-    if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
-        return root.get("$defs").and_then(|d| d.get(name)).is_some_and(|t| conforms(root, t, v));
-    }
-    if let Some(branches) = node.get("anyOf").and_then(Value::as_array)
-        && !branches.iter().any(|b| conforms(root, b, v))
-    {
-        return false;
-    }
-    if let Some(branches) = node.get("allOf").and_then(Value::as_array)
-        && !branches.iter().all(|b| conforms(root, b, v))
-    {
-        return false;
-    }
-    if node.get("not").is_some_and(|n| conforms(root, n, v)) {
-        return false;
-    }
-    let is = |t: &str| match t {
-        "null" => v.is_null(),
-        "boolean" => v.is_boolean(),
-        "integer" => v.is_u64() || v.is_i64(),
-        "number" => v.is_number(),
-        "string" => v.is_string(),
-        "array" => v.is_array(),
-        "object" => v.is_object(),
-        _ => false,
-    };
-    let typed = match node.get("type") {
-        Some(Value::String(t)) => is(t),
-        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).any(is),
-        _ => true,
-    };
-    if !typed {
-        return false;
-    }
-    // `prefixItems` checks the leading elements; `items` then covers the rest.
-    let prefix = node.get("prefixItems").and_then(Value::as_array);
-    if let (Some(prefix), Some(a)) = (prefix, v.as_array())
-        && !prefix.iter().zip(a).all(|(p, x)| conforms(root, p, x))
-    {
-        return false;
-    }
-    if let (Some(items), Some(a)) = (node.get("items"), v.as_array())
-        && !a.iter().skip(prefix.map_or(0, Vec::len)).all(|x| conforms(root, items, x))
-    {
-        return false;
-    }
-    let bound = |k: &str| node.get(k).and_then(Value::as_u64).map(|n| n as usize);
-    if let Some(a) = v.as_array() {
-        let unique = a.iter().enumerate().all(|(i, x)| !a.iter().skip(i + 1).any(|y| y == x));
-        if bound("minItems").is_some_and(|n| a.len() < n)
-            || bound("maxItems").is_some_and(|n| a.len() > n)
-            || (node.get("uniqueItems") == Some(&json!(true)) && !unique)
-        {
-            return false;
-        }
-    }
-    if let Some(s) = v.as_str() {
-        let n = s.chars().count();
-        if bound("minLength").is_some_and(|m| n < m) || bound("maxLength").is_some_and(|m| n > m) {
-            return false;
-        }
-    }
-    if let Some(x) = v.as_f64() {
-        let limit = |k: &str| node.get(k).and_then(Value::as_f64);
-        if limit("minimum").is_some_and(|m| x < m)
-            || limit("maximum").is_some_and(|m| x > m)
-            || limit("exclusiveMinimum").is_some_and(|m| x <= m)
-            || limit("exclusiveMaximum").is_some_and(|m| x >= m)
-        {
-            return false;
-        }
-    }
-    if let Some(values) = node.get("enum").and_then(Value::as_array)
-        && !values.contains(v)
-    {
-        return false;
-    }
-    if let Some(o) = v.as_object() {
-        let props = node.get("properties").and_then(Value::as_object);
-        let mut required = node.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        if !required.all(|k| o.contains_key(k)) {
-            return false;
-        }
-        for (k, x) in o {
-            match props.and_then(|p| p.get(k)) {
-                Some(p) if !conforms(root, p, x) => return false,
-                None if node.get("additionalProperties") == Some(&json!(false)) => return false,
-                _ => {}
-            }
-        }
-    }
-    true
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_recorder_keeps_a_bounded_number_of_signatures() {
@@ -830,6 +730,18 @@ fn the_profiles_schema_matches_the_contract() {
         json!([{"point": [1, 2], "curves": ["a"]}, {"curves": ["b"]}]),
         json!([{"point": [0, 0], "loops": [{"curves": ["l1"]}]}, {"curves": "l2"}]),
         json!({"type": "offset_boundaries", "associations": ["a"], "offset_boundaries": []}),
+        // Lists that mix forms.
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+        json!([["l1"], 0, {"loops": [{"curves": ["l2"]}]}]),
+        json!([0, {"point": "x"}]),
+        json!([0, {"point": null}]),
+        json!([0, {"point": [1, 2], "curves": []}]),
+        json!([0, {"point": [1, 2], "loops": [{"curves": ["l1"]}]}]),
+        json!([0, {}]),
+        json!([0, -1]),
+        json!([0, "l1"]),
+        json!([0, [[]]]),
+        json!([{"point": [0, 0], "curves": ["l1"]}, {"point": [1, 2]}]),
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
     }
@@ -867,73 +779,6 @@ fn recorder_lines_have_the_documented_shape() {
     // The recorder is on exactly when built with `param-audit` and the variable names a directory.
     let set = std::env::var_os("SOLIDCRAFT_PARAM_AUDIT").is_some_and(|v| !v.is_empty());
     assert_eq!(super::record::enabled(), cfg!(feature = "param-audit") && set);
-}
-
-/// A contract's input schema lists exactly `fields` (sorted) as its keys, refuses other keys
-/// and declares draft 2020-12. Each module's `schemas_and_the_key_check_agree` calls this for
-/// its contracts, so their keys change only on purpose. (Whether the keys are the ones the
-/// handler reads is what the audit run checks.)
-pub(super) fn assert_keys(schema: Schema, fields: &[&str]) {
-    let v = schema.as_value();
-    assert_eq!(schema_keys(v).into_iter().collect::<Vec<_>>(), fields);
-    assert_eq!(v.get("additionalProperties"), Some(&json!(false)), "the schema refuses unknown keys too");
-    assert_eq!(v.get("$schema").and_then(Value::as_str), Some("https://json-schema.org/draft/2020-12/schema"));
-}
-
-/// Every string the schema's `$defs` entry `def` allows by `enum` or `const`, however it nests
-/// them, sorted: a reply's closed list, which each module's test holds to the list's `ALL`.
-pub(super) fn closed_list(schema: &Schema, def: &str) -> Vec<String> {
-    fn walk(node: &Value, out: &mut Vec<String>) {
-        match node {
-            Value::Object(o) => o.iter().for_each(|(key, v)| match (key.as_str(), v) {
-                ("enum", Value::Array(list)) => out.extend(list.iter().filter_map(Value::as_str).map(str::to_string)),
-                ("const", Value::String(name)) => out.push(name.clone()),
-                _ => walk(v, out),
-            }),
-            Value::Array(list) => list.iter().for_each(|v| walk(v, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    walk(&schema.as_value()["$defs"][def], &mut out);
-    out.sort();
-    out
-}
-
-/// The names `values` serialize to, sorted: a closed list's `ALL`, for [`closed_list`].
-pub(super) fn names_of<T: serde::Serialize>(values: &[T]) -> Vec<String> {
-    let mut out: Vec<String> = values.iter().filter_map(|v| serde_json::to_value(v).ok()?.as_str().map(str::to_string)).collect();
-    out.sort();
-    out
-}
-
-/// A call with one problem that already fails gets the same error in strict as with the check
-/// off, apart from messages that differ on purpose. Chiefly: a missing key; a value the handler
-/// reads as missing where its message for a missing key says something else (a wrong type, a
-/// list none of whose items is text, blank text, a number 1e9 or more in size or text over 4 KB
-/// for an optional expression, an `extent` other than through_all); a non-object, a profile
-/// index, a list over 10,000 items, a message quoting nearly 4 KB of the caller's text or more
-/// (strict caps it); and a scale `factors` item that is blank, 1e9 or more in size, over 4 KB,
-/// or not a number or an expression (see `ScaleFactors`). A call with more than one problem can
-/// get another one named: strict and the handler look at the keys in different orders
-/// (strict's comes from `TypedContract::check` and serde), and the handler may stop first at
-/// one the contract can't see (against the design: a pick that finds nothing, a missing sketch,
-/// an expression that doesn't evaluate; one of two keys, such as `radius` or `diameter`; an
-/// empty list). A value a helper reads as another command's (the pick-up's `appearance.chain`
-/// target) names that command with the check off and the one that was called in strict.
-/// Each module's `strict_keeps_todays_errors` calls this with its commands' cases; each runs
-/// after `sketch_rectangle`.
-pub(super) fn assert_strict_keeps_todays_errors(cases: &[(&str, Value)]) {
-    for (id, p) in cases {
-        let error = |level: ParamCheck| {
-            let mut s = Session { param_check: level, ..Session::default() };
-            sketch_rectangle(&mut s);
-            s.execute(id, p).err().map(|e| e.to_string())
-        };
-        let off = error(ParamCheck::Off);
-        assert!(off.is_some(), "{p} should fail today");
-        assert_eq!(error(ParamCheck::Strict), off, "{p}");
-    }
 }
 
 /// Every `default` in the input schemas is a value its own property schema allows.
@@ -1022,7 +867,7 @@ fn face_and_edge_refs_match_the_pick_readers() {
     assert!(parse::<EdgeRef>(json!({"body": "A", "index": 1.0})).is_none());
     assert_eq!(edge_schema["anyOf"][2]["properties"]["index"]["type"], "integer");
     assert_eq!(parse::<EdgeRef>(json!({"body": "A", "index": 4})), Some(EdgeRef::Index { body: "A".into(), index: 4 }));
-    assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(solidcore_record::Vec3::new(1.0, 2.0, 3.0))));
+    assert_eq!(parse::<FaceRef>(json!({"point": [1, 2, 3]})), Some(FaceRef::Point(cad_values::Vec3::new(1.0, 2.0, 3.0))));
 }
 
 /// The pick lists take 1 to 1000 picks, as `face_points` and `edge_points` do, and so do their
@@ -1192,7 +1037,13 @@ fn picks_are_still_looked_up_one_at_a_time() {
         "invalid parameters for `solid.fillet`: Body1 has no edge 999"
     );
     let far = error(&mut s, "solid.fillet", fillet(json!([[100, 100, 100], [1, 2]])));
-    assert!(far.starts_with("invalid parameters for `solid.fillet`: no edge at [100, 100, 100]"), "{far}");
+    assert!(far.starts_with("invalid parameters for `solid.fillet`: edge pick 1 of 2: no edge at [100, 100, 100]"), "{far}");
+    // In a long list the refusal says which entry it is, not only where (#26245); a lone pick
+    // needs no number.
+    let second = error(&mut s, "solid.fillet", fillet(json!([{"body": "Body1", "index": 0}, [100, 100, 100], [1, 2]])));
+    assert!(second.starts_with("invalid parameters for `solid.fillet`: edge pick 2 of 3: no edge at [100, 100, 100]"), "{second}");
+    let lone = error(&mut s, "solid.fillet", fillet(json!([[100, 100, 100]])));
+    assert!(lone.starts_with("invalid parameters for `solid.fillet`: no edge at [100, 100, 100]"), "{lone}");
     let unknown = error(&mut s, "solid.shell", json!({"thickness": 1, "faces": ["NoSuchFace"]}));
     assert!(!unknown.is_empty());
     assert_eq!(error(&mut s, "solid.shell", json!({"thickness": 1, "faces": ["NoSuchFace", true]})), unknown, "the name is looked up first");
@@ -1458,6 +1309,18 @@ fn revolve_keywords_match_the_handler() {
     assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
 }
 
+/// Revolve's `to` takes a plane and a construction point as `solid.revolve` does (#8527), so a
+/// strict check lets them through; anything else is refused with the handler's message.
+#[test]
+fn revolve_to_takes_a_plane_and_a_construction_point() {
+    for v in [json!({"plane": "Stop"}), json!("XZ"), json!({"construct_point": "P1"}), json!([1, 2, 3])] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_some(), "{v}");
+    }
+    for v in [json!([1, 2]), json!({"edge": [1, 2, 3]}), json!(5)] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_none(), "{v}");
+    }
+}
+
 /// A construction plane's name is refused when `features::check_plane_name` refuses it. (The
 /// schema can't say which names: see `PlaneName`.)
 #[test]
@@ -1510,21 +1373,30 @@ fn step_and_component_link_schema_keys_and_replies() {
     assert_keys(
         input_schema_for::<InsertStepParams>(),
         &[
+            "angle",
+            "axis",
             "body_index",
             "envelope",
             "flatten",
             "folder",
+            "format",
             "history",
             "link",
             "matrix",
             "name",
             "names",
+            "options",
+            "origin",
             "overwrite",
+            "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",
+            "structure",
             "tolerance",
+            "translate",
             "up",
         ],
     );
@@ -1602,4 +1474,501 @@ fn precompile_schema_keys() {
     for field in ["cached", "plugin", "seconds", "version"] {
         assert!(keys.contains(field), "{field} missing from {keys:?}");
     }
+}
+
+// #23215: how commands read lengths and points today. Nothing here changes behaviour: the list
+// and the table record it, so that the units rule planned for a versioned interface changes it
+// on purpose, field by field, with a reviewed reason for each changed line.
+
+/// The schema types that carry a length or a point.
+const LENGTH_TYPES: [&str; 7] = ["LengthExpr", "PointExpr2", "PointExpr3", "Point2", "Point3", "Move2", "Move3"];
+
+/// Every property under `node`, with its path from the command's top level: `.key`, `<Def>` for a
+/// shared definition entered through `$ref`, `[]` for an item. `inside` holds the definitions
+/// already entered on the way down, so a definition that contains itself stops there, while two
+/// fields of the same type are both walked.
+fn walk_schema(node: &Value, root: &Value, path: &str, inside: &mut BTreeSet<String>, visit: &mut dyn FnMut(&str, &Value)) {
+    if let Some(r) = node.get("$ref").and_then(Value::as_str) {
+        let name = r.rsplit('/').next().unwrap_or(r);
+        visit(path, node);
+        if !inside.contains(name)
+            && let Some(def) = root.get("$defs").and_then(|d| d.get(name))
+        {
+            inside.insert(name.to_string());
+            walk_schema(def, root, &format!("{path}<{name}>"), inside, visit);
+            inside.remove(name);
+        }
+    }
+    for (key, property) in node.get("properties").and_then(Value::as_object).into_iter().flatten() {
+        walk_schema(property, root, &format!("{path}.{key}"), inside, visit);
+    }
+    for key in ["anyOf", "oneOf", "allOf", "prefixItems"] {
+        for item in node.get(key).and_then(Value::as_array).into_iter().flatten() {
+            walk_schema(item, root, path, inside, visit);
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(item) = node.get(key).filter(|v| v.is_object()) {
+            walk_schema(item, root, &format!("{path}[]"), inside, visit);
+        }
+    }
+}
+
+/// `command path Type` for every length or point field of every command's contract, sorted.
+fn length_fields() -> Vec<String> {
+    let mut lines = BTreeSet::new();
+    for spec in crate::cmd::command_specs() {
+        let Some(c) = spec.contract else { continue };
+        let schema = c.input_schema();
+        let root = schema.as_value();
+        let mut seen = BTreeSet::new();
+        walk_schema(root, root, "", &mut seen, &mut |path, node| {
+            let name = node.get("$ref").and_then(Value::as_str).and_then(|r| r.rsplit('/').next()).unwrap_or("");
+            if LENGTH_TYPES.contains(&name) {
+                lines.insert(format!("{} {} {name}", spec.id, if path.is_empty() { "." } else { path }));
+            }
+        });
+    }
+    lines.into_iter().collect()
+}
+
+const LENGTH_FIELDS: &str = include_str!("../../../../tests/units/length_fields.txt");
+
+/// Every length and point field any command takes is listed in `tests/units/length_fields.txt`,
+/// with its schema type, so that a new one (or a changed type) shows in review and the units rule
+/// (#23215) has the whole list to decide on. `LENGTH_FIELDS_BLESS=1 cargo test -p solidcraft-engine
+/// every_length_and_point_field_is_listed` rewrites the list.
+#[test]
+fn every_length_and_point_field_is_listed() {
+    let now = length_fields();
+    let listed: Vec<&str> = LENGTH_FIELDS.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    if std::env::var_os("LENGTH_FIELDS_BLESS").is_some() {
+        let header = LENGTH_FIELDS.lines().take_while(|l| l.starts_with('#')).collect::<Vec<_>>().join("\n");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/units/length_fields.txt");
+        std::fs::write(path, format!("{header}\n{}\n", now.join("\n"))).unwrap();
+        return;
+    }
+    let listed_set: BTreeSet<&str> = listed.iter().copied().collect();
+    let now_set: BTreeSet<&str> = now.iter().map(String::as_str).collect();
+    let added: Vec<&&str> = now_set.difference(&listed_set).take(20).collect();
+    let gone: Vec<&&str> = listed_set.difference(&now_set).take(20).collect();
+    assert!(
+        added.is_empty() && gone.is_empty(),
+        "tests/units/length_fields.txt is out of date (LENGTH_FIELDS_BLESS=1 rewrites it)\nnew: {added:#?}\ngone: {gone:#?}"
+    );
+    assert!(now.len() > 1000, "only {} length and point fields were found", now.len());
+}
+
+// How each length and point field reads a bare value today (#23215), recorded per field.
+//
+// `tests/units/recipes/<command>.json` holds one recipe per field: the setup a valid call needs, the
+// call with `"$V"` where the value goes, and one number to read back that grows with the length (a
+// box size or position, or a number from a reply). A reply is read with a dotted `path` (`reply`, or
+// `query` and `path`): object keys and list indexes, or `[key=value]` for the first list element
+// whose `key` is `value`, such as `faces.[surface_type=cylinder].cylinder.radius` where a boolean's
+// face order can shift with the value. Each recipe runs in an inch design with the value
+// written three ways: `"v in"`, the JSON number `v` and the text `"v"`. What each run read (or that it
+// was refused) is recorded next to the recipe, with the rule it shows: `design` (a bare value is in
+// the design's unit), `mm`, `refused`, or, for fields that take no unit (picks), `taken`/`refused`,
+// and `rejected` where every form is refused. A recipe that can't be measured this way (the runs
+// with units don't move the reading, or it isn't linear) is recorded as `skip`, with the reason, and
+// the check says when that changes.
+//
+// A change in what a field reads is a change in what scripts build: it belongs to the versioned units
+// rule, with a reason. `UNITS_RECIPES_BLESS=1 cargo test -p solidcraft-engine units_recipes` runs every
+// recipe again (with `"2v in"` and `"3v in"` as well, to work out the rule) and rewrites the records.
+
+/// Shards, so the test runner spreads the recipes over its threads.
+const RECIPE_SHARDS: usize = 16;
+
+fn recipes_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/units/recipes")
+}
+
+/// Every recipe file, as (command, path), sorted by command.
+fn recipe_files() -> Vec<(String, std::path::PathBuf)> {
+    let mut files: Vec<(String, std::path::PathBuf)> = std::fs::read_dir(recipes_dir())
+        .unwrap()
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let command = path.file_name()?.to_str()?.strip_suffix(".json")?.to_string();
+            Some((command, path))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+fn read_recipes(path: &std::path::Path) -> Vec<Value> {
+    let text = std::fs::read_to_string(path).unwrap();
+    match serde_json::from_str(&text).unwrap() {
+        Value::Array(a) => a,
+        other => panic!("{}: a recipe file is a list, not {other}", path.display()),
+    }
+}
+
+/// The files of one shard: each file goes whole to the shard with the fewest recipes so far, so a
+/// rewrite touches each file from one shard only.
+fn shard_files(shard: usize) -> Vec<(String, std::path::PathBuf)> {
+    let mut files: Vec<(usize, String, std::path::PathBuf)> = recipe_files().into_iter().map(|(c, p)| (read_recipes(&p).len(), c, p)).collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut load = [0usize; RECIPE_SHARDS];
+    let mut mine = Vec::new();
+    for (n, command, path) in files {
+        let k = (0..RECIPE_SHARDS).min_by_key(|&k| (load[k], k)).unwrap_or(0);
+        load[k] += n;
+        if k == shard {
+            mine.push((command, path));
+        }
+    }
+    mine
+}
+
+/// One run of a recipe: the number it read, or the call was refused, or something else failed (the
+/// setup, the steps after the call, or the reading).
+#[derive(Clone, Debug)]
+enum Run {
+    Read(f64),
+    Refused(String),
+    Broken(String),
+}
+
+fn fill(node: &Value, v: &Value) -> Value {
+    match node {
+        Value::String(s) if s == "$V" => v.clone(),
+        Value::String(s) if s == "$-V" => match v {
+            Value::Number(n) => Value::from(-n.as_f64().unwrap_or(f64::NAN)),
+            Value::String(t) => Value::String(t.strip_prefix('-').map_or_else(|| format!("-{t}"), str::to_string)),
+            other => other.clone(),
+        },
+        Value::Array(a) => Value::Array(a.iter().map(|x| fill(x, v)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), fill(x, v))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Follows a dotted path into a reply: a key of an object, an index into a list, or, in a list,
+/// `[key=value]` for the first element whose `key` is `value` (a string, a number or a bool; dots
+/// inside the brackets belong to the value), so a recipe can read "the first cylinder face" where
+/// the face order may move.
+fn dig<'a>(mut v: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut parts = Vec::new();
+    let (mut start, mut depth) = (0, 0usize);
+    for (i, c) in path.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                parts.push(&path[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&path[start..]);
+    let is = |got: &Value, want: &str| match got {
+        Value::String(s) => s == want,
+        Value::Number(n) => want.parse::<f64>().is_ok_and(|w| n.as_f64() == Some(w)),
+        Value::Bool(b) => want.parse::<bool>() == Ok(*b),
+        _ => false,
+    };
+    for part in parts.into_iter().filter(|p| !p.is_empty()) {
+        v = match v {
+            Value::Array(a) => match part.strip_prefix('[').and_then(|p| p.strip_suffix(']')).and_then(|p| p.split_once('=')) {
+                Some((key, want)) => a.iter().find(|x| x.get(key).is_some_and(|got| is(got, want)))?,
+                None => a.get(part.parse::<usize>().ok()?)?,
+            },
+            Value::Object(o) => o.get(part)?,
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
+fn steps<'a>(recipe: &'a Value, key: &str) -> &'a [Value] {
+    recipe.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+/// Runs a recipe in a fresh inch design with `value` in place of `"$V"`.
+fn run_recipe(recipe: &Value, value: &Value) -> Run {
+    let go = || -> Run {
+        let mut s = Session::default();
+        if let Err(e) = s.execute("document.units", &json!({"units": "in"})) {
+            return Run::Broken(format!("document.units: {e}"));
+        }
+        let step = |s: &mut Session, what: &str, i: usize, step: &Value, value: Option<&Value>| -> Result<Value, String> {
+            let id = step["command"].as_str().unwrap_or("");
+            let params = step.get("params").cloned().unwrap_or(json!({}));
+            let params = value.map_or(params.clone(), |v| fill(&params, v));
+            s.execute(id, &params).map_err(|e| format!("{what} step {} ({id}): {e}", i + 1))
+        };
+        for (i, st) in steps(recipe, "setup").iter().enumerate() {
+            if let Err(e) = step(&mut s, "setup", i, st, None) {
+                return Run::Broken(e);
+            }
+        }
+        let reply = match step(&mut s, "call", 0, &recipe["call"], Some(value)) {
+            Ok(r) => r,
+            Err(e) => return Run::Refused(e),
+        };
+        for (i, st) in steps(recipe, "after").iter().enumerate() {
+            if let Err(e) = step(&mut s, "after", i, st, None) {
+                return Run::Broken(e);
+            }
+        }
+        let read = &recipe["read"];
+        let x = if let Some(path) = read.get("reply").and_then(Value::as_str) {
+            dig(&reply, path).and_then(Value::as_f64)
+        } else if let Some(query) = read.get("query") {
+            match step(&mut s, "query", 0, query, None) {
+                Ok(r) => dig(&r, read["path"].as_str().unwrap_or("")).and_then(Value::as_f64),
+                Err(e) => return Run::Broken(e),
+            }
+        } else {
+            let m = match s.execute("inspect.measure", &json!({})) {
+                Ok(m) => m,
+                Err(e) => return Run::Broken(format!("inspect.measure: {e}")),
+            };
+            let axis = ["x", "y", "z"].iter().position(|a| read["bbox"].as_str() == Some(*a)).unwrap_or(0);
+            let bodies = m["bodies"].as_array().map_or(&[][..], Vec::as_slice);
+            let lo = bodies.iter().filter_map(|b| b["bbox"]["min"][axis].as_f64()).fold(f64::INFINITY, f64::min);
+            let hi = bodies.iter().filter_map(|b| b["bbox"]["max"][axis].as_f64()).fold(f64::NEG_INFINITY, f64::max);
+            let x = match read["stat"].as_str().unwrap_or("size") {
+                "center" => (hi + lo) / 2.0,
+                "min" => lo,
+                "max" => hi,
+                _ => hi - lo,
+            };
+            x.is_finite().then_some(x)
+        };
+        x.map_or_else(|| Run::Broken(format!("nothing to read with {read}")), Run::Read)
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(go)).unwrap_or_else(|_| Run::Broken("panicked".into()))
+}
+
+fn recipe_value(recipe: &Value) -> f64 {
+    recipe["value"].as_f64().unwrap_or(f64::NAN)
+}
+
+/// The value written with its unit: `"<k·v> in"`.
+fn inches(recipe: &Value, k: f64) -> Value {
+    let v = &recipe["value"];
+    let text = if k == 1.0 { v.to_string() } else { (k * recipe_value(recipe)).to_string() };
+    Value::String(format!("{text} in"))
+}
+
+/// The three forms the check runs, by name.
+fn forms(recipe: &Value) -> [(&'static str, Value); 3] {
+    let v = recipe["value"].clone();
+    [("unit", inches(recipe, 1.0)), ("number", v.clone()), ("text", Value::String(v.to_string()))]
+}
+
+fn recorded_run(r: &Run) -> Value {
+    match r {
+        Run::Read(x) => Value::from((x * 1e6).round() / 1e6),
+        Run::Refused(_) => Value::from("refused"),
+        Run::Broken(e) => Value::from(format!("broken: {e}")),
+    }
+}
+
+fn same_reading(got: &Run, want: &Value) -> bool {
+    match (got, want) {
+        (Run::Read(x), Value::Number(w)) => w.as_f64().is_some_and(|w| (x - w).abs() <= 1e-5 * w.abs().max(1.0)),
+        (Run::Refused(_), Value::String(w)) => w == "refused",
+        (Run::Broken(_), Value::String(w)) => w.starts_with("broken"),
+        _ => false,
+    }
+}
+
+/// Works out the rule a recipe shows and what it reads, as written next to it.
+fn bless_recipe(recipe: &Value) -> Value {
+    let v = recipe_value(recipe);
+    let [unit, number, text] = forms(recipe).map(|(_, f)| run_recipe(recipe, &f));
+    let reads = json!({"unit": recorded_run(&unit), "number": recorded_run(&number), "text": recorded_run(&text)});
+    let unit_read = reads["unit"].clone();
+    let skip = |why: String| json!({ "skip": why, "unit": unit_read });
+    if let Run::Refused(e) = &unit {
+        if !matches!(run_recipe(recipe, &inches(recipe, 2.0)), Run::Refused(_)) {
+            return skip(format!("only one of the runs with units was refused: {e}"));
+        }
+        let label = |r: &Run| match r {
+            Run::Read(_) => Some("taken"),
+            Run::Refused(_) => Some("refused"),
+            Run::Broken(_) => None,
+        };
+        return match (label(&number), label(&text)) {
+            (Some("refused"), Some("refused")) => json!({"number": "rejected", "text": "rejected", "reads": reads, "why": e}),
+            (Some(n), Some(t)) => json!({"number": n, "text": t, "units": "takes no units", "reads": reads, "why": e}),
+            _ => skip(format!("a bare run failed: {reads}")),
+        };
+    }
+    let (Run::Read(u1), Run::Read(u2), Run::Read(u3)) =
+        (unit.clone(), run_recipe(recipe, &inches(recipe, 2.0)), run_recipe(recipe, &inches(recipe, 3.0)))
+    else {
+        return skip(format!("a run with units failed: {}", recorded_run(&unit)));
+    };
+    if (u2 - u1).abs() < 1e-9 {
+        return skip(format!("the reading doesn't change with the value ({u1})"));
+    }
+    // reading = a + b × length in mm, through (25.4 v, u1) and (50.8 v, u2)
+    let b = (u2 - u1) / (25.4 * v);
+    let a = u1 - b * 25.4 * v;
+    let as_mm = |r: f64| (r - a) / b;
+    if (as_mm(u3) - 76.2 * v).abs() > 1e-4 * (76.2 * v).max(1.0) {
+        return skip(format!("the reading isn't linear in the length (3v in reads as {} mm)", as_mm(u3)));
+    }
+    let rule = |r: &Run| -> Option<String> {
+        match r {
+            Run::Refused(_) => Some("refused".into()),
+            Run::Broken(_) => None,
+            Run::Read(x) => {
+                let mm = as_mm(*x);
+                let tol = 1e-4 * (25.4 * v).abs().max(1.0);
+                Some(if (mm - 25.4 * v).abs() <= tol {
+                    "design".into()
+                } else if (mm - v).abs() <= tol {
+                    "mm".into()
+                } else {
+                    format!("unclear ({mm:.6} mm)")
+                })
+            }
+        }
+    };
+    match (rule(&number), rule(&text)) {
+        (Some(n), Some(t)) => json!({"number": n, "text": t, "reads": reads}),
+        _ => skip(format!("a bare run failed: {reads}")),
+    }
+}
+
+/// Runs one shard's recipes and checks each reads what is recorded (or, blessing, records it).
+fn check_recipe_shard(shard: usize) {
+    let bless = std::env::var_os("UNITS_RECIPES_BLESS").is_some();
+    let mut wrong = Vec::new();
+    for (command, path) in shard_files(shard) {
+        let mut recipes = read_recipes(&path);
+        for recipe in &mut recipes {
+            let field = recipe["field"].as_str().unwrap_or("?").to_string();
+            if bless {
+                let recorded = bless_recipe(recipe);
+                if let Some(o) = recipe.as_object_mut() {
+                    o.insert("recorded".into(), recorded);
+                }
+                continue;
+            }
+            let recorded = &recipe["recorded"];
+            if recorded.get("skip").is_some() {
+                // Not measurable this way today (often a bug of its own): one run with its unit says
+                // when a change moves the reading, so the record catches up.
+                let got = run_recipe(recipe, &inches(recipe, 1.0));
+                if !same_reading(&got, &recorded["unit"]) {
+                    let (want, now) = (&recorded["unit"], recorded_run(&got));
+                    wrong.push(format!("{command} {field}: recorded as not measurable ({want} with its unit), now {now}"));
+                }
+                continue;
+            }
+            for (name, form) in forms(recipe) {
+                let got = run_recipe(recipe, &form);
+                let want = &recorded["reads"][name];
+                if !same_reading(&got, want) {
+                    let rule = format!("number {}, text {}", recorded["number"], recorded["text"]);
+                    wrong.push(format!("{command} {field}: {name} {form} recorded {want} ({rule}), now {}", recorded_run(&got)));
+                }
+            }
+        }
+        if bless {
+            // Write beside the file and rename over it, so another shard reading the
+            // recipes meanwhile sees the old file or the new one, never half of one. The
+            // process id keeps two blessing runs from sharing a staging file, and
+            // `recipe_files` skips the `.json.<pid>.tmp` name.
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            std::fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(&recipes).unwrap())).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a field reads a value differently than recorded in tests/units/recipes (#23215): a change in what \
+         scripts build belongs to the versioned units rule; if it is meant, UNITS_RECIPES_BLESS=1 records it\n{}",
+        wrong.join("\n")
+    );
+}
+
+macro_rules! recipe_shards {
+    ($($name:ident = $k:expr),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                check_recipe_shard($k);
+            }
+        )*
+    };
+}
+
+recipe_shards!(
+    units_recipes_00 = 0,
+    units_recipes_01 = 1,
+    units_recipes_02 = 2,
+    units_recipes_03 = 3,
+    units_recipes_04 = 4,
+    units_recipes_05 = 5,
+    units_recipes_06 = 6,
+    units_recipes_07 = 7,
+    units_recipes_08 = 8,
+    units_recipes_09 = 9,
+    units_recipes_10 = 10,
+    units_recipes_11 = 11,
+    units_recipes_12 = 12,
+    units_recipes_13 = 13,
+    units_recipes_14 = 14,
+    units_recipes_15 = 15,
+);
+
+/// A recipe's read path takes keys, indexes and `[key=value]` (the first list element whose `key` is
+/// `value`, a string, number or bool, dots and all), and finds nothing where nothing matches.
+#[test]
+fn units_recipe_paths_pick_by_index_or_field() {
+    let reply = json!({"faces": [
+        {"surface_type": "plane", "area": 1.0},
+        {"surface_type": "cylinder", "cylinder": {"radius": 2.0}, "index": 1},
+        {"surface_type": "cylinder", "cylinder": {"radius": 3.0}, "index": 2, "name": "F1.face.2"},
+        {"surface_type": "torus", "radius": 2.5, "area": 7.0, "exact": true},
+    ]});
+    assert_eq!(dig(&reply, "faces.0.area"), Some(&json!(1.0)));
+    assert_eq!(dig(&reply, "faces.[surface_type=cylinder].cylinder.radius"), Some(&json!(2.0)));
+    assert_eq!(dig(&reply, "faces.[index=2].cylinder.radius"), Some(&json!(3.0)));
+    assert_eq!(dig(&reply, "faces.[radius=2.5].area"), Some(&json!(7.0)));
+    assert_eq!(dig(&reply, "faces.[name=F1.face.2].index"), Some(&json!(2)));
+    assert_eq!(dig(&reply, "faces.[exact=true].radius"), Some(&json!(2.5)));
+    assert_eq!(dig(&reply, "faces.[surface_type=sphere].area"), None);
+    assert_eq!(dig(&reply, "faces.[surface_type].area"), None);
+}
+
+/// Every recipe names a command that exists and a field `tests/units/length_fields.txt` lists for
+/// it, and has been recorded.
+#[test]
+fn units_recipes_name_listed_fields() {
+    let listed: BTreeSet<(&str, &str)> = LENGTH_FIELDS
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?, w.next()?))
+        })
+        .collect();
+    let mut bad = Vec::new();
+    let mut covered = BTreeSet::new();
+    for (command, path) in recipe_files() {
+        for recipe in read_recipes(&path) {
+            let field = recipe["field"].as_str().unwrap_or("");
+            if !listed.contains(&(command.as_str(), field)) {
+                bad.push(format!("{command} {field}: not in length_fields.txt"));
+            }
+            if recipe.get("recorded").is_none() {
+                bad.push(format!("{command} {field}: not recorded yet (UNITS_RECIPES_BLESS=1)"));
+            }
+            covered.insert((command.clone(), field.to_string()));
+        }
+    }
+    assert!(bad.is_empty(), "tests/units/recipes:\n{}", bad.join("\n"));
+    assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
 }

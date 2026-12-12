@@ -30,20 +30,21 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::Expr;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::PatternAlignment;
 
 use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
-use super::types::{Direction2, LengthExpr, Move2, Point2, StringList};
+use super::types::{Direction2, LengthExpr, Move2, Point2, Point3, StringList};
 use crate::params::{self, expr, num, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
@@ -293,6 +294,47 @@ fn corner_forms(schema: &mut Schema) {
 // ---------------------------------------------------------------------------------------------
 // Trim, break, extend
 
+/// A point in mm: `[x, y]` on the sketch plane, or `[x, y, z]` in world space (for 3D sketch
+/// curves).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickPoint {
+    /// On the sketch plane, `[x, y]` in mm.
+    Plane(Vec2),
+    /// In world space, `[x, y, z]` in mm.
+    World(Vec3),
+}
+
+impl PickPoint {
+    fn read_value(v: &Value) -> Option<Self> {
+        if v.as_object().is_some_and(|o| o.contains_key("z")) {
+            params::vec3(v).map(Self::World)
+        } else {
+            params::vec3(v).map(Self::World).or_else(|| params::vec2(v).map(Self::Plane))
+        }
+    }
+
+    fn read(p: &Value, key: &str, msg: &str) -> Read<Option<Self>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(v) => Self::read_value(v).map(Some).ok_or_else(|| msg.to_string()),
+        }
+    }
+}
+
+impl JsonSchema for PickPoint {
+    fn schema_name() -> Cow<'static, str> {
+        "SketchPickPoint".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let p2 = generator.subschema_for::<Point2>();
+        let p3 = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "A point in mm: [x, y] on the sketch plane, or [x, y, z] in world space for a 3D sketch curve.",
+            "anyOf": [p2, p3]
+        })
+    }
+}
+
 /// Remove the piece between the nearest boundaries around the pick. Crossings with other curves
 /// and points constrained onto the curve are boundaries. With no boundaries the whole curve goes.
 /// Trimming a curve that has offsets, or a piece of an offset's copy, releases the offset into
@@ -304,10 +346,11 @@ pub struct TrimParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub curve: Option<String>,
-    /// A point on the piece to remove, in mm.
+    /// A point on the piece to remove, in mm (`[x, y]` on the sketch plane, or `[x, y, z]` in
+    /// world space for a 3D sketch curve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
-    pub at: Option<Vec2>,
+    #[schemars(with = "PickPoint")]
+    pub at: Option<PickPoint>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -319,7 +362,7 @@ fn trim_required(schema: &mut Schema) {
 
 impl TrimParams {
     fn read(p: &Value) -> Read<Self> {
-        let at = point(p, "at", "`at` must be a point [x, y]")?;
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?;
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(TrimParams { curve, at, sketch })
@@ -379,12 +422,16 @@ pub struct BreakParams {
     #[schemars(with = "String")]
     pub curve: Option<String>,
     /// A point on the piece to split out, in mm. Each side ends at the nearest crossing
-    /// or point constrained onto the curve. Used when `points` is not given.
+    /// or point constrained onto the curve. A drawn 3D line or arc splits at its point over
+    /// this place instead. Used when `points` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
     /// Positions to break at, 1 to 1000, in mm, projected onto the curve; duplicates are
-    /// merged. When this key is there, `at` is not used.
+    /// merged. A position on a point already held on the curve, such as a Divide Curve point,
+    /// ends both pieces on that point; on a line or arc this includes a point held at another
+    /// line's middle, such as a center rectangle's centre. When this key is there, `at` is not
+    /// used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<Point2>", length(max = 1000))]
     pub points: Option<Vec<Vec2>>,
@@ -415,9 +462,9 @@ impl BreakParams {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtendAt {
     /// One curve: a point near the end to extend.
-    End(Vec2),
+    End(PickPoint),
     /// Two curves: one point per curve, naming the end of it to grow.
-    Ends([Vec2; 2]),
+    Ends([PickPoint; 2]),
 }
 
 impl JsonSchema for ExtendAt {
@@ -425,9 +472,9 @@ impl JsonSchema for ExtendAt {
         "ExtendAt".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let at = generator.subschema_for::<Point2>();
+        let at = generator.subschema_for::<PickPoint>();
         json_schema!({
-            "description": "With `curve`: a point near the end to extend, [x, y] in mm. With `curves`: one point per curve, [[x, y], [x, y]].",
+            "description": "With `curve`: a point near the end to extend, [x, y] or [x, y, z] in mm. With `curves`: one point per curve.",
             "anyOf": [at, {"type": "array", "items": at, "minItems": 2, "maxItems": 2}]
         })
     }
@@ -460,7 +507,15 @@ pub struct ExtendParams {
 }
 
 fn extend_required(schema: &mut Schema) {
-    one_of_these(schema, &[&["curve", "at"], &["curves"]]);
+    let single = json!({"$ref": "#/$defs/SketchPickPoint"});
+    let pair = json!({"type": "array", "items": single, "minItems": 2, "maxItems": 2});
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"required": ["curve", "at"], "properties": {"at": single}},
+            {"required": ["curves"], "properties": {"at": pair}}
+        ]),
+    );
     schema.insert("not".into(), json!({"required": ["curve", "curves"]}));
 }
 
@@ -478,8 +533,9 @@ impl ExtendParams {
             let at = match p.get("at") {
                 None => None,
                 Some(v) => {
-                    let ends = v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(params::vec2).collect::<Option<Vec<Vec2>>>());
-                    match ends.map(<[Vec2; 2]>::try_from) {
+                    let ends =
+                        v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(PickPoint::read_value).collect::<Option<Vec<PickPoint>>>());
+                    match ends.map(<[PickPoint; 2]>::try_from) {
                         Some(Ok(two)) => Some(ExtendAt::Ends(two)),
                         _ => return Err("with `curves`, `at` is one point per curve: [[x,y],[x,y]]".to_string()),
                     }
@@ -488,7 +544,7 @@ impl ExtendParams {
             let sketch = sketch_of(p)?;
             return Ok(ExtendParams { curve: None, curves: Some(ids), at, sketch });
         }
-        let at = point(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(ExtendParams { curve, curves: None, at, sketch })
@@ -501,10 +557,12 @@ impl ExtendParams {
 /// Round one or several corners of a sketch with an arc of one radius, tangent to both curves.
 /// The corner is two lines, or a line and an arc, or two arcs, that meet at a point. Two lines
 /// that share no end are first brought to where they meet (the nearer end of a line that stops
-/// short moves there, and a line that runs past is cut there, losing its shorter piece). With
-/// several corners the first arc carries the radius dimension and the rest are equal to it. A
-/// corner that dimensions or constraints measure to stays as a virtual sharp corner on both
-/// curves' extensions. An ellipse's axis line is never a side of a corner. One undo step.
+/// short moves there, and a line that runs past is cut there, losing its shorter piece). Two
+/// circles given as `a` and `b` that cross are cut there alike, each losing its shorter piece,
+/// and both crossings are rounded. With several corners the first arc carries the radius
+/// dimension and the rest are equal to it. A corner that dimensions or constraints measure to
+/// stays as a virtual sharp corner on both curves' extensions. An ellipse's axis line is never a
+/// side of a corner. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_required)]
 pub struct FilletParams {
@@ -714,6 +772,18 @@ pub struct OffsetParams {
     #[serde(default)]
     #[schemars(schema_with = "instances_schema")]
     pub instances: Option<Value>,
+    /// Make the offset curves construction geometry, which is not part of a profile. Default:
+    /// false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// The name of the parameter that holds `distance` and drives the offset. Default: a
+    /// generated name.
+    #[serde(default)]
+    pub param: Option<String>,
+    /// The name of the parameter that holds `distance2`, which it needs. Default: a generated
+    /// name.
+    #[serde(default)]
+    pub param2: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -746,6 +816,15 @@ fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     }
 }
 
+/// `key` as the offset reads a parameter's name: text, and `null` is left out.
+fn name_or_null(p: &Value, key: &str) -> Read<Option<String>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a parameter name (a string)")),
+    }
+}
+
 impl OffsetParams {
     fn read(p: &Value) -> Read<Self> {
         let curves = names(p, "curves")?;
@@ -768,8 +847,11 @@ impl OffsetParams {
         };
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
+        let construction = flag(p, "construction")?;
+        let param = name_or_null(p, "param")?;
+        let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, sketch })
+        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a
@@ -999,6 +1081,18 @@ pub struct TransformParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "factor_schema")]
     pub factor: Option<f64>,
+    /// The width factor, along the sketch's X axis, a number above 1e-9 and below 1e6. Default:
+    /// `factor`. With `scale_x` and `scale_y` apart, a circle becomes an ellipse, an ellipse stays
+    /// one and an arc becomes the exact rational spline the stretch makes of it (the relations
+    /// naming them as curves, and any other the stretch breaks, are let go); texts, groups and
+    /// driving dimensions inside the selection are refused and nothing changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "factor_schema")]
+    pub scale_x: Option<f64>,
+    /// The height factor, along the sketch's Y axis, as `scale_x`. Default: `factor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "factor_schema")]
+    pub scale_y: Option<f64>,
     /// The turn, in degrees (a number). Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "angle_schema")]
@@ -1027,12 +1121,17 @@ impl TransformParams {
             None => None,
             Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
         };
+        let axis = |key: &str| match p.get(key) {
+            None => Ok(None),
+            Some(_) => num(p, key).filter(|k| *k > 1e-9 && *k < 1e6).map(Some).ok_or_else(|| format!("`{key}` must be a positive number")),
+        };
+        let (scale_x, scale_y) = (axis("scale_x")?, axis("scale_y")?);
         let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
         let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let entities = names(p, "entities")?;
         let center = point_or_id(p, "center")?;
         let sketch = sketch_of(p)?;
-        Ok(TransformParams { entities, factor, angle, center, translate, sketch })
+        Ok(TransformParams { entities, factor, scale_x, scale_y, angle, center, translate, sketch })
     }
 }
 
@@ -1457,6 +1556,10 @@ pub enum TrimOutcome {
         /// Single-line offsets whose linked extents the trim released.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         offset_released: Vec<String>,
+        /// The projected curve the kept piece follows when the model changes: the trim cut a live
+        /// copy of it and the curve itself stays, hidden, in its link.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follows: Option<String>,
     },
 }
 
@@ -1469,6 +1572,14 @@ impl TrimOutcome {
             | TrimOutcome::Trimmed { offset_released, .. } => {
                 *offset_released = ids;
             }
+        }
+        self
+    }
+
+    /// The outcome with the projected curve the kept piece follows.
+    pub fn following(mut self, source: Option<String>) -> Self {
+        if let TrimOutcome::Trimmed { follows, .. } = &mut self {
+            *follows = source;
         }
         self
     }
@@ -1521,6 +1632,9 @@ pub struct BreakResult {
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// The projected curve the pieces follow when the model changes (it stays, hidden, in its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1534,6 +1648,10 @@ pub struct ExtendResult {
     pub moved: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The projected curve the extended copy follows when the model changes (it stays, hidden, in
+    /// its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1731,6 +1849,9 @@ pub struct PatternResult {
     pub curves: Vec<String>,
     /// The constraints of every instance.
     pub constraints: Vec<String>,
+    /// A rectangular pattern's spacing dimensions, one for each direction set by count and
+    /// spacing with a copy along it: `sketch.toggle_driven` lets other constraints set it.
+    pub dimensions: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
@@ -1740,7 +1861,3 @@ pub struct PatternResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_modify_tests.rs"]
-mod tests;

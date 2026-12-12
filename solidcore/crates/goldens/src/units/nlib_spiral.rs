@@ -13,7 +13,7 @@
 //! `<v>_dims = [l, m, n, p, q, r, ku, kv, kw]`, `<v>_knots` and `<v>_cpts`.
 //!
 //! Upstream crashes on the input errors it detects before initialising its local
-//! stacks (`plan/findings.md`), so those inputs are neither generated nor in the
+//! stacks, so those inputs are neither generated nor in the
 //! fixtures; the Rust unit tests cover them.
 
 // Harness code: the record parsers index slices they have length-checked; a panic

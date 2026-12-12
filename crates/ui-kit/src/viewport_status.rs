@@ -60,6 +60,8 @@ pub struct StatusPresentation {
     pub summary_popup: Option<Id>,
     pub summary_members: Vec<String>,
     pub summary_suspended: bool,
+    /// Whether a command dialog was open last frame: only its start dismisses a popup (#25927).
+    pub dialog_open: bool,
 }
 
 impl StatusPresentation {
@@ -284,6 +286,12 @@ pub fn viewport_status_item(ui: &mut Ui, item: &StatusItem, state: &mut StatusPr
     }
     solidcraft_ui_registry::publish_target(&target(item, "item"), response.rect);
     (response.rect, action)
+}
+
+/// The width the row, or the folded summary, took when last drawn.
+pub fn viewport_status_width(ctx: &egui::Context, summary: bool) -> Option<f32> {
+    let id = Id::unique(if summary { "viewport_status_summary" } else { "viewport_status_row" });
+    ctx.memory(|memory| memory.area_rect(id)).map(|rect| rect.width())
 }
 
 /// One oldest-first row. Only actual pills claim input; empty viewport space stays free.

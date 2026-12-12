@@ -20,7 +20,7 @@ use solidcore::SolidError;
 /// * `deferred`: set only by the Rust side (via [`Output::deferred`] or
 ///   [`Output::unported`]) when the port reached code that is not ported yet
 ///   ([`SolidError::Unported`]). The case is then *deferred*: neither pass nor
-///   fail, and nothing is compared (docs/porting.md §4a).
+///   fail, and nothing is compared.
 /// * `rejected`: the runner refused fixture construction or an input precondition
 ///   before the operation under test ran. The golden stores the exact reason and
 ///   compares it exactly: a rejection is never an empty success, and an empty

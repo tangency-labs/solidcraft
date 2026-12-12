@@ -488,6 +488,32 @@ fn point_along_curve_on_an_arc_is_its_third() {
     );
 }
 
+/// A plane along a path whose directions are read through ops itself, as a design's edge path
+/// is: the reading runs outside a kernel call, so it is not refused as reentered. A quarter of
+/// the way round a circle of radius 10 in XY, anticlockwise, the plane faces out of the circle.
+#[test]
+fn a_plane_along_a_circle_read_through_ops_faces_out() {
+    let circle = Curve::Circle {
+        frame: Frame {
+            origin: ORIGIN,
+            x_axis: X,
+            y_axis: Y,
+        },
+        radius: 10.0,
+    };
+    let interval = [0.0, std::f64::consts::TAU];
+    let directions = path_directions(|s| {
+        point_along_curve(&circle, interval, s)
+            .ok()
+            .map(|a| a.tangent)
+    });
+    assert!(directions.len() > 16, "{directions:?}");
+    let at = point_along_curve(&circle, interval, 0.25).unwrap();
+    let p = plane_along_path(at.point, at.tangent, &[], &directions).unwrap();
+    assert_close(p.normal, Y, 1e-9);
+    assert_close(p.x, [-1.0, 0.0, 0.0], 1e-9);
+}
+
 #[test]
 fn the_box_edge_is_a_line_through_its_corner() {
     let record = box_record();

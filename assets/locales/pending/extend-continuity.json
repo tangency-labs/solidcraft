@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.extend_natural": "Natural",
+    "ui.extend_natural_tip": "Natural: the surface itself, continued past the edge."
+  },
+  "ar": {
+    "ui.extend_natural": "طبيعي",
+    "ui.extend_natural_tip": "طبيعي: السطح نفسه ممتدًا بعد الحافة."
+  },
+  "de": {
+    "ui.extend_natural": "Natürlich",
+    "ui.extend_natural_tip": "Natürlich: die Fläche selbst, über die Kante hinaus fortgesetzt."
+  },
+  "he": {
+    "ui.extend_natural": "טבעי",
+    "ui.extend_natural_tip": "טבעי: המשטח עצמו, ממשיך אל מעבר לקצה."
+  },
+  "ja": {
+    "ui.extend_natural": "自然",
+    "ui.extend_natural_tip": "自然: サーフェス自体をエッジの先へそのまま延長します。"
+  },
+  "ko": {
+    "ui.extend_natural": "자연",
+    "ui.extend_natural_tip": "자연: 곡면 자체를 모서리 너머로 그대로 이어 갑니다."
+  },
+  "vi": {
+    "ui.extend_natural": "Tự nhiên",
+    "ui.extend_natural_tip": "Tự nhiên: chính bề mặt đó, được kéo dài qua cạnh."
+  },
+  "zh": {
+    "ui.extend_natural": "自然",
+    "ui.extend_natural_tip": "自然：曲面本身沿边缘之外继续延伸。"
+  }
+}

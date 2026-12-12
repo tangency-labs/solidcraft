@@ -33,7 +33,7 @@ pub struct Query<'a> {
 /// once, each face told whether its shell reads it along its natural normal. A curve or
 /// surface the conversion refuses (geometry too deep) is one the kernel cannot evaluate, as a
 /// malformed one.
-pub(crate) fn kernel_record(record: &Brep) -> k::Record {
+pub fn kernel_record(record: &Brep) -> k::Record {
     let mut forward = vec![None; record.faces.len()];
     for shell in &record.shells {
         if let Shell::Faces { faces, .. } = shell {

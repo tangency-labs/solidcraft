@@ -11,7 +11,10 @@
 //!   [`IdSource::from_entropy`] is what a session uses.
 //! - In a file an id is 13 characters of Crockford's base32, lowercase: [`encode`] writes it and
 //!   [`decode`] reads only that spelling ([`solidcraft_geom::ids`], where data the geometry crate
-//!   defines can use it too). A field holding an id says `#[serde(with = "crate::ids")]`.
+//!   defines can use it too). A field holding a 64-bit id says `#[serde(with = "crate::ids")]`.
+//! - A design object's id is moving to 128 bits, unique across all designs: [`ObjectId`]. A
+//!   session takes a new one from [`new_object_id`], tests and replays from
+//!   [`IdSource::next_object`].
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
@@ -22,6 +25,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub use solidcraft_geom::ids::{ID_CHARS, decode, deserialize, encode, serialize};
 
 use crate::{DocError, Result};
+
+mod object;
+pub use object::{NotAnId, ObjectId};
 
 /// `#[serde(with = "crate::ids::option")]`: a field holding an id, or nothing.
 pub mod option {
@@ -77,6 +83,15 @@ pub fn new_design_revision() -> String {
     format!("{}:{}", process_epoch(), next_design_revision())
 }
 
+/// A new object id from the operating system's random source, as a version 4 UUID is made. It is
+/// not checked against the ids in use: 122 random bits make a clash between any two of the ids
+/// all designs will ever hold far less likely than a failing disk.
+pub fn new_object_id() -> Result<ObjectId> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| DocError::Invalid(format!("no random source for a new id: {e}")))?;
+    Ok(ObjectId::from_random_bits(u128::from_be_bytes(bytes)))
+}
+
 /// splitmix64's step: odd, so the state passes every `u64` before it comes round again.
 const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -113,6 +128,21 @@ impl IdSource {
         for _ in 0..in_use.len().saturating_add(2) {
             let id = self.draw();
             if id != 0 && !in_use.contains(&id) {
+                return Ok(id);
+            }
+        }
+        Err(DocError::Invalid("no free id".into()))
+    }
+
+    /// The next new [`ObjectId`] that isn't `in_use`, for tests and replays: two draws give its
+    /// 128 bits, and [`ObjectId::from_random_bits`] sets its UUID version 4 bits. Unlike
+    /// [`new_object_id`] it checks the ids in use, because a seed gives the same ids every time:
+    /// a file that seed made already holds them.
+    pub fn next_object(&mut self, in_use: &BTreeSet<ObjectId>) -> Result<ObjectId> {
+        for _ in 0..in_use.len().saturating_add(2) {
+            let high = u128::from(self.draw());
+            let id = ObjectId::from_random_bits((high << 64) | u128::from(self.draw()));
+            if !in_use.contains(&id) {
                 return Ok(id);
             }
         }
@@ -190,6 +220,32 @@ mod tests {
         let before_zero = 0u64.wrapping_sub(GAMMA);
         assert_eq!(IdSource::seeded(before_zero).draw(), 0);
         assert_eq!(IdSource::seeded(before_zero).next(&none()).unwrap(), IdSource::seeded(0).draw());
+    }
+
+    /// A seed gives the same 128-bit ids every time, made of its splitmix64 draws in pairs (seed
+    /// 0's published first two outputs, with the version and variant bits set); a run gives no id
+    /// twice, and a taken id is drawn again.
+    #[test]
+    fn a_seeded_source_gives_object_ids_in_pairs_of_draws() {
+        let first = IdSource::seeded(0).next_object(&BTreeSet::new()).unwrap();
+        assert_eq!(format!("{:032x}", first.bits()), "e220a8397b1d4daf ae789e6aa1b965f4".replace(' ', ""));
+        let run = |seed| {
+            let mut source = IdSource::seeded(seed);
+            (0..10_000).map(|_| source.next_object(&BTreeSet::new()).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(7), run(7));
+        assert_ne!(run(7), run(8));
+        assert_eq!(run(7).into_iter().collect::<BTreeSet<_>>().len(), 10_000);
+        let taken: BTreeSet<ObjectId> = run(7).into_iter().take(1).collect();
+        assert_eq!(IdSource::seeded(7).next_object(&taken).unwrap(), run(7)[1]);
+    }
+
+    /// Ids from the random source are new each time and carry the version 4 bits.
+    #[test]
+    fn new_object_ids_are_random_version_4_uuids() {
+        let ids: BTreeSet<ObjectId> = (0..1_000).map(|_| new_object_id().unwrap()).collect();
+        assert_eq!(ids.len(), 1_000);
+        assert!(ids.iter().all(|id| (id.bits() >> 76) & 0xf == 4 && (id.bits() >> 62) & 0x3 == 2 && id.number().is_none()));
     }
 
     /// Two sources made together still give different ids.

@@ -34,7 +34,7 @@
   "prefs.context_menu_ring": "Menú contextual · mantén pulsado para el menú radial",
   "prefs.cpu": "CPU (software)",
   "prefs.curved_surfaces": "Superficies curvas",
-  "prefs.cut_preview_tint_help": "Una previsualización rellena el material que elimina una operación y la forma que la sustituye, con un fantasma rojo semitransparente. Cuando está desactivado, esos rellenos son totalmente transparentes y solo se dibujan sus contornos.",
+  "prefs.cut_preview_tint_help": "Una vista previa dibuja en rojo las caras que corta una operación, y la herramienta de un corte como un fantasma rojo translúcido. Si está desactivado, esas caras no se dibujan en rojo y el fantasma es totalmente transparente; solo se dibuja su contorno.",
   "prefs.dark_parts_shading_help": "Sombrear la vista en luz lineal con un relleno de cielo suave, para que las caras oscuras mantengan un degradado en lugar de volverse negras",
   "prefs.design_reopen_views": "Reabrir las vistas de un diseño la próxima vez que se abra",
   "prefs.design_reopen_views_note": "Un diseño se abre con las vistas que tenía al cerrarlo. Desactivado: se abre solo con su vista Modelo.",

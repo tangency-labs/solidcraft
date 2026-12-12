@@ -2,8 +2,8 @@
 //! sketch projects, whose knots need not be evenly spaced and whose weights need not be 1. A
 //! control spline without them is the clamped uniform B-spline over its points.
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_geom::bspline::{self, HPoint};
 
 use crate::model::{Result, SketchError};
@@ -31,14 +31,9 @@ fn bad<T>(why: &str) -> Result<T> {
 /// them the first span keeps a control point off the curve. A clamped vector's ends already
 /// repeat `d + 1` times, so inserting them there changes nothing. Exact up to rounding.
 fn bezier_spans(knots: &[f64], c: &[HPoint], d: usize, (lo, hi): (f64, f64)) -> Option<Vec<Vec<HPoint>>> {
-    let (mut k, mut c) = (knots.to_vec(), c.to_vec());
     let mut domain: Vec<f64> = knots.iter().copied().filter(|x| *x >= lo && *x <= hi).collect();
     domain.dedup();
-    for u in domain {
-        while k.iter().filter(|x| **x == u).count() < d {
-            (k, c) = bspline::insert_knot(d, &k, &c, u).ok()?;
-        }
-    }
+    let (k, c) = bspline::insert_to_multiplicity(d, knots, c, &domain, d).ok()?;
     let mut spans = Vec::new();
     for i in d..c.len() {
         if k.get(i)? < k.get(i + 1)? {
@@ -46,6 +41,43 @@ fn bezier_spans(knots: &[f64], c: &[HPoint], d: usize, (lo, hi): (f64, f64)) -> 
         }
     }
     Some(spans)
+}
+
+/// How far a span raised in degree may miss its lower-degree form and still be read as it,
+/// relative to the span's largest coordinate (its largest weight for the weights). Raising a
+/// degree and inserting knots round at about 1e-16 of it (4e-16 on T-4688's projected
+/// rims, conics the kernel raised to cubics); a span truly of its degree misses by far more.
+const RAISED_ROUNDOFF: f64 = 1e-12;
+
+/// The homogeneous Bézier `span` of degree `n` as the one of degree `n - 1` it was raised from
+/// (`P_i = i/n Q_(i-1) + (1 - i/n) Q_i`), when it is one to within [`RAISED_ROUNDOFF`]: the
+/// lower points solved from the first `n` and the raised curve checked against every point,
+/// the last too. `None` for a span below degree two or not raised from a lower degree.
+fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
+    let n = span.len().checked_sub(1)?;
+    if n < 2 {
+        return None;
+    }
+    let nf = n as f64;
+    let mut q = Vec::with_capacity(n);
+    q.push(*span.first()?);
+    for i in 1..n {
+        let (fi, prev) = (i as f64, *q.last()?);
+        q.push((*span.get(i)? * nf - prev * fi) * (1.0 / (nf - fi)));
+    }
+    let size = |p: &HPoint| p.x.abs().max(p.y.abs()).max(p.z.abs());
+    let scale = span.iter().map(size).fold(0.0, f64::max);
+    let weights = span.iter().map(|p| p.w.abs()).fold(0.0, f64::max);
+    for (i, p) in span.iter().enumerate() {
+        let fi = i as f64;
+        let left = if i == 0 { HPoint::ZERO } else { *q.get(i - 1)? * (fi / nf) };
+        let right = if i == n { HPoint::ZERO } else { *q.get(i)? * (1.0 - fi / nf) };
+        let miss = left + right - *p;
+        if !(size(&miss) <= RAISED_ROUNDOFF * scale && miss.w.abs() <= RAISED_ROUNDOFF * weights) {
+            return None;
+        }
+    }
+    Some(q)
 }
 
 /// The Bézier pieces of the closed control spline of `degree` over `ctrl`: the closed uniform
@@ -92,7 +124,7 @@ impl Nurbs {
 
     /// A weighted spline with no exact `Seg2` form, as a rational curve over [0, 1].
     /// A common weight scale preserves the shape and keeps the homogeneous coordinates finite.
-    pub fn rational_record(&self, points: &[Vec2], degree: u8) -> Option<solidcore_record::brep::Curve> {
+    pub fn rational_record(&self, points: &[Vec2], degree: u8) -> Option<solidcraft_kernel::api::record::brep::Curve> {
         if degree == 2 || !self.weights.windows(2).any(|pair| pair[0] != pair[1]) {
             return None;
         }
@@ -108,7 +140,7 @@ impl Nurbs {
                 [p.x * w, p.y * w, 0.0, w]
             })
             .collect();
-        Some(solidcore_record::brep::Curve::RationalSpline { knots, homogeneous })
+        Some(solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, homogeneous })
     }
 
     /// The control points with a common homogeneous weight normalization.
@@ -183,7 +215,9 @@ impl Nurbs {
     }
 
     /// The spline over `p` as its exact [`Seg2`] pieces, one a knot span: Béziers, or conics
-    /// for a rational quadratic. `None` for other rational splines, which have no such pieces.
+    /// for a rational spline whose spans are conics, of degree two or raised from it (a
+    /// conic's edge the kernel carries as a cubic, T-4688). `None` for other rational splines,
+    /// which have no such pieces.
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
         let spans = self.spans(p, degree)?;
         let rational = self.weights.windows(2).any(|w| w[0] != w[1]);
@@ -191,15 +225,17 @@ impl Nurbs {
         spans
             .iter()
             .map(|span| {
-                let pts: Vec<Vec2> = span.iter().map(flat).collect::<Option<_>>()?;
-                match (rational, pts.as_slice()) {
-                    (false, _) => solidcraft_geom::bezier(&pts),
-                    (true, [a, apex, b]) => {
-                        let w = span.get(1)?.w / (span.first()?.w * span.get(2)?.w).sqrt();
-                        (w.is_finite() && w > 0.0).then_some(Seg2::Conic { a: *a, apex: *apex, b: *b, w })
-                    }
-                    _ => None,
+                if !rational {
+                    let pts: Vec<Vec2> = span.iter().map(flat).collect::<Option<_>>()?;
+                    return solidcraft_geom::bezier(&pts);
                 }
+                let mut h = span.clone();
+                while h.len() > 3 {
+                    h = lowered_exactly(&h)?;
+                }
+                let [a, apex, b] = h.as_slice() else { return None };
+                let w = apex.w / (a.w * b.w).sqrt();
+                (w.is_finite() && w > 0.0).then_some(Seg2::Conic { a: flat(a)?, apex: flat(apex)?, b: flat(b)?, w })
             })
             .collect()
     }

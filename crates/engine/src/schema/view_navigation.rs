@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 use super::check::whole;
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 
 use super::types::{CameraParam, present};
@@ -235,6 +235,7 @@ pub struct NormalToParams {
 pub struct CameraReply {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -310,6 +311,29 @@ pub struct BrowserTreeParams {
 /// panel and the design is not changed.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserTreeResult {
+    /// The requested state; absent when the call asked to toggle it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// `view.timeline`: show or hide the History timeline bar with the design's features. A window
+/// setting the app keeps: not saved with the design, not an undo step, and it never opens a dialog.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TimelinePanelParams {
+    /// True shows the History timeline bar, false hides it; omitted toggles it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub visible: Option<bool>,
+}
+
+/// What `view.timeline` returns: the request echoed. The window applies it to the History timeline
+/// bar and the design is not changed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelinePanelResult {
     /// The requested state; absent when the call asked to toggle it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visible: Option<bool>,
@@ -968,9 +992,11 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
         }
     } else if p.contains_key("direction") {
         form.direction = navigate_key(p, "direction", navigate_direction)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     } else {
         form.degrees = navigate_key(p, "degrees", navigate_degrees)?;
         form.action = navigate_key(p, "action", navigate_action)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     }
     Ok(form)
 }
@@ -981,6 +1007,7 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
 pub struct NavigateResult {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// Frame the whole model from the new direction.
     pub fit: bool,
@@ -1144,10 +1171,6 @@ pub struct RenderStageResult {
 fn stage_required(schema: &mut Schema) {
     require(schema, "stage");
 }
-
-#[cfg(test)]
-#[path = "view_navigation_tests.rs"]
-mod tests;
 
 /// Select a ground-shadow style, or retain the existing on/off/toggle request.
 #[derive(Debug, Deserialize, JsonSchema)]

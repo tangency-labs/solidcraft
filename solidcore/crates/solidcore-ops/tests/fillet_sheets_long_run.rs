@@ -99,6 +99,8 @@ fn holds(f: &Fillet, order: usize) {
 }
 
 #[test]
+#[ignore = "the seams' proof of G1 all along the 6.4 m run takes 5 minutes optimised (45 since \
+            #24764, tangency-labs/solidcraft#25105); run with --ignored under the goldens profile"]
 fn a_round_of_radius_5_along_the_shoulder_is_one_face_tangent_to_both_sheets() {
     let (deck, side) = deck_and_side();
     let f = fillet_sheets(&deck, &side, &how(Section::Radius(5.0))).unwrap();

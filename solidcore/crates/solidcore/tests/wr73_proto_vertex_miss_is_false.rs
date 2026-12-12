@@ -20,7 +20,7 @@
 //!
 //! Measured twice with `cargo +1.98.0 test -p solidcore --test
 //! wr73_proto_vertex_miss_is_false`; both runs identical. The record is
-//! `plan/upstream-issues/WR-73--addendum-2026-11-02-public-boolean-reachability.md`.
+//! `WR-73`.
 
 #![allow(
     clippy::unwrap_used,

@@ -7,13 +7,13 @@
 //!
 //! This app-layer adapter uses geom::weld::Drawing. Shared viewport-egui/ui-kit cannot depend
 //! on geom (L0), and geom cannot depend on egui; the overlay's app host calls this module.
+use cad_values::Seg2;
 use egui::{Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2};
-use solidcore_record::Seg2;
 use solidcraft_engine::geom::{
     Seg2Geom,
     paper::{Dashes, Item},
-    weld,
 };
+use solidcraft_feature_weld::symbol_drawing as weld;
 
 /// A uniform paper-to-screen placement, centred in a target rectangle.
 #[derive(Clone, Copy, Debug)]
@@ -168,7 +168,8 @@ fn dashed(points: &[egui::Pos2], stroke: Stroke, pattern: &Dashes) -> Vec<Shape>
             }
             remaining -= end - along;
             along = end;
-            if remaining <= 0.0 {
+            // A rounding remainder too small to move `along` ends the dash: kept, it never would.
+            if remaining <= 0.0 || along + remaining <= along {
                 index = (index + 1) % lengths.len();
                 remaining = lengths[index];
             }

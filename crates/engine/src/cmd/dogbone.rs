@@ -105,7 +105,3 @@ fn dogbone(s: &mut Session, p: &Value) -> Result<Value> {
     out["skipped"] = serde_json::to_value(skipped).map_err(|e| EngineError::Internal(cmd.into(), e.to_string()))?;
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "dogbone_tests.rs"]
-mod tests;

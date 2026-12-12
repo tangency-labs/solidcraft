@@ -45,13 +45,16 @@
 //! off (the default), it keeps drawing during the drag, as before.
 #![allow(unsafe_code)]
 
+use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use solidcraft_ui_egui::titlebar;
 use solidcraft_ui_egui::window_chrome::caption::{self, CaptionHit, PxRect};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient};
+use windows_sys::Win32::Graphics::Gdi::{
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow, GetSystemMetricsForDpi};
@@ -60,11 +63,13 @@ use windows_sys::Win32::UI::Shell::{ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, AB
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GCLP_HICON, GCLP_HICONSM, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetClientRect, GetWindowLongPtrW,
     GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IMAGE_ICON, IsIconic, IsZoomed, LR_DEFAULTCOLOR, LoadImageW, NCCALCSIZE_PARAMS, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SW_MAXIMIZE, SW_RESTORE, SetWindowLongPtrW, ShowWindow, TITLEBARINFOEX, WINDOWPLACEMENT,
-    WM_GETDPISCALEDSIZE, WM_GETTITLEBARINFOEX, WM_MOUSEMOVE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP,
-    WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WNDPROC, WS_THICKFRAME,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, LR_DEFAULTCOLOR, LoadImageW, NCCALCSIZE_PARAMS,
+    SC_RESTORE, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow,
+    TITLEBARINFOEX, WA_INACTIVE, WINDOWPLACEMENT, WINDOWPOS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_GETDPISCALEDSIZE, WM_GETTITLEBARINFOEX, WM_MOUSEMOVE,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMBUTTONDBLCLK, WM_NCMBUTTONDOWN,
+    WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_NCRBUTTONDBLCLK, WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_NCXBUTTONDBLCLK, WM_NCXBUTTONDOWN, WM_SYSCOMMAND,
+    WM_WINDOWPOSCHANGED, WNDPROC, WS_THICKFRAME,
 };
 // windows-sys has SetClassLongPtrW only on 64-bit targets; on 32-bit Windows it is SetClassLongW.
 #[cfg(target_pointer_width = "64")]
@@ -352,6 +357,37 @@ unsafe extern "system" fn caption_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
             }
             result
         }
+        // A visible, non-iconic window that ended up completely off every attached monitor (e.g.
+        // parked at Windows' minimized sentinel (-32000, -32000) after restore, #26951) is brought
+        // back onto the nearest monitor's work area when activated, restored, or shown.
+        WM_ACTIVATE if (wparam & 0xFFFF) != WA_INACTIVE as usize => {
+            let result = call_previous();
+            recover_if_offscreen(hwnd);
+            result
+        }
+        WM_SYSCOMMAND if (wparam & 0xFFF0) == SC_RESTORE as usize => {
+            let result = call_previous();
+            recover_if_offscreen(hwnd);
+            result
+        }
+        WM_WINDOWPOSCHANGED => {
+            let result = call_previous();
+            // SAFETY: lParam is a valid WINDOWPOS pointer for WM_WINDOWPOSCHANGED.
+            let changed_geometry_or_show = lparam != 0
+                && unsafe {
+                    let flags = (*(lparam as *const WINDOWPOS)).flags;
+                    (flags & SWP_SHOWWINDOW != 0) || (flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE))
+                };
+            if changed_geometry_or_show {
+                recover_if_offscreen(hwnd);
+            }
+            result
+        }
+        WM_DISPLAYCHANGE => {
+            let result = call_previous();
+            recover_if_offscreen(hwnd);
+            result
+        }
         WM_NCDESTROY => {
             caption::closed(window);
             // Hand the window back to the procedure it had, for its last message, and forget it.
@@ -365,6 +401,122 @@ unsafe extern "system" fn caption_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         }
         _ => call_previous(),
     }
+}
+
+/// Off-screen restore recovery (#26951): if a visible, non-iconic window does not intersect any
+/// attached monitor (`MonitorFromWindow(MONITOR_DEFAULTTONULL)` is null, such as a window stuck at
+/// Windows' minimized sentinel `(-32000, -32000)` after restore), apply a normal on-screen
+/// `WINDOWPLACEMENT` and move/resize it into the nearest monitor's work area. Returns `true` if
+/// recovery ran; on-screen, hidden, and iconic windows are left untouched.
+fn recover_if_offscreen(hwnd: HWND) -> bool {
+    thread_local! {
+        static RECOVERING: Cell<bool> = const { Cell::new(false) };
+    }
+    if RECOVERING.with(Cell::get) {
+        return false;
+    }
+    // SAFETY: plain read-only Win32 queries on the window handle delivered to `caption_proc`.
+    let offscreen_visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null() };
+    if !offscreen_visible {
+        return false;
+    }
+    // SAFETY: `info` and `placement` are zeroed with their required size fields set before calling
+    // GetMonitorInfoW / GetWindowPlacement.
+    let (mut placement, monitor_rc, work_rc, scale) = unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return false;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return false;
+        }
+        let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+        placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+        if GetWindowPlacement(hwnd, &mut placement) == 0 {
+            return false;
+        }
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
+        (placement, info.rcMonitor, info.rcWork, scale)
+    };
+    let normal_screen = workspace_to_screen(placement.rcNormalPosition, monitor_rc, work_rc);
+    let recovered = recovered_offscreen_rect(normal_screen, work_rc, scale);
+    placement.showCmd = SW_SHOWNOACTIVATE as u32;
+    placement.rcNormalPosition = screen_to_workspace(recovered, monitor_rc, work_rc);
+
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            RECOVERING.with(|flag| flag.set(false));
+        }
+    }
+    RECOVERING.with(|flag| flag.set(true));
+    let _guard = Guard;
+    // SAFETY: `hwnd` is the live window being restored and `placement` has `length` set.
+    unsafe {
+        SetWindowPlacement(hwnd, &placement);
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            recovered.left,
+            recovered.top,
+            recovered.right - recovered.left,
+            recovered.bottom - recovered.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+    true
+}
+
+/// Convert a `WINDOWPLACEMENT::rcNormalPosition` rect (workspace coordinates, relative to the
+/// monitor's work-area origin) to screen coordinates.
+fn workspace_to_screen(rc: RECT, monitor: RECT, work: RECT) -> RECT {
+    let dx = work.left - monitor.left;
+    let dy = work.top - monitor.top;
+    RECT { left: rc.left + dx, top: rc.top + dy, right: rc.right + dx, bottom: rc.bottom + dy }
+}
+
+/// Inverse of [`workspace_to_screen`]: convert a screen-coordinate rect to workspace coordinates
+/// for `WINDOWPLACEMENT::rcNormalPosition`.
+fn screen_to_workspace(rc: RECT, monitor: RECT, work: RECT) -> RECT {
+    let dx = work.left - monitor.left;
+    let dy = work.top - monitor.top;
+    RECT { left: rc.left - dx, top: rc.top - dy, right: rc.right - dx, bottom: rc.bottom - dy }
+}
+
+/// Compute an on-screen recovery rectangle (in physical screen pixels) inside `work` for a window
+/// stranded completely off every attached monitor (#26951). Keeps `normal_screen`'s size and
+/// position (clamped fully into `work`) when it is a usable non-iconic rectangle; otherwise falls
+/// back to [`crate::window_fit::fit`]'s centred default size scaled by `scale`.
+fn recovered_offscreen_rect(normal_screen: RECT, work: RECT, scale: f32) -> RECT {
+    use crate::window_fit::Area;
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let min_w = (320.0 * scale).round().max(1.0) as i32;
+    let min_h = (240.0 * scale).round().max(1.0) as i32;
+    let normal_w = normal_screen.right - normal_screen.left;
+    let normal_h = normal_screen.bottom - normal_screen.top;
+    // Windows parks iconic windows around (-32000, -32000) with a tiny titlebar stub (160x39).
+    let usable_normal = normal_w >= min_w && normal_h >= min_h && normal_screen.left > -30_000 && normal_screen.top > -30_000;
+    if usable_normal {
+        let w = normal_w.clamp(min_w.min(work_w), work_w);
+        let h = normal_h.clamp(min_h.min(work_h), work_h);
+        let x = normal_screen.left.clamp(work.left, work.right - w);
+        let y = normal_screen.top.clamp(work.top, work.bottom - h);
+        return RECT { left: x, top: y, right: x + w, bottom: y + h };
+    }
+    let work_pts = Area::new(work.left as f32 / scale, work.top as f32 / scale, work_w as f32 / scale, work_h as f32 / scale);
+    let fitted = crate::window_fit::fit(Area::new(0.0, 0.0, 0.0, 0.0), work_pts, (960.0, 600.0));
+    let w = (fitted.w * scale).round().clamp(1.0, work_w as f32) as i32;
+    let h = (fitted.h * scale).round().clamp(1.0, work_h as f32) as i32;
+    let x = (fitted.x * scale).round() as i32;
+    let y = (fitted.y * scale).round() as i32;
+    let x = x.clamp(work.left, work.right - w);
+    let y = y.clamp(work.top, work.bottom - h);
+    RECT { left: x, top: y, right: x + w, bottom: y + h }
 }
 
 /// The screen point in a mouse message's `lParam`, signed (monitors left of or above the primary
@@ -784,5 +936,154 @@ mod tests {
         let lparam = |x: i16, y: i16| ((y as u16 as u32) << 16 | x as u16 as u32) as LPARAM;
         assert_eq!(screen_point(lparam(640, 20)), (640, 20));
         assert_eq!(screen_point(lparam(-1280, -40)), (-1280, -40), "a monitor left of and above the primary one");
+    }
+
+    #[test]
+    fn offscreen_recovery_restores_valid_normal_rect_and_replaces_iconic_stub() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let rect = |l, t, r, b| RECT { left: l, top: t, right: r, bottom: b };
+
+        // Valid normal rect on-screen is kept verbatim.
+        let normal = rect(120, 80, 1520, 980);
+        let out = recovered_offscreen_rect(normal, work, 1.0);
+        assert_eq!((out.left, out.top, out.right, out.bottom), (120, 80, 1520, 980));
+
+        // Valid normal rect from an unplugged monitor is pulled completely inside `work`.
+        let unplugged = rect(3200, 100, 4400, 900);
+        let out = recovered_offscreen_rect(unplugged, work, 1.0);
+        assert_eq!((out.left, out.top, out.right, out.bottom), (720, 100, 1920, 900));
+
+        // Corrupted iconic stub at (-32000, -32000)..(-31840, -31961) falls back to centred default.
+        let iconic_stub = rect(-32000, -32000, -31840, -31961);
+        let out = recovered_offscreen_rect(iconic_stub, work, 1.0);
+        assert!(out.left >= work.left && out.top >= work.top && out.right <= work.right && out.bottom <= work.bottom);
+        assert!(out.right - out.left >= 960 && out.bottom - out.top >= 600);
+
+        // Workspace <-> screen round-trip preserves top/left taskbar offsets.
+        let mon = rect(0, 0, 1920, 1080);
+        let top_bar_work = rect(48, 40, 1920, 1080);
+        let screen = workspace_to_screen(rect(100, 50, 900, 750), mon, top_bar_work);
+        assert_eq!((screen.left, screen.top, screen.right, screen.bottom), (148, 90, 948, 790));
+        let back = screen_to_workspace(screen, mon, top_bar_work);
+        assert_eq!((back.left, back.top, back.right, back.bottom), (100, 50, 900, 750));
+    }
+
+    #[test]
+    fn restoring_a_window_stuck_at_minus_32000_brings_it_back_on_screen() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_MINIMIZE, SendMessageW, WA_ACTIVE, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let title: Vec<u16> = "solidcraft_offscreen_recovery_test\0".encode_utf16().collect();
+        // SAFETY: creates a temporary top-level test window owned by this test thread and destroyed on drop.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                120,
+                100,
+                960,
+                640,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "CreateWindowExW must succeed");
+
+        struct Guard(HWND);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                // SAFETY: destroys the temporary test window created above.
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let _guard = Guard(hwnd);
+
+        // Scenario 1: reproduce the exact #26951 state before attaching `caption_proc` (visible,
+        // non-iconic, rect at (-32000, -32000)..(-31840, -31961), MonitorFromWindow == null),
+        // then attach and activate/restore.
+        // SAFETY: valid HWND.
+        unsafe {
+            SetWindowPos(hwnd, std::ptr::null_mut(), -32000, -32000, 160, 39, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert_eq!(IsIconic(hwnd), 0);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert!(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null());
+        }
+        assert!(attach(hwnd), "caption_proc must attach to the test window");
+        // SAFETY: delivers WM_ACTIVATE(WA_ACTIVE) to the attached window procedure.
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0) };
+        let mut recovered = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: valid HWND and RECT.
+        let (monitor, work) = unsafe {
+            GetWindowRect(hwnd, &mut recovered);
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let got_info = !monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0;
+            (monitor, got_info.then_some(info.rcWork))
+        };
+        assert!(
+            !monitor.is_null(),
+            "activating a stuck (-32000, -32000) window must recover it onto a monitor, got rect=({}, {})..({}, {})",
+            recovered.left,
+            recovered.top,
+            recovered.right,
+            recovered.bottom
+        );
+        let work = work.expect("GetMonitorInfoW must succeed for the recovered window's monitor");
+        let work_w = work.right - work.left;
+        let work_h = work.bottom - work.top;
+        assert!(
+            recovered.left >= work.left && recovered.top >= work.top && recovered.right <= work.right && recovered.bottom <= work.bottom,
+            "recovered window ({}, {})..({}, {}) must fit within monitor work area ({}, {})..({}, {})",
+            recovered.left,
+            recovered.top,
+            recovered.right,
+            recovered.bottom,
+            work.left,
+            work.top,
+            work.right,
+            work.bottom
+        );
+        assert!(
+            recovered.right - recovered.left >= 960.min(work_w) && recovered.bottom - recovered.top >= 600.min(work_h),
+            "recovered window must have usable dimensions, got {}x{} on work area {}x{}",
+            recovered.right - recovered.left,
+            recovered.bottom - recovered.top,
+            work_w,
+            work_h
+        );
+
+        // Scenario 2: an already on-screen window must not be moved by recovery.
+        assert!(!recover_if_offscreen(hwnd), "on-screen window must be left untouched");
+        let mut on_screen_after = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: valid HWND and RECT.
+        unsafe { GetWindowRect(hwnd, &mut on_screen_after) };
+        assert_eq!(
+            (recovered.left, recovered.top, recovered.right, recovered.bottom),
+            (on_screen_after.left, on_screen_after.top, on_screen_after.right, on_screen_after.bottom)
+        );
+
+        // Scenario 3: while attached, moving the visible non-iconic window to (-32000, -32000)
+        // is caught immediately on WM_WINDOWPOSCHANGED and pulled back onto a monitor.
+        // SAFETY: valid HWND.
+        unsafe {
+            SetWindowPos(hwnd, std::ptr::null_mut(), -32000, -32000, 160, 39, SWP_NOZORDER | SWP_NOACTIVATE);
+            assert!(!MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null(), "WM_WINDOWPOSCHANGED must prevent stranding at (-32000, -32000)");
+        }
+
+        // Scenario 4: normal OS minimize and restore remain completely unaffected.
+        // SAFETY: valid HWND.
+        unsafe {
+            ShowWindow(hwnd, SW_MINIMIZE);
+            assert_ne!(IsIconic(hwnd), 0, "normal minimize must stay iconic");
+            ShowWindow(hwnd, SW_RESTORE);
+            assert_eq!(IsIconic(hwnd), 0, "normal restore must clear iconic");
+            assert!(!MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_null(), "normal restore must land on a monitor");
+        }
     }
 }

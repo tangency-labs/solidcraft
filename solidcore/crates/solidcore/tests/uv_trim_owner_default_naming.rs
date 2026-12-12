@@ -1,6 +1,6 @@
 //! A UV trim curve made on a B-rep under the default naming scheme is owned by the edge
 //! use holding it, as upstream `SetUVTrimCurve` (`pUVTrimCurve->SetOwner(eu)`) always
-//! does (`plan/findings/topology.edgeuse_p1--uv-trim-owner-under-unknown-naming.md`).
+//! does (finding `topology.edgeuse_p1--uv-trim-owner-under-unknown-naming`).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

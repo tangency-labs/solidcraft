@@ -1,0 +1,826 @@
+//! Stage S1 face-sheet preparation for the Stage S2 mitre construction.
+//!
+//! Upstream: none (solidcore-native, tangency-labs/solidcraft#13827 §1.1 and §6 step 1).
+//!
+//! | Rust                        | Upstream                                                       |
+//! |-----------------------------|----------------------------------------------------------------|
+//! | [`PreparedSheet`]           | none (per-face S1 output feeding Stage S2)                     |
+//! | [`SheetPlan`]               | none (all surviving sheets, dropped spines, and displacements) |
+//! | [`build_offset_sheets`]     | none (replaces `FaceuseOffset` + `ReplaceImplicitOffsets`)     |
+//!
+//! Deviations: not upstream.
+//! - Analytic faces use exact closed forms (`tolerance == 0.0`) with three-way
+//!   [`SheetClass`] classification (`Regular`, `Inverted` full-360° axial-preserving
+//!   swallowtail with reversed orientation, and `Spine` omitted for across-spine mitring).
+//! - General B-spline faces are proved regular and certified against `S + d n` before S2
+//!   runs, refusing folds with [`OffsetFailure::Folds`] naming the largest wall (D5).
+//! - A repeated offset on a face already carrying an
+//!   [`OffsetDefinition`](solidcore_kernel::surface::offset_definition::OffsetDefinition)
+//!   certifies against the original definition's base `S` at `d_prev + d` rather than
+//!   offsetting the approximate net; unsupported procedural definitions (blends, sweeps)
+//!   are refused with [`OffsetFailure::OffsetBaseKindUnsupported`].
+//! - When a general B-spline sheet needs a derived extension reach, the base surface is
+//!   extended first and the offset is certified over the extended base so `extended_surface`
+//!   keeps its proved [`OffsetDefinition`](solidcore_kernel::surface::offset_definition::OffsetDefinition).
+//! - All displacements are populated before any sheet is built so unmoved-face reach is
+//!   derived from adjacent moved faces via [`reach::extension_reach`] and is independent of
+//!   face iteration order.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use solidcore_kernel::error::offset::OffsetFailure;
+use solidcore_kernel::error::{
+    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
+};
+use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
+use solidcore_kernel::geom::vector2d::Point2;
+use solidcore_kernel::geom::vector3d::{Point3, Vec3};
+use solidcore_kernel::kernel::Kernel;
+use solidcore_kernel::math::{det, PI};
+use solidcore_kernel::nurbs::b_spline_surface::p1::BSplineSurface;
+use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use solidcore_kernel::offset::construction::sheets::{
+    certify_regular, classify_radius, least_wall, Regularity, SheetClass,
+};
+use solidcore_kernel::surface::cone::p1::Cone;
+use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+use solidcore_kernel::surface::sphere::Sphere;
+use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
+use solidcore_kernel::surface::torus::Torus;
+use solidcore_kernel::topology::brep::p1 as bp1;
+use solidcore_kernel::topology::brep::p3::with_nurb;
+use solidcore_kernel::topology::edgeuse::p1 as eu1;
+use solidcore_kernel::topology::{face, loopuse, Brep, FaceId, FaceuseId};
+
+use crate::offset::offset_executive::p1::certified_offset_surface;
+use crate::offset::offset_executive::reach;
+
+use super::{MitreOptions, OffsetSpec, SheetId, SheetRole, SheetSide};
+
+const OP: &str = "offset::construction::mitres::sheets";
+
+fn failed(reason: OffsetFailure) -> SolidError {
+    Failure::new(OP, reason).with_status(SM_ERR).into_error()
+}
+
+fn missing(reason: OffsetFailure) -> SolidError {
+    Failure::new(OP, reason)
+        .with_status(SM_ERR_NULL_POINTER)
+        .into_error()
+}
+
+/// An S1 offset sheet prepared for Stage S2 mitring.
+#[derive(Debug, Clone)]
+pub struct PreparedSheet {
+    /// Dense id in [`SheetPlan::sheets`].
+    pub id: SheetId,
+    /// Original input face this sheet offsets.
+    pub source_face: FaceId,
+    /// Outward faceuse of `source_face` on the input B-rep.
+    pub source_faceuse: FaceuseId,
+    /// Side copy (`Forward` for standard shell/offset and thicken top, `Reversed` for thicken bottom).
+    pub side: SheetSide,
+    /// Signed displacement along the face's outward normal.
+    pub displacement: f64,
+    /// Regularity classification of the offset surface.
+    pub class: SheetClass,
+    /// Unextended offset surface (exact analytic or certified B-spline).
+    pub base_surface: Surface,
+    /// Extended offset surface used for sharp-edge SSI mitring (exact analytic or certified
+    /// over the extended base).
+    pub extended_surface: Surface,
+    /// Proved geometric surface tolerance `τ_f` (`0.0` for exact analytics, certified bound
+    /// for B-spline sheets).
+    pub tolerance: f64,
+    /// Original un-offset surface of `source_face` (used to evaluate exact input face normals
+    /// for displacement along `S + d n`).
+    pub source_surface: Surface,
+    /// Whether `source_faceuse` is oriented opposite to `source_surface`'s natural normal.
+    pub source_fu_opposite: bool,
+    /// Whether the sheet's outward normal in `Σ` is opposite to `base_surface`'s natural normal.
+    pub outward_reversed: bool,
+    /// Extension margin applied to build `extended_surface`.
+    pub extension_margin: f64,
+}
+
+impl PreparedSheet {
+    /// Role metadata for the resulting [`super::TrimmedSheet`].
+    #[must_use]
+    pub fn role(&self) -> SheetRole {
+        SheetRole::OffsetFace {
+            source: self.source_face,
+            displacement: self.displacement,
+            class: self.class,
+            side: self.side,
+        }
+    }
+}
+
+/// All S1 offset sheets for an input B-rep and [`OffsetSpec`].
+#[derive(Debug)]
+pub struct SheetPlan {
+    /// Surviving offset sheets (`Regular` and `Inverted`), indexed by [`SheetId`].
+    pub sheets: Vec<PreparedSheet>,
+    /// Lookup from `(source_face, side)` to [`SheetId`].
+    pub by_face: BTreeMap<(FaceId, SheetSide), SheetId>,
+    /// `(source_face, side)` pairs whose offset collapsed to a 1D/0D spine (`|r + d| < tol`,
+    /// no sheet emitted).
+    pub spine_faces: BTreeSet<(FaceId, SheetSide)>,
+    /// Signed displacement requested per `(source_face, side)`.
+    pub displacements: BTreeMap<(FaceId, SheetSide), f64>,
+    /// True when the spec is a two-sided thicken of a sheet body.
+    pub is_thicken: bool,
+}
+
+type DisplacementEntry = (FaceId, SheetSide, f64);
+
+/// Computes the signed displacement for each `(face, side)` under `spec`.
+fn face_displacements(
+    spec: &OffsetSpec,
+    faces: &[FaceId],
+) -> Result<(Vec<DisplacementEntry>, bool)> {
+    let mut entries = Vec::new();
+    match spec {
+        OffsetSpec::Shell {
+            thickness,
+            open_faces,
+        } => {
+            if !thickness.is_finite() {
+                return Err(failed(OffsetFailure::DistanceUnresolved {
+                    distance: *thickness,
+                    resolution: 0.0,
+                }));
+            }
+            for &f in faces {
+                let d = if open_faces.contains(&f) {
+                    0.0
+                } else {
+                    *thickness
+                };
+                entries.push((f, SheetSide::Forward, d));
+            }
+            Ok((entries, false))
+        }
+        OffsetSpec::Thicken { d1, d2 } => {
+            if !d1.is_finite() || !d2.is_finite() {
+                return Err(failed(OffsetFailure::DistanceUnresolved {
+                    distance: d2 - d1,
+                    resolution: 0.0,
+                }));
+            }
+            let d_min = d1.min(*d2);
+            let d_max = d1.max(*d2);
+            for &f in faces {
+                entries.push((f, SheetSide::Forward, d_max));
+                entries.push((f, SheetSide::Reversed, d_min));
+            }
+            Ok((entries, true))
+        }
+        OffsetSpec::SolidOffset { distance } => {
+            if !distance.is_finite() {
+                return Err(failed(OffsetFailure::DistanceUnresolved {
+                    distance: *distance,
+                    resolution: 0.0,
+                }));
+            }
+            for &f in faces {
+                entries.push((f, SheetSide::Forward, *distance));
+            }
+            Ok((entries, false))
+        }
+        OffsetSpec::PerFace { displacements } => {
+            for &f in faces {
+                let d = displacements.get(&f).copied().unwrap_or(0.0);
+                if !d.is_finite() {
+                    return Err(failed(OffsetFailure::DistanceUnresolved {
+                        distance: d,
+                        resolution: 0.0,
+                    }));
+                }
+                entries.push((f, SheetSide::Forward, d));
+            }
+            Ok((entries, false))
+        }
+    }
+}
+
+/// Classifies an analytic surface offset into `Regular`, `Inverted`, or `Spine`, and builds
+/// the exact offset surface when it is not `Spine`.
+///
+/// `signed_surf_d` is the signed displacement along the surface's own natural normal.
+fn offset_analytic_surface(
+    k: &Kernel,
+    surface: &Surface,
+    signed_surf_d: f64,
+    tol: f64,
+) -> Result<Option<(Surface, SheetClass)>> {
+    match surface.kind_with_nurb(k)? {
+        SurfaceKind::Plane(plane) => {
+            if signed_surf_d == 0.0 {
+                return Ok(Some((surface.clone(), SheetClass::Regular)));
+            }
+            let off = plane.create_offset_surface(k, signed_surf_d)?;
+            Ok(Some((Surface::from(off), SheetClass::Regular)))
+        }
+        SurfaceKind::Cone(cone) => offset_cone(k, cone, signed_surf_d, tol),
+        SurfaceKind::Sphere(sphere) => offset_sphere(k, sphere, signed_surf_d, tol),
+        SurfaceKind::Torus(torus) => offset_torus(k, torus, signed_surf_d, tol),
+        _ => Ok(None),
+    }
+}
+
+fn cone_offset_sign(cone: &Cone) -> f64 {
+    (if cone.rev.swap_uv() { -1.0 } else { 1.0 }) * (if cone.inside_out() { -1.0 } else { 1.0 })
+}
+
+/// Axial `[z_min, z_max]` extent of `cone`'s current domain projected onto its axis
+/// measured from `cone.rev.position.origin()`.
+fn cone_axial_span(k: &Kernel, cone: &Cone, tol: f64) -> Result<(f64, f64)> {
+    let surf = Surface::from(cone.clone());
+    let dom = surf.natural_uv_domain_with_nurb(k)?;
+    let origin = cone.rev.position.origin();
+    let z_axis = cone.rev.position.z_axis();
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for su in [0.0, 0.5, 1.0] {
+        let u = dom.min.x + su * (dom.max.x - dom.min.x);
+        for sv in [0.0, 0.5, 1.0] {
+            let v = dom.min.y + sv * (dom.max.y - dom.min.y);
+            let p = surf.evaluate_point(k, Point2::new(u, v))?;
+            let z = (p - origin).dot(z_axis);
+            if z < z_min {
+                z_min = z;
+            }
+            if z > z_max {
+                z_max = z;
+            }
+        }
+    }
+    if !z_min.is_finite() || !z_max.is_finite() || z_max - z_min <= tol {
+        let bh = cone.bot_height();
+        let th = cone.top_height();
+        if bh.is_finite() && th.is_finite() && th - bh > tol {
+            return Ok((bh, th));
+        }
+        let h = cone.height(k)?.abs();
+        if h <= tol {
+            return Err(SolidError::invalid_input(
+                OP,
+                "cone axial extent does not exceed model tolerance",
+            ));
+        }
+        let z0 = if bh.is_finite() { bh } else { 0.0 };
+        return Ok((z0, z0 + h));
+    }
+    Ok((z_min, z_max))
+}
+
+fn offset_cone(
+    k: &Kernel,
+    cone: &Cone,
+    signed_surf_d: f64,
+    tol: f64,
+) -> Result<Option<(Surface, SheetClass)>> {
+    if signed_surf_d == 0.0 {
+        return Ok(Some((Surface::from(cone.clone()), SheetClass::Regular)));
+    }
+    let sign = cone_offset_sign(cone);
+    let cos = det::cos(cone.semi_angle_deg * PI / 180.0);
+    let sin = det::sin(cone.semi_angle_deg * PI / 180.0);
+    let dr = cos * sign * signed_surf_d;
+    let off_z_dist = -sin * sign * signed_surf_d;
+
+    // Cylinder (equal radii).
+    if cone.is_cylinder() {
+        let r_bot = cone.bot_radius() + dr;
+        match classify_radius(r_bot, tol) {
+            SheetClass::Spine => return Ok(None),
+            SheetClass::Regular => {
+                let Some(off) = cone.create_offset_surface(k, signed_surf_d, tol)? else {
+                    return Ok(None);
+                };
+                return Ok(Some((Surface::from(off), SheetClass::Regular)));
+            }
+            SheetClass::Inverted => {
+                // Exact swallowtail cylinder: full 360-degree coaxial cylinder of radius |r_bot|
+                // spanning the original cylinder's exact axial range so the antipodal swallowtail
+                // quadrant lies inside the NURB domain (§1.1).
+                let target_r = r_bot.abs();
+                let (z_min, z_max) = cone_axial_span(k, cone, tol)?;
+                let mut pos = cone.rev.position;
+                let origin = pos.origin();
+                let z_axis = pos.z_axis();
+                let span = (z_max - z_min).max(cone.height(k)?.abs());
+                let margin = span * 0.25 + signed_surf_d.abs() * 2.0;
+                pos.set_origin(origin + z_axis * (z_min - margin));
+                let height = (z_max - z_min) + 2.0 * margin;
+                let off = Cone::create_canonical(
+                    k,
+                    &pos,
+                    target_r,
+                    target_r,
+                    height,
+                    cone.rev.swap_uv(),
+                    cone.inside_out(),
+                )?;
+                return Ok(Some((Surface::from(off), SheetClass::Inverted)));
+            }
+        }
+    }
+
+    // Non-cylindrical cone: evaluate radii at the cone's actual axial span `[z_min, z_max]`
+    // so placement, height, and end radii always agree even when the domain does not start
+    // at `cone.rev.position.origin()`.
+    let (z_min, z_max) = cone_axial_span(k, cone, tol)?;
+    let r_min = cone.radius(z_min) + dr;
+    let r_max = cone.radius(z_max) + dr;
+    let c_bot = classify_radius(r_min, tol);
+    let c_top = classify_radius(r_max, tol);
+    if c_bot == SheetClass::Spine && c_top == SheetClass::Spine {
+        return Ok(None);
+    }
+    if r_min >= tol || r_max >= tol {
+        let Some(off) = cone.create_offset_surface(k, signed_surf_d, tol)? else {
+            return Ok(None);
+        };
+        return Ok(Some((Surface::from(off), SheetClass::Regular)));
+    }
+    // Both ends past the axis (or one at the apex within `tol` and the other strictly past
+    // it): full 360-degree inverted cone (exact swallowtail) placed at `z0 + off_z_dist`
+    // with height `z1 - z0` and radii `|cone.radius(z) + dr|`.
+    let mut z0 = z_min;
+    let mut z1 = z_max;
+    let mut target_bot = r_min.abs();
+    let mut target_top = r_max.abs();
+    let tan_alpha = cone.tan_semi_angle();
+    if r_min > 0.0 && tan_alpha.abs() > 0.0 {
+        z0 = z_min - r_min / tan_alpha;
+        target_bot = 0.0;
+    }
+    if r_max > 0.0 && tan_alpha.abs() > 0.0 {
+        z1 = z_max - r_max / tan_alpha;
+        target_top = 0.0;
+    }
+    let height = z1 - z0;
+    if height <= tol {
+        return Ok(None);
+    }
+    let mut pos = cone.rev.position;
+    let origin = pos.origin();
+    let z_axis = pos.z_axis();
+    pos.set_origin(origin + z_axis * (z0 + off_z_dist));
+    let off = Cone::create_canonical(
+        k,
+        &pos,
+        target_bot,
+        target_top,
+        height,
+        cone.rev.swap_uv(),
+        cone.inside_out(),
+    )?;
+    Ok(Some((Surface::from(off), SheetClass::Inverted)))
+}
+
+fn sphere_offset_sign(sphere: &Sphere) -> f64 {
+    (if sphere.base().swap_uv() { -1.0 } else { 1.0 })
+        * (if sphere.inside_out() { -1.0 } else { 1.0 })
+}
+
+fn offset_sphere(
+    k: &Kernel,
+    sphere: &Sphere,
+    signed_surf_d: f64,
+    tol: f64,
+) -> Result<Option<(Surface, SheetClass)>> {
+    if signed_surf_d == 0.0 {
+        return Ok(Some((Surface::from(sphere.clone()), SheetClass::Regular)));
+    }
+    let sign = sphere_offset_sign(sphere);
+    let r_after = sphere.radius() + sign * signed_surf_d;
+    match classify_radius(r_after, tol) {
+        SheetClass::Spine => Ok(None),
+        SheetClass::Regular => {
+            let Some(off) = sphere.create_offset_surface(k, signed_surf_d, tol)? else {
+                return Ok(None);
+            };
+            Ok(Some((Surface::from(off), SheetClass::Regular)))
+        }
+        SheetClass::Inverted => {
+            let target_r = r_after.abs();
+            let delta_d = sign * (target_r - sphere.radius());
+            let Some(off) = sphere.create_offset_surface(k, delta_d, tol)? else {
+                return Ok(None);
+            };
+            Ok(Some((Surface::from(off), SheetClass::Inverted)))
+        }
+    }
+}
+
+fn torus_offset_sign(torus: &Torus) -> f64 {
+    (if torus.base.swap_uv() { -1.0 } else { 1.0 }) * (if torus.inside_out() { -1.0 } else { 1.0 })
+}
+
+fn offset_torus(
+    k: &Kernel,
+    torus: &Torus,
+    signed_surf_d: f64,
+    tol: f64,
+) -> Result<Option<(Surface, SheetClass)>> {
+    if signed_surf_d == 0.0 {
+        return Ok(Some((Surface::from(torus.clone()), SheetClass::Regular)));
+    }
+    let sign = torus_offset_sign(torus);
+    let r_after = torus.minor_radius() + sign * signed_surf_d;
+    match classify_radius(r_after, tol) {
+        SheetClass::Spine => Ok(None),
+        SheetClass::Regular => {
+            let Some(off) = torus.create_offset_surface(k, signed_surf_d, tol)? else {
+                return Ok(None);
+            };
+            Ok(Some((Surface::from(off), SheetClass::Regular)))
+        }
+        SheetClass::Inverted => {
+            let target_r = r_after.abs();
+            let delta_d = sign * (target_r - torus.minor_radius());
+            let Some(off) = torus.create_offset_surface(k, delta_d, tol)? else {
+                return Ok(None);
+            };
+            Ok(Some((Surface::from(off), SheetClass::Inverted)))
+        }
+    }
+}
+
+/// Resolves the true base surface and cumulative signed displacement for a non-analytic
+/// surface, honoring kept [`OffsetDefinition`](solidcore_kernel::surface::offset_definition::OffsetDefinition)
+/// chains so a repeated offset certifies against the original definition `S` rather than its
+/// approximate net `B`. Refuses procedural blends/sweeps that cannot be certified from their net.
+fn resolve_general_base(surface: &Surface, signed_surf_d: f64) -> Result<(Surface, f64)> {
+    if let Some(def) = surface.offset_definition() {
+        // Follow the definition's exact base when it is a bare B-spline.
+        if matches!(def.base().kind(), SurfaceKind::BSpline(_))
+            && def.base().procedural_definition().is_none()
+        {
+            return Ok((def.base().clone(), def.distance() + signed_surf_d));
+        }
+        return Err(failed(OffsetFailure::OffsetBaseKindUnsupported {
+            surface_type: surface.type_code(),
+        }));
+    }
+    if surface.procedural_definition().is_some() {
+        return Err(failed(OffsetFailure::OffsetBaseKindUnsupported {
+            surface_type: surface.type_code(),
+        }));
+    }
+    Ok((surface.clone(), signed_surf_d))
+}
+
+/// Proves regularity and builds a certified S1 B-spline offset of `base_surface` by `total_d`,
+/// returning `(certified_surface, certified_bound)`. Refuses folds with [`OffsetFailure::Folds`]
+/// naming the largest valid wall (D5).
+fn certify_general_offset(
+    k: &Kernel,
+    face: FaceId,
+    base_surface: &Surface,
+    total_d: f64,
+    tol: f64,
+) -> Result<(Surface, f64)> {
+    if total_d == 0.0 {
+        return Ok((base_surface.clone(), 0.0));
+    }
+    let Some(bsp) = with_nurb(k, base_surface)? else {
+        return Err(failed(OffsetFailure::OffsetBaseKindUnsupported {
+            surface_type: base_surface.type_code(),
+        }));
+    };
+    let gw_nurb = bsp
+        .gw_nurb()
+        .ok_or_else(|| missing(OffsetFailure::FaceHasNoSurface { face }))?;
+
+    match certify_regular(k, gw_nurb, total_d, None)? {
+        Regularity::Regular => {}
+        Regularity::Folds { largest, at } => {
+            return Err(failed(OffsetFailure::Folds {
+                face,
+                distance: total_d,
+                largest,
+                at,
+            }));
+        }
+        Regularity::NotCertified => {
+            if let Some(largest) = least_wall(gw_nurb, total_d, None)? {
+                if largest <= total_d.abs() + tol {
+                    return Err(failed(OffsetFailure::Folds {
+                        face,
+                        distance: total_d,
+                        largest,
+                        at: None,
+                    }));
+                }
+            }
+            return Err(failed(OffsetFailure::NotCertified {
+                face,
+                distance: total_d,
+            }));
+        }
+    }
+
+    let base_bspline = Surface::from(BSplineSurface::from_nurb(gw_nurb.clone(), false));
+    let off_surf = OffsetSurface::new(k, total_d, base_bspline, true, SS_UNKNOWN)?;
+    certified_offset_surface(k, &off_surf, tol)
+}
+
+/// Derives the extension reach for an unmoved face (`d == 0`) from its actual adjacent moved
+/// faces in `brep` using [`reach::extension_reach`], independent of face iteration order.
+fn unmoved_face_reach(
+    k: &Kernel,
+    brep: &mut Brep,
+    fu: FaceuseId,
+    side: SheetSide,
+    displacements: &BTreeMap<(FaceId, SheetSide), f64>,
+    tangency_tol_rad: f64,
+) -> Result<f64> {
+    let mut moved_by_dist: Vec<f64> = Vec::new();
+    let mut neighbour_faces: BTreeSet<FaceId> = BTreeSet::new();
+
+    let loopuses = brep.faceuse(fu)?.loopuses.clone();
+    for lu in loopuses {
+        if loopuse::is_edge_loopuse(brep, lu)? {
+            for eu in eu1::loopuse_edgeuses(brep, lu)? {
+                if let Some(rad) = eu1::radial(brep, eu)? {
+                    if let Some(nb) = eu1::face(brep, rad)? {
+                        neighbour_faces.insert(nb);
+                        if let Some(&nd) = displacements.get(&(nb, side)) {
+                            if nd != 0.0
+                                && !moved_by_dist.iter().any(|&v| v.to_bits() == nd.to_bits())
+                            {
+                                moved_by_dist.push(nd);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if moved_by_dist.is_empty() {
+        return Ok(0.0);
+    }
+
+    let mut max_reach = 0.0_f64;
+    for nd in moved_by_dist {
+        // Faces that do NOT move by `nd` are treated as unmoved relative to `nd`, while faces
+        // moving by `nd` push their offset planes across `fu` by the exact sector-angle reach.
+        let mut unmoved_for_nd: Vec<FaceId> = Vec::new();
+        for &nb in &neighbour_faces {
+            let nb_d = displacements.get(&(nb, side)).copied().unwrap_or(0.0);
+            if nb_d.to_bits() != nd.to_bits() {
+                unmoved_for_nd.push(nb);
+            }
+        }
+        if let Some(r) = reach::extension_reach(k, brep, fu, nd, &unmoved_for_nd, tangency_tol_rad)?
+        {
+            max_reach = max_reach.max(r + nd.abs());
+        }
+    }
+    Ok(max_reach)
+}
+
+/// Builds all Stage S1 offset sheets for `brep` under `spec`.
+///
+/// Exact analytics stay exact (`tolerance == 0.0`) and are classified into `Regular`,
+/// `Inverted` (swallowtail), or `Spine` (omitted). General B-spline faces are proved regular
+/// and certified to the B-rep tolerance (refusing folds with D5 [`OffsetFailure::Folds`]),
+/// preserving kept [`OffsetDefinition`](solidcore_kernel::surface::offset_definition::OffsetDefinition)
+/// certificates across repeated offsets and derived reach extensions.
+///
+/// # Errors
+///
+/// Returns typed [`OffsetFailure`] errors when a requested displacement is non-finite, a face
+/// lacks topology/surface geometry, a general surface folds or cannot be certified, or every
+/// face collapses to a spine.
+pub fn build_offset_sheets(
+    k: &Kernel,
+    brep: &mut Brep,
+    spec: &OffsetSpec,
+    options: &MitreOptions,
+) -> Result<SheetPlan> {
+    let tol = brep.tolerance();
+    let faces = bp1::faces(brep, None)?;
+    if faces.is_empty() {
+        return Err(missing(OffsetFailure::BrepNotGiven));
+    }
+
+    let (entries, is_thicken) = face_displacements(spec, &faces)?;
+
+    // Populate ALL requested displacements before building any sheet so unmoved-face reach
+    // is completely independent of face iteration order.
+    let mut displacements = BTreeMap::new();
+    let mut unmoved_by_side: BTreeMap<SheetSide, Vec<FaceId>> = BTreeMap::new();
+    for &(f, side, d) in &entries {
+        displacements.insert((f, side), d);
+        if d == 0.0 {
+            unmoved_by_side.entry(side).or_default().push(f);
+        }
+    }
+
+    let mut plan = SheetPlan {
+        sheets: Vec::new(),
+        by_face: BTreeMap::new(),
+        spine_faces: BTreeSet::new(),
+        displacements,
+        is_thicken,
+    };
+
+    for (face, side, d) in entries {
+        k.check_cancelled(OP)?;
+
+        let face_rec = brep.face(face)?;
+        let fu = face::p2::outer_faceuse(brep, face)?
+            .or(face_rec.faceuse)
+            .ok_or_else(|| missing(OffsetFailure::FaceHasNoFaceuse { face }))?;
+        let surface = face_rec
+            .surface
+            .clone()
+            .ok_or_else(|| missing(OffsetFailure::FaceHasNoSurface { face }))?;
+        let fu_orient = brep.faceuse(fu)?.orientation;
+        let source_fu_opposite = fu_orient == OrientType::Opposite;
+        let face_sign = if source_fu_opposite { -1.0 } else { 1.0 };
+        let signed_surf_d = face_sign * d;
+
+        // Derived reach past the face for sharp-edge mitres (§5.2 of offset-and-shell.md).
+        let unmoved_slice = unmoved_by_side.get(&side).map_or(&[][..], Vec::as_slice);
+        let reach_dist = if d == 0.0 {
+            unmoved_face_reach(
+                k,
+                brep,
+                fu,
+                side,
+                &plan.displacements,
+                options.tangency_tol_rad,
+            )?
+        } else {
+            let r =
+                reach::extension_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?;
+            r.unwrap_or(0.0) + d.abs()
+        };
+
+        let is_pure_analytic = matches!(
+            surface.kind(),
+            SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+        );
+
+        let (base_surface, extended_surface, class, sheet_tol) = if is_pure_analytic {
+            let Some((base, class)) = offset_analytic_surface(k, &surface, signed_surf_d, tol)?
+            else {
+                plan.spine_faces.insert((face, side));
+                continue;
+            };
+            let extended = if reach_dist > 0.0 {
+                match reach::extended_by_margin(k, &base, reach_dist) {
+                    Ok(ext) => ext,
+                    Err(SolidError::ExtendRefused { .. }) => base.clone(),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                base.clone()
+            };
+            (base, extended, class, 0.0)
+        } else {
+            let (def_base, total_d) = resolve_general_base(&surface, signed_surf_d)?;
+            let (base, base_bound) = certify_general_offset(k, face, &def_base, total_d, tol)?;
+            // Extend the base surface BEFORE certifying so `extended_surface` preserves a
+            // proved `OffsetDefinition` rather than stripping its certificate.
+            let (extended, final_tol) = if reach_dist > 0.0 {
+                match reach::extended_by_margin(k, &def_base, reach_dist) {
+                    Ok(ext_base) => {
+                        let (ext_off, ext_bound) =
+                            certify_general_offset(k, face, &ext_base, total_d, tol)?;
+                        (ext_off, base_bound.max(ext_bound))
+                    }
+                    Err(SolidError::ExtendRefused { .. }) => (base.clone(), base_bound),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                (base.clone(), base_bound)
+            };
+            (base, extended, SheetClass::Regular, final_tol)
+        };
+
+        let flip_for_side = side == SheetSide::Reversed;
+        let flip_for_class = class == SheetClass::Inverted;
+        let outward_reversed = source_fu_opposite ^ flip_for_side ^ flip_for_class;
+
+        let id = SheetId(plan.sheets.len());
+        plan.by_face.insert((face, side), id);
+        plan.sheets.push(PreparedSheet {
+            id,
+            source_face: face,
+            source_faceuse: fu,
+            side,
+            displacement: d,
+            class,
+            base_surface,
+            extended_surface,
+            tolerance: sheet_tol,
+            source_surface: surface,
+            source_fu_opposite,
+            outward_reversed,
+            extension_margin: reach_dist,
+        });
+    }
+
+    if plan.sheets.is_empty() {
+        // Every face collapsed to its spine (e.g. a closed sphere or torus inset by its radius).
+        let first = *faces
+            .first()
+            .ok_or_else(|| missing(OffsetFailure::BrepNotGiven))?;
+        let d = plan
+            .displacements
+            .get(&(first, SheetSide::Forward))
+            .copied()
+            .unwrap_or(0.0);
+        return Err(Failure::new(
+            OP,
+            OffsetFailure::Collapses {
+                face: first,
+                distance: d,
+                radius: d.abs(),
+            },
+        )
+        .with_status(SM_ERR)
+        .into_error());
+    }
+
+    Ok(plan)
+}
+
+/// Evaluates the input face's outward unit normal at `orig_point` on `sheet.source_surface`
+/// (the exact direction along which `displacement` moves `S` to `O = S + d n`, unflipped by
+/// `SheetSide::Reversed` or `SheetClass::Inverted`).
+///
+/// # Errors
+///
+/// Returns a typed failure naming `sheet.source_face` if the point cannot be inverted onto
+/// `sheet.source_surface` or its normal vanishes; never substitutes an arbitrary domain point.
+pub fn sheet_displacement_normal_at(
+    k: &Kernel,
+    sheet: &PreparedSheet,
+    orig_point: Point3,
+    tol: f64,
+) -> Result<Vec3> {
+    if let SurfaceKind::Plane(plane) = sheet.source_surface.kind() {
+        let (_, n, _) = plane.is_planar();
+        let n = n.unitize()?;
+        return Ok(if sheet.source_fu_opposite { -n } else { n });
+    }
+    let dom = sheet.source_surface.natural_uv_domain_with_nurb(k)?;
+    let sols = sheet
+        .source_surface
+        .global_point_solve::<solidcore_kernel::surface::surface::p4::NoObject>(
+            k,
+            None,
+            &dom,
+            SolverOperation::Minimize,
+            orig_point,
+            tol,
+            None,
+            SolutionRequested::Single,
+        )?;
+    let sol = sols.as_slice().first().ok_or_else(|| {
+        Failure::new(
+            OP,
+            OffsetFailure::Defect {
+                why: "corner point did not solve onto source surface",
+            },
+        )
+        .at(EntityRef::Face(sheet.source_face))
+        .with_status(SM_ERR)
+        .into_error()
+    })?;
+    let uv = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
+    let n = sheet.source_surface.evaluate_normal(
+        k,
+        uv,
+        solidcore_kernel::nurbs::knots::Side::Right,
+        solidcore_kernel::nurbs::knots::Side::Right,
+    )?;
+    let n = n.unitize()?;
+    Ok(if sheet.source_fu_opposite { -n } else { n })
+}
+
+/// Evaluates the signed plane equation `(point_on_plane, face_outward_unit_normal)` when
+/// `sheet` is planar (`None` for curved sheets). Note: the normal is the input face's
+/// outward normal (not flipped for `SheetSide::Reversed`), matching the sign of `displacement`.
+#[must_use]
+pub fn sheet_plane(sheet: &PreparedSheet) -> Option<(Point3, Vec3)> {
+    if let SurfaceKind::Plane(plane) = sheet.base_surface.kind() {
+        let (origin, n, _) = plane.is_planar();
+        let n = n.unitize().ok()?;
+        let n = if sheet.source_fu_opposite { -n } else { n };
+        return Some((origin, n));
+    }
+    None
+}

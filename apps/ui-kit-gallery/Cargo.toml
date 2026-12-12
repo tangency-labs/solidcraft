@@ -18,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 solidcraft-ui-kit = { workspace = true }
+solidcraft-ui-intent = { workspace = true }
 solidcraft-theme = { workspace = true }
 # SolidCraft's look: icons, glyphs, IBM Plex faces and the built-in themes the theme panel lists.
 solidcraft-look = { workspace = true }

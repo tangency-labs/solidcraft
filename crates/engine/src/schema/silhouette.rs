@@ -480,7 +480,3 @@ pub struct ViewDxfResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "silhouette_tests.rs"]
-mod tests;

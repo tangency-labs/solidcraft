@@ -2,9 +2,10 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::features::FeatureResult;
-use super::types::{FeatureCommon, LengthExpr, NumberExpr, Point3, feature_common};
+use super::types::{DogboneSideParam, FeatureCommon, LengthExpr, NumberExpr, Point3, TabSlotReliefParam, feature_common};
 
 /// A plate: a body by name, or the body and a point that chooses between several contact planes
 /// of a pair.
@@ -18,6 +19,11 @@ pub enum PlateParam {
         body: String,
         #[serde(default)]
         near: Option<Point3>,
+        /// The plate's key, a whole number from 1 that names its tabs or slots and is kept on an
+        /// edit. Default: the next free key.
+        #[serde(default)]
+        #[schemars(with = "Option<u32>", range(min = 1))]
+        key: Option<Value>,
     },
 }
 
@@ -70,6 +76,26 @@ pub struct TabSlotParams {
     /// or more, and at the tab's length or more.
     #[serde(default)]
     pub tip_chamfer: Option<LengthExpr>,
+    /// The router relief at the joint's inside corners: the slots' four corners and, with
+    /// `relief_tab_roots`, each tab's two roots on the tab plate. Default: none (a laser joint).
+    #[serde(default)]
+    pub relief: Option<TabSlotReliefParam>,
+    /// The router bit's diameter, more than 0: each relief is a round of this size. Needed with a
+    /// `relief`, refused without one. A slot the bit is wider than is left out (`bit_too_wide`),
+    /// as is one whose corner reliefs meet along a wall (`reliefs_meet`).
+    #[serde(default)]
+    pub bit_diameter: Option<LengthExpr>,
+    /// T-bone relief only: which wall at each corner a relief bites. Default: longer.
+    #[serde(default)]
+    pub relief_side: Option<DogboneSideParam>,
+    /// Also relieve each tab's two roots on the tab plate. Only with a `relief`. Default: true.
+    #[serde(default)]
+    pub relief_tab_roots: Option<bool>,
+    /// The lowest key a new plate may get. The feature stores it, and Edit Feature sends it back,
+    /// so an edit never hands out a removed plate's key again. Default: 1.
+    #[serde(default)]
+    #[schemars(with = "Option<u32>")]
+    pub next_plate_key: Option<Value>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -77,7 +103,8 @@ pub struct TabSlotParams {
 /// A stretch or tab of a cut plate joint that was not made.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TabSlotLeftOutResult {
-    /// The reason id (`too_short`, `spacing_too_small`, `at_edge`, `over_hole`, ...).
+    /// The reason id (`too_short`, `spacing_too_small`, `at_edge`, `over_hole`, `bit_too_wide`,
+    /// `reliefs_meet`, ...).
     pub reason: String,
     /// Why, in words.
     pub detail: String,
@@ -128,7 +155,3 @@ pub struct TabSlotResult {
     /// Each plate's tool faces.
     pub tool_faces: Vec<TabSlotToolFaces>,
 }
-
-#[cfg(test)]
-#[path = "tab_slot_tests.rs"]
-mod tests;

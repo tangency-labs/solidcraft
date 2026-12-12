@@ -566,25 +566,24 @@ fn seam_rows(app: &SolveApp, ui: &mut egui::Ui, seams: &SeamContinuity) {
         });
         let (count, angle) = (row.seams.to_string(), number(row.max_normal_angle_deg));
         let line = if row.kind == SeamKind::Crease {
-            solidcraft_ui_text::format("forms.diagnostics.seam_crease_line", &[("kind", kind), ("count", &count), ("angle", &angle)])
+            tr!(app, "forms.diagnostics.seam_crease_line", kind = kind, count = &count, angle = &angle)
         } else {
             let jump = number(row.max_curvature_jump_per_mm);
-            solidcraft_ui_text::format("forms.diagnostics.seam_line", &[("kind", kind), ("count", &count), ("angle", &angle), ("jump", &jump)])
+            tr!(app, "forms.diagnostics.seam_line", kind = kind, count = &count, angle = &angle, jump = &jump)
         };
         ui.add(egui::Label::new(line).wrap());
         if row.over_threshold > 0 {
-            let text = solidcraft_ui_text::format(
+            let text = tr!(
+                app,
                 "forms.diagnostics.seams_flagged",
-                &[
-                    ("count", &row.over_threshold.to_string()),
-                    ("angle", &seams.angle_threshold_deg.to_string()),
-                    ("jump", &seams.curvature_threshold_per_mm.to_string()),
-                ],
+                count = &row.over_threshold.to_string(),
+                angle = &seams.angle_threshold_deg.to_string(),
+                jump = &seams.curvature_threshold_per_mm.to_string(),
             );
             crate::ui_kit::status_line(ui, &text, StatusTone::Warning);
         }
         if row.unmeasured > 0 {
-            let text = solidcraft_ui_text::format("forms.diagnostics.seams_unmeasured", &[("count", &row.unmeasured.to_string())]);
+            let text = tr!(app, "forms.diagnostics.seams_unmeasured", count = &row.unmeasured.to_string());
             crate::ui_kit::status_line(ui, &text, StatusTone::Dim);
         }
     }

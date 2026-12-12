@@ -1,8 +1,10 @@
 use super::*;
+use crate::prelude::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 fn normal_map(angle: f64, scale: Scale, bands: &[Band]) -> Result<BreakMap> {
-    BreakMap::new(angle, Vec2::new(-angle.sin(), angle.cos()), scale, bands)
+    BreakMap::new(angle, Vec2::new(-angle.det_sin(), angle.det_cos()), scale, bands)
 }
 
 fn map(factor: f64, bands: &[Band]) -> BreakMap {
@@ -75,7 +77,7 @@ fn alignment_and_axis_gap_survive_rotation_scaling_and_reversed_axis() {
     for angle in [-140.0_f64, -90.0, -42.0, 30.0, 90.0, 135.0] {
         for factor in [0.25, 0.5, 1.0, 2.0] {
             for axis in [Vec2::new(1.0, 0.0), Vec2::new(-2.0, 0.0)] {
-                let n = Vec2::new(-angle.to_radians().sin(), angle.to_radians().cos());
+                let n = Vec2::new(-angle.to_radians().det_sin(), angle.to_radians().det_cos());
                 let m = BreakMap::new(angle.to_radians(), axis, Scale::new(factor, 1.0).unwrap(), &[band(n.x * 80.0, n.x * 160.0, 5.0)]).unwrap();
                 let a = m.to_paper(Vec2::new(25.0, 0.0)).unwrap().unwrap();
                 let b = m.to_paper(Vec2::new(215.0, 0.0)).unwrap().unwrap();

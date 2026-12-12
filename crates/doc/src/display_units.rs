@@ -7,6 +7,7 @@
 //! non-finite inputs retain Rust's `NaN`, `inf` and `-inf` text. Callers that require finite
 //! measurements must validate them first.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
 use crate::expr::{Kind, UNITS};
@@ -158,6 +159,22 @@ pub fn format_number(x: f64, decimals: u8, f: &NumberFormat) -> Result<Shown> {
     format_display(x, 1.0, decimals, f, None)
 }
 
+/// A mass in grams in `unit` (a mass unit of the expressions: `g`, `kg` or `lb`), without the unit's name. The
+/// decimals are a minimum: a mass under one unit gets the places that show two significant digits, up to 8, so
+/// 1.29 g in kilograms at 2 decimals reads "0.0013". It rounds as [`format_value`] does (a decimal half to even) and,
+/// like it, refuses a unit that isn't a mass unit; more than 8 decimals show as 8.
+pub fn mass_number(grams: f64, unit: &str, decimals: u8) -> Result<String> {
+    let value = expr::unit_info(unit).map_or(grams, |(_, scale)| grams / scale);
+    let readable = if value != 0.0 && value.abs() < 1.0 { 1.0 - value.abs().det_log10().floor() } else { 0.0 };
+    let places = decimals.min(8).max((readable as u8).min(8));
+    Ok(format_value(grams, expr::Kind::Mass, unit, places, &NumberFormat::default())?.text)
+}
+
+/// A mass in grams with its unit's name ([`mass_number`]): 9420 g in kilograms reads "9.42 kg".
+pub fn format_mass(grams: f64, unit: &str, decimals: u8) -> Result<String> {
+    Ok(format!("{} {}", mass_number(grams, unit, decimals)?, unit.trim()))
+}
+
 /// Select a dimension's separate unit mark using the drawing's resolved length unit.
 /// Alternate length values always identify their unit, even if it is the primary unit.
 /// Angular measurements use radians internally; drawing angle display units must be degrees.
@@ -241,7 +258,7 @@ impl DegreesMinutes {
 pub fn format_degrees_minutes(radians: f64, decimals: u8, f: &NumberFormat) -> Result<DegreesMinutes> {
     let minute_scale = std::f64::consts::PI / 10_800.0;
     let total_minutes = radians / minute_scale;
-    let resolution = ((minute_scale.log10() + 9.0).ceil().max(0.0) as usize).max(usize::from(decimals) + 3);
+    let resolution = ((minute_scale.det_log10() + 9.0).ceil().max(0.0) as usize).max(usize::from(decimals) + 3);
     // W09b accepts magnitudes up to 1e12 display degrees; there are 60 minutes per degree.
     let (rounded, minutes) = round_decimal_with_limit(total_minutes, decimals, resolution, f.ties, 60e12)?;
     let (whole, fraction) = rounded.split_once('.').unwrap_or((&rounded, ""));
@@ -285,7 +302,7 @@ pub fn format_number_with_step(x: f64, decimals: u8, step: f64, f: &NumberFormat
 fn format_display(x: f64, scale: f64, decimals: u8, f: &NumberFormat, step: Option<f64>) -> Result<Shown> {
     // The unit table supplies a positive finite scale. Its decimal step must be at most
     // 1e-9 internal units; the precision floor can make the effective tie window narrower.
-    let unit_resolution = (scale.log10() + 9.0).ceil().max(0.0) as usize;
+    let unit_resolution = (scale.det_log10() + 9.0).ceil().max(0.0) as usize;
     let resolution = unit_resolution.max(usize::from(decimals) + 3);
     let (rounded, value) = match step {
         Some(step) => round_decimal_step(x, step, decimals, resolution, f.ties)?,
@@ -872,7 +889,8 @@ mod tests {
 #[cfg(test)]
 mod number_tests {
     use super::*;
-    use expr::Kind::{Angle, Length, Unitless};
+    use cad_geom::det::DetMath;
+    use expr::Kind::{Angle, Length, Mass, Unitless};
 
     fn pair(x: f64, dp: u8, even: &str, away: &str) {
         for (ties, expected) in [(Ties::HalfEven, even), (Ties::HalfAwayFromZero, away)] {
@@ -1168,6 +1186,44 @@ mod number_tests {
     }
 
     #[test]
+    fn mass_decimals_are_a_minimum_and_round_like_every_number() {
+        for (grams, unit, dp, expected) in [
+            (9420.0, "kg", 2, "9.42 kg"),
+            (9420.0, "g", 2, "9420.00 g"),
+            (453.592_37, "lb", 2, "1.00 lb"),
+            (9420.0, " kg ", 2, "9.42 kg"),
+            // Under one unit: the places for two significant digits, the decimals still a minimum.
+            (1.29, "kg", 2, "0.0013 kg"),
+            (1.29, "kg", 5, "0.00129 kg"),
+            (500.0, "kg", 0, "0.50 kg"),
+            (0.1, "g", 1, "0.10 g"),
+            (99.95, "kg", 2, "0.100 kg"),
+            (1e-9, "kg", 2, "0.00000000 kg"),
+            // One unit and over: the decimals as asked, a decimal half to even.
+            (1000.0, "kg", 0, "1 kg"),
+            (1500.0, "kg", 0, "2 kg"),
+            (2500.0, "kg", 0, "2 kg"),
+            (392.5, "kg", 3, "0.392 kg"),
+            (0.0, "kg", 2, "0.00 kg"),
+            (-0.0, "kg", 2, "0.00 kg"),
+            (-1.29, "kg", 2, "−0.0013 kg"),
+            // More than 8 decimals are 8, as a length's are.
+            (1000.0, "kg", 9, "1.00000000 kg"),
+            (1000.0, "kg", u8::MAX, "1.00000000 kg"),
+        ] {
+            assert_eq!(format_mass(grams, unit, dp).unwrap(), expected, "{grams} g in {unit:?}, {dp} places");
+            assert_eq!(mass_number(grams, unit, dp).unwrap(), expected.rsplit_once(' ').unwrap().0);
+        }
+        for (grams, unit, dp) in [(1.0, "mm", 2), (1.0, "", 2), (1.0, "KG", 2), (1.0, "oz", 2)] {
+            assert!(matches!(format_mass(grams, unit, dp), Err(DocError::Invalid(_))), "{unit:?}, {dp} places");
+        }
+        for grams in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e16] {
+            assert!(matches!(format_mass(grams, "kg", 2), Err(DocError::Invalid(_))), "{grams}");
+        }
+        assert_eq!(expr::unit_info("kg"), Some((Mass, 1000.0)), "the unit table the mass format reads");
+    }
+
+    #[test]
     fn number_unit_resolution_edges() {
         let f = NumberFormat { ties: Ties::HalfAwayFromZero, ..NumberFormat::default() };
         for (kind, unit, resolution) in [
@@ -1182,7 +1238,7 @@ mod number_tests {
             (Length, "km", 15),
         ] {
             let scale = expr::unit_info(unit).unwrap().1;
-            let quantum = 10.0_f64.powi(-resolution);
+            let quantum = 10.0_f64.det_powi(-resolution);
             for (distance, expected) in [(0.4, "1"), (0.6, "0")] {
                 let internal = (0.5 - distance * quantum) * scale;
                 assert_eq!(
@@ -1613,7 +1669,7 @@ mod number_tests {
             if parsed == 0.0 {
                 assert!(!shown.value.is_sign_negative() && !shown.text.starts_with('−'));
             }
-            let step = 10.0_f64.powi(-i32::from(dp));
+            let step = 10.0_f64.det_powi(-i32::from(dp));
             let resolution = if bare { 9 } else { base_resolution }.max(usize::from(dp) + 3);
             assert!(
                 decimal_within_bound(display.unwrap(), &canonical, dp, resolution),

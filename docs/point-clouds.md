@@ -166,6 +166,43 @@ What the numbers do and do not say:
   cannot tell them apart from a real difference in shape. The result is a sampled geometric
   comparison, not a check of conformity to a specification.
 
+## Tracing a scan in a sketch
+
+A sketch can be drawn over a scan with the ordinary sketch tools (#14352). Turn on **Snap to
+point clouds** in the Sketch Palette, under Snap, while a sketch is open in a design with a point cloud (or `ui.prefs`
+`sketch_snap_to_point_clouds`). It is off by default and kept for the next sketch.
+
+While a sketch tool places a point, a shown sample of a cloud near the cursor takes the snap
+(**Scan**). The point goes where the sample projects straight onto the sketch plane, along the
+plane's normal. It does not go where the cursor's ray meets the plane, which depends on the
+view. The view shows the sample itself as a ring and a dashed line from it to the point. A label
+says how far the sample lies off the sketch plane: the point is a projection, not a measurement
+on the plane.
+
+- **What can snap.** Only samples the view shows: a hidden cloud, a sample a filter hides and a
+  sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
+  the snap within a few pixels of the cursor, as a point cloud is picked. Of several samples in one
+  cloud, those on the front surface count, a back wall behind them does not; of those, the nearest
+  to the cursor wins, then the nearest to the eye, then the lower point index. Between two clouds,
+  the sample nearer the cursor on screen wins, as when the cursor hovers a cloud. The same view and
+  cursor give the same sample every time.
+- **What comes first.** The sketch's own points, the model's vertices and the sketch's curve
+  crossings and line midpoints win over a sample, so a traced outline still closes on its own
+  points. A line end on a sample stays there: the Line tool's horizontal and vertical snap does not
+  move it off the sample. A typed length or angle still wins.
+- **Only while drawing.** Placing a dimension's text and pasting at the cursor take no sample.
+- **No link to the cloud.** The point keeps plain sketch coordinates, as a point typed in would.
+  Nothing records which sample it came from. Moving the cloud, changing its units or up axis,
+  reloading it or deleting it leaves the sketch as it is. Undo, redo, saving and opening keep the
+  point where it was placed. To follow a moved scan, trace it again.
+
+Scripts and agents get the projection without the UI: `view.pick` with `sketch` (a sketch id)
+gives each point-cloud hit `sketch_point`, where it projects onto that sketch in sketch
+coordinates (mm), and `off_plane`, its signed distance from the plane along the normal (mm),
+computed as the snap computes them for its sample. The sample can differ: between two clouds
+`view.pick` ranks hits by depth, nearest the eye first, while the snap takes the sample nearer the
+cursor on screen. The headless engine and the running app answer `view.pick` the same way.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of
@@ -183,6 +220,9 @@ What the numbers do and do not say:
   `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
+- `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud
+  points; `sketch?` adds each hit's `sketch_point` and `off_plane` on that sketch (see
+  [Tracing a scan in a sketch](#tracing-a-scan-in-a-sketch)).
 - `doc.open` opens a point cloud file as a new design holding it; dropping one on the window
   adds it to the open design.
 

@@ -3,8 +3,9 @@
 //! knob above it to turn (Shift snaps to 15 degrees). They change the same X, Y, Scale and Angle
 //! the window shows.
 
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Sense, Stroke, Vec2 as Screen, vec2};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -44,7 +45,7 @@ fn half(p: &Place) -> Option<Vec2> {
 }
 
 fn turn(v: Vec2, degrees: f64) -> Vec2 {
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = degrees.to_radians().det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -121,7 +122,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, proj: &Proj, camera_drag: Opt
         app.viewport.insert_drag = None;
     }
     for (i, (rect, part, cursor)) in parts.into_iter().enumerate() {
-        let response = ui.interact(rect, egui::Id::unique(("sc_insert_handle", i)), Sense::drag());
+        let response = crate::motion::handle(ui, rect, egui::Id::unique(("sc_insert_handle", i)), Sense::drag());
         crate::scenario::publish_handle(&format!("insert:handle:{i}"), rect.center());
         if let Some(viewport) = camera_drag {
             // A camera gesture on the primary button can start over a handle. Give the viewport
@@ -216,6 +217,7 @@ mod tests {
             middle: Some((40.0, 25.0)),
             align: Align::Middle,
             simplify: 0.0,
+            group: false,
             auto: false,
             auto_value: None,
         }

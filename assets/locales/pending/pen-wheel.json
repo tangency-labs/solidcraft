@@ -1,0 +1,42 @@
+{
+  "en": {
+    "prefs.pen.right_click_menu": "Menu",
+    "prefs.pen.right_click_opens": "Pen right-click opens",
+    "prefs.pen.right_click_wheel": "Pen wheel"
+  },
+  "ar": {
+    "prefs.pen.right_click_menu": "القائمة",
+    "prefs.pen.right_click_opens": "النقر الأيمن بالقلم يفتح",
+    "prefs.pen.right_click_wheel": "عجلة القلم"
+  },
+  "de": {
+    "prefs.pen.right_click_menu": "Menü",
+    "prefs.pen.right_click_opens": "Rechtsklick mit dem Stift öffnet",
+    "prefs.pen.right_click_wheel": "Stiftrad"
+  },
+  "he": {
+    "prefs.pen.right_click_menu": "תפריט",
+    "prefs.pen.right_click_opens": "לחיצה ימנית בעט פותחת",
+    "prefs.pen.right_click_wheel": "גלגל עט"
+  },
+  "ja": {
+    "prefs.pen.right_click_menu": "メニュー",
+    "prefs.pen.right_click_opens": "ペンの右クリックで開くもの",
+    "prefs.pen.right_click_wheel": "ペンホイール"
+  },
+  "ko": {
+    "prefs.pen.right_click_menu": "메뉴",
+    "prefs.pen.right_click_opens": "펜 오른쪽 클릭으로 열기",
+    "prefs.pen.right_click_wheel": "펜 휠"
+  },
+  "vi": {
+    "prefs.pen.right_click_menu": "Menu",
+    "prefs.pen.right_click_opens": "Nhấp chuột phải bằng bút sẽ mở",
+    "prefs.pen.right_click_wheel": "Vòng bút"
+  },
+  "zh": {
+    "prefs.pen.right_click_menu": "菜单",
+    "prefs.pen.right_click_opens": "笔右键打开",
+    "prefs.pen.right_click_wheel": "笔轮盘"
+  }
+}

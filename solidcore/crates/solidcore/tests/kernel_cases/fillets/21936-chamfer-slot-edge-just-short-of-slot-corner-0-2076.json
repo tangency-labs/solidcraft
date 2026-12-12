@@ -76,7 +76,7 @@
     ],
     "turn": "mitre"
    },
-   "refused_as": "that fits is 0.19401"
+   "refused_as": "builds at a Distance of 0.19401"
   }
  ],
  "bodies": {
@@ -90,7 +90,7 @@
  "expected": {
   "method": "The #18823 test part: a 20 mm block (x -10..10) whose YZ profile (-10,0),(10,0),(10,15),(0,15),(-10,5) gives a 45 deg slope z = y + 15 for y < 0; a groove revolved about the sketch line from (y,z) (-18.8388,-0.3033) to (2.3744,20.9099), a cylinder of radius r = 2.99997 (the distance of the rectangle's far side) whose axis lies 2.49998 above the slope, so it cuts 0.5 deep and its edges on the slope lie at x = +-1.6583; those edges rounded R1 (the round's centre at x = +-1.93643, 1 under the slope: it touches the slope at |x| = 1.93643 and the cylinder at |x| = 1.45232); a slot cut up from z = 2 through the parallelogram (x,y) (3.2133,-11.3595), (5.0236,-11.3595), (3.1218,-7.2811), (1.3115,-7.2811). The chamfered edge E is the slot's inner wall (the vertical plane through (1.3115,-7.2811) and (3.2133,-11.3595), x = 1.3115 - 0.46632 (y + 7.2811)) meeting the slope: a line from (2.57935,-10,5) to V = (1.93643,-8.62136,6.37864), where the slope ends on the round's contact line. At V it runs on tangentially into the wall's edge with the round (both lie in the wall's plane, and the round is tangent to the slope there), then the wall's edge with the groove's cylinder, to the slot's corner C, where the wall meets the slot's end wall y = -7.2811 in a concave vertical edge. C is the lower crossing of the line x = 1.3115, y = -7.2811 with the cylinder: z = 7.438697. In the wall's plane C lies 0.2076210 from E's line (point-to-line distance, both in that plane). The bound is 0.2076210 (the run-on's contact line on the wall passes through C, as in 21936-chamfer-slot-edge-runs-on-into-slot-end-wall-0-4). It is open (at it the contact line ends at a point of the wall's corner), and a size within the kernel's fit margin of it is that bound's: refused, naming the bound less the margin. The kernel sizes a chamfer by the ball whose chord it is; between the slope (outward normal (0,-1,1)/sqrt2) and the wall (outward normal (0.906307, 0.422620, 0)), cos = -0.298838, the wedge's angle is 72.6122 deg and the ball's radius is the distance times tan(36.3061 deg) = 0.7347369. The margin is a thousand of the edge's tolerances (1e-5 in the record): 0.01 on the ball. 0.2076 gives a ball of 0.1525314 > 0.1525468 - 0.01, so it is refused, naming (0.2076210 x 0.7347369 - 0.01) / 0.7347369 = 0.1940107.",
   "outcome": "refused",
-  "refusal": "that fits is 0.19401",
+  "refusal": "builds at a Distance of 0.19401",
   "source": "analytic",
   "sources": [
    "tangency-labs/solidcraft#21936",
