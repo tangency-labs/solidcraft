@@ -319,8 +319,10 @@ pub fn geodesic_from(
         short = at(ask)?.1;
         run = ask - short;
     }
+    // stopped at a side within the settling of its start (a geodesic that ran all its length,
+    // however short, did not leave)
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-    if !(run > shoot.settle) {
+    if !(run > 0.0) || (short > 0.0 && run <= shoot.settle) {
         return Err(invalid(
             "a geodesic leaving the parameter box at its start: it starts on a side moving out across it",
         ));
@@ -703,6 +705,9 @@ impl Shoot<'_> {
             if !(left > CUT_MARGIN * h) {
                 break;
             }
+            // each step polls the caller's cancellation and fuel (the analytic evaluations it
+            // makes take no kernel)
+            self.k.check_cancelled(OP)?;
             // on a side of the box, moving out: the geodesic leaves the surface here
             if self.leaving(s) {
                 let [u, v, a, b] = s;
@@ -718,7 +723,13 @@ impl Shoot<'_> {
                 let [u, v, a, b] = s;
                 ([u + hh * a, v + hh * b, a, b], true)
             };
-            if let Some((f, axis, at)) = self.first_knot(s, next, (left / hh).min(1.5))? {
+            let mut knot = self.first_knot(s, next, (left / hh).min(1.5))?;
+            if out && knot.is_none() {
+                // a side nearer than the knots' margin (a sliver of a long step): the step
+                // still stops there, as only a state on the side moving out ends the geodesic
+                knot = self.side_on_way(s, next);
+            }
+            if let Some((f, axis, at)) = knot {
                 // where the step meets the knot: Newton's rule on the parameter along the
                 // geodesic, its rate the state's own (du/ds, dv/ds)
                 let mut cut = (f * hh).min(left);
@@ -760,6 +771,31 @@ impl Shoot<'_> {
             (a, b),
             0.0,
         ))
+    }
+
+    /// The fraction of the way from state `s` to state `next` (by the parameters, linearly, at
+    /// most the whole way, more than 0) where it first meets a side of the box that is not a
+    /// periodic seam, moving out across it, with the side's parameter (0: u, 1: v) and value:
+    /// the side a step whose stage ran out of the box crosses, however near `s` (the knots'
+    /// [`CUT_MARGIN`] not applied).
+    fn side_on_way(&self, s: [f64; 4], next: [f64; 4]) -> Option<(f64, usize, f64)> {
+        let [u0, v0, _, _] = s;
+        let [u1, v1, _, _] = next;
+        let side = |x0: f64, x1: f64, ivl: Extent1d, period: f64| -> Option<(f64, f64)> {
+            let dx = x1 - x0;
+            if period > 0.0 || dx == 0.0 || !dx.is_finite() {
+                return None;
+            }
+            let at = if dx > 0.0 { ivl.max() } else { ivl.min() };
+            let f = (at - x0) / dx;
+            (f > 0.0 && f <= 1.0).then_some((f, at))
+        };
+        let u = side(u0, u1, self.domain.u_interval(), self.periods.0).map(|(f, at)| (f, 0, at));
+        let v = side(v0, v1, self.domain.v_interval(), self.periods.1).map(|(f, at)| (f, 1, at));
+        match (u, v) {
+            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The fraction of the way from state `s` to state `next` (by the parameters, linearly, up

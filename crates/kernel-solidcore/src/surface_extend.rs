@@ -578,9 +578,37 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
 
 /// Whether `e` refuses an extension for running too far: the picked edge's offset folds over
 /// itself (past its radius of curvature on the surface), leaves the surface, or the grown trim
-/// runs past the surface's continuation. A shorter extension does not.
+/// runs past the surface's continuation or across the face's own outline. A shorter extension
+/// does not.
 fn too_long(e: &KernelError) -> bool {
-    matches!(e, KernelError::Invalid(m) if m.contains("folds over itself") || m.contains("leaves the surface") || m.contains("runs past the surface's continuation"))
+    matches!(e, KernelError::Invalid(m) if m.contains("folds over itself")
+        || m.contains("leaves the surface")
+        || m.contains("runs past the surface's continuation")
+        || m.contains("crosses the face's own outline"))
+}
+
+/// The up-to search over `attempt` ([`solidcore_ops::ruled_strip::up_to_target`]), an extension
+/// too long ([`too_long`]) shortened. While it lengthens one again the search takes any failure
+/// as a fold (one so near its fold it cannot be built); any other failure met there is kept
+/// ([`kept_refusal`]) and said where no length cuts at the target, rather than told as a fold.
+fn searched<T>(reach: f64, mut attempt: impl FnMut(f64) -> Result<Option<T>>) -> Result<Reach<T>> {
+    let mut refused = None;
+    let found = solidcore_ops::ruled_strip::up_to_target(
+        reach,
+        |length| {
+            attempt(length).inspect_err(|e| {
+                if !too_long(e) {
+                    refused = kept_refusal(refused.take(), e);
+                }
+            })
+        },
+        too_long,
+    )?;
+    match (found, refused) {
+        (Reach::Cut(cut), _) => Ok(Reach::Cut(cut)),
+        (_, Some(e)) => Err(e),
+        (found, None) => Ok(found),
+    }
 }
 
 /// The faces extended past the target and trimmed back where the target meets them, keeping the
@@ -620,7 +648,7 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
         }
         Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body]))))
     };
-    match solidcore_ops::ruled_strip::up_to_target(reach, attempt, too_long)? {
+    match searched(reach, attempt)? {
         Reach::Cut(cut) => Ok(cut),
         Reach::Missed => {
             Err(missed.unwrap_or_else(|| KernelError::Invalid("the extension never reaches the face it extends up to (all along the edges)".into())))
@@ -673,7 +701,7 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
             Err(e) => Err(e),
         }
     };
-    match solidcore_ops::ruled_strip::up_to_target(reach_of(body, at, target)?, attempt, too_long)? {
+    match searched(reach_of(body, at, target)?, attempt)? {
         Reach::Cut(cut) => Ok(cut),
         Reach::Missed => {
             Err(missed.unwrap_or_else(|| KernelError::Invalid("part of the extension never meets the body it would extend up to".into())))
@@ -901,6 +929,35 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    /// A trim grown 10 or more crosses its face's own outline; a target 3 out is cut by any
+    /// shorter one. The up-to search shortens past the crossing as past a fold: from 100 it is
+    /// halved to 6.25 (100 / 2^4), which reaches the target.
+    #[test]
+    fn an_up_to_search_shortens_past_a_trim_crossing_its_outline() {
+        let crossing = || KernelError::Invalid("the grown trim crosses the face's own outline".into());
+        let got = searched(100.0, |l| if l >= 10.0 { Err(crossing()) } else { Ok((l >= 3.0).then_some(l)) });
+        assert_eq!(got, Ok(Reach::Cut(6.25)));
+    }
+
+    /// An extension folds from 10 on and a target 8 out is missed short of that; between 5
+    /// (the first that does not fold) and 10 every length fails for another reason (the target
+    /// cuts the surface). Lengthening again, the search takes those failures as folds; their
+    /// reason is said, not a fold.
+    #[test]
+    fn an_up_to_search_says_a_failure_met_lengthening_again() {
+        let other = KernelError::Invalid("the body it extends up to cuts the surface itself".into());
+        let got = searched(20.0, |l| {
+            if l >= 10.0 {
+                Err(KernelError::Invalid("the offset folds over itself".into()))
+            } else if l > 5.0 {
+                Err(other.clone())
+            } else {
+                Ok(None::<f64>)
+            }
+        });
+        assert_eq!(got, Err(other));
+    }
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)

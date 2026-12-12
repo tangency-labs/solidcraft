@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
@@ -715,6 +715,22 @@ pub(crate) struct Built {
     pub(crate) added: Vec<EdgeId>,
 }
 
+/// Whether `curve` passes within `tol` of `p` (its foot on the curve there): a drop that finds no
+/// foot is no; a stop (cancelled, out of fuel) or a port defect is passed on
+/// ([`native_failure`]), never read as a miss.
+fn passes_through(k: &Kernel, curve: &Curve, p: Point3, tol: f64) -> Result<bool> {
+    let on = native_failure(curve.drop_point(
+        k,
+        &curve.natural_interval(),
+        p,
+        None,
+        tol,
+        None,
+        SolverOperation::Minimize,
+    ))?;
+    Ok(on.is_some_and(|on| on.success && on.distance <= tol))
+}
+
 /// The grown face `g` made in `nb` (on its own copy of the plane, the upward use the same way
 /// as the plane), as a [`Built`]. `nb`'s other faces are untouched; its cached topology is
 /// refreshed.
@@ -798,27 +814,19 @@ pub(crate) fn build_into(k: &mut Kernel, nb: &mut Brep, g: Grown) -> Result<Buil
     let mut taken: BTreeMap<EdgeId, (Point3, Point3, Point3)> = BTreeMap::new();
     let matching = |pool: &BTreeMap<EdgeId, (Point3, Point3, Point3)>,
                     (a, z, curve): (Point3, Point3, &Curve)|
-     -> Option<EdgeId> {
-        pool.iter().find_map(|(&ne, &(p, q, middle))| {
+     -> Result<Option<EdgeId>> {
+        for (&ne, &(p, q, middle)) in pool {
             if !((close(p, a) && close(q, z)) || (close(p, z) && close(q, a))) {
-                return None;
+                continue;
             }
-            // a middle with no foot on the curve is not on it
-            let on = curve.drop_point(
-                k,
-                &curve.natural_interval(),
-                middle,
-                None,
-                10.0 * tol,
-                None,
-                SolverOperation::Minimize,
-            );
-            on.is_ok_and(|on| on.success && on.distance <= 10.0 * tol)
-                .then_some(ne)
-        })
+            if passes_through(k, curve, middle, 10.0 * tol)? {
+                return Ok(Some(ne));
+            }
+        }
+        Ok(None)
     };
     for (from, a, z, curve) in ends {
-        if let Some(ne) = matching(&by_ends, (a, z, &curve)) {
+        if let Some(ne) = matching(&by_ends, (a, z, &curve))? {
             if let Some(v) = by_ends.remove(&ne) {
                 taken.insert(ne, v);
             }
@@ -826,7 +834,7 @@ pub(crate) fn build_into(k: &mut Kernel, nb: &mut Brep, g: Grown) -> Result<Buil
                 Some(old) => edges.push((old, ne)),
                 None => added.push(ne),
             }
-        } else if matching(&taken, (a, z, &curve)).is_none() {
+        } else if matching(&taken, (a, z, &curve))?.is_none() {
             // not the second use of an edge the loop runs along twice (a seam: the
             // constructor shares the two coincident curves as one edge)
             return Err(unsupported("a curve of the extended trim made no edge"));
@@ -1068,6 +1076,35 @@ mod tests {
             extend_trim_through(&mut k, &b, f, e, Point3::new(5.0, 15.0, 0.0)),
             Err(SolidError::Unsupported { .. })
         ));
+    }
+
+    /// The middle check that tells two edges sharing their ends apart: the cubic Bezier
+    /// (0, 0), (1, 2), (3, 2), (4, 0) passes through its middle (2, 1.5) and not its chord's
+    /// (2, 0); on a cancelled kernel the drop's stop is the answer, not a miss (which would end
+    /// as "made no edge").
+    #[test]
+    fn a_middle_check_passes_a_stop_on() {
+        let mut k = Kernel::default();
+        let net = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]]
+            .map(|[x, y]| crate::nurbs::math::CPoint::new(x, y, 0.0, 1.0));
+        let bow = Curve::from(
+            crate::nurbs::b_spline_curve::BSplineCurve::from_data(
+                3,
+                3,
+                7,
+                3,
+                &net,
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .expect("cubic"),
+        );
+        assert!(passes_through(&k, &bow, Point3::new(2.0, 1.5, 0.0), 1e-6).unwrap());
+        assert!(!passes_through(&k, &bow, Point3::new(2.0, 0.0, 0.0), 1e-6).unwrap());
+        let stop = crate::kernel::CancelToken::new();
+        stop.cancel();
+        k.set_cancel_token(stop);
+        let got = passes_through(&k, &bow, Point3::new(2.0, 1.5, 0.0), 1e-6);
+        assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
     }
 
     /// A square 20 x 20 with a round hole of two half circles (radius 3 about (10, 10)): the

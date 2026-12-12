@@ -386,7 +386,10 @@ fn grown(
 /// The sides of `s`'s box `whole` that the points of `curves` pass: a point's foot on `s` over
 /// the box past a side by more than the tolerance (in that side's parameter), or on the side
 /// with the point more than the tolerance out across it (along the surface's derivative across
-/// the side, outward).
+/// the side, outward). Distances across a side are measured square to the side: along the part
+/// of the derivative across it square to the derivative along it (on a skewed parameterisation
+/// the whole derivative runs partly along the side, and would read a point out across it as
+/// nearer).
 fn sides_crossed<'a>(
     k: &Kernel,
     s: &Surface,
@@ -403,7 +406,17 @@ fn sides_crossed<'a>(
             let (su, sv) = tangents(k, s, uv)?;
             let off = p - s.evaluate_point(k, uv)?;
             for side in BoxSide::ALL {
-                let (x, d) = if side.is_u() { (uv.x, su) } else { (uv.y, sv) };
+                let (x, d, along) = if side.is_u() {
+                    (uv.x, su, sv)
+                } else {
+                    (uv.y, sv, su)
+                };
+                let a2 = along.dot(along);
+                let d = if a2 > 0.0 {
+                    d - along * (d.dot(along) / a2)
+                } else {
+                    d
+                };
                 let speed = d.length();
                 let bound = side.at(whole);
                 let (past, out) = if side.is_high() {
@@ -1577,6 +1590,65 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|_| ())),
         }
+    }
+
+    /// On the skewed patch S(u, v) = (w, v, w^2 / 20), w = u + 100 v (u -1 to 1, v 0 to 1;
+    /// its derivative across the side v = 0, `S_v = (100, 1, 10 w)`, runs mostly along it), the
+    /// curve (x, -10 tol, x^2 / 20), x from -0.1 to 0.1, lies ten tolerances out across that
+    /// side all along (the side's own points moved -10 tol in y, square to `S_u` there): the side
+    /// is crossed. Measured along the whole `S_v` it would read a hundredth of that, inside.
+    #[test]
+    fn a_side_of_a_skewed_patch_is_crossed_square_to_it() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        // the biquadratic's net: each coordinate's blossom at u-arguments (0, 0), (0, 1),
+        // (1, 1) of t = (u + 1) / 2 and the same v-arguments
+        let g = |t: f64, v: f64| 2.0 * t - 1.0 + 100.0 * v;
+        let args = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        let pw: Vec<Vec<CPoint>> = args
+            .iter()
+            .map(|&[t1, t2]| {
+                args.iter()
+                    .map(|&[v1, v2]| {
+                        let x = g(0.5 * (t1 + t2), 0.5 * (v1 + v2));
+                        let z = (g(t1, v1) * g(t2, v2) + g(t1, v2) * g(t2, v1)) / 40.0;
+                        CPoint::new(x, 0.5 * (v1 + v2), z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let s = Surface::from(
+            BSplineSurface::from_data(
+                2,
+                2,
+                2,
+                2,
+                5,
+                5,
+                &pw,
+                &[-1.0, -1.0, -1.0, 1.0, 1.0, 1.0],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let whole = Extent2d::from_bounds(-1.0, 0.0, 1.0, 1.0);
+        let on = s.evaluate_point(&k, Point2::new(0.5, 0.25)).unwrap();
+        let w = 0.5 + 25.0;
+        assert!(
+            on.distance(Point3::new(w, 0.25, w * w / 20.0)) <= 1e-9,
+            "{on:?}"
+        );
+        let dy = -10.0 * TOL;
+        let net = [
+            CPoint::new(-0.1, dy, 0.0005, 1.0),
+            CPoint::new(0.0, dy, -0.0005, 1.0),
+            CPoint::new(0.1, dy, 0.0005, 1.0),
+        ];
+        let out = Curve::from(
+            BSplineCurve::from_data(3, 2, 5, 2, &net, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        );
+        let crossed = sides_crossed(&k, &s, &whole, std::iter::once(&out), TOL).unwrap();
+        assert_eq!(crossed, vec![BoxSide::VMin]);
     }
 
     /// The grown face faces the way the old one did, at the picked edge's middle, for the face
