@@ -1364,6 +1364,18 @@ fn bench_3d_wire_lm_150_point_chain_sparse_vs_dense() {
     );
 }
 
+/// #31004: a 2D point named like `<wire>@<n>` stays that point as a constraint operand.
+#[test]
+fn a_2d_point_with_an_at_in_its_id_is_not_read_as_a_wire_point() {
+    let mut sk = Sketch::new();
+    let l = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let id = format!("{l}@1");
+    sk.add_point(cad_values::Vec2::new(3.0, 4.0), Some(&id)).unwrap();
+    assert_eq!(sk.point_operand(&id), Some(WirePoint { wire: id.clone(), index: 0 }));
+    // Without such a point, the `@` form still names the wire's point.
+    assert_eq!(sk.point_operand(&format!("{l}@0")), Some(WirePoint { wire: l.clone(), index: 0 }));
+}
+
 #[test]
 fn a_filleted_3d_corner_tied_to_moved_anchors_solves_with_zero_dof() {
     let mut sk = Sketch::new();
