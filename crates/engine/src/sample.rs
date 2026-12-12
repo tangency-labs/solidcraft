@@ -141,6 +141,82 @@ fn vents() -> Value {
 mod tests {
     use solidcraft_geom::MeshGeom;
 
+    /// Refs #11296: an open line becomes a sheet, then a solid by extruding its face.
+    #[test]
+    fn line_surface_face_extrudes_to_a_solid() {
+        let mut session = crate::Session::default();
+        session
+            .run_script(&serde_json::json!({"commands": [
+                {"command": "sketch.create", "params": {"plane": "XY"}},
+                {"command": "sketch.line", "params": {"points": [[0, 0], [20, 0]]}},
+                {"command": "sketch.finish", "params": {}},
+                {"command": "surface.extrude", "params": {"curves": ["l1"], "distance": 10}},
+                {"command": "solid.extrude", "params": {"face": [10, 0, 5], "face_body": "Body1", "distance": -11, "operation": "join"}}
+            ]}))
+            .unwrap();
+        let measured = session.execute("inspect.measure", &serde_json::json!({})).unwrap();
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["closed"], true);
+        // Rectangular prism: line length 20 × surface height 10 × extrusion depth 11.
+        assert!((bodies[0]["volume_mm3"].as_f64().unwrap() - 2200.0).abs() < 1e-6);
+    }
+
+    /// Refs #11389: split the flange with its own annular face, rather than a plane.
+    #[test]
+    fn flange_splits_at_its_own_ten_mm_face() {
+        let mut session = crate::Session::default();
+        session.run_script(&super::flange()).unwrap();
+        session
+            .execute(
+                "solid.split_body",
+                &serde_json::json!({
+                    "body": "Flange", "tool": {"body": "Flange", "point": [30, 0, 10]}
+                }),
+            )
+            .unwrap();
+        let measured = session.execute("inspect.measure", &serde_json::json!({})).unwrap();
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let mut volumes: Vec<f64> = bodies
+            .iter()
+            .map(|body| {
+                assert_eq!(body["closed"], true);
+                body["volume_mm3"].as_f64().unwrap()
+            })
+            .collect();
+        volumes.sort_by(f64::total_cmp);
+        // Hub annulus (r22, bore r12) × 16; flange annulus (r50, bore r12)
+        // × 10, less six r4.5 through-holes. The split conserves both pieces.
+        let pi = std::f64::consts::PI;
+        let expected = [pi * (22.0 * 22.0 - 12.0 * 12.0) * 16.0, pi * (50.0 * 50.0 - 12.0 * 12.0 - 6.0 * 4.5 * 4.5) * 10.0];
+        for (actual, expected) in volumes.iter().zip(expected) {
+            assert!((actual - expected).abs() < 0.01, "{actual} vs {expected}");
+        }
+    }
+
+    /// Refs #11487: replay the reported pick on the assembled hinge, including its placement.
+    #[test]
+    fn hinge_chamfer_accepts_the_reported_edge_pick() {
+        let mut session = crate::Session::default();
+        session.run_script(&super::hinge()).unwrap();
+        session
+            .execute(
+                "solid.chamfer",
+                &serde_json::json!({
+                    "edges": [[20, 0, 3]], "distance": "1 mm"
+                }),
+            )
+            .unwrap();
+        let measured = session.execute("inspect.measure", &serde_json::json!({})).unwrap();
+        let bodies = measured["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies.iter().all(|body| body["closed"] == true));
+        // The 40 × 30 × 3 leaf loses a triangular prism: 40 × 1 × 1 / 2.
+        let leaf = bodies.iter().find(|body| body["name"] == "Body1").unwrap();
+        assert!((leaf["volume_mm3"].as_f64().unwrap() - 3580.0).abs() < 1e-6);
+    }
+
     #[test]
     fn plate_boss_and_bore_planes_follow_thickness_without_weak_face_references() {
         let mut session = crate::Session::default();
