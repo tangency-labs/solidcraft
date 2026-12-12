@@ -1588,8 +1588,40 @@ fn curved_faces_to_the_chord_alone_take_far_fewer_triangles_no_farther_off() {
     // measured: 1410 to the chord against 3878 shaped, the same farthest facet (0.0222)
     assert!(2 * walls_chord <= walls_shaped, "walls: {walls_chord} to the chord against {walls_shaped} shaped");
     assert_eq!(count(&wc, false), count(&ws, false), "the planar faces are meshed as shaped");
-    assert!(off(&wc) <= off(&ws).max(spec.chord) * 1.0001, "{} against {} (chord {})", off(&wc), off(&ws), spec.chord);
+    // both bounds: within the chord asked, and no farther off than the shaped mesh's facets
+    assert!(off(&wc) <= spec.chord * 1.0001, "{} past the chord {}", off(&wc), spec.chord);
+    assert!(off(&wc) <= off(&ws) * 1.0001, "{} against {} shaped", off(&wc), off(&ws));
     let (vc, vs) = (enclosed_volume(&wc), enclosed_volume(&ws));
     // each wall's facets stand within the chord of it: the volumes differ by less than that band
     assert!((vc - vs).abs() < spec.chord * 2.0 * 105.0 * 90.0, "{vc} against {vs}");
+}
+
+/// #30363 review: a sphere's pole rings to the chord alone. Shaped, each pole's ring takes its
+/// segments from the 25 degree angle; to the chord alone it asks for no angle, so it starts at a
+/// quarter turn a segment and is divided only where a chord sags past the tolerance: fewer
+/// triangles meet each pole, every facet still within the chord of the sphere, the mesh closed.
+#[test]
+fn a_sphere_s_pole_rings_to_the_chord_alone_take_fewer_segments() {
+    let b = record(&make_sphere([0.0; 3], 10.0).expect("sphere"));
+    let spec = MeshSpec::chord(0.05);
+    let size = 20.0 * 3f64.sqrt();
+    let (shaped, _) = meshed(&b, &spec, size, None);
+    let faces = FaceModes { planar: PlanarFaces::Shaped, curved: CurvedFaces::Chord };
+    let (chord, _) = crate::mesh_with_planar(&b, &spec, faces, size, None).expect("chord");
+    let (wc, refused) = chord.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&wc, "chord-only sphere");
+    let (ws, _) = shaped.welded().expect("welded");
+    // the triangles with a corner at a pole (z = +-10)
+    let at_poles = |w: &WeldedMesh| {
+        w.triangles.iter().filter(|t| t.iter().any(|&i| (w.positions[i as usize].z.abs() - 10.0).abs() < 1e-9)).count()
+    };
+    let (pc, ps) = (at_poles(&wc), at_poles(&ws));
+    assert!(pc > 0 && pc < ps, "{pc} triangles at the poles to the chord against {ps} shaped");
+    for t in &wc.triangles {
+        let [a, b, c] = t.map(|i| wc.positions[i as usize]);
+        let centre = P::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0, (a.z + b.z + c.z) / 3.0);
+        let r = (centre.x * centre.x + centre.y * centre.y + centre.z * centre.z).sqrt();
+        assert!(10.0 - r <= spec.chord * 1.0001, "a facet {} off the sphere", 10.0 - r);
+    }
 }

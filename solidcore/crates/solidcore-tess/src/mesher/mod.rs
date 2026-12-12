@@ -3199,6 +3199,14 @@ fn plan_face(
         // A ring through boundary nodes farther from the pole than a ring may lie would have
         // chords off the surface by more than the tolerance at the fan's angle: the edges take
         // nodes at the ring's reach first, and the face is planned again ([`plan_at`]).
+        // A pole's ring takes its segments from the angle asked; a curved face meshed to the
+        // chord alone (#25950) asks for none, so its ring takes the fewest segments a ring
+        // has (a quarter turn each), its reach still bounded by the chord and the side asked.
+        let ring_angle = if shape.curved == crate::CurvedFaces::Chord {
+            std::f64::consts::FRAC_PI_2
+        } else {
+            shape.min_angle.to_radians()
+        };
         if shape.sides == Sides::Split {
             let far: Vec<SplitSide> = caps
                 .iter()
@@ -3208,7 +3216,7 @@ fn plan_face(
                         tol,
                         size::local(h, shape.size_at, pole),
                         turn,
-                        ring_segments(turn, shape.min_angle.to_radians()),
+                        ring_segments(turn, ring_angle),
                     );
                     let far = ring_too_far(cap, &fixed, reach);
                     Ok(if far.is_empty() {
@@ -3239,7 +3247,7 @@ fn plan_face(
         // replaced by the cap's ring.
         let mut runs: Vec<Vec<usize>> = ranges.iter().map(|r| r.clone().collect()).collect();
         for cap in &caps {
-            let ring = cap_ring(s, cap, &uvs, &fixed, tol, shape.min_angle.to_radians())
+            let ring = cap_ring(s, cap, &uvs, &fixed, tol, ring_angle)
                 .map_err(|why| fail(&why))?;
             let first = nodes.len();
             for (q, p) in &ring {
