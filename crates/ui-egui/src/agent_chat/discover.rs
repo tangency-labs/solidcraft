@@ -159,6 +159,20 @@ pub const KNOWN: &[Known] = &[
         retired: false,
         reports_version: true,
     },
+    // omp keeps its logins in a database that exists once it has run at all, so the file says
+    // nothing about a login.
+    Known {
+        id: "omp",
+        name: "omp",
+        programs: &["omp"],
+        args: &["acp"],
+        install: "bun install -g @oh-my-pi/pi-coding-agent",
+        credentials: None,
+        config_dir_var: None,
+        key_vars: &["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"],
+        retired: false,
+        reports_version: true,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,9 +465,13 @@ fn cut(text: &str) -> String {
 }
 
 /// The version number in a `--version` line (`codex-cli 0.162.1`, `2.1.295 (Claude Code)`,
-/// `@scope/pkg 2.2.2`), else the line itself, cut short.
+/// `@scope/pkg 2.2.2`, `omp/19.4.9`), else the line itself, cut short.
 fn version_of(line: &str) -> String {
-    let v = line.split_whitespace().find(|w| w.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit())).unwrap_or(line);
+    let v = line
+        .split_whitespace()
+        .map(|w| w.rsplit_once('/').map_or(w, |(_, after)| after))
+        .find(|w| w.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()))
+        .unwrap_or(line);
     v.chars().take(40).collect()
 }
 
@@ -755,6 +773,7 @@ mod tests {
         assert_eq!(version_of("2.1.295 (Claude Code)"), "2.1.295");
         assert_eq!(version_of("goose v1.9.0"), "v1.9.0");
         assert_eq!(version_of("grok 1.0.58 (26283d10dd58) [alpha]"), "1.0.58");
+        assert_eq!(version_of("omp/19.4.9"), "19.4.9");
         assert_eq!(version_of("dev build"), "dev build");
     }
 
