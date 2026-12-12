@@ -54,8 +54,9 @@ pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
 /// The millimetres in length unit `#id`, when its size can be read: an `SI_UNIT` of the metre with
 /// its prefix, or a `CONVERSION_BASED_UNIT` of such a length. `None` for a unit that is not a
 /// length, or one whose size is not stated (a `CONTEXT_DEPENDENT_UNIT`, an `SI_UNIT` that is not
-/// the metre, such as a `LENGTH_UNIT` naming the radian, a conversion to either), which [`unit_factor`] takes as 1 mm so that geometry still
-/// reads. A quantity that is not geometry, such as a density, must not guess its size.
+/// the metre, such as a `LENGTH_UNIT` naming the radian, a conversion to either), which
+/// [`unit_factor`] takes as 1 mm so that geometry still reads. A quantity that is not geometry,
+/// such as a density, must not guess its size.
 pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
     match factor(ex, id, 0, true)? {
         (UnitKind::Length, mm) => Some(mm),
@@ -65,7 +66,8 @@ pub fn length_mm(ex: &Exchange, id: u64) -> Option<f64> {
 
 /// [`unit_factor`]; `strict`: `None`, rather than 1, for a unit whose size is not stated, for an
 /// `SI_UNIT` whose base is not its kind's (the metre for a length, the radian for an angle), and
-/// for a conversion to a unit of another kind.
+/// for a conversion to a unit of another kind; and a conversion factor read from its measure
+/// record wherever a complex factor lists it.
 fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKind, f64)> {
     if depth > 4 {
         return None;
@@ -93,9 +95,14 @@ fn factor(ex: &Exchange, id: u64, depth: usize, strict: bool) -> Option<(UnitKin
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;
-        // The factor's value and unit are its measure record's, as for a mass ([`grams`]), whichever
-        // record a complex factor lists first.
-        let mp = m.records.iter().find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2).map_or(m.params(), |r| &r.params[..]);
+        // Strict: the factor's value and unit are its measure record's, as for a mass ([`grams`]),
+        // whichever record a complex factor lists first. Geometry reads the first record, so a
+        // complex factor that lists an empty record first is not read and the context keeps
+        // 1 mm per unit, as it always has: reading it would change the size of existing imports.
+        let mp = match m.records.iter().find(|r| strict && r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2) {
+            Some(r) => &r.params[..],
+            None => m.params(),
+        };
         let v = mp.first()?.as_f64()?;
         let (of, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1, strict)?;
         if strict && of != kind {
@@ -200,6 +207,31 @@ mod tests {
         assert_eq!(length_mm(&ex, 5), Some(10.0));
         assert_eq!(unit_factor(&ex, 1), Some((UnitKind::Length, 1.0)));
         assert_eq!(unit_factor(&ex, 4), Some((UnitKind::Length, 2.0)));
+    }
+
+    /// An inch whose conversion factor is a complex instance listing an empty
+    /// `LENGTH_MEASURE_WITH_UNIT()` before the `MEASURE_WITH_UNIT` that holds 25.4 of a millimetre
+    /// (#25169). A density reads the factor from its measure record: 25.4 x (milli x 1000 mm) =
+    /// 25.4 mm. Geometry reads the first record, which has no value, so the unit has no size and
+    /// the context keeps its 1 mm per unit, as before this reader read densities: changing that
+    /// would change the size of designs that already hold such an import.
+    #[test]
+    fn a_complex_inch_factor_is_read_for_a_density_and_not_for_geometry() {
+        let ex = crate::p21::parse(
+            "ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;
+             #5=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));
+             #6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5));
+             #7=(CONVERSION_BASED_UNIT('INCH',#6)LENGTH_UNIT()NAMED_UNIT(#8));
+             #8=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);
+             #9=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#7))
+             REPRESENTATION_CONTEXT('',''));
+             ENDSEC;END-ISO-10303-21;",
+        )
+        .unwrap();
+        assert_eq!(length_mm(&ex, 7), Some(25.4));
+        assert_eq!(factor(&ex, 7, 0, true), Some((UnitKind::Length, 25.4)));
+        assert_eq!(unit_factor(&ex, 7), None);
+        assert_eq!(context(&ex, 9).units.len, 1.0);
     }
 
     #[test]
