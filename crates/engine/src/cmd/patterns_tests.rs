@@ -5477,6 +5477,27 @@ fn skip_markers_of_a_refused_combine_give_its_refusal() {
     assert!(markers.contains("places its tool with constraints"), "{markers}");
 }
 
+/// An outer pattern of an inner pattern of the plate and of the Combine that cuts the plate: the
+/// outer pattern copies the inner one's plates, never the plate itself, so the Combine's copy has
+/// no plate to cut and says so, as it did before. Its copies of the plates are numbered by the
+/// inner pattern, and are not taken for skipped copies of the plate.
+#[test]
+fn an_outer_pattern_of_a_plate_pattern_and_its_combine_still_says_the_cut_misses() {
+    for keep_tools in [false, true] {
+        let what = format!("keep_tools {keep_tools}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "name": "Inner"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [20, 20, -5], "operation": "new_body", "body_name": "Peg"}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": "cut", "keep_tools": keep_tools, "name": "PegCut"}));
+        let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Inner", "PegCut"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 100}));
+        assert_eq!(r["warning"], "1 of 1 cut copies remove no material", "{what}: {r}");
+        let bodies = named_volumes(&mut s);
+        assert!(rel(bodies["Plate"], 8000.0 - 125.0 * PI) < 1e-6, "{what}: {bodies:?}");
+        assert_eq!(bodies.values().filter(|v| rel(**v, 8000.0) < 1e-9).count(), 4, "{what}: {bodies:?}");
+    }
+}
+
 /// A cylinder post, a new-body bar through its top and a Combine that cuts a
 /// slot with the bar, patterned together. A skipped copy gives what a pattern without that copy
 /// gives: three copies 130 apart up Z with copy 2 skipped are two copies 260 apart, and four

@@ -25385,8 +25385,10 @@ fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], placement
 /// For the copies of Combine `src` that change `targets`, which the pattern copies too, keeps
 /// only those whose instance has its own copy of a target (see [`instance_targets`]): where that
 /// copy was skipped, the Combine's copy has nothing of its own to change and is left out, never
-/// applied to the target it was copied from. Returns the kept placements when any copy is left
-/// out; `built` then holds the kept copies only, its output slots unchanged.
+/// applied to the target it was copied from. When no instance has a copy of its own (an outer
+/// pattern whose copies of the target are numbered by an inner one), nothing is left out and the
+/// copies change the target as before. Returns the kept placements when any copy is left out;
+/// `built` then holds the kept copies only, its output slots unchanged.
 fn keep_own_target_copies(
     st: &ModelState,
     pattern: u64,
@@ -25401,7 +25403,7 @@ fn keep_own_target_copies(
     }
     let per_instance = instance_targets(st, pattern, targets, placements)?;
     let has_own: Vec<bool> = per_instance.iter().map(|names| names.iter().any(|n| !targets.contains(n))).collect();
-    if has_own.iter().all(|own| *own) {
+    if has_own.iter().all(|own| *own) || !has_own.iter().any(|own| *own) {
         return None;
     }
     let mut all: Vec<Option<Traced>> = std::mem::take(&mut built.copies).into_iter().map(Some).collect();
