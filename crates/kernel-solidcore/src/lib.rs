@@ -130,6 +130,8 @@ mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
 #[cfg(test)]
+mod issue_29948_tests;
+#[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
 mod issue_674_tests;
@@ -851,8 +853,10 @@ pub use tspline::nurbs_region_sheet_with_planar_support;
 pub use tspline::nurbs_sheet;
 pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
+pub use validation::Checked;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::NotChecked;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;
