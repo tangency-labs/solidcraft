@@ -12,7 +12,12 @@
 //! copy of its plane (its domain widened to hold the new trim, its frame and orientation
 //! kept), and the result is checked valid.
 //!
+//! A face on a curved surface grows its trim the same way in the surface's parameter plane, the
+//! surface continued past its box where the new trim needs it ([`curved`]).
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
+
+pub mod curved;
 
 use std::collections::BTreeMap;
 

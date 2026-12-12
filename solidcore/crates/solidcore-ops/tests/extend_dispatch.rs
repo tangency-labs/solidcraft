@@ -1,8 +1,9 @@
 //! One Extend for any sheet: `extend_sheet` takes the sheet as it is and routes it to the one
 //! path that fits it. A sheet of one face is extended as that face; several faces that are the
 //! pieces of one surface as that surface; plane faces that merge into one plane face as that
-//! face, its trim grown; a curved face with the plane faces beside it as one side across them.
-//! Anything else is refused with its reason.
+//! face, its trim grown; a curved face with the plane faces beside it as one side across them;
+//! a curved face trimmed within its surface by its trim grown across the surface. Anything else
+//! is refused with its reason.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,7 +16,8 @@
 use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 use solidcore_ops::extend::{extend_sheet, Continuation};
-use solidcore_ops::sweep::{loft, Curve};
+use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
+use solidcore_ops::trim::trim_sheet;
 use solidcore_ops::{Body, Error, Order};
 
 /// How far each sheet is extended.
@@ -245,4 +247,150 @@ fn a_sheet_no_route_fits_is_refused_with_its_reason() {
         extend_sheet(&arch, &order, outer, DISTANCE, Continuation::Natural),
         Err(Error::Unsupported(_))
     ));
+}
+
+/// `200 pi`: the half cylinder of radius 10, 20 high (pi r h). Ops' tests compute no pi products.
+const HALF_CYLINDER_20: f64 = 628.318_530_717_958_6;
+/// `230 pi`: the half cylinder of radius 10, 23 high.
+const HALF_CYLINDER_23: f64 = 722.566_310_325_652_5;
+/// The half cylinder cut by the plane through (0, 0, 15) with normal (0, 0.5, 1), its slanted top
+/// moved 5 up across the cylinder: unrolled (s = 10 theta, z up), the top z = 15 - 5 sin(s / 10)
+/// over s in [0, 10 pi] and the moved top its parallel curve 5 above, carried on along its end
+/// tangents (slope -+1/2) from its ends at s = sqrt 5 and 10 pi - sqrt 5 to the sides. The area
+/// under it, `150 pi - 100 + 5 L - 25 atan(1/2) + 12.5`, `L = 20 sqrt(5/4) E(1/5)` the old top's
+/// length (33.295836107826...), as `trim_extend::curved`'s test derives it: 538.626888352583.
+const SLANTED_GROWN: f64 = 538.626_888_352_582_6;
+/// `15 + 2.5 sqrt 5`: the slanted grown top's corners on the sides x = +-10 (y = 0).
+const SLANTED_CORNER: f64 = 20.590_169_943_749_473;
+
+fn rel(a: f64, b: f64) -> f64 {
+    (a - b).abs() / b.abs()
+}
+
+/// A wall on the half circle of radius 10 about the z axis, from (10, 0) over (0, 10) to
+/// (-10, 0), 20 high: the arc extruded (one cylindrical face), or with `spline` the skin between
+/// the arc at z = 0 and at z = 20 (one B-spline face). Cut by the plane sheet with corners
+/// `cut`, keeping the part through (0, 10, 1), and its order.
+fn half_wall(spline: bool, cut: [[f64; 3]; 4]) -> (Body, Order) {
+    let wall = if spline {
+        loft(
+            &[
+                vec![half_circle([0.0, 0.0, 0.0], 10.0)],
+                vec![half_circle([0.0, 0.0, 20.0], 10.0)],
+            ],
+            1,
+            false,
+        )
+        .unwrap()
+    } else {
+        extrude(
+            &[half_circle([0.0, 0.0, 0.0], 10.0)],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap()
+    };
+    assert_eq!(wall.counts().unwrap()[0], 1);
+    let sheet = planar_faces(&[
+        line(cut[0], cut[1]),
+        line(cut[1], cut[2]),
+        line(cut[2], cut[3]),
+        line(cut[3], cut[0]),
+    ])
+    .unwrap();
+    let kept = trim_sheet(&wall, &sheet, &[[0.0, 10.0, 1.0]]).unwrap();
+    let (_, order) = kept.to_record().unwrap();
+    (kept, order)
+}
+
+/// The plane z = `h`, wide enough to cut the wall.
+fn flat_cut(h: f64) -> [[f64; 3]; 4] {
+    [
+        [-20.0, -20.0, h],
+        [20.0, -20.0, h],
+        [20.0, 20.0, h],
+        [-20.0, 20.0, h],
+    ]
+}
+
+/// The plane through (0, 0, 15) with normal (0, 0.5, 1): z = 15 - y / 2.
+const SLANTED_CUT: [[f64; 3]; 4] = [
+    [-20.0, -20.0, 25.0],
+    [20.0, -20.0, 25.0],
+    [20.0, 20.0, 5.0],
+    [-20.0, 20.0, 5.0],
+];
+
+/// A cylindrical wall cut flat at z = 15 is a face trimmed within its surface (20 high): its top
+/// moved up 5 grows its trim, to the half cylinder 20 high (200 pi), one face of four edges.
+/// Cut at 18 and moved up 5 it passes the surface's top: the surface is continued (along its
+/// rulings: itself every way), to 23 high (230 pi). The same on the wall as a B-spline skin.
+#[test]
+fn a_trimmed_curved_face_grows_its_trim_across_its_surface() {
+    for spline in [false, true] {
+        let (sheet, order) = half_wall(spline, flat_cut(15.0));
+        let top = edge_through(&sheet, &order, [0.0, 10.0, 15.0]);
+        let out = extend_sheet(&sheet, &order, top, DISTANCE, Continuation::Natural)
+            .unwrap_or_else(|e| panic!("{spline}: {e:?}"));
+        assert_eq!(out.counts().unwrap(), [1, 4, 4], "{spline}");
+        let a = out.area(1e-9).unwrap();
+        assert!(rel(a, HALF_CYLINDER_20) < 1e-6, "{spline}: {a}");
+
+        let (sheet, order) = half_wall(spline, flat_cut(18.0));
+        let top = edge_through(&sheet, &order, [0.0, 10.0, 18.0]);
+        for how in [
+            Continuation::Natural,
+            Continuation::Tangent,
+            Continuation::Curvature,
+        ] {
+            let out = extend_sheet(&sheet, &order, top, DISTANCE, how)
+                .unwrap_or_else(|e| panic!("{spline} {how:?}: {e:?}"));
+            assert_eq!(out.counts().unwrap(), [1, 4, 4], "{spline} {how:?}");
+            let a = out.area(1e-9).unwrap();
+            assert!(rel(a, HALF_CYLINDER_23) < 1e-6, "{spline} {how:?}: {a}");
+            for x in [10.0, -10.0] {
+                assert!(has_vertex(&out, [x, 0.0, 23.0]), "{spline} {how:?}: {x}");
+            }
+        }
+    }
+}
+
+/// The issue's wall (#30989): cut at a slant, its top moved up 5 across the cylinder, in every
+/// continuity (the surface left only along its rulings, where it is itself): the area derived
+/// in closed form, the moved top carried on to the sides at z = 15 + 2.5 sqrt 5, one face.
+/// Moved 25, past the top's radius of curvature on the cylinder (20, at its middle), its offset
+/// folds over itself: refused with the kernel's reason.
+#[test]
+fn a_slanted_trim_of_a_cylinder_grows_up_it() {
+    let (sheet, order) = half_wall(false, SLANTED_CUT);
+    let top = edge_through(&sheet, &order, [0.0, 10.0, 10.0]);
+    for how in [
+        Continuation::Natural,
+        Continuation::Tangent,
+        Continuation::Curvature,
+    ] {
+        let out = extend_sheet(&sheet, &order, top, DISTANCE, how)
+            .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+        assert_eq!(out.counts().unwrap()[0], 1, "{how:?}");
+        let a = out.area(1e-9).unwrap();
+        assert!(rel(a, SLANTED_GROWN) < 1e-6, "{how:?}: {a}");
+        for x in [10.0, -10.0] {
+            assert!(has_vertex(&out, [x, 0.0, SLANTED_CORNER]), "{how:?}: {x}");
+        }
+    }
+    match extend_sheet(&sheet, &order, top, 25.0, Continuation::Natural) {
+        Err(Error::Refused { reason, .. }) => assert!(reason.contains("folds"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    // a distance within the body's tolerance moves nothing
+    for d in [1e-9, f64::MIN_POSITIVE] {
+        assert_eq!(
+            extend_sheet(&sheet, &order, top, d, Continuation::Natural).err(),
+            Some(Error::NoEffect),
+            "{d:e}"
+        );
+    }
 }

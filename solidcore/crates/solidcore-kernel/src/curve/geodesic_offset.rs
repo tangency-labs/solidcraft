@@ -34,6 +34,10 @@
 //! `distance` (to the integration's tolerance); between stations its distance from the shot
 //! geodesics' ends is measured at the span middles and returned ([`GeodesicOffset::worst`]).
 //! Measured, not proved.
+//!
+//! [`geodesic_end`] gives one station's geodesic end and the curve's tangent carried to it (the
+//! offset's own point and direction there), as the construction shoots them; [`geodesic_from`]
+//! one geodesic from a point along a direction, as a curve, built the same way.
 
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
@@ -112,43 +116,7 @@ pub fn geodesic_offset(
     side: Side,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
-    if !(distance.is_finite() && distance > 0.0) {
-        return Err(invalid("a distance finite and positive"));
-    }
-    if !(tolerance.is_finite() && tolerance > 0.0) {
-        return Err(invalid("a tolerance finite and positive"));
-    }
-    // a periodic surface's geodesics cross its seam: the period along each parameter
-    let period = |along: SurfParamType| -> Result<f64> {
-        let side = if along == SurfParamType::U {
-            domain.u_interval()
-        } else {
-            domain.v_interval()
-        };
-        Ok(if surface.is_periodic(k, domain, along)? {
-            side.length()
-        } else {
-            0.0
-        })
-    };
-    // the knot lines (a surface with none to read is integrated without cuts)
-    let knots = |along: SurfParamType| -> Vec<f64> {
-        surface
-            .knots_with_nurb(k, along, None)
-            .map(|(knots, _)| knots)
-            .unwrap_or_default()
-    };
-    let shoot = Shoot {
-        k,
-        surface,
-        domain,
-        periods: (period(SurfParamType::U)?, period(SurfParamType::V)?),
-        knots: (knots(SurfParamType::U), knots(SurfParamType::V)),
-        curve,
-        distance,
-        side,
-        settle: tolerance * 0.1,
-    };
+    let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
     let ivl = *interval;
     if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max()) {
         return Err(invalid("an interval of the curve finite and increasing"));
@@ -200,6 +168,127 @@ pub fn geodesic_offset(
             let mid = 0.5 * (a + b);
             let (truth, _) = shoot.end_at(mid)?;
             worst = worst.max(fit.evaluate_point(k, mid)?.distance(truth));
+        }
+        if worst <= tolerance || count >= MAX_STATIONS {
+            return Ok(GeodesicOffset {
+                curve: fit,
+                worst,
+                stations: count,
+            });
+        }
+        count = (2 * count - 1).min(MAX_STATIONS);
+    }
+}
+
+/// The end of the geodesic of length `distance` that leaves `curve` at its parameter `t` square
+/// to it, to `side`, on `surface` (over its parameter box `domain`), and the curve's unit tangent
+/// carried along the geodesic to that end: the point of `curve`'s offset along the surface at
+/// `t` ([`geodesic_offset`]) and the offset's own direction there, each to the integration's
+/// settling (a tenth of `tolerance`), not through the offset's fit.
+///
+/// # Errors
+/// As [`geodesic_offset`]'s for one station.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_end(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    t: f64,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+) -> Result<(Point3, Vec3)> {
+    if !t.is_finite() {
+        return Err(invalid("a parameter of the curve finite"));
+    }
+    Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?.end_at(t)
+}
+
+/// The geodesic of length `length` that leaves `from` (its foot on `surface` over `domain`)
+/// along `direction` (taken into the tangent plane there), as a cubic B-spline on its own arc
+/// length from 0: stations at even steps of the length, each the end of the geodesic of that
+/// length (as [`geodesic_offset`] shoots them, settled to a tenth of `tolerance`), interpolated,
+/// the stations doubled until the interpolant is within `tolerance` of the geodesic shot at
+/// every span's middle (at most [`MAX_STATIONS`]; [`GeodesicOffset::worst`] says how near).
+/// On a plane a straight line; on a cylinder a helix, its rulings and circles included.
+///
+/// # Errors
+/// `InvalidInput` for a length or a tolerance not finite and positive, a point with no foot, a
+/// direction with no part along the surface, a surface singular on the way or a geodesic leaving
+/// the parameter box; `NotConverged` where a station does not settle; those of the fit.
+pub fn geodesic_from(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    from: Point3,
+    direction: Vec3,
+    length: f64,
+    tolerance: f64,
+) -> Result<GeodesicOffset> {
+    let shoot = Shoot::new(k, surface, domain, None, length, Side::Left, tolerance)?;
+    let foot = surface.drop_point::<NoObject>(k, from, domain, &DropPointOptions::default())?;
+    if !foot.success {
+        return Err(invalid("a geodesic's start with no foot on the surface"));
+    }
+    let uv = foot.result_uv;
+    let d = shoot.derivs(uv, (0.0, 0.0))?;
+    let n =
+        d.su.cross(d.sv)
+            .unitize()
+            .map_err(|_| invalid("a surface singular on the offset's way"))?;
+    let along = (direction - n * direction.dot(n))
+        .unitize()
+        .map_err(|_| invalid("a geodesic's direction with no part along the surface"))?;
+    let (a, b) = Shoot::parameter_direction(&d, along)?;
+    let start = [uv.x, uv.y, a, b];
+    let at = |s: f64| -> Result<Point3> {
+        if s <= 0.0 {
+            return Ok(d.p);
+        }
+        let mut steps = FIRST_STEPS;
+        let mut last = shoot
+            .derivs(shoot.integrate_over(start, steps, s)?.0, (0.0, 0.0))?
+            .p;
+        while steps < MAX_STEPS {
+            steps *= 2;
+            let (end, (a, b)) = shoot.integrate_over(start, steps, s)?;
+            let next = shoot.derivs(end, (-a, -b))?.p;
+            if next.distance(last) <= shoot.settle {
+                return Ok(next);
+            }
+            last = next;
+        }
+        Err(SolidError::NotConverged {
+            operation: OP,
+            iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
+        })
+    };
+    let mut count = FIRST_STATIONS;
+    loop {
+        let steps = count - 1;
+        #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
+        let params: Vec<f64> = (0..count)
+            .map(|i| length * (i as f64 / steps as f64))
+            .collect();
+        let mut points = Vec::new();
+        for &s in &params {
+            points.push(at(s)?);
+        }
+        let fit = Curve::from(BSplineCurve::create_interpolating_curve_with_params(
+            ParamMethod::ChordLength,
+            3,
+            3,
+            &points,
+            &[],
+            None,
+            false,
+            Some(&params),
+        )?);
+        let mut worst = 0.0_f64;
+        for (a, b) in params.iter().zip(params.iter().skip(1)) {
+            let mid = 0.5 * (a + b);
+            worst = worst.max(fit.evaluate_point(k, mid)?.distance(at(mid)?));
         }
         if worst <= tolerance || count >= MAX_STATIONS {
             return Ok(GeodesicOffset {
@@ -285,7 +374,8 @@ struct Shoot<'a> {
     periods: (f64, f64),
     /// The surface's distinct knots along u and v, its ends included.
     knots: (Vec<f64>, Vec<f64>),
-    curve: &'a Curve,
+    /// The curve the geodesics leave (none for one geodesic from a point: [`geodesic_from`]).
+    curve: Option<&'a Curve>,
     distance: f64,
     side: Side,
     /// How close two successive end points must lie for the integration to have settled.
@@ -300,6 +390,58 @@ struct Derivs {
     suu: Vec3,
     suv: Vec3,
     svv: Vec3,
+}
+
+impl<'a> Shoot<'a> {
+    /// The geodesics of `curve`'s offset by `distance` to `side` along `surface` over `domain`,
+    /// each settled to a tenth of `tolerance`.
+    fn new(
+        k: &'a Kernel,
+        surface: &'a Surface,
+        domain: &'a Extent2d,
+        curve: Option<&'a Curve>,
+        distance: f64,
+        side: Side,
+        tolerance: f64,
+    ) -> Result<Self> {
+        if !(distance.is_finite() && distance > 0.0) {
+            return Err(invalid("a distance finite and positive"));
+        }
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(invalid("a tolerance finite and positive"));
+        }
+        let period = |along: SurfParamType| -> Result<f64> {
+            let side = if along == SurfParamType::U {
+                domain.u_interval()
+            } else {
+                domain.v_interval()
+            };
+            Ok(if surface.is_periodic(k, domain, along)? {
+                side.length()
+            } else {
+                0.0
+            })
+        };
+        // the knot lines (a surface with none to read is integrated without cuts)
+        let knots = |along: SurfParamType| -> Vec<f64> {
+            surface
+                .knots_with_nurb(k, along, None)
+                .map(|(knots, _)| knots)
+                .unwrap_or_default()
+        };
+        let shoot = Shoot {
+            k,
+            surface,
+            domain,
+            periods: (period(SurfParamType::U)?, period(SurfParamType::V)?),
+            knots: (knots(SurfParamType::U), knots(SurfParamType::V)),
+            curve,
+            distance,
+            side,
+            settle: tolerance * 0.1,
+        };
+        Ok(shoot)
+    }
 }
 
 impl Shoot<'_> {
@@ -412,8 +554,18 @@ impl Shoot<'_> {
     /// The end of the geodesic of length `distance` from state `start` in `steps` equal steps of
     /// the classical Runge-Kutta rule, and its parameter direction there.
     fn integrate(&self, start: [f64; 4], steps: usize) -> Result<(Point2, (f64, f64))> {
+        self.integrate_over(start, steps, self.distance)
+    }
+
+    /// [`Shoot::integrate`] for a geodesic of length `distance`.
+    fn integrate_over(
+        &self,
+        start: [f64; 4],
+        steps: usize,
+        distance: f64,
+    ) -> Result<(Point2, (f64, f64))> {
         #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
-        let h = self.distance / steps as f64;
+        let h = distance / steps as f64;
         let add = |s: [f64; 4], r: [f64; 4], f: f64| {
             let mut out = s;
             for (x, r) in out.iter_mut().zip(r) {
@@ -440,7 +592,7 @@ impl Shoot<'_> {
         // just past a step's end (up to half a step on) is reached in one longer step, so no
         // step ends a rounding's width short of a knot and reads the span behind it.
         let mut s = start;
-        let mut left = self.distance;
+        let mut left = distance;
         let most = steps.saturating_mul(MAX_CUTS);
         for _ in 0..most {
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // stops on NaN too
@@ -512,7 +664,8 @@ impl Shoot<'_> {
     /// direction, so at the end it is the same expression in the end's `w` and `n`.
     fn end_at(&self, t: f64) -> Result<(Point3, Vec3)> {
         let k = self.k;
-        let c = self.curve.evaluate(k, t, 1, false, true)?;
+        let curve = self.curve.ok_or_else(|| invalid("a station of no curve"))?;
+        let c = curve.evaluate(k, t, 1, false, true)?;
         let (Some(&p), Some(&tangent)) = (c.first(), c.get(1)) else {
             return Err(invalid("a curve's derivatives"));
         };
