@@ -1259,7 +1259,7 @@ impl SavedModel {
         let (mut surface_sheets, mut surface_weight) = (Vec::new(), Vec::new());
         if records.get("surface_sheets").is_some() {
             for s in list("surface_sheets")? {
-                surface_sheets.push(serde_json::from_value::<crate::SurfaceSheet>(s.clone()).map_err(|_| bad("saved model: sheet"))?);
+                surface_sheets.push(Arc::new(serde_json::from_value::<crate::SurfaceSheet>(s.clone()).map_err(|_| bad("saved model: sheet"))?));
                 surface_weight.push(1usize.saturating_add(serde_json::to_vec(s).map_or(usize::MAX, |b| b.len()) / 64));
             }
         }
@@ -1429,8 +1429,8 @@ impl SavedModel {
                         .map(|i| {
                             index(Some(i), surface_sheets.len()).and_then(|i| surface_sheets.get(i).cloned().ok_or_else(|| bad("saved model: sheet")))
                         })
-                        .collect::<Result<Vec<_>>>()?,
-                    None => Vec::new(),
+                        .collect::<Result<crate::SurfaceSheets>>()?,
+                    None => crate::SurfaceSheets::default(),
                 },
                 construct: serde_json::from_value(field("construct")?).map_err(invalid)?,
                 threads: ids("threads", threads.len())?.into_iter().filter_map(|i| threads.get(i).cloned()).collect(),
@@ -2610,9 +2610,9 @@ mod tests {
         assert_eq!(sheet_pos, sheet_neg, "PartialEq treats 0.0 and -0.0 as equal");
         assert_ne!(neg_zero_positions(&sheet_pos), neg_zero_positions(&sheet_neg));
 
-        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos], ..ModelState::default() });
-        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()], ..ModelState::default() });
-        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg], ..ModelState::default() });
+        let st_pos = Arc::new(ModelState { surface_sheets: vec![sheet_pos].into(), ..ModelState::default() });
+        let st_neg = Arc::new(ModelState { surface_sheets: vec![sheet_neg.clone()].into(), ..ModelState::default() });
+        let st_neg_again = Arc::new(ModelState { surface_sheets: vec![sheet_neg].into(), ..ModelState::default() });
 
         let mut w = Writer::default();
         assert_eq!(w.surface_sheets(&st_pos), Some(vec![0]));

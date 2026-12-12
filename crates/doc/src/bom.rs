@@ -447,7 +447,7 @@ pub struct Tree<'a> {
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
     /// The state's flat patterns of sheet metal bodies, which say what press-in hardware a part has.
-    sheets: &'a [crate::SurfaceSheet],
+    sheets: &'a crate::SurfaceSheets,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
