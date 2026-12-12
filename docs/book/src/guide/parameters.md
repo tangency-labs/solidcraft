@@ -24,6 +24,17 @@ Add and edit user parameters through the existing **Change Parameters** command.
 **3** Model parameters, grouped by the sketch or feature they belong to · **4** An expression ·
 **5** The value it works out to
 
+## Organize user parameters with groups
+
+In **Named**, choose **New Parameter Group** and enter a group name. Use a
+numeric or text user parameter's row menu to assign it to a group or remove
+its assignment. A favorite appears in **Favorites** and keeps its assignment.
+
+Click a group heading to collapse or expand it. Right-click the heading to
+rename or delete the group. Deleting a group keeps its parameters and returns
+them to **User Parameters** or **Favorites**. Groups are saved with the design.
+Expressions continue to refer to parameters by name across groups.
+
 ## Naming a value as you type it
 
 Any value input can name its value: type `width = 40` (or `#width = 40`) for a dimension, a

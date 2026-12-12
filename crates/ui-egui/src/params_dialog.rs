@@ -99,6 +99,9 @@ pub struct ParamsDialog {
     /// (#2723, #28252): listing evaluates every parameter, so it happens when the design or
     /// active document changes, not on view-only updates or every frame.
     listed: Option<((String, u64), Arc<Vec<Row>>)>,
+    user_groups: Vec<solidcraft_engine::doc::UserParameterGroup>,
+    group_name: Option<redesign::GroupNameDraft>,
+    group_action: Option<(&'static str, Value)>,
     /// The add row's live check, by `((document_id, model_revision), unit, expression)`.
     new_check: Option<(((String, u64), String, String), Result<String, String>)>,
     /// Cached `expr.evaluate` results while editing expressions, scoped to
@@ -154,6 +157,8 @@ struct Row {
     error: Option<String>,
     comment: String,
     source: String,
+    /// A group chosen by the user, independent of the feature/sketch owner.
+    user_group: Option<u64>,
     group: String,
     /// The component the row's sketch or feature belongs to; 0 = the top level.
     component: u64,
@@ -186,7 +191,12 @@ impl Row {
 }
 
 fn rows(app: &mut SolveApp) -> Vec<Row> {
-    let list = app.session.execute("parameters.list", &json!({})).unwrap_or_default();
+    read_rows(app, false).0
+}
+
+fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
+    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
+    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
     // Sketch dimension parameters: the sketch that owns each.
     let mut owner: std::collections::BTreeMap<String, String> = Default::default();
     let mut measures = std::collections::BTreeMap::new();
@@ -213,7 +223,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     }
     let unnamed = unnamed_driven_rows(&app.session.doc, &component_of);
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    list["parameters"]
+    let rows = list["parameters"]
         .as_array()
         .into_iter()
         .flatten()
@@ -243,12 +253,14 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
                 read_only: r.get("read_only").and_then(Value::as_bool).unwrap_or(false),
                 unnamed: None,
                 source,
+                user_group: r.get("user_group").and_then(Value::as_u64),
                 group,
                 name,
             }
         })
         .chain(unnamed)
-        .collect()
+        .collect();
+    (rows, groups)
 }
 
 /// The key of the row for driven dimension `constraint` of sketch feature `feature`, which has
@@ -614,6 +626,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     SIZE.apply(ctx, resize, panel.width, panel.last_body_height(ctx), viewport);
     redesign::confirm_demote(app, ctx, &mut d, &all);
+    redesign::edit_group_name(ctx, &mut d);
+    if let Some((command, params)) = d.group_action.take()
+        && redesign::finish_view_edit(app, ctx, &mut d, &all)
+    {
+        d.error = app.run(command, params).err();
+        if d.error.is_none() && matches!(command, "parameters.group.create" | "parameters.group.rename") {
+            d.group_name = None;
+        }
+    }
     // Held edits (#9279) and any active uncommitted cell edit (#25551) are committed by OK (and
     // held edits by Apply); Cancel, the close button and Escape drop them. Cancel and Escape also
     // put back what was applied live (#15377); the close button keeps it, as closing the window
@@ -1059,7 +1080,36 @@ fn unit_from(text: &str) -> Result<&'static str, String> {
 
 /// The grid state of section `salt` in this opening of the window: a new opening starts clean.
 fn grid_state(d: &ParamsDialog, salt: &str) -> egui::Id {
+    if salt.starts_with("user-group:") {
+        let document = d.listed.as_ref().map(|((id, _), _)| id.as_str());
+        return egui::Id::unique(("sc_params_grid", d.opening, document, salt));
+    }
     egui::Id::unique(("sc_params_grid", d.opening, salt))
+}
+
+struct NamedBand<'a> {
+    key: String,
+    label: String,
+    rows: Vec<&'a Row>,
+}
+
+fn named_bands<'a>(sections: &Sections<'a>, groups: &[solidcraft_engine::doc::UserParameterGroup], filtered: bool) -> Vec<NamedBand<'a>> {
+    let mut bands = vec![
+        NamedBand { key: "fav".into(), label: tr!("parameters.redesign.key").to_string(), rows: sections.favorites.clone() },
+        NamedBand { key: "user".into(), label: tr!("parameters.redesign.named").to_string(), rows: Vec::new() },
+    ];
+    let indices: std::collections::HashMap<_, _> = groups.iter().enumerate().map(|(index, group)| (group.id, index + bands.len())).collect();
+    bands.extend(groups.iter().map(|group| NamedBand { key: format!("user-group:{}", group.id), label: group.name.clone(), rows: Vec::new() }));
+    for row in sections.users.iter().copied() {
+        let index = row.user_group.and_then(|id| indices.get(&id).copied()).unwrap_or(1);
+        if let Some(band) = bands.get_mut(index) {
+            band.rows.push(row);
+        }
+    }
+    if filtered {
+        bands.retain(|band| !band.key.starts_with("user-group:") || !band.rows.is_empty());
+    }
+    bands
 }
 
 /// One shared card and header; each band keeps the upstream grid's editing and virtualization.
@@ -1086,8 +1136,9 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
             true
         });
         if d.redesign.view == redesign::View::Named {
-            band(app, ui, table, d, ("fav", tr!("parameters.redesign.key"), &sections.favorites), &columns);
-            band(app, ui, table, d, ("user", tr!("parameters.redesign.named"), &sections.users), &columns);
+            for section in named_bands(sections, &d.user_groups, !d.filter.is_empty()) {
+                band(app, ui, table, d, (&section.key, &section.label, &section.rows), &columns);
+            }
         } else {
             // The Dimensions view keeps the component tree and flat-list preference.
             let order = {
@@ -1142,11 +1193,17 @@ fn band_at(
     let section = match salt {
         "fav" => "Favorites",
         "user" => "User Parameters",
+        _ if salt.starts_with("user-group:") => salt,
         _ => salt.strip_prefix("model:").unwrap_or(label),
     };
     crate::scenario::publish_target(&format!("dialog:section:{section}"), response.rect);
     crate::scenario::publish_count(&format!("dialog:table:parameters:group:{salt}:count"), rows.len() as f64);
-    if !*open {
+    let show_rows = *open;
+    if let Some(id) = salt.strip_prefix("user-group:").and_then(|id| id.parse::<u64>().ok()) {
+        crate::scenario::publish_handle(&format!("params:user-group:{id}"), response.rect.center());
+        redesign::group_menu(d, &response, id, label);
+    }
+    if !show_rows {
         return;
     }
     if salt == "fav" && rows.is_empty() {
@@ -4506,6 +4563,51 @@ mod tests {
         assert!(crate::scenario::rect_of("dialog:table:parameters:fav:w").is_some());
         assert!(crate::scenario::rect_of("dialog:table:user:w").is_none(), "key rows appear only once");
         assert_eq!(crate::scenario::rects("dialog:column:parameters:").iter().filter(|(key, _)| key.ends_with(":Name")).count(), 1);
+    }
+
+    #[test]
+    fn named_user_groups_show_empty_groups_and_each_favorite_once() {
+        let rows = [
+            Row { name: "width".into(), source: "user".into(), user_group: Some(10), ..Default::default() },
+            Row { name: "tag".into(), source: "user".into(), user_group: Some(10), favorite: true, ..Default::default() },
+            Row { name: "depth".into(), source: "user".into(), user_group: Some(10), ..Default::default() },
+            Row { name: "height".into(), source: "user".into(), ..Default::default() },
+        ];
+        let groups = [
+            solidcraft_engine::doc::UserParameterGroup { id: 10, name: "Favorites".into() },
+            solidcraft_engine::doc::UserParameterGroup { id: 11, name: "Empty".into() },
+        ];
+        let visible: Vec<_> = rows.iter().collect();
+        let sections = sections(&visible, ui_kit::Sort::Listed);
+        let bands = named_bands(&sections, &groups, false);
+        assert_eq!(bands.iter().map(|band| band.key.as_str()).collect::<Vec<_>>(), ["fav", "user", "user-group:10", "user-group:11"]);
+        assert_eq!(bands[0].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["tag"]);
+        assert_eq!(bands[1].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["height"]);
+        assert_eq!(bands[2].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["width", "depth"]);
+        assert!(bands[3].rows.is_empty());
+        assert_eq!(named_bands(&sections, &groups, true).len(), 3);
+        let sorted = super::sections(&visible, ui_kit::Sort::Ascending);
+        assert_eq!(named_bands(&sorted, &groups, false)[2].rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["depth", "width"]);
+    }
+
+    #[test]
+    fn user_group_header_keeps_its_collapse_state_after_rename() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name": "span", "expression": "20 mm"})).unwrap();
+        let group = h.app.run("parameters.group.create", json!({"name": "Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("parameters.group.assign", json!({"name": "span", "group": group})).unwrap();
+        h.frames(4);
+        let key = format!("user-group:{group}");
+        let count = format!("dialog:table:parameters:group:{key}:count");
+        assert_eq!(crate::scenario::count_of(&count), Some(1.0));
+        h.step(&json!({"click": {"handle": format!("params:{key}")}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.params.as_ref().unwrap().bands.get(&key), Some(&false));
+        h.app.run("parameters.group.rename", json!({"name": "PCB", "group": group})).unwrap();
+        h.frames(3);
+        let dialog = h.app.params.as_ref().unwrap();
+        assert_eq!(dialog.user_groups[0].name, "PCB");
+        assert_eq!(dialog.bands.get(&key), Some(&false));
     }
 
     #[test]

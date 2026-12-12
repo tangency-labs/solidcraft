@@ -74,7 +74,13 @@ pub(super) fn readers(graph: &Value) -> BTreeMap<String, Vec<String>> {
 pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> {
     let key = (app.session.document_id.clone(), app.session.model_revision());
     if d.listed.as_ref().is_none_or(|(listed_key, _)| *listed_key != key) {
-        let mut rows = rows(app);
+        if d.listed.as_ref().is_some_and(|((document, _), _)| *document != key.0) {
+            d.bands.retain(|key, _| !key.starts_with("user-group:"));
+            d.group_name = None;
+            d.group_action = None;
+        }
+        let (mut rows, groups) = read_rows(app, true);
+        d.user_groups = groups;
         let graph = app.session.execute("parameters.graph", &json!({})).unwrap_or_default();
         let mut readers = readers(&graph);
         let owners: BTreeMap<_, _> = rows.iter().filter(|r| !r.group.is_empty()).map(|r| (r.name.clone(), r.group.clone())).collect();
@@ -191,6 +197,14 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         d.renaming = None;
         d.redesign.selected.clear();
         d.forget_grids(ui.ctx());
+    }
+    if d.redesign.view == View::Named {
+        let create = ui_kit::button(ui, tr!("cmd.parameters.group.create"), ui_kit::Button::Normal);
+        crate::scenario::publish_handle("params:user-group:create", create.rect.center());
+        if create.clicked() {
+            d.error = None;
+            d.group_name = Some(GroupNameDraft { id: None, name: String::new(), focus: true });
+        }
     }
     ui.ctx().data_mut(|m| m.insert_persisted(view_id(), d.redesign.view == View::Dimensions));
     crate::scenario::publish_count("params:named:count", counts[0] as f64);
@@ -597,7 +611,10 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
         items.push(ui_kit::Item::action("demote", tr!("parameters.redesign.demote"), "rename"));
     } else {
         items.push(ui_kit::Item::action("delete", solidcraft_ui_text::tr_label("Delete"), "delete"));
-        let users = members.iter().copied().filter(|row| row.source == "user").collect::<Vec<_>>();
+        if !d.redesign.narrow && !d.user_groups.is_empty() && (response.clicked() || ui_kit::Menu::response_is_open(&response)) {
+            items.push(group_destinations(d, r));
+        }
+        let users = members.iter().copied().filter(|row| row.source == "user" && !is_text_param(row)).collect::<Vec<_>>();
         if let Some(index) = users.iter().position(|row| row.name == r.name) {
             for (label, side, neighbour) in
                 [("Move up", "before", index.checked_sub(1).and_then(|i| users.get(i))), ("Move down", "after", users.get(index + 1))]
@@ -620,6 +637,9 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
         let menu =
             ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Popup).menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
         menu.show(|ui| {
+            if r.source == "user" && !d.user_groups.is_empty() {
+                items.push(group_destinations(d, r));
+            }
             let output = ui_kit::Menu::items(ui, response.id.with("actions"), &items, response.clicked());
             picked = output.picked;
             if output.close {
@@ -666,10 +686,83 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
                     d.error = app.run("parameters.move", params).err();
                 }
             }
+            id if id == "assign-group" || id.starts_with("assign-group:") => {
+                if let Some(params) = picked.params {
+                    d.group_action = Some(("parameters.group.assign", params));
+                }
+            }
             _ => {}
         }
     }
     response
+}
+
+fn group_destinations(d: &ParamsDialog, row: &Row) -> ui_kit::Item {
+    let mut groups = Vec::new();
+    if row.user_group.is_some() {
+        let mut item = ui_kit::Item::action("assign-group", tr!("parameters.groups.unassign"), "");
+        item.params = Some(json!({"name": row.name, "group": null}));
+        groups.push(item);
+    }
+    for group in &d.user_groups {
+        let mut item = ui_kit::Item::action(&format!("assign-group:{}", group.id), &group.name, "").on_if(row.user_group != Some(group.id));
+        item.params = Some(json!({"name": row.name, "group": group.id}));
+        groups.push(item);
+    }
+    ui_kit::Item::submenu("parameter-groups", tr!("cmd.parameters.group.assign"), "", groups)
+}
+
+pub(super) fn group_menu(d: &mut ParamsDialog, response: &egui::Response, id: u64, label: &str) {
+    if !ui_kit::Menu::context_active(response) {
+        return;
+    }
+    let items = [
+        ui_kit::Item::action("rename", tr!("cmd.parameters.group.rename"), "rename"),
+        ui_kit::Item::action("delete", tr!("cmd.parameters.group.delete"), "delete"),
+    ];
+    if let Some(picked) = ui_kit::Menu::context_items(response, &items) {
+        if picked.id == "rename" {
+            d.error = None;
+            d.group_name = Some(GroupNameDraft { id: Some(id), name: label.to_string(), focus: true });
+        } else if picked.id == "delete" {
+            d.group_action = Some(("parameters.group.delete", json!({"group": id})));
+        }
+    }
+}
+
+pub(super) struct GroupNameDraft {
+    id: Option<u64>,
+    name: String,
+    focus: bool,
+}
+
+pub(super) fn edit_group_name(ctx: &egui::Context, d: &mut ParamsDialog) {
+    let Some(draft) = d.group_name.as_mut() else { return };
+    let group = draft.id;
+    let title = if group.is_some() { tr!("cmd.parameters.group.rename") } else { tr!("cmd.parameters.group.create") };
+    let submit = if group.is_some() { tr!("ui.save") } else { tr!("ui.create") };
+    let id = egui::Id::unique("sc_user_parameter_group_name");
+    let (closed, action) =
+        ui_kit::Confirm::new(id, "rename", title).actions(submit, tr!("ui.cancel"), None).show(ctx, !draft.name.trim().is_empty(), |ui| {
+            let response = ui_kit::cell_editor(ui, id.with("name"), &mut draft.name, tr!("parameters.groups.name"), false);
+            if std::mem::take(&mut draft.focus) {
+                response.request_focus();
+            }
+            crate::scenario::publish_handle("params:user-group:name", response.rect.center());
+            if let Some(error) = &d.error {
+                ui_kit::text(ui, error, ui_kit::Text::Error("parameter_group_error"));
+            }
+        });
+    if action == ui_kit::Action::Ok {
+        d.group_action = Some(if let Some(group) = group {
+            ("parameters.group.rename", json!({"group": group, "name": draft.name}))
+        } else {
+            ("parameters.group.create", json!({"name": draft.name}))
+        });
+    } else if closed || action == ui_kit::Action::Cancel {
+        d.group_name = None;
+        d.error = None;
+    }
 }
 
 fn free_dimension(all: &[Row]) -> Option<String> {
@@ -747,10 +840,10 @@ fn selection_order(d: &ParamsDialog) -> Vec<String> {
     let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
     let mut sections = sections(&visible, d.sort);
     if d.redesign.view == View::Named {
-        return [("fav", sections.favorites), ("user", sections.users)]
+        return named_bands(&sections, &d.user_groups, !filter.is_empty())
             .into_iter()
-            .filter(|(key, _)| d.bands.get(*key).copied().unwrap_or(true))
-            .flat_map(|(_, rows)| rows.into_iter().map(|r| r.name.clone()))
+            .filter(|band| d.bands.get(&band.key).copied().unwrap_or(true))
+            .flat_map(|band| band.rows.into_iter().map(|r| r.name.clone()))
             .collect();
     }
     if let Some(group) = &d.redesign.ordered_group

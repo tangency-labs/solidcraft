@@ -40,3 +40,48 @@ fn arrows_move_user_parameters_up_and_down() {
     h.app.run("edit.redo", json!({})).unwrap();
     assert_eq!(order(&mut h), ["b", "c", "a"]);
 }
+
+#[test]
+fn grouped_parameters_keep_favorites_and_collapse_through_a_rename() {
+    use solidcraft_ui_egui::scenario::{count_of, handle_at};
+
+    let mut h = Harness::new();
+    for (name, expression, unit, favorite) in [("span", "20 mm", "mm", false), ("tag", "Servo", "text", true)] {
+        h.app.run("parameters.add", json!({"name": name, "expression": expression, "unit": unit, "favorite": favorite})).unwrap();
+    }
+    let group = h.app.run("parameters.group.create", json!({"name": "Mount"})).unwrap()["group"]["id"].as_u64().unwrap();
+    let empty = h.app.run("parameters.group.create", json!({"name": "Empty"})).unwrap()["group"]["id"].as_u64().unwrap();
+    for name in ["span", "tag"] {
+        h.app.run("parameters.group.assign", json!({"name": name, "group": group})).unwrap();
+    }
+
+    h.call("ui.start", json!({"command": "parameters.change"}));
+    h.frames(6);
+    let band = format!("params:user-group:{group}");
+    let members = format!("dialog:table:parameters:group:user-group:{group}:count");
+    let empty_members = format!("dialog:table:parameters:group:user-group:{empty}:count");
+    assert_eq!(count_of("dialog:table:parameters:group:fav:count"), Some(1.0));
+    assert_eq!(count_of(&members), Some(1.0));
+    assert_eq!(count_of(&empty_members), Some(0.0));
+    assert!(handle_at("param:span").is_some());
+
+    h.step(&json!({"click": {"handle": band}})).unwrap();
+    h.frames(3);
+    assert!(handle_at("param:span").is_none());
+    h.app.run("parameters.group.rename", json!({"group": group, "name": "Board"})).unwrap();
+    h.frames(3);
+    assert!(handle_at("param:span").is_none());
+    h.step(&json!({"click": {"handle": band}})).unwrap();
+    h.frames(3);
+    assert!(handle_at("param:span").is_some());
+
+    h.app.params.as_mut().unwrap().filter = "span".into();
+    h.frames(3);
+    assert_eq!(count_of(&members), Some(1.0));
+    assert!(handle_at(&format!("params:user-group:{empty}")).is_none());
+    h.app.params.as_mut().unwrap().filter.clear();
+    h.app.run("parameters.favorite", json!({"name": "tag", "favorite": false})).unwrap();
+    h.frames(3);
+    assert_eq!(count_of("dialog:table:parameters:group:fav:count"), Some(0.0));
+    assert_eq!(count_of(&members), Some(2.0));
+}
