@@ -438,6 +438,26 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
     solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
 }
 
+/// How many model tolerances apart two ends of section pieces of one body may be and still be
+/// one point: two crossings of one vertex, found from each of its edges, can differ by a few
+/// tolerances.
+const SECTION_WELD: f64 = 16.0;
+
+/// Gives the ends of `pieces`, the [`revolved_face_section`]s of `b`'s faces by one plane, that
+/// lie within [`SECTION_WELD`] model tolerances of each other one shared point, in place
+/// ([`solidcore_ops::axial_section::weld_piece_ends`]): an arc's end when there is one, else
+/// where the two exact lines meet, else the first end. Two faces find the vertex they share each
+/// from its own edge; where that edge is held as an approximation of the curve the faces meet in,
+/// the two ends land apart (by 1.8e-6 on a groove's cone meeting a tube's wall), and a sketch
+/// would weld them or not as a parameter moves them, so the section's lines would change ids.
+/// A mesh body moves nothing.
+pub fn weld_section_ends(b: &Body, pieces: &mut [AxialPiece]) {
+    if b.is_mesh() {
+        return;
+    }
+    solidcore_ops::axial_section::weld_piece_ends(pieces, SECTION_WELD * b.record().tolerance);
+}
+
 pub use solidcore_ops::axial_section::CommonAxis;
 
 /// The axis faces `faces` (each a body and a record face index of it; several bodies may take
@@ -569,6 +589,38 @@ pub fn edge_circle(b: &Body, edge: usize) -> Option<EdgeCircle> {
     let tol = crate::body::round_edge_tolerance_at(b.size());
     let samples: Vec<Vec3> = (0..=24).map(|i| c.point(t0 + (t1 - t0) * f64::from(i) / 24.0)).collect::<Option<_>>()?;
     circle_through(&samples, tol)
+}
+
+/// A circular edge with its axis out of the body ([`rim_circle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimCircle {
+    pub center: Vec3,
+    /// The circle's axis, pointing out of the body the edge bounds.
+    pub axis: UnitVec3,
+    pub radius: f64,
+}
+
+/// The circular edge of `b` (in the order of [`Body::edges`]) point `p` picks, of the edges in
+/// `among` (every edge when it is empty), with its distance: on the edge or at its circle's
+/// centre, within `reach` (`solidcore_ops::Body::circle_edge_at`). `None` for none, and for a
+/// mesh body.
+pub fn circle_edge_at(b: &Body, p: Vec3, reach: f64, among: &[usize]) -> Result<Option<(usize, f64)>> {
+    let Some(form) = b.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    ops.circle_edge_at(order, [p.x, p.y, p.z], reach, among).map_err(|e| KernelError::Failed(format!("circle edge at a point: {e}")))
+}
+
+/// Edge `edge`'s circle with its axis pointing out of the body (`solidcore_ops::Body::rim_circle`):
+/// out of a hole's or a boss's cap. `None` for an edge that is no circle, a circle between two
+/// walls and a mesh body.
+pub fn rim_circle(b: &Body, edge: usize) -> Result<Option<RimCircle>> {
+    let Some(form) = b.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let rim = ops.rim_circle(order, edge).map_err(|e| KernelError::Failed(format!("a rim's circle: {e}")))?;
+    Ok(rim.and_then(|r| {
+        let axis = Vec3::from(r.axis).unit()?;
+        Some(RimCircle { center: Vec3::from(r.center), axis, radius: r.radius })
+    }))
 }
 
 /// The circle through evenly spaced samples of a curve (first to last), if they all lie on one.

@@ -356,7 +356,8 @@ impl Surface {
                     None => {}
                 }
             }
-            let Some(grown) = surface.extended_by_distance_at(k, &dom, &at, side, how, ask)? else {
+            let by = own.continuity_at(k, source_side, how)?;
+            let Some(grown) = surface.extended_by_distance_at(k, &dom, &at, side, by, ask)? else {
                 *done = SideExtension::Unchanged;
                 continue;
             };

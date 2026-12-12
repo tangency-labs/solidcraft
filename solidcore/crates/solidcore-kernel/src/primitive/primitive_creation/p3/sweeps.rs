@@ -54,6 +54,7 @@ use crate::geom::geom_utility::{
     p1::{line_closest_point, line_point_distance},
     p2::ContinuityType,
 };
+use crate::geom::tol::scaled_zero2;
 use crate::kernel::Kernel;
 use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -388,6 +389,35 @@ fn tangent_circle_at_axis(
     )?)))
 }
 
+/// Axial parameters of line endpoints that already bound the profile on the axis.
+/// A circular end near one of these joints represents the same pole. The small
+/// radius of a circular end alone does not distinguish a pole from a narrow bore.
+fn axis_joints(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    origin: Point3,
+    axis: Vec3,
+    tolerance: f64,
+) -> Result<Vec<f64>> {
+    let mut joints = Vec::new();
+    for curve in curves.iter().flatten() {
+        k.check_cancelled(OP)?;
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            continue;
+        }
+        let ends = curve.ends(k)?;
+        let start = ends.start - origin;
+        let end = ends.end - origin;
+        let zero = scaled_zero2(&start, &end).min(tolerance);
+        joints.extend([start, end].into_iter().filter_map(|point| {
+            let (distance, parameter) = line_point_distance(Point3::ZERO, axis, point);
+            (distance <= zero && parameter.is_finite()).then_some(parameter)
+        }));
+    }
+    joints.sort_by(f64::total_cmp);
+    Ok(joints)
+}
+
 fn entity(b: BrepId, item: EntityRef) -> Result<SweepEntity> {
     match item {
         EntityRef::Region(i) => Ok(SweepEntity::Region(b, i)),
@@ -634,12 +664,20 @@ impl PrimitiveCreation {
                 PrimitiveFailure::AxisNormalToProfile,
             ));
         }
-        a.set_editing(brep, true)?;
         // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
         // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
         // quarter turn from the profile; the per-curve rule below covers a one-curve
         // profile too. Keep its seam unless a tangent circle needs it at the pole.
         let single_curve = curves.len() == 1;
+        let joints =
+            if curves.iter().flatten().any(
+                |curve| matches!(curve.kind(), CurveKind::Ellipse(arc) if arc.is_circle_class()),
+            ) {
+                axis_joints(a.kernel(brep)?, curves, axis_base, axis, tolerance)?
+            } else {
+                Vec::new()
+            };
+        a.set_editing(brep, true)?;
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -660,7 +698,7 @@ impl PrimitiveCreation {
                 let mut tangent = ends.end - ends.start;
                 tangent /= tangent.length();
                 if tangent.is_perpendicular_to(axis, angle_tol) {
-                    let zero = crate::geom::tol::scaled_zero2(&ends.start, &ends.end);
+                    let zero = scaled_zero2(&ends.start, &ends.end);
                     let param = line_closest_point(axis_base, axis, ends.start);
                     let origin = axis_base + param * axis;
                     if start_dist > end_dist {
@@ -722,16 +760,21 @@ impl PrimitiveCreation {
                     let rev = if let Some(surface) = analytic {
                         Some(surface)
                     } else {
-                        // Not upstream (#17204): a B-spline end within the B-rep's
+                        // Not upstream (#17204): a spline or arc end within the B-rep's
                         // tolerance of the axis is on it for the body, so the surface
                         // of revolution turns the curve with that end's control point
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
                         let moved = match curve.kind() {
-                            CurveKind::BSpline(_) => {
-                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
-                            }
+                            CurveKind::BSpline(_) | CurveKind::Ellipse(_) => ends_on_axis(
+                                a.kernel(brep)?,
+                                curve,
+                                axis_base,
+                                axis,
+                                tolerance,
+                                &joints,
+                            )?,
                             _ => None,
                         };
                         let profile = moved.unwrap_or_else(|| curve.clone());

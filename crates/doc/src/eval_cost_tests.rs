@@ -2763,6 +2763,21 @@ fn saved_pattern_slots_count_toward_the_state_budget() {
     assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
 }
 
+#[test]
+fn a_saved_bodys_text_counts_toward_the_state_budget() {
+    use serde_json::json;
+    let mut doc = Document::new("Long body text");
+    plate_with_holes(&mut doc, 0, 0, 0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(saved.final_state().is_ok());
+    // One body's megabyte of text, held 3,200 times over: each reference clones the text.
+    saved.records["model_bodies"][0]["split_from"] = json!("x".repeat(1 << 20));
+    saved.records["states"][0]["bodies"] = json!(vec![[0, 1]; 3_200]);
+    assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
+}
+
 /// The dirty check and autosave compare the whole document after every edit; a scanned
 /// part's shared triangles must not be read for that. A coordinate that equals nothing (not a
 /// number) shows whether the shared arrays were read: only reading them makes a mesh differ
@@ -14108,6 +14123,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         cut_split: None,
         grown: None,
         tab_slot: None,
+        mating: None,
         pattern_left_out: None,
         pattern_body_layout: None,
         member_ends: None,

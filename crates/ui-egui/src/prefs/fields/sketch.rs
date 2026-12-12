@@ -148,6 +148,10 @@ macro_rules! sketch_preferences {
             /// A sketch's icon in History and the browser takes the colour of its solve state, and its
             /// tooltip names the state (#7245). Off: every sketch has the same icon, as before.
             sketch_state_icons: bool = true, PAGE_SKETCH;
+            /// A sketch's name in the Browser and History follows a mark of its solve state: `(-)`
+            /// while it is under constrained, `(+)` while its constraints conflict. Off (the
+            /// default): names alone.
+            sketch_state_marks: bool = false, PAGE_SKETCH;
             /// Temporary horizontal/vertical guides from hovered centres and edge midpoints.
             sketch_tracking_guides: bool = true, PAGE_SKETCH;
             /// While a drawing tool waits for a point, hovered sketch points (ends, corners, free

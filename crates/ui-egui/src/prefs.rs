@@ -921,11 +921,58 @@ pub enum OriginPlaneNames {
     /// XY, XZ and YZ. Also what a naming this version doesn't know reads as (`lenient`).
     #[default]
     Xyz,
-    /// Top for XY, Front for XZ and Right for YZ (Z up), the engine's aliases for them.
+    /// Top for XY, Front for XZ and Right for YZ (Z up), the engine's aliases for them. Shown as
+    /// the views face the planes ([`Self::facing`]): with Y up, Front is XY and Top is XZ.
     TopFrontRight,
+    /// Top, Front and Right as the standard views face XY, XZ and YZ, in that order, when that
+    /// isn't the Z-up naming (never saved; [`Self::facing`] gives it).
+    #[serde(skip)]
+    Facing([FacingView; 3]),
+}
+
+/// The standard view that looks straight at an origin plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FacingView {
+    Top,
+    Front,
+    Right,
+}
+
+impl FacingView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Top => tr!("ui.top"),
+            Self::Front => tr!("ui.front"),
+            Self::Right => tr!("ui.right"),
+        }
+    }
 }
 
 impl OriginPlaneNames {
+    /// The naming to show with `camera`'s views: Top, Front and Right as its standard views face
+    /// the origin planes (the up axis, or a design's own Front and Top), so with Y up the Front
+    /// view looks at the plane called Front (XY). XY, XZ and YZ stay as they are.
+    pub fn facing(self, camera: &solidcraft_viewport::Camera) -> Self {
+        if self != Self::TopFrontRight {
+            return self;
+        }
+        // The Front view looks along the frame's +Y from its −Y side; Top down its Z. The up axis
+        // and a design's frame both map the frame's axes onto world axes exactly, so each is one
+        // of the six signed world axes and a plane faces the view whose axis is its normal.
+        let front = camera.from_frame(Vec3::new(0.0, -1.0, 0.0));
+        let top = camera.from_frame(Vec3::Z);
+        let view = |normal: Vec3| {
+            if front == normal || front == -normal {
+                FacingView::Front
+            } else if top == normal || top == -normal {
+                FacingView::Top
+            } else {
+                FacingView::Right
+            }
+        };
+        let views = [view(Vec3::Z), view(Vec3::Y), view(Vec3::X)];
+        if views == [FacingView::Top, FacingView::Front, FacingView::Right] { self } else { Self::Facing(views) }
+    }
     pub const ALL: [Self; 2] = [Self::Xyz, Self::TopFrontRight];
     /// The origin planes' ids, in the order the Preferences list them.
     pub const PLANES: [&'static str; 3] = ["XY", "XZ", "YZ"];
@@ -937,6 +984,10 @@ impl OriginPlaneNames {
             (Self::TopFrontRight, "XY") => tr!("ui.top"),
             (Self::TopFrontRight, "XZ") => tr!("ui.front"),
             (Self::TopFrontRight, "YZ") => tr!("ui.right"),
+            (Self::Facing(views), plane) => match Self::PLANES.iter().position(|p| *p == plane).and_then(|i| views.get(i)) {
+                Some(view) => view.label(),
+                None => name,
+            },
             _ => name,
         }
     }
@@ -5049,11 +5100,20 @@ fn prepare_preferences(
     {
         return Err(format!("`graphics_backend` must be one of {}", GRAPHICS_BACKENDS.join(", ")));
     }
-    if let Some(v) = p.get("dimension_colour")
-        && !v.is_null()
-        && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
-    {
-        return Err("`dimension_colour` must be null or three numbers 0…255".into());
+    let colours = [
+        "dimension_colour",
+        "drawing_centre_line_colour",
+        "drawing_dimension_line_colour",
+        "drawing_dimension_text_colour",
+        "drawing_hidden_line_colour",
+    ];
+    for key in colours {
+        if let Some(v) = p.get(key)
+            && !v.is_null()
+            && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
+        {
+            return Err(format!("`{key}` must be null or three numbers 0…255"));
+        }
     }
     let mut new: Prefs = serde_json::from_value(cur).map_err(|e| e.to_string())?;
     if let Some(rows) = asked_places {
@@ -5258,7 +5318,7 @@ fn prepare_preferences(
         return Err("`drawing_sheets_visibility` must be multiple, always, off or legacy".into());
     }
     if !accepted::drawing_calibration(&new) || crate::drawing_sheet_page::SheetColour::parse(&new.drawing_sheet_colour).is_none() {
-        return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, theme, blueprint or prussian_blue".into());
+        return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, white_one_ink, theme, blueprint or prussian_blue".into());
     }
     if !accepted::drawing_panel_width(&new)
         || !["top", "bottom", "under_browser"].contains(&new.drawing_sheet_dock.as_str())
@@ -8456,6 +8516,7 @@ mod tests {
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
             ("suppress_sketch_snap", json!(ModifierCombo::NONE), PAGE_SKETCH),
             ("sketch_state_icons", json!(false), PAGE_SKETCH),
+            ("sketch_state_marks", json!(true), PAGE_SKETCH),
             ("sketch_mirror_auto_line", json!(false), PAGE_SKETCH),
             ("sketch_tracking_guides", json!(false), PAGE_SKETCH),
             ("sketch_tracking_points", json!(false), PAGE_SKETCH),
@@ -17262,5 +17323,24 @@ mod job_picker_label_tests {
         open_at(&mut h.app, PAGE_MOUSE3D);
         h.frames(10);
         assert!(h.widget("Fillet (SKETCH › MODIFY)").is_some(), "key 1's picker shows which Fillet it runs");
+    }
+}
+
+#[cfg(test)]
+mod plane_facing_tests {
+    use super::*;
+
+    #[test]
+    fn top_front_right_follow_the_way_the_views_face_the_planes() {
+        crate::i18n::install();
+        let names = OriginPlaneNames::TopFrontRight;
+        let z_up = solidcraft_viewport::Camera::default();
+        assert_eq!(names.facing(&z_up), names, "Z up: the engine's names");
+        assert_eq!(OriginPlaneNames::PLANES.map(|p| names.facing(&z_up).label(p)), ["Top", "Front", "Right"]);
+        let y_up = solidcraft_viewport::Camera { up: solidcraft_viewport::UpAxis::Y, ..Default::default() };
+        let shown = names.facing(&y_up);
+        assert_eq!(OriginPlaneNames::PLANES.map(|p| shown.label(p)), ["Front", "Top", "Right"], "Y up: Front is XY, Top is XZ");
+        assert_eq!(shown.label("Plane1"), "Plane1", "construction planes keep their own names");
+        assert_eq!(OriginPlaneNames::Xyz.facing(&y_up), OriginPlaneNames::Xyz, "XY, XZ and YZ stay");
     }
 }
