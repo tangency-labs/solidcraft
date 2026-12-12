@@ -1449,6 +1449,13 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[walk(length = |_i: usize, _n: usize| "Edge radius")]
         edge_radii: Vec<Expr>,
+        /// What a round bigger than a face beside its edge does at that face's far edge: keep
+        /// it (`keep_edges`, what a new fillet gets) or roll past it and swallow it
+        /// (`roll_past`). Always written, so every saved design states its own choice; a
+        /// fillet saved before the option has none and reads as `roll_past`
+        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
+        #[serde(default = "FilletOverflow::missing")]
+        overflow: FilletOverflow,
     },
     Chamfer {
         edges: Vec<Position>,
@@ -2117,6 +2124,9 @@ pub enum FeatureKind {
     Split {
         body: BodyName,
         plane: PlaneRef,
+        /// A point in the target body's own frame. The piece at the point keeps the body's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_name_at: Option<Position>,
         // The tool face is picked (and named), so the split follows it (#11674).
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2367,6 +2377,9 @@ pub enum FeatureKind {
         slot: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         face: Option<crate::end_plate::FacePlate>,
+        /// Holes through the member face each end plate bolts to; never set with `face`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mating: Option<crate::end_plate::Mating>,
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
@@ -2588,6 +2601,15 @@ pub enum FeatureKind {
         /// Normals the same way instead of facing each other.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        /// With `flip`, a side that faces no way against a plane or a frame only moves, as before
+        /// #21331, instead of turning half round to face along it. Set on designs saved before then.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip_moves_only: bool,
+        /// Two round sides, one a side face (a pin's or a hole's wall): the bodies come onto the
+        /// target's axis and keep their place along it, turning the least way (`flip` turns them
+        /// over). Aligns saved before have none: the picked rims meet.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        coaxial: bool,
         /// A plane the bodies move with (an origin or construction plane): its origin and normal
         /// are the `from` point and normal, worked out again whenever the plane moves.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4264,6 +4286,43 @@ pub enum FilletTurn {
     Auto,
 }
 
+/// What a lone constant round bigger than a face beside its edge does at that face's far edge
+/// (#30466): keep it, or roll past it on the face continued and swallow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilletOverflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes through
+    /// the edge, so the edge and the face beyond it stay where they are. What a new fillet gets.
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed where it meets the
+    /// face beyond, swallowing the edge: how fillets were built before the option.
+    RollPast,
+}
+
+impl FilletOverflow {
+    /// What a new fillet gets.
+    pub const NEW: FilletOverflow = FilletOverflow::KeepEdges;
+
+    /// What a fillet saved without the field reads as: roll past, so designs saved before the
+    /// option rebuild as they were. Every save writes the field from 2026-12-10 on.
+    /// TODO(2027-01-10): a missing field becomes `KeepEdges` and this legacy default goes
+    /// (tangency-labs/solidcraft#30576).
+    pub const MISSING: FilletOverflow = FilletOverflow::RollPast;
+
+    /// [`Self::MISSING`], for serde.
+    pub fn missing() -> Self {
+        Self::MISSING
+    }
+
+    /// The kernel's overflow.
+    pub fn kernel(self) -> solidcraft_kernel::FilletOverflow {
+        match self {
+            FilletOverflow::KeepEdges => solidcraft_kernel::FilletOverflow::KeepEdges,
+            FilletOverflow::RollPast => solidcraft_kernel::FilletOverflow::RollPast,
+        }
+    }
+}
+
 /// Why per-edge radii are refused with a fillet's other options: the kernel rounds each picked
 /// edge at its own constant radius, exactly, rolling and mitred at the corners, and the radii
 /// follow the picks one for one.
@@ -4366,7 +4425,7 @@ pub enum FilletStyle {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
     },
-    /// G2 quintic blend of planar faces along a straight edge. `radius` sets the
+    /// G2 blend of planar faces along a straight edge. `radius` sets the
     /// equivalent circular setback, not a constant curvature radius.
     Curvature,
     /// `radius` at the end of each edge nearest `start`, `radius2` at the other; `mid` radii at
@@ -8100,8 +8159,8 @@ impl Document {
     pub fn material_name(&self, name: &str) -> Option<String> {
         MATERIALS
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
-            .map(|(n, _)| n.to_string())
+            .find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))
+            .map(|(n, ..)| n.to_string())
             .or_else(|| self.user_material(name).map(|m| m.name.clone()))
     }
 
@@ -8125,7 +8184,7 @@ impl Document {
 
     /// Every physical material's name: the built-in library, then the design's own.
     pub fn material_names(&self) -> Vec<String> {
-        MATERIALS.iter().map(|(n, _)| n.to_string()).chain(self.user_materials.iter().map(|m| m.name.clone())).collect()
+        MATERIALS.iter().map(|(n, ..)| n.to_string()).chain(self.user_materials.iter().map(|m| m.name.clone())).collect()
     }
 
     /// The component a body belongs to: where it was moved, else its feature's.
@@ -9731,7 +9790,7 @@ impl<'a> BodyCreators<'a> {
 /// The built-in material library: (name, density), and each material's colour.
 #[path = "../embedded/assets/materials/library.rs"]
 mod materials;
-pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS, material_color};
+pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS};
 
 /// A physical material defined in a design (`material.create`): its name, its density and,
 /// optionally, the look it gives bodies without an appearance of their own.
@@ -9760,7 +9819,7 @@ pub fn valid_density(d: f64) -> bool {
 
 /// Density of a built-in physical material (g/cm³).
 pub fn material_density(name: &str) -> Option<f64> {
-    MATERIALS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, d)| *d)
+    MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim())).map(|(_, d, _)| *d)
 }
 
 /// How a textual reference matches a feature name: ASCII case does not matter.

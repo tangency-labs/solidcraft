@@ -19,7 +19,7 @@ apps/solidcraft-cli/src/oracle.rs:our_mesh triangles=1
 apps/solidcraft-cli/src/recipe.rs:helix_path atan2=2,hypot=1
 apps/solidcraft/src/winit_pointers.rs:WinitPointers::note normalized=1
 crates/cadmpeg/src/export_textures.rs:coordinates components=5
-crates/cadmpeg/src/usd_meshes.rs:Reader::body_meshes triangles=2
+crates/cadmpeg/src/usd_meshes.rs:Reader::mesh triangles=2
 crates/design-preview/src/model.rs:Mesh::corners triangles=1
 crates/design-preview/src/model.rs:Mesh::decode triangles=1
 crates/design-preview/src/model.rs:decode triangles=1
@@ -273,7 +273,6 @@ crates/doc/src/joints_face.rs:end_by_pick dot=3
 crates/doc/src/joints_face.rs:face_name_at dot=3,triangles=1
 crates/doc/src/joints_face.rs:nearer_end components=2,dot=1
 crates/doc/src/joints_face.rs:rim_neighbour dot=1,triangles=2
-crates/doc/src/joints_face.rs:round_end_at dot=1
 crates/doc/src/joints_face.rs:x_axis dot=1
 crates/doc/src/joints_handles.rs:axis_of atan2=1,components=5,cross=1,dot=2,normalized=2
 crates/doc/src/joints_handles.rs:motion_axes cross=1,dot=1
@@ -573,7 +572,7 @@ crates/engine/src/cmd/compare.rs:enclosed_volume cross=1,dot=1,triangles=1
 crates/engine/src/cmd/compare.rs:overlap components=2
 crates/engine/src/cmd/component.rs:absolute_target normalized=1
 crates/engine/src/cmd/component.rs:move_occurrence normalized=1
-crates/engine/src/cmd/component_align.rs:align atan2=1,cross=1,dot=2,normalized=1
+crates/engine/src/cmd/component_align.rs:align dot=1
 crates/engine/src/cmd/component_clone.rs:build_to triangles=2
 crates/engine/src/cmd/component_clone.rs:mesh_distance components=1,cross=2,dot=6,triangles=1
 crates/engine/src/cmd/component_link.rs:placement_transform normalized=1
@@ -607,6 +606,7 @@ crates/engine/src/cmd/face.rs:face_groups dot=1
 crates/engine/src/cmd/face.rs:face_is_planar cross=1,dot=1,normalized=1,triangles=1
 crates/engine/src/cmd/face.rs:face_normal_in cross=1,normalized=1,triangles=1
 crates/engine/src/cmd/face.rs:face_normal_world cross=1,normalized=1,triangles=1
+crates/engine/src/cmd/face.rs:mesh_facet cross=1,normalized=1,triangles=1
 crates/engine/src/cmd/face.rs:point_triangle_dist cross=2,dot=2,normalized=1
 crates/engine/src/cmd/face.rs:sketch_of_face cross=4,dot=1,normalized=2,triangles=1
 crates/engine/src/cmd/face.rs:sketch_of_faces cross=2,dot=1,triangles=1
@@ -621,7 +621,6 @@ crates/engine/src/cmd/features.rs:leaving normalized=2
 crates/engine/src/cmd/features.rs:move_bodies normalized=1
 crates/engine/src/cmd/features_more.rs:align dot=1,normalized=2
 crates/engine/src/cmd/features_more.rs:emboss cross=2,dot=3,normalized=1,triangles=1
-crates/engine/src/cmd/features_more.rs:snap_point dot=1
 crates/engine/src/cmd/file.rs:mesh_data triangles=2
 crates/engine/src/cmd/file.rs:saved_preview triangles=2
 crates/engine/src/cmd/file_import.rs:move_to_origin components=2
@@ -766,7 +765,7 @@ crates/engine/src/cmd/sketch_modify.rs:twin_sides dot=1,normalized=1
 crates/engine/src/cmd/sketch_pattern.rs:line_direction normalized=1
 crates/engine/src/cmd/sketch_support.rs:endless dot=1,normalized=1
 crates/engine/src/cmd/sketch_support.rs:hits_for components=3,cross=2,dot=1,normalized=2
-crates/engine/src/cmd/view_dxf_arcs.rs:fit atan2=1,components=2
+crates/engine/src/cmd/view_dxf_arcs.rs:circle atan2=1,components=2
 crates/engine/src/cmd/view_navigation.rs:navigate atan2=2,normalized=1
 crates/engine/src/cmd/view_navigation.rs:normal_to dot=1
 crates/engine/src/cmd/view_pick.rs:kept_material_from dot=2,normalized=1
@@ -2257,7 +2256,7 @@ crates/ui-egui/src/canvas.rs:stored_plane cross=1,normalized=1
 crates/ui-egui/src/canvas.rs:taper_handle atan2=1
 crates/ui-egui/src/canvas.rs:to_segment distance=1,dot=1
 crates/ui-egui/src/configurations_ui.rs:column_menu triangles=1
-crates/ui-egui/src/context_menu.rs:tangent_chain tangent_chain=1
+crates/ui-egui/src/context_menu_selection.rs:tangent_chain tangent_chain=1
 crates/ui-egui/src/control_click.rs:ControlClick::remap distance=1
 crates/ui-egui/src/dialogs.rs:Dialog::extrude_target dot=1
 crates/ui-egui/src/dialogs.rs:FaceSnap::new dot=1,triangles=2

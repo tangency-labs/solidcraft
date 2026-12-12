@@ -22,7 +22,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .key("Ctrl+B")
         .contract(&PRINT_FACE_CONTRACT)
         .output(crate::schema::output_schema_for::<PrintFaceResult>)
-        .params("body: its name; point?: [x, y, z] on a flat face of it, in mm (omit to clear) → {body, face?}: marks the face a slicer export (file.send_to_slicer, file.save_mesh with slicer, file.open_in_easyprint), or an STL or 3MF export with lay_on_print_faces (file.export, file.export_stl, file.export_3mf, file.save_mesh), lays the body on: turned so the face points down at Z = 0, the centre of mass over the origin. One per body, replacing the last; flat faces of solid bodies only. A print face that is gone or no longer flat is reported in the export's warnings, and the body exported as it lies"),
+        .params("body: its name; point?: [x, y, z] on a flat face of it, in mm (omit to clear) → {body, face?, saved_with_design}: marks the face a slicer export (file.send_to_slicer, file.save_mesh with slicer, file.open_in_easyprint), or an STL or 3MF export with lay_on_print_faces (file.export, file.export_stl, file.export_3mf, file.save_mesh), lays the body on: turned so the face points down at Z = 0, the centre of mass over the origin. One per body, replacing the last; flat faces of solid bodies only. A print face that is gone or no longer flat is reported in the export's warnings, and the body exported as it lies. saved_with_design is false when saves leave the face out (print faces not kept, as in the app by default)"),
     CommandSpec::new("body.print_faces", "Check Print Faces", crate::checked!("body.print_faces", print_faces))
         .icon("print_face")
         .noundo()
@@ -87,8 +87,20 @@ fn print_face(s: &mut Session, p: &Value) -> Result<Value> {
             Some(face)
         }
     };
-    let reply = PrintFaceResult { body: name.to_string(), face, param_warnings: Vec::new() };
+    let saved_with_design = face.is_none() || s.keep_print_faces;
+    let reply = PrintFaceResult { body: name.to_string(), face, saved_with_design, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The bodies the design shows whose print faces it holds, by the names it shows them under
+/// (#30189): a body of a component placed twice once per placement. A print face kept for a body
+/// that is gone (removed by a later feature) names nothing.
+pub(super) fn bodies_with_print_faces(s: &Session) -> Vec<String> {
+    if s.doc.print_faces.is_empty() {
+        return Vec::new();
+    }
+    let Ok(world) = s.world_state() else { return Vec::new() };
+    world.bodies.iter().filter(|b| s.doc.print_faces.contains_key(b.definition_name())).map(|b| b.name.clone()).collect()
 }
 
 /// Which bodies were laid on their print face, and a warning for each that has one but was
@@ -470,9 +482,15 @@ mod tests {
     fn without_keep_print_faces_a_save_leaves_them_out_and_the_session_keeps_them() {
         let mut s = block();
         s.keep_print_faces = false;
-        run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
         let path = temp_file("save");
-        run(&mut s, "file.save", json!({"path": path}));
+        // A design without a print face saves with nothing to say about them.
+        let plain = run(&mut s, "file.save", json!({"path": path}));
+        assert_eq!(plain["print_faces_left_out"], json!([]), "{plain}");
+        let set = run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        assert_eq!(set["saved_with_design"], json!(false), "saves leave it out: {set}");
+        let saved = run(&mut s, "file.save", json!({"path": path}));
+        // The reply says which print faces the file left out (#30189).
+        assert_eq!(saved["print_faces_left_out"], json!(["Block"]), "{saved}");
         // The design on screen still has it, and is not left with unsaved changes.
         assert!(s.doc.print_faces.contains_key("Block"));
         assert!(!s.is_dirty());
@@ -483,6 +501,13 @@ mod tests {
         assert_eq!(opened.doc.params, s.doc.params);
         // With keep_print_faces on (the engine's default), the file keeps it, as before.
         s.keep_print_faces = true;
+        let kept = run(&mut s, "file.save", json!({"path": path}));
+        assert_eq!(kept["print_faces_left_out"], json!([]), "{kept}");
+        let set = run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        assert_eq!(set["saved_with_design"], json!(true), "{set}");
+        let cleared = run(&mut s, "body.print_face", json!({"body": "Block"}));
+        assert_eq!(cleared["saved_with_design"], json!(true), "{cleared}");
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
         run(&mut s, "file.save", json!({"path": path}));
         let mut opened = Session::default();
         run(&mut opened, "doc.open", json!({"path": path}));
@@ -498,8 +523,10 @@ mod tests {
         let path = temp_file("older");
         run(&mut s, "file.save", json!({"path": path}));
         let mut opened = Session { keep_print_faces: false, ..Session::default() };
-        run(&mut opened, "doc.open", json!({"path": path}));
+        let reply = run(&mut opened, "doc.open", json!({"path": path}));
         assert!(opened.doc.print_faces.is_empty(), "the stored print face is dropped as the design opens");
+        // The reply says which print faces were left out (#30189).
+        assert_eq!(reply["print_faces_left_out"], json!(["Block"]), "{reply}");
         assert!(!opened.is_dirty(), "dropping it is not an unsaved change");
         assert!(opened.undo.is_empty(), "nor a step to undo");
         // Everything else the file holds is there.
@@ -511,8 +538,45 @@ mod tests {
         assert!(!opened.keep_print_faces);
         // Kept, the design opens with its print face.
         let mut kept = Session::default();
-        run(&mut kept, "doc.open", json!({"path": path}));
+        let reply = run(&mut kept, "doc.open", json!({"path": path}));
         assert_eq!(kept.doc.print_faces, s.doc.print_faces);
+        assert_eq!(reply["print_faces_left_out"], json!([]), "{reply}");
+    }
+
+    /// The left-out lists name only bodies the design shows, by the names it shows them under
+    /// (#30189): a removed body's print face is not named, on a save or an open.
+    #[test]
+    fn the_left_out_lists_name_only_bodies_the_design_shows() {
+        let mut s = block();
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "Other"}));
+        run(&mut s, "solid.remove", json!({"bodies": ["Block"]}));
+        assert!(s.doc.print_faces.contains_key("Block"), "the removed body's print face stays in the design");
+        // Kept, the file holds it; not kept, the save and the open name nothing.
+        let path = temp_file("removed");
+        run(&mut s, "file.save", json!({"path": path}));
+        s.keep_print_faces = false;
+        let saved = run(&mut s, "file.save", json!({"path": path, "overwrite": true}));
+        assert_eq!(saved["print_faces_left_out"], json!([]), "{saved}");
+        let mut opened = Session { keep_print_faces: false, ..Session::default() };
+        let reply = run(&mut opened, "doc.open", json!({"path": path}));
+        assert_eq!(reply["print_faces_left_out"], json!([]), "{reply}");
+    }
+
+    /// A component placed twice: each placement of its body is named as the design shows it.
+    #[test]
+    fn the_left_out_list_names_each_placement_of_a_body() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [50, 0, 0]}));
+        run(&mut s, "body.print_face", json!({"body": "Block", "point": [10, 5, 5]}));
+        let shown: Vec<String> = s.world_state().map(|w| w.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        s.keep_print_faces = false;
+        let saved = run(&mut s, "file.save", json!({"path": temp_file("placed")}));
+        assert_eq!(saved["print_faces_left_out"], json!(shown), "{saved}");
     }
 
     /// `name` in a fresh folder of the system's temporary folder, for `case`.
