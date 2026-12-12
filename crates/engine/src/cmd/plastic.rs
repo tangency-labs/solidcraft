@@ -147,6 +147,7 @@ fn manage_rules(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    rule.units = super::sheet::typed_rule_units(s, p, rule.fields(), &rule.units);
     let (vals, _) = s.doc.param_values();
     s.doc.plastic_values(&vals, &rule).map_err(|e| bad(cmd, e.to_string()))?;
     let changed = s.doc.plastic_rule(&name).as_ref() != Some(&rule);

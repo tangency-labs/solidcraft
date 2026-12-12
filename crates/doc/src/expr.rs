@@ -916,6 +916,16 @@ pub fn is_literal(s: &str) -> bool {
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
 /// a formula (#4681), so `=20` is the same bare number.
+/// Whether `e` reads a bare number as a length (`w - 0.15`, not `0.5 * Thickness`): its value
+/// changes with the unit such numbers are read in. One that doesn't evaluate (an empty one) reads none.
+pub fn reads_bare_length(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    if is_literal(e) {
+        return false;
+    }
+    let at = |len: f64| eval_with_defaults(e, lookup, Defaults { len, ..Defaults::default() }).map(|v| v.v);
+    matches!((at(1.0), at(2.0)), (Ok(a), Ok(b)) if a != b)
+}
+
 pub fn is_bare_number(s: &str) -> bool {
     // One number token, as the lexer reads it, so a decimal comma (`2,5`) and a mixed number
     // (`2 1/8`) count like `2.5` and `2.125`.

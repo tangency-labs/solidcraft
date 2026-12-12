@@ -649,6 +649,62 @@ fn a_rule_reads_a_bare_number_beside_a_parameter_in_the_designs_unit() {
     assert!((explicit - thickness).abs() < 1e-9 && (explicit_radius - bend_radius).abs() < 1e-9, "{explicit} {explicit_radius}");
 }
 
+/// An inch design with a parameter `w` of 0.2 in and the active rule's thickness `w - 0.15`:
+/// typed in this build, a 0.05 in (1.27 mm) sheet.
+fn inch_rule(s: &mut Session) {
+    run(s, "document.units", json!({"units": "in"}));
+    run(s, "parameters.add", json!({"name": "w", "expression": "0.2 in"}));
+    run(s, "sheet.manage_rules", json!({"name": "R", "thickness": "w - 0.15", "active": true}));
+}
+
+/// A rule saved before rules kept the unit they were typed in read `w - 0.15` as 0.15 mm less
+/// than `w`, whatever the design's unit: an inch design saved then keeps its 4.93 mm sheet when
+/// it opens, instead of turning into a 1.27 mm one.
+#[test]
+fn an_inch_design_saved_before_rules_kept_their_unit_keeps_its_sheet_thickness() {
+    let mut s = Session::default();
+    inch_rule(&mut s);
+    base(&mut s, 100.0, 60.0);
+    assert!(rel(volume(&mut s), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut s));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let rules = saved["sheet"]["rules"].as_array_mut().unwrap();
+    assert_eq!(rules.len(), 1);
+    for rule in rules {
+        rule.as_object_mut().unwrap().remove("units");
+    }
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(rel(volume(&mut old), 100.0 * 60.0 * (5.08 - 0.15)) < 1e-9, "{}", volume(&mut old));
+}
+
+/// Switching an inch design to millimetres keeps what its rule makes: `w - 0.15` stays a
+/// 0.05 in (1.27 mm) sheet, and the rule's text is not changed.
+#[test]
+fn a_units_switch_keeps_what_a_sheet_rule_makes() {
+    let mut s = Session::default();
+    inch_rule(&mut s);
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert!(rel(volume(&mut s), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut s));
+    assert_eq!(s.doc.sheet_rule(Some("R")).thickness, "w - 0.15");
+}
+
+/// A sheet metal part pasted from an inch design into a millimetre one keeps its thickness: its
+/// rule comes along reading `w - 0.15` in inches, as where it was typed.
+#[test]
+fn a_sheet_part_pasted_into_a_design_in_other_units_keeps_its_thickness() {
+    let mut source = Session::default();
+    inch_rule(&mut source);
+    let made = run(&mut source, "component.create", json!({"name": "Part"}));
+    let (part, occurrence) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    run(&mut source, "component.activate", json!({"component": part}));
+    base(&mut source, 100.0, 60.0);
+    assert!(rel(volume(&mut source), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut source));
+    let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
+    let mut s = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Default::default() };
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert!(rel(volume(&mut s), 100.0 * 60.0 * 1.27) < 1e-9, "{}", volume(&mut s));
+}
+
 /// A refused rule names the value at fault and its range (#9625): a thickness too large is not
 /// "not positive", and a negative bend radius is not blamed on the K-factor (or the other way).
 #[test]
