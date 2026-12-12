@@ -315,6 +315,8 @@ pub struct Panel<'a> {
     pub ok: &'a str,
     pub cancel: &'a str,
     pub reset_scroll: bool,
+    /// The body keeps its own bar at the top, so content isn't faded out there.
+    pub pinned_top: bool,
     pub joined: Option<super::DockEdges>,
     pub grow_key: Option<egui::Id>,
 }
@@ -753,6 +755,7 @@ impl<'a> Panel<'a> {
             ok: "OK",
             cancel: "Cancel",
             reset_scroll: false,
+            pinned_top: false,
             joined: None,
             grow_key: None,
         }
@@ -762,6 +765,12 @@ impl<'a> Panel<'a> {
     /// in Compact, only its other corners round.
     pub fn joined(mut self, edges: super::DockEdges) -> Self {
         self.joined = Some(edges);
+        self
+    }
+
+    /// For a body that draws its own bar at the top: no fade over it while scrolled.
+    pub fn pinned_top(mut self) -> Self {
+        self.pinned_top = true;
         self
     }
 
@@ -1099,7 +1108,7 @@ impl<'a> Panel<'a> {
                     let (view, offset) = (scroll.inner_rect, scroll.state.clamped_offset().y);
                     let band = t.space_24.min(view.height() / 2.0);
                     let edges = [
-                        (offset > 0.5, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
+                        (offset > 0.5 && !self.pinned_top, view.top(), view.top() + band, self.frame.fill, egui::Color32::TRANSPARENT),
                         (
                             offset + view.height() < scroll.content_size.y - 0.5,
                             view.bottom() - band,

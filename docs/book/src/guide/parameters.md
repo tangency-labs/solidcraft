@@ -55,6 +55,7 @@ The **Filter** box lists the parameters whose name, expression, comment or group
 you type, in any case. It also finds a name by the starts of its words, in order: `toodia`,
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
+The bar with the filter, import and export stays at the top while the list scrolls under it.
 
 Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
 for its Unit and Comment columns, both fields sit below the new row.

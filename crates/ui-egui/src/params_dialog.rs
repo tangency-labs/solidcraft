@@ -548,6 +548,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Panel::feature_frame(ctx, app.ui.layout, side),
     )
     .wide()
+    .pinned_top()
     // A reset asked for while drawing (a view switch, a parameter chosen in a Used by list) is
     // kept for the next frame's panel; this frame's is used up here.
     .reset_scroll(std::mem::take(&mut d.reset_scroll));
@@ -1136,7 +1137,7 @@ fn band_at(
     let open = d.bands.entry(salt.to_owned()).or_insert(!salt.starts_with("model:") || !d.filter.is_empty());
     let response = table.group(ui, salt, &format!("{}{label}", INDENT.repeat(depth)), rows.len(), open);
     if salt.starts_with("model:") && d.redesign.reveal_group && d.redesign.selected_group.as_deref() == salt.strip_prefix("model:") {
-        table.reveal_row(response.rect);
+        table.reveal_row(redesign::clear_of_bar(ui, response.rect));
         d.redesign.reveal_group = false;
     }
     let section = match salt {
@@ -1758,7 +1759,7 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
         }
     }
     if reveal {
-        table.reveal_row(draft_rect);
+        table.reveal_row(redesign::clear_of_bar(ui, draft_rect));
     }
     let unit = UNITS.get(d.new_unit).copied().unwrap_or("mm");
     let blank = d.new_expr.trim().is_empty();
@@ -2367,6 +2368,33 @@ mod tests {
         assert!(reset.bottom() < footer.top());
         h.step(&json!({"click":{"handle":"params:key:reset"}})).unwrap();
         assert!(h.app.params.as_ref().unwrap().error.is_none());
+    }
+
+    /// #28574: the filter and export bar stays put while the rows scroll under it.
+    #[test]
+    fn params_filter_bar_stays_at_the_top_while_the_rows_scroll() {
+        let mut h = redesign_model();
+        h.ctx.data_mut(|d| d.insert_persisted(egui::Id::unique("sc_params_height"), 240.0_f32));
+        for index in 0..30 {
+            h.app.run("parameters.add", json!({"name":format!("size_{index}"),"expression":"5 mm"})).unwrap();
+        }
+        h.frames(6);
+        let bar = |name| crate::scenario::rect_of(name).unwrap();
+        let (filter, export) = (bar("dialog:Filter"), bar("params:export_csv"));
+        let viewport = bar("dialog:body:viewport");
+        h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":-100_000}));
+        h.frames(40);
+        assert!(crate::scenario::count_of("dialog:body:scroll_y").unwrap() > f64::from(filter.height()) * 2.0);
+        let viewport = bar("dialog:body:viewport");
+        for (before, now) in [(filter, bar("dialog:Filter")), (export, bar("params:export_csv"))] {
+            assert!(viewport.contains_rect(now), "{viewport:?} {now:?}");
+            assert!(now.top() <= before.top(), "{before:?} {now:?}");
+        }
+        // It still takes the keyboard there.
+        h.step(&json!({"click":{"handle":"dialog:Filter"}})).unwrap();
+        h.call("ui.text", json!({"text":"size_29"}));
+        h.frames(6);
+        assert_eq!(h.app.params.as_ref().unwrap().filter, "size_29");
     }
 
     #[test]
