@@ -1,0 +1,1 @@
+blend: distinguish real arc junction corners from tangent continuation ends
