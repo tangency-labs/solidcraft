@@ -160,17 +160,17 @@ pub(super) struct GpuCull {
     bind: wgpu::BindGroup,
     /// The scene, arguments, placements and picks buffers, to bind again with another depth
     /// pyramid.
-    buffers: [wgpu::Buffer; 4],
+    buffers: [crate::GpuBuf; 4],
     /// Bound in place of a depth pyramid, a palette and a motion table while there are none.
     placeholder: Placeholders,
     /// The pyramid bound ([`super::hiz::Hiz::generation`]; 0: the placeholder).
     bound_hiz: u64,
     /// The palette and the motion table bound (`None`: the placeholders). Bound again only in a
     /// frame that moves bodies, the only one that reads them.
-    bound_palette: Option<wgpu::Texture>,
+    bound_palette: Option<crate::GpuTex>,
     bound_motions: Option<wgpu::TextureView>,
-    view: wgpu::Buffer,
-    args: wgpu::Buffer,
+    view: crate::GpuBuf,
+    args: crate::GpuBuf,
     /// The arguments as each frame starts: every count the GPU makes at 0. The see-through
     /// entries' counts and starts are filled in on the CPU.
     args_reset: Vec<u8>,
@@ -187,7 +187,7 @@ pub(super) struct GpuCull {
     culled_for: Option<([[f32; 4]; 4], [f32; 2], bool, Option<u32>, u64, u32)>,
     /// The device's workgroups per dispatch dimension.
     max_groups: u32,
-    readback: wgpu::Buffer,
+    readback: crate::GpuBuf,
     state: Arc<AtomicU8>,
     /// The last cull's statistics are not copied yet: the readback was busy.
     copy_pending: bool,
@@ -196,6 +196,7 @@ pub(super) struct GpuCull {
 /// One-texel textures bound where the cull has no depth pyramid, palette or motion table.
 #[derive(Clone)]
 struct Placeholders {
+    _textures: [crate::GpuTex; 3],
     hiz: wgpu::TextureView,
     palette: wgpu::TextureView,
     motions: wgpu::TextureView,
@@ -204,24 +205,23 @@ struct Placeholders {
 impl Placeholders {
     fn new(device: &wgpu::Device) -> Placeholders {
         let one = |label, format| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            let texture = crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }));
+            let view = texture.create_view(&Default::default());
+            (texture, view)
         };
-        Placeholders {
-            hiz: one("sc_cull_no_hiz", wgpu::TextureFormat::R32Float),
-            palette: one("sc_cull_no_palette", wgpu::TextureFormat::Rg32Uint),
-            motions: one("sc_cull_no_motions", wgpu::TextureFormat::Rgba32Float),
-        }
+        let (hiz_tex, hiz) = one("sc_cull_no_hiz", wgpu::TextureFormat::R32Float);
+        let (palette_tex, palette) = one("sc_cull_no_palette", wgpu::TextureFormat::Rg32Uint);
+        let (motions_tex, motions) = one("sc_cull_no_motions", wgpu::TextureFormat::Rgba32Float);
+        Placeholders { _textures: [hiz_tex, palette_tex, motions_tex], hiz, palette, motions }
     }
 }
 
@@ -340,30 +340,30 @@ impl GpuCull {
             &args_reset,
             storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
         )?;
-        let out = device.create_buffer(&wgpu::BufferDescriptor {
+        let out = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_placements"),
             size: half * 2,
             usage: storage | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
-        });
-        let picks = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let picks = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_picks"),
             size: n as u64 * 16,
             usage: storage,
             mapped_at_creation: false,
-        });
-        let view = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let view = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_view"),
             size: VIEW_SIZE as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        }));
+        let readback = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_cull_readback"),
             size: args_reset.len() as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         let placeholder = Placeholders::new(device);
         let buffers = [scene_buffer.clone(), args_buffer.clone(), out.clone(), picks.clone()];
         let bind = Self::bind_with(device, &kernel, &view, &buffers, [&placeholder.hiz, &placeholder.palette, &placeholder.motions]);
@@ -408,7 +408,7 @@ impl GpuCull {
         device: &wgpu::Device,
         kernel: &Kernel,
         view: &wgpu::Buffer,
-        b: &[wgpu::Buffer; 4],
+        b: &[crate::GpuBuf; 4],
         textures: [&wgpu::TextureView; 3],
     ) -> wgpu::BindGroup {
         let [hiz, palette, motions] = textures;
@@ -470,7 +470,7 @@ impl GpuCull {
         edges: Option<&mut edges::Edges>,
         hover: Option<u32>,
         table: &super::MotionTable,
-        palette: Option<&wgpu::Texture>,
+        palette: Option<&crate::GpuTex>,
         edge_px: f32,
     ) {
         self.collect(indirect, edges);
@@ -598,7 +598,7 @@ impl GpuCull {
     }
 
     /// The buffer the triangles are drawn from (the one this cull fills).
-    fn out_buffer(&self, indirect: &indirect::Indirect) -> Option<wgpu::Buffer> {
+    fn out_buffer(&self, indirect: &indirect::Indirect) -> Option<crate::GpuBuf> {
         indirect.instances()
     }
 

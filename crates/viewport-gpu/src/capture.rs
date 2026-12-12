@@ -315,7 +315,7 @@ impl Capturer {
         let device = &gpu.device;
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let texture = |label: &str, format: wgpu::TextureFormat, samples: u32, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
+            crate::GpuTex::new(device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size,
                 mip_level_count: 1,
@@ -324,7 +324,7 @@ impl Capturer {
                 format,
                 usage,
                 view_formats: &[],
-            })
+            }))
         };
         let resolved = texture("sc_capture", FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let multisampled = (self.samples > 1).then(|| texture("sc_capture_ms", FORMAT, self.samples, wgpu::TextureUsages::RENDER_ATTACHMENT));
@@ -332,14 +332,15 @@ impl Capturer {
         let (resolved_view, depth_view) = (resolved.create_view(&Default::default()), depth.create_view(&Default::default()));
         let multisampled_view = multisampled.as_ref().map(|t| t.create_view(&Default::default()));
         let (background, background_count) = background_vertices(device, top, middle, bottom)?;
+        let background = crate::GpuBuf::new(background);
         let row = width * 4;
         let padded = row.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let read = device.create_buffer(&wgpu::BufferDescriptor {
+        let read = crate::GpuBuf::new(device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("sc_capture_read"),
             size: u64::from(padded) * u64::from(height),
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
+        }));
         Ok(SequenceTargets {
             resolved,
             resolved_view,
@@ -512,15 +513,15 @@ impl std::ops::Deref for CapturerRef {
 }
 
 struct SequenceTargets {
-    resolved: wgpu::Texture,
+    resolved: crate::GpuTex,
     resolved_view: wgpu::TextureView,
-    multisampled: Option<wgpu::Texture>,
+    multisampled: Option<crate::GpuTex>,
     multisampled_view: Option<wgpu::TextureView>,
-    depth: wgpu::Texture,
+    depth: crate::GpuTex,
     depth_view: wgpu::TextureView,
-    background: wgpu::Buffer,
+    background: crate::GpuBuf,
     background_count: u32,
-    read: wgpu::Buffer,
+    read: crate::GpuBuf,
     row: u32,
     padded: u32,
     size: wgpu::Extent3d,
