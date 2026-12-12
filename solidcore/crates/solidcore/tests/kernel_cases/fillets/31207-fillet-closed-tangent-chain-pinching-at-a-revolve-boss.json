@@ -78,17 +78,13 @@
   "case": "31207-fillet-closed-tangent-chain-pinching-at-a-revolve-boss",
   "expected": {
     "body_count": 1,
-    "method": "The seam is concave (the boss's torus reaches x = 6.5, outside the x = 5 face whose outward normal is +x), so the round adds material. V0 = 16866.7065 mm3 is the operand's volume. Along each chain edge, at 2000 points per edge, the dihedral alpha between the faces' outward normals (measured on the record's exact torus, plane and cylinder, the torus by point inversion) gives the round's section r^2 (cot(alpha/2) - (pi - alpha)/2), r = 0.5; its integral over the 31.445 mm seam is 0.26329 mm3 (alpha >= 122.5 deg, 180 deg at the pinch). The section reaches D = r cot(alpha/2) <= 0.277 from the edge; the seam's curvature kappa <= 0.216 changes the swept volume by at most kappa D per unit (Pappus), and the faces' curvature within the section (torus tube 2, cylinder 5) changes the section by at most D^3/12 (1/2 + 1/rho). Both bounds give an added volume in [0.22817, 0.29842], so V in [16866.92, 16867.01] mm3 (rounded outwards). A single edge rounded (0.03 mm3) or the chain without its long edge (0.17 mm3 less) falls outside.",
+    "method": "The seam is concave (the boss's torus reaches x = 6.5, outside the x = 5 face whose outward normal is +x), so the round adds material, and at the pinch the faces are tangent, so its section r^2 (cot(alpha/2) - (pi - alpha)/2) goes to 0 there and the round closes to a point. 20 of the operand's 60 faces are rational splines, so neither the operand's volume nor the round's has a closed form, and the case asks no volume. blend_dropping rounds every picked edge or refuses, so one closed valid solid, written and read back valid, is the five edges rounded through the pinch, where the corner was refused. body_count 1",
     "outcome": "solid",
-    "source": "analytic",
+    "source": "invariants",
     "sources": [
       "tangency-labs/solidcraft#31207"
     ],
     "valid_after_reimport": true,
-    "volume_mm3": [
-      16866.92,
-      16867.01
-    ],
     "what": "#31207: an R0.5 round with tangent chain on along the seam where a revolved boss (its side a torus, tube radius 2) is joined onto a body whose side is the plane x = 5 running tangentially into a half cylinder R5 about the y axis at z = 25. The chain is closed: torus | cylinder, torus | plane, the long torus | plane edge, torus | plane, torus | cylinder. At the top of the boss, (2.9396, 0, 29.0446), the two torus | cylinder edges meet at a vertex of five edges, the torus's seam and two smooth cylinder | cylinder edges being the other three. The faces are tangent there, so the round closes to a point (a pinch). It was refused as a corner of a kind no blend builds."
   },
   "expressible": true,
