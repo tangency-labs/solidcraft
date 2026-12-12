@@ -140,6 +140,9 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
 #[test]
 fn visible_resource_fields_confirm_exact_integers_and_refuse_invalid_ok() {
     let mut h = Harness::new();
+    // An empty plugins folder: plugins installed on this computer would lengthen the page and push
+    // the limits below the visible part.
+    h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
     h.call("ui.resize", json!({"width":1100,"height":1500}));
     h.call("ui.prefs", json!({"language":"en","open":"Plugins"}));
     h.app.home.open = false;

@@ -6,6 +6,7 @@
 
 pub mod api_queries;
 pub mod brep;
+pub mod circle_edge;
 pub mod contact;
 pub mod continuity;
 pub mod curve;
@@ -34,6 +35,7 @@ mod face_surface;
 pub mod faces_continue;
 pub mod flush_contact;
 pub mod joint_offset;
+pub mod like_features;
 mod line_meeting;
 pub mod r#loop;
 pub mod normal;

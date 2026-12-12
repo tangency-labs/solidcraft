@@ -1567,9 +1567,11 @@ fn a_body_of_unknown_naming_is_refused_by_the_check() {
 /// - a cap of a radius-5 sphere (`|y|, |z| <= 1`): from `+x` its normals turn up to
 ///   `acos(sqrt(23) / 5)` at its corners, the end within 0.06 of it (whole, or split in two
 ///   at the sphere's seam, each half bounded over its own wider ball);
-/// - a whole tube and a whole sphere prove nothing; a bad index or direction is refused.
+/// - a whole tube and a whole sphere prove nothing across the axis; along it, a whole
+///   cylinder, frustum or pointed tip's side proves its one angle; a bad index or direction is refused.
 #[test]
 fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
+    use solidcore_ops::sweep::{revolve, Curve};
     all_fixes();
     let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
     let (_, order) = b.to_record().unwrap();
@@ -1679,6 +1681,60 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
             }
         }
     }
+    // Along the axis a whole turn's normals all make one angle with it: a quarter turn on a
+    // cylinder; on a frustum of radius 10 at z = 0 to 5 at z = 10, atan(1 / 2) from square
+    // to the axis, up, so a quarter turn less that from up and a quarter turn more from down.
+    let tilt = 0.463_647_609_000_806_1;
+    for (whole, want) in [
+        (make_cylinder([0.0; 3], 5.0, 20.0).unwrap(), PI / 2.0),
+        (
+            solidcore_ops::make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap(),
+            PI / 2.0 - tilt,
+        ),
+    ] {
+        let (_, order) = whole.to_record().unwrap();
+        let side = (0..order.faces.len())
+            .find(|&f| whole.face_plane_normal(&order, f).unwrap().is_none())
+            .unwrap();
+        for (d, want) in [([0.0, 0.0, 1.0], want), ([0.0, 0.0, -1.0], PI - want)] {
+            let [lo, hi] = whole
+                .face_normal_angle_interval(&order, side, d)
+                .unwrap()
+                .unwrap();
+            assert!(
+                lo <= want && want <= hi && hi - lo < 1e-9,
+                "{lo} {hi} {want}"
+            );
+        }
+    }
+    // A pointed tip, (r, z) from (10, 10) to the apex (0, 20): from down its normals are
+    // all three eighths of a turn.
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 20.0],
+    ];
+    let lines: Vec<Curve> = (0..pts.len())
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect();
+    let tip = revolve(&lines, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let (_, order) = tip.to_record().unwrap();
+    let got: Vec<_> = (0..order.faces.len())
+        .filter_map(|f| {
+            tip.face_normal_angle_interval(&order, f, [0.0, 0.0, -1.0])
+                .unwrap()
+        })
+        .collect();
+    let want = 0.75 * PI;
+    assert!(
+        got.iter()
+            .any(|&[lo, hi]| lo <= want && want <= hi && hi - lo < 1e-9),
+        "{got:?}"
+    );
 }
 
 /// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted

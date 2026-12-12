@@ -1,6 +1,7 @@
 //! Parity of the grid-assisted [`chain`] with the original linear scan, and its predicate counts.
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {
@@ -59,7 +60,7 @@ fn ring(rng: &mut Lcg, n: usize, radius: f64, jitter: f64) -> Vec<Seg2> {
     let pts: Vec<(f64, f64)> = (0..n)
         .map(|k| {
             let t = k as f64 / n as f64 * std::f64::consts::TAU;
-            (radius * t.cos() + (rng.unit() - 0.5) * jitter, radius * t.sin() + (rng.unit() - 0.5) * jitter)
+            (radius * t.det_cos() + (rng.unit() - 0.5) * jitter, radius * t.det_sin() + (rng.unit() - 0.5) * jitter)
         })
         .collect();
     let mut segs: Vec<Seg2> = (0..n)

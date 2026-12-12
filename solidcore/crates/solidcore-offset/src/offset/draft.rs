@@ -67,6 +67,7 @@ use crate::math::Point3;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 use crate::nurbs::srf_tool::p1::insert_knots;
 use crate::offset::construction::sheets::{certified_offset, certify_regular, Regularity};
@@ -107,6 +108,153 @@ fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
     out
 }
 
+/// Not upstream: makes the rows of a drafted extrusion's wall (`rows[i]`, the wall's
+/// columns, on knots `knots` of degree `degree`) tangent continuous, `C1`, at each joint
+/// where an interior knot has multiplicity `degree` and no point moves more than `limit`.
+/// Returns whether any point moved.
+///
+/// Each column is the certified offset of a section, and the offset of a tangent continuous
+/// curve is tangent continuous. But the offset is built of Bezier pieces that meet only in
+/// position, so at each joint the two pieces' end tangents differ by what each piece's fit
+/// left. That angle does not shrink with the part, while a shell's wall grows with it: the
+/// shell's offset of the wall refuses the joint as a crease once `sqrt 2 |d| sin(angle)` passes
+/// half its tolerance (`joint_meets` in the offset's sheets).
+///
+/// At a joint with point `P1` between `P0` and `P2`, the one-sided derivatives are
+/// `p (P1 - P0) / dL` and `p (P2 - P1) / dR`, with `dL` and `dR` the spans either side. They
+/// are equal where `P1 = a P0 + b P2`, with `a = dR / (dL + dR)` and `b = dL / (dL + dR)`.
+/// The three points get the least change that meets it: with `e = P1 - a P0 - b P2` and
+/// `N = 1 + a^2 + b^2`, `P0 += a e / N`, `P1 -= e / N` and `P2 += b e / N`. No point moves
+/// more than `|e| / N`, and a non-rational curve moves no more than its points.
+///
+/// Every column moves alike, so the ruled wall between them is `C1` across the joint along
+/// its whole length. A closed row's seam (its first row of points its last, exactly) is a
+/// joint too, its two ends moved together. Only non-rational 3D rows of degree 3 or more are
+/// touched; at those degrees two joints never share a neighbour. The caller keeps the result
+/// only where the wall's certificate still holds.
+fn smooth_joints(rows: &mut [Vec<CPoint>], knots: &[f64], degree: usize, limit: f64) -> bool {
+    if degree < 3 || rows.iter().flatten().any(|c| c.w != NOW || c.z == NOZ) {
+        return false;
+    }
+    let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
+        return false;
+    };
+    let count = rows.len();
+    // (the point before, the joint's points, the point after, dL, dR)
+    let mut joints: Vec<(usize, Vec<usize>, usize, f64, f64)> = Vec::new();
+    let mut runs: Vec<(usize, f64, usize)> = Vec::new();
+    let mut i = 0;
+    while let Some(&x) = knots.get(i) {
+        let run = knots.iter().skip(i).take_while(|&&y| y == x).count().max(1);
+        runs.push((i, x, run));
+        i += run;
+    }
+    for (&(start, x, run), (&(_, before, _), &(_, after, _))) in runs
+        .iter()
+        .skip(1)
+        .zip(runs.iter().zip(runs.iter().skip(2)))
+    {
+        if x > lo && x < hi && run == degree {
+            // a clamped knot vector's run starting at `start` ends piece `start - 1`
+            if let Some(k) = start.checked_sub(1) {
+                if let Some(p0) = k.checked_sub(1) {
+                    if k + 1 < count {
+                        joints.push((p0, vec![k], k + 1, x - before, after - x));
+                    }
+                }
+            }
+        }
+    }
+    // a closed row's seam: both ends clamped, the first points the last
+    let clamped = |r: Option<&(usize, f64, usize)>| r.is_some_and(|&(_, _, n)| n == degree + 1);
+    if count > 3 && clamped(runs.first()) && clamped(runs.last()) && rows.first() == rows.last() {
+        let next = runs.get(1).map(|&(_, x, _)| x);
+        let last = runs
+            .len()
+            .checked_sub(2)
+            .and_then(|j| runs.get(j))
+            .map(|&(_, x, _)| x);
+        if let (Some(next), Some(last)) = (next, last) {
+            joints.push((count - 2, vec![0, count - 1], 1, hi - last, next - lo));
+        }
+    }
+    let mut moved = false;
+    for (before, at, after, dl, dr) in joints {
+        moved |= smooth_joint(rows, before, &at, after, [dl, dr], limit);
+    }
+    moved
+}
+
+/// One joint of [`smooth_joints`]: the points of rows `before`, `at` (one point, or a seam's
+/// two) and `after` in every column moved by the least change that makes the joint `C1`,
+/// with spans `dl` and `dr` either side. A joint where a point would move more than `limit`
+/// is left as it is. Returns whether any point moved.
+fn smooth_joint(
+    rows: &mut [Vec<CPoint>],
+    before: usize,
+    at: &[usize],
+    after: usize,
+    [dl, dr]: [f64; 2],
+    limit: f64,
+) -> bool {
+    let total = dl + dr;
+    if !(dl > 0.0 && dr > 0.0 && total.is_finite()) {
+        return false;
+    }
+    let (a, b) = (dr / total, dl / total);
+    let n = 1.0 + a * a + b * b;
+    let Some(&first) = at.first() else {
+        return false;
+    };
+    let columns = rows.get(first).map_or(0, Vec::len);
+    let mut residuals = Vec::new();
+    for c in 0..columns {
+        let point = |i: usize| rows.get(i).and_then(|r| r.get(c)).copied();
+        let (Some(p0), Some(p1), Some(p2)) = (point(before), point(first), point(after)) else {
+            return false;
+        };
+        let e = [
+            p1.x - a * p0.x - b * p2.x,
+            p1.y - a * p0.y - b * p2.y,
+            p1.z - a * p0.z - b * p2.z,
+        ];
+        // a joint whose points would move past `limit` is a corner of the section, not a
+        // fit's leftover, and stays as it is
+        let size = det::hypot(det::hypot(e[0], e[1]), e[2]) / n;
+        if !matches!(
+            size.partial_cmp(&limit),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ) {
+            return false;
+        }
+        residuals.push(e);
+    }
+    let mut moved = false;
+    for (c, e) in residuals.into_iter().enumerate() {
+        if e.iter().all(|&x| x == 0.0) {
+            continue;
+        }
+        let shift = |p: &mut CPoint, t: f64| {
+            p.x += t * e[0];
+            p.y += t * e[1];
+            p.z += t * e[2];
+        };
+        if let Some(p) = rows.get_mut(before).and_then(|r| r.get_mut(c)) {
+            shift(p, a / n);
+        }
+        for &i in at {
+            if let Some(p) = rows.get_mut(i).and_then(|r| r.get_mut(c)) {
+                shift(p, -1.0 / n);
+            }
+        }
+        if let Some(p) = rows.get_mut(after).and_then(|r| r.get_mut(c)) {
+            shift(p, b / n);
+        }
+        moved = true;
+    }
+    moved
+}
+
 /// Not upstream (#22809): the drafted surface of a face on `source`, a surface swept
 /// straight along the pull (the side of an extruded outline), about a neutral plane across
 /// the pull. Each point C(u) of the section on the neutral plane moves along the section's
@@ -115,11 +263,13 @@ fn missing_knots(to: &[f64], from: &[f64]) -> Vec<f64> {
 /// The offset of a spline section is no spline, so the net is certified, not exact: the
 /// ruled net between the wall's two rows, each the boundary row of the certified offset
 /// ([`certified_offset`]) of the source continued to the wall by that row's distance, their
-/// knots merged, then certified as a whole ([`wall_distance`]) within [`wall_target`]. The
-/// net keeps the source's parameters (its straight direction stretched past the face by
-/// [`WALL_MARGIN`]), so the face's trims stay on it. Both rows' offsets must be proved
-/// regular ([`certify_regular`]): the offset distance is linear in the height and each
-/// point's regularity `1 - d k` linear in the distance, so the two rows prove the wall.
+/// knots merged and made tangent continuous at the offsets' joints where the wall still
+/// certifies ([`smooth_joints`]), then certified as a whole ([`wall_distance`]) within
+/// [`wall_target`]. The net keeps the source's parameters (its straight direction stretched
+/// past the face by [`WALL_MARGIN`]), so the face's trims stay on it. Both rows' offsets
+/// must be proved regular ([`certify_regular`]): the offset distance is linear in the height
+/// and each point's regularity `1 - d k` linear in the distance, so the two rows prove the
+/// wall.
 ///
 /// # Errors
 ///
@@ -184,21 +334,35 @@ fn drafted_extrusion(
         };
         rows.push(vec![a, b]);
     }
-    let net = Nurb::new(
-        rows,
-        ga.degrees().0,
-        1,
-        ga.u_knots().to_vec(),
-        wall.net.v_knots().to_vec(),
-    )?;
-    let bound = wall_distance(k, &wall, &net)?;
-    if bound
-        .partial_cmp(&target)
-        .is_none_or(std::cmp::Ordering::is_gt)
-    {
-        return Ok(Err(DraftRefusal::WallNotCertified));
+    // the rows made tangent continuous at their joints, each point moved no more than
+    // a row's own bound, and kept where the wall still certifies; otherwise the rows as built
+    let mut smooth = rows.clone();
+    let mut candidates = Vec::new();
+    if smooth_joints(&mut smooth, ga.u_knots(), ga.degrees().0, row_target) {
+        candidates.push(smooth);
     }
-    let mut net = net;
+    candidates.push(rows);
+    let mut certified = None;
+    for points in candidates {
+        let net = Nurb::new(
+            points,
+            ga.degrees().0,
+            1,
+            ga.u_knots().to_vec(),
+            wall.net.v_knots().to_vec(),
+        )?;
+        let bound = wall_distance(k, &wall, &net)?;
+        if matches!(
+            bound.partial_cmp(&target),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ) {
+            certified = Some(net);
+            break;
+        }
+    }
+    let Some(mut net) = certified else {
+        return Ok(Err(DraftRefusal::WallNotCertified));
+    };
     if wall.swapped {
         net.swap_uv();
     }
@@ -681,6 +845,53 @@ mod tests {
 
     fn up() -> Draft {
         Draft::new(Point3::ZERO, Vec3::Z, Vec3::Z, THETA).unwrap()
+    }
+
+    /// #29728: two cubic pieces on knots (0 x4, 1 x3, 2 x4), so the joint is point 3, with
+    /// spans 1 and 1: `a = b = 1/2`, `N = 1 + 1/4 + 1/4 = 3/2`. The points run along x with
+    /// point 4 raised `h` in y, so `e = P3 - (P2 + P4)/2 = (0, -h/2, 0)`. Point 2 moves by
+    /// `a e / N = e / 3`, point 3 by `-e / N = -2e/3` and point 4 by `e / 3`, giving y values
+    /// `-h/6`, `h/3` and `5h/6`. That makes point 3 the middle of 2 and 4, tangent continuous.
+    /// The second column is the first raised 10 in z and moves alike. A raise of 1 (a
+    /// corner: it would move 1/3) is past a limit of 1e-6 and stays.
+    #[test]
+    fn a_drafted_walls_kinked_joint_is_made_tangent_continuous() {
+        let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let net = |h: f64| -> Vec<Vec<CPoint>> {
+            (0..7)
+                .map(|i| {
+                    let x = f64::from(i);
+                    let y = if i == 4 { h } else { 0.0 };
+                    vec![CPoint::new(x, y, 0.0, NOW), CPoint::new(x, y, 10.0, NOW)]
+                })
+                .collect()
+        };
+        let h = 3e-7;
+        let mut rows = net(h);
+        assert!(smooth_joints(&mut rows, &knots, 3, 1e-6));
+        for (i, y) in [(2, -h / 6.0), (3, h / 3.0), (4, 5.0 * h / 6.0)] {
+            for (c, z) in [(0, 0.0), (1, 10.0)] {
+                let p = rows[i][c];
+                assert!(
+                    (p.y - y).abs() <= 1e-20,
+                    "point {i}, column {c}: {} vs {y}",
+                    p.y
+                );
+                assert_eq!((p.x, p.z), (net(h)[i][c].x, z));
+            }
+        }
+        for ((before, at), after) in rows[2].iter().zip(&rows[3]).zip(&rows[4]) {
+            let mid = 0.5 * (before.y + after.y);
+            assert!((at.y - mid).abs() <= 1e-20);
+        }
+        // the other points, off the joint, are untouched
+        for i in [0, 1, 5, 6] {
+            assert_eq!(rows[i], net(h)[i]);
+        }
+
+        let mut corner = net(1.0);
+        assert!(!smooth_joints(&mut corner, &knots, 3, 1e-6));
+        assert_eq!(corner, net(1.0));
     }
 
     #[test]

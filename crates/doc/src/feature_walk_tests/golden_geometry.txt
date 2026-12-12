@@ -3,6 +3,8 @@ frame_end_cap
   moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
 frame_end_plate
   moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
+frame_end_plate_mating
+  moves: ends[0].plane.axis_dir[0], ends[0].plane.axis_dir[1], ends[0].plane.axis_origin[0], ends[0].plane.axis_origin[1], ends[0].plane.axis_origin[2]
 frame_member_turn
 form
   moves: definition.placement.axes[0][0], definition.placement.axes[0][1], definition.placement.axes[1][1], definition.placement.axes[1][2], definition.placement.axes[2][0], definition.placement.axes[2][2], definition.placement.origin[0], definition.placement.origin[1], definition.placement.origin[2]
@@ -95,6 +97,9 @@ hole_hardware
 thread
   moves: face[0], face[1], face[2]
   face points: [0, 0, 0]
+thread_with_clearance
+  moves: face[0], face[1], face[2]
+  face points: [0, 0, 0]
 shaft_spline
   moves: bore[0], bore[1], bore[2], bore_start[0], bore_start[1], bore_start[2], shaft[0], shaft[1], shaft[2], shaft_start[0], shaft_start[1], shaft_start[2]
   face points: [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]
@@ -146,6 +151,7 @@ delete_face
   face points: [0, 0, 0]
 bounding_solid
 pipe
+cable_body
 frame_member
   moves: pairs[0].b.at[0], pairs[0].b.at[1], pairs[0].b.at[2]
 frame_member_sketch
@@ -262,7 +268,7 @@ surface_fair
   moves: faces[0][0], faces[0][1], faces[0][2]
   face points: [0, 0, 0]
 surface_morph
-  moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2]
+  moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2], projection.dir[0], projection.dir[1]
   face points: [0, 0, 0]
 unstitch
   moves: faces[0][0], faces[0][1], faces[0][2]
@@ -289,7 +295,7 @@ surface_trim_curves
 surface_trim_mutual
   moves: keep[0], keep[1], keep[2], keep_with[0][0], keep_with[0][1], keep_with[0][2], keep_with[1][0], keep_with[1][1], keep_with[1][2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
 move
-  moves: rotate_axis[1], rotate_axis[2]
+  moves: rotate_axis[1], rotate_axis[2], translate[0], translate[1], translate[2]
 capture_position
   placement: capture.ox, capture.oy, capture.oz
 import
