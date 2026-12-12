@@ -2697,6 +2697,62 @@ fn a_planar_cap_with_narrow_arms_moves_inward() {
     assert_offset_plane(&b, &o, &record, [0.5, 50.0, 9.98], [0.0, 0.0, 1.0]);
 }
 
+/// A diametral cut crosses the toroidal rim of a cylinder between its two tangent rails.
+#[test]
+fn a_planar_cut_across_a_rounded_cylinder_moves_inward() {
+    all_fixes();
+    let (radius, height, round, inset) = (10.0, 20.0, 2.0, 0.02);
+    let cylinder = make_cylinder([0.0; 3], radius, height).unwrap();
+    let rim = edge_at(&cylinder, [0.0, radius, height]);
+    blend(
+        &cylinder,
+        Blend::Round,
+        &[rim],
+        &[round],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let tool = make_box([0.0, -20.0, -1.0], [20.0, 40.0, 22.0]).unwrap();
+    let body = crate::boolean::boolean(cylinder, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let cut = through(&body, &o, [0.0, 0.0, height / 2.0]);
+    offset_faces(&body, &o, &[cut], -inset).unwrap();
+
+    let (record, o) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(body.counts().unwrap(), [5, 9, 6]);
+    assert!(body.is_manifold_solid().unwrap());
+    body.check_solid().unwrap();
+    assert_offset_plane(
+        &body,
+        &o,
+        &record,
+        [-inset, 0.0, height / 2.0],
+        [1.0, 0.0, 0.0],
+    );
+
+    // At height z each slice is a disk of radius rho. Integrating pi*rho^2/2 gives
+    // the half's volume, and integrating 2*rho gives the area of its diametral cut.
+    let inner = radius - round;
+    let half_volume = PI / 2.0
+        * ((height - round) * radius * radius
+            + round * (inner * inner + PI / 2.0 * inner * round + 2.0 / 3.0 * round * round));
+    let cut_area = 2.0 * ((height - round) * radius + round * (inner + PI / 4.0 * round));
+    // The removed strip is narrower than the midplane rectangle by at most
+    // 2*x*x/rho at depth x, since rho - sqrt(rho^2 - x^2) = x^2/(rho + sqrt(...)).
+    let expected = half_volume - cut_area * inset;
+    let strip_bound = 2.0 * height * inset * inset * inset / (3.0 * inner);
+    let measured = volume(&body);
+    let volume_error = 1e-8 * half_volume;
+    assert!(
+        (expected - volume_error..=expected + strip_bound + volume_error).contains(&measured),
+        "{measured} vs {expected} + [0, {strip_bound}]"
+    );
+}
+
 fn assert_offset_plane(
     b: &Body,
     o: &Order,
