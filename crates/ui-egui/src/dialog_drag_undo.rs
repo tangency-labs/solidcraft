@@ -4,8 +4,9 @@
 //! open dialog, not the design. So Ctrl+Z takes back the last drag or pick first, the way it takes
 //! back a spline's last point; with none left to take back it undoes the design as before.
 //!
-//! Only drags and picks made one after another go back: typing, or a click that drags no handle
-//! and picks nothing, forgets them, so Undo never throws away a value typed or chosen after them.
+//! Only drags and picks made one after another go back: typing, or a click that drags no handle,
+//! picks nothing and counts no component whole (As-Built, Rigid Group), forgets them, so Undo never
+//! throws away a value typed or chosen after them.
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
@@ -90,7 +91,8 @@ impl DragUndo {
     }
 
     /// Something is picked into the dialog's inputs (a click in the view, the Browser or the
-    /// History, or a box): the click it ends goes back with Undo.
+    /// History, or a box), or a Browser row starts or stops counting a component whole: the click
+    /// it ends goes back with Undo.
     pub(crate) fn picked(&mut self) {
         self.picked = true;
     }
@@ -104,14 +106,14 @@ impl DragUndo {
     }
 }
 
-/// Decide what the last click without a handle drag was: one that picked something goes back with
-/// Undo; one that picked nothing (a choice in the dialog, a click on empty space) forgets the drags
-/// and picks. A pick outside any click forgets them too, as the values before it are not known.
+/// Decide what the last click without a handle drag was: one that picked something, or changed
+/// which components count whole, goes back with Undo; one that did neither (a choice in the dialog,
+/// a click on empty space) forgets the drags and picks. A pick outside any click forgets them too, as the values before it are not known.
 fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            if before.inputs != d.inputs || before.auto != d.auto {
+            if before.inputs != d.inputs || before.auto != d.auto || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind) {
                 track.keep(before);
             }
         }

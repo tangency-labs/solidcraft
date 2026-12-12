@@ -2763,6 +2763,21 @@ fn saved_pattern_slots_count_toward_the_state_budget() {
     assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
 }
 
+#[test]
+fn a_saved_bodys_text_counts_toward_the_state_budget() {
+    use serde_json::json;
+    let mut doc = Document::new("Long body text");
+    plate_with_holes(&mut doc, 0, 0, 0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(saved.final_state().is_ok());
+    // One body's megabyte of text, held 3,200 times over: each reference clones the text.
+    saved.records["model_bodies"][0]["split_from"] = json!("x".repeat(1 << 20));
+    saved.records["states"][0]["bodies"] = json!(vec![[0, 1]; 3_200]);
+    assert!(matches!(saved.final_state(), Err(DocError::Invalid(message)) if message == "saved model: states"));
+}
+
 /// The dirty check and autosave compare the whole document after every edit; a scanned
 /// part's shared triangles must not be read for that. A coordinate that equals nothing (not a
 /// number) shows whether the shared arrays were read: only reading them makes a mesh differ
@@ -3004,6 +3019,7 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let round = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -3037,6 +3053,7 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -6736,6 +6753,7 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(kind, None).unwrap()
 }
@@ -6771,6 +6789,7 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         };
         let fillet = doc.add_feature(kind, None).unwrap();
         // Evaluated apart from the preview (no shared cache): the fast run alone.
@@ -6835,6 +6854,7 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -6945,6 +6965,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7943,6 +7964,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("FilletC"),
         )
@@ -9248,6 +9270,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             turn: Default::default(),
             tangent_chain: false,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         },
         None,
     )
@@ -10852,6 +10875,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("BaseFillet"),
         )
@@ -10976,6 +11000,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("ArmFillet"),
         )
@@ -11283,6 +11308,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
@@ -11586,6 +11612,7 @@ fn bench_placement_reuse_parametric() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some(&format!("Fillet{i}")),
             )
@@ -12403,6 +12430,11 @@ fn fingerprint_before_hole_thread_note(
         "loft-joined-sections".hash(&mut h);
         "loft-pairing-16528".hash(&mut h);
     }
+    if let FeatureKind::Loft { rails, .. } = &f.kind
+        && rails.len() >= 3
+    {
+        "loft-many-rails-joined-25084".hash(&mut h);
+    }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
     {
@@ -12814,6 +12846,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some("ArmFillet"),
             )
@@ -14048,6 +14081,7 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
                     turn: Default::default(),
                     tangent_chain: true,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some("TooLargeFillet"),
             )
@@ -14089,6 +14123,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         cut_split: None,
         grown: None,
         tab_slot: None,
+        mating: None,
         pattern_left_out: None,
         pattern_body_layout: None,
         member_ends: None,
@@ -14565,6 +14600,7 @@ fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(fillet, Some("CornerFillets")).unwrap();
     for (idx, &[x, y]) in lug_centers.iter().enumerate() {
@@ -14805,6 +14841,45 @@ fn ok_takes_its_previews_round_and_only_checks_it() {
     let other_model = counted(|| elsewhere.evaluate(&rounded));
     assert_eq!((other_model.blends, other_model.unchecked_builds_taken), (1, 0));
     assert_eq!(elsewhere.state().digest(), fresh.state().digest());
+}
+
+/// Applying a face offset can take the exact geometry of its preview, while running the
+/// same validity check and keeping the same model as a fresh build of the feature.
+#[test]
+fn ok_checks_its_previewed_face_offset_without_building_it_again() {
+    if one_core("ok_checks_its_previewed_face_offset_without_building_it_again") {
+        return;
+    }
+    let mut before = Document::new("offset block");
+    block(&mut before, "Block", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    let mut after = before.clone();
+    let offset = after
+        .add_feature(
+            FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(10.0, 10.0, 20.0))], distance: "5".into(), body: Some("Block".into()) },
+            Some("Offset top"),
+        )
+        .unwrap();
+    let mut apply = Model::new();
+    apply.evaluate(&before);
+    let preview = previewed(&apply, &after);
+    let built = preview.result(offset).unwrap();
+    assert!(built.error.is_none() && built.unchecked.as_ref().is_some_and(|b| b.deferred), "{:?}", built.error);
+    let mut fresh = apply.clone();
+    fresh.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    fresh.evaluate(&after);
+    apply.prime_also(&preview);
+    let work = counted(|| apply.evaluate(&after));
+    apply.unprime();
+    assert_eq!((work.unchecked_builds_taken, work.detached_checks, apply.last_recomputed), (1, 1, 0));
+    let applied = apply.result(offset).unwrap();
+    assert!(applied.error.is_none());
+    assert!(applied.unchecked.is_none());
+    assert!(built.results.is_some());
+    assert_eq!(applied.results, built.results);
+    assert_eq!(apply.state().digest(), fresh.state().digest());
+    let state = apply.state();
+    let volume = kernel::measure(&state.bodies[0].body).unwrap().volume;
+    assert!((volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
 }
 
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
@@ -15497,6 +15572,7 @@ fn plate_of_rounded_holes(count: usize) -> Document {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
     let pattern: FeatureKind = serde_json::from_value(serde_json::json!({

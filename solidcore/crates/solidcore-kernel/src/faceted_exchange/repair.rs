@@ -65,7 +65,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 use super::difference;
 use super::mesh::{weld_mapped, Mesh, Refusal};
-use crate::math::det;
+use crate::math::{det, Vec3};
+use crate::mesh_reduce::volume::solid_angle_terms;
 
 type V3 = [f64; 3];
 type Tri = [u32; 3];
@@ -3774,8 +3775,8 @@ const WINDING_POLL: u64 = 4096;
 
 /// How many times the closed, outward `triangles` over `points` wind round `at`: 1 inside the
 /// material, 0 outside or in a cavity (the solid angle each facet spans from `at`, summed over
-/// a full turn; A. van Oosterom, J. Strackee, "The Solid Angle of a Plane Triangle", IEEE
-/// TBME 1983). A point in the plane of a facet but off it gets nothing from it; a point on a
+/// a full turn; the formula, [`solid_angle_terms`], is A. van Oosterom, J. Strackee, "The
+/// Solid Angle of a Plane Triangle", IEEE TBME 1983). A point in the plane of a facet but off it gets nothing from it; a point on a
 /// facet (or its edge) has no number, as it lies on the shell: [`Reading::On`]. Which side of a
 /// facet's plane the point lies on is decided exactly ([`side_of_plane`]) where the rounded
 /// volume is too small to tell, so a point a hair off a large facet is off it, on the side it
@@ -3795,10 +3796,9 @@ fn winding(
         let [Some(a), Some(b), Some(c)] = t.map(|i| points.get(i as usize)) else {
             continue;
         };
-        let (a, b, c) = (sub(*a, at), sub(*b, at), sub(*c, at));
-        let (la, lb, lc) = (dot(a, a).sqrt(), dot(b, b).sqrt(), dot(c, c).sqrt());
-        let mut over = dot(a, cross(b, c));
-        let under = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+        let [a, b, c] = [*a, *b, *c].map(|p| Vec3::from(sub(p, at)));
+        let (mut over, under) = solid_angle_terms([a, b, c]);
+        let (la, lb, lc) = (a.length(), b.length(), c.length());
         // The rounded volume's sign holds where it is well past its rounding error (a few
         // units in the last place of the corners' product); below that the side is decided
         // exactly, and the volume keeps its size but takes that side.
