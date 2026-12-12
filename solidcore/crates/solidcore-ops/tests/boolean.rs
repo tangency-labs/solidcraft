@@ -12925,3 +12925,128 @@ fn union_of_edge_touching_open_half_boxes_closes_both_solids() {
     let vol = joined.volume(1e-7).unwrap();
     assert!((vol - 500.0).abs() <= 1e-4, "vol={vol}");
 }
+
+#[test]
+fn union_all_of_concentric_open_half_boxes_preserves_cavity_in_any_order() {
+    all_fixes();
+    let outer_r = || open_half_box(0.0, 5.0, -5.0, 5.0, -5.0, 5.0, true);
+    let outer_l = || open_half_box(-5.0, 0.0, -5.0, 5.0, -5.0, 5.0, false);
+    let inner_r = || open_half_box(0.0, 3.0, -3.0, 3.0, -3.0, 3.0, true);
+    let inner_l = || open_half_box(-3.0, 0.0, -3.0, 3.0, -3.0, 3.0, false);
+
+    let cases = [
+        (
+            "outer-pair first",
+            vec![outer_r(), outer_l(), inner_r(), inner_l()],
+        ),
+        (
+            "inner-pair first",
+            vec![inner_r(), inner_l(), outer_r(), outer_l()],
+        ),
+        (
+            "interleaved right-left",
+            vec![outer_r(), inner_r(), outer_l(), inner_l()],
+        ),
+        (
+            "interleaved cross",
+            vec![outer_r(), inner_l(), outer_l(), inner_r()],
+        ),
+        (
+            "reversed normals outer-pair first",
+            vec![
+                reverse_open_sheet(&outer_r()),
+                reverse_open_sheet(&outer_l()),
+                reverse_open_sheet(&inner_r()),
+                reverse_open_sheet(&inner_l()),
+            ],
+        ),
+    ];
+
+    for (label, bodies) in cases {
+        let joined = union_all(bodies).unwrap();
+        let chk = joined.check(CheckLevel::All).unwrap();
+        assert!(
+            chk.is_valid(),
+            "{label}: CheckLevel::All failed:\n{}",
+            chk.text
+        );
+        joined
+            .check_solid()
+            .unwrap_or_else(|e| panic!("{label}: check_solid failed: {e:?}"));
+        assert_eq!(joined.solid_count().unwrap(), 1, "{label}: solid_count");
+        let vol = joined.volume(1e-7).unwrap();
+        assert!((vol - (1000.0 - 216.0)).abs() <= 1e-4, "{label}: vol={vol}");
+        assert_eq!(
+            joined.classify_point([0.0, 0.0, 0.0]).unwrap(),
+            PointClass::Outside,
+            "{label}: center should be cavity void"
+        );
+        assert_eq!(
+            joined.classify_point([4.0, 0.0, 0.0]).unwrap(),
+            PointClass::Inside,
+            "{label}: wall should be material"
+        );
+    }
+}
+
+#[test]
+fn union_all_of_disjoint_and_nested_open_half_boxes_preserves_cavity() {
+    all_fixes();
+    let outer_r = open_half_box(0.0, 5.0, -5.0, 5.0, -5.0, 5.0, true);
+    let outer_l = open_half_box(-5.0, 0.0, -5.0, 5.0, -5.0, 5.0, false);
+    let far_r = open_half_box(25.0, 30.0, -5.0, 5.0, -5.0, 5.0, true);
+    let far_l = open_half_box(20.0, 25.0, -5.0, 5.0, -5.0, 5.0, false);
+    let inner_r = open_half_box(0.0, 3.0, -3.0, 3.0, -3.0, 3.0, true);
+    let inner_l = open_half_box(-3.0, 0.0, -3.0, 3.0, -3.0, 3.0, false);
+
+    let joined = union_all(vec![outer_r, outer_l, far_r, far_l, inner_r, inner_l]).unwrap();
+    let chk = joined.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "CheckLevel::All failed:\n{}", chk.text);
+    joined.check_solid().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 2);
+    let vol = joined.volume(1e-7).unwrap();
+    assert!((vol - (1000.0 - 216.0 + 1000.0)).abs() <= 1e-4, "vol={vol}");
+    assert_eq!(
+        joined.classify_point([0.0, 0.0, 0.0]).unwrap(),
+        PointClass::Outside
+    );
+    assert_eq!(
+        joined.classify_point([4.0, 0.0, 0.0]).unwrap(),
+        PointClass::Inside
+    );
+    assert_eq!(
+        joined.classify_point([25.0, 0.0, 0.0]).unwrap(),
+        PointClass::Inside
+    );
+}
+
+#[test]
+fn union_all_of_three_nested_open_half_boxes_preserves_all_shells() {
+    all_fixes();
+    let outer_r = open_half_box(0.0, 5.0, -5.0, 5.0, -5.0, 5.0, true);
+    let outer_l = open_half_box(-5.0, 0.0, -5.0, 5.0, -5.0, 5.0, false);
+    let mid_r = open_half_box(0.0, 3.0, -3.0, 3.0, -3.0, 3.0, true);
+    let mid_l = open_half_box(-3.0, 0.0, -3.0, 3.0, -3.0, 3.0, false);
+    let inner_r = open_half_box(0.0, 1.0, -1.0, 1.0, -1.0, 1.0, true);
+    let inner_l = open_half_box(-1.0, 0.0, -1.0, 1.0, -1.0, 1.0, false);
+
+    let joined = union_all(vec![outer_r, outer_l, inner_r, inner_l, mid_r, mid_l]).unwrap();
+    let chk = joined.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "CheckLevel::All failed:\n{}", chk.text);
+    joined.check_solid().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 2);
+    let vol = joined.volume(1e-7).unwrap();
+    assert!((vol - (1000.0 - 216.0 + 8.0)).abs() <= 1e-4, "vol={vol}");
+    assert_eq!(
+        joined.classify_point([4.0, 0.0, 0.0]).unwrap(),
+        PointClass::Inside
+    );
+    assert_eq!(
+        joined.classify_point([2.0, 0.0, 0.0]).unwrap(),
+        PointClass::Outside
+    );
+    assert_eq!(
+        joined.classify_point([0.0, 0.0, 0.0]).unwrap(),
+        PointClass::Inside
+    );
+}

@@ -28,6 +28,7 @@ use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::topology::api_files::rebuild_native;
+use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::{
     brep_copy, collapse_proved_coincident_two_edge_faces, orient_trimmed_surfaces,
@@ -36,6 +37,8 @@ use solidcore::topology::brep::p3::{
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
+use solidcore::topology::edgeuse::p1 as edgeuse_p1;
+use solidcore::topology::face::p2 as face_p2;
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, SolidError};
@@ -103,19 +106,69 @@ fn after_boolean(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
     Ok(())
 }
 
+fn has_material_region(b: &Brep) -> KernelResult<bool> {
+    for r in brep_p1::regions(b, None)? {
+        if b.region(r)?.is_void() == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn clear_material_regions(b: &mut Brep) -> KernelResult<()> {
+    for r in brep_p1::regions(b, None)? {
+        if b.region(r)?.is_void() == 0 {
+            b.region_mut(r)?.set_is_void(1);
+        }
+    }
+    Ok(())
+}
+
+fn has_inward_face(b: &Brep) -> KernelResult<bool> {
+    for f in brep_p1::faces(b, None)? {
+        let Some(fu) = face_p2::upward_faceuse(b, f)? else {
+            continue;
+        };
+        let Some(mate) = edgeuse_p1::faceuse_mate(b, fu)? else {
+            continue;
+        };
+        let (Some(r1), Some(r2)) = (
+            edgeuse_p1::faceuse_region(b, fu)?,
+            edgeuse_p1::faceuse_region(b, mate)?,
+        ) else {
+            continue;
+        };
+        if r1 != r2 && b.region(r1)?.is_void() == 0 && b.region(r2)?.is_void() == 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Fills any newly closed all-void shell so enclosed regions become material, and orients faces
+/// outward when the result is a manifold solid with newly filled regions or inward-facing faces.
+fn finish_closed_sheet_union(k: &mut Kernel, r: &mut Brep) -> KernelResult<()> {
+    let filled = crate::stitch::fill_closed_shell(k, r)?;
+    let needs_orient = is_manifold_solid(r)? && (filled || has_inward_face(r)?);
+    if needs_orient {
+        with_kernel_callbacks(k, r, |k, b, env| {
+            let mut marks = Marks::default();
+            orient_trimmed_surfaces(k, b, env, &mut marks, true, false, None)
+        })?;
+        r.refresh_cached_topology();
+    } else if filled {
+        r.refresh_cached_topology();
+    }
+    Ok(())
+}
+
 /// [`after_boolean`] for a union, plus filling any newly closed all-void shell when uniting
 /// non-solid operands (`!expect.solid()`, `fill_closed`) so enclosed regions become material
 /// and faces orient outward, matching [`crate::stitch::fill_closed_shell`].
 fn after_union(k: &mut Kernel, r: &mut Brep, fill_closed: bool) -> KernelResult<()> {
     after_boolean(k, r)?;
-    if fill_closed && crate::stitch::fill_closed_shell(k, r)? {
-        if is_manifold_solid(r)? {
-            with_kernel_callbacks(k, r, |k, b, env| {
-                let mut marks = Marks::default();
-                orient_trimmed_surfaces(k, b, env, &mut marks, true, false, None)
-            })?;
-        }
-        r.refresh_cached_topology();
+    if fill_closed {
+        finish_closed_sheet_union(k, r)?;
     }
     Ok(())
 }
@@ -571,18 +624,31 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         return Err(Error::Argument);
     }
     usable("union_all", &bodies)?;
+    let body_count = bodies.len();
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
+        let mut any_material = false;
+        if body_count > 1 && !expect.solid() {
+            for (b, _) in &held {
+                if has_material_region(b)? {
+                    any_material = true;
+                    break;
+                }
+            }
+        }
+        let keep_void = body_count > 1 && !expect.solid() && !any_material;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
         let booleans = AtomicBool::new(false);
-        let fill_closed = !expect.solid();
         match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
-                union_step(wk, a, b, &booleans, fill_closed)
+                union_step(wk, a, b, &booleans, keep_void)
             })
         })? {
             Some(mut r) => {
+                if body_count > 1 && !expect.solid() {
+                    finish_closed_sheet_union(k, &mut r)?;
+                }
                 // a pairwise boolean can build geometry the check refuses (#26689), which the
                 // topology tests of `Contract::Closed` let through
                 if contract == Contract::Closed
@@ -605,13 +671,14 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
 /// any other pair is the union [`boolean`] takes (`boolean_union_constrained`: a face copied from
 /// `b` prefers a region of `a` that all its mated edges border), so a list unites a pair as
 /// [`boolean`] does, and `booleans` is set. Either result gets [`after_boolean`]'s update, so
-/// both routes leave the same tolerances for the next level.
+/// both routes leave the same tolerances for the next level. When `keep_void`, intermediate
+/// pure-sheet results stay all-void until [`union_all_with`] resolves nesting once at the end.
 fn union_step(
     k: &mut Kernel,
     mut a: Brep,
     mut b: Brep,
     booleans: &AtomicBool,
-    fill_closed: bool,
+    keep_void: bool,
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
@@ -622,7 +689,10 @@ fn union_step(
             sm::boolean_union_constrained(k, *a, *b)?
         }
     };
-    after_union(k, &mut r, fill_closed)?;
+    after_boolean(k, &mut r)?;
+    if keep_void {
+        clear_material_regions(&mut r)?;
+    }
     Ok(r)
 }
 
