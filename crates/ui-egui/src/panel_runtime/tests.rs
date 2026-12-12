@@ -14515,6 +14515,48 @@ fn plugin_panels_register_declared_zones_and_draw_virtual_table_actions() {
 }
 
 #[test]
+fn plugin_panel_toolbar_enabled_binding_gates_clicks() {
+    use solidcraft_engine::plugin::ui::*;
+    for (enabled, picked, expected) in [
+        (Some(serde_json::json!({"bind": "/picked"})), Some(false), 0),
+        (Some(serde_json::json!({"bind": "/picked"})), None, 0),
+        (Some(serde_json::json!({"bind": "/picked"})), Some(true), 1),
+        (Some(serde_json::json!({"bind": "bad"})), Some(true), 0),
+        (Some(serde_json::json!(false)), Some(true), 0),
+        (Some(serde_json::json!(true)), None, 1),
+        (None, None, 1),
+    ] {
+        let mut panel = plugin_table_snapshot();
+        let spec: ButtonSpec = serde_json::from_value({
+            let mut value = serde_json::json!({"label": "Edit", "entry": "edit"});
+            if let Some(enabled) = enabled {
+                value["enabled"] = enabled;
+            }
+            value
+        })
+        .unwrap();
+        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Toolbar(vec![spec]) }] };
+        if let Some(picked) = picked {
+            panel.data.set_data(&[Datum { path: "/picked".into(), value: UiValue::Flag(picked) }]).unwrap();
+            panel.data.merge_frame();
+        }
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |events| {
+            crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, &panel, 0, &mut actions, "mm", 0);
+            });
+        };
+        frame(Vec::new());
+        let at = crate::scenario::rect_of("plugin-panel:machining:tools:button:edit").unwrap().center();
+        frame(crate::test_support::pointer(at, true));
+        frame(crate::test_support::pointer(at, false));
+        frame(Vec::new());
+        assert_eq!(actions.len(), expected, "enabled={:?}, picked={picked:?}", panel.panel.layout);
+    }
+}
+
+#[test]
 fn plugin_panel_toolbar_button_receives_selected_table_row() {
     use solidcraft_engine::plugin::ui::*;
     let mut panel = plugin_table_snapshot();
@@ -17505,46 +17547,4 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
     assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
-}
-
-#[test]
-fn plugin_panel_toolbar_enabled_binding_gates_clicks() {
-    use solidcraft_engine::plugin::ui::*;
-    for (enabled, picked, expected) in [
-        (Some(serde_json::json!({"bind": "/picked"})), Some(false), 0),
-        (Some(serde_json::json!({"bind": "/picked"})), None, 0),
-        (Some(serde_json::json!({"bind": "/picked"})), Some(true), 1),
-        (Some(serde_json::json!({"bind": "bad"})), Some(true), 0),
-        (Some(serde_json::json!(false)), Some(true), 0),
-        (Some(serde_json::json!(true)), None, 1),
-        (None, None, 1),
-    ] {
-        let mut panel = plugin_table_snapshot();
-        let spec: ButtonSpec = serde_json::from_value({
-            let mut value = serde_json::json!({"label": "Edit", "entry": "edit"});
-            if let Some(enabled) = enabled {
-                value["enabled"] = enabled;
-            }
-            value
-        })
-        .unwrap();
-        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Toolbar(vec![spec]) }] };
-        if let Some(picked) = picked {
-            panel.data.set_data(&[Datum { path: "/picked".into(), value: UiValue::Flag(picked) }]).unwrap();
-            panel.data.merge_frame();
-        }
-        let ctx = crate::fonts::test_context();
-        let mut actions = Vec::new();
-        let mut frame = |events| {
-            crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
-                super::plugin::draw(ui, &panel, 0, &mut actions, "mm", 0);
-            });
-        };
-        frame(Vec::new());
-        let at = crate::scenario::rect_of("plugin-panel:machining:tools:button:edit").unwrap().center();
-        frame(crate::test_support::pointer(at, true));
-        frame(crate::test_support::pointer(at, false));
-        frame(Vec::new());
-        assert_eq!(actions.len(), expected, "enabled={:?}, picked={picked:?}", panel.panel.layout);
-    }
 }
