@@ -937,6 +937,47 @@ fn whole_body_overlap_contradicted_rejects_partial_overlap_claiming_entire_body(
     assert_eq!(super::impossible_overlap(&partial_mass, screw, plate), None);
 }
 
+/// A hollow tube (Ø20 / Ø16, 40 long) seated in an annular groove of a
+/// housing, around the housing's pin (0.2 mm clear on both sides), its box inside the housing's.
+/// A shared part claimed equal to the whole tube is refused: the tube's centre and box quarter
+/// points all lie in its own hole, so they can't tell; points in its walls classify outside the
+/// housing. The same tube embedded in a solid block is a genuine whole-tube overlap and stands.
+#[test]
+fn whole_body_overlap_of_a_hollow_tube_is_checked_in_its_walls() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "corner": [-20, -20, 0], "operation": "new", "body_name": "Housing"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10.2, "height": 46, "base": [0, 0, 5], "operation": "cut", "targets": ["Housing"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 7.8, "height": 45, "base": [0, 0, 5], "operation": "join", "targets": ["Housing"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 8], "operation": "new", "body_name": "Tube"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 42, "base": [0, 0, 7], "operation": "cut", "targets": ["Tube"]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 50, "corner": [-20, -20, 0], "operation": "new", "body_name": "Solid"}));
+
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["Tube", "Housing"]}));
+    assert_eq!(i["count"], 0, "{i}");
+    let embedded = run(&mut s, "inspect.interference", json!({"bodies": ["Tube", "Solid"]}));
+    assert_eq!(embedded["count"], 1, "{embedded}");
+
+    let st = s.world_state().unwrap();
+    let housing = &st.body("Housing").unwrap().body;
+    let solid = &st.body("Solid").unwrap().body;
+    let tube = &st.body("Tube").unwrap().body;
+    let tube_mass = solidcraft_kernel::measure_mass(tube).unwrap();
+    let want = std::f64::consts::PI * (100.0 - 64.0) * 40.0;
+    assert!((tube_mass.volume - want).abs() < 1e-3 * want, "{}", tube_mass.volume);
+
+    let refused = |r: &Option<String>| r.as_deref().is_some_and(|r| r.contains("interior points classify outside"));
+    let rejected = super::impossible_overlap(&tube_mass, tube, housing);
+    assert!(refused(&rejected), "{rejected:?}");
+    let rejected_swapped = super::impossible_overlap(&tube_mass, housing, tube);
+    assert!(refused(&rejected_swapped), "{rejected_swapped:?}");
+    let rejected_unchecked = super::unchecked_overlap_invalid(&tube_mass, tube, housing);
+    assert!(refused(&rejected_unchecked), "{rejected_unchecked:?}");
+
+    assert_eq!(super::impossible_overlap(&tube_mass, tube, solid), None);
+    assert_eq!(super::unchecked_overlap_invalid(&tube_mass, tube, solid), None);
+    assert!((f(&embedded["interferences"][0]["volume_mm3"]) - tube_mass.volume).abs() < 1e-4 * want, "{embedded}");
+}
+
 /// A surface body cutting through a solid is never passed as clear: its pair is listed under
 /// `unchecked` as an open body. A closed pair beside it is still intersected.
 #[test]

@@ -624,6 +624,15 @@ impl Body {
         points.iter().map(|p| self.classify_point(*p)).collect()
     }
 
+    /// Points strictly inside its material, one under each of up to `max` faces: refused, the
+    /// stub has no kernel to step under a face.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn material_points(&self, _max: usize) -> Result<Vec<Vec3>> {
+        refused("Body::material_points")
+    }
+
     /// Face `face`'s surface exactly (canonical index), as its kernel gives it; `None` past the
     /// faces, or (counted) where its kernel gives none.
     #[must_use]
