@@ -42,9 +42,12 @@ pub(super) fn fitted_pcurve(on: &SurfaceEval, curve: &Curve, [t0, t1]: [f64; 2],
     solidcore_ops::cone_gap::hermite_pcurve(&samples, t0, t1)
 }
 
-/// Whether corner `c` lies ahead of `p` on the way to `toward`.
-pub(super) fn lies_ahead(p: Vec3, c: Vec3, toward: Vec3) -> bool {
-    solidcore_ops::cone_gap::lies_ahead(arr(p), arr(c), arr(toward))
+/// The corners of `corners` a corner at `p` of a stretching cone can move to: those ahead of it
+/// on the way to the middle of the deleted face's corners `deleted`, or all where none is.
+pub(super) fn corners_ahead(p: Vec3, corners: &[Vec3], deleted: &[Vec3]) -> Vec<Vec3> {
+    let corners: Vec<[f64; 3]> = corners.iter().map(|c| arr(*c)).collect();
+    let deleted: Vec<[f64; 3]> = deleted.iter().map(|c| arr(*c)).collect();
+    solidcore_ops::cone_gap::corners_ahead(arr(p), &corners, &deleted).into_iter().map(Vec3::from).collect()
 }
 
 /// Whether two parametrisations of a surface at a point, by their partial derivatives, have their

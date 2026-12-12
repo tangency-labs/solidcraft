@@ -80,13 +80,18 @@ impl GapCone {
         } else {
             let disc = qb * qb - 4.0 * qa * qc;
             let scale = qb * qb + 4.0 * qa.abs() * (wa * wa + c2 * w0.dot(w0));
-            let disc = if disc < 0.0 && disc > -1e-12 * scale {
+            // within rounding of zero either way: a double root
+            let disc = if disc.abs() <= 1e-12 * scale {
                 0.0
             } else {
                 disc
             };
             if disc < 0.0 {
                 Vec::new()
+            } else if disc == 0.0 {
+                // a double root (a grazing line, or one through the apex across the axis): one
+                // touching point, not two
+                vec![-qb / (2.0 * qa)]
             } else {
                 let s = disc.sqrt();
                 vec![(-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa)]
@@ -152,11 +157,29 @@ impl GapCone {
     }
 }
 
-/// Whether corner `c` lies ahead of `p` on the way to `toward`: on the side of the plane through
-/// `p` normal to `toward - p` that `toward` is on.
+/// The corners of `corners` a corner at `p` of a stretching cone can move to: those ahead of `p`
+/// on the way to where the deleted face lay, on the side of the plane through `p` normal to the
+/// direction to the middle of `deleted` (the deleted face's corners). A line can cross a cone
+/// twice as far either way from a corner on it (a countersink's corner between them): the
+/// corner goes the way the deleted face lay. All of `corners` where `deleted` is empty or none
+/// lies ahead.
 #[must_use]
-pub fn lies_ahead(p: Vec3, c: Vec3, toward: Vec3) -> bool {
-    (c - p).dot(toward - p) > 0.0
+pub fn corners_ahead(p: Vec3, corners: &[Vec3], deleted: &[Vec3]) -> Vec<Vec3> {
+    let Some(&first) = deleted.first() else {
+        return corners.to_vec();
+    };
+    let sum = deleted.iter().skip(1).fold(first, |s, x| s + *x);
+    let toward = sum * (1.0 / deleted.len() as f64);
+    let ahead: Vec<Vec3> = corners
+        .iter()
+        .copied()
+        .filter(|c| (*c - p).dot(toward - p) > 0.0)
+        .collect();
+    if ahead.is_empty() {
+        corners.to_vec()
+    } else {
+        ahead
+    }
 }
 
 /// Whether two parametrisations of one surface at a point, with partial derivatives `(su, sv)`
@@ -225,8 +248,11 @@ pub fn hermite_pcurve(
 /// The arc of a quadric's plane section from `a` to `b` (both on the surface and on the plane
 /// with normal `n`), exactly, as a rational quadratic: the surface given by its implicit form
 /// `f` (zero on it), that form's gradient and a test that a point lies on it within a distance.
-/// `None` where the section between them is no single conic arc (tangents that do not meet
-/// ahead of both ends, or no shoulder between the chord and the control point).
+/// The control point is where the section's tangent lines at `a` and `b` meet, whichever way
+/// along them; the arc is the one inside the triangle it makes with the chord (positive middle
+/// weight), and it must cross the line from the chord's middle to the control point on the
+/// surface. `None` where the section between them is no single conic arc (parallel tangents, a
+/// control point on the chord, or no shoulder between the chord and the control point).
 pub(crate) fn conic_arc(
     f: impl Fn(Vec3) -> f64,
     grad: impl Fn(Vec3) -> Vec3,
@@ -240,32 +266,29 @@ pub(crate) fn conic_arc(
     if chord.length() <= tol {
         return None;
     }
-    // The section's tangent at p: across the plane's normal and the surface's.
+    // The section's tangent line at p: across the plane's normal and the surface's. Its sense
+    // is not taken from the chord: an end tangent of a short arc can point away from it.
     let tangent = |p: Vec3| -> Option<Vec3> {
         let t = n.cross(grad(p));
         let l = t.length();
-        (l > f64::EPSILON).then(|| {
-            t * (if t.dot(chord) >= 0.0 {
-                1.0 / l
-            } else {
-                -1.0 / l
-            })
-        })
+        (l > f64::EPSILON).then(|| t * (1.0 / l))
     };
     let (ta, tb) = (tangent(a)?, tangent(b)?);
-    // The control point: where a + s ta meets b - r tb (in the plane).
+    // The control point: where the lines a + s ta and b + r tb meet (in the plane), s and r of
+    // either sign.
     let m = ta.cross(tb);
     let mm = m.dot(m);
     if mm <= 1e-18 {
         return None;
     }
     let s = chord.cross(tb).dot(m) / mm;
-    let r = -chord.cross(ta).dot(m) / mm;
-    if s <= tol || r <= tol {
+    let r = chord.cross(ta).dot(m) / mm;
+    let p1 = a + ta * s;
+    if (p1 - (b + tb * r)).length() > tol * 10.0 {
         return None;
     }
-    let p1 = a + ta * s;
-    if (p1 - (b - tb * r)).length() > tol * 10.0 {
+    // a control point on the chord's line makes no arc
+    if chord.cross(p1 - a).length() <= tol * chord.length() {
         return None;
     }
     // The shoulder: where the line from the chord's middle to the control point meets the
@@ -330,6 +353,54 @@ mod tests {
                     .all(|p| p.distance(Vec3::new(0.0, 4.0, 0.0)) < 1e-6),
             "{graze:?}"
         );
+        // A line across the axis through the apex touches the nappe at the apex alone: once.
+        let apex = c.line_hits(Vec3::new(-3.0, 0.0, -4.0), Vec3::new(1.0, 0.0, 0.0), 1e-9);
+        assert_eq!(apex.len(), 1, "{apex:?}");
+        assert!(
+            apex[0].distance(Vec3::new(0.0, 0.0, -4.0)) < 1e-9,
+            "{apex:?}"
+        );
+    }
+
+    /// Points of a rational quadratic arc at 21 even steps.
+    fn arc_points(arc: &ConicArc) -> Vec<Vec3> {
+        (0..=20)
+            .map(|i| {
+                let t = f64::from(i) / 20.0;
+                let basis = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+                let mut hom = [0.0; 4];
+                for (row, bi) in arc.iter().zip(basis) {
+                    for (h, x) in hom.iter_mut().zip(row) {
+                        *h += bi * x;
+                    }
+                }
+                Vec3::new(hom[0] / hom[3], hom[1] / hom[3], hom[2] / hom[3])
+            })
+            .collect()
+    }
+
+    /// The cone x² + y² = z² (apex at the origin, axis +z) cut by the plane z = x + 1, a
+    /// parabola, from (0, -1, 1) to (4, 3, 5): the tangent at the start points away from the
+    /// chord (its dot with it is -4), so a sense taken from the chord turns it the wrong way.
+    #[test]
+    fn an_end_tangent_pointing_away_from_the_chord_still_gives_the_arc() {
+        let c = GapCone {
+            apex: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            half: std::f64::consts::FRAC_PI_4,
+        };
+        let n = Vec3::new(-1.0, 0.0, 1.0) * (1.0 / 2.0_f64.sqrt());
+        let (a, b) = (Vec3::new(0.0, -1.0, 1.0), Vec3::new(4.0, 3.0, 5.0));
+        let arc = c.section(n, a, b, 1e-9).expect("a section");
+        let pts = arc_points(&arc);
+        assert!(arc[1][3] > 0.0, "a positive middle weight");
+        for p in &pts {
+            assert!(
+                c.on_wall(*p, 1e-9) && (p.z - p.x - 1.0).abs() < 1e-9,
+                "{p:?}"
+            );
+        }
+        assert!(pts[0].distance(a) < 1e-12 && pts[20].distance(b) < 1e-12);
     }
 
     #[test]
@@ -355,6 +426,19 @@ mod tests {
             let p = Vec3::new(hom[0] / hom[3], hom[1] / hom[3], hom[2] / hom[3]);
             assert!(c.on_wall(p, 1e-9) && (p.y - 4.0).abs() < 1e-9, "{p:?}");
         }
+    }
+
+    #[test]
+    fn a_corner_moves_the_way_the_deleted_face_lay() {
+        let p = Vec3::new(0.0, 0.0, 0.0);
+        let (left, right) = (Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0));
+        // the deleted face's corners lie on the right: the corner goes right
+        let deleted = [Vec3::new(1.0, 1.0, 0.0), Vec3::new(3.0, -1.0, 0.0)];
+        assert_eq!(corners_ahead(p, &[left, right], &deleted), vec![right]);
+        // with no deleted corners, or none ahead, every corner stays a candidate
+        assert_eq!(corners_ahead(p, &[left, right], &[]), vec![left, right]);
+        let above = [Vec3::new(0.0, 5.0, 0.0)];
+        assert_eq!(corners_ahead(p, &[left, right], &above), vec![left, right]);
     }
 
     #[test]

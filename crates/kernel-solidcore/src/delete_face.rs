@@ -2141,13 +2141,7 @@ impl Gap {
                     .flat_map(|face| face.loops.iter().flatten())
                     .filter_map(|u| asm.ends(u).and_then(|(a, _)| asm.point(a)))
                     .collect();
-                if !pts.is_empty() {
-                    let toward = pts.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, x| s + *x) * (1.0 / pts.len() as f64);
-                    let ahead: Vec<Vec3> = fits.iter().copied().filter(|c| cone::lies_ahead(p, *c, toward)).collect();
-                    if !ahead.is_empty() {
-                        fits = ahead;
-                    }
-                }
+                fits = cone::corners_ahead(p, &fits, &pts);
             }
             let best = fits.iter().min_by(|a, b| a.dist(p).total_cmp(&b.dist(p)));
             if let Some(c) = best {

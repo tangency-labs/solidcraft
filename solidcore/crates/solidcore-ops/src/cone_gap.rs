@@ -102,10 +102,16 @@ impl GapCone {
     }
 }
 
-/// Whether corner `c` lies ahead of `p` on the way to `toward` ([`k::lies_ahead`]).
+/// The corners a corner at `p` of a stretching cone can move to: those ahead of `p` on the way
+/// to the middle of the deleted face's corners `deleted` ([`k::corners_ahead`]).
 #[must_use]
-pub fn lies_ahead(p: [f64; 3], c: [f64; 3], toward: [f64; 3]) -> bool {
-    k::lies_ahead(vec(p), vec(c), vec(toward))
+pub fn corners_ahead(p: [f64; 3], corners: &[[f64; 3]], deleted: &[[f64; 3]]) -> Vec<[f64; 3]> {
+    let corners: Vec<Vec3> = corners.iter().map(|c| vec(*c)).collect();
+    let deleted: Vec<Vec3> = deleted.iter().map(|c| vec(*c)).collect();
+    k::corners_ahead(vec(p), &corners, &deleted)
+        .into_iter()
+        .map(arr)
+        .collect()
 }
 
 /// Whether two parametrisations of a surface at a point have their natural normals on the same
