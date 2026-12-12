@@ -1036,13 +1036,15 @@ impl FilletRemoval {
 
         if let Some(side) = side_edge {
             // Not upstream: the new corner at the side edge's other end leaves nothing of it
-            // (a drop onto the end of the curve's own range may not converge there).
+            // (a drop onto the end of the curve's own range may not converge there). Not for an
+            // exact-only removal (Move/Offset Faces, a Fillet's run-out fill): those keep the
+            // drop below, so their results stay as they were (#27130).
             let far = edge::other_vertex(b, side, corner.vertex)?;
             let at_far = match far {
                 Some(far) => vertex::point(b, far)?.closer_than(tol, new_vtx_pt),
                 None => false,
             };
-            if at_far {
+            if !self.exact_only && at_far {
                 let corner = self.corner_mut(which_end, which_side)?;
                 corner.side_edge_collapses = true;
                 corner.new_side_edge_extension_3d = None;
