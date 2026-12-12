@@ -129,6 +129,35 @@ pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) ->
     vector::distance_along(point, origin, direction)
 }
 
+/// Whether `to` places a body as `from` does but for a turn about the line through `on` along
+/// `dir` (any length), both in the body's own frame: two points of that line `reach` apart stay
+/// within `tol` of where `from` put them, and a point `reach` off it stays as far from each of
+/// them, within `tol`. A body that is a whole solid of revolution about that line fills the same
+/// space under both. `false` for a `dir` of no length or a number that is not finite.
+#[must_use]
+pub fn turned_about_axis(
+    from: &Matrix,
+    to: &Matrix,
+    on: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    tol: f64,
+) -> bool {
+    let Ok([along, side, _]) = vector::unit_ortho_vectors(dir, None) else {
+        return false;
+    };
+    let apart = |a: [f64; 3], b: [f64; 3]| vector::length(vector::sub(a, b));
+    let (p, q) = (on, vector::add(on, vector::scaled(along, reach)));
+    let off = vector::add(on, vector::scaled(side, reach));
+    let still = |v: [f64; 3]| apart(apply_point(from, v), apply_point(to, v)) <= tol;
+    let (pf, qf) = (apply_point(from, p), apply_point(from, q));
+    let (off_from, off_to) = (apply_point(from, off), apply_point(to, off));
+    still(p)
+        && still(q)
+        && (apart(off_from, pf) - apart(off_to, pf)).abs() <= tol
+        && (apart(off_from, qf) - apart(off_to, qf)).abs() <= tol
+}
+
 /// Whether every coordinate is finite.
 fn finite3(v: [f64; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
@@ -562,5 +591,42 @@ mod eased_pose_tests {
         for i in 0..3 {
             assert!((at[i] - (a[i] + (b[i] - a[i]) * e)).abs() < 1e-12, "{at:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod turned_about_axis_tests {
+    use super::*;
+
+    /// A turn about the line through (5, 0, 0) along Z leaves that line where it was; the same
+    /// turn about the origin moves it, and so does a shift along X.
+    #[test]
+    fn only_a_turn_about_the_line_keeps_it() {
+        let (on, dir) = ([5.0, 0.0, 0.0], [0.0, 0.0, 2.0]);
+        let about_line = rotation(on, dir, 1.0);
+        let about_origin = rotation([0.0; 3], dir, 1.0);
+        assert!(about_line.is_ok_and(|m| turned_about_axis(&IDENTITY, &m, on, dir, 50.0, 1e-9)));
+        assert!(about_origin.is_ok_and(|m| !turned_about_axis(&IDENTITY, &m, on, dir, 50.0, 1e-6)));
+        let shifted = translation([0.01, 0.0, 0.0]);
+        assert!(shifted.is_ok_and(|m| !turned_about_axis(&IDENTITY, &m, on, dir, 50.0, 1e-3)));
+        assert!(!turned_about_axis(
+            &IDENTITY, &IDENTITY, on, [0.0; 3], 50.0, 1e-3
+        ));
+    }
+
+    /// Both placements may move the body: only how the second differs from the first counts.
+    #[test]
+    fn a_common_placement_cancels() {
+        let (on, dir) = ([0.0, 3.0, 0.0], [1.0, 0.0, 0.0]);
+        let place = rotation([1.0, 2.0, 3.0], [0.0, 1.0, 1.0], 0.7);
+        let turn = rotation(on, dir, 2.5);
+        let (Ok(place), Ok(turn)) = (place, turn) else {
+            panic!("rotations")
+        };
+        let turned = concat(&turn, &place);
+        assert!(
+            turned_about_axis(&place, &turned, on, dir, 20.0, 1e-9),
+            "{turned:?}"
+        );
     }
 }
