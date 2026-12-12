@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use solidcraft_doc::bom;
 use solidcraft_doc::drawing::{self, Drawing};
 use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
 use solidcraft_kernel::api::record::brep::{Loop, OrientedEdge};
@@ -503,6 +504,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // undoing it again) takes the results it has.
     let was = Snapshot {
         part: snap.part,
+        numbers: snap.numbers.clone(),
         steps: snap.steps,
         section: snap.section.as_ref().map(|_| s.section_state()),
         evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
@@ -517,7 +519,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     let offered = if snap.part.is_none() { snap.evaluated.take() } else { None };
     let mut snap = match snap.part {
         Some(id) => Snapshot {
-            doc: drawing_from(&s.doc, &snap.doc, id),
+            doc: drawing_from(&s.doc, &snap.doc, id, &snap.numbers),
             active_sheet_sketch: snap.active_sheet_sketch.clone(),
             section: snap.section.clone(),
             ..was.clone()
@@ -589,8 +591,9 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     Ok(was)
 }
 
-/// `doc` with its drawing `id` as `step` has it.
-fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> {
+/// `doc` with its drawing `id`, and the item numbers of the bill of materials views `numbers`, as
+/// `step` has them: those views are the ones the drawing's step renumbered.
+fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, numbers: &[(u64, bom::View)]) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
         // Bodies renamed since the step keep their references.
@@ -598,6 +601,9 @@ fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> 
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
+    }
+    if !numbers.is_empty() {
+        bom::put_back(Arc::make_mut(&mut doc), step, numbers);
     }
     doc
 }

@@ -2329,6 +2329,48 @@ fn hostile_quantities_are_refused_without_a_change() {
     assert_eq!(s.undo.len(), undo);
 }
 
+/// Each row of a reply as `assembly.bom` gives it: item, definition, and its numbering flags.
+fn items(r: &Value) -> Vec<(String, String, String)> {
+    let named = |row: &Value| row["definition"].as_str().unwrap().to_string();
+    numbers(r).into_iter().zip(r["rows"].as_array().unwrap()).map(|((item, _, flags), row)| (item, named(row), flags)).collect()
+}
+
+fn item_row(item: &str, definition: &str) -> (String, String, String) {
+    (item.into(), definition.into(), String::new())
+}
+
+/// Parts and a virtual component added to a numbered view, with no row removed, number it 1 to n with no gap (#3874).
+#[test]
+fn rows_added_to_a_numbered_view_with_none_removed_leave_no_gap() {
+    for (levels, first) in [("top", ["Plate", "Hinge"]), ("flat", ["Plate", "Pin"])] {
+        let mut s = assembly();
+        run(&mut s, "assembly.bom.renumber", json!({"levels": levels}));
+        // Partway through, as @sshwarts did: a part, then a virtual component, then another part.
+        part(&mut s, "Bracket", "BR-001", "");
+        run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+        part(&mut s, "Clip", "CL-001", "");
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels}));
+        let want = [item_row("1", first[0]), item_row("2", first[1]), item_row("3", "Bracket"), item_row("4", "Grease"), item_row("5", "Clip")];
+        assert_eq!(items(&r), want, "{levels}: {r}");
+    }
+}
+
+/// A row removed from a numbered view leaves a gap a later row doesn't fill (1, 2, 4, 5), by design, until a renumber closes it.
+#[test]
+fn a_removed_row_leaves_a_gap_until_a_renumber() {
+    let mut s = assembly();
+    part(&mut s, "Bracket", "BR-001", "");
+    part(&mut s, "Clip", "CL-001", "");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Plate"), item_row("4", "Hinge")]);
+    run(&mut s, "component.delete", json!({"component": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Grease", "virtual": true}));
+    let r = run(&mut s, "assembly.bom", json!({"levels": "top"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("4", "Hinge"), item_row("5", "Grease")], "{r}");
+    let r = run(&mut s, "assembly.bom.renumber", json!({"levels": "top", "order": "item"}));
+    assert_eq!(items(&r), [item_row("1", "Bracket"), item_row("2", "Clip"), item_row("3", "Hinge"), item_row("4", "Grease")], "the same order");
+}
+
 /// With `mass`, the CSV ends in a `mass_g` column carrying each row's mass as JSON gives it, an
 /// empty field where JSON has null; without it the columns are unchanged.
 #[test]

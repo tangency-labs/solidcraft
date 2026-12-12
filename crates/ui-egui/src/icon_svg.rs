@@ -155,7 +155,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(candidates.len(), 44);
+        assert_eq!(candidates.len(), 43);
     }
 
     #[test]

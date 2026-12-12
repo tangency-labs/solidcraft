@@ -90,6 +90,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::drawing_workspace::edit(app, object, at);
             }
         }
+        // The list right-clicked, not the sheet's only one, as the ribbon's Renumber takes.
+        "drawing.parts_list.renumber" if item.params.is_some() => {
+            if let Err(error) = app.run("drawing.parts_list.renumber", p.clone()) {
+                app.set_status(error, true);
+            }
+        }
         "ui.drawingHideBody" => {
             if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
                 && let Ok(body) =
