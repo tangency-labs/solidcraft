@@ -270,14 +270,17 @@ fn a_root_pattern_recuts_the_source_component_after_its_plate_grows() {
             vec!["Pocket"]
         };
         let pattern = run(&mut s, "solid.pattern.rectangular", json!({"features": features, "dir1": [1, 0, 0], "count1": 2, "spacing1": 50}));
-        assert_eq!(pattern["warning"], format!("1 of {} cut copies remove no material", features.len()));
+        // The first copy takes `Small` away, before the plate grows and after: the pattern says so.
+        let removed = if consume_root_body { Some("the copies remove all of `Small`") } else { None };
+        let missed = format!("1 of {} cut copies remove no material", features.len());
+        assert_eq!(pattern["warning"], removed.map_or(missed.clone(), |r| format!("{missed}; {r}")));
 
         run(&mut s, "parameters.change", json!({"name": "L", "expression": "70 mm"}));
         let expected = 70.0 * 20.0 * 10.0 - 6.0 * 6.0 * 10.0 - 2.0 * 4.0 * 4.0 * 10.0;
         let measured = volume(&mut s);
         assert!((measured - expected).abs() < 1e-6, "{features:?}: resized plate measures {measured}, expected {expected}");
         let result = s.model.result(pattern["feature"].as_u64().unwrap()).unwrap();
-        assert!(result.error.is_none() && result.warning.is_none(), "{result:?}");
+        assert!(result.error.is_none() && result.warning.as_deref() == removed, "{result:?}");
     }
 }
 
