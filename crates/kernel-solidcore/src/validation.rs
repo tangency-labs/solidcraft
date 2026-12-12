@@ -354,7 +354,7 @@ fn test_names(text: &str) -> Option<Vec<&str>> {
         if line.ends_with("failed tests:") || line.ends_with("failed test:") {
             continue;
         }
-        let end = [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().unwrap_or(line.len());
+        let end = [line.find(" ("), line.find(" [owner"), line.find(" [edge")].into_iter().flatten().min().unwrap_or(line.len());
         let name = line.get(..end)?.trim_end();
         name.contains("::Test #").then_some(())?;
         names.push(name);
@@ -508,7 +508,8 @@ pub(crate) fn inherited_untouched_curve_cusps(
     if changed_faces.is_empty() && changed_edges.is_empty() {
         return true;
     }
-    matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(None))
+    // GATE: the waiver keeps the result only on a local check that ran and passed.
+    matches!(failing_check_local(body, &changed_faces, &changed_edges), Ok(Checked::Passed))
 }
 
 /// SMLib's warning-level tests of a B-spline curve: each is labelled a warning in SMLib's own
@@ -564,10 +565,12 @@ pub(crate) fn inherited_untouched_warnings(
     let (Some(history), Some((changed_faces, changed_edges))) = (body.history(), changed_entities_from_history(body)) else {
         return false;
     };
+    // GATE: the waiver keeps the result only on a local check that ran; one that did not run
+    // proves nothing of what the step made.
     let made = match failing_check_local(body, &changed_faces, &changed_edges) {
-        Ok(None) => return true,
-        Ok(Some(made)) => made,
-        Err(_) => return false,
+        Ok(Checked::Passed) => return true,
+        Ok(Checked::Failed(made)) => made,
+        Ok(Checked::NotChecked(_)) | Err(_) => return false,
     };
     // What the changed entities came from, operand by operand.
     let mut from: Vec<(Vec<usize>, Vec<usize>)> = vec![(Vec::new(), Vec::new()); operands.len()];
@@ -598,10 +601,11 @@ pub(crate) fn inherited_untouched_warnings(
         if faces.is_empty() && edges.is_empty() {
             continue;
         }
+        // An operand whose check did not run had warnings nobody counted: nothing is waived.
         match failing_check_local(operand, &faces, &edges) {
-            Ok(Some(f)) => f.tests.into_iter().for_each(|t| *had.entry(t.name).or_insert(0) += t.times),
-            Ok(None) => {}
-            Err(_) => return false,
+            Ok(Checked::Failed(f)) => f.tests.into_iter().for_each(|t| *had.entry(t.name).or_insert(0) += t.times),
+            Ok(Checked::Passed) => {}
+            Ok(Checked::NotChecked(_)) | Err(_) => return false,
         }
     }
     made.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS) && t.times <= had.get(&t.name).copied().unwrap_or(0))
@@ -686,28 +690,149 @@ fn verdict(what: &str, body: Option<&Body>, check: Result<DecodedCheck>, operand
     }
 }
 
-/// SMLib's check of a body as an operation on it takes it ([`Body::smlib`], at every test): what
-/// it fails, or `None` when it passes or is not SMLib's to make (a mesh body, one SMLib refuses
-/// outright: [`Body::smlib_refusal`] says why). A check that cannot run is the error why.
+/// What SMLib's check of a body found ([`failing_check`], [`failing_check_local`]): it passed,
+/// it failed, or it did not run on the body at all. A check that did not run says nothing for
+/// or against the body: a step that keeps a result only once its check passes takes
+/// [`Checked::NotChecked`] as not verified ([`Checked::gate`]), and what reports the check says
+/// "not checked" (or "not applicable"), never "valid".
+#[derive(Clone, Debug, PartialEq)]
+pub enum Checked {
+    /// The check ran and passed.
+    Passed,
+    /// The check ran and failed: what it found.
+    Failed(CheckFailure),
+    /// The check did not run on the body: why.
+    NotChecked(NotChecked),
+}
+
+/// Why SMLib's check did not run on a body ([`Checked::NotChecked`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NotChecked {
+    /// A mesh body: SMLib's check is of a B-rep, and does not apply.
+    Mesh,
+    /// SMLib refuses the body outright ([`Body::smlib_refusal`]): why, as it words it. The body
+    /// may still be a valid solidcore body that SMLib cannot take.
+    Refused(String),
+}
+
+impl std::fmt::Display for NotChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotChecked::Mesh => write!(f, "not applicable: a mesh body has no B-rep for SMLib's check"),
+            NotChecked::Refused(why) => write!(f, "not checked: SMLib refuses the body ({why})"),
+        }
+    }
+}
+
+impl std::fmt::Display for Checked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Checked::Passed => write!(f, "SMLib's check passes it"),
+            Checked::Failed(failure) => write!(f, "SMLib's check fails it: {failure}"),
+            Checked::NotChecked(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl Checked {
+    /// The check's failure, when it ran and failed.
+    pub fn failure(&self) -> Option<&CheckFailure> {
+        match self {
+            Checked::Failed(failure) => Some(failure),
+            Checked::Passed | Checked::NotChecked(_) => None,
+        }
+    }
+
+    /// [`Checked::failure`], taken.
+    pub fn into_failure(self) -> Option<CheckFailure> {
+        match self {
+            Checked::Failed(failure) => Some(failure),
+            Checked::Passed | Checked::NotChecked(_) => None,
+        }
+    }
+
+    /// Whether the check ran and passed. A check that did not run did not pass.
+    pub fn passed(&self) -> bool {
+        matches!(self, Checked::Passed)
+    }
+
+    /// The check as a step that keeps a result only once it passes reads it: `None` when it
+    /// passed, the failure when it failed, and the error why when it did not run on a B-rep
+    /// (SMLib refuses the body), so the step does not take an unchecked result as verified. A
+    /// mesh body reads as it always has, `None`: SMLib's check does not apply to it.
+    ///
+    /// # Errors
+    /// SMLib refuses the body, so its check did not run.
+    pub fn gate(self) -> Result<Option<CheckFailure>> {
+        match self {
+            Checked::Passed | Checked::NotChecked(NotChecked::Mesh) => Ok(None),
+            Checked::Failed(failure) => Ok(Some(failure)),
+            Checked::NotChecked(why @ NotChecked::Refused(_)) => Err(KernelError::Failed(format!("SMLib's check did not run: {why}"))),
+        }
+    }
+
+    /// The check of `body` that does not run: a mesh body, or one SMLib refuses outright.
+    fn not_run(body: &Body) -> Option<Checked> {
+        if body.is_mesh() {
+            return Some(Checked::NotChecked(NotChecked::Mesh));
+        }
+        #[cfg(test)]
+        if FORCED_REFUSAL.get() {
+            return Some(Checked::NotChecked(NotChecked::Refused("refused for a test".into())));
+        }
+        body.smlib_refusal().map(|r| Checked::NotChecked(NotChecked::Refused(r.why.clone())))
+    }
+
+    /// The check whose failure, if any, is `failure`: it ran.
+    fn ran(failure: Option<CheckFailure>) -> Checked {
+        failure.map_or(Checked::Passed, Checked::Failed)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: every B-rep's check on this thread reads as one SMLib refuses ([`with_check_refused`]).
+    static FORCED_REFUSAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For tests: `f` run with every B-rep's check on this thread ([`failing_check`],
+/// [`failing_check_local`]) reading as [`NotChecked::Refused`], as for a body SMLib refuses.
+#[cfg(test)]
+pub(crate) fn with_check_refused<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCED_REFUSAL.set(false);
+        }
+    }
+    FORCED_REFUSAL.set(true);
+    let _reset = Reset;
+    f()
+}
+
+/// SMLib's check of a body as an operation on it takes it ([`Body::smlib`], at every test): it
+/// passes, what it fails, or that it did not run because it is not SMLib's to make (a mesh body,
+/// one SMLib refuses outright: [`Body::smlib_refusal`] says why). A check that did not run is
+/// never a pass ([`Checked`]). A check that cannot run on a body SMLib takes is the error why.
 ///
 /// The check runs on a copy of the body's SMLib form, which it owns, so the token over this
 /// thread's work stops it ([`solidcraft_smlib::Brep::check_owned`]), as it stops a feature's
 /// detached check ([`KeptCheck`]): an import stopped part way stops in the check too.
-pub fn failing_check(body: &Body) -> Result<Option<CheckFailure>> {
-    if body.is_mesh() || body.smlib_refusal().is_some() {
-        return Ok(None);
+pub fn failing_check(body: &Body) -> Result<Checked> {
+    if let Some(not_run) = Checked::not_run(body) {
+        return Ok(not_run);
     }
     // Known already, unless the work is stopped: a stopped check says so, as it always has.
     if !solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
         && let Some(known) = known_check(body)
     {
-        return Ok(check_failure_of(&known));
+        return Ok(Checked::ran(check_failure_of(&known)));
     }
     let copy = body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib copy", e))?;
     let check = copy.check_owned(solidcraft_smlib::CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
     let failure = check_failure_of(&check);
     know(body, |k| k.check = Some(check));
-    Ok(failure)
+    Ok(Checked::ran(failure))
 }
 
 /// What is known of a body's record, made once and shared by the body's clones
@@ -827,11 +952,12 @@ pub(crate) fn know(body: &Body, f: impl FnOnce(&mut Known)) {
 /// body's. For an edit of a body that passed the check, with `faces` the faces it changed (and
 /// those beside an edge it changed) and `edges` the edges it changed, it is the check's verdict
 /// on what the edit made; it proves nothing of the rest. It runs on the SMLib form the body keeps.
-/// `None` where they pass, or the body is not SMLib's to check; a check that cannot run is the
-/// error why. Where SMLib numbers the body unlike its record, it is the whole check.
-pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize]) -> Result<Option<CheckFailure>> {
-    if body.is_mesh() || body.smlib_refusal().is_some() {
-        return Ok(None);
+/// [`Checked::NotChecked`] where the body is not SMLib's to check, never a pass; a check that
+/// cannot run on a body SMLib takes is the error why. Where SMLib numbers the body unlike its
+/// record, it is the whole check.
+pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize]) -> Result<Checked> {
+    if let Some(not_run) = Checked::not_run(body) {
+        return Ok(not_run);
     }
     let (brep, order) = crate::native::smlib_operand_ordered(body)?;
     // the record's numbering in SMLib's: as it is, or through the order, one entity each
@@ -846,7 +972,7 @@ pub(crate) fn failing_check_local(body: &Body, faces: &[usize], edges: &[usize])
     });
     let Some((faces, edges)) = numbered else { return failing_check(body) };
     let check = brep.check_local(&faces, &edges, CheckLevel::All).map_err(|e| crate::smlib_error("SMLib's check", e))?;
-    Ok(check_failure_of(&check))
+    Ok(Checked::ran(check_failure_of(&check)))
 }
 
 /// What SMLib's check failed in a body, shown in a line: the interface's.
@@ -861,8 +987,14 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
     // "AssertValid skipped" says why the second half of the check did not run: not a test failed.
     for line in check.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")) {
         // The test's name ends where its values or its owner start.
-        let name = [line.find(" ("), line.find(" [owner")].into_iter().flatten().min().map_or(line, |end| line.get(..end).unwrap_or(line)).trim_end();
-        let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.strip_suffix(']')).map(str::trim).filter(|o| !o.is_empty());
+        let name = [line.find(" ("), line.find(" [owner"), line.find(" [edge")]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(line, |end| line.get(..end).unwrap_or(line))
+            .trim_end();
+        let owner = line.rsplit_once("[owner ").and_then(|(_, rest)| rest.split_once(']')).map(|(owner, _)| owner.trim()).filter(|o| !o.is_empty());
+        let edge = line.rsplit_once("[edge ").and_then(|(_, rest)| rest.split_once(']')).and_then(|(n, _)| n.trim().parse::<u32>().ok());
         let i = match tests.iter().position(|t| t.name == name) {
             Some(i) => i,
             None => {
@@ -870,7 +1002,7 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
                     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
                     digits.parse().ok()
                 });
-                tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), times: 0 });
+                tests.push(FailedTest { name: name.to_string(), number, owners: Vec::new(), edges: Vec::new(), times: 0 });
                 tests.len() - 1
             }
         };
@@ -878,6 +1010,9 @@ pub fn check_failure_of(check: &solidcraft_smlib::CheckReport) -> Option<CheckFa
             t.times += 1;
             if let Some(owner) = owner.filter(|o| !t.owners.iter().any(|known| known == o)) {
                 t.owners.push(owner.to_string());
+            }
+            if let Some(edge) = edge.filter(|e| !t.edges.contains(e)) {
+                t.edges.push(edge);
             }
         }
     }
@@ -973,6 +1108,40 @@ mod tests {
         assert!(detached.run().is_ok(), "a token never stopped changes nothing");
     }
 
+    /// A check that does not run on a body SMLib refuses is not a pass: it says why, a step that
+    /// keeps a result only on a pass reads it as the error why ([`Checked::gate`]), and it words
+    /// itself "not checked", never as valid. The same body checked for real passes.
+    #[test]
+    fn a_check_that_does_not_run_is_not_a_pass() {
+        use solidcore_record::Vec3;
+        let good = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        assert_eq!(failing_check(&good).unwrap(), Checked::Passed);
+        for check in [with_check_refused(|| failing_check(&good)).unwrap(), with_check_refused(|| failing_check_local(&good, &[0], &[0])).unwrap()] {
+            assert_eq!(check, Checked::NotChecked(NotChecked::Refused("refused for a test".into())));
+            assert!(!check.passed() && check.failure().is_none());
+            assert_eq!(check.to_string(), "not checked: SMLib refuses the body (refused for a test)");
+            let gate = check.gate().unwrap_err().to_string();
+            assert!(gate.contains("SMLib's check did not run") && gate.contains("refused for a test"), "{gate}");
+        }
+    }
+
+    /// A mesh body is as it was: SMLib's check does not apply, a gate reads it as it always has
+    /// (nothing against it), and it words itself "not applicable", never as valid.
+    #[test]
+    fn a_mesh_is_not_applicable_and_gates_as_before() {
+        use solidcore_record::Vec3;
+        let tetra = crate::mesh_body(
+            &[Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]],
+        )
+        .unwrap();
+        let check = failing_check(&tetra).unwrap();
+        assert_eq!(check, Checked::NotChecked(NotChecked::Mesh));
+        assert!(!check.passed());
+        assert!(check.to_string().starts_with("not applicable"), "{check}");
+        assert_eq!(check.gate().unwrap(), None);
+    }
+
     /// #17689: [`failing_check`] checks a copy it owns, so a stopped token stops it (an import
     /// stopped part way), and it names each test the check failed, at its site, once.
     #[test]
@@ -987,7 +1156,7 @@ mod tests {
         let r = stop.within(|| failing_check(&bad));
         assert!(r.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "{r:?}");
         // Run again with no token: the body's own SMLib form was not touched by the stopped check.
-        let failure = failing_check(&bad).unwrap().expect("the moved corner fails the check");
+        let failure = failing_check(&bad).unwrap().into_failure().expect("the moved corner fails the check");
         let report = bad.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
         assert_eq!(failure.failures, report.failures);
         let lines: Vec<&str> = report.text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("AssertValid skipped")).collect();
@@ -998,10 +1167,10 @@ mod tests {
                 t.number.map(|n| n.to_string()),
                 t.name.split_once("Test #").map(|(_, r)| r.chars().take_while(char::is_ascii_digit).collect())
             );
-            assert!(t.owners.iter().all(|o| lines.iter().any(|l| l.starts_with(&t.name) && l.ends_with(&format!("[owner {o}]")))), "{t:?}");
+            assert!(t.owners.iter().all(|o| lines.iter().any(|l| l.starts_with(&t.name) && l.contains(&format!("[owner {o}]")))), "{t:?}");
         }
         assert!(failure.to_string().starts_with(&format!("{} failed test", report.failures)), "{failure}");
-        assert_eq!(failing_check(&good).unwrap(), None, "the box passes");
+        assert_eq!(failing_check(&good).unwrap(), Checked::Passed, "the box passes");
     }
 
     /// BUG-21: a part SMLib's check fails as it is (a B-spline with repeated control points,
@@ -1046,6 +1215,33 @@ mod tests {
             !inherited(&detail(spline), &[Ok(report(spline)), Err(solidcraft_smlib::Error::Argument)]),
             "an operand whose check could not run refuses, whatever the other one fails"
         );
+    }
+
+    /// A check line that carries only an edge tag (no values, no owner) still gives the plain test name.
+    #[test]
+    fn a_line_tagged_with_an_edge_gives_the_plain_test_name() {
+        let names = test_names("1 failed test:\nSmEdge::Test #61 Valid: Bad Edge [edge 7]").expect("a test line");
+        assert_eq!(names, ["SmEdge::Test #61 Valid: Bad Edge"]);
+    }
+
+    #[test]
+    fn a_failed_test_on_an_edge_keeps_its_owner_and_counts_with_the_others() {
+        let line = |edge: u32| {
+            format!(
+                "SmEdge::Test #61 Valid: Bad Edge fails pE->ValidateGeometry(FALSE) check [owner SmEdge] [edge {edge}]
+"
+            )
+        };
+        let check = solidcraft_smlib::CheckReport { failures: 2, text: line(4) + &line(17) };
+        let failure = check_failure_of(&check).unwrap();
+        assert_eq!(failure.tests.len(), 1, "{failure:?}");
+        let test = &failure.tests[0];
+        assert_eq!((test.number, test.times, test.owners.as_slice()), (Some(61), 2, &["SmEdge".to_string()][..]));
+        assert_eq!(test.name, "SmEdge::Test #61 Valid: Bad Edge fails pE->ValidateGeometry(FALSE) check");
+        assert_eq!(test.edges, [4, 17]);
+        assert!(failure.to_string().ends_with("(×2) on edges 4, 17"), "{failure}");
+        let many = solidcraft_smlib::CheckReport { failures: 10, text: (0..10).map(line).collect() };
+        assert!(check_failure_of(&many).unwrap().to_string().ends_with("(×10) on edges 0, 1, 2, 3, 4, 5, 6, 7 and 2 more"));
     }
 
     #[test]
@@ -1487,7 +1683,7 @@ mod tests {
     fn a_part_failing_only_curve_warnings_can_be_cut_away_from_them() {
         use solidcore_record::Vec3;
         let part = box_with_a_slow_edge();
-        let check = failing_check(&part).unwrap().expect("the slow edge fails SMLib's check");
+        let check = failing_check(&part).unwrap().into_failure().expect("the slow edge fails SMLib's check");
         assert!(check.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "only warnings: {check}");
         assert!(check.tests.iter().any(|t| t.name.contains("SpeedPt")), "{check}");
         // The slow edge runs along x at one of the box's y/z extremes: cut the opposite corner.
@@ -1502,7 +1698,7 @@ mod tests {
             if deferred {
                 check_kept(&cut).unwrap_or_else(|e| panic!("{mode:?}: {e}"));
             }
-            let kept = failing_check(&cut).unwrap().expect("the untouched slow edge still warns");
+            let kept = failing_check(&cut).unwrap().into_failure().expect("the untouched slow edge still warns");
             assert!(kept.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "{kept}");
         }
         // A warning the operands never had is the step's own: not waived.
@@ -1540,7 +1736,10 @@ mod tests {
         let again = crate::repair(&part.clone(), &opts).expect_err("refused again");
         assert_eq!(again, first);
         // A check given that is not the part's own is not the record's verdict.
-        let other = CheckFailure { failures: 1, tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), times: 1 }] };
+        let other = CheckFailure {
+            failures: 1,
+            tests: vec![FailedTest { name: "other".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }],
+        };
         let fresh = box_with_a_slow_edge();
         let _ = crate::tolerance_heal::heal_given_check(&fresh, Some(&other));
         assert_eq!(tried(&fresh).tolerance.map(|h| h.on), Some(Some(other.clone())), "kept with the check it decided on");
@@ -1557,7 +1756,7 @@ mod tests {
     fn an_imported_part_failing_only_curve_warnings_is_cut_on_every_side() {
         let text = include_str!("../../../tests/step-regressions/curve_warnings_block.step");
         let part = crate::step_import(text).unwrap().bodies.remove(0).body;
-        let had = failing_check(&part).unwrap().expect("the block fails SMLib's check");
+        let had = failing_check(&part).unwrap().into_failure().expect("the block fails SMLib's check");
         assert!(had.tests.iter().all(|t| matches_named_test(&t.name, WARNING_TESTS)), "only warnings: {had}");
         assert_eq!(had.tests.len(), 5, "{had}");
         let b = part.exact_bounds().unwrap();
@@ -1581,7 +1780,7 @@ mod tests {
                     }
                     let removed = volume - crate::measure(&cut).unwrap().volume;
                     assert!(removed > 0.0, "axis {axis} top {top}: the slab cuts the block ({removed})");
-                    let left = failing_check(&cut).unwrap().expect("the edge still warns");
+                    let left = failing_check(&cut).unwrap().into_failure().expect("the edge still warns");
                     for t in &left.tests {
                         let before = had.tests.iter().find(|h| h.name == t.name).map_or(0, |h| h.times);
                         assert!(matches_named_test(&t.name, WARNING_TESTS) && t.times <= before, "axis {axis} top {top}: {left}");

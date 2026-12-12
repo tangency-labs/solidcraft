@@ -2630,7 +2630,11 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
 /// the self-classification of `own_edge` on its own face to `own_edge`, its endpoints, and edges
 /// of `f` adjacent to those endpoints preserves tangent-corner overlaps while preventing an
 /// unrelated vertex or parallel edge of `f` across a narrow `(1e-5, 2e-5]` gap from falsely
-/// splitting `own_edge` on its own face.
+/// splitting `own_edge` on its own face. A point or a range of `own_edge` on such an adjacent
+/// edge that lies in their run to the vertex they share, proved within the tolerance, is
+/// their contact at that vertex ([`crate::intersect::curve_class::shared_vertex_run`],
+/// #15417): the classification names `own_edge` for this run, and its earlier value is
+/// restored before returning.
 #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
     k: &Kernel,
@@ -2646,6 +2650,10 @@ pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
 ) -> Result<bool> {
     let earlier = cc.seam_hint();
     cc.set_seam_hint(face_has_seam_known.map(|s| (objects.face(f), s)));
+    // the own edge is named for this run: its run along a neighbour edge to the vertex
+    // they share is their contact at that vertex (`curve_class::shared_vertex_run`)
+    let earlier_own = cc.own_edge();
+    cc.set_own_edge(own_edge.map(|e| objects.edge(e)));
     let result = curve_on_classify_body(
         k,
         f,
@@ -2658,6 +2666,7 @@ pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
         own_edge,
     );
     cc.set_seam_hint(earlier);
+    cc.set_own_edge(earlier_own);
     result
 }
 

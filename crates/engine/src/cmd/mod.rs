@@ -27,6 +27,7 @@ macro_rules! planned {
     };
 }
 
+pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
@@ -118,9 +119,9 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
-pub(crate) use construct::picked_axis;
+pub(crate) use construct::picked_axis_in;
 pub use construct::picked_axis_refs;
-pub(crate) use construct::picked_plane;
+pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
@@ -182,6 +183,7 @@ pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
+pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;

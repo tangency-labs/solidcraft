@@ -125,82 +125,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Align { bodies, from, to, from_normal, to_normal, flip, from_plane, to_plane, axes, from_frame, to_frame, angle } => {
-            // A plane on either side is worked out now, so the bodies follow it when it moves.
-            let (mut from, mut from_normal) = (from.0, from_normal.and_then(|n| n.normalized()));
-            if let Some(p) = from_plane {
-                let pl = doc.resolve_plane_in(vals, p, 0, f.component, Some(&*st))?;
-                (from, from_normal) = (pl.origin, Some(pl.normal()));
-            }
-            // So is a frame (#6257): its origin and z, found again from the geometry.
-            if let Some(fr) = from_frame {
-                let (o, z) = fr.resolve(doc, st)?;
-                (from, from_normal) = (o, Some(z));
-            }
-            let target = match to_frame {
-                Some(_) => None,
-                None => to_plane.as_ref().map(|p| doc.resolve_plane_in(vals, p, 0, f.component, Some(&*st))).transpose()?,
-            };
-            let (to, to_normal) = match (to_frame, &target) {
-                (Some(fr), _) => fr.resolve(doc, st).map(|(o, z)| (o, Some(z)))?,
-                (None, Some(pl)) => (pl.origin, Some(pl.normal())),
-                (None, None) => (to.0, to_normal.and_then(|n| n.normalized())),
-            };
-            let mut m = translation(Vec3::ZERO);
-            if let (Some(a), Some(b)) = (from_normal, to_normal) {
-                // Turn `a` onto −b (faces meet) or b (flipped), about the `from` point.
-                let want = if *flip { b } else { b * -1.0 };
-                let axis = a.cross(want);
-                let ang = axis.len().det_atan2(a.dot(want));
-                let axis = axis.normalized().unwrap_or_else(|| a.any_perp());
-                if ang.abs() > 1e-12 {
-                    m = rotation(from, axis, ang);
-                }
-            }
-            // Onto a plane the point goes straight along the plane's normal (nothing slides
-            // across it); onto a point it lands on it.
-            let d = match (&target, to_normal) {
-                (Some(_), Some(n)) => n * (to - from).dot(n),
-                _ => to - from,
-            };
-            // Point-to-point alignment can keep only the chosen world X/Y/Z directions,
-            // stored in the bodies' frame. A missing list means all three (the full offset).
-            let d = match axes {
-                None => d,
-                Some(dirs) if dirs.is_empty() => {
-                    return Err(DocError::Invalid("the align axes enable none of X, Y and Z".into()));
-                }
-                Some(dirs) => {
-                    let mut kept = Vec3::ZERO;
-                    let mut used = false;
-                    for a in dirs {
-                        if let Some(a) = a.0.normalized() {
-                            kept += a * d.dot(a);
-                            used = true;
-                        }
-                    }
-                    if !used {
-                        return Err(DocError::Invalid("the align axes have no direction".into()));
-                    }
-                    kept
-                }
-            };
-            m[3][0] += d.x;
-            m[3][1] += d.y;
-            m[3][2] += d.z;
-            // Then the turn about the target's direction, through where `from` landed.
-            if let Some(e) = angle {
-                let a = val(vals, e, Kind::Angle)?;
-                if !a.is_finite() {
-                    return Err(DocError::Invalid("the Align angle is not a finite number".into()));
-                }
-                let n = to_normal.ok_or_else(|| {
-                    DocError::Invalid("an Align angle turns about the target's direction: move onto a frame, a face or a plane".into())
-                })?;
-                if a.abs() > 1e-12 {
-                    m = crate::mat_mul(&rotation(apply_point(&m, from), n, a), &m);
-                }
-            }
+        FeatureKind::Align { bodies, .. } => {
+            let m = align_motion(doc, vals, &f.kind, f.component, st)?;
             if bodies.is_empty() {
                 return Err(DocError::Invalid("no bodies to align".into()));
             }
@@ -230,6 +156,125 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),
     }
+}
+
+/// The move an Align (`kind`, a feature of `component`) makes of its bodies in the model `st`,
+/// in that component's frame, as its evaluation does: the turn that makes the sides meet about
+/// `from`, the offset (along a target plane's normal only), then `angle` about the target's way.
+/// Its preview shows the bodies moving along it. `Invalid` for another kind.
+pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &FeatureKind, component: u64, st: &ModelState) -> Result<crate::Mat> {
+    let FeatureKind::Align {
+        from,
+        to,
+        from_normal,
+        to_normal,
+        flip,
+        flip_moves_only,
+        from_plane,
+        to_plane,
+        axes,
+        from_frame,
+        to_frame,
+        angle,
+        coaxial,
+        ..
+    } = kind
+    else {
+        return Err(DocError::Invalid("not an Align".into()));
+    };
+    use solidcraft_kernel::affine;
+    let unit = |v: Vec3| affine::directed_unit(v.into()).map(Vec3::from);
+    // A plane on either side is worked out now, so the bodies follow it when it moves.
+    let (mut from, mut from_normal) = (from.0, from_normal.and_then(|n| unit(n.0)));
+    if let Some(p) = from_plane {
+        let pl = doc.resolve_plane_in(vals, p, 0, component, Some(st))?;
+        (from, from_normal) = (pl.origin, Some(pl.normal()));
+    }
+    // So is a frame (#6257): its origin and z, found again from the geometry.
+    if let Some(fr) = from_frame {
+        let (o, z) = fr.resolve(doc, st)?;
+        (from, from_normal) = (o, Some(z));
+    }
+    let target = match to_frame {
+        Some(_) => None,
+        None => to_plane.as_ref().map(|p| doc.resolve_plane_in(vals, p, 0, component, Some(st))).transpose()?,
+    };
+    let (to, to_normal) = match (to_frame, &target) {
+        (Some(fr), _) => fr.resolve(doc, st).map(|(o, z)| (o, Some(z)))?,
+        (None, Some(pl)) => (pl.origin, Some(pl.normal())),
+        (None, None) => (to.0, to_normal.and_then(|n| unit(n.0))),
+    };
+    // Flipped, a side that faces no way faces against a plane or frame on the other side.
+    let derive = *flip && !*flip_moves_only;
+    let from_held = from_plane.is_some() || from_frame.is_some();
+    let to_held = to_frame.is_some() || target.is_some();
+    let ways = match (from_normal, to_normal) {
+        (Some(a), Some(b)) => Some((a, b)),
+        (None, Some(b)) if derive && to_held => Some((b * -1.0, b)),
+        (Some(a), None) if derive && from_held => Some((a, a * -1.0)),
+        _ => None,
+    };
+    // Coaxial: onto the target's axis, never a plane (a re-pick may have made the target one).
+    let coaxial = ways.map(|(_, b)| b).filter(|_| *coaxial && target.is_none());
+    let mut m = translation(Vec3::ZERO);
+    if let Some((a, b)) = ways {
+        // Turn `a` onto −b (faces meet) or b (flipped), about the `from` point. Coaxial, the
+        // bodies turn the least way onto the axis, and `flip` turns them over from there.
+        let meet = coaxial.and_then(|_| affine::same_sense(b.into(), a.into())).map_or(b * -1.0, Vec3::from);
+        let want = if *flip { meet * -1.0 } else { meet };
+        if let Some((axis, ang)) = affine::turn_between(a.into(), want.into())
+            && ang.abs() > 1e-12
+        {
+            m = rotation(from, axis.into(), ang);
+        }
+    }
+    // Onto a plane the point goes straight along the plane's normal (nothing slides
+    // across it); onto a point it lands on it.
+    let along = |n: Vec3| affine::distance_along(from.into(), n.into(), to.into());
+    let d = match (&target, to_normal, coaxial) {
+        (Some(_), Some(n), _) => n * along(n),
+        // Across the target's axis only: the bodies keep their place along it.
+        (None, _, Some(n)) => (to - from) - n * along(n),
+        _ => to - from,
+    };
+    // Point-to-point alignment can keep only the chosen world X/Y/Z directions,
+    // stored in the bodies' frame. A missing list means all three (the full offset).
+    let d = match axes {
+        None => d,
+        Some(dirs) if dirs.is_empty() => {
+            return Err(DocError::Invalid("the align axes enable none of X, Y and Z".into()));
+        }
+        Some(dirs) => {
+            let mut kept = Vec3::ZERO;
+            let mut used = false;
+            for a in dirs {
+                if let Some(a) = unit(a.0) {
+                    kept += a * affine::distance_along([0.0; 3], a.into(), d.into());
+                    used = true;
+                }
+            }
+            if !used {
+                return Err(DocError::Invalid("the align axes have no direction".into()));
+            }
+            kept
+        }
+    };
+    m[3][0] += d.x;
+    m[3][1] += d.y;
+    m[3][2] += d.z;
+    // Then the turn about the target's direction, through where `from` landed.
+    if let Some(e) = angle {
+        let a = val(vals, e, Kind::Angle)?;
+        if !a.is_finite() {
+            return Err(DocError::Invalid("the Align angle is not a finite number".into()));
+        }
+        let n = to_normal
+            .ok_or_else(|| DocError::Invalid("an Align angle turns about the target's direction: move onto a frame, a face or a plane".into()))?;
+        if a.abs() > 1e-12 {
+            m = crate::mat_mul(&rotation(apply_point(&m, from), n, a), &m);
+        }
+    }
+    Ok(m)
 }
 
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`

@@ -4,7 +4,7 @@
 //! `geom::form_pipe::sweep`) operation for operation, and those modules call these, so the two
 //! give the same bits.
 
-use crate::vector::{add, cross, dot, length, length_squared, scaled, sub};
+use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub};
 
 /// A direction whose length is not above this has no direction for [`frame`].
 pub const DIRECTION_EPS: f64 = 1e-9;
@@ -43,6 +43,22 @@ pub fn frame(x: [f64; 3], xy: [f64; 3]) -> Option<[[f64; 3]; 3]> {
     let x = unit(x)?;
     let z = unit(cross(x, xy))?;
     Some([x, cross(z, x), z])
+}
+
+/// The unit axes and the major radius of the ellipse about `center` lying in the plane of
+/// `normal`, its major axis running to `major_end`: `x` is the unit direction from `center` to
+/// `major_end`, `y` is the unit `normal` crossed with `x`, and the radius is the distance to
+/// `major_end`. `None` for a `major_end` on `center` or a `normal` with no length, or numbers
+/// that are not finite.
+#[must_use]
+pub fn ellipse_axes(
+    center: [f64; 3],
+    major_end: [f64; 3],
+    normal: [f64; 3],
+) -> Option<([f64; 3], [f64; 3], f64)> {
+    let (radius, x) = length_and_unit(sub(major_end, center))?;
+    let (_, n) = length_and_unit(normal)?;
+    Some((x, cross(n, x), radius))
 }
 
 /// Why [`transport`] gives no direction. Its words are the kernel's Form pipe words.
@@ -102,6 +118,15 @@ mod tests {
         assert!(frame([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).is_none());
         assert!(frame([1e-10, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
         assert!(!proper_axes(axes, 1.0));
+    }
+
+    #[test]
+    fn an_ellipse_has_its_major_direction_and_the_normal_crossed_with_it() {
+        let (x, y, radius) =
+            ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0, 0.0, 2.0]).unwrap();
+        assert_eq!((x, y, radius), ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 7.0));
+        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]).is_none());
+        assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0; 3]).is_none());
     }
 
     #[test]

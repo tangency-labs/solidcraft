@@ -5,7 +5,7 @@
 //! joint between parts [`angle_between`]). The parts are only read.
 //! Edges and faces are named by their indices in the body's record, as every other pick is.
 
-pub use solidcore_ops::bead::{Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, legs_and_throat};
+pub use solidcore_ops::bead::{BeadFace, Between, CutShort, End, Meet, MeetRead, Placed, Run, Size, legs_and_throat};
 use solidcore_record::Vec3;
 
 use crate::body::Body;
@@ -73,18 +73,19 @@ pub fn angle(body: &Body, edge: usize, faces: Option<[usize; 2]>) -> Result<f64>
     guard(WHAT, || solidcore_ops::bead::pair_angle(ops, order, edge, faces).map_err(kernel_error))
 }
 
-/// One weld's beads along `runs` of `body`, as one body: profile `sagitta` (`> 0` convex, `< 0`
-/// concave, `0` flat), along `spans` of each edge (fractions of its length; none: the whole
-/// edge) with `ends` at each span's ends. `body` is left as it was.
+/// One weld's beads along `runs` of `body`, as one body: face `face` (one arc, its sagitta `> 0`
+/// convex, `< 0` concave, `0` flat; or two halves meeting at the chord's middle, each its own
+/// sagitta, the first at the first leg's toe), along `spans` of each edge (fractions of its
+/// length; none: the whole edge) with `ends` at each span's ends. `body` is left as it was.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for runs, sizes or spans the bead cannot take;
 /// [`KernelError::TooLarge`] for a size past its faces (naming the size that fits); the
 /// kernel's other refusals.
-pub fn weld(body: &Body, runs: &[Run], sagitta: f64, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
+pub fn weld(body: &Body, runs: &[Run], face: BeadFace, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    let bead = guard(WHAT, || solidcore_ops::bead::weld_body(ops, order, runs, sagitta, spans, ends).map_err(kernel_error))?;
+    let bead = guard(WHAT, || solidcore_ops::bead::weld_body(ops, order, runs, face, spans, ends).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Body::from_record(record)
 }
@@ -96,15 +97,15 @@ fn forms_of(parts: &[&Body]) -> Result<Vec<crate::body::OpsForm>> {
 
 /// One weld's beads among the separate `parts`, as one body: edges of one part
 /// ([`Placed::Run`]) and joints between two parts' faces ([`Placed::Between`]), the parts named by
-/// their places in `parts` and faces and edges by their record indices; `sagitta`, `spans` and
+/// their places in `parts` and faces and edges by their record indices; `face`, `spans` and
 /// `ends` as [`weld`]'s. Every part is left as it was.
 ///
 /// # Errors
 /// As [`weld`]'s, for each joint; a mesh part.
-pub fn weld_among(parts: &[&Body], joints: &[Placed], sagitta: f64, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
+pub fn weld_among(parts: &[&Body], joints: &[Placed], face: BeadFace, spans: &[[f64; 2]], ends: [End; 2]) -> Result<Body> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
-    let bead = guard(WHAT, || solidcore_ops::bead::weld_among(&pairs, joints, sagitta, spans, ends).map_err(kernel_error))?;
+    let bead = guard(WHAT, || solidcore_ops::bead::weld_among(&pairs, joints, face, spans, ends).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
     Body::from_record(record)
 }

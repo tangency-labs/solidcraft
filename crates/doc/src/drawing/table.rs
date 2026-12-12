@@ -158,6 +158,9 @@ impl PartsList {
         let row = |(item, row): (Vec<u32>, &bom::Row)| {
             // Free properties first, so that none takes the place of a value below.
             let mut fields = row.properties.clone();
+            // These two are left out when the row has none, so a property of the name must not stay.
+            fields.remove("quantity");
+            fields.remove("mass");
             let values = [
                 ("item", bom::item_text(&item)),
                 ("part_number", row.part_number.clone()),
@@ -174,7 +177,7 @@ impl PartsList {
                 fields.insert("finish".to_string(), row.finish.clone());
             }
             // In one of the row it is listed under, as a list reads; `count` has them all.
-            let quantity = match row.quantity {
+            let quantity = match row.each_quantity.unwrap_or(row.quantity) {
                 Quantity::Count => Some(row.each.to_string()),
                 Quantity::Pieces(n) => Some(n.to_string()),
                 Quantity::Length(mm) => Some(format_length(mm, units, 2)),

@@ -156,3 +156,68 @@ mod tests {
         );
     }
 }
+
+/// What an ellipse is measured against ([`EllipseClosest`], solidcore-ops'
+/// `curve::ellipse_closest`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EllipseTarget {
+    /// A point.
+    Point {
+        /// The point.
+        point: [f64; 3],
+    },
+    /// The segment between two points.
+    Segment {
+        /// One end.
+        start: [f64; 3],
+        /// The other end.
+        end: [f64; 3],
+    },
+    /// A circle (`angle` a full turn) or a circular arc: from `center + radius * start`,
+    /// `angle` radians round `normal` by the right hand.
+    Arc {
+        /// Its centre.
+        center: [f64; 3],
+        /// The normal of its plane.
+        normal: [f64; 3],
+        /// The direction from the centre to its start, perpendicular to `normal`.
+        start: [f64; 3],
+        /// Its radius.
+        radius: f64,
+        /// How far round it runs, in radians, in `(0, 2π]`.
+        angle: f64,
+    },
+    /// A plane that runs on for ever.
+    Plane {
+        /// A point on it.
+        point: [f64; 3],
+        /// Its normal.
+        normal: [f64; 3],
+    },
+    /// Another whole ellipse (or circle) record.
+    Ellipse {
+        /// The ellipse.
+        curve: crate::brep::Curve,
+    },
+}
+
+/// The closest points of an ellipse, over a range of its parameter, and an [`EllipseTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EllipseClosest {
+    /// The ellipse's parameter at `on_ellipse`, the record's (radians), within the range asked.
+    pub parameter: f64,
+    /// The point on the ellipse.
+    pub on_ellipse: [f64; 3],
+    /// The point on the target.
+    pub on_target: [f64; 3],
+    /// The distance between the two.
+    pub distance: f64,
+    /// Whether the answer is proved closest: by a closed form, or by a search whose certified
+    /// lower bound closed to within its tolerance (1e-9 of the ellipse's size). False where the
+    /// search stopped at its split limit first.
+    pub certified: bool,
+    /// How much lower than `distance` the true closest distance could be: 0 for a closed form,
+    /// within the tolerance where certified, the bound left open where not.
+    pub gap: f64,
+}

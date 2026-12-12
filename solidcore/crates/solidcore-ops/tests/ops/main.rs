@@ -75,6 +75,8 @@ mod curved_sliver_coincidence;
 mod edge_as_curve_sections;
 #[path = "../edge_match.rs"]
 mod edge_match;
+#[path = "../ellipse_closest.rs"]
+mod ellipse_closest;
 #[path = "../ep_curve_ends.rs"]
 mod ep_curve_ends;
 #[path = "../extend_dispatch.rs"]

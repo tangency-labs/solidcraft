@@ -619,7 +619,7 @@ mod planar_tests {
                 assert!(!body.is_mesh(), "{name}, {how}: mesh body");
                 assert!(body.smlib_refusal().is_none(), "{name}, {how}: refused body: {:?}", body.smlib_refusal());
                 assert!(body.smlib().is_ok(), "{name}, {how}: no exact solid");
-                if let Some(check) = crate::validation::failing_check(&body).unwrap() {
+                if let Some(check) = crate::validation::failing_check(&body).unwrap().into_failure() {
                     failed.push(format!("{name}, {how}: {check}"));
                 }
                 let volume = crate::measure(&body).unwrap().volume;

@@ -1,0 +1,1 @@
+make: a loft along one or two guide rails takes a turned section's size and lean over the chord's own measure of its part across the loft, so rails almost in line along the loft land on both (last-bit differences possible for every such loft), and keeps a flat side only where the geometry certifies the section before it is built (#7746)

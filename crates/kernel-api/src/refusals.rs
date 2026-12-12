@@ -44,9 +44,15 @@ pub struct FailedTest {
     pub number: Option<u32>,
     /// The kinds of entity it failed on (`SmVertex`), each once, when the check names them.
     pub owners: Vec<String>,
+    /// The edges it failed on, each once, in the order the check first reported them, by the
+    /// index of the edge in the checked body's edge arena (`EdgeId::index`): the check's `[edge N]`.
+    pub edges: Vec<u32>,
     /// How many times it failed.
     pub times: usize,
 }
+
+/// The edges a failed test's line names before it says how many more.
+const EDGES_SHOWN: usize = 8;
 
 impl std::fmt::Display for CheckFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -54,7 +60,18 @@ impl std::fmt::Display for CheckFailure {
         write!(f, "{} failed test{s}: ", self.failures)?;
         for (i, t) in self.tests.iter().enumerate() {
             let sep = if i == 0 { "" } else { "; " };
-            if t.times > 1 { write!(f, "{sep}{} (×{})", t.name, t.times)? } else { write!(f, "{sep}{}", t.name)? }
+            if t.times > 1 {
+                write!(f, "{sep}{} (×{})", t.name, t.times)?
+            } else {
+                write!(f, "{sep}{}", t.name)?
+            }
+            if !t.edges.is_empty() {
+                let shown: Vec<String> = t.edges.iter().take(EDGES_SHOWN).map(u32::to_string).collect();
+                write!(f, " on edge{} {}", if t.edges.len() == 1 { "" } else { "s" }, shown.join(", "))?;
+                if t.edges.len() > EDGES_SHOWN {
+                    write!(f, " and {} more", t.edges.len() - EDGES_SHOWN)?;
+                }
+            }
         }
         Ok(())
     }
@@ -115,8 +132,14 @@ mod tests {
         CheckFailure {
             failures: 3,
             tests: vec![
-                FailedTest { name: "SmEdge::Test #7 Bad Edge Length".into(), number: Some(7), owners: vec!["SmEdge".into()], times: 2 },
-                FailedTest { name: "SmLoop::Test #2 Bad Loop Orient".into(), number: Some(2), owners: Vec::new(), times: 1 },
+                FailedTest {
+                    name: "SmEdge::Test #7 Bad Edge Length".into(),
+                    number: Some(7),
+                    owners: vec!["SmEdge".into()],
+                    edges: Vec::new(),
+                    times: 2,
+                },
+                FailedTest { name: "SmLoop::Test #2 Bad Loop Orient".into(), number: Some(2), owners: Vec::new(), edges: Vec::new(), times: 1 },
             ],
         }
     }

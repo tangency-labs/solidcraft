@@ -172,7 +172,7 @@ fn offset_side(signed: f64) -> f64 {
 
 /// The typed offset as its driving parameter and the length in millimetres. `name = expression`
 /// defines the user parameter `name`, the same way a dimension does.
-fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str) -> Result<Option<(String, f64)>> {
+fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str, paper: bool) -> Result<Option<(String, f64)>> {
     // `offset` is optional. A missing key and JSON null both mean "through `at`", as `length` does.
     if p.get("offset").is_none_or(Value::is_null) {
         return Ok(None);
@@ -187,7 +187,7 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str) -> Re
         None => (None, raw.as_str()),
     };
     let rhs = doc.with_design_unit(rhs, solidcraft_doc::expr::Kind::Length);
-    let mm = doc.eval(&rhs, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(CMD, format!("offset: {e}")))?;
+    let mm = super::sketch::drawn_value(doc, &rhs, solidcraft_doc::expr::Kind::Length, paper).map_err(|e| bad(CMD, format!("offset: {e}")))?;
     if !mm.is_finite() || mm <= 1e-9 || mm >= 1e9 {
         return Err(bad(CMD, "offset must be positive and within the model's size limits"));
     }
@@ -358,6 +358,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         return Err(bad(CMD, "`mode` does not match this construction command"));
     }
     let p = super::sketch_project::snap_points(s, p, CMD)?;
+    let paper = s.sheet_sketching();
     let (out, info) = edit(s, &p, CMD, true, |sk, doc| {
         let first_new = sk.points.len();
         let at = req_parg(sk, doc, &p, "at", CMD)?;
@@ -380,7 +381,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         } else {
             None
         };
-        let offset = typed_offset(doc, &p, mode)?;
+        let offset = typed_offset(doc, &p, mode, paper)?;
         if let Some((_, mm)) = &offset {
             params["offset"] = json!(*mm);
         }
@@ -409,7 +410,8 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
             Some(_) => {
                 let e = expr(&p, "length").ok_or_else(|| bad(CMD, "`length` must be a length or expression"))?;
                 let e = doc.with_design_unit(e.as_str(), solidcraft_doc::expr::Kind::Length);
-                let value = doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(CMD, format!("length: {e}")))?;
+                let value =
+                    super::sketch::drawn_value(doc, &e, solidcraft_doc::expr::Kind::Length, paper).map_err(|e| bad(CMD, format!("length: {e}")))?;
                 if !(value > 1e-9 && value < 1e8) {
                     return Err(bad(CMD, "length must be positive"));
                 }

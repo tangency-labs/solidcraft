@@ -38,7 +38,9 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep;
-use solidcore::offset::wall_room::{shell_wall_room, shell_wall_room_of_proved, WallRoom};
+use solidcore::offset::wall_room::{
+    face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
+};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
@@ -508,17 +510,6 @@ fn bare_room(
     Ok(bare(room(k, b, open, wall)?))
 }
 
-/// [`bare_room`] of a body proved a valid solid facing out just before, unchanged since
-/// ([`room_of_proved`]).
-fn bare_room_of_proved(
-    k: &mut Kernel,
-    b: &mut Brep,
-    open: &[FaceId],
-    wall: f64,
-) -> solidcore::Result<Result<()>> {
-    Ok(bare(room_of_proved(k, b, open, wall)?))
-}
-
 /// A room refusal as the bare [`Error::NoRoom`].
 fn bare(room: Result<()>) -> Result<()> {
     room.map_err(|e| match e {
@@ -716,12 +707,6 @@ pub fn offset_faces_with(
         }
         // faces moved in: the body must reach deeper than the move behind them
         if distance < 0.0 {
-            let others: Vec<FaceId> = b
-                .face_list()
-                .iter()
-                .copied()
-                .filter(|f| !picked.contains(f))
-                .collect();
             #[allow(
                 clippy::float_arithmetic,
                 reason = "the asked distance's size: a sign, not geometry"
@@ -729,7 +714,10 @@ pub fn offset_faces_with(
             let inward = -distance;
             // (Proved: the expect above proved the body, or read its proof, so it is not proved
             // again; Closed: its orientation is taken as given)
-            if let Err(e) = bare_room_of_proved(k, b, &others, inward)? {
+            if let Err(e) = bare(room_answer(
+                face_offset_room_of_proved(k, b, &picked, inward)?,
+                inward,
+            )) {
                 return Ok(Err(e));
             }
         }

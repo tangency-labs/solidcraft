@@ -334,3 +334,32 @@ fn a_hole_near_a_sheet_metal_bend_is_still_a_bore() {
     assert!(lone.iter().all(|h| close(h["d_mm"].as_f64().unwrap_or(0.0), 5.0)), "{r}");
     assert!(lone.iter().all(|h| h["slot"].is_null()), "two round holes, not one long slot: {r}");
 }
+
+/// A mesh body has no exact faces to read holes from. It was left out of the answer without a
+/// word, so a plate imported as a mesh read as a plate without holes; it is listed under
+/// `unchecked` with why, as Hole Table's `inspect.holes` lists it, and the other bodies' holes
+/// are found as before.
+#[test]
+fn a_mesh_body_is_listed_as_not_checked() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-hole-stacks-mesh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("plate.stl");
+    let mut part = crate::session();
+    plate(&mut part, "Holed", 0.0, 3.0, Some((20.0, 15.0, 5.0)));
+    run(&mut part, "file.export", json!({"path": stl.to_string_lossy()}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("a mesh body");
+    plate(&mut s, "Solid", 10.0, 3.0, Some((20.0, 15.0, 5.0)));
+    let r = run(&mut s, "inspect.hole_stacks", json!({}));
+    assert_eq!(r["unchecked"], json!([{"body": mesh, "reason": "mesh body: not checked"}]), "{r}");
+    let lone = r["lone"].as_array().cloned().unwrap_or_default();
+    assert_eq!(lone.len(), 1, "{r}");
+    assert_eq!(lone[0]["body"], "Solid", "{r}");
+    let named = run(&mut s, "inspect.hole_stacks", json!({"bodies": [mesh]}));
+    assert_eq!(named["unchecked"][0]["body"], json!(mesh), "{named}");
+    let solid = run(&mut s, "inspect.hole_stacks", json!({"bodies": ["Solid"]}));
+    assert_eq!(solid["unchecked"], json!([]), "{solid}");
+}

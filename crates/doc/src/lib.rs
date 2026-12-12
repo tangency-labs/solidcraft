@@ -43,6 +43,7 @@ pub mod drawing_view;
 mod driven_own;
 pub mod end_cap;
 pub mod end_plate;
+pub mod end_plate_mating;
 mod envelope;
 mod eval;
 pub mod expr;
@@ -269,6 +270,7 @@ pub use eval::THREAD_CLEARANCE_TAPER;
 pub use eval::THREAD_OFFSET_NEGATIVE;
 pub use eval::THREAD_OFFSET_WITH_TIP;
 pub use eval::ThreadInfo;
+pub use eval::align_motion;
 pub use eval::blend_edge_by_name;
 pub use eval::blend_target;
 pub use eval::cell_grid::MAX_CUT_CELLS;
@@ -348,6 +350,7 @@ pub use eval::{feature_operation, keeps_removed_material};
 pub use eval::{installation_now, solved_shape};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
+pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
 pub use names::FeatureName;
@@ -551,6 +554,8 @@ pub enum ProfileFallbackKind {
     SidedCut,
     /// A sided pick whose closest loop by shared curves is taken.
     SidedShared,
+    /// A loop none of whose curves is drawn any more was left out.
+    Gone,
 }
 
 /// A profile fallback note read back from a feature's warning text, with the untouched text
@@ -687,6 +692,7 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
     const MORE: &str = " any more (";
     const SIDED_MORE: &str = " any more; using the profile that lies the same way on ";
     const HAIRLINE: &str = " no longer on it, a hairline piece the profile search now leaves out); using the profile with the rest of its curves";
+    const GONE: &str = "each of those curves deleted or made construction); leaving it out of the feature";
     const SHARED: &str = "); using the profile that shares ";
     const CUT: &str = " is cut by another curve now; using the ";
     const MARKER: &str = "no profile of ";
@@ -729,6 +735,22 @@ fn profile_fallback_no_profile_note(text: &str, start: usize) -> Option<ProfileF
             continue;
         }
         let tail = &text[at + MORE.len()..];
+        // Read first: the other tails are searched for, so they could reach into a later note.
+        if let Some(after) = tail.strip_prefix(GONE) {
+            return Some(ProfileFallbackText {
+                kind: ProfileFallbackKind::Gone,
+                before: &text[..start],
+                after,
+                sketch,
+                curves,
+                changes: "",
+                gone: "",
+                sides: "",
+                count: 0,
+                shared: 0,
+                total: 0,
+            });
+        }
         let (kind, changes, gone, shared, total, after) = if let Some((gone, after)) = tail.split_once(HAIRLINE)
             && !gone.contains(SHARED)
             && !gone.contains(MARKER)

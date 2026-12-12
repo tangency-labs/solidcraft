@@ -1,0 +1,1 @@
+blend: a fillet whose run-out moves a face that meets itself across a seam, with trims lying off the seam within the seam edge's tolerance, builds instead of being refused as opening across its seam (#27457)

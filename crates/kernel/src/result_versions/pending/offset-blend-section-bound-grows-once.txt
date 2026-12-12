@@ -1,0 +1,1 @@
+offset: a blend extended past both sides of its section grows its bound once, so a shell of a box with curvature-continuous rounds is its wall, not the inner block (solidcore#3589)

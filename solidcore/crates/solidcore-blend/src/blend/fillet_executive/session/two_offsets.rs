@@ -399,6 +399,33 @@ fn planar_anchor_within_tolerance(
     Ok(anchor.map(|(w, _)| w))
 }
 
+/// Whether the measured wedges of an unanchored chamfer chain require equal-setback offsets
+/// that differ by more than `tol`. When they agree within `tol` (including tiny fitting noise
+/// on constant-wedge curved rims), the chain keeps a single constant offset; when they differ
+/// (such as a sphere-cut rim crossing from a flat face onto rounds, #30528), solving the
+/// setback at every station avoids shrinking the wider-wedge edges to the narrowest edge's
+/// offset.
+fn unanchored_chain_offsets_vary(
+    wedges: &[f64],
+    on_chain: &[usize],
+    size: ChamferSize,
+    tol: f64,
+) -> Result<bool> {
+    let mut r_min = f64::INFINITY;
+    let mut r_max = f64::NEG_INFINITY;
+    for &other in on_chain {
+        let w = wedges
+            .get(other)
+            .copied()
+            .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+        if let Ok([r, _]) = ChamferDefinition::new(size, w).and_then(|c| c.offsets()) {
+            r_min = r_min.min(r);
+            r_max = r_max.max(r);
+        }
+    }
+    Ok(r_min.is_finite() && r_max.is_finite() && r_max - r_min > tol)
+}
+
 /// The wedge a chamfer of setbacks `setbacks` is measured at, on a chain measured at `narrowest`
 /// whose faces open to `widest`: `narrowest`, or the least wedge past it at which no station
 /// folds. Measured at `a`, the setback along a face at wedge `w` is `(d_1 - d_2 cos a + (d_2 -
@@ -906,6 +933,7 @@ impl FilletSession<'_> {
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
+        let mut closed_unanchored = vec![false; edges.len()];
         for index in 0..edges.len() {
             let size = value(OP_ALONG, sizes, index)?;
             let mut anchored = false;
@@ -931,6 +959,9 @@ impl FilletSession<'_> {
                 .all(|v| v.is_some() && ends.iter().filter(|w| *w == v).count() == 2);
             if anchored || !closed || knife.get(index).copied().unwrap_or(false) {
                 continue;
+            }
+            if let Some(slot) = closed_unanchored.get_mut(index) {
+                *slot = true;
             }
             let (Some(&id), Some(middle)) = (edges.get(index), wedges.get(index).copied()) else {
                 return Err(defect(OP_ALONG, ONE_PER_EDGE));
@@ -1019,11 +1050,31 @@ impl FilletSession<'_> {
                 }
             }
             // Different planar wedges cannot share an offset while retaining the requested
-            // setback. Between these anchors a curved edge solves the offset at each station
-            // so it meets the planar rails at their common wedge, even on a shifted side seam.
-            let stationwise = conflicting_planes
-                && uniform
-                && matches!(size, ChamferSize::Distances([a, b]) if a == b);
+            // setback. Between these anchors — or on a closed unanchored uniform
+            // equal-distance chamfer chain whose edges' wedges require different offsets
+            // beyond tolerance (for example, a rim crossing from a flat face onto rounds,
+            // #30528) — solve the offset at each station so every edge keeps its setback
+            // and meets its neighbours at their common wedge.
+            let equal_chamfer = uniform && matches!(size, ChamferSize::Distances([a, b]) if a == b);
+            let mut varying_chain = conflicting_planes;
+            if !conic
+                && equal_chamfer
+                && !varying_chain
+                && closed_unanchored.get(index).copied().unwrap_or(false)
+                && unanchored_chain_offsets_vary(
+                    &wedges,
+                    &on_chain,
+                    size,
+                    0.5 * target.tolerance(),
+                )?
+            {
+                varying_chain = true;
+                wedge = wedges
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
+            }
+            let stationwise = varying_chain && equal_chamfer && !planes(&index);
             measured.push((wedge, stationwise));
         }
         // each edge's chamfers (`None` for a knife)
@@ -1249,7 +1300,7 @@ impl FilletSession<'_> {
                 chain_tol,
             );
             let chamfer = match curved {
-                Some((c, _)) if whole_chain => c,
+                Some((c, _)) if whole_chain && !stationwise => c,
                 _ => straight,
             };
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
@@ -1601,6 +1652,22 @@ mod tests {
             planar_anchor_within_tolerance(&slanted, &planes, size, 0.5e-5, all).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn unanchored_chain_wedge_variation_triggers_stationwise_past_tolerance() {
+        let right = 0.5 * crate::math::PI;
+        let size = ChamferSize::Distances([0.2, 0.2]);
+        let tol = 0.5e-5;
+
+        // Constant wedge (or tiny fitting noise well below tolerance) stays constant-offset.
+        let uniform = [right, right + 1e-8, right];
+        assert!(!unanchored_chain_offsets_vary(&uniform, &[0, 1, 2], size, tol).unwrap());
+
+        // Rim crossing from a flat top (90 deg) onto cylindrical rounds (~31.8 deg) varies
+        // far past tolerance and triggers station-wise equal-setback solving (#30528).
+        let rim = [right, right, 31.79_f64.to_radians()];
+        assert!(unanchored_chain_offsets_vary(&rim, &[0, 1, 2], size, tol).unwrap());
     }
 
     /// A chain's offsets on curves are one decision for all its edges: offsets of 1, 1 + 2^-16

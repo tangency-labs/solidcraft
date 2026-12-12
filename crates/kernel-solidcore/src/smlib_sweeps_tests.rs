@@ -1548,7 +1548,7 @@ fn a_sweep_ending_back_to_back_on_its_start_bounds_one_solid() {
     let area = walls(1.25) + walls(1.14) + 2.0 * (section - shared);
     for arcs in [1, 2] {
         let b = corner_swept_round_the_strip(arcs, 0.3).unwrap();
-        assert_eq!(crate::validation::failing_check(&b).unwrap(), None, "{arcs}");
+        assert_eq!(crate::validation::failing_check(&b).unwrap(), crate::validation::Checked::Passed, "{arcs}");
         let m = crate::measure_mass(&b).unwrap();
         close(m.volume, volume, 1e-7, "volume");
         close(m.area, area, 1e-7, "area");
@@ -1564,7 +1564,7 @@ fn a_sweep_whose_ends_lie_apart_in_one_plane_is_swept_in_one_piece() {
     // half circle: six walls and two caps.
     let b = corner_swept_round_the_strip(1, 0.2).unwrap();
     assert_eq!(b.face_count(), 8);
-    assert_eq!(crate::validation::failing_check(&b).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&b).unwrap(), crate::validation::Checked::Passed);
     // Pappus: the triangle's centroid lies a third of the leg in from the path.
     let m = crate::measure_mass(&b).unwrap();
     close(m.volume, PI * (0.5 * 0.2 * 0.7) * ((1.25 - 0.2 / 3.0) + (1.14 - 0.2 / 3.0)), 1e-7, "volume");
@@ -1588,7 +1588,7 @@ fn a_cut_swept_back_onto_its_start_cuts_the_whole_curve() {
     let strip = spiral_strip();
     for arcs in [1, 2] {
         let cut = crate::boolean(&strip, &corner_swept_round_the_strip(arcs, 0.3).unwrap(), crate::BoolOp::Cut).unwrap().unwrap();
-        assert_eq!(crate::validation::failing_check(&cut).unwrap(), None, "{arcs}");
+        assert_eq!(crate::validation::failing_check(&cut).unwrap(), crate::validation::Checked::Passed, "{arcs}");
         close(crate::measure_mass(&cut).unwrap().volume, want, 1e-7, "the strip less the swept corner");
     }
 }

@@ -663,7 +663,11 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
         assert!(inner && bottom, "rails {rails}: plane faces {planes:?}");
         run(&mut s, "solid.mirror", json!({"bodies": ["Nose"], "plane": "YZ", "combine": true, "name": "MirrorJoin"}));
         assert_eq!(s.model.state().bodies.len(), 1, "rails {rails}: the halves did not join");
-        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Nose").unwrap().body).unwrap(), None, "rails {rails}");
+        assert_eq!(
+            solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Nose").unwrap().body).unwrap(),
+            solidcraft_kernel::Checked::Passed,
+            "rails {rails}"
+        );
         let whole = measure(&s, "Nose");
         assert!((whole.volume - 2.0 * half.volume).abs() <= 1e-6 * whole.volume, "rails {rails}: {} against twice {}", whole.volume, half.volume);
         assert!((whole.bbox.min.x + whole.bbox.max.x).abs() <= 1e-6, "rails {rails}: {:?}", whole.bbox);

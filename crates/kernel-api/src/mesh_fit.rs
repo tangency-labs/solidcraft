@@ -67,6 +67,9 @@ pub struct MeshRepairReport {
     /// Holes left open as the rim of a part flat to within the rounding of its coordinates, which
     /// may be a lone sheet or a solid too thin to tell.
     pub sheets_left_open: usize,
+    /// The mesh can be split into closed, consistently wound shells that share edges. Only set
+    /// when the repair could not close the mesh; the shells are not separated.
+    pub shells_sharing_edges: bool,
 }
 
 impl MeshRepairReport {

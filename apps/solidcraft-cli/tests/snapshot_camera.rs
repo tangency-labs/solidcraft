@@ -344,6 +344,55 @@ fn a_forced_cpu_snapshot_is_the_cpu_rasterizers_and_says_so() {
     assert_eq!(std::fs::read(dir.0.join("cpu.png")).unwrap(), cpu);
 }
 
+#[test]
+fn body_labels_point_into_the_picture_and_report_the_bodies_out_of_view() {
+    let dir = Scratch::new();
+    let script = dir.0.join("labels.json");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"body_name": "Cover", "length": 40, "width": 10, "height": 30, "center": [0, 0, 0]}},
+            {"command": "solid.box", "params": {"body_name": "Behind cover", "length": 10, "width": 6, "height": 10, "center": [0, 15, 0]}},
+            {"command": "solid.box", "params": {"body_name": "Far away", "length": 10, "width": 6, "height": 10, "center": [200, 0, 0]}},
+            {"command": "solid.box", "params": {"body_name": "Pin", "length": 1, "width": 1, "height": 1, "center": [30, 0, 0]}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let run = |name: &str, flags: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+            .env("SOLIDCRAFT_GPU", "cpu")
+            .arg("snapshot")
+            .arg(&script)
+            .arg("--out")
+            .arg(dir.0.join(name))
+            .args(["--width", "160", "--height", "100", "--no-grid", "--no-axes", "--transparent"])
+            .args(["--camera", r#"{"target":[0,0,0],"yaw":0,"pitch":0,"distance":100}"#])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let png = std::fs::read(dir.0.join(name)).unwrap();
+        (reply, png)
+    };
+    let (plain, plain_png) = run("plain.png", &[]);
+    let (labelled, labelled_png) = run("labelled.png", &["--labels", "bodies"]);
+    assert!(plain.get("labels").is_none());
+    assert_eq!(labelled["labels"], "bodies");
+    assert_eq!(labelled["unlabelled"], json!([{"body": "Pin"}]));
+    assert_eq!(labelled["hidden"], json!([{"body": "Behind cover"}, {"body": "Far away"}]));
+    assert_eq!(labelled["labelled"].as_array().unwrap().len(), 1);
+    let cover = &labelled["labelled"][0];
+    assert_eq!(cover["body"], "Cover");
+    assert_eq!(cover["label"], "Cover");
+    let (x, y) = (cover["pixel"][0].as_u64().unwrap() as usize, cover["pixel"][1].as_u64().unwrap() as usize);
+    let (_, _, pixels) = decode(&plain_png);
+    assert_eq!(pixels[(y * 160 + x) * 4 + 3], 255, "the leader points into the opaque cover");
+    assert_eq!(decode(&labelled_png).2[3], 0, "a corner keeps its transparent background");
+    assert_differs(&plain_png, &labelled_png, "the label is drawn into the image");
+}
+
 /// The box from the side, centred in a view ±64 mm high and ±102 mm across, so it covers the centre and no corner.
 fn side_camera() -> Value {
     json!({"target": [40, 0, 0], "yaw": 0.0, "pitch": 0.0, "distance": 160})

@@ -567,6 +567,27 @@ fn an_auto_bridge_follows_the_app_to_its_new_port() {
 }
 
 #[test]
+fn an_auto_screenshot_follows_a_moved_app_before_checking_body_labels() {
+    use crate::Backend;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (addr, seen) = scripted_app(|_| json!({"ok": true, "result": {"screenshot_labels": ["bodies"]}}));
+    let moved = addr.parse::<std::net::SocketAddr>().unwrap().port();
+    let port = Rc::new(Cell::new(Some(gone)));
+    let discover = port.clone();
+    let token = Some("0123456789abcdef0123456789abcdef");
+    let mut auto = crate::Auto::new(Headless::new(solidcraft_engine_app::session()), Box::new(move || discover.get()), token);
+    assert!(auto.supports_body_labels().unwrap_err().starts_with(crate::backend::NOT_RUNNING));
+    port.set(Some(moved));
+    assert!(auto.supports_body_labels().unwrap());
+    assert_eq!(seen.lock().unwrap().1, ["control.capabilities"]);
+}
+
+#[test]
 fn version_is_refused_in_batches_including_execute_wrappers() {
     solidcraft_engine_app::install();
     for step in [json!({"command": "version"}), json!({"command": "execute", "params": {"command": "version"}})] {
@@ -3428,12 +3449,52 @@ fn screenshot_can_leave_the_grid_and_the_axes_out() {
     }
 }
 
-/// Bridged to an app, `grid` and `axes` ask for a model render and travel with it; without them
-/// the window is captured as before; the window cannot be asked to leave things out.
 #[test]
-fn bridged_screenshots_with_grid_or_axes_are_model_renders() {
+fn headless_screenshot_labels_visible_bodies_and_reports_occlusion() {
+    if !renders() {
+        return;
+    }
+    let mut s = server().with_options(crate::Options { structured: true, ..Default::default() });
+    for (name, size, z) in [("Rear", 18, 0), ("Front", 30, 10)] {
+        tool(
+            &mut s,
+            "execute",
+            json!({"command":"solid.box", "params":{
+                "length":size, "width":size, "height":4, "center":[0,0,z], "operation":"new", "body_name":name
+            }}),
+        );
+    }
+    let mut args = json!({"view": "top", "width": 320, "height": 200, "grid": false, "axes": false});
+    let plain = raw_tool(&mut s, "screenshot", args.clone());
+    let plain = &plain["result"]["content"];
+    let plain_info: Value = serde_json::from_str(plain[1]["text"].as_str().unwrap()).unwrap();
+    assert!(plain_info.get("labels").is_none(), "{plain_info}");
+    args["labels"] = json!("bodies");
+    let shot = raw_tool(&mut s, "screenshot", args);
+    assert_ne!(shot["result"]["isError"], true, "{shot}");
+    let content = &shot["result"]["content"];
+    assert_eq!(content[0]["mimeType"], "image/png");
+    assert_ne!(plain[0]["data"], content[0]["data"]);
+    let info: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(shot["result"]["structuredContent"]["result"], info, "{shot}");
+    assert_eq!(info["source"], "model", "{info}");
+    assert_eq!(info["labels"], "bodies", "{info}");
+    assert_eq!(info["labelled"].as_array().unwrap().len(), 1, "{info}");
+    assert_eq!(info["labelled"][0]["label"], "Front", "{info}");
+    assert_eq!(info["labelled"][0]["body"], "Front", "{info}");
+    let pixel = &info["labelled"][0]["pixel"];
+    assert!(pixel[0].as_u64().is_some_and(|x| x < 320) && pixel[1].as_u64().is_some_and(|y| y < 200), "{info}");
+    assert_eq!(info["unlabelled"], json!([]), "{info}");
+    assert_eq!(info["hidden"], json!([{"body":"Rear"}]), "{info}");
+}
+
+/// Bridged to an app, guides and labels ask for a model render and travel with it. Without
+/// either the window is captured as before. Window captures cannot have these options.
+#[test]
+fn bridged_screenshots_with_guides_or_labels_are_model_renders() {
     struct App {
         calls: Vec<(String, Value)>,
+        supports_labels: bool,
     }
     impl crate::backend::Backend for App {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3442,7 +3503,14 @@ fn bridged_screenshots_with_grid_or_axes_are_model_renders() {
                 "ui.render" | "ui.screenshot" => {
                     let path = params["path"].as_str().ok_or("missing `path`")?;
                     std::fs::write(path, b"\x89PNG").map_err(|e| e.to_string())?;
-                    Ok(json!({"path": path, "width": 64, "height": 48}))
+                    let mut reply = json!({"path": path, "width": 64, "height": 48});
+                    if self.supports_labels && params["labels"] == "bodies" {
+                        reply["labels"] = json!("bodies");
+                        reply["labelled"] = json!([{"label":"Plate", "body":"Plate", "pixel":[20,15]}]);
+                        reply["unlabelled"] = json!([]);
+                        reply["hidden"] = json!([{"body":"Screw"}]);
+                    }
+                    Ok(reply)
                 }
                 other => Err(format!("unknown method `{other}`")),
             }
@@ -3457,30 +3525,84 @@ fn bridged_screenshots_with_grid_or_axes_are_model_renders() {
     let dir = std::env::temp_dir().join(format!("solidcraft-mcp-guides-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("shot.png").to_string_lossy().to_string();
-    let shoot = |extra: Value| {
+    let shoot = |extra: Value, supports_labels| {
         let mut args = json!({"path": path, "width": 64, "height": 48});
         args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        let mut app = App { calls: Vec::new() };
+        let mut app = App { calls: Vec::new(), supports_labels };
         let r = crate::tools::call_tool(&mut app, "screenshot", &args);
         (app.calls, r)
     };
-    let (calls, r) = shoot(json!({}));
+    let (calls, r) = shoot(json!({}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls.iter().map(|(m, _)| m.as_str()).collect::<Vec<_>>(), ["ui.screenshot"]);
-    let (calls, r) = shoot(json!({"grid": false, "axes": false}));
+    let (calls, r) = shoot(json!({"grid": false, "axes": false}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "grid": false, "axes": false}))]);
-    let (calls, _) = shoot(json!({"axes": true}));
+    let (calls, _) = shoot(json!({"axes": true}), true);
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "axes": true}))]);
-    let (calls, r) = shoot(json!({"source": "model", "grid": false}));
+    let (calls, r) = shoot(json!({"source": "model", "grid": false}), true);
     assert!(r["isError"] != json!(true), "{r}");
     assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "grid": false}))]);
     // The window shows what it shows: nothing is called, and the error says what to ask for.
-    let (calls, r) = shoot(json!({"source": "window", "grid": false, "view": "top"}));
+    for args in [json!({"source": "window", "grid": false, "view": "top"}), json!({"source": "window", "labels": "bodies", "view": "top"})] {
+        let (calls, r) = shoot(args, true);
+        assert_eq!(r["isError"], json!(true), "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("source"), "{r}");
+        assert!(calls.is_empty(), "{calls:?}");
+    }
+    let (calls, r) = shoot(json!({"labels": "bodies"}), true);
+    assert_eq!(calls, [("ui.render".to_string(), json!({"path": path, "width": 64, "height": 48, "labels": "bodies"}))]);
+    let info: Value = serde_json::from_str(r["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(info["labels"], "bodies", "{info}");
+    assert_eq!(info["labelled"][0]["pixel"], json!([20, 15]), "{info}");
+    assert_eq!(info["unlabelled"], json!([]), "{info}");
+    assert_eq!(info["hidden"], json!([{"body":"Screw"}]), "{info}");
+    let (_, r) = shoot(json!({"labels": "bodies"}), false);
     assert_eq!(r["isError"], json!(true), "{r}");
-    assert!(r["content"][0]["text"].as_str().unwrap().contains("source"), "{r}");
-    assert!(calls.is_empty(), "{calls:?}");
+    assert!(r["content"][0]["text"].as_str().unwrap().contains("did not return body labels"), "{r}");
+    let mut s = server();
+    assert_eq!(raw_tool(&mut s, "screenshot", json!({"labels":"faces"}))["error"]["code"], -32602);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shot.png");
+    std::fs::write(&path, b"existing picture").unwrap();
+    for supports_labels in [false, true] {
+        let (addr, seen) = scripted_app(move |req| match req["method"].as_str() {
+            Some("control.capabilities") if supports_labels => json!({"ok": true, "result": {"screenshot_labels": ["bodies"]}}),
+            Some("control.capabilities") => json!({"ok": true, "result": {"plugin_tools": true}}),
+            Some("ui.view") => json!({"ok": true, "result": {}}),
+            Some("ui.render") => {
+                let out = req["params"]["path"].as_str().unwrap();
+                std::fs::write(out, b"\x89PNG").unwrap();
+                let labels = json!({"labels":"bodies", "labelled":[], "unlabelled":[], "hidden":[]});
+                json!({"ok":true, "result":if supports_labels { labels } else { json!({}) }})
+            }
+            _ => json!({"ok": false, "error": "unexpected request"}),
+        });
+        let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+        let args = json!({"labels":"bodies", "view":"top", "path":path});
+        let reply = crate::tools::call_tool(&mut remote, "screenshot", &args);
+        assert_eq!(reply["isError"] == true, !supports_labels, "{reply}");
+        if !supports_labels {
+            // Even a render that reaches the backend after an earlier preflight is checked
+            // on the connection used to send it.
+            use crate::Backend;
+            assert_eq!(remote.call("ui.render", args).unwrap_err(), crate::backend::BODY_LABELS_NOT_ADVERTISED);
+        }
+        let methods = &seen.lock().unwrap().1;
+        if supports_labels {
+            assert_eq!(methods, &["control.capabilities", "ui.view", "ui.view", "ui.render"]);
+            assert_eq!(std::fs::read(&path).unwrap(), b"\x89PNG");
+        } else {
+            assert_eq!(methods, &["control.capabilities"]);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+            assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not advertise body labels"), "{reply}");
+        }
+    }
 }
 
 /// #1677: a hidden window gives no picture. With no `source`, a model render comes back and says
@@ -5482,7 +5604,7 @@ fn open_takes_the_kicad_board_options_of_doc_open() {
 fn unknown_arguments_list_the_real_ones() {
     let mut s = server();
     for (tool_name, want) in [
-        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes"][..]),
+        ("screenshot", &["view", "camera", "path", "width", "height", "source", "grid", "axes", "labels"][..]),
         ("inspect_design", &["measure", "sketches"][..]),
         ("body_topology", &["body"][..]),
     ] {

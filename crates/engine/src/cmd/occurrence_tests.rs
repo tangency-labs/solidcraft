@@ -2566,7 +2566,8 @@ fn occurrence_align_moves_only_selected_instance_including_90_degree_face_mate()
     let b2 = st.body("Beam (Extrusion:2)").unwrap().mesh().bounds();
     assert!((b2.min.x - 10.0).abs() < 1e-5 && (b2.max.x - 70.0).abs() < 1e-5, "{b2:?}");
     assert!((b2.min.y - 0.0).abs() < 1e-5 && (b2.max.y - 10.0).abs() < 1e-5, "{b2:?}");
-    assert!((b2.min.z - 25.0).abs() < 1e-5 && (b2.max.z - 35.0).abs() < 1e-5, "{b2:?}");
+    // Onto the side face's plane only: the bottom keeps its height (#21331).
+    assert!((b2.min.z + 5.0).abs() < 1e-5 && (b2.max.z - 5.0).abs() < 1e-5, "{b2:?}");
 
     // Grounded first part refuses without move_grounded, leaving both placements untouched.
     let doc_before = s.doc.clone();
@@ -2660,6 +2661,29 @@ fn occurrence_align_keeps_every_pick_and_reports_shared_definitions() {
     // A top-level-only alignment reports nothing shared.
     let r = run(&mut s, "occurrence.align", json!({"paths": [[b]], "from": [0, 0, 0], "to": [1, 0, 0]}));
     assert!(r.get("shared").is_none(), "{r}");
+}
+
+/// A length typed without a unit as a sum or a parameter (`1+1`, `w`) is read in its design's
+/// units. A component pasted into a design with other units keeps its size and its place.
+#[test]
+fn a_component_pasted_from_another_design_keeps_lengths_typed_without_a_unit() {
+    for (from, to, length) in [("in", "mm", "w"), ("in", "mm", "1+1"), ("mm", "in", "w"), ("mm", "in", "=w"), ("in", "cm", "w*2")] {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units": from}));
+        run(&mut source, "parameters.add", json!({"name": "w", "expression": "2", "unit": ""}));
+        let (part, occurrence) = created(&mut source, "Part");
+        run(&mut source, "component.activate", json!({"component": part}));
+        run(&mut source, "solid.box", json!({"length": length, "width": 1, "height": 1, "corner": ["w", 0, 0], "body_name": "Cube"}));
+        let was = source.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+        let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
+
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": to}));
+        s.foreign_copy = Some(std::sync::Arc::new(copy));
+        run(&mut s, "component.paste_from_design", json!({}));
+        let is = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+        assert!(was.min.dist(is.min) < 1e-6 && was.max.dist(is.max) < 1e-6, "{from} to {to}, {length}: {was:?} vs {is:?}");
+    }
 }
 
 /// A body copied in another design pastes here as an imported body: at the world coordinates it
@@ -3115,6 +3139,31 @@ fn an_expressed_move_follows_its_parameter_in_an_exploded_view() {
     assert!((shown[1] - 25.0).abs() < 1e-9 && (shown[2] - 60.0).abs() < 1e-9, "{shown:?}");
     run(&mut s, "explode.show", json!({}));
     at(centre(&mut s, occ), [1.0, 25.5, 0.5]);
+}
+
+/// #30315: a parameter that moves a part a shown view shows apart shifts the view's entry, which
+/// can then differ in its last bit from the view's placement worked out again, so the view no
+/// longer reads as shown; its placements are still display only, and a save keeps the cache.
+#[test]
+fn a_save_after_a_parameter_moves_a_part_under_a_shown_view_keeps_the_model_cache() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let (_, occ) = created(&mut s, "Block");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": ["0 mm", "dy", 0]}));
+    run(&mut s, "component.create", json!({"name": "B", "parent": 0, "activate": false}));
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": occ, "translate": [0, 0.83, 0]}]}))["view"].as_u64().unwrap();
+    run(&mut s, "explode.show", json!({"view": view}));
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "17.77 mm"}));
+    assert!(s.uncaptured_moves().is_empty(), "{:?}", s.uncaptured_moves());
+    // The last bit depends on the platform's float results, so the mismatch is noted, not
+    // asserted: where the two agree, the save below must keep the cache all the same.
+    if crate::cmd::motion::shows_exploded_view(&s) {
+        eprintln!("note: on this platform the entry equals the view worked out again; the mismatch is not exercised");
+    }
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "parameter");
 }
 
 /// A world-axes move keeps following along world axes after it is reparented under a turned parent.
@@ -4107,6 +4156,33 @@ fn a_body_look_on_a_mesh_in_a_component_replaces_the_look_on_its_one_face() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// `coaxial` (Gabe, round 3): a pin's side onto a hole's side lines the pin up on the hole's axis,
+/// turning the least way (here none) and keeping its place along it; without it the picked rims
+/// meet.
+#[test]
+fn occurrence_align_coaxial_keeps_the_place_along_the_axis() {
+    for (coaxial, z) in [(false, [10.0, 16.0]), (true, [0.0, 6.0])] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 12, "base": [45, 20, -1], "operation": "cut", "targets": ["Plate"]}));
+        let pin = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 6, "base": [100, 20, 0], "body_name": "Pin"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let p = json!({
+            "occurrence": pin,
+            "from": {"snap": "circle_center", "at": [104, 20, 4]},
+            "to": {"snap": "circle_center", "at": [49, 20, 7]},
+            "coaxial": coaxial,
+            "move_grounded": true
+        });
+        run(&mut s, "occurrence.align", p);
+        let b = s.world_state().unwrap().body("Pin").unwrap().mesh().bounds();
+        let why = format!("coaxial {coaxial}: {b:?}");
+        assert!((b.center().x - 45.0).abs() < 1e-5 && (b.center().y - 20.0).abs() < 1e-5, "{why}");
+        assert!((b.min.z - z[0]).abs() < 1e-5 && (b.max.z - z[1]).abs() < 1e-5, "{why}");
+    }
+}
+
 /// Total closed-body volume of the assembly, mm³, as `assembly.mass_properties` counts it.
 fn assembly_volume(s: &mut Session) -> f64 {
     let r = run(s, "assembly.mass_properties", json!({}));
@@ -4365,5 +4441,30 @@ mod visibility_cache {
             assert_eq!(now, shown_afresh(&s), "step {k}");
         }
         assert!(hidden_seen, "some body was hidden along the way");
+    }
+}
+
+/// A plain number for `occurrence.move`'s angle is radians, where joints, patterns and
+/// `joint.drive` read degrees: the reply says so and gives the turn in degrees. An angle
+/// expression, a zero turn or a translation gets no note.
+#[test]
+fn a_plain_number_angle_is_named_as_radians_in_the_move_reply() {
+    let mut s = Session::default();
+    let (_, occurrence) = created(&mut s, "Part");
+    let turned = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 90}));
+    let note = turned["angle_note"].as_str().unwrap();
+    assert!(note.contains("angle 90 was read as radians (5156.6202 deg)") && note.contains("\"90 deg\""), "{note}");
+    let pending = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 0.5, "capture": false}));
+    assert!(pending["angle_note"].as_str().unwrap().starts_with("angle 0.5 was read as radians"), "{pending}");
+    let placed = run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "to": {"position": [0, 0, 0], "axis": [0, 0, 1], "angle": 1.5}}));
+    assert!(placed["angle_note"].as_str().unwrap().starts_with("to.angle 1.5 was read as radians"), "{placed}");
+    for quiet in [
+        json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": "90 deg"}),
+        json!({"occurrence": occurrence, "axis": [0, 0, 1], "angle": 0}),
+        json!({"occurrence": occurrence, "translate": [5, 0, 0]}),
+        json!({"occurrence": occurrence, "to": {"position": [0, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"}}),
+    ] {
+        let reply = run(&mut s, "occurrence.move", quiet);
+        assert!(reply.get("angle_note").is_none(), "{reply}");
     }
 }

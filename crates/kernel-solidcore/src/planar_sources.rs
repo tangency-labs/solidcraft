@@ -785,8 +785,8 @@ mod tests {
             // The cup exported passes SMLib's check, and so does each cup as it reads back: it
             // imports with no warning. A cup that failed it would carry the import's one warning,
             // built from that check.
-            assert!(crate::validation::failing_check(&cup).unwrap().is_none(), "the cup exported passes the check");
-            let check = crate::validation::failing_check(copy).unwrap();
+            assert!(crate::validation::failing_check(&cup).unwrap().passed(), "the cup exported passes the check");
+            let check = crate::validation::failing_check(copy).unwrap().into_failure();
             assert_eq!(check.is_some(), read_back_fails_check, "{width} × {thickness}: {check:?}");
             match check {
                 Some(check) => {

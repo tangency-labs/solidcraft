@@ -729,6 +729,15 @@ pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     Some([d.x, d.y, d.z])
 }
 
+/// The least turn taking direction `from` onto `to`: the unit axis it turns about, along `from` ×
+/// `to`, and its angle, 0 to pi. Where they are parallel or opposite (the cross product no longer
+/// than 1e-9) the axis is one square to `from`, so a half turn about it reverses `from`. `None`
+/// when either has no length or a number not finite.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let (axis, angle) = vec3(from).least_turn_to(vec3(to))?;
+    Some(([axis.x, axis.y, axis.z], angle))
+}
+
 /// Express a planar point in units of an axis-aligned chord, with its nose at x = 0, through the
 /// kernel's [`solidcore::prism::transform::chord_coordinates`].
 ///
@@ -900,6 +909,30 @@ mod tests {
         assert_eq!(same_sense([0.0; 3], [0.0, 1.0, 0.0]), None);
         assert_eq!(same_sense([0.0, 1.0, 0.0], [0.0; 3]), None);
         assert_eq!(same_sense([f64::NAN, 1.0, 0.0], [0.0, 1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn the_least_turn_between_two_directions_is_about_their_cross_product() {
+        let (axis, angle) = turn_between([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        assert_eq!(axis, [0.0, 0.0, 1.0]);
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+        assert_eq!(
+            turn_between([0.0, 3.0, 0.0], [0.0, 1.0, 0.0]),
+            Some(([0.0, 0.0, -1.0], 0.0))
+        );
+        // Opposite off the axes, with rounding noise: a half turn about an axis square to `from`.
+        let from = [0.36, 0.48, 0.8];
+        let to = [-0.36, -0.48, -0.800_000_000_000_000_2];
+        let (axis, angle) = turn_between(from, to).unwrap();
+        assert!((angle - std::f64::consts::PI).abs() < 1e-7, "{angle}");
+        let along = axis[0] * from[0] + axis[1] * from[1] + axis[2] * from[2];
+        let squared = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+        assert!(
+            along.abs() < 1e-12 && (squared - 1.0).abs() < 1e-12,
+            "{axis:?}"
+        );
+        assert_eq!(turn_between([0.0; 3], [0.0, 1.0, 0.0]), None);
+        assert_eq!(turn_between([0.0, 1.0, 0.0], [f64::NAN, 0.0, 0.0]), None);
     }
 
     #[test]

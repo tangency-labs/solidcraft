@@ -65,6 +65,9 @@ const FUSION_DEPTH: f64 = 0.5;
 /// A convex or concave face's height when the weld gives no `h`: 1 mm (decided for fillet and
 /// plug welds).
 const FACE_HEIGHT: f64 = 1.0;
+/// A half's face height when none is saved, on a fillet whose face is two halves (design owner,
+/// #29353).
+const HALF_FACE_HEIGHT: f64 = 0.5;
 /// A surfacing row's overlap when the weld gives none: half a bead (Q197).
 const ROW_OVERLAP: f64 = 0.5;
 /// A point this near a part lies on it (mm).
@@ -605,11 +608,21 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
             given.ok_or(WeldBuildRefusal::NoSize("a or z"))?
         }
     };
-    let h = s.size.get("h").copied().unwrap_or(FACE_HEIGHT);
-    let face = match s.face.as_str() {
+    let face_of = |face: &str, h: f64| match face {
         "convex" => FilletFace::Convex { height: h },
         "concave" => FilletFace::Concave { depth: h },
         _ => FilletFace::Flat,
+    };
+    // each half its own face (W23), only when a second half is saved: the first at `h`, the
+    // second `face2` (else the first's shape) at `h2` (else the first's height), each
+    // HALF_FACE_HEIGHT when none is saved; `different_halves` alone builds the one arc
+    let h = s.size.get("h").copied();
+    let halves = s.different_halves && (s.face2.is_some() || s.size.contains_key("h2"));
+    let (face, second) = if halves {
+        let h = h.unwrap_or(HALF_FACE_HEIGHT);
+        (face_of(&s.face, h), Some(face_of(s.face2.as_deref().unwrap_or(&s.face), s.size.get("h2").copied().unwrap_or(h))))
+    } else {
+        (face_of(&s.face, h.unwrap_or(FACE_HEIGHT)), None)
     };
     let end = match s.ends.as_str() {
         "tapered" => End::Taper,
@@ -629,6 +642,7 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         ends: [end; 2],
         family: Family::of_weld(&s.symbol_standard, s.quality.as_deref()),
         level,
+        second,
     };
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
@@ -654,6 +668,9 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
             if row.is_some() {
                 return Err(WeldBuildRefusal::NotBuiltYet("intermittent lengths on a fillet across a gap between two parts"));
+            }
+            if second.is_some() {
+                return Err(WeldBuildRefusal::NotBuiltYet("a face set on each half, across a gap between two parts"));
             }
             let pair = [parts[order[0]].1, parts[order[1]].1];
             let legs = match size {

@@ -89,6 +89,7 @@ pub enum ContextItem {
 /// What the user chose on the bar this frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavAction {
+    Activate(std::sync::Arc<crate::menu::MenuActivation>),
     /// A slot that is not a menu was clicked (on the bar or in More).
     Slot(String),
     /// Row `item` of the menu of slot `menu` (or of its submenu) was picked.
@@ -176,6 +177,17 @@ pub fn paint_slots(
 /// Draw the live bar, its More button, its context menu and the open menu (`menu` gives a menu
 /// slot's rows by its id); what the user chose, for the app to run.
 pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, mut menu: impl FnMut(&str) -> Menu) -> Option<NavAction> {
+    show_requested(ui, bar, None, &mut menu, |_| {})
+}
+
+/// Also accept a module's menu-open effect and report newly opened slot menus.
+pub fn show_requested(
+    ui: &mut egui::Ui,
+    bar: &Bar<'_>,
+    requested: Option<&str>,
+    mut menu: impl FnMut(&str) -> Menu,
+    mut opened: impl FnMut(&str),
+) -> Option<NavAction> {
     let menu_id = ui.scope_id().with("navigation_bar_menu");
     let mut open = ui.data(|d| d.get_temp::<String>(menu_id)).unwrap_or_default();
     let has_trigger = if open == "more" {
@@ -194,6 +206,9 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, mut menu: impl FnMut(&str) -> Menu
     }
     solidcraft_ui_registry::publish_rect("nav:outer", bar.rect);
     let previous_open = open.clone();
+    if let Some(requested) = requested {
+        open = requested.to_owned();
+    }
     let mut action = None;
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let active = bar.active || (!dragging && ui.rect_contains_pointer(bar.rect)) || !open.is_empty();
@@ -216,7 +231,12 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, mut menu: impl FnMut(&str) -> Menu
             context_menu(&response, (slot.index != usize::MAX).then_some(slot.index), Some((slot.id, &slot.context)), &bar.labels, &mut action);
             if response.clicked() && slot.kind != NavigationKind::Separator {
                 if slot.kind == NavigationKind::Menu {
-                    open = if open == slot.id { String::new() } else { slot.id.to_owned() };
+                    open = if open == slot.id {
+                        String::new()
+                    } else {
+                        opened(slot.id);
+                        slot.id.to_owned()
+                    };
                 } else {
                     action = Some(NavAction::Slot(slot.id.to_owned()));
                 }
@@ -343,6 +363,9 @@ fn context_menu(
 }
 
 fn nav_action(menu: &str, picked: &crate::Item) -> NavAction {
+    if let Some(activation) = &picked.activation {
+        return NavAction::Activate(activation.clone());
+    }
     let params = picked.params.as_ref();
     if let Some(context) = picked.id.strip_prefix("__nav_context:") {
         return NavAction::Context(match context {

@@ -1094,6 +1094,41 @@ fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// An agent's `parts.insert` is computed ahead on a copy like its other design changes: building
+/// the part and finding the holes it is seated on took the window thread minutes on a large
+/// assembly. The part is the one the command makes when it runs here, as one undo step.
+#[test]
+fn an_agent_part_insert_computes_ahead() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10})).unwrap();
+    for x in [15, 45] {
+        h.app.run("solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4})).unwrap();
+    }
+    let params = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [[18.2, 15, 10], [48.2, 15, 10]]});
+    let mut here = h.app.session.scratch();
+    let expected = here.execute("parts.insert", &params).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let insert = ask(&tx, "engine.execute", json!({"command": "parts.insert", "params": params}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|r| r["ok"] == true), "the window answers meanwhile");
+    // The worker may already have finished; while it computes, the design is untouched.
+    if h.app.agent_computing().is_some() {
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    }
+    let reply = reply_to(&mut h, &insert);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(expected["joints"].as_array().map(Vec::len), Some(2), "{expected}");
+    assert_eq!(h.app.session.doc.to_json(), here.doc.to_json());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
 /// #4604: measuring the whole design (an inspection measures every body) reads a copy off the
 /// window thread, preference or not: on a large assembly it took a minute, the window answered
 /// nothing meanwhile and was closed as not responding. The window answers `ui.*` while it

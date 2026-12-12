@@ -70,6 +70,24 @@ mod tests {
         let spans = s.doc.welds.last().unwrap().settings.spans.as_ref().unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 10., 40.));
     }
+    /// A fillet weld's face set on each half (#24180 W23): `face2` and size `h2` are saved.
+    #[test]
+    fn weld_create_saves_a_face_on_each_half_of_a_fillet() {
+        let mut s = Session::default();
+        let p = json!({"weld_type":"fillet","different_halves":true,"face":"convex","face2":"flat","size":{"z":6,"h":1,"h2":0.5},"size_by_leg":true});
+        s.execute("weld.create", &p).unwrap();
+        let saved = &s.doc.welds.last().unwrap().settings;
+        assert_eq!((saved.different_halves, saved.face2.as_deref(), saved.size.get("h2")), (true, Some("flat"), Some(&0.5)));
+        for invalid in [
+            json!({"weld_type":"fillet","different_halves":true,"face2":"unknown"}),
+            json!({"weld_type":"butt","face2":"flat"}),
+            json!({"weld_type":"butt","size":{"h":1,"h2":1}}),
+        ] {
+            let before = s.doc.clone();
+            assert!(matches!(s.execute("weld.create", &invalid), Err(crate::EngineError::BadParams { .. })), "{invalid}");
+            assert_eq!(s.doc, before);
+        }
+    }
     #[test]
     fn weld_schemas_match_keys_and_replies() {
         crate::schema::tests::assert_strict_keeps_todays_errors(&[
@@ -88,6 +106,7 @@ mod tests {
                 "different_halves",
                 "ends",
                 "face",
+                "face2",
                 "field_weld",
                 "filler",
                 "groove",
@@ -140,6 +159,60 @@ mod tests {
         let reply = s.execute("weld.delete", &json!({"id":id})).unwrap();
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
+    }
+    /// W65 (#24180): weld.edit sets and clears the manufacturing data of several welds in one undo
+    /// step; a refused value leaves every weld as it was; a symbol built from the settings follows
+    /// them, one a weld was given stays.
+    #[test]
+    fn weld_edit_sets_the_data_of_several_welds_at_once() {
+        let mut s = Session::default();
+        let schema = serde_json::to_value(output_schema_for::<WeldEdited>()).unwrap();
+        assert_keys(input_schema_for::<WeldEditParams>(), &["clear", "ids", "set"]);
+        let mut ids: Vec<u64> =
+            (0..2).map(|_| s.execute("weld.create", &json!({"weld_type":"fillet","wps":"WPS-1"})).unwrap()["id"].as_u64().unwrap()).collect();
+        let other = s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap();
+        let undo = s.undo.len();
+        let r = s
+            .execute("weld.edit", &json!({"ids": ids, "set": {"process":"135","quality":"ISO 5817-C","tail_text":"site"}, "clear":["wps"]}))
+            .unwrap();
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(r["edited"], json!(ids), "{r}");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step for all");
+        for w in s.doc.welds.iter().filter(|w| ids.contains(&w.id)) {
+            let st = &w.settings;
+            assert_eq!(
+                (st.process.as_deref(), st.quality.as_deref(), st.tail_text.as_deref(), st.wps.as_deref()),
+                (Some("135"), Some("ISO 5817-C"), Some("site"), None)
+            );
+            assert_eq!(w.symbol, st.symbol().ok(), "a built symbol follows the settings");
+        }
+        let untouched = s.doc.welds.iter().find(|w| w.id == other).unwrap();
+        assert_eq!(untouched.settings.process, None, "a weld not named is not edited");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(
+            s.doc.welds.iter().filter(|w| ids.contains(&w.id)).all(|w| w.settings.wps.as_deref() == Some("WPS-1") && w.settings.process.is_none()),
+            "undone together"
+        );
+        // all or none: a bad value, an unknown weld or field, a field set and cleared
+        ids.push(other);
+        for wrong in [
+            json!({"ids": ids, "set": {"quality":"ISO 5817-A"}}),
+            json!({"ids": [ids[0], 999_999], "set": {"process":"135"}}),
+            json!({"ids": [ids[0], ids[0]], "set": {"process":"135"}}),
+            json!({"ids": ids, "set": {"weld_type":"butt"}}),
+            json!({"ids": ids, "set": {"wps":"x"}, "clear":["wps"]}),
+            json!({"ids": ids}),
+            json!({"ids": []}),
+        ] {
+            assert!(s.execute("weld.edit", &wrong).is_err(), "{wrong}");
+        }
+        assert!(s.doc.welds.iter().all(|w| w.settings.process.is_none() && w.settings.quality.is_none()), "nothing changed");
+        // a null removes a field; setting what a weld has changes nothing
+        s.execute("weld.edit", &json!({"ids": [ids[0]], "set": {"wps": null}})).unwrap();
+        assert_eq!(s.doc.welds.iter().find(|w| w.id == ids[0]).unwrap().settings.wps, None);
+        let undo = s.undo.len();
+        s.execute("weld.edit", &json!({"ids": [ids[0]], "clear": ["wps"]})).unwrap();
+        assert_eq!(s.undo.len(), undo, "no change, no undo step");
     }
     /// W43 (#24180): the design's execution class is set, read, kept when set again (no undo
     /// step), undone, cleared, saved only when set, and an unknown class is refused.
@@ -324,12 +397,16 @@ pub struct WeldCreateParams {
     /// backing strip, with a backing root). Default: empty.
     #[serde(default)]
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
-    /// Type-specific positive sizes: a,z,z1,z2,h,s,d,w,t,l,e (length expressions), n (unitless positive integer).
+    /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e (length expressions), n (unitless positive integer).
+    /// h2: a fillet's second half's face height, with different_halves.
     #[serde(default)]
     pub size: Option<BTreeMap<String, LengthExpr>>,
     /// Face: flat, convex or concave. Default: flat for butt/plug, convex otherwise.
     #[serde(default)]
     pub face: Option<String>,
+    /// A fillet's second half's face, with different_halves: flat, convex or concave. Default: face.
+    #[serde(default)]
+    pub face2: Option<String>,
     /// size by leg. Default: false.
     #[serde(default)]
     pub size_by_leg: Option<bool>,
@@ -361,7 +438,7 @@ pub struct WeldCreateParams {
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,
-    /// different halves. Default: false.
+    /// Each half of a fillet's face set on its own (face2, size h2). Default: false.
     #[serde(default)]
     pub different_halves: Option<bool>,
     /// field weld. Default: false.
@@ -570,6 +647,30 @@ pub struct WeldDeleteParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldDeleted {
     pub deleted: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// Edit the manufacturing data of several welds at once (#24180 W65).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldEditParams {
+    /// The welds, by the identities weld.create returned, each once; 1 to 1000.
+    #[schemars(length(min = 1, max = 1000))]
+    pub ids: Vec<u64>,
+    /// Fields to set, each as weld.create takes it: process, position, quality, wps, filler,
+    /// tail_text, ndt. A null removes the field.
+    #[serde(default)]
+    pub set: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Names of those fields to remove.
+    #[serde(default)]
+    #[schemars(length(max = 7))]
+    pub clear: Vec<String>,
+}
+/// The welds edited.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldEdited {
+    pub edited: Vec<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

@@ -1,0 +1,1 @@
+blend: a two-distance (conic) fillet on the rim between a plane and a cone builds on the exact path instead of being refused (#15243)

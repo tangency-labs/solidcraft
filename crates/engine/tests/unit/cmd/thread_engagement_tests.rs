@@ -201,3 +201,46 @@ fn a_scaled_modelled_screw_is_no_longer_its_thread() {
     assert_eq!(len(&c, "overlaps"), 1, "{c}");
     assert!(c.get("thread_engagements").is_none(), "{c}");
 }
+
+#[test]
+fn linked_tapped_body_and_its_mirror_report_threads_in_inspect_holes() {
+    let dir = std::env::temp_dir().join(format!("sc_30981_linked_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("A.sc");
+
+    let mut part = crate::session();
+    run(&mut part, "solid.box", json!({"length": 100, "width": 20, "height": 30, "corner": [0, 10, -30], "operation": "new", "body_name": "A"}));
+    run(&mut part, "solid.hole", json!({"position": [50, 20, 0], "direction": [0, 0, -1], "thread": "M8", "depth": "20 mm"}));
+    run(&mut part, "file.save", json!({"path": part_path.to_string_lossy()}));
+
+    let mut asm = crate::session();
+    run(&mut asm, "component.insert_design", json!({"path": part_path.to_string_lossy()}));
+
+    // 1. inspect.holes reports the tapped thread on the linked body.
+    let h_linked = run(&mut asm, "inspect.holes", json!({}));
+    let linked_holes = h_linked["holes"].as_array().unwrap();
+    assert_eq!(linked_holes.len(), 1, "{h_linked}");
+    assert_eq!(linked_holes[0]["thread"]["designation"], "M8", "{h_linked}");
+    assert_eq!(linked_holes[0]["thread"]["hand"], "right", "{h_linked}");
+    assert_eq!(linked_holes[0]["thread"]["modeled"], false, "{h_linked}");
+
+    // 2. Mirror the linked body across XZ: inspect.holes reports the thread on both bodies, with
+    //    the mirrored body's geometric left-hand thread preserved.
+    let linked_body = linked_holes[0]["body"].as_str().unwrap().to_string();
+    run(&mut asm, "solid.mirror", json!({"bodies": [linked_body], "plane": "XZ"}));
+
+    let h_both = run(&mut asm, "inspect.holes", json!({}));
+    let both_holes = h_both["holes"].as_array().unwrap();
+    assert_eq!(both_holes.len(), 2, "{h_both}");
+    let mut hands: Vec<&str> = Vec::new();
+    for hole in both_holes {
+        assert_eq!(hole["thread"]["designation"], "M8", "{h_both}");
+        assert_eq!(hole["thread"]["modeled"], false, "{h_both}");
+        hands.push(hole["thread"]["hand"].as_str().unwrap());
+    }
+    hands.sort_unstable();
+    assert_eq!(hands, vec!["left", "right"], "{h_both}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

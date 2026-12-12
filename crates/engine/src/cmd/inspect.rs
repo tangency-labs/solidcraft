@@ -165,6 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("model.threads", "List Threads", crate::checked!("model.threads", model_threads))
         .icon("inspect")
         .noundo()
+        .read_only()
         .contract(&THREADS_CONTRACT)
         .output(output_schema_for::<ModelThreads>),
     CommandSpec::new("model.body_features", "List Body Features", crate::checked!("model.body_features", body_features::model_body_features))

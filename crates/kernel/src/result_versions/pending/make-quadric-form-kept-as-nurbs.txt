@@ -1,0 +1,1 @@
+make: a sphere or cylinder face whose NURBS form SMLib's test does not find is read as that NURBS form instead of refused (#29879)

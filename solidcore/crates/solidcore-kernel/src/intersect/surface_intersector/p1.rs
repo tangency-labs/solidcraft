@@ -703,6 +703,9 @@ pub struct SurfaceIntersector<'s> {
     /// [`Self::last_through_parameter`] is not that point: upstream records it only while
     /// clipping an extension of an arc ([`Self::doing_extension_clipping`]).
     pub traced_end_parameter: Option<f64>,
+    /// Not upstream (#30537): the trace is running the extension back from its start (the
+    /// second pass of `DoPointIntersection`), for [`Self::on_extension`].
+    pub extending_back: bool,
     /// `m_bCurveIsClosed`.
     pub curve_is_closed: bool,
     /// Not upstream: the `trace_step` calls left to the start-point loop of
@@ -953,6 +956,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_left_closure: false,
             extension_closed: false,
             traced_end_parameter: None,
+            extending_back: false,
             curve_is_closed: false,
             trace_steps_left: u64::MAX,
             start_loop_trace_steps: super::p4::MAX_START_LOOP_TRACE_STEPS,
@@ -1045,6 +1049,15 @@ impl<'s> SurfaceIntersector<'s> {
     #[must_use]
     pub fn through_points(&self) -> &[TsectId] {
         &self.through_points
+    }
+
+    /// Not upstream (#30537): whether the trace has no given point left to reach: it has
+    /// passed its last through point and has no end point, or it runs back from its
+    /// start. From there on it follows the surfaces' continuations past the points it was
+    /// given, until a side of their extended domains or one of the extension's limits.
+    #[must_use]
+    pub fn on_extension(&self) -> bool {
+        self.extending_back || (self.through_points.is_empty() && self.end_point.is_none())
     }
 
     /// True when `id` is linked on one of the three lists.

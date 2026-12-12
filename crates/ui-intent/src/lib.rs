@@ -4,7 +4,9 @@
 pub mod action;
 pub mod canvas;
 pub mod collection;
+pub mod continuity;
 pub mod effect;
+pub mod form;
 pub mod hint;
 pub mod host;
 pub mod id;
@@ -18,6 +20,7 @@ pub mod schema;
 pub mod state;
 pub mod test_host;
 pub mod text;
+pub mod tool;
 pub mod validate;
 pub mod value;
 

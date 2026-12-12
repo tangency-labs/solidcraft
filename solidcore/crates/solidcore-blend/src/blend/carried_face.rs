@@ -562,7 +562,7 @@ pub fn carried_loop(
 /// Outward unit normal of `face` at `p` (within `accept` of its surface), or `None` when the
 /// face has no surface, no outer face use, no drop point within `accept`, or a degenerate
 /// normal.
-fn face_normal_at(
+pub(crate) fn face_normal_at(
     k: &Kernel,
     b: &Brep,
     face: FaceId,

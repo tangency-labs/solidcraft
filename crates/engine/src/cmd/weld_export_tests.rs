@@ -124,7 +124,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
     let header = "id,number,label,side,side_count,weld_type,size_a_mm,size_z_mm,size_z1_mm,size_z2_mm,size_h_mm,size_s_mm,size_d_mm,\
                   size_w_mm,size_t_mm,size_l_mm,size_e_mm,size_c_mm,size_n,spans_count,spans_length_mm,spans_pitch_mm,joint_length_mm,\
                   deposited_length_mm,passes,layer_count,pass_total,process,position,wps,execution_class,quality,ndt_vt_percent,\
-                  ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason";
+                  ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason,size_h2_mm";
     let rows = records(text);
     assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
     assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
@@ -302,13 +302,14 @@ fn a_weld_on_the_other_side_alone_is_one_other_row() {
 #[test]
 fn every_size_key_and_ndt_method_has_a_column_and_the_first_columns_stay() {
     for key in solidcraft_doc::weld::SIZE_KEYS {
-        assert!(SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column");
+        assert!(SIZE_COLUMNS.contains(key) || LATER_SIZE_COLUMNS.contains(key), "size key `{key}` has no CSV column: add it after the last column");
     }
     for method in solidcraft_doc::weld::NDT_METHODS {
         assert!(NDT_COLUMNS.contains(method), "NDT method `{method}` has no CSV column: add it after the last column");
     }
     assert_eq!(NDT_COLUMNS[..5], ["VT", "PT", "MT", "UT", "RT"]);
     assert_eq!(SIZE_COLUMNS[..13], ["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "c", "n"]);
+    assert_eq!(LATER_SIZE_COLUMNS[..1], ["h2"]);
 }
 
 /// W54: asked for, the list fills each weld's status as weld.status gives it, and `statuses` keeps

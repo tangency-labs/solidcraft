@@ -49,6 +49,7 @@ fn clicked_browser_folders_toggle_visibility_with_v() {
 #[test]
 fn v_on_the_clicked_origin_row_hides_the_origin() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
     h.settle();
@@ -515,6 +516,70 @@ fn a_construction_row_renames_on_a_delayed_second_click() {
         "{:?}",
         h.app.menu.rename.as_ref().map(|r| &r.what)
     );
+}
+
+/// #30163: a double-click on a construction plane's row opens its editor instead of renaming
+/// it, as its row in the Features folder does: an open sketch finishes first, and a plane of a
+/// placed component is edited with that component active, which is given back afterwards.
+#[test]
+fn a_double_click_on_a_construction_row_edits_it() {
+    let mut h = Harness::new();
+    let feature = h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.tree.expanded.insert("c0/construction".into());
+    h.settle();
+    let editing = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.editing).map(|(id, _)| id);
+    let close = |h: &mut Harness| {
+        crate::dialogs::cancel(&mut h.app);
+        h.settle();
+        // Long enough that the next click is not a double click.
+        h.frames(40);
+    };
+    let datum = json!({"handle": "row:Datum"});
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert!(h.app.menu.rename.is_none(), "{:?}", h.app.menu.rename.as_ref().map(|r| &r.what));
+    assert_eq!(editing(&h), Some(feature), "the plane's editor opens");
+    close(&mut h);
+
+    h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap();
+    h.settle();
+    h.step(&json!({"click": datum, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the open sketch finishes");
+    assert_eq!(editing(&h), Some(feature), "and the plane's editor opens");
+    close(&mut h);
+
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    let placement = occurrence_key(&[occurrence]);
+    let peg = h.app.run("construct.plane.offset", json!({"base":"XY","offset":30,"name":"Peg"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.app.tree.expanded.insert(placement.clone());
+    h.app.tree.expanded.insert(format!("{placement}/construction"));
+    h.settle();
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(editing(&h), Some(peg), "the component's plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
+
+    // The component's sketch, opened from its row, finishes, and the plane is still edited
+    // with the component active.
+    h.app.edit_sketch_in(sketch, Some((component, &[occurrence])));
+    h.settle();
+    assert_eq!((h.app.session.active_sketch, h.app.session.active_component), (Some(sketch), component));
+    h.step(&json!({"click": {"handle": "row:Peg"}, "double": true})).unwrap();
+    h.frames(30);
+    assert_eq!(h.app.session.active_sketch, None, "the component's sketch finishes");
+    assert_eq!(editing(&h), Some(peg), "the plane's editor opens");
+    assert_eq!(h.app.session.active_component, component, "still with its component active");
+    close(&mut h);
+    assert_eq!(h.app.session.active_component, 0, "the design is active again");
 }
 
 #[test]
@@ -1162,6 +1227,78 @@ fn alt_click_on_the_sketches_folders_eye_shows_or_hides_every_sketch() {
     assert!(h.app.session.folder_hidden("c0/sketches") && h.app.session.visibility.hidden_sketches.is_empty());
 }
 
+/// Alt-click on the Bodies folder's eye shows every body in it, grouped or not, and hides them
+/// all when all of them show; the folder's menu names the same action (#29120).
+#[test]
+fn alt_click_on_the_bodies_folders_eye_shows_or_hides_every_body() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point":[1,1]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let group =
+        h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+    h.app.run("browser.visibility", json!({"items":["Two"],"visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"items":[sketch],"visible":false})).unwrap();
+    h.settle();
+    let item = |h: &Harness| folder_items(&h.app, 0, "bodies", "c0").into_iter().find(|i| i.id == "ui.bodiesFolderVisible").unwrap();
+    let all = |h: &Harness| ["One", "Two", "Three"].map(|name| !body_hidden(h, name));
+    assert_eq!((item(&h).label.to_string(), all(&h)), ("Show All Bodies".to_string(), [true, false, true]));
+    assert!(item(&h).tip.as_deref().is_some_and(|t| t.contains("Alt-click")));
+
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Bodies"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!((item(&h).label.to_string(), all(&h)), ("Hide All Bodies".to_string(), [true, true, true]));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    h.step(&json!({"click":{"handle":"eye:Bodies"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!(all(&h), [false, false, false], "all shows, so the same click hides them all");
+    assert!(h.app.session.folder_hidden("c0/bodies") && h.app.session.folder_hidden(&format!("c0/g{group}")));
+    assert!(!sketch_visible(&h.app, sketch), "sketches keep their state");
+
+    // The menu entry shows them again, the hidden folder and group included.
+    let show = item(&h);
+    crate::context_menu::run_item(&mut h.app, &show, egui::Pos2::ZERO);
+    assert_eq!(all(&h), [true, true, true]);
+    assert!(!h.app.session.folder_hidden("c0/bodies") && !h.app.session.folder_hidden(&format!("c0/g{group}")));
+
+    // A plain click still hides the folder alone.
+    h.step(&json!({"click":{"handle":"eye:Bodies"}})).unwrap();
+    h.settle();
+    assert!(h.app.session.folder_hidden("c0/bodies") && h.app.session.visibility.hidden_bodies.is_empty());
+}
+
+/// In a placed copy of a component, Alt-click on the Bodies folder's eye (and its menu entry)
+/// goes by that copy's bodies (`KB (K:2)`): hiding or showing the copy's Bodies folder leaves the
+/// first placement's bodies alone (#29120).
+#[test]
+fn bodies_folder_in_a_placed_copy_goes_by_that_copys_bodies() {
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name":"K"})).unwrap();
+    let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10})).unwrap();
+    h.app.run("solid.box", json!({"body_name":"KL","corner":[20,0,0],"length":10,"width":10,"height":10})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first})).unwrap()["occurrence"].as_u64().unwrap();
+    let copy_kb = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KB", k, &[second]);
+    let copy_kl = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KL", k, &[second]);
+    h.app.run("browser.visibility", json!({"items":[copy_kb.clone()],"visible":false})).unwrap();
+    h.settle();
+    let (first_scope, copy_scope) = (format!("o:{first}"), format!("o:{second}"));
+    let label = |h: &Harness, scope: &str| {
+        folder_items(&h.app, k, "bodies", scope).into_iter().find(|i| i.id == "ui.bodiesFolderVisible").unwrap().label.to_string()
+    };
+    assert_eq!(label(&h, &first_scope), "Hide All Bodies", "the first placement's bodies all show");
+    assert_eq!(label(&h, &copy_scope), "Show All Bodies", "the copy has a hidden body");
+
+    crate::browser::toggle_bodies_folder(&mut h.app, k, &copy_scope);
+    assert!(h.app.body_visible(&copy_kb) && h.app.body_visible(&copy_kl) && h.app.body_visible("KB") && h.app.body_visible("KL"));
+    crate::browser::toggle_bodies_folder(&mut h.app, k, &copy_scope);
+    assert!(!h.app.body_visible(&copy_kb) && !h.app.body_visible(&copy_kl), "copy bodies hidden");
+    assert!(h.app.body_visible("KB") && h.app.body_visible("KL"), "first placement keeps its state");
+}
+
 /// In a placed copy of a component, Alt-click on a group's eye goes by that copy's bodies
 /// (`KB (K:2)`): with the copy's body hidden, the first click shows it, even while the first
 /// placement's body shows; the first placement's body keeps its state.
@@ -1291,12 +1428,32 @@ fn eye_drag_near_the_rows_bottom_edge_scrolls_them() {
     assert!(h.app.session.visibility.hidden_sketches.len() > 10, "the eyes the drag reached are hidden");
 }
 
+/// #30727: a body's row dragged to the rows' bottom edge and held there scrolls them, as an eye
+/// drag does, so it can be dropped where it was out of view.
+#[test]
+fn row_drag_held_at_the_rows_bottom_edge_scrolls_them() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1400,"height":900}));
+    for i in 0..35 {
+        let params = json!({"length":4,"width":4,"height":4,"corner":[i * 6, 0, 0],"operation":"new","body_name":format!("Box{i:02}")});
+        h.app.run("solid.box", params).unwrap();
+    }
+    h.settle();
+    assert!(handle_at("row:Box34").is_none(), "the rows overflow the card");
+    let card = rect_of("browser:card").unwrap();
+    let row = handle_at("row:Box00").unwrap();
+    h.call("ui.drag", json!({"x0": row.x, "y0": row.y, "x1": row.x, "y1": card.bottom() - 10.0, "steps": 20, "hold_end": 240}));
+    h.settle();
+    assert!(handle_at("row:Box34").is_some(), "the drag scrolled the rows down to the last body");
+}
+
 /// #9680: a drag from the Origin's eye over the plane eyes is one undo step of its own, and the show
 /// before it stays a step: one undo takes back only the drag. The Origin's eye is not an undo step (a
 /// click on it is not either), so that one undo leaves it as the drag set it.
 #[test]
 fn eye_drag_from_the_origin_is_its_own_undo_step_and_leaves_an_earlier_show_alone() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":false})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":true})).unwrap();

@@ -27,6 +27,10 @@ pub struct SplitBodyParams {
     /// The body to split, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
+    /// The world point on or inside exactly one piece. That piece keeps the original body's name.
+    /// Omit this point to use the usual piece order.
+    #[serde(default)]
+    pub keep_name_at: Option<Point3>,
     /// A face of a body to split along, its surface extended. Read when none of `sketch`, `line`
     /// and `curves` is given.
     #[serde(default)]

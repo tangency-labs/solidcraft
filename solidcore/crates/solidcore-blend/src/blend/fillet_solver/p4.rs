@@ -2287,7 +2287,9 @@ fn c3_try_analytic(
     // WR-420 (fork addition): where the centre line collapses to a point, the corner
     // ball's patch
     let tsects = st.store.snapshot(cx.fillets, &st.tsect_pnts)?;
-    match FilletSolver::calc_sphere_fillet_geom(ops, cx.k, cx.target, cx.fillets, &tsects, None) {
+    match FilletSolver::calc_sphere_fillet_geom(
+        ops, cx.k, cx.target, cx.fillets, &tsects, None, None,
+    ) {
         Ok(()) => Ok(true),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),

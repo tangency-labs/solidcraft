@@ -7,7 +7,8 @@ use super::super::{
 };
 use super::geometry::{InsertionBody, InsertionGeometry, InsertionNotifications, SurfaceBinding};
 use super::{
-    begin_face_marker, edge_attribute_users, end_face_marker, FaceMarker, TargetTopologyChanges,
+    begin_face_marker, edge_attribute_users, end_face_marker, has_edge_attribute, FaceMarker,
+    TargetTopologyChanges,
 };
 use crate::blend::fillet_executive::p3::{FilletExecutive, TopologyInsertionAccess};
 use crate::blend::fillet_geom::p1::{FilletEdgeType, FilletErrorType};
@@ -345,6 +346,14 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
     }
     fn attribute_edges(&self) -> Result<Vec<EdgeId>> {
         edge_attribute_users(self.attributes, self.edge_attribute, self.intermediate)
+    }
+    fn has_attribute_edge(&self, edge: EdgeId) -> Result<bool> {
+        has_edge_attribute(
+            self.attributes,
+            self.edge_attribute,
+            self.intermediate,
+            edge,
+        )
     }
     fn with_face_scope<T>(
         &mut self,

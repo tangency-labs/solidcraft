@@ -716,7 +716,7 @@ impl Recheck {
             // An import evaluated again would take its stored body names by this reader's
             // numbering without the realign (#13382): a design whose kept model leaves one out is
             // evaluated whole, which realigns it first.
-            let kept = against.as_ref().and_then(SavedModel::up_to_first_changed).filter(|kept| !evaluates_an_import_again(&design, kept));
+            let kept = against.as_ref().and_then(|saved| saved.up_to_first_changed(&design)).filter(|kept| !evaluates_an_import_again(&design, kept));
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
@@ -1019,6 +1019,57 @@ mod tests {
             s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
         };
         assert_eq!(volumes(&shown), volumes(&first));
+    }
+
+    /// A design saved before sketches were numbered (its sketch's tag names no sketch solve)
+    /// opens showing its saved model at once, and the rebuild beside the window solves the sketch
+    /// again, so a solve an older solver left does not outlive the fix. The extrusion comes out
+    /// the same, so nothing is said and the model becomes this build's.
+    #[test]
+    fn the_rebuild_beside_the_window_solves_again_a_sketch_saved_before_sketches_were_numbered() {
+        use cad_values::Vec2;
+        use solidcraft_doc::{Document, FeatureKind, Operation, PlaneRef, ProfileSel, SketchId};
+        let mut doc = Document::new("old sketch");
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)].map(|q| sk.add_point(q, None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: SketchId(sketch),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let opened = Session::opened(doc, None);
+        let first_x = |s: &Session| s.model.state().sketch(sketch).expect("solved").sketch.points[0].pos.x;
+        let here = first_x(&opened);
+        let mut saved = opened.model.saved(&opened.doc).expect("saved model");
+        // As an older build saved it: no sketch number, and its solver left the first point elsewhere.
+        for s in saved.records["sketches"].as_array_mut().unwrap().iter_mut().filter(|s| s["feature"] == json!(sketch)) {
+            let mut sk: solidcraft_sketch::Sketch = serde_json::from_value(s["sketch"].clone()).unwrap();
+            sk.points[0].pos.x += 1.0;
+            s["sketch"] = serde_json::to_value(&sk).unwrap();
+        }
+        for f in saved.records["features"].as_array_mut().unwrap() {
+            f["results"] = json!({});
+        }
+        let validation = opened.validation();
+        let Ok(mut shown) = Session::opened_from_another_build((*opened.doc).clone(), &saved, validation) else {
+            panic!("an older tag is no reason to refuse the saved model");
+        };
+        assert!((first_x(&shown) - (here + 1.0)).abs() < 1e-9, "shown as saved at once");
+        shown.recheck = super::Recheck::start(shown.doc.clone(), Some(saved), shown.model.state(), validation);
+        let said = shown.settle_recheck(true);
+        assert!(said.is_empty(), "the extrusion is the same: {said:?}");
+        assert!((first_x(&shown) - here).abs() < 1e-9, "solved again by this build");
     }
 
     /// A plate with `n` x `n` holes cut by a pattern, from one corner or from the other: the same

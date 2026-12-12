@@ -692,7 +692,15 @@ the distance to the centre, click the centre point instead of the edge. In scrip
 
 A point and a circle or arc measure from the point to the circle's edge, along the radius
 through the point: 0 puts the point on the circle, and a point inside the circle measures how
-far within the edge it lies. Two circles or arcs measure between their edges, along the line
+far within the edge it lies. Click the side of the circle that faces away from the point to
+measure to that far edge instead. Where you place the dimension picks the direction, as for two
+points: above or below them, the horizontal distance; beside them, the vertical distance. A
+horizontal distance goes to the circle's leftmost or rightmost point, whichever side of the
+centre you clicked, and a vertical one to its lowest or highest. In scripts, `far` lists the
+circles measured to their far edge:
+`{"command": "sketch.dimension", "params": {"entities": ["origin", "c1"], "far": ["c1"], "type": "horizontal"}}`.
+
+Two circles or arcs measure between their edges, along the line
 through their centres: the gap between them (0 when they touch), how far they overlap when they
 cross, or, when one lies inside the other, the narrowest gap between them (the thinnest part of
 the wall). For the distance between the centres, click the two centre points instead.

@@ -1,1 +1,0 @@
-boolean: keep cylinder and torus intersections on the crossing arch up to the tangent rim (solidcore#3300, solidcore#3437)

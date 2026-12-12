@@ -1166,3 +1166,31 @@ fn recognise_revolved_recognises_multi_turn_cylinders_only_when_continuous_and_e
     );
     assert!(recognise_revolved(&k, &far_drifted, dom).unwrap().is_none());
 }
+
+/// A revolution placed far from the world origin keeps its profile's radius when its meridian is
+/// turned into the canonical half-plane (#27204): a line 10 from the axis k = (0.768, -0.576,
+/// 0.28) through C = (1e5, -2e5, 5e4), 12.5 either side of C along it. The frame's origin stays
+/// beside the profile, not at the foot of the world origin on the axis 206 000 mm away (C·k =
+/// 76 800 + 115 200 + 14 000), so the turned line's ends are still 10 from the axis to the
+/// rounding of coordinates near 2.2e5. A guard: it passes on main as well.
+#[test]
+fn a_revolution_far_from_the_origin_keeps_its_radius_in_the_canonical_half_plane() {
+    let c = Vec3::new(1.0e5, -2.0e5, 5.0e4);
+    let k = Vec3::new(0.768, -0.576, 0.28);
+    // square to k: 0.6 · 0.768 - 0.8 · 0.576 = 0
+    let side = Vec3::new(0.6, 0.8, 0.0) * 10.0;
+    let at = |p: Vec3| [p.x, p.y, p.z];
+    let line = Curve::Line {
+        start: at(c - k * 12.5 + side),
+        end: at(c + k * 12.5 + side),
+    };
+    let (origin, axis, turned) = canonical_revolution(c, k, &line).unwrap();
+    let Curve::Line { start, end } = turned else {
+        panic!("a line: {turned:?}");
+    };
+    for p in [start, end] {
+        let d = Vec3::new(p[0], p[1], p[2]) - origin;
+        let radius = (d - axis * d.dot(axis)).length();
+        assert!((radius - 10.0).abs() <= 1e-9, "radius {radius}");
+    }
+}

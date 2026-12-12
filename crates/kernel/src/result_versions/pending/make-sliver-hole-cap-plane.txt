@@ -1,1 +1,0 @@
-make: a sketch region with sliver holes extrudes instead of failing to find its end cap's plane (solidcore#3659)

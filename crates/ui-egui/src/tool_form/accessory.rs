@@ -137,7 +137,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         }
         Accessory::Palette { items, current, more, hint, open, chosen } => super::palette::show(ui, id, &items, current, more, hint, open, chosen),
         Accessory::Notice { message, icon, severity, inspected, actions, chosen } => {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let t = solidcraft_theme::Tokens::get();
             let tone = match severity {
                 ResultSeverity::Normal => t.form_ink,
@@ -264,11 +264,6 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::SpotLooks { labels, selected } => super::weld::spot_looks(ui, labels, selected),
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
-        }
-        Accessory::RemovableHeading { title, action_name, tooltip, removed } => {
-            let response = kit::removable_heading(ui, title, action_name, tooltip);
-            *removed = response.clicked();
-            *control_rect = Some(response.rect);
         }
         Accessory::InactiveGroup(text) => {
             let t = solidcraft_theme::Tokens::get();

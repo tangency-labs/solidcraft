@@ -1106,9 +1106,10 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     Ok(d.view(id).map(|after| changed_fields(&before, after)).unwrap_or_default())
 }
 
-/// The notes, balloons, feature control frames and datum features on view `id` of `d`, turned
-/// `degrees` anticlockwise about its centre with it: their places (and a face's leader end) are paper
-/// offsets from that centre, so they stay where they were on its picture. A note on the sheet stays.
+/// The notes, balloons, feature control frames, datum features and placed symbols on view `id` of
+/// `d`, turned `degrees` anticlockwise about its centre with it: their places (and a face's leader
+/// end) are paper offsets from that centre, so they stay where they were on its picture. A note or a
+/// symbol on the sheet stays.
 fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
     if degrees == 0.0 {
         return;
@@ -1141,6 +1142,11 @@ fn turn_placed_on(d: &mut Drawing, id: u64, degrees: f64) {
         let datum = Arc::make_mut(datum);
         datum.at = turned(datum.at);
         turned_end(&mut datum.controls);
+    }
+    // A placed symbol's place on a view is a paper offset from its centre too; its own angle stays.
+    for placed in d.placed_symbols.iter_mut().filter(|placed| placed.anchor.view() == Some(id)) {
+        let placed = Arc::make_mut(placed);
+        placed.at = turned(placed.at);
     }
 }
 

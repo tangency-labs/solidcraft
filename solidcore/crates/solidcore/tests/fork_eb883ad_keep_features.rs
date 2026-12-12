@@ -719,7 +719,8 @@ fn walls_are_read_from_one_copy_per_body() {
 
 /// The same pocket and boss: keep features classifies the crease pieces on each wall on one
 /// snapshot of the body copy the wall lies in, not on a new copy of the whole body per piece
-/// (34 snapshots when each piece made its own).
+/// (34 snapshots when each piece made its own, 24 before rail and insertion classification
+/// wrote directly to the target B-rep via `curve_on_classify_mut`, 14 after).
 #[test]
 fn crease_pieces_are_classified_on_one_snapshot_per_copy() {
     fn pocket_and_boss(k: &mut Kernel, block: Brep) -> Result<Brep> {
@@ -734,7 +735,7 @@ fn crease_pieces_are_classified_on_one_snapshot_per_copy() {
     let e = pick(&k, &b, Point3::new(20.0, 0.0, 20.0));
     k.work_counters.reset();
     fillet_edges(&mut k, &mut b, &[e], 8.0, 1, 1, 1.0).unwrap();
-    assert_eq!(k.work_counters.classification_snapshots(), 24);
+    assert_eq!(k.work_counters.classification_snapshots(), 14);
 }
 
 /// One fillet r 1 on two chains that share no face (#22144): the block's top front edge, clear

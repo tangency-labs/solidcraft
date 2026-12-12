@@ -36,7 +36,7 @@ pub struct Header {
 
 /// The header of the PNG or JPEG file `b`; `None` for anything else or a picture with no pixels.
 pub fn header(b: &[u8]) -> Option<Header> {
-    if b.len() > 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") {
+    if b.len() > 24 && b.starts_with(b"\x89PNG\r\n\x1a\n") && b.get(12..16) == Some(b"IHDR".as_slice()) {
         let w = u32::from_be_bytes([*b.get(16)?, *b.get(17)?, *b.get(18)?, *b.get(19)?]);
         let h = u32::from_be_bytes([*b.get(20)?, *b.get(21)?, *b.get(22)?, *b.get(23)?]);
         return (w > 0 && h > 0).then(|| Header { format: "png", stored: [w, h], orientation: png_orientation(b) });
@@ -261,6 +261,18 @@ mod tests {
             assert_eq!(read(neither), None);
         }
         assert_eq!((shown([3, 2], 0), shown([3, 2], 9), shown([3, 2], 255)), ([3, 2], [3, 2], [3, 2]));
+    }
+
+    /// A PNG's size is its IHDR's: a signature followed by another chunk names no pixels.
+    #[test]
+    fn a_png_signature_without_an_ihdr_is_not_a_header() {
+        let mut file = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        file.extend([640u32.to_be_bytes(), 480u32.to_be_bytes()].concat());
+        file.extend([8, 6, 0, 0, 0]);
+        assert_eq!(read(&file), Some(("png", [640, 480], 1)));
+        let at = file.windows(4).position(|w| w == b"IHDR").expect("the chunk type");
+        file[at..at + 4].copy_from_slice(b"tEXt");
+        assert_eq!(read(&file), None);
     }
 
     /// A damaged, late or second EXIF block never turns a picture the size doesn't, and no input panics:

@@ -681,6 +681,25 @@ impl Connection {
     /// # Errors
     /// As [`Connection::exchange`].
     pub fn exchange_with_timeout(&mut self, request: Request, retry_busy: bool, read_timeout: Option<Duration>) -> Result<Value, CallError> {
+        self.exchange_inner(request, retry_busy, read_timeout, None)
+    }
+
+    /// [`Connection::exchange`] on the current socket. Use after checking a capability that a
+    /// replacement app might lack. A lost socket fails the request without reconnecting.
+    ///
+    /// # Errors
+    /// As [`Connection::exchange`], with [`CallError::Lost`] if the checked connection is gone.
+    pub fn exchange_on_current(&mut self, request: Request, retry_busy: bool) -> Result<Value, CallError> {
+        self.exchange_inner(request, retry_busy, None, Some(self.serial()))
+    }
+
+    fn exchange_inner(
+        &mut self,
+        request: Request,
+        retry_busy: bool,
+        read_timeout: Option<Duration>,
+        connection: Option<u64>,
+    ) -> Result<Value, CallError> {
         let Request { method, params, what, effect, once, read_only } = request;
         if method != "control.running" && !read_only {
             self.settle_earlier()?;
@@ -688,7 +707,12 @@ impl Connection {
         let again = retry_busy.then(|| params.clone());
         let sent = Instant::now();
         let line = self.request_line(&method, params);
-        let reply = if once {
+        let reply = if let Some(serial) = connection {
+            if self.conn.is_none() || self.serial() != serial {
+                return Err(CallError::Lost(format!("the app connection changed before {what} was sent")));
+            }
+            self.roundtrip_with_timeout(&line, read_timeout)
+        } else if once {
             // A fresh connection (an idle one may have been closed by an app restart; connecting
             // again sends nothing).
             self.connect().or_else(|_| self.connect()).and_then(|()| {
@@ -745,7 +769,7 @@ impl Connection {
         {
             self.outstanding = Some(Outstanding { what: "an earlier request".into(), effect: None, since: Instant::now() });
             self.settle_earlier()?;
-            return self.exchange_with_timeout(Request { method, params, what, effect, once, read_only }, false, read_timeout);
+            return self.exchange_inner(Request { method, params, what, effect, once, read_only }, false, read_timeout, connection);
         }
         Ok(v)
     }

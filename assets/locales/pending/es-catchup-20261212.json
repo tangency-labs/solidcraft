@@ -1,0 +1,9 @@
+{
+  "es": {
+    "diagnostic.delete_face_grew_stranded": "Borrar cara: también se han quitado {count} caras (las que se quedaron sin nada contra lo que cerrar)",
+    "diagnostic.delete_face_grew_stranded_one": "Borrar cara: también se ha quitado 1 cara (la que se quedó sin nada contra lo que cerrar)",
+    "ui.extend_continue": "Continuar",
+    "ui.extend_law": "Ley",
+    "ui.extend_type_tip": "Continuar: la superficie sigue más allá de las aristas según lo que fije la fila Continuidad (Natural, Tangente (G1) o Curvatura (G2)). Ley: una banda construida a partir de las aristas elegidas (también las recortadas) que sale de ellas con el Ángulo que fijes: 0° es tangente a la superficie, un ángulo positivo gira hacia el lado al que apunta la normal de la cara, y el ángulo se mantiene entre -90° y 90°."
+  }
+}

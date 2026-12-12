@@ -1,0 +1,1 @@
+blend: a round ending beside a seam sliver of the face it ends on builds (#21939)

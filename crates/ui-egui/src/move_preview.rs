@@ -50,6 +50,9 @@ static CACHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 #[derive(Default)]
 pub(crate) struct MovePreview {
     cached: Option<Cached>,
+    /// Bodies and the one motion in the world [`MovePreview::compute`] shows them moved by next,
+    /// in place of a command's (`compute_world`).
+    world: Option<(Vec<String>, Mat)>,
 }
 
 /// The world meshes of the bodies drawn (the listed bodies, and the bodies of the components
@@ -208,79 +211,96 @@ impl MovePreview {
     /// rather than drawn as a layer, more than [`MAX_TRIANGLES`] where the scratch design runs
     /// beside the window.
     pub(crate) fn compute(&mut self, app: &SolveApp, commands: &[(String, Value)], colors: Colors) -> Option<Result<Built, String>> {
-        let [(id, params)] = commands else { return None };
-        let params = match id.as_str() {
-            "solid.move" => params,
-            "timeline.redefine" if params.get("command").and_then(Value::as_str) == Some("solid.move") => {
-                let key = params.get("feature").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|id| id.to_string())))?;
-                // Copies can use a captured placement or legacy local geometry, neither
-                // necessarily where today's source mesh is shown. Evaluate the saved move.
-                if app.session.doc.find_feature(&key).is_some_and(|f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::Move { copy: true, .. }))
+        // How the bodies move: one motion in the world (Align's eased move), or a Move's values.
+        enum Place {
+            World(Mat),
+            Move { translate: Vec3, origin: Option<Vec3>, given_axis: Option<Vec3>, angle: f64, edit: bool },
+        }
+        let (names, bodies, copy, place) = match self.world.take() {
+            Some((bodies, motion)) => (bodies.clone(), bodies, false, Place::World(motion)),
+            None => {
+                let [(id, params)] = commands else { return None };
+                let params = match id.as_str() {
+                    "solid.move" => params,
+                    "timeline.redefine" if params.get("command").and_then(Value::as_str) == Some("solid.move") => {
+                        let key =
+                            params.get("feature").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|id| id.to_string())))?;
+                        // Copies can use a captured placement or legacy local geometry, neither
+                        // necessarily where today's source mesh is shown. Evaluate the saved move.
+                        if app
+                            .session
+                            .doc
+                            .find_feature(&key)
+                            .is_some_and(|f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::Move { copy: true, .. }))
+                        {
+                            return None;
+                        }
+                        params.get("params")?
+                    }
+                    _ => return None,
+                };
+                // A matrix is the engine's to read (`move_matrix_params`).
+                if params.get("matrix").is_some() {
+                    return None;
+                }
+                let doc = &app.session.doc;
+                let length = |v: &Value| match v {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(e) => doc.eval(e, Kind::Length).ok(),
+                    _ => None,
+                };
+                let translate = match params.get("translate") {
+                    Some(Value::Array(a)) if a.len() == 3 => Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?),
+                    None => Vec3::ZERO,
+                    _ => return None,
+                };
+                let origin = match params.get("origin") {
+                    Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?)),
+                    None => None,
+                    _ => return None,
+                };
+                let given_axis = match params.get("axis") {
+                    Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?)),
+                    None => None,
+                    _ => return None,
+                };
+                let axis = given_axis.unwrap_or(Vec3::Z);
+                let angle = match params.get("angle") {
+                    None | Some(Value::Null) => 0.0,
+                    Some(Value::String(e)) => doc.eval(e, Kind::Angle).ok()?,
+                    Some(Value::Number(n)) => doc.eval(&n.to_string(), Kind::Angle).ok()?,
+                    _ => return None,
+                };
+                if !(translate.is_finite() && axis.is_finite() && angle.is_finite() && origin.is_none_or(|o| o.is_finite()))
+                    || (angle != 0.0 && axis.normalized().is_none())
                 {
                     return None;
                 }
-                params.get("params")?
+                let bodies: Vec<String> = params.get("bodies")?.as_array()?.iter().map(|b| b.as_str().map(str::to_string)).collect::<Option<_>>()?;
+                // The components copied (`occurrences`): their bodies are drawn moved, as copies of them.
+                let components: Vec<Vec<u64>> = match params.get("occurrences") {
+                    None => Vec::new(),
+                    Some(Value::Array(list)) => {
+                        list.iter().map(|path| path.as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()).collect::<Option<_>>()?
+                    }
+                    Some(_) => return None,
+                };
+                if bodies.is_empty() && components.is_empty() {
+                    return None;
+                }
+                let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
+                // Only a copy takes components (the engine refuses them otherwise).
+                if !components.is_empty() && !copy {
+                    return None;
+                }
+                let mut names = bodies.clone();
+                for path in &components {
+                    names.extend(app.session.occurrence_bodies(path, true).ok()?);
+                }
+                let edit = id == "timeline.redefine";
+                (names, bodies, copy, Place::Move { translate, origin, given_axis, angle, edit })
             }
-            _ => return None,
         };
-        // A matrix is the engine's to read (`move_matrix_params`).
-        if params.get("matrix").is_some() {
-            return None;
-        }
-        let doc = &app.session.doc;
-        let length = |v: &Value| match v {
-            Value::Number(n) => n.as_f64(),
-            Value::String(e) => doc.eval(e, Kind::Length).ok(),
-            _ => None,
-        };
-        let translate = match params.get("translate") {
-            Some(Value::Array(a)) if a.len() == 3 => Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?),
-            None => Vec3::ZERO,
-            _ => return None,
-        };
-        let origin = match params.get("origin") {
-            Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?)),
-            None => None,
-            _ => return None,
-        };
-        let given_axis = match params.get("axis") {
-            Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?)),
-            None => None,
-            _ => return None,
-        };
-        let axis = given_axis.unwrap_or(Vec3::Z);
-        let angle = match params.get("angle") {
-            None | Some(Value::Null) => 0.0,
-            Some(Value::String(e)) => doc.eval(e, Kind::Angle).ok()?,
-            Some(Value::Number(n)) => doc.eval(&n.to_string(), Kind::Angle).ok()?,
-            _ => return None,
-        };
-        if !(translate.is_finite() && axis.is_finite() && angle.is_finite() && origin.is_none_or(|o| o.is_finite()))
-            || (angle != 0.0 && axis.normalized().is_none())
-        {
-            return None;
-        }
-        let bodies: Vec<String> = params.get("bodies")?.as_array()?.iter().map(|b| b.as_str().map(str::to_string)).collect::<Option<_>>()?;
-        // The components copied (`occurrences`): their bodies are drawn moved, as copies of them.
-        let components: Vec<Vec<u64>> = match params.get("occurrences") {
-            None => Vec::new(),
-            Some(Value::Array(list)) => {
-                list.iter().map(|path| path.as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()).collect::<Option<_>>()?
-            }
-            Some(_) => return None,
-        };
-        if bodies.is_empty() && components.is_empty() {
-            return None;
-        }
-        let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
-        // Only a copy takes components (the engine refuses them otherwise).
-        if !components.is_empty() && !copy {
-            return None;
-        }
-        let mut names = bodies.clone();
-        for path in &components {
-            names.extend(app.session.occurrence_bodies(path, true).ok()?);
-        }
         let hidden_edges = app.preferences.show_selected_hidden_edges;
         if self.cached.as_ref().is_none_or(|c| {
             c.revision != app.session.revision || !Arc::ptr_eq(&c.document, &app.session.doc) || c.names != names || c.hidden_edges != hidden_edges
@@ -308,22 +328,28 @@ impl MovePreview {
             });
         }
         let cache = self.cached.as_mut()?;
-        // The move in the world as a body in `frame` takes it: about the given origin and axis,
-        // which are in the world; without an origin, about the frame's origin and, without an
-        // axis too, its Z (`frames::map_local`). A component's copy has the world's frame.
-        let world = |frame: &Mat| {
-            let o = origin.unwrap_or_else(|| apply_point(frame, Vec3::ZERO));
-            let a = given_axis.unwrap_or_else(|| if origin.is_some() { Vec3::Z } else { apply_vector(frame, Vec3::Z) });
-            rigid(translate, o, a, angle)
+        let motions: Vec<Mat> = match place {
+            Place::World(motion) => vec![motion; cache.frames.len()],
+            Place::Move { translate, origin, given_axis, angle, edit } => {
+                // The move in the world as a body in `frame` takes it: about the given origin and
+                // axis, which are in the world; without an origin, about the frame's origin and,
+                // without an axis too, its Z (`frames::map_local`). A component's copy has the
+                // world's frame.
+                let world = |frame: &Mat| {
+                    let o = origin.unwrap_or_else(|| apply_point(frame, Vec3::ZERO));
+                    let a = given_axis.unwrap_or_else(|| if origin.is_some() { Vec3::Z } else { apply_vector(frame, Vec3::Z) });
+                    rigid(translate, o, a, angle)
+                };
+                // A solid.move splits by frame and takes the values into each body's own
+                // (`frames::split_move`), so each body moves as `world` says. An edit takes them
+                // into the first body's frame, and the feature applies that local move to every
+                // body in its own.
+                let first = *cache.frames.first()?;
+                let in_first = mat_mul(&mat_mul(&mat_inverse(&first)?, &world(&first)), &first);
+                let motion = |frame: &Mat| if edit { Some(mat_mul(&mat_mul(frame, &in_first), &mat_inverse(frame)?)) } else { Some(world(frame)) };
+                cache.frames.iter().map(motion).collect::<Option<_>>()?
+            }
         };
-        // A solid.move splits by frame and takes the values into each body's own
-        // (`frames::split_move`), so each body moves as `world` says. An edit takes them into the
-        // first body's frame, and the feature applies that local move to every body in its own.
-        let first = *cache.frames.first()?;
-        let in_first = mat_mul(&mat_mul(&mat_inverse(&first)?, &world(&first)), &first);
-        let edit = id == "timeline.redefine";
-        let motion = |frame: &Mat| if edit { Some(mat_mul(&mat_mul(frame, &in_first), &mat_inverse(frame)?)) } else { Some(world(frame)) };
-        let motions: Vec<Mat> = cache.frames.iter().map(motion).collect::<Option<_>>()?;
         let replaced = if copy { Vec::new() } else { bodies };
         let built = |scene: GpuScene, bounds: Aabb3, layer: Option<Layer>| Built {
             interaction: None,
@@ -352,6 +378,7 @@ impl MovePreview {
             layer,
             joints: Vec::new(),
             plugin_view: None,
+            align_motion: None,
         };
         // One motion for every body that the GPU can take, in a view that draws a layer, of
         // bodies a layer draws as finely as building them does: nothing is built at this change
@@ -379,6 +406,13 @@ impl MovePreview {
             }
         }
         Some(Ok(built(scene, bounds, None)))
+    }
+
+    /// The preview of `bodies` (by their world names) moved by `motion` in the world, as a Move
+    /// shows them: Align's eased move draws its part along the way with it (#21331).
+    pub(crate) fn compute_world(&mut self, app: &SolveApp, bodies: &[String], motion: Mat, colors: Colors) -> Option<Result<Built, String>> {
+        self.world = Some((bodies.to_vec(), motion));
+        self.compute(app, &[], colors)
     }
 }
 

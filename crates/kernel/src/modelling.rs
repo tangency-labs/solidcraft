@@ -524,6 +524,30 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     }
 }
 
+/// The faces `faces` (indices in the body's face order) deleted and the gap healed by extending
+/// their neighbours: solidcore's adapter's Delete Face, which the router does not hold. A result
+/// of the offset family, marked so here ([`crate::result_versions::mark_family`]): the adapter's
+/// function runs no routed operation that would mark it, so a saved Delete Face carried no offset
+/// number and an offset change never rebuilt it.
+///
+/// # Errors
+/// The kernel's refusal (a gap the neighbours cannot close, a check of the heal that fails or
+/// cannot run).
+pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::delete_faces(body, faces)
+}
+
+/// [`delete_faces`], growing the pick where it refuses (solidcore's adapter's
+/// `delete_faces_grown`): of the offset family too.
+///
+/// # Errors
+/// The plain pick's refusal, where no grown pick heals either.
+pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<solidcraft_kernel_solidcore::Grown> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    solidcraft_kernel_solidcore::delete_faces_grown(body, faces)
+}
+
 /// The faces nearest `at` moved `distance` along their normals.
 ///
 /// # Errors

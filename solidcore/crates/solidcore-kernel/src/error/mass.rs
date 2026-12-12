@@ -189,7 +189,7 @@ impl crate::SolidError {
     /// `failure`.
     #[must_use]
     #[track_caller]
-    pub(crate) fn mass(operation: &'static str, failure: MassFailure) -> Self {
+    pub fn mass(operation: &'static str, failure: MassFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 

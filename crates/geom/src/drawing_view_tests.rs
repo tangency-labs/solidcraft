@@ -187,10 +187,9 @@ fn a_scale_reads_and_writes_as_paper_to_model() {
         assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(text));
         assert_eq!(serde_json::from_value::<Scale>(serde_json::json!(text)).unwrap(), s);
     }
-    let not_scales = [
-        "", "1", "1:", ":2", "1:2:3", "0:1", "1:0", "-1:2", "1:-2", "1:100001", "1001:1", "1/2", "1 0:1", "1e3:1", "NaN:1", "inf:1", "1..5:1",
-        "1:2.", "١:٢",
-    ];
+    // A plain number and a fraction are scales too (#29971): see the next test.
+    let not_scales =
+        ["", "1:", ":2", "1:2:3", "0:1", "1:0", "-1:2", "1:-2", "1:100001", "1001:1", "1 0:1", "1e3:1", "NaN:1", "inf:1", "1..5:1", "1:2.", "١:٢"];
     for text in not_scales {
         assert!(text.parse::<Scale>().is_err(), "{text:?}");
     }
@@ -209,6 +208,72 @@ fn a_scale_reads_and_writes_as_paper_to_model() {
         assert!(text.len() <= 50, "{text}");
         assert_eq!(text.parse::<Scale>().unwrap(), Scale::new(paper, model).unwrap(), "{text}");
     }
+}
+
+/// A scale may also be typed as one number, paper millimetres per model millimetre, which reads as
+/// the smallest whole numbers (3 is 3:1, 0.1 is 1:10, 2.5 is 5:2), or as a fraction, paper/model
+/// (1/4 is 1:4). Either is the same scale as its paper:model text, and is saved as that text (#29971).
+#[test]
+fn a_scale_typed_as_a_number_or_a_fraction_reads_as_paper_to_model() {
+    let typed = [
+        ("3", "3:1"),
+        ("1", "1:1"),
+        ("0.1", "1:10"),
+        ("0.25", "1:4"),
+        ("0.5", "1:2"),
+        ("0.50", "1:2"),
+        ("2.5", "5:2"),
+        ("1.5", "3:2"),
+        ("0.75", "3:4"),
+        ("007", "7:1"),
+        (" 2 ", "2:1"),
+        ("1000", "1000:1"),
+        ("0.00001", "1:100000"),
+        ("1/4", "1:4"),
+        ("3/2", "3:2"),
+        (" 1 / 2.5 ", "1:2.5"),
+        ("1/100000", "1:100000"),
+    ];
+    for (typed, written) in typed {
+        let s: Scale = typed.parse().unwrap_or_else(|e| panic!("{typed:?}: {e}"));
+        assert_eq!((s.to_string(), s), (written.to_string(), written.parse().unwrap()), "{typed:?}");
+        assert_eq!(serde_json::from_value::<Scale>(serde_json::json!(typed)).unwrap(), s, "{typed:?}");
+        assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(written), "{typed:?} is saved as paper:model");
+    }
+    // Zero, signs, past 1000:1 or 1:100000, more digits than a side holds, a number's other spellings,
+    // a fraction of zero, two separators, and other scripts' digits.
+    let refused = [
+        "0",
+        "0.0",
+        "-3",
+        "+3",
+        "1001",
+        "0.000009",
+        "0.1234567",
+        "1e3",
+        "NaN",
+        "inf",
+        ".5",
+        "5.",
+        "3 0",
+        "1/0",
+        "0/1",
+        "-1/4",
+        "1/4/2",
+        "1/2:3",
+        "1:2/3",
+        "/",
+        "99999999999999999999999",
+        "0.00000000000000000000001",
+        "½",
+        "３",
+        "١",
+    ];
+    for text in refused {
+        assert!(text.parse::<Scale>().is_err(), "{text:?}");
+    }
+    let message = "x".parse::<Scale>().unwrap_err().to_string();
+    assert!(message.contains("1:2") && message.contains("1/4") && message.contains("3 is 3:1"), "{message}");
 }
 
 /// The presets are ISO 5455's recommended scales with 1.5:1, 1:3, 1:4, 1:6 and 1:8 added: between 2:1 and 1:10

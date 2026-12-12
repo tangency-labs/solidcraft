@@ -6233,3 +6233,161 @@ fn a_tube_window_blend_that_is_not_built_names_a_size_that_fits() {
         }
     }
 }
+
+/// The pocket's floor in [`sloped_pocket`]: z = 4 + 0.75 (y - 10), from y = 10 to 26 (a 3-4-5
+/// slope: 1.25 along it per unit of y).
+fn pocket_floor(y: f64) -> f64 {
+    4.0 + 0.75 * (y - 10.0)
+}
+
+/// The radius of [`sloped_pocket`]'s foot round in [`pocket_top_round`].
+const FOOT: f64 = 2.3;
+
+/// A block x -20..20, y 0..40, z 0..20 with a pocket cut in from its face x = 20: the pocket's
+/// end wall x = 5, its side walls y = 10 and y = 26 and its floor [`pocket_floor`]. The end
+/// wall's foot (x = 5 on the floor) is rounded `r1`, a concave round: the cylinder of radius
+/// `r1` whose axis runs `r1` from the end wall and the floor, at x = 5 + r1 and
+/// z = [`pocket_floor`] + 1.25 r1. Its rail on the end wall is that line at x = 5, which meets
+/// the side wall y = 26 at z = 16 + 1.25 r1 (18.875 at r1 = 2.3).
+fn sloped_pocket(r1: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let block = make_box([-20.0, 0.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    // the pocket's section in the plane x = 5, swept to x = 25, through the block's face x = 20
+    let at = |y: f64, z: f64| [5.0, y, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let section = [
+        line(at(10.0, 24.0), at(10.0, pocket_floor(10.0))),
+        line(at(10.0, pocket_floor(10.0)), at(26.0, pocket_floor(26.0))),
+        line(at(26.0, pocket_floor(26.0)), at(26.0, 24.0)),
+        line(at(26.0, 24.0), at(10.0, 24.0)),
+    ];
+    let pocket = extrude(
+        &section,
+        [1.0, 0.0, 0.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let b = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let foot = edge_at(&b, [5.0, 18.0, pocket_floor(18.0)]);
+    blend(&b, Blend::Round, &[foot], &[r1], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The end wall's top edge (x = 5, z = 20, y 10..26) of [`sloped_pocket`] with its foot rounded
+/// [`FOOT`], rounded `r` (SolidCraft #29742, of the same kind: a trough cut and its end's foot
+/// rounded, then the end wall's top edge rounded).
+fn pocket_top_round(r: f64) -> Result<Body, Error> {
+    let b = sloped_pocket(FOOT);
+    let e = edge_at(&b, [5.0, 18.0, 20.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).map(|_| b)
+}
+
+/// The ball of [`pocket_top_round`]'s round `r` with its centre at height y: the centre
+/// (x, y, 20 - r) under the top face, and its contact on the end wall or on the foot round.
+/// In the plane x = const the foot round's axis is the line z = [`pocket_floor`] + 1.25 FOOT,
+/// whose unit normal up the end wall is n = (-0.6, 0.8) (in y, z); the centre's height h above
+/// that line along n decides. Where h >= 0 the ball touches the end wall at (5, y, 20 - r) (the
+/// foot round's rail on the wall lies lower); where h < 0 it has rolled onto the foot round: its
+/// centre lies FOOT + r from the axis, at x = 5 + FOOT - sqrt((FOOT + r)^2 - h^2), and touches
+/// the round r along the way back to the axis. `h` is 0 at y = 26 - (r - 1.125) / 0.75.
+fn pocket_ball(r: f64, y: f64) -> ([f64; 3], [f64; 3]) {
+    let h = -0.6 * (y - 10.0) + 0.8 * (20.0 - r - pocket_floor(10.0) - 1.25 * FOOT);
+    if h >= 0.0 {
+        return ([5.0 - r, y, 20.0 - r], [5.0, y, 20.0 - r]);
+    }
+    let reach = FOOT + r;
+    let dx = -(reach * reach - h * h).sqrt();
+    let c = [5.0 + FOOT + dx, y, 20.0 - r];
+    // the centre less the axis's nearest point: (dx, h n)
+    let w = [dx, h * -0.6, h * 0.8];
+    let t = [
+        c[0] - w[0] * r / reach,
+        c[1] - w[1] * r / reach,
+        c[2] - w[2] * r / reach,
+    ];
+    (c, t)
+}
+
+/// #29742: a round of the pocket's end wall's top edge larger than 1.125, whose ball rolls off
+/// the end wall onto the earlier foot round from y = 26 - (r - 1.125) / 0.75 on, before it ends
+/// at the side wall y = 26 (an End on its end face, whose rail on the top face ends past the
+/// end of the side wall's top edge, on that edge's line continued). The rollover traces the
+/// round again from the ball at the End's rail end on the foot round, which lies further out
+/// along x than the ball before it (`pocket_ball`); the End's other rail end, on the top face,
+/// is found again on the rail traced again. It stayed at the ball before the rollover, 0.0066
+/// off the new round at r = 1.4, and the end rib between the two failed (status 1001, then
+/// refused as too large naming 1.124, though 1.2, rolled over by 0.0005 only, built).
+///
+/// Built and valid, its rails the closed form's contacts (`pocket_ball`): on the end wall,
+/// on the top face, on the foot round, and the End's rail end on the top face at y = 26; its
+/// volume that of 16 lengths of the round's section r^2 (1 - pi / 4) (both Ends are cut by
+/// their side walls' planes, square to the edge) less what the rolled piece leaves: at most
+/// its length l = (r - 1.125) / 0.75 times the ball's shift d = x(26) - (5 - r) times the
+/// section's boundary there (the ball's quarter arc and the end wall, pi r / 2 + r), the strip
+/// the shifted ball sweeps. At r 1, which does not roll over, exactly that volume.
+#[test]
+fn a_top_round_rolling_onto_an_earlier_foot_round_before_its_end_builds() {
+    use std::f64::consts::PI;
+    fixes();
+    let before = sloped_pocket(FOOT).volume(1e-9).unwrap();
+    for r in [1.0, 1.2, 1.4, 1.6, 2.0] {
+        let b = pocket_top_round(r).unwrap_or_else(|err| panic!("r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let (k, brep) = common::kernel_copy(&b);
+        let tolerance = brep.tolerance();
+        let on_rail = |p: [f64; 3], what: &str| {
+            let q = solidcore::Vec3::new(p[0], p[1], p[2]);
+            let distance = brep
+                .edge_list()
+                .iter()
+                .map(|&e| {
+                    solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+                        .unwrap()
+                        .closest
+                        .distance
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                distance < tolerance,
+                "r {r}: {what} {p:?} is {distance} from the nearest edge (tolerance {tolerance})"
+            );
+        };
+        let rolls_at = 26.0 - (r - 1.125) / 0.75;
+        for y in [12.0, 18.0, rolls_at.min(26.0) - 0.5] {
+            let (c, t) = pocket_ball(r, y);
+            on_rail([c[0], y, 20.0], "the contact on the top face");
+            on_rail(t, "the contact on the end wall");
+        }
+        // the End's rail end on the top face, where the ball touches it at y = 26
+        let (c, _) = pocket_ball(r, 26.0);
+        on_rail([c[0], 26.0, 20.0], "the End's rail end on the top face");
+        let section = r * r * (1.0 - PI / 4.0);
+        let removed = before - b.volume(1e-9).unwrap();
+        if rolls_at < 26.0 {
+            for f in [0.25, 0.5, 0.75] {
+                let (c, t) = pocket_ball(r, rolls_at + (26.0 - rolls_at) * f);
+                on_rail([c[0], c[1], 20.0], "the contact on the top face, rolled");
+                on_rail(t, "the contact on the foot round");
+            }
+            let shift = c[0] - (5.0 - r);
+            let bound = (26.0 - rolls_at) * shift * (PI * r / 2.0 + r);
+            assert!(
+                (removed - 16.0 * section).abs() <= bound,
+                "r {r}: removed {removed}, 16 sections {} (bound {bound})",
+                16.0 * section
+            );
+        } else {
+            assert!(
+                (removed - 16.0 * section).abs() < 1e-6,
+                "r {r}: removed {removed}, 16 sections {}",
+                16.0 * section
+            );
+        }
+    }
+}

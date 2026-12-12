@@ -339,6 +339,7 @@ fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
             closed: true,
             kind: CurveKind::Crossing,
             points,
+            exact_certified: false,
         });
         return;
     };

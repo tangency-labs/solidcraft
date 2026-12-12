@@ -64,6 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     object_info, validate_pointers_excluding, validate_pointers_traced, Object, PointerCheck,
+    UV_TRIM_SPACE,
 };
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::assert_array::{
@@ -1105,7 +1106,7 @@ fn geometry_key(space: u64, index: u32) -> ObjectKey {
 
 /// Identity given to the UV spline while the validator checks an edge use.
 fn uv_trim_reporter(edge_use: crate::topology::EdgeuseId) -> ObjectKey {
-    geometry_key(20003, edge_use.index())
+    geometry_key(UV_TRIM_SPACE, edge_use.index())
 }
 
 impl BrepCheck {
@@ -2097,6 +2098,65 @@ mod tests {
             assert!(found, "tol {t:e}, e24 over [1, 3]");
             let found = face::partially_coincident(&k, &c24, &i24, &c24, &i24, t).unwrap();
             assert!(found, "tol {t:e}, all of e24");
+        }
+    }
+
+    /// The edge of a key the check gives an edge, an edge use, a trim or an edge's curve is read
+    /// back through the encoders' own keys, so a change to the keying fails here.
+    #[test]
+    fn edge_of_report_key_reads_back_every_key_the_check_gives_an_edge() {
+        use crate::topology::brep::validation::{
+            edge_of_report_key, EDGE_CURVE_SPACE, UV_TRIM_SPACE,
+        };
+        let mut k = Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(
+            &mut k,
+            crate::math::Point3::ZERO,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .unwrap();
+        crate::topology::brep::p2::create_missing_uv_trim_curves(&k, &mut b).unwrap();
+        let key_of = |object| object_info(&b, object).unwrap().0;
+        let mut trims = 0;
+        for &e in b.edge_list() {
+            assert_eq!(
+                edge_of_report_key(&b, key_of(Object::Topology(EntityRef::Edge(e)))),
+                Some(e)
+            );
+            assert_eq!(
+                edge_of_report_key(&b, geometry_key(EDGE_CURVE_SPACE, e.index())),
+                Some(e)
+            );
+            for &eu in &b.edge(e).unwrap().edgeuses {
+                let of_use = key_of(Object::Topology(EntityRef::Edgeuse(eu)));
+                assert_eq!(edge_of_report_key(&b, of_use), Some(e));
+                assert_eq!(edge_of_report_key(&b, uv_trim_reporter(eu)), Some(e));
+                if let Ok((trim, ..)) = object_info(&b, Object::Trim(eu)) {
+                    trims += 1;
+                    assert_eq!(edge_of_report_key(&b, trim), Some(e));
+                    assert_eq!(trim.0 >> 32, UV_TRIM_SPACE);
+                }
+            }
+        }
+        assert!(trims > 0);
+
+        let e = b.edge_list()[0];
+        let edge_key = key_of(Object::Topology(EntityRef::Edge(e)));
+        let face = b.face_list()[0];
+        let vertex = b.vertex_list()[0];
+        let other_keys = [
+            key_of(Object::Topology(EntityRef::Face(face))),
+            key_of(Object::Topology(EntityRef::Vertex(vertex))),
+            key_of(Object::Topology(EntityRef::Brep(BrepId::from_index(0)))),
+            key_of(Object::Surface(face)),
+            ObjectKey(edge_key.0 | (1 << 48)),
+            geometry_key(EDGE_CURVE_SPACE, u32::MAX),
+            ObjectKey(edge_key.0 | u64::from(u32::MAX)),
+        ];
+        for key in other_keys {
+            assert_eq!(edge_of_report_key(&b, key), None, "{key:?}");
         }
     }
 }

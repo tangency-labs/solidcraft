@@ -5,7 +5,7 @@ use cad_geom::det::DetMath;
 use egui::{Color32, FontId, Painter, Pos2, Sense, Shape, Stroke, TextFormat, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
-pub(crate) use solidcraft_panel_layout::form::weld::{FigureState, SizeFigure};
+pub(crate) use solidcraft_ui_intent::form::weld::{FigureState, SizeFigure};
 
 pub(crate) fn from_panel(p: &crate::weld_panel::WeldPanelState) -> FigureState {
     let s = &p.size;

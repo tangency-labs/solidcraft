@@ -36,6 +36,11 @@ pub enum WeldGap {
     /// `crate::blend::foot_blend::FootBlend::toe_normals_clear`). The failure's site names
     /// the edge, that face and the point.
     FaceBeyondToe,
+    /// Two beads of two halves (`BeadFace::Halves`) mitred at an outside corner with different
+    /// halves on a face both lie on: each half is its own face's (the face named first takes
+    /// the first half), and the beads' faces are named in other orders, so the halves that
+    /// would meet at the mitre differ. The failure's site names the corner.
+    HalvesDifferAtCorner,
     /// A bead whose toe on one face is obtuse (its second leg at most its first times the
     /// cosine of the angle between the faces, or the other way round): the exact planar
     /// bead's surface is read through the chamfer's ball, which such legs fold. The failure's

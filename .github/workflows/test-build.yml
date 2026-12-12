@@ -7,17 +7,29 @@
 #   - Actions > Test build > Run workflow: a ref (default main) and a platform.
 #   - A maintainer adds `build:windows`, `build:linux`, `build:macos` or `build:all` to a pull
 #     request. Only people with write access can add labels. The build is of the PR's head; a comment
-#     on the PR (one, edited in place) links the artifact, and the label comes off so it can be
-#     added again.
+#     on the PR (one, edited in place, by test-build-comment.yml) links the artifact, and the label
+#     comes off so it can be added again.
 #
 # The packaging is the release workflow's own scripts (packaging/windows/package.ps1 -PortableOnly,
 # packaging/linux/package.sh --formats appimage, packaging/macos/package.sh --arch aarch64), not
 # a copy of them.
 #
-# Pull request code is untrusted. This workflow runs on pull_request_target (so a fork PR's label
-# can comment), which means the PR's code runs in a job that has no secrets, a read-only token
-# (`contents: read`), no persisted credentials, and a cache it may only read. The one job with write
-# access (comment) never checks out or runs PR code.
+# Threat model. A fork PR's code is untrusted, and code that runs in a job can do anything that job
+# can: read its token, and take the Actions runtime token from the steps that follow it (tampering
+# with upload-artifact or a post step on the same runner), which can write any cache key in the
+# run's cache scope. So untrusted code must never run in a run whose cache scope release builds
+# read (the default branch, main). Therefore:
+#   - A PR's build runs on `pull_request`, never `pull_request_target`. GitHub then gives a fork's run
+#     no secrets and a read-only token, and its cache scope is the PR's own merge ref
+#     (refs/pull/<n>/merge), which no other branch's run reads. The PR's code can at worst write
+#     caches that only later builds of the same PR restore.
+#   - A dispatch builds only trusted code: a branch or tag of this repository, or a SHA that main or
+#     release already contains (plan checks). A fork PR's SHA is refused; use the label.
+#   - This workflow's caches are test-build-*. It never restores or writes the release workflow's
+#     release-* keys, and release.yml never restores test-build-*.
+#   - Commenting needs write access, which a fork's `pull_request` run cannot have, so it is a separate
+#     workflow, test-build-comment.yml (workflow_run): it runs main's copy, never checks out or runs
+#     PR code, and reads only GitHub's own records of the run (jobs, artifacts, the PR's head SHA).
 name: Test build
 
 on:
@@ -32,7 +44,8 @@ on:
         type: choice
         options: [windows-portable, linux-appimage, macos-dmg, all]
         default: windows-portable
-  pull_request_target:
+  # Not pull_request_target: see the threat model above.
+  pull_request:
     types: [labeled]
 
 permissions:
@@ -41,8 +54,8 @@ permissions:
 # A build: label added again replaces that label's running build for the PR. Every other label
 # starts a run that does nothing, in a group of its own, so it never cancels a build.
 concurrency:
-  group: test-build-${{ github.event_name == 'pull_request_target' && format('{0}-{1}', github.event.pull_request.number, github.event.label.name) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+  group: test-build-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.event.pull_request.number, github.event.label.name) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -82,8 +95,27 @@ jobs:
           if [ "$EVENT" = workflow_dispatch ]; then
             repo="$GITHUB_REPOSITORY"
             ref="${INPUT_REF:-main}"
+            case "$ref" in -* | *..*) echo "::error::Bad ref $ref"; exit 1 ;; esac
             enc="$(jq -rn --arg r "$ref" '$r|@uri')"
             sha="$(gh api "repos/$repo/commits/$enc" --jq .sha)"
+            # Trusted code only (threat model above): a branch or tag of this repository, or a commit
+            # main or release already contains. The API also resolves a fork PR's commits; refuse them.
+            trusted=""
+            if [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] &&
+              { gh api "repos/$repo/git/ref/heads/$ref" --silent 2>/dev/null ||
+                gh api "repos/$repo/git/ref/tags/$ref" --silent 2>/dev/null; }; then
+              trusted=1
+            else
+              for b in main release; do
+                case "$(gh api "repos/$repo/compare/$b...$sha" --jq .status 2>/dev/null || true)" in
+                  identical | behind) trusted=1 ;;
+                esac
+              done
+            fi
+            if [ -z "$trusted" ]; then
+              echo "::error::$ref is not a branch or tag of $repo, nor a commit on main or release. To build a pull request, add a build: label to it."
+              exit 1
+            fi
             platform="$INPUT_PLATFORM"
             key="$ref"
             pr=""
@@ -139,12 +171,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: x86_64-pc-windows-msvc
-      # Restores the release build's cache; never saves (a PR's build must not write a cache
-      # that main or a release would later restore).
+      # Its own key, never release-*. A PR's run saves only into its PR's cache scope, which only
+      # later builds of that PR restore; a dispatch (trusted code) saves into its branch's scope.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: release-windows-x64
-          save-if: false
+          key: test-build-windows
       - name: Build and package (portable zip)
         shell: pwsh
         run: ./packaging/windows/package.ps1 -Arch x64 -PortableOnly
@@ -185,8 +216,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: release-linux-x86_64
-          save-if: false
+          key: test-build-linux
       - name: Build and package (AppImage)
         run: packaging/linux/package.sh --formats appimage
       - id: up
@@ -224,8 +254,7 @@ jobs:
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          key: release-macos-aarch64
-          save-if: false
+          key: test-build-macos
       - name: Build and package (dmg, ad-hoc signed)
         run: packaging/macos/package.sh --arch aarch64
       - id: up
@@ -236,61 +265,3 @@ jobs:
           retention-days: 7
           compression-level: 0
           if-no-files-found: error
-
-  # The only job with write access, and it never checks out or runs PR code.
-  comment:
-    name: Comment on the PR
-    needs: [plan, windows, linux, macos]
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.pr != ''
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    permissions:
-      contents: read
-      pull-requests: write
-      issues: write
-    steps:
-      - name: Edit the PR's test-build comment, then remove the label
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ needs.plan.outputs.pr }}
-          SHA: ${{ needs.plan.outputs.sha }}
-          SHORT: ${{ needs.plan.outputs.short }}
-          VERSION: ${{ needs.plan.outputs.version }}
-          LABEL: ${{ github.event.label.name }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          R_WINDOWS: ${{ needs.windows.result }}
-          R_LINUX: ${{ needs.linux.result }}
-          R_MACOS: ${{ needs.macos.result }}
-          U_WINDOWS: ${{ needs.windows.outputs.url }}
-          U_LINUX: ${{ needs.linux.outputs.url }}
-          U_MACOS: ${{ needs.macos.outputs.url }}
-        run: |
-          set -euo pipefail
-          marker='<!-- solidcraft-test-build -->'
-          declare -A line
-          id="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate --jq ".[] | select(.body | startswith(\"$marker\")) | .id" | head -n1)"
-          if [ -n "$id" ]; then
-            while IFS= read -r l; do
-              case "$l" in "- **"*) name="${l#- \*\*}"; name="${name%%\*\**}"; line[$name]="$l" ;; esac
-            done < <(gh api "repos/$GITHUB_REPOSITORY/issues/comments/$id" --jq .body)
-          fi
-          expires="$(date -u -d '+7 days' '+%Y-%m-%d')"
-          add() { # name result url
-            case "$2" in
-              success) line[$1]="- **$1** at \`$SHORT\` (\`$VERSION\`): [download the artifact]($3), kept until $expires" ;;
-              failure) line[$1]="- **$1** at \`$SHORT\`: the build failed, see the [run]($RUN_URL)" ;;
-              *) ;; # skipped (not asked for) or cancelled (a newer request replaced it)
-            esac
-          }
-          add windows-portable "$R_WINDOWS" "$U_WINDOWS"
-          add linux-appimage "$R_LINUX" "$U_LINUX"
-          add macos-dmg "$R_MACOS" "$U_MACOS"
-          body="$marker"$'\n'"Test builds of this PR (unsigned; not releases). Each line is the last build of that platform."$'\n\n'
-          for k in $(printf '%s\n' "${!line[@]}" | sort); do body+="${line[$k]}"$'\n'; done
-          body+=$'\n'"Add the \`build:windows\`, \`build:linux\`, \`build:macos\` or \`build:all\` label to build again."
-          if [ -n "$id" ]; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$body" >/dev/null
-          else
-            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$body" >/dev/null
-          fi
-          # Off again, so it can be added again. Already gone (a newer run took it): fine.
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$(jq -rn --arg l "$LABEL" '$l|@uri')" >/dev/null || true

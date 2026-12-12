@@ -23,7 +23,7 @@
 
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
-use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomType};
+use crate::blend::fillet_geom::p1::{FilletBrep, FilletGeomId, FilletGeomType};
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSolverOps,
@@ -231,6 +231,82 @@ fn crossing_past_side_edge_end(crossing: Point3, v_point: Point3, far: Point3, t
         return false;
     }
     (crossing - v_point).dot(axis) / len > len + tol
+}
+
+/// The side edges of fillet geometry `id`'s two rails at an end vertex of the filleted edge
+/// `fil_edge` (each the edge of its rail's face, other than `fil_edge`, among `vertex_edges`,
+/// the edges at that vertex), in rail order, and the end face they share beyond them. `None`
+/// where the corner does not take that end face as it is: a rail has no such side edge, the
+/// two sides lead to different end faces, or a side edge is not of the filleted edge's
+/// convexity (`concave`) or is tangent (a tangent continuation keeps the corner's global
+/// merge).
+///
+/// Not the fork's (#30373): both rails are settled before either rail's crossing is judged
+/// ([`FilletSolver::end_sections_fit_their_faces_with_ops`]). Judged rail by rail, a first
+/// rail running past its side edge refused the end before the second rail could rule the end
+/// out; the rails' order follows the filleted edge's direction, so of an end and its mirror
+/// image one was refused and the other built.
+///
+/// # Errors
+/// A missing rail or rail face (as the judging loop); those of the face lookups and of the
+/// concavity and tangency tests.
+#[allow(clippy::too_many_arguments)]
+fn end_face_sides(
+    k: &Kernel,
+    target: &mut Brep,
+    fillets: &FilletBrep,
+    id: FilletGeomId,
+    fil_edge: EdgeId,
+    vertex_edges: &[EdgeId],
+    concave: bool,
+    tangency_tol: f64,
+) -> Result<Option<([EdgeId; 2], FaceId)>> {
+    let mut end_face: Option<FaceId> = None;
+    let mut sides = [fil_edge; 2];
+    for (ii, slot) in sides.iter_mut().enumerate() {
+        let rail = fillets.geom(id)?.rail(ii).ok_or_else(|| {
+            SolidError::blend_solver(
+                OP,
+                SolverFailure::FilletGeomWithoutRail {
+                    fillet_geom: id,
+                    side: ii,
+                },
+            )
+        })?;
+        let face = fillets
+            .fillet_edge(rail)?
+            .original_face()
+            .ok_or_else(|| SolidError::blend_solver(OP, SolverFailure::RailWithoutFace { rail }))?;
+        let mut side = None;
+        for &e in vertex_edges {
+            let faces = edge::faces(target, e, None)?;
+            if e != fil_edge && faces.len() == 2 && faces.contains(&face) {
+                side = Some(e);
+                let other = if faces.first() == Some(&face) {
+                    faces.get(1)
+                } else {
+                    faces.first()
+                }
+                .copied();
+                if end_face.is_some() && end_face != other {
+                    side = None;
+                }
+                end_face = other;
+            }
+        }
+        let Some(side) = side.filter(|_| end_face.is_some()) else {
+            return Ok(None);
+        };
+        // An end face the corner takes as it is: a side edge of the filleted edge's
+        // convexity, and not tangent
+        if is_concave_edge(k, target, side)? != concave
+            || test_manifold_tangent_rollover(k, target, side, tangency_tol)?.0
+        {
+            return Ok(None);
+        }
+        *slot = side;
+    }
+    Ok(end_face.map(|g| (sides, g)))
 }
 
 /// The side edge `side` from `v` with the edges it runs on into between the same two faces,
@@ -858,9 +934,24 @@ impl FilletSolver {
                     continue;
                 }
                 let v_point = vertex::point(target, v)?;
-                // each rail's side edge at the vertex, the end face they share, and where
-                // the rail crosses it
-                let mut end_face: Option<FaceId> = None;
+                // each rail's side edge at the vertex and the end face they share, settled for
+                // both rails before either rail's crossing is judged: the end is judged only
+                // where the corner takes the end face as it is (#30373)
+                let Some((sides, shared_end)) = end_face_sides(
+                    k,
+                    target,
+                    fillets,
+                    id,
+                    fil_edge,
+                    &vertex_edges,
+                    concave,
+                    tangency_tol,
+                )?
+                else {
+                    continue;
+                };
+                let end_face = Some(shared_end);
+                // where each rail crosses its side edge
                 let mut cross = [Point3::default(); 2];
                 let mut both = true;
                 for (ii, cross_at) in cross.iter_mut().enumerate() {
@@ -889,36 +980,10 @@ impl FilletSolver {
                     let mate = eu::mate(fillets.brep(), primary)?.ok_or_else(|| {
                         SolidError::blend_solver(OP, SolverFailure::RailEdgeUseMissing { rail })
                     })?;
-                    let mut side = None;
-                    for &e in &vertex_edges {
-                        let faces = edge::faces(target, e, None)?;
-                        if e != fil_edge && faces.len() == 2 && faces.contains(&face) {
-                            side = Some(e);
-                            let other = if faces.first() == Some(&face) {
-                                faces.get(1)
-                            } else {
-                                faces.first()
-                            }
-                            .copied();
-                            if end_face.is_some() && end_face != other {
-                                side = None;
-                            }
-                            end_face = other;
-                        }
-                    }
-                    let Some(side) = side.filter(|_| end_face.is_some()) else {
+                    let Some(&side) = sides.get(ii) else {
                         both = false;
                         continue;
                     };
-                    // An end face the corner takes as it is: a side edge of the filleted
-                    // edge's convexity, and not tangent
-                    let side_concave = is_concave_edge(k, target, side)?;
-                    if side_concave != concave
-                        || test_manifold_tangent_rollover(k, target, side, tangency_tol)?.0
-                    {
-                        both = false;
-                        continue;
-                    }
                     // the rail's crossing of the side nearest the vertex: of the side edge
                     // or of an edge it runs on into (a side split by a seam is one side)
                     let run = side_run(target, side, v)?;

@@ -387,6 +387,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              `warning` for `cpu`). `view` first turns the camera to a standard view or a saved named view (view.save), \
              `camera` to any camera (as view.apply). \
              `grid: false` and `axes: false` leave the ground grid (on Z 0) and the origin's axes out of a model render. \
+             `labels: \"bodies\"` adds names or numbered callouts to a model render and reports the labelled, unlabelled and hidden bodies. \
              A body whose appearance is see-through (appearance.assign with an `opacity` below 1) is drawn see-through, \
              so what is inside it shows: that is how to look at the body a cut would remove inside the material it meets.",
             object(
@@ -401,6 +402,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "source": {"type": "string", "enum": ["window", "model"], "description": "window = app screenshot, model = model render"},
                     "grid": {"type": "boolean", "description": "false: leave the ground grid out of the render. It lies on Z 0 and cuts through a part that straddles it. Model renders only: default true, or as the app shows it when connected; with `grid` or `axes` a connected screenshot is a model render, and source \"window\" is an error"},
                     "axes": {"type": "boolean", "description": "false: leave the origin's three axes out of the render (see `grid`). Axes hidden with browser.visibility stay hidden"},
+                    "labels": {"type": "string", "enum": ["bodies"], "description": "Label visible bodies or placed parts. Implies source \"model\"; source \"window\" is an error"},
                 }),
                 &[],
             ),
@@ -784,7 +786,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
                     "format": {"type": "string", "enum": ["container", "json"], "description": "Design encoding (default: JSON for .json, container otherwise)"},
-                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"}
+                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"},
+                    "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the save follows the design's own choice (its also_export property, set in Design Properties or with document.metadata.set); [] writes none"}
                 }),
                 &[],
             ),
@@ -1092,6 +1095,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn supports_plugin_tools(&mut self) -> bool {
         self.inner.supports_plugin_tools()
+    }
+
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        self.inner.supports_body_labels()
     }
 
     fn has_ui(&self) -> bool {
@@ -1858,7 +1865,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
         "open" => exec(b, "doc.open", open_params(a)),
-        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -2167,7 +2174,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                 ],
             ),
         ),
-        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
         "open" => mapped("doc.open", open_params(a)),
         "new_design" => mapped("file.new", pick(a, &["name", "new_tab"])),
         "crash_reports" => match a.get("id") {
@@ -3928,17 +3935,26 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
 }
 
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
-    // `grid` and `axes` shape a model render; the window shows what it shows.
+    // Guides and labels shape a model render; the window shows what it shows.
     let guides: Vec<(&str, bool)> = ["grid", "axes"].into_iter().filter_map(|k| a.get(k).and_then(Value::as_bool).map(|v| (k, v))).collect();
+    let labels = match a.get("labels").filter(|v| !v.is_null()) {
+        Some(v) if v.as_str() == Some("bodies") => true,
+        Some(_) => return Err("screenshot: `labels` must be \"bodies\"".into()),
+        None => false,
+    };
     let targeted_document = a.get("document").is_some_and(|v| !v.is_null());
     let window = match str_arg(a, "source") {
         Some("model") => false,
+        Some("window") if labels => return Err("screenshot: `labels` applies to model renders; use source \"model\"".into()),
         Some("window") if !guides.is_empty() => {
             return Err("screenshot: `grid` and `axes` apply to model renders; use source \"model\" (the window shows what it shows)".into());
         }
         Some("window") => true,
-        _ => b.has_ui() && guides.is_empty() && !targeted_document,
+        _ => b.has_ui() && guides.is_empty() && !targeted_document && !labels,
     };
+    if labels && !b.supports_body_labels()? {
+        return Err(crate::backend::BODY_LABELS_NOT_ADVERTISED.into());
+    }
     let apply = |b: &mut dyn Backend, params: Value| b.call("engine.execute", json!({"command": "view.apply", "params": params}));
     match (str_arg(a, "view"), a.get("camera").filter(|c| !c.is_null())) {
         (Some(_), Some(_)) => return Err("screenshot: give `view` or `camera`, not both".into()),
@@ -3969,6 +3985,9 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
         let mut params = json!({"path": path, "width": size("width", 960), "height": size("height", 600)});
         for (k, v) in &guides {
             params[*k] = json!(v);
+        }
+        if labels {
+            params["labels"] = json!("bodies");
         }
         b.call("ui.render", params)
     };
@@ -4009,6 +4028,16 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     for k in ["renderer", "warning"] {
         if let Some(v) = info.get(k).filter(|v| !v.is_null()) {
             reply[k] = v.clone();
+        }
+    }
+    if labels {
+        let fields = ["labelled", "unlabelled", "hidden"];
+        if info.get("labels").and_then(Value::as_str) != Some("bodies") || fields.iter().any(|k| !info[*k].is_array()) {
+            return Err("screenshot: the model renderer did not return body labels; if connected to the app, update it and try again".into());
+        }
+        reply["labels"] = json!("bodies");
+        for k in fields {
+            reply[k] = info[k].clone();
         }
     }
     Ok((png, reply))

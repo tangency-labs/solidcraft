@@ -8,7 +8,7 @@
 use serde_json::{Map, Value, json};
 use solidcraft_doc::joints::{Constraint, Fit, Joint, JointKind, JointOrigin, RefShape, Snap};
 
-use super::{CommandSpec, add_joint, joint_id, new_joint, origin_param, value};
+use super::{CommandSpec, add_joint, constraint_origin_param, joint_id, new_joint, value};
 use crate::params::{bad, bool_, str_};
 use crate::schema::joints::{CONSTRAINT_MESSAGE, CreateConstraintParams, EditConstraintParams, EditJointResult, JointAddedResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -45,16 +45,22 @@ pub static COMMANDS: &[CommandSpec] = &[
 ];
 
 /// How rule `c` is kept between these references, or why it is refused.
-fn kept(c: Constraint, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<Fit> {
+fn kept(st: &solidcraft_doc::ModelState, c: Constraint, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<Fit> {
     if c == Constraint::Center && !matches!((&a.snap, &b.snap), (Snap::BetweenFaces { .. }, _) | (_, Snap::BetweenFaces { .. })) {
         return Err(bad(cmd, "center takes a between-faces reference: two faces of one part, as `faces`"));
     }
-    c.fit(RefShape::of(&a.snap), RefShape::of(&b.snap)).ok_or_else(|| bad(cmd, format!("{} needs {}", c.name(), needs(c))))
+    c.fit(RefShape::of_in(st, &a.snap), RefShape::of_in(st, &b.snap)).ok_or_else(|| bad(cmd, format!("{} needs {}", c.name(), needs(c))))
 }
 
 /// A plain joint edit that keeps the Center tag must also keep valid Center references.
 pub(super) fn check_center_sides(a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<()> {
-    kept(Constraint::Center, a, b, cmd).map(|_| ())
+    if !matches!((&a.snap, &b.snap), (Snap::BetweenFaces { .. }, _) | (_, Snap::BetweenFaces { .. })) {
+        return Err(bad(cmd, "center takes a between-faces reference: two faces of one part, as `faces`"));
+    }
+    Constraint::Center
+        .fit(RefShape::of(&a.snap), RefShape::of(&b.snap))
+        .map(|_| ())
+        .ok_or_else(|| bad(cmd, format!("{} needs {}", Constraint::Center.name(), needs(Constraint::Center))))
 }
 
 /// The references a rule takes, for its refusal.
@@ -138,7 +144,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let turn = bool_(p, "flip") == Some(true);
     let mut swap = false;
     if let Some(c) = c {
-        let rule = kept(c, &j.a, &j.b, cmd)?;
+        let rule = kept(&s.model.state(), c, &j.a, &j.b, cmd)?;
         let (a, b) = if rule.swap { (&j.b, &j.a) } else { (&j.a, &j.b) };
         if c == Constraint::Angle && p.get("angle").is_none() && j.kind != JointKind::Angle {
             return Err(bad(cmd, "angle needs `angle`"));
@@ -199,7 +205,7 @@ pub(crate) fn combine_placement(s: &Session, p: &Value, target: &str, tools: &[S
             let r = item.get(key);
             let o = match r {
                 Some(r) if saved_reference(r) => saved_origin(s, r).map_err(|e| at(format!("`{key}`: {e}")))?,
-                r => origin_param(s, r, cmd).map_err(|e| at(e.to_string()))?,
+                r => constraint_origin_param(s, r, cmd).map_err(|e| at(e.to_string()))?,
             };
             // A reference on a body's face must be on the body it is named for: one picked on a
             // third body would place the tool against that body instead.
@@ -211,7 +217,7 @@ pub(crate) fn combine_placement(s: &Session, p: &Value, target: &str, tools: &[S
         };
         let saved = ["target", "tool"].iter().all(|k| item.get(*k).is_some_and(saved_reference));
         let (target, tool) = (reference("target")?, reference("tool")?);
-        let rule = kept(c, &target, &tool, cmd).map_err(|e| at(e.to_string()))?;
+        let rule = kept(&state, c, &target, &tool, cmd).map_err(|e| at(e.to_string()))?;
         if c == Constraint::Distance && item.get("offset").is_none_or(Value::is_null) {
             return Err(at("distance needs `offset`".into()));
         }
@@ -284,15 +290,15 @@ fn default_name(s: &Session, c: Constraint) -> String {
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.constraint.create";
     let c = str_(p, "type").and_then(Constraint::parse).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?;
-    let a = origin_param(s, p.get("a"), cmd)?;
-    let b = origin_param(s, p.get("b"), cmd)?;
+    let a = constraint_origin_param(s, p.get("a"), cmd)?;
+    let b = constraint_origin_param(s, p.get("b"), cmd)?;
     // The numbers are read before the references are checked, in the order the contract reads them.
     for (key, angle) in [("offset", false), ("angle", true)] {
         if let Some(v) = p.get(key) {
             value(s, v, angle, cmd)?;
         }
     }
-    let rule = kept(c, &a, &b, cmd)?;
+    let rule = kept(&s.model.state(), c, &a, &b, cmd)?;
     let (a, b) = if rule.swap { (b, a) } else { (a, b) };
     if c == Constraint::Distance && p.get("offset").is_none() {
         return Err(bad(cmd, "distance needs `offset`"));

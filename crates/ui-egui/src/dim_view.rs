@@ -25,7 +25,7 @@ use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::sketch::{
-    ConstraintKind, DimFrame, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
+    ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
 };
 
 use crate::SolveApp;
@@ -251,6 +251,9 @@ struct DimensionDraft {
     radial_diameter: Option<bool>,
     /// Orientation forced before placing (`Auto` follows `text_at`, #26398).
     orientation: DimensionOrientation,
+    /// The orientation the command is given: `orientation`, or for a point and a circle in
+    /// `Auto`, the one the text chose, for which `far` names the clicked edge.
+    measures: DimensionOrientation,
     /// The picked circles or arcs measured to their far edge (`sketch.dimension`'s `far`).
     far: Vec<String>,
 }
@@ -281,7 +284,7 @@ impl DimensionDraft {
         if let Some(diameter) = self.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
-        if let Some(orientation) = self.orientation.api_value() {
+        if let Some(orientation) = self.measures.api_value() {
             params["orientation"] = json!(orientation);
         }
         previous_axis(self.sketch, &self.entities, &mut params);
@@ -433,7 +436,7 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         if let Some(diameter) = draft.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
-        if let Some(orientation) = draft.orientation.api_value() {
+        if let Some(orientation) = draft.measures.api_value() {
             params["orientation"] = json!(orientation);
         }
         previous_axis(draft.sketch, &draft.entities, &mut params);
@@ -573,8 +576,18 @@ fn move_text(app: &SolveApp, e: &mut Edit, at: Vec2) {
         return;
     }
     draft.at = Some(at);
+    choose_again(app, draft);
     let expr = e.expr.clone();
     reevaluate(app, draft, &expr);
+}
+
+/// Where a draft's text or orientation changed under a typed value: which edge of a circle the
+/// clicks pick, and along which axis, is chosen again. The value stays.
+fn choose_again(app: &SolveApp, draft: &mut DimensionDraft) {
+    draft.measures = draft.orientation;
+    if let Ok((_, _, again)) = dimension_draft(app, draft.entities.clone(), draft.at, draft.orientation, draft.radial_diameter) {
+        (draft.measures, draft.far) = (again.measures, again.far);
+    }
 }
 
 fn reevaluate(app: &SolveApp, draft: &mut DimensionDraft, expr: &str) {
@@ -838,9 +851,62 @@ fn draft_of_kind(
     }
     previous_axis(sketch, entities, &mut params);
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
-    let far = far_picks(app, sketch, entities);
+    let mut far = far_picks(app, sketch, entities, LinearAxis::Aligned);
     with_far(&far, &mut params);
-    let result = scratch.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
+    let mut result = match scratch.execute("sketch.dimension", &params) {
+        Ok(result) => result,
+        // The sketch may already determine the near edge of a circle and not the far one that
+        // was clicked (a point on the circle: 0 and the diameter). A reference dimension tells
+        // which point and circle the picks are, and the clicked edge is tried below.
+        Err(refused) => {
+            let mut reference = app.session.scratch();
+            let mut measured = params.clone();
+            measured["driven"] = json!(true);
+            match reference.execute("sketch.dimension", &measured) {
+                Ok(result) if !driven && point_circle_choice(app, &reference, sketch, entities, at, orientation).is_some() => {
+                    scratch = reference;
+                    result
+                }
+                _ => return Err(refused.to_string()),
+            }
+        }
+    };
+    // Along x or y, a circle's edge is the one on the side of its centre the click was on (its
+    // leftmost or rightmost, lowest or highest point), not the half that faces the other circle.
+    // Where that picks other edges, the dimension is made again with them, kept when it still
+    // measures along that axis.
+    if let Some(axis) = circles_axis_of(app, &scratch, sketch, at, orientation) {
+        let along = far_picks(app, sketch, entities, axis);
+        if along != far {
+            let mut again = app.session.scratch();
+            let mut redone = params.clone();
+            if let Some(p) = redone.as_object_mut() {
+                p.remove("far");
+            }
+            with_far(&along, &mut redone);
+            if let Ok(r) = again.execute("sketch.dimension", &redone)
+                && new_circles_kind(app, &again, sketch)
+                    .is_some_and(|k| matches!(k, ConstraintKind::CircleCircleDistance { axis: a, .. } if a == axis))
+            {
+                (scratch, result, params, far) = (again, r, redone, along);
+            }
+        }
+    }
+    let mut measures = orientation;
+    // From a point, the first try tells which point and circle the picks are. The clicked edge
+    // and the axis follow from them; where the try took another, the dimension is made again.
+    if let Some((edge, axis)) = point_circle_choice(app, &scratch, sketch, entities, at, orientation) {
+        let chosen = match axis {
+            LinearAxis::Aligned => DimensionOrientation::Aligned,
+            LinearAxis::Horizontal => DimensionOrientation::Horizontal,
+            LinearAxis::Vertical => DimensionOrientation::Vertical,
+        };
+        let mut again = app.session.scratch();
+        params["orientation"] = json!(chosen.api_value());
+        with_far(&edge, &mut params);
+        result = again.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
+        (scratch, far, measures) = (again, edge, chosen);
+    }
     remember_axis(sketch, entities, &params, &result);
     let (param, expr) = if driven {
         let before =
@@ -873,6 +939,7 @@ fn draft_of_kind(
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
         radial_diameter,
         orientation,
+        measures,
         far,
     };
     if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
@@ -975,8 +1042,9 @@ pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
 
 /// Whether `tool` (the Dimension tool) is choosing or measuring a linear distance whose
 /// orientation (`Auto`, `Aligned`, `Horizontal`, `Vertical`) can be picked before placing
-/// (#26398). Returns `false` once a non-linear target (circle, arc, ellipse, spline, or two
-/// lines/curves) is picked.
+/// (#26398). Returns `false` once a non-linear target (a circle or arc alone, an ellipse, a
+/// spline, or two lines) is picked. A circle or arc picked with a point or another circle or arc
+/// is a linear target: the dimension goes to its edge.
 pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) -> bool {
     if tool.kind != crate::tools::Kind::Dimension {
         return false;
@@ -1005,13 +1073,29 @@ pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) ->
             !sk.is_ellipse_axis(ci) && matches!(sk.curves.get(ci).map(|c| &c.kind), Some(solidcraft_engine::sketch::CurveKind::Line { .. }))
         })
     };
+    let is_round = |pick: &str| {
+        use solidcraft_engine::sketch::CurveKind;
+        sk.curve_index(pick).is_some_and(|ci| matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. })))
+    };
     let is_axis_or_model_edge = |pick: &str| {
         matches!(pick, "x" | "y")
             || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| v.get("axis").is_some() || v.get("edge").is_some())
     };
     match tool.picks.as_slice() {
         [one] => is_point(one) || is_line(one) || is_axis_or_model_edge(one),
-        [a, b] => is_point(a) && is_point(b),
+        [a, b] => {
+            // A circle's own centre, or an arc's own end, gives no distance to its edge.
+            let own = |point: &str, curve: &str| {
+                let (Some(p), Some(c)) = (sk.resolve_point(point), sk.curve_index(curve)) else { return false };
+                sk.curves.get(c).is_some_and(|c| c.kind.point_ids().contains(&p))
+            };
+            match (is_point(a), is_point(b)) {
+                (true, true) => true,
+                (true, false) => is_round(b) && !own(a, b),
+                (false, true) => is_round(a) && !own(b, a),
+                (false, false) => is_round(a) && is_round(b),
+            }
+        }
         _ => false,
     }
 }
@@ -1042,6 +1126,7 @@ pub(crate) fn set_dimension_orientation(app: &mut SolveApp, orientation: Dimensi
         }
         if e.typed {
             draft.orientation = orientation;
+            choose_again(app, draft);
             let expr = e.expr.clone();
             reevaluate(app, draft, &expr);
         } else if let Ok((param, expr, redone)) = dimension_draft(app, draft.entities.clone(), draft.at, orientation, draft.radial_diameter)
@@ -1053,6 +1138,7 @@ pub(crate) fn set_dimension_orientation(app: &mut SolveApp, orientation: Dimensi
             (e.param, e.expr, *draft) = (param, expr, redone);
         } else {
             draft.orientation = orientation;
+            choose_again(app, draft);
             let expr = e.expr.clone();
             reevaluate(app, draft, &expr);
         }
@@ -2775,9 +2861,10 @@ pub(crate) fn note_pick(id: &str, at: Vec2) {
 }
 
 /// The circles or arcs among two picked `entities` that were clicked on their far side from the
-/// other entity (`sketch.dimension`'s `far`, #26202). A pick with no click (a preselection) is on
-/// its near side.
-fn far_picks(app: &SolveApp, sketch: u64, entities: &[String]) -> Vec<String> {
+/// other entity (`sketch.dimension`'s `far`, #26202), for a dimension that measures along `axis`
+/// ([`solidcraft_engine::sketch::picked_far_side_along`]). A pick with no click (a preselection)
+/// is on its near side.
+fn far_picks(app: &SolveApp, sketch: u64, entities: &[String], axis: LinearAxis) -> Vec<String> {
     let [a, b] = entities else { return Vec::new() };
     let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
     PICKED_AT.with(|picked| {
@@ -2787,11 +2874,74 @@ fn far_picks(app: &SolveApp, sketch: u64, entities: &[String]) -> Vec<String> {
             .into_iter()
             .filter(|(this, other)| {
                 let (Some(c), Some(o), Some(at)) = (sk.curve_index(this), sk.curve_index(other), at(this)) else { return false };
-                solidcraft_engine::sketch::picked_far_side(sk, c, o, at)
+                solidcraft_engine::sketch::picked_far_side_along(sk, c, o, at, axis)
             })
             .map(|(this, _)| this.clone())
             .collect()
     })
+}
+
+/// The dimension to a circle `scratch` added to `sketch`, the last of its constraints.
+fn new_circles_kind(app: &SolveApp, scratch: &solidcraft_engine::Session, sketch: u64) -> Option<ConstraintKind> {
+    let before = app.session.doc.sketch(sketch).ok()?.constraints.len();
+    let sk = scratch.doc.sketch(sketch).ok()?;
+    sk.constraints.get(before..)?.last().map(|c| c.kind.clone())
+}
+
+/// The axis along x or y that the dimension between two circles or arcs `scratch` added to
+/// `sketch` measures along, or with its text at `at` in Auto would: the one it took, or for one
+/// left aligned, the one its text chooses ([`solidcraft_engine::sketch::circles_axis`]). `None`
+/// for an aligned one that stays so, and for any other dimension.
+fn circles_axis_of(
+    app: &SolveApp,
+    scratch: &solidcraft_engine::Session,
+    sketch: u64,
+    at: Option<Vec2>,
+    orientation: DimensionOrientation,
+) -> Option<LinearAxis> {
+    let kind = new_circles_kind(app, scratch, sketch)?;
+    let ConstraintKind::CircleCircleDistance { axis, .. } = kind else { return None };
+    let axis = match (axis, at) {
+        (LinearAxis::Aligned, Some(at)) if orientation == DimensionOrientation::Auto => {
+            solidcraft_engine::sketch::circles_axis(scratch.doc.sketch(sketch).ok()?, &kind, at)
+        }
+        (axis, _) => axis,
+    };
+    (!axis.is_aligned()).then_some(axis)
+}
+
+/// For the dimension from a point to a circle or arc `scratch` added to `sketch`, what the
+/// click on the circle and the text at `at` choose: the circle, when the click is on its far
+/// edge, and the axis. `None` when that is what it already measures, and for any other
+/// dimension. The axis is `orientation`'s, or in Auto the one the text chooses for the edge the
+/// click is on along the line from the point ([`solidcraft_engine::sketch::circles_axis`]); the
+/// edge is then the clicked one along that axis. A circle with no click (a preselection) is
+/// measured to its near edge.
+fn point_circle_choice(
+    app: &SolveApp,
+    scratch: &solidcraft_engine::Session,
+    sketch: u64,
+    entities: &[String],
+    at: Option<Vec2>,
+    orientation: DimensionOrientation,
+) -> Option<(Vec<String>, LinearAxis)> {
+    let ConstraintKind::PointCircleDistance { p, c, axis: tried, .. } = new_circles_kind(app, scratch, sketch)? else { return None };
+    let sk = scratch.doc.sketch(sketch).ok()?;
+    let id = entities.iter().find(|id| sk.curve_index(id) == Some(c))?;
+    let click = PICKED_AT.with(|picked| picked.borrow().iter().find(|(was, _)| was == id).map(|(_, at)| *at));
+    let far_along = |axis| click.is_some_and(|click| solidcraft_engine::sketch::picked_far_edge_from_point(sk, c, p, click, axis));
+    let axis = match (orientation, at) {
+        (DimensionOrientation::Horizontal, _) => LinearAxis::Horizontal,
+        (DimensionOrientation::Vertical, _) => LinearAxis::Vertical,
+        (DimensionOrientation::Auto, Some(at)) => {
+            let far = far_along(LinearAxis::Aligned);
+            let aligned = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
+            solidcraft_engine::sketch::circles_axis(sk, &aligned, at)
+        }
+        _ => LinearAxis::Aligned,
+    };
+    let far = far_along(axis);
+    (far || axis != tried).then(|| (if far { vec![id.clone()] } else { Vec::new() }, axis))
 }
 
 /// `far` for a dimension's parameters, when any pick is on its far side.

@@ -3204,21 +3204,20 @@ fn a_tapped_hole_pointing_away_from_the_face_removes_nothing_like_an_untapped_on
     }
 }
 
-/// Where material is removed, a thread that cannot be placed still fails the hole: 50 mm of thread
-/// in a 5 mm hole is refused, never skipped.
+/// Where material is removed, the thread is never skipped: 50 mm of thread in a 5 mm hole threads
+/// the whole wall and says so (#30844).
 #[test]
-fn a_tapped_hole_that_removes_material_still_fails_when_its_thread_does_not_fit() {
+fn a_tapped_hole_that_removes_material_threads_its_whole_wall_when_the_thread_runs_past_it() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
-    let refused = s
-        .execute(
-            "solid.hole",
-            &json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
-        )
-        .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
-    assert!(refused.contains("thread depth"), "{refused}");
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
+    );
+    let warning = said(&s, "Hole");
+    assert!(warning.contains("thread depth 50 mm is longer than the") && warning.contains("threaded along the whole wall"), "{warning}");
+    assert_eq!(s.model.state().threads.len(), 1);
 }
 
 /// The copies of a tapped hole pointing away remove nothing either, and the row says no error; a
@@ -3694,4 +3693,20 @@ fn an_edit_naming_no_direction_keeps_the_stored_one_only_for_a_saved_hole() {
     let e = now.execute("timeline.redefine", &json!({"feature": "Hole", "command": "solid.hole", "params": params})).unwrap_err().to_string();
     assert!(e.contains("is not on a face of a body"), "{e}");
     assert!((volume(&mut now) - BOX_VOLUME).abs() < 1e-6, "the refused edit changed the hole");
+}
+
+/// A tapped hole's bare `diameter` is in the design's unit, as the hole keeps it: in an inch
+/// design 0.1965 in (4.99 mm) is a drill an M6 thread takes, where the check read 0.1965 mm and
+/// refused it as smaller than the thread's minor diameter.
+#[test]
+fn a_tapped_holes_bare_drill_is_checked_in_the_designs_unit() {
+    let mut s = crate::session();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 0.8, "diameter": 0.1965}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    // A 4.99 mm drill 0.8 in (20.32 mm) deep removes more than a 4.9 mm cylinder that deep.
+    let removed = before - volume(&mut s);
+    assert!(removed > std::f64::consts::PI * 2.45 * 2.45 * 20.32, "removed {removed} mm³");
 }

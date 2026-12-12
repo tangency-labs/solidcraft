@@ -60,13 +60,13 @@ pub(crate) fn picks(app: &SolveApp) -> PickMode {
 /// The Solid pick filters of the Selection mode menu: (id, English label).
 pub(crate) const SOLID_FILTERS: [(&str, &str); 3] = [("faces", "Faces"), ("edges", "Edges"), ("vertices", "Vertices")];
 
-/// The Sketch pick filters: (id, message id, indented); curves and points sit under geometry.
-pub(crate) const SKETCH_FILTERS: [(&str, &str, bool); 5] = [
-    ("sketch", "navbar.filter.geometry", false),
-    ("sketch_curves", "navbar.filter.curves", true),
-    ("sketch_points", "navbar.filter.points", true),
-    ("dimensions", "navbar.filter.dimensions", false),
-    ("constraints", "navbar.filter.constraints", false),
+/// The Sketch pick filters, with their short label under Sketch and their standalone label.
+pub(crate) const SKETCH_FILTERS: [(&str, &str, &str); 5] = [
+    ("sketch", "navbar.filter.geometry", "Sketch geometry and profiles"),
+    ("sketch_curves", "navbar.filter.curves", "Sketch curves"),
+    ("sketch_points", "navbar.filter.points", "Sketch points"),
+    ("dimensions", "navbar.filter.dimensions", "Sketch dimensions"),
+    ("constraints", "navbar.filter.constraints", "Sketch constraints"),
 ];
 
 /// How many pick filters are switched off; the Selection mode slot shows a dot while any is.

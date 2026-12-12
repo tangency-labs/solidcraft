@@ -100,6 +100,30 @@ class Synthetic(unittest.TestCase):
                     affected.select(meta, ["crates/base/src/lib.rs"])
 
 
+def targets(name, *kinds):
+    return {"name": name, "targets": [{"name": name, "kind": [k]} for k in kinds]}
+
+
+TARGETS = {"packages": [targets("app", "bin", "test"), targets("lib", "lib"), targets("macro", "proc-macro"),
+                        targets("cdy", "cdylib", "rlib")]}
+
+
+class TestTargets(unittest.TestCase):
+    def test_bin_only_package_gets_no_lib_flag(self):
+        self.assertEqual(affected.test_target_flags(TARGETS, ["app"]), ["--bins", "--tests"])
+
+    def test_any_library_keeps_the_lib_flag(self):
+        for pk in (["lib"], ["macro"], ["cdy"], ["app", "lib"]):
+            self.assertEqual(affected.test_target_flags(TARGETS, pk), ["--lib", "--bins", "--tests"], pk)
+
+    def test_whole_workspace_gets_every_flag(self):
+        self.assertEqual(affected.test_target_flags(TARGETS, []), ["--lib", "--bins", "--tests"])
+
+    def test_unknown_package_fails(self):
+        with self.assertRaises(SystemExit):
+            affected.test_target_flags(TARGETS, ["nope"])
+
+
 class RealWorkspace(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -111,6 +135,17 @@ class RealWorkspace(unittest.TestCase):
         self.assertIn("solidcraft-render", pk)
         self.assertGreater(len(pk), 1)
         self.assertNotIn("solidcraft-kernel", pk)
+
+    def test_app_only_change_tests_the_app_without_lib(self):
+        # #30801: only apps/solidcraft changed; `--lib` made cargo refuse the bin-only package.
+        full, pk = affected.select(self.meta, ["apps/solidcraft/src/gpu_probe.rs"])
+        self.assertEqual((full, pk), (False, ["solidcraft"]))
+        self.assertEqual(affected.test_target_flags(self.meta, pk), ["--bins", "--tests"])
+
+    def test_library_change_keeps_the_lib_flag(self):
+        full, pk = affected.select(self.meta, ["crates/render/src/lib.rs"])
+        self.assertIn("solidcraft", pk)
+        self.assertEqual(affected.test_target_flags(self.meta, pk), ["--lib", "--bins", "--tests"])
 
     def test_cargo_lock_selects_full(self):
         self.assertEqual(affected.select(self.meta, ["Cargo.lock"]), (True, []))

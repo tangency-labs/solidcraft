@@ -501,7 +501,11 @@ fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
         let mut s = holed_block(radius);
         assert!((measure(&s, "Block").volume - whole).abs() < 1e-6 * whole);
         rim_sweep(&mut s, "cut").unwrap_or_else(|e| panic!("radius {radius}: {e}"));
-        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(), None, "radius {radius}");
+        assert_eq!(
+            solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(),
+            solidcraft_kernel::Checked::Passed,
+            "radius {radius}"
+        );
         whole - measure(&s, "Block").volume
     };
     let inside = removed(2.0);

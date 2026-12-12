@@ -88,6 +88,18 @@ impl FeatureKind {
         v
     }
 
+    /// The coordinates among [`FeatureKind::placement_exprs_mut`] that are lengths, without the
+    /// direction components, which have no unit.
+    pub fn placement_lengths_mut(&mut self) -> Vec<&mut Expr> {
+        let mut v = Vec::new();
+        self.walk_exprs_mut(&mut |(_, e, kind, role)| {
+            if role == ExprRole::Placement && kind == Kind::Length {
+                v.push(e);
+            }
+        });
+        v
+    }
+
     /// Read-only view of [`FeatureKind::placement_exprs_mut`].
     pub fn placement_exprs(&self) -> Vec<&str> {
         let mut v = Vec::new();

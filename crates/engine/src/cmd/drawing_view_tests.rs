@@ -5725,6 +5725,21 @@ fn a_flat_view_writes_a_bend_note_along_its_bend_line() {
     assert_eq!(flat_texts(&s, id), Vec::new(), "the note deleted: its text is gone");
 }
 
+/// A flat view writes its bend notes' radius in the drawing's units, as the flat DXF does: the
+/// plate's 1 mm bend radius reads R0.0394 on a drawing in inches (1 / 25.4 = 0.03937), not R1, and
+/// R1 again once the drawing is back in millimetres.
+#[test]
+fn a_flat_views_bend_note_reads_its_radius_in_the_drawings_units() {
+    let mut s = sheet_plate();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1"}));
+    in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    let written = |s: &Session| flat_texts(s, id).into_iter().map(|(text, ..)| text).collect::<String>();
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_eq!(written(&s), "B1 UP 90° R0.0394");
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    assert_eq!(written(&s), "B1 UP 90° R1");
+}
+
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and
 /// draws the same lines.
 #[test]

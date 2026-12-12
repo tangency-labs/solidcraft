@@ -1723,3 +1723,12 @@ fn a_needle_flat_with_its_neighbour_converts_to_a_solid_that_takes_a_hole() {
         assert!((removed - drilled).abs() < 1e-6, "{name}: removed {removed}, a 1 x 2 mm hole is {drilled}");
     }
 }
+
+/// #31200: a Hole placed on a mesh body names it and Convert Mesh, rather than ask for a
+/// `direction` that does not help.
+#[test]
+fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
+    assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
+}

@@ -101,6 +101,8 @@ pub struct HoleStacks {
     pub stacks: Vec<Stack>,
     /// Holes in no stack.
     pub lone: Vec<LoneHole>,
+    /// Bodies looked at whose holes could not be read, with why (a mesh body has no exact faces).
+    pub unchecked: Vec<super::holes::Unchecked>,
 }
 
 /// One stack: holes that line up through two or more touching bodies.

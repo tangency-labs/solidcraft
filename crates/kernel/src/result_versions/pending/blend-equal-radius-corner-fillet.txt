@@ -1,0 +1,1 @@
+blend: equal-radius corner fillets use a constant law instead of flipping on rounding at opposite_rad == r (#30530)

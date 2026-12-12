@@ -1,0 +1,1 @@
+blend: a fillet that extends an earlier curvature-continuous round past both sides of its section grows the round's bound once, so its extended box stays at the part's scale (solidcore#3589)

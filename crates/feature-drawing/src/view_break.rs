@@ -66,6 +66,12 @@ pub fn end_markers(frame: &ViewFrame, map: &BreakMap, parts: &[[Vec2; 2]]) -> Re
     placed::end_markers(&placement(frame)?, map.geometry(), parts).map_err(invalid)
 }
 
+/// Break marks of cut strokes ([`stroke`]): their outlines cross a break line only at their cut
+/// points, where a removed part met it, so a stroke that only touches a line is no crossing.
+pub fn cut_end_markers(frame: &ViewFrame, map: &BreakMap, parts: &[[Vec2; 2]], cut_points: &[Vec2]) -> Result<Vec<[Vec2; 2]>> {
+    placed::cut_end_markers(&placement(frame)?, map.geometry(), parts, cut_points).map_err(invalid)
+}
+
 #[cfg(test)]
 #[path = "view_break_tests.rs"]
 mod tests;

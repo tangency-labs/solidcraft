@@ -1,0 +1,1 @@
+boolean: trace grazing boundary and torus-cylinder tacnode intersections and recheck intersection kept-region void side (#30927)

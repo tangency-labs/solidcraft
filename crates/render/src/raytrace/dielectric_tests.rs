@@ -984,7 +984,32 @@ fn general_path_declared_tiled_box_reuses_complete_certificate_without_extra_tri
     let mut malformed = captured.clone();
     Arc::make_mut(&mut malformed.meshes[0].mesh).positions[0].z += 0.125;
     let error = general_certificate(&malformed, &options).err().unwrap();
-    assert_eq!(error.message, "box face is not axis aligned");
+    assert_eq!(error.message, "box face is not axis aligned: captured slab@occurrence-2");
+}
+
+/// A glass check that refuses one body names it, on the ray tracer's box and sheet checks and
+/// on its path tracing alike, so a design with several glass bodies shows which one to fix
+/// (#30319).
+#[test]
+fn a_refused_glass_body_is_named() {
+    // Two glass boxes, well apart; the second is sheared, so its side faces lean.
+    let mut two = scene(box_body(2.0));
+    let mut leaning = box_body(2.0);
+    leaning.name = "Leaning".into();
+    Arc::make_mut(&mut leaning.mesh).positions.iter_mut().for_each(|p| p.x += 100.0 + 0.125 * p.z);
+    two.meshes.push(leaning);
+    let first = input(DielectricBoundary::ClosedBox);
+    let second = DielectricOptions { body_index: 1, body_name: "Leaning".into(), ..first.clone() };
+    let boxes = RaytraceOptions { dielectrics: vec![first.clone(), second.clone()], ..Default::default() };
+    let error = super::super::image::admit(&two, &request(boxes.clone()), &boxes).unwrap_err();
+    assert_eq!(error.message, "invalid ray tracing input: box face is not axis aligned: Leaning");
+    let path = RaytraceOptions { dielectrics: vec![first.clone(), second.clone()], ..general_options() };
+    assert_eq!(general_certificate(&two, &path).err().unwrap().message, "box face is not axis aligned: Leaning");
+    // A thin sheet is one or two triangles: a box bound as one is refused, by name, before any work.
+    let sheet = DielectricOptions { boundary: DielectricBoundary::ThinSheet, ..second };
+    let options = RaytraceOptions { dielectrics: vec![first, sheet], ..Default::default() };
+    let error = super::super::image::admit(&two, &request(options.clone()), &options).unwrap_err();
+    assert_eq!(error.message, "invalid ray tracing input: unsupported dielectric boundary tessellation: Leaning");
 }
 
 #[test]

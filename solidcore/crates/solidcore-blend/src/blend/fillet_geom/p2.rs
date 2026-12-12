@@ -4158,6 +4158,10 @@ impl FilletBrep {
             }
         }
 
+        // Not upstream (#29741): where the first geometry's rail met the side edge, as a
+        // parameter of that edge's curve (shared by both its uses)
+        let mut first_end: Option<(EdgeId, f64)> = None;
+
         // For FilletGeom1: find the rail/sideEdge intersection, place it on the
         // sideEdge curve, save it and update any mates
         if let Some(g1) = fillet_geom1 {
@@ -4530,6 +4534,7 @@ impl FilletBrep {
                 edgeuse_parameter,
             )?;
             edgeuse_parameter = solution.start.param(0)?;
+            first_end = Some((side_e, edgeuse_parameter));
 
             // set outputs: the point and the classification's curve parameter
             set_vertex_point(self.brep_mut(), v, pnt)?;
@@ -4645,6 +4650,48 @@ impl FilletBrep {
                     found = true;
                     edgeuse_parameter2 = p;
                     break;
+                }
+            }
+            // Not upstream (#29741): both rails end at this one vertex. Where the second
+            // rail's end was found away from the first's on the side edge (farther than the
+            // zone tolerance, within which points are one), it is sought again from the
+            // first's, and the end found there replaces it if it is the first's. The guesses
+            // from the radius alone can lie nearer another crossing of the rail's offset with
+            // the side edge (where a face cuts a cylinder at a shallow angle, the ball that
+            // touches the cylinder's surface past the edge that cut it away), which the solve
+            // then finds. Ends that agree are left as found, to the last bit.
+            let side_edge2 = eu1::edge(target, side_eu2)?;
+            if let Some((e, t1)) = first_end.filter(|&(e, _)| found && Some(e) == side_edge2) {
+                let zone = k.tolerances.zone_tol_3d;
+                let on_edge = |target: &Brep, t: f64| -> Result<Point3> {
+                    edge::curve(target, e)?
+                        .ok_or_else(|| edge_without_curve(OP, e))?
+                        .evaluate_point(k, t)
+                };
+                let first = on_edge(target, t1)?;
+                if on_edge(target, edgeuse_parameter2)?.distance(first) > zone {
+                    let si = RailSolvers::geom_solver(self, g2)?;
+                    let _ = solvers.solver(si)?;
+                    let temp_si = corners.corner(corner)?.is_calc_as_const_rad().then_some(si);
+                    let mut again = tsect2.clone();
+                    // a failed search leaves the end found first
+                    if let Ok(Some(t2)) = rail_edgeuse_intersect(
+                        self,
+                        k,
+                        g2,
+                        solvers,
+                        target,
+                        temp_si,
+                        other_rail_index,
+                        side_eu2,
+                        t1,
+                        &mut again,
+                    ) {
+                        if on_edge(target, t2)?.distance(first) <= zone {
+                            tsect2 = again;
+                            edgeuse_parameter2 = t2;
+                        }
+                    }
                 }
             }
             self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);

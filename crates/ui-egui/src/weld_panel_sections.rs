@@ -143,7 +143,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         let summary = if count == 0 { tr(pick_label).to_owned() } else { tr!("dialog.selected_count", count = &count.to_string()).to_string() };
         let help = tr(if can_pick { hint } else { "ui.weld.create.local_picks" });
         let item_label = |index| selected.get(index).cloned().unwrap_or_default();
-        let pick = solidcraft_panel_layout::form::GeometryPick {
+        let pick = solidcraft_ui_intent::form::GeometryPick {
             label: solidcraft_ui_text::tr_label("Geometry"),
             prompt: &summary,
             help,
@@ -153,7 +153,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             clearable: count > 0,
             expanded: Some(expanded),
             chain: None,
-            listed: (count > 0 && expanded).then_some(solidcraft_panel_layout::form::PickList {
+            listed: (count > 0 && expanded).then_some(solidcraft_ui_intent::form::PickList {
                 count,
                 label: &item_label,
                 missing: 0,
@@ -161,7 +161,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 turn: None,
             }),
         };
-        let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+        let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
         render(
             sink,
             [Field::accessory("pick_geometry", crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome)).target("dialog:action:pick_geometry")],
@@ -318,7 +318,7 @@ fn notices(host: &mut impl ToolBody, state: &WeldPanelState, event: &mut WeldPan
             NoticeKind::Info => 3,
         });
         for (index, notice) in order {
-            use solidcraft_panel_layout::form::ResultSeverity;
+            use solidcraft_ui_intent::form::ResultSeverity;
             let severity = match notice.kind {
                 NoticeKind::Warn | NoticeKind::Clash => ResultSeverity::Warning,
                 NoticeKind::Refusal | NoticeKind::Lost => ResultSeverity::Error,
@@ -396,6 +396,7 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             dimension_row(sink, "z1", &mut state.size.z1, &mut state.focus_dimension);
             dimension_row(sink, "z2", &mut state.size.z2, &mut state.focus_dimension);
             dimension_row(sink, "s", &mut state.size.s, &mut state.focus_dimension);
+            second_half(sink, state);
         }
         WeldType::Butt => {
             let focus = state.focus_dimension == Some("o");
@@ -478,6 +479,57 @@ fn advanced(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             ],
         );
     }
+}
+
+/// A fillet's halves set on their own (W23): each half's height and the second half's face, shown
+/// while the switch is on.
+fn second_half(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    let was_on = state.different_halves;
+    render(sink, [Field::toggle("different_halves", tr!("ui.weld.different_halves"), &mut state.different_halves)]);
+    if !state.different_halves {
+        return;
+    }
+    // the second half starts as the first, so switching on changes nothing until it is set
+    if !was_on {
+        state.face2 = state.face;
+    }
+    // a flat half has no height: its field is greyed
+    height(sink, "h1", tr!("ui.weld.h1"), &mut state.size.h1, HALF_HEIGHT, state.face != Face::Flat);
+    let faces = [Face::Flat, Face::Convex, Face::Concave];
+    // every Face is listed, so the picked index always maps back to one
+    let mut selected = faces.iter().position(|face| *face == state.face2).unwrap_or(0);
+    render(
+        sink,
+        [Field::control(
+            "face2_profile",
+            Control::Icons {
+                leading: None,
+                label: tr!("ui.weld.face_second"),
+                labels: &["ui.weld.face.flat_flush", "ui.weld.convex", "ui.weld.concave"],
+                icons: &["weld_face_flat", "weld_face_convex", "weld_face_concave"],
+                selected: &mut selected,
+            },
+        )],
+    );
+    if let Some(face) = faces.get(selected) {
+        state.face2 = *face;
+    }
+    // an empty second half takes the first half's height (a flat first half's: the default)
+    let placeholder = state.second_height_default().to_owned();
+    height(sink, "h2", tr!("ui.weld.h2"), &mut state.size.h2, &placeholder, state.face2 != Face::Flat);
+}
+
+/// A half's face height, greyed out unless `enabled`; empty, it takes the height shown greyed in
+/// the field.
+fn height(sink: &mut FieldsSink<'_>, key: &str, label: &str, value: &mut String, placeholder: &str, enabled: bool) {
+    render(
+        sink,
+        [Field::accessory(
+            key,
+            crate::tool_form::Accessory::Dimension { label: Some(label), value, placeholder, unit: tr!("ui.weld.mm"), focus: false },
+        )
+        .enabled(enabled)],
+    );
 }
 
 fn dimension_row(sink: &mut FieldsSink<'_>, letter: &'static str, value: &mut String, focus: &mut Option<&'static str>) {

@@ -184,8 +184,9 @@ fn memo_on_and_off_give_bit_identical_results() {
 /// The edge loops of a curve classification build the source curve's cache once and keep it
 /// across the edges while their insertions write nothing to the geometry (#25640): before, an
 /// edge with an intersection always dropped it, so the next edge built it again. The B-spline
-/// skins' cases count 4, 6, 2 and 4 builds, where dropping it after every edge with an
-/// intersection counted 6, 10, 2 and 6; the analytic cases build none (their intersections
+/// skins' cases count 4, 3, 2 and 4 builds (hull-box culling in `edge_solutions` skips 3
+/// disjoint edges in `skin-and-box`, down from 6; dropping the cache after every edge with an
+/// intersection counted 6, 10, 2 and 6); the analytic cases build none (their intersections
 /// take the analytic path). Each case still runs to its result, which
 /// [`memo_on_and_off_give_bit_identical_results`] compares.
 #[test]
@@ -210,7 +211,7 @@ fn edge_loops_build_the_source_cache_again_only_after_a_write() {
             ("torus-minus-box", 0),
             ("cyl-union-cyl", 0),
             ("skin-minus-skin", 4),
-            ("skin-and-box", 6),
+            ("skin-and-box", 3),
             ("skin-minus-cyl", 2),
             ("skin-and-sphere", 4),
         ]

@@ -1,0 +1,1 @@
+blend: a round whose edge runs on tangentially into a curved end face builds alike on either side of a mirrored part, where one side was refused as larger than its faces (#30373)

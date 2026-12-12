@@ -14,7 +14,8 @@ use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
 pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
-    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget, FitSplineBounds, PlanarBsplineClosest, PlanePart,
+    PlaneSection,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -83,6 +84,19 @@ pub fn closest_point(curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Optio
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.closest_point(curve, p, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// The closest points of `ellipse` (an ellipse or circle record) over `range` of its parameter
+/// and `target`, with whether they are proved closest ([`EllipseClosest::certified`]) and how
+/// much lower the true distance could be ([`EllipseClosest::gap`]). The search stops once the
+/// watch over this thread's work asks it to ([`crate::watch`]), refused then.
+pub fn ellipse_closest(ellipse: &Curve, range: [f64; 2], target: &EllipseTarget) -> Result<EllipseClosest, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.ellipse_closest(ellipse, range, target, &crate::watch::cancelled),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
@@ -227,6 +241,18 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, Curv
     match which(OpKind::Curves) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.arc_length(curve, interval),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Exact length of the whole ellipse about `center` in the plane of unit `normal`, its major axis
+/// running to `major_end` and its minor radius `minor_radius`, so a caller measures one without
+/// naming the kernel's curve types.
+pub fn ellipse_length_in_plane(center: [f64; 3], major_end: [f64; 3], normal: [f64; 3], minor_radius: f64) -> Result<f64, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.ellipse_length_in_plane(center, major_end, normal, minor_radius),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
     }
@@ -603,6 +629,18 @@ pub fn spline_degree_reduced(s: &Spline) -> Option<Spline> {
 #[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ellipse_length_is_its_routed_arc_length() {
+        use solidcraft_kernel_api::record::brep::Frame;
+        let (center, normal) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        // major axis along +Y, so the frame's y axis is the normal × it: -X
+        let ellipse = Curve::Ellipse { frame: Frame { origin: center, x_axis: [0.0, 1.0, 0.0], y_axis: [-1.0, 0.0, 0.0] }, radii: [7.0, 3.0] };
+        let len = ellipse_length_in_plane(center, [1.0, 9.0, 3.0], normal, 3.0).unwrap();
+        assert_eq!(len, arc_length(&ellipse, Some([0.0, std::f64::consts::TAU])).unwrap());
+        // equal radii make a circle, 2πr round
+        assert!((ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap() - 10.0 * std::f64::consts::PI).abs() < 1e-9);
+    }
 
     /// A routed spline answers through the one kernel that holds it: evaluated, split, cut into
     /// Bézier pieces, reduced and clamped.

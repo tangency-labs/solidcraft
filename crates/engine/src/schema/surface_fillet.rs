@@ -62,12 +62,14 @@ pub struct SurfaceFilletParams {
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and
     /// sewn to it, one body under `a`'s name (`b`'s body is gone). `first`: only `a` is cut back
     /// and sewn to the round; `b` is left as it was. `none`: neither changes, and the round alone
-    /// is a new surface body (where they meet along several seams, one body per seam, in the
-    /// order of the seams; rounds that run into each other, as the halves of a closed seam, are
-    /// one body). With a solid
-    /// face, `both` and `first` alike cut back only the surface and sew it to the round, under the
-    /// surface's name (the solid is never cut). With several seams, `both` and `first` sew every
-    /// round.
+    /// is a new surface body (where they meet along several seams, one body per seam, named in
+    /// the order of the rounds' face names (each round's first by name), which follow the
+    /// design's history, not the order of the seams: tell the bodies apart by where they lie, not
+    /// by their names' order; rounds that run into each other, as the halves of a closed seam,
+    /// are one body).
+    /// With a solid face, `both` and `first` alike cut back only the surface and sew it to the
+    /// round, under the surface's name (the solid is never cut). With several seams, `both` and
+    /// `first` sew every round.
     #[serde(default)]
     pub trim: Option<FilletTrimParam>,
     /// Default false. True extends a surface that stops short of the other so that they meet;

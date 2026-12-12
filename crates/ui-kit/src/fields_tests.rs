@@ -5,6 +5,62 @@ use egui::Ui;
 use solidcraft_ui_registry as registry;
 
 #[test]
+fn text_pair_stacks_named_endpoints_and_keeps_keyboard_focus_across_resize() {
+    registry::isolated(|| {
+        let ctx = context();
+        let mut start = String::new();
+        let mut end = String::new();
+        let names = std::cell::Cell::new(["Segment 2 start", "Segment 2 end"]);
+        let mut draw = |width: f32, events| {
+            let mut bounds = egui::Rect::NOTHING;
+            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    ui.set_width(width);
+                    bounds = ui.max_rect();
+                    text_pair(ui, "Range", [&mut start, &mut end], ["From", "To"], names.get(), ["0", "1"]);
+                })
+            });
+            let rects = names.get().map(|name| registry::rect_of(&format!("dialog:widget:{name}")).unwrap());
+            for rect in rects {
+                assert!(rect.is_positive() && bounds.contains_rect(rect), "{rect:?} outside {bounds:?}");
+            }
+            (rects, output)
+        };
+        let (wide, _) = draw(198.0, vec![]);
+        assert_eq!(wide[0].top(), wide[1].top());
+        assert!(wide[0].right() < wide[1].left());
+        draw(198.0, pointer(wide[0].center(), true));
+        draw(198.0, pointer(wide[0].center(), false));
+        let first = ctx.memory(|m| m.focused()).unwrap();
+        names.set(["Segment 1 start", "Segment 1 end"]);
+        let (compact, output) = draw(180.0, vec![egui::Event::Text("0.25".into())]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(first));
+        assert!(compact[0].bottom() <= compact[1].top());
+        assert_eq!(compact[0].left(), compact[1].left());
+        for caption in ["From", "To"] {
+            let mut shown = false;
+            for clipped in &output.shapes {
+                each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(t) = shape
+                        && t.galley.text() == solidcraft_ui_text::tr_label(caption)
+                    {
+                        shown |= clipped.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2()));
+                    }
+                });
+            }
+            assert!(shown, "missing visible endpoint caption {caption}");
+        }
+        draw(180.0, pointer(compact[1].center(), true));
+        draw(180.0, pointer(compact[1].center(), false));
+        let second = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(first, second);
+        draw(198.0, vec![egui::Event::Text("0.75".into())]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(second));
+        assert_eq!((start.as_str(), end.as_str()), ("0.25", "0.75"));
+    });
+}
+
+#[test]
 fn table_cell_borders_are_single_inside_rings_for_hover_focus_and_errors() {
     for dark in [false, true] {
         let t = solidcraft_theme::Tokens::themed(dark, solidcraft_theme::ColorVision::default());

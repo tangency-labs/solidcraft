@@ -475,22 +475,51 @@ pub struct OnSheet {
 }
 
 impl OnSheet {
+    /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
+    /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
+    fn kinds(&self) -> [&[u64]; 14] {
+        let OnSheet {
+            views,
+            dimensions,
+            balloons,
+            images,
+            tags,
+            tables,
+            notes,
+            centre_marks,
+            centre_lines,
+            sketches,
+            fills,
+            placed_symbols,
+            feature_frames,
+            datum_features,
+        } = self;
+        [
+            views,
+            dimensions,
+            balloons,
+            images,
+            tags,
+            tables,
+            notes,
+            centre_marks,
+            centre_lines,
+            sketches,
+            fills,
+            placed_symbols,
+            feature_frames,
+            datum_features,
+        ]
+    }
+
     /// Nothing is on the sheet.
     pub fn is_empty(&self) -> bool {
-        self.views.is_empty()
-            && self.dimensions.is_empty()
-            && self.balloons.is_empty()
-            && self.images.is_empty()
-            && self.tags.is_empty()
-            && self.tables.is_empty()
-            && self.notes.is_empty()
-            && self.centre_marks.is_empty()
-            && self.centre_lines.is_empty()
-            && self.sketches.is_empty()
-            && self.fills.is_empty()
-            && self.placed_symbols.is_empty()
-            && self.feature_frames.is_empty()
-            && self.datum_features.is_empty()
+        self.kinds().iter().all(|ids| ids.is_empty())
+    }
+
+    /// Whether `object` is on the sheet, of any kind.
+    pub fn contains(&self, object: u64) -> bool {
+        self.kinds().iter().any(|ids| ids.contains(&object))
     }
 }
 
@@ -824,6 +853,7 @@ impl Drawing {
             || self.sheet_images.by_id(id).is_some()
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
+            || self.tables.by_id(id).is_some()
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.

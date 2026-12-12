@@ -566,6 +566,15 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
 pub enum Growth {
     /// Faces whose every edge borders the pick: a blind hole's floor when its wall is picked.
     Enclosed,
+    /// Neighbours the heal shrinks to nothing: the rest of a wedge or tetra, the other wall of
+    /// a notch.
+    Emptied,
+    /// Faces the pick leaves standing with at most one other face to meet: the last side of a
+    /// wall whose top, ends and other side are picked.
+    Stranded,
+    /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
+    /// short of a side or its top.
+    Lump,
 }
 
 /// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
@@ -591,18 +600,45 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     if del.iter().any(|f| *f >= rec.faces.len()) {
         return Err(refused);
     }
-    let rules: [(Growth, &dyn Fn() -> Vec<usize>); 1] = [(Growth::Enclosed, &|| enclosed_faces(&rec, &del))];
-    for (growth, more) in rules {
-        let added = more();
-        if added.is_empty() {
-            continue;
-        }
-        let with: Vec<usize> = del.iter().chain(&added).copied().collect();
-        if let Ok(body) = delete_faces(body, &with) {
-            return Ok(Grown { body, added, growth: Some(growth) });
+    // Each rule gives the larger selections to try, in order; the first that heals wins.
+    let enclosed = || vec![enclosed_faces(&rec, &del)];
+    let emptied = || emptied_rounds(body, &rec, &del);
+    let stranded = || if refused.to_string().contains(OPEN_GAP) { vec![stranded_faces(&rec, &del)] } else { Vec::new() };
+    let lump = || fallen_lump(body, &rec, &del).into_iter().collect();
+    // The faces an open-gap refusal names are tried before the corner solve's guess: the
+    // refusal has already healed with them.
+    let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 4] =
+        [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied), (Growth::Lump, &lump)];
+    for (growth, sets) in rules {
+        for added in sets() {
+            if added.is_empty() {
+                continue;
+            }
+            let with: Vec<usize> = del.iter().chain(&added).copied().collect();
+            if let Ok(body) = delete_faces(body, &with) {
+                return Ok(Grown { body, added, growth: Some(growth) });
+            }
         }
     }
     Err(refused)
+}
+
+/// The faces [`Growth::Emptied`] adds, round by round (at most 3): each round the neighbours
+/// the corner solve of the selection so far leaves with fewer than three corners.
+fn emptied_rounds(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Vec<Vec<usize>> {
+    let size = body.size().max(1e-9);
+    let mut set = del.clone();
+    let mut rounds = Vec::new();
+    for _ in 0..3 {
+        let Ok(gap) = guard("delete face", || Gap::new(rec, &set, size, body)) else { break };
+        let more = gap.emptied(size);
+        if more.is_empty() || set.len() + more.len() >= rec.faces.len() {
+            break;
+        }
+        set.extend(more);
+        rounds.push(set.difference(del).copied().collect());
+    }
+    rounds
 }
 
 /// Faces left with no edge on the rest of the body once `del` goes: every edge of theirs is
@@ -629,29 +665,13 @@ const OPEN_GAP: &str = "the neighbouring faces do not close the gap";
 /// The refusal for an open gap, naming the faces to add where the selection leaves faces
 /// standing with at most one other face to meet (the last side of a wall whose top, ends and
 /// other side are selected, #23699): nothing can close such a face, but with it in the selection
-/// the rest heals. A face is named only once the heal with it has been tried and works; Delete
-/// Face never takes away a face that was not picked. `None` keeps the plain refusal.
+/// the rest heals. A face is named only once the heal with it has been tried and works;
+/// [`delete_faces`] never takes away a face that was not picked ([`delete_faces_grown`] takes
+/// these). `None` keeps the plain refusal.
 fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelError> {
     let rec = crate::native::brep_record(body).ok()?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
-    let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
-    let face_edges: Vec<Vec<u32>> = (0..rec.faces.len()).map(|f| crate::offset::face_edges(&rec, f)).collect();
-    for (f, edges) in face_edges.iter().enumerate() {
-        for e in edges {
-            edge_faces.entry(*e).or_default().push(f);
-        }
-    }
-    let stranded: Vec<usize> = face_edges
-        .iter()
-        .enumerate()
-        .filter(|(f, _)| !del.contains(f))
-        .filter(|(f, edges)| {
-            let across = || edges.iter().filter_map(|e| edge_faces.get(e)).flatten().copied().filter(|g| g != f);
-            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect();
-            across().any(|g| del.contains(&g)) && met.len() <= 1
-        })
-        .map(|(f, _)| f)
-        .collect();
+    let stranded = stranded_faces(&rec, &del);
     if stranded.is_empty() {
         return None;
     }
@@ -664,6 +684,109 @@ fn open_gap_with_faces_to_add(body: &Body, faces: &[usize]) -> Option<KernelErro
         "{OPEN_GAP}: the selection leaves {which} {} with nothing to close against. Select {them} too, and the rest heals",
         points.join(", ")
     )))
+}
+
+/// The rest of the boss or pocket the picks are on, where what is left of it cannot stand: its
+/// faces reached from the picks across edges, never across a footprint (an edge of an inner loop
+/// of the face across), bounded by whole inner loops of faces outside it (its bases), and no
+/// longer closing round with them ([`solidcore_ops::lump::stands`]). It stays well inside the
+/// body: at most half its size across, leaving it at least 4 faces. `None` where any of that fails.
+fn fallen_lump(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Option<Vec<usize>> {
+    use solidcore_ops::lump::Bound;
+
+    let n = rec.faces.len();
+    let edge_loops = |f: usize| -> Vec<(usize, Vec<u32>)> {
+        rec.faces[f]
+            .loops
+            .iter()
+            .enumerate()
+            .filter_map(|(k, l)| match l {
+                Loop::Edges { edges } => Some((k, edges.iter().map(|u| u.edge).collect())),
+                Loop::Vertex { .. } => None,
+            })
+            .collect()
+    };
+    let mut owners: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    for f in 0..n {
+        for (k, edges) in edge_loops(f) {
+            for e in edges {
+                owners.entry(e).or_default().push((f, k));
+            }
+        }
+    }
+    let mut lump: BTreeSet<usize> = del.clone();
+    let mut bases: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut todo: Vec<usize> = del.iter().copied().collect();
+    while let Some(f) = todo.pop() {
+        for e in crate::offset::face_edges(rec, f) {
+            for &(g, k) in owners.get(&e).into_iter().flatten() {
+                if g == f || lump.contains(&g) {
+                    continue;
+                }
+                if k > 0 {
+                    bases.insert((g, k));
+                } else if lump.insert(g) {
+                    if lump.len() + 4 > n {
+                        return None;
+                    }
+                    todo.push(g);
+                }
+            }
+        }
+    }
+    let foot_free = bases.iter().all(|(g, k)| {
+        !lump.contains(g)
+            && edge_loops(*g)
+                .iter()
+                .filter(|(j, _)| j == k)
+                .flat_map(|(_, es)| es)
+                .all(|e| owners.get(e).is_some_and(|os| os.iter().any(|(h, _)| lump.contains(h))))
+    });
+    if bases.is_empty() || !foot_free || lump.len() == del.len() {
+        return None;
+    }
+    // By the edges' curves, not their ends: a circle edge has one vertex.
+    let mut span = Aabb3::EMPTY;
+    for e in lump.iter().flat_map(|&f| crate::offset::face_edges(rec, f)).filter_map(|e| rec.edges.get(e as usize)) {
+        crate::body::curve_hull(e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, &mut span);
+    }
+    if span.diagonal() > 0.5 * body.size() {
+        return None;
+    }
+    let bound = |f: usize, base: bool| match surf_of(rec, f) {
+        Some(Surf::Plane { n, .. }) if base => Bound::Base { n: arr(n) },
+        Some(Surf::Plane { n, .. }) => Bound::Plane { n: arr(n) },
+        Some(Surf::Cylinder { a, .. }) if !base => Bound::Axis { a: arr(a) },
+        _ => Bound::Closed,
+    };
+    let bounds: Vec<Bound> =
+        lump.iter().filter(|f| !del.contains(f)).map(|&f| bound(f, false)).chain(bases.iter().map(|&(g, _)| bound(g, true))).collect();
+    if solidcore_ops::lump::stands(&bounds, 1e-6) {
+        return None;
+    }
+    Some(lump.difference(del).copied().collect())
+}
+
+/// The faces `del` leaves bordering it with at most one other face to meet.
+fn stranded_faces(rec: &Brep, del: &BTreeSet<usize>) -> Vec<usize> {
+    let mut edge_faces: HashMap<u32, Vec<usize>> = HashMap::new();
+    let face_edges: Vec<Vec<u32>> = (0..rec.faces.len()).map(|f| crate::offset::face_edges(rec, f)).collect();
+    for (f, edges) in face_edges.iter().enumerate() {
+        for e in edges {
+            edge_faces.entry(*e).or_default().push(f);
+        }
+    }
+    face_edges
+        .iter()
+        .enumerate()
+        .filter(|(f, _)| !del.contains(f))
+        .filter(|(f, edges)| {
+            let across = || edges.iter().filter_map(|e| edge_faces.get(e)).flatten().copied().filter(|g| g != f);
+            let met: BTreeSet<usize> = across().filter(|g| !del.contains(g)).collect();
+            across().any(|g| del.contains(&g)) && met.len() <= 1
+        })
+        .map(|(f, _)| f)
+        .collect()
 }
 
 fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
@@ -716,7 +839,10 @@ fn heal_selection(body: &Body, faces: &[usize]) -> Result<Body> {
 /// ([`checked_locally`]), all the heal can break, so it takes their time and not the body's. A
 /// result that fails it is closed instead by taking the gap's wedge away from the body (or adding
 /// it) where the gap is one face between two walls ([`heal_by_wedge`]; `walls` are the
-/// neighbours' planes where every neighbour is a plane); any other is refused, saying why.
+/// neighbours' planes where every neighbour is a plane); any other is refused, saying why. A
+/// result the check cannot run on is not verified, so it goes the same way as one that fails
+/// it: the wedge where it applies (whose own check must then pass), else a refusal saying the
+/// check could not run. A stopped check is passed on as the stop.
 fn confirm_planar_heal(
     body: &Body,
     rec: &solidcore_record::brep::Brep,
@@ -724,17 +850,38 @@ fn confirm_planar_heal(
     walls: Option<&HashMap<usize, (Vec3, f64)>>,
     healed: Body,
 ) -> Result<Body> {
-    // A check that cannot run says nothing against the heal.
-    let Ok(Some(failure)) = checked_locally(body, &healed) else { return Ok(healed) };
+    let unverified = match checked_locally(body, &healed) {
+        Ok(None) => return Ok(healed),
+        Ok(Some(failure)) => Unverified::Failed(failure),
+        Err(e) if stopped() => return Err(e),
+        Err(e) => Unverified::NotRun(e),
+    };
     if let Some(planes) = walls
         && let Some(wedged) = heal_by_wedge(body, rec, del, planes)?
     {
         return Ok(wedged);
     }
     let f = del.first().copied().unwrap_or(0);
-    Err(fail(format!(
-        "closing the gap left by face {f} would run its neighbouring faces through the rest of the part ({failure}). Edit the feature that made the face in the timeline instead"
-    )))
+    Err(fail(match unverified {
+        Unverified::Failed(failure) => format!(
+            "closing the gap left by face {f} would run its neighbouring faces through the rest of the part ({failure}). Edit the feature that made the face in the timeline instead"
+        ),
+        Unverified::NotRun(e) => format!(
+            "closing the gap left by face {f} could not be checked against the rest of the part ({e}). Edit the feature that made the face in the timeline instead"
+        ),
+    }))
+}
+
+/// Why a heal's result was not taken: its check failed, or could not run.
+enum Unverified {
+    Failed(crate::validation::CheckFailure),
+    NotRun(KernelError),
+}
+
+/// Whether the work on this thread was stopped: an error then is the stop, passed on as it is,
+/// never read as a heal that failed.
+fn stopped() -> bool {
+    solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped())
 }
 
 /// SMLib's check of what an edit of `input` changed in `result`
@@ -743,9 +890,11 @@ fn confirm_planar_heal(
 /// (the edit's first operand) as it was; an edge unless its history takes it whole from one edge
 /// of `input` with the same curve, interval, tolerance, number of uses and end vertices. An
 /// unchanged edge between faces whose surfaces the edit keeps passes the check again. The whole
-/// check where `result` has no history to say which.
+/// check where `result` has no history to say which. A check that cannot run, or does not run
+/// because SMLib refuses `result` ([`crate::validation::Checked::gate`]), is the error why, never
+/// a pass.
 fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validation::CheckFailure>> {
-    let Some(history) = result.history() else { return crate::validation::failing_check(result) };
+    let Some(history) = result.history() else { return crate::validation::failing_check(result)?.gate() };
     let (before, after) = (input.record(), result.record());
     let mut faces: BTreeSet<usize> = history
         .faces
@@ -774,31 +923,39 @@ fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validati
         }
     }
     let faces: Vec<usize> = faces.into_iter().collect();
-    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)? {
+    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)?.gate()? {
         return Ok(Some(failure));
     }
-    Ok(crossing_loop(result, &faces))
+    crossing_loop(result, &faces)
 }
 
 /// A face among `faces` (record indices of `body`) whose loop runs across itself: SMLib's check
 /// compares two loops of a face (SmFace test #38), never one loop with itself, so a grown face
 /// whose new corner lies past a curved face of the part (a fillet's sharp corner beyond a larger
 /// round on the far side of the wall, T-3331) folds into a bow tie that the check lets pass. Its
-/// faces' normals then point the wrong way over the fold. A check that cannot run says nothing.
-fn crossing_loop(body: &Body, faces: &[usize]) -> Option<crate::validation::CheckFailure> {
-    let form = body.ops_body()?;
+/// faces' normals then point the wrong way over the fold. A check that cannot run (no
+/// solidcore-ops form of the body, or the check's own error) is the error why, never a pass: the
+/// caller then does not take the result.
+fn crossing_loop(body: &Body, faces: &[usize]) -> Result<Option<crate::validation::CheckFailure>> {
+    let form = body.ops_body_result("Delete Face's loop check", || fail("a mesh has no loops to check"))?;
     let (operand, order) = &*form;
-    let crossing = solidcraft_smlib::stop::unstoppable(|| operand.faces_with_crossing_loop(order, faces)).ok()?;
+    #[cfg(test)]
+    if let Some(e) = tests::forced_loop_check_error() {
+        return Err(e);
+    }
+    let crossing = solidcraft_smlib::stop::unstoppable(|| operand.faces_with_crossing_loop(order, faces))
+        .map_err(|e| KernelError::Failed(format!("Delete Face's loop check: {e}")))?;
     let times = crossing.len();
-    (times > 0).then(|| crate::validation::CheckFailure {
+    Ok((times > 0).then(|| crate::validation::CheckFailure {
         failures: times,
         tests: vec![crate::validation::FailedTest {
             name: "a face's loop crosses itself".into(),
             number: None,
             owners: vec!["SmLoop".into()],
+            edges: Vec::new(),
             times,
         }],
-    })
+    }))
 }
 
 /// The operand of an origin that has one.
@@ -820,8 +977,8 @@ fn operand_of(o: &FaceOrigin) -> Option<usize> {
 /// The wedge, its planes and which side of each, is the kernel's
 /// ([`solidcore_ops::gap_wedge::wedge`]); here it is confirmed against the body (its middle on
 /// the body's boundary, and for a round the segment it also holds already as the boolean leaves
-/// it) and applied. `None` where the selection is not that shape, or the boolean or its check
-/// fails.
+/// it) and applied. `None` where the selection is not that shape, or the boolean fails, or its
+/// check fails or cannot run. A stopped boolean or check is passed on as the stop.
 fn heal_by_wedge(
     body: &Body,
     rec: &solidcore_record::brep::Brep,
@@ -865,9 +1022,15 @@ fn heal_by_wedge(
             return Ok(None);
         }
     }
-    let Ok(Some(result)) = crate::boolean(body, &wedge_body, op) else { return Ok(None) };
-    if !matches!(checked_locally(body, &result), Ok(None)) {
-        return Ok(None);
+    let result = match crate::boolean(body, &wedge_body, op) {
+        Ok(Some(result)) => result,
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    match checked_locally(body, &result) {
+        Ok(None) => {}
+        Err(e) if stopped() => return Err(e),
+        Ok(Some(_)) | Err(_) => return Ok(None),
     }
     let Some(history) = result.history().cloned() else { return Ok(None) };
     // The wedge's faces lie on the neighbours' planes: their pieces are those neighbours.
@@ -1631,6 +1794,34 @@ impl Gap {
         Ok(Gap { asm, efaces, neighbours, planes, kept_whole, wraps, movers, moved, dropped, merged_into, untaken, stuck })
     }
 
+    /// The planar neighbours the solve shrinks to nothing: every loop had three or more distinct
+    /// corners and has fewer once the corners move and the dropped ones go. A loop of round edges
+    /// (a counterbore's floor) has fewer to start with and never counts.
+    fn emptied(&self, size: f64) -> Vec<usize> {
+        let q = size * 1e-7;
+        self.planes
+            .keys()
+            .copied()
+            .filter(|f| !self.merged_into.contains_key(f))
+            .filter(|&f| {
+                let Some(face) = self.asm.faces.get(f).and_then(Option::as_ref) else { return false };
+                !face.loops.is_empty()
+                    && face.loops.iter().all(|l| {
+                        let vertices = || l.iter().filter_map(|u| self.asm.ends(u)).flat_map(|(a, b)| [a, b]);
+                        let before: HashSet<Key> = vertices().filter_map(|v| self.asm.point(v)).map(|p| key(p, q * 10.0)).collect();
+                        let after: HashSet<Key> = vertices()
+                            .filter(|v| !self.dropped.contains(v))
+                            .filter_map(|v| position(&self.asm, &self.moved, v).ok())
+                            .map(|p| key(p, q * 10.0))
+                            .collect();
+                        before.len() >= 3 && after.len() < 3
+                    })
+            })
+            .collect::<BTreeSet<usize>>()
+            .into_iter()
+            .collect()
+    }
+
     /// Whether the planar healer takes curved neighbour `f` (or the face it was merged into): a
     /// wrap, one that only loses whole loops, or a mover whose corners and edges all fit.
     fn takes(&self, f: usize) -> bool {
@@ -1814,7 +2005,7 @@ mod tests {
         for radius in [6.0, 12.0] {
             assert_eq!(healed.classify_point(Vec3::new(radius, 0.0, 8.0)).unwrap(), crate::PointClass::OnBoundary);
         }
-        assert!(crate::failing_check(&healed).unwrap().is_none());
+        assert!(crate::failing_check(&healed).unwrap().passed());
         let expected = 8.0 * (12.0 * 12.0 - 6.0 * 6.0) * std::f64::consts::PI;
         let measured = healed.volume_at(1e-8).unwrap();
         assert!((measured - expected).abs() < 1e-6, "{measured} vs {expected}");
@@ -2268,7 +2459,7 @@ mod tests {
         let round = faces_where(&rounded, |p| ((p.x - 2.0).det_hypot(p.y + 24.5) - 2.0).abs() < 1e-2);
         assert_eq!(round.len(), 1, "{round:?}");
         let back = delete_faces(&rounded, &round).unwrap();
-        assert!(crate::failing_check(&back).unwrap().is_none(), "{:?}", crate::failing_check(&back));
+        assert!(crate::failing_check(&back).unwrap().passed(), "{:?}", crate::failing_check(&back));
         let want = 37.0 * 26.0 / 2.0 * 50.0 + 20.0 * 5.0 * 26.0;
         assert!((volume(&back) - want).abs() < 1e-9 * want, "{} against {want}", volume(&back));
     }
@@ -2308,6 +2499,24 @@ mod tests {
         let all: Vec<usize> = picked.iter().chain(&other_side).copied().collect();
         let plate_left = delete_faces(&body, &all).unwrap();
         assert!((volume(&plate_left) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&plate_left));
+    }
+
+    /// The grown entry takes the face the refusal above names, and the wall goes.
+    #[test]
+    fn the_grown_entry_takes_the_wall_side_left_standing() {
+        use super::{Growth, delete_faces_grown};
+
+        let plate = box_solid(Vec3::ZERO, Vec3::new(400.0, 200.0, 40.0)).unwrap();
+        let wall = box_solid(Vec3::new(180.0, 40.0, 40.0), Vec3::new(220.0, 160.0, 120.0)).unwrap();
+        let body = boolean(&plate, &wall, BoolOp::Union).unwrap().unwrap();
+        let top_ends_and_side =
+            [Vec3::new(200.0, 100.0, 120.0), Vec3::new(220.0, 100.0, 80.0), Vec3::new(200.0, 40.0, 80.0), Vec3::new(200.0, 160.0, 80.0)];
+        let picked = picked_faces(&body, &top_ends_and_side);
+        let other_side = picked_faces(&body, &[Vec3::new(180.0, 100.0, 80.0)]);
+        let grown = delete_faces_grown(&body, &picked).unwrap();
+        assert_eq!((grown.added, grown.growth), (other_side, Some(Growth::Stranded)));
+        assert!((volume(&grown.body) - 3_200_000.0).abs() < 1e-6 * 3_200_000.0, "{}", volume(&grown.body));
+        assert_eq!(grown.body.face_count(), 6);
     }
 
     /// A plate 40 x 20 x 4 with its corner at (0, 20) rounded r5 (centre (5, 15)), and a pocket
@@ -2353,7 +2562,7 @@ mod tests {
         assert!((pocketed.volume_at(1e-8).unwrap() - pocket_plate_volume()).abs() < 1e-6, "{}", pocketed.volume_at(1e-8).unwrap());
         let round = pocket_round(&pocketed, 3.0, 17.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
 
         let width = |x: f64| {
             let top = (15.0 + (25.0 - (x - 5.0).det_powi(2)).max(0.0).sqrt()).min(19.0);
@@ -2391,7 +2600,7 @@ mod tests {
         let pocketed = plate_with_a_pocket();
         let round = pocket_round(&pocketed, 3.0, 3.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         assert_eq!(healed.face_count() + 1, pocketed.face_count());
         let want = pocket_plate_volume() - (4.0 - std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
@@ -2413,6 +2622,102 @@ mod tests {
             }
             Ok(b) => panic!("PROBE-OK check={:?} volume={:?}", crate::failing_check(&b), b.volume_at(1e-8)),
         }
+    }
+
+    thread_local! {
+        /// The error [`super::crossing_loop`] gives on this thread in place of running its check,
+        /// for each call: `None` runs the check.
+        static LOOP_CHECK_ERROR: std::cell::RefCell<Option<Box<dyn Fn() -> Option<crate::KernelError>>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The forced error of the loop check, where a test set one.
+    pub(super) fn forced_loop_check_error() -> Option<crate::KernelError> {
+        LOOP_CHECK_ERROR.with(|f| f.borrow().as_ref().and_then(|f| f()))
+    }
+
+    /// `run` with the loop check failing to run, each call giving `error()`.
+    fn with_loop_check_error<R>(error: impl Fn() -> Option<crate::KernelError> + 'static, run: impl FnOnce() -> R) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                LOOP_CHECK_ERROR.with(|f| *f.borrow_mut() = None);
+            }
+        }
+        LOOP_CHECK_ERROR.with(|f| *f.borrow_mut() = Some(Box::new(error)));
+        let _reset = Reset;
+        run()
+    }
+
+    fn loop_check_cannot_run() -> Option<crate::KernelError> {
+        Some(crate::KernelError::Failed("the loop check could not run".into()))
+    }
+
+    /// The planar heal of the round at (1, 1), which heals and passes its check
+    /// ([`deleting_a_pocket_round_inside_the_plate_extends_its_walls`]), is refused where the loop
+    /// check of its result cannot run: an unchecked result is never kept as if it passed. The
+    /// refusal says the check could not run, not that the faces cross. The wedge it then tries
+    /// runs the same check, which cannot run either, so it is not kept either.
+    #[test]
+    fn a_planar_heal_whose_loop_check_cannot_run_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let err = with_loop_check_error(loop_check_cannot_run, || delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("could not be checked against the rest of the part"), "{why}");
+        assert!(why.contains("the loop check could not run"), "{why}");
+        assert!(!why.contains("would run its neighbouring faces"), "{why}");
+        // The same pick with the check running heals, as before.
+        assert!(delete_faces(&pocketed, &round).is_ok());
+    }
+
+    /// The pocket round at (3, 3), which heals when SMLib's check of the heal runs and passes, is
+    /// refused where SMLib's check does not run on the healed part (SMLib refuses it): a heal
+    /// nobody checked is never kept as if it passed, and the wedge it then tries is not kept
+    /// either, for the same reason.
+    #[test]
+    fn a_planar_heal_smlib_does_not_check_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let err = crate::validation::with_check_refused(|| delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("could not be checked against the rest of the part"), "{why}");
+        assert!(why.contains("SMLib's check did not run") && why.contains("refused for a test"), "{why}");
+        assert!(delete_faces(&pocketed, &round).is_ok(), "checked, the heal is kept as before");
+    }
+
+    /// The round at (3, 17), whose planar heal fails its check and is closed by the wedge
+    /// ([`deleting_a_pocket_round_whose_sharp_corner_breaks_through_the_side`]), is refused where
+    /// the wedge's loop check cannot run. The planar heal's result fails SMLib's local check
+    /// (SmFace test #38) before its loop check is reached; the wedge's result reaches its loop
+    /// check, which cannot run, and the wedge is not kept. The refusal is the planar heal's,
+    /// naming the test its result failed.
+    #[test]
+    fn a_wedge_heal_whose_loop_check_cannot_run_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 17.0);
+        let err = with_loop_check_error(loop_check_cannot_run, || delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("would run its neighbouring faces through the rest of the part"), "{why}");
+        assert!(why.contains("SmFace::Test #38"), "{why}");
+    }
+
+    /// A Delete Face stopped while its loop check runs gives the stop's own error back: neither
+    /// the heal kept unchecked, nor a refusal.
+    #[test]
+    fn a_stopped_loop_check_gives_the_stop_back() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let stopping = || {
+            if let Some(s) = solidcraft_smlib::stop::current() {
+                s.stop();
+            }
+            Some(crate::KernelError::Failed("cancelled".into()))
+        };
+        let err = stop.within(|| with_loop_check_error(stopping, || delete_faces(&pocketed, &round))).unwrap_err();
+        assert!(stop.is_stopped());
+        assert_eq!(err, crate::KernelError::Failed("cancelled".into()), "{err}");
     }
 
     /// An L bracket 40 wide with 4 thick legs 60 long (the base y -30..30, z 0..4, the upright
@@ -2441,7 +2746,7 @@ mod tests {
     fn deleting_an_inner_round_of_a_bracket_restores_its_sharp_corner() {
         let bracket = rounded_bracket(10.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let want = 18560.0 - 40.0 * (100.0 - 25.0 * std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
     }
@@ -2464,7 +2769,7 @@ mod tests {
     fn deleting_an_inner_round_whose_sharp_corner_lies_past_the_outer_round_leaves_the_two_legs() {
         let bracket = rounded_bracket(18.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).det_asin()) / 2.0;
         let meet = -(128.0f64.sqrt());
         let lobe = 14.0 * (meet + 14.0) - (edge(meet) - edge(-14.0));
@@ -3428,5 +3733,232 @@ mod tests {
         assert_eq!(rounds.len(), 2);
         let input = crate::Body::from_record(rounded.record().clone()).unwrap();
         same(&input, &[rounds[1], rounds[0], rounds[1]]);
+    }
+
+    /// A tetra on a 60 x 40 x 10 plate: base (20, 10), (40, 10), (30, 30) on the plate's top and
+    /// apex (30, 17, 20), with the points on its three sloped faces.
+    fn tetra_on_a_plate() -> (crate::Body, [Vec3; 3]) {
+        use solidcraft_geom::Vec3Geom;
+
+        let (a, b, c, apex) = (Vec3::new(20.0, 10.0, 10.0), Vec3::new(40.0, 10.0, 10.0), Vec3::new(30.0, 30.0, 10.0), Vec3::new(30.0, 17.0, 20.0));
+        let middle = (a + b + c + apex) / 4.0;
+        let side = |p: Vec3, q: Vec3| {
+            let n = (q - p).cross(apex - p);
+            let n = if n.dot(middle - p) > 0.0 { -n } else { n };
+            half(n, n.dot(p))
+        };
+        let tetra = convex_polyhedron(&[half(-Vec3::Z, -9.0), side(a, b), side(b, c), side(c, a)]).unwrap();
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        (boolean(&plate, &tetra, BoolOp::Union).unwrap().unwrap(), [(a + b + apex) / 3.0, (b + c + apex) / 3.0, (c + a + apex) / 3.0])
+    }
+
+    /// A lump the corner solve shrinks to nothing goes with the pick: any one face of a tetra on
+    /// a plate, or a ramp wedge's slope, gives the plate back. The plain pick stays refused.
+    #[test]
+    fn one_face_of_a_tetra_or_a_ramp_takes_the_faces_the_heal_empties() {
+        use super::{Growth, delete_faces_grown};
+
+        let (tetra, sides) = tetra_on_a_plate();
+        for p in sides {
+            let face = tetra.nearest_face(p).unwrap().1;
+            assert!(delete_faces(&tetra, &[face]).is_err(), "{p:?}");
+            let grown = delete_faces_grown(&tetra, &[face]).unwrap_or_else(|e| panic!("{p:?}: {e}"));
+            assert_eq!((grown.added.len(), grown.growth), (2, Some(Growth::Emptied)), "{p:?}");
+            assert!((grown.body.volume_at(1e-8).unwrap() - 24000.0).abs() < 1e-6, "{p:?}");
+            assert_eq!(grown.body.face_count(), 6);
+            sound(&grown.body);
+        }
+
+        let ramp = convex_polyhedron(&[
+            half(-Vec3::Z, -9.0),
+            half(Vec3::X, 40.0),
+            half(-Vec3::Y, -10.0),
+            half(Vec3::Y, 30.0),
+            half(Vec3::new(-1.0, 0.0, 2.0), 0.0),
+        ])
+        .unwrap();
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let ramped = boolean(&plate, &ramp, BoolOp::Union).unwrap().unwrap();
+        let slope = ramped.nearest_face(Vec3::new(30.0, 20.0, 15.0)).unwrap().1;
+        assert!(delete_faces(&ramped, &[slope]).is_err());
+        let grown = delete_faces_grown(&ramped, &[slope]).unwrap();
+        assert_eq!((grown.added.len(), grown.growth), (3, Some(Growth::Emptied)));
+        assert!((grown.body.volume_at(1e-8).unwrap() - 24000.0).abs() < 1e-6);
+        assert_eq!(grown.body.face_count(), 6);
+        sound(&grown.body);
+    }
+
+    /// One wall of a notch is both: the other wall shrinks to its own mouth edge and goes along,
+    /// for the V notch through a block's front and a flat arrow notched in its back edge.
+    #[test]
+    fn one_wall_of_a_notch_takes_the_other_wall_along() {
+        use super::{Growth, delete_faces_grown};
+
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 10.0)).unwrap();
+        let wedge = convex_polyhedron(&[
+            half(-Vec3::Z, 1.0),
+            half(Vec3::Z, 11.0),
+            half(-Vec3::Y, 1.0),
+            half(Vec3::new(-1.0, 1.0, 0.0), -15.0),
+            half(Vec3::new(1.0, 1.0, 0.0), 25.0),
+        ])
+        .unwrap();
+        let notched = boolean(&block, &wedge, BoolOp::Cut).unwrap().unwrap();
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let arrow = convex_polyhedron(&[
+            half(-Vec3::Z, 1.0),
+            half(Vec3::Z, 11.0),
+            half(Vec3::Y, 41.0),
+            half(Vec3::new(-1.0, -1.0, 0.0), -65.0),
+            half(Vec3::new(1.0, -1.0, 0.0), -5.0),
+        ])
+        .unwrap();
+        let arrowed = boolean(&plate, &arrow, BoolOp::Cut).unwrap().unwrap();
+        for (body, wall, whole) in [(&notched, Vec3::new(17.5, 2.5, 5.0), 8000.0), (&arrowed, Vec3::new(27.5, 37.5, 5.0), 24000.0)] {
+            let face = body.nearest_face(wall).unwrap().1;
+            assert!(delete_faces(body, &[face]).is_err(), "{wall:?}");
+            let grown = delete_faces_grown(body, &[face]).unwrap_or_else(|e| panic!("{wall:?}: {e}"));
+            assert_eq!((grown.added.len(), grown.growth), (1, Some(Growth::Emptied)), "{wall:?}");
+            let v = grown.body.volume_at(1e-8).unwrap();
+            assert!((v - whole).abs() < 1e-6 * whole, "{wall:?}: {v}");
+            assert_eq!(grown.body.face_count(), 6, "{wall:?}");
+            sound(&grown.body);
+        }
+    }
+
+    /// A face the solve never emptied is not taken along: a ring of two round loops (fewer than
+    /// three corners before any move) stays when the wall beside it is picked, a counterbore's
+    /// floor or a stepped pin's shoulder.
+    #[test]
+    fn a_round_loop_face_is_never_taken_as_emptied() {
+        use super::{Growth, delete_faces_grown};
+
+        let plate = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let bore = cylinder(Vec3::new(30.0, 20.0, 7.0), Vec3::Z, 6.0, 4.0).unwrap();
+        let through = cylinder(Vec3::new(30.0, 20.0, -1.0), Vec3::Z, 3.0, 12.0).unwrap();
+        let cut = boolean(&plate, &bore, BoolOp::Cut).unwrap().unwrap();
+        let counterbored = boolean(&cut, &through, BoolOp::Cut).unwrap().unwrap();
+        let stepped = boolean(&plate, &cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 5.0, 5.0).unwrap(), BoolOp::Union).unwrap().unwrap();
+        let stepped = boolean(&stepped, &cylinder(Vec3::new(30.0, 20.0, 15.0), Vec3::Z, 3.0, 5.0).unwrap(), BoolOp::Union).unwrap().unwrap();
+        for (body, at, ring) in [
+            (&counterbored, Vec3::new(36.0, 20.0, 8.5), Vec3::new(34.5, 20.0, 7.0)),
+            (&stepped, Vec3::new(35.0, 20.0, 12.5), Vec3::new(34.0, 20.0, 15.0)),
+        ] {
+            let wall = body.nearest_face(at).unwrap().1;
+            let ring = body.nearest_face(ring).unwrap().1;
+            let (rec, size) = (crate::brep_record(body).unwrap(), body.size().max(1e-9));
+            let gap = super::Gap::new(&rec, &std::collections::BTreeSet::from([wall]), size, body).unwrap();
+            assert!(!gap.emptied(size).contains(&ring), "{at:?}");
+            match (delete_faces(body, &[wall]), delete_faces_grown(body, &[wall])) {
+                (Ok(_), Ok(grown)) => assert!(grown.added.is_empty(), "{at:?}"),
+                (Err(plain), Ok(grown)) => assert_ne!(grown.growth, Some(Growth::Emptied), "{at:?} {plain}: {:?}", grown.added),
+                (Err(plain), Err(e)) => assert_eq!(e.to_string(), plain.to_string(), "{at:?}"),
+                (Ok(_), Err(e)) => panic!("{at:?}: {e}"),
+            }
+        }
+    }
+
+    /// What is left of a boss or pocket that no longer closes round goes whole: a box boss short
+    /// of a side or its top, a ramp short of a side, a truncated pyramid short of a side, a pin
+    /// short of its top, a pocket short of a wall or its floor. Each gives the plate back; the
+    /// plain pick stays refused.
+    #[test]
+    fn a_boss_or_pocket_that_cannot_stand_goes_whole() {
+        use super::{Growth, delete_faces_grown};
+
+        let plate = || box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let join = |b: &crate::Body| boolean(&plate(), b, BoolOp::Union).unwrap().unwrap();
+        let boss = join(&box_solid(Vec3::new(20.0, 10.0, 10.0), Vec3::new(40.0, 30.0, 20.0)).unwrap());
+        let ramp = join(
+            &convex_polyhedron(&[
+                half(-Vec3::Z, -9.0),
+                half(Vec3::X, 40.0),
+                half(-Vec3::Y, -10.0),
+                half(Vec3::Y, 30.0),
+                half(Vec3::new(-1.0, 0.0, 2.0), 0.0),
+            ])
+            .unwrap(),
+        );
+        let frustum = join(
+            &convex_polyhedron(&[
+                half(-Vec3::Z, -9.0),
+                half(Vec3::Z, 15.0),
+                half(Vec3::new(-1.0, 0.0, 1.0), -10.0),
+                half(Vec3::new(1.0, 0.0, 1.0), 50.0),
+                half(Vec3::new(0.0, -1.0, 1.0), 0.0),
+                half(Vec3::new(0.0, 1.0, 1.0), 40.0),
+            ])
+            .unwrap(),
+        );
+        let pin = join(&cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 5.0, 10.0).unwrap());
+        let pocket = boolean(&plate(), &box_solid(Vec3::new(20.0, 10.0, 5.0), Vec3::new(40.0, 30.0, 11.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        let cases = [
+            ("box boss side", &boss, Vec3::new(20.0, 20.0, 15.0), 4),
+            ("box boss top", &boss, Vec3::new(30.0, 20.0, 20.0), 4),
+            ("ramp side", &ramp, Vec3::new(35.0, 10.0, 12.0), 3),
+            ("truncated pyramid side", &frustum, Vec3::new(22.5, 20.0, 12.5), 4),
+            ("pin top", &pin, Vec3::new(30.0, 20.0, 20.0), 1),
+            ("pocket wall", &pocket, Vec3::new(20.0, 20.0, 7.0), 4),
+            ("pocket floor", &pocket, Vec3::new(30.0, 20.0, 5.0), 4),
+        ];
+        for (name, body, at, added) in cases {
+            let face = body.nearest_face(at).unwrap().1;
+            assert!(delete_faces(body, &[face]).is_err(), "{name}");
+            let grown = delete_faces_grown(body, &[face]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((grown.added.len(), grown.growth), (added, Some(Growth::Lump)), "{name}");
+            assert!((grown.body.volume_at(1e-8).unwrap() - 24000.0).abs() < 1e-6, "{name}");
+            assert_eq!(grown.body.face_count(), 6, "{name}");
+            sound(&grown.body);
+        }
+    }
+
+    /// A lump that still closes round, or is not a lump on a base, keeps the plain refusal word
+    /// for word: a boss flush with the plate's edge (no footprint loop), and a boss or a low wide
+    /// disc over half the body's size. A truncated pyramid's top and a hex boss's side heal plain and grow nothing.
+    #[test]
+    fn a_lump_past_the_bounds_keeps_the_plain_refusal() {
+        use super::delete_faces_grown;
+
+        let plate = || box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 10.0)).unwrap();
+        let join = |b: &crate::Body| boolean(&plate(), b, BoolOp::Union).unwrap().unwrap();
+        let flush = join(&box_solid(Vec3::new(0.0, 10.0, 10.0), Vec3::new(20.0, 30.0, 20.0)).unwrap());
+        let big = join(&box_solid(Vec3::new(5.0, 5.0, 10.0), Vec3::new(55.0, 35.0, 40.0)).unwrap());
+        let disc = join(&cylinder(Vec3::new(30.0, 20.0, 10.0), Vec3::Z, 19.0, 5.0).unwrap());
+        for (name, body, at) in [
+            ("flush side", &flush, Vec3::new(20.0, 20.0, 15.0)),
+            ("flush top", &flush, Vec3::new(10.0, 20.0, 20.0)),
+            ("big side", &big, Vec3::new(5.0, 20.0, 25.0)),
+            ("wide disc top", &disc, Vec3::new(30.0, 20.0, 15.0)),
+        ] {
+            let face = body.nearest_face(at).unwrap().1;
+            let plain = delete_faces(body, &[face]).unwrap_err().to_string();
+            let grown = delete_faces_grown(body, &[face]).unwrap_err().to_string();
+            assert_eq!(grown, plain, "{name}");
+        }
+
+        let frustum = join(
+            &convex_polyhedron(&[
+                half(-Vec3::Z, -9.0),
+                half(Vec3::Z, 15.0),
+                half(Vec3::new(-1.0, 0.0, 1.0), -10.0),
+                half(Vec3::new(1.0, 0.0, 1.0), 50.0),
+                half(Vec3::new(0.0, -1.0, 1.0), 0.0),
+                half(Vec3::new(0.0, 1.0, 1.0), 40.0),
+            ])
+            .unwrap(),
+        );
+        let hex: Vec<crate::HalfSpace> = (0..6)
+            .map(|k| f64::from(k) * std::f64::consts::FRAC_PI_3)
+            .map(|t| half(Vec3::new(t.det_cos(), t.det_sin(), 0.0), 30.0 * t.det_cos() + 20.0 * t.det_sin() + 8.0))
+            .chain([half(-Vec3::Z, -9.0), half(Vec3::Z, 20.0)])
+            .collect();
+        let hex = join(&convex_polyhedron(&hex).unwrap());
+        for (name, body, at) in [("frustum top", &frustum, Vec3::new(30.0, 20.0, 15.0)), ("hex side", &hex, Vec3::new(38.0, 20.0, 15.0))] {
+            let face = body.nearest_face(at).unwrap().1;
+            let plain = delete_faces(body, &[face]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let grown = delete_faces_grown(body, &[face]).unwrap();
+            assert!(grown.added.is_empty(), "{name}");
+            assert_eq!(grown.body.face_count(), plain.face_count(), "{name}");
+        }
     }
 }
