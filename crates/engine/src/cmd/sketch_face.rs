@@ -102,6 +102,15 @@ pub(crate) fn face_pick_form(value: &Value) -> std::result::Result<FacePickForm<
 /// The message when no face holds the picked point (and, given, carries the picked index).
 const NO_SUCH_FACE: &str = "the selected planar face no longer exists; choose another face or an explicit fixed plane";
 
+/// No face holds the picked point (or carries the picked index): the one refusal a stale face
+/// index is retried after, told apart from every other by its type. Holds the refusal.
+struct NoSuchFace(crate::EngineError);
+
+/// A sketch on a face is built where the design has the face. On the copy that a flexible
+/// occurrence of a linked subassembly has in another pose than its linked design was saved in,
+/// that is not where the face is shown, so the sketch would not be on the face picked.
+const POSED: &str = "that face is inside a flexible occurrence of a linked subassembly that does not stand as its design has it: make the occurrence rigid (component.link_mode) first, or sketch in the linked design";
+
 /// The refusal of a pick at `point` that two flat faces hold, the first of body `first` and the
 /// second of body `second` (world names): it names the bodies and the way out. Two bodies hold a
 /// face at one point where they touch flush, as the halves of a split do at their cut.
@@ -115,15 +124,6 @@ fn ambiguous_pick(point: cad_values::Vec3, first: &str, second: &str) -> String 
         )
     }
 }
-
-/// No face holds the picked point (or carries the picked index): the one refusal a stale face
-/// index is retried after, told apart from every other by its type. Holds the refusal.
-struct NoSuchFace(crate::EngineError);
-
-/// A sketch on a face is built where the design has the face. On the copy that a flexible
-/// occurrence of a linked subassembly has in another pose than its linked design was saved in,
-/// that is not where the face is shown, so the sketch would not be on the face picked.
-const POSED: &str = "that face is inside a flexible occurrence of a linked subassembly that does not stand as its design has it: make the occurrence rigid (component.link_mode) first, or sketch in the linked design";
 
 fn capture_attempt(s: &Session, value: &Value, cmd: &str, internal: bool, index: IndexMode, centred: bool) -> Result<PlaneRef> {
     let NoSuchFace(refused) = match capture_impl(s, value, cmd, internal, true, centred)? {
