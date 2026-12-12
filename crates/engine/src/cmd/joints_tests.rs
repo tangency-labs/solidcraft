@@ -8067,100 +8067,99 @@ fn a_joint_origin_object_refuses_a_plane_name_the_root_and_a_part_share() {
     assert!(s.doc.assembly.origins.is_empty());
 }
 
-/// `joint.edit` with `body` in a point origin retargets the joint onto the named body's
-/// occurrence even when an older occurrence occupies the exact same world coordinates, so
-/// deleting the older occurrence afterwards keeps the joint intact.
+/// `joint.edit` given a side's `body` moves the side onto that body's placement, where another
+/// part's body holds the same point (the earlier placement won the tie and the `body` was left
+/// out), so the joint no longer goes when the other part is deleted.
 #[test]
-fn joint_edit_body_retargets_to_named_overlapping_occurrence_and_survives_old_delete() {
+fn joint_edit_body_moves_the_side_onto_that_body_where_another_part_holds_the_point() {
     let mut s = Session::default();
     let old = run(&mut s, "component.create", json!({"name": "OldGearbox", "parent": "root", "activate": true}));
-    let old_occ = old["occurrence"].as_u64().expect("old occ");
-    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "AD110-1"}));
-
+    let old_occ = old["occurrence"].as_u64().expect("old occurrence");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Gearbox"}));
     let pinion = run(&mut s, "component.create", json!({"name": "Pinion", "parent": "root", "activate": true}));
-    let pinion_occ = pinion["occurrence"].as_u64().expect("pinion occ");
+    let pinion_occ = pinion["occurrence"].as_u64().expect("pinion occurrence");
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [25, 0, 0], "body_name": "PinionBody"}));
-
+    // Where the old gearbox is, and placed after it.
     let new = run(&mut s, "component.create", json!({"name": "NewGearbox", "parent": "root", "activate": true}));
-    let new_occ = new["occurrence"].as_u64().expect("new occ");
-    // Overlaps the old gearbox at the exact same world coordinates, with a larger occurrence id.
-    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "AD110-1 (2)"}));
-
-    run(
-        &mut s,
-        "joint.create",
-        json!({
-            "name": "Pivot",
-            "type": "revolute",
-            "a": {"occurrence": old_occ, "point": [10, 10, 10], "z": [0, 0, 1]},
-            "b": {"occurrence": pinion_occ, "point": [30, 5, 5], "z": [0, 0, 1]},
-        }),
-    );
+    let new_occ = new["occurrence"].as_u64().expect("new occurrence");
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Gearbox (2)"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = json!({"occurrence": old_occ, "point": [10, 10, 10], "z": [0, 0, 1]});
+    let b = json!({"occurrence": pinion_occ, "point": [30, 5, 5], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"name": "Pivot", "type": "revolute", "a": a, "b": b}));
     assert_eq!(s.doc.assembly.joints[0].a.occurrence, old_occ);
 
-    // Retarget side `a` using `body` alone (no `occurrence`) at the overlapping point.
-    run(
-        &mut s,
-        "joint.edit",
-        json!({
-            "joint": "Pivot",
-            "a": {"body": "AD110-1 (2)", "point": [10, 10, 10], "z": [0, 0, 1]},
-        }),
-    );
-    assert_eq!(s.doc.assembly.joints[0].a.occurrence, new_occ, "joint.edit must retarget side `a` to the named body's occurrence");
+    run(&mut s, "joint.edit", json!({"joint": "Pivot", "a": {"body": "Gearbox (2)", "point": [10, 10, 10], "z": [0, 0, 1]}}));
+    assert_eq!(s.doc.assembly.joints[0].a.occurrence, new_occ, "side a goes on the body named");
 
-    // Removing the old occurrence must leave the retargeted joint intact.
     run(&mut s, "selection.delete", json!({"occurrences": [old_occ]}));
-    assert_eq!(s.doc.assembly.joints.len(), 1, "retargeted joint must survive deletion of the old occurrence");
-    assert_eq!(s.doc.assembly.joints[0].name, "Pivot");
-    assert_eq!(s.doc.assembly.joints[0].a.occurrence, new_occ);
+    assert_eq!(s.doc.assembly.joints.len(), 1, "the joint stays when the old gearbox goes");
+    assert_eq!((s.doc.assembly.joints[0].name.as_str(), s.doc.assembly.joints[0].a.occurrence), ("Pivot", new_occ));
 }
 
-/// `body` in a joint origin selects a second placement by its world name (both for world-point
-/// picks and named faces), and refuses unknown or mismatched body names instead of ignoring them.
+/// `body` in a joint origin puts it on that body's placement where several placements hold the
+/// point: a copy by its placed name (a point, or a face by its name), the body's own name for the
+/// placement of it nearest the point, a part in the second copy of a sub-assembly, a part over a
+/// body of the root.
+/// An unknown body, or one not on the occurrence given, is refused instead of left out.
 #[test]
-fn joint_origin_body_selects_placed_copy_and_refuses_unknown_or_mismatched_body() {
+fn joint_origin_body_picks_its_placement_and_refuses_a_body_not_there() {
     let mut s = Session::default();
-    let part = run(&mut s, "component.create", json!({"name": "Block", "parent": "root", "activate": true}));
-    let comp = part["component"].as_u64().expect("comp");
-    let occ1 = part["occurrence"].as_u64().expect("occ1");
+    let block = run(&mut s, "component.create", json!({"name": "Block", "parent": "root", "activate": true}));
+    let block_comp = block["component"].as_u64().expect("block component");
+    let first = block["occurrence"].as_u64().expect("first block");
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Cube"}));
-    let copy = run(&mut s, "occurrence.insert", json!({"component": comp, "parent": "root"}));
-    let occ2 = copy["occurrence"].as_u64().expect("occ2");
-
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    // A second placement of Block, where the first is.
+    let second = run(&mut s, "occurrence.copy", json!({"component": block_comp}))["occurrence"].as_u64().expect("second block");
+    assert_ne!(first, second);
     let other = run(&mut s, "component.create", json!({"name": "Other", "parent": "root", "activate": true}));
-    let other_occ = other["occurrence"].as_u64().expect("other occ");
+    let other_occ = other["occurrence"].as_u64().expect("other occurrence");
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "OtherBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let on = |s: &Session, name: &str| s.doc.assembly.origins.iter().find(|o| o.name == name).map(|o| (o.origin.occurrence, o.origin.inside.clone()));
 
-    let st = s.model.state();
-    let copy_world_name = s.doc.world_body_name(&st, "Cube", comp, &[occ2]);
-    let face_name = run(&mut s, "model.faces", json!({"body": "Cube"}))["faces"][0]["name"].as_str().expect("face name").to_string();
-    drop(st);
+    let copy_name = s.doc.world_body_name(&s.model.state(), "Cube", block_comp, &[second]);
+    run(&mut s, "joint.origin", json!({"name": "OnCopyPoint", "body": copy_name, "point": [5, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnCopyPoint"), Some((second, Vec::new())));
+    let face = run(&mut s, "model.faces", json!({"body": "Cube"}))["faces"][0]["name"].as_str().expect("face name").to_string();
+    run(&mut s, "joint.origin", json!({"name": "OnCopyFace", "body": copy_name, "face": face}));
+    assert_eq!(on(&s, "OnCopyFace"), Some((second, Vec::new())));
+    run(&mut s, "joint.origin", json!({"name": "OnFirst", "body": "Cube", "point": [5, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnFirst"), Some((first, Vec::new())));
+    // The body's own name, picked on a copy away from the others: that copy, as before.
+    let far = run(&mut s, "occurrence.copy", json!({"component": block_comp, "translate": [200, 0, 0]}))["occurrence"].as_u64().expect("far block");
+    run(&mut s, "joint.origin", json!({"name": "OnFar", "body": "Cube", "point": [205, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnFar"), Some((far, Vec::new())));
+    run(&mut s, "joint.origin", json!({"name": "OnSecondOwnName", "occurrence": second, "body": "Cube", "point": [5, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnSecondOwnName"), Some((second, Vec::new())));
 
-    // Point pick overlapping both occ1 and occ2 selects occ2 when `body` names occ2's world body.
-    run(&mut s, "joint.origin", json!({"name": "OnCopyPoint", "body": copy_world_name, "point": [5, 5, 5], "z": [0, 0, 1]}));
-    let o_pt = s.doc.assembly.origins.iter().find(|o| o.name == "OnCopyPoint").expect("OnCopyPoint");
-    assert_eq!(o_pt.origin.occurrence, occ2);
+    // A part in a sub-assembly placed twice, the second copy where the first is.
+    run(&mut s, "component.create", json!({"name": "Sub", "parent": "root", "activate": true}));
+    let peg = run(&mut s, "component.create", json!({"name": "Peg", "parent": "Sub", "activate": true}));
+    let (peg_comp, peg_occ) = (peg["component"].as_u64().expect("peg component"), peg["occurrence"].as_u64().expect("peg occurrence"));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "PegBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let sub_copy = run(&mut s, "occurrence.copy", json!({"component": "Sub"}))["occurrence"].as_u64().expect("second sub");
+    let nested = s.doc.world_body_name(&s.model.state(), "PegBox", peg_comp, &[sub_copy, peg_occ]);
+    run(&mut s, "joint.origin", json!({"name": "InSecondSub", "body": nested, "point": [65, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "InSecondSub"), Some((sub_copy, vec![peg_occ])));
 
-    // Named face with placed world body name also attaches to occ2.
-    run(&mut s, "joint.origin", json!({"name": "OnCopyFace", "body": copy_world_name, "face": face_name}));
-    let o_face = s.doc.assembly.origins.iter().find(|o| o.name == "OnCopyFace").expect("OnCopyFace");
-    assert_eq!(o_face.origin.occurrence, occ2);
+    // A part over a body of the root.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [90, 0, 0], "body_name": "Ground"}));
+    let cover = run(&mut s, "component.create", json!({"name": "Cover", "parent": "root", "activate": true}));
+    let cover_occ = cover["occurrence"].as_u64().expect("cover occurrence");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [90, 0, 0], "body_name": "CoverBox"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "joint.origin", json!({"name": "OnCover", "body": "CoverBox", "point": [95, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnCover"), Some((cover_occ, Vec::new())));
+    run(&mut s, "joint.origin", json!({"name": "OnGround", "body": "Ground", "point": [95, 5, 5], "z": [0, 0, 1]}));
+    assert_eq!(on(&s, "OnGround"), Some((0, Vec::new())));
 
-    // Unknown body name is refused instead of silently picking the nearest body at `point`.
-    let err_missing = s.execute("joint.origin", &json!({"name": "BadMissing", "body": "NoSuchBody", "point": [5, 5, 5]})).unwrap_err().to_string();
-    assert!(err_missing.contains("no body `NoSuchBody`"), "{err_missing}");
-
-    // Mismatched occurrence + body is refused.
-    let err_mismatch = s
-        .execute("joint.origin", &json!({"name": "BadMismatch", "occurrence": other_occ, "body": "Cube", "point": [35, 5, 5]}))
-        .unwrap_err()
-        .to_string();
-    assert!(err_mismatch.contains("not on that occurrence"), "{err_mismatch}");
-
-    // Matching occurrence + source body name still succeeds (even on occ2 where world name differs).
-    run(&mut s, "joint.origin", json!({"name": "OnOcc2SourceName", "occurrence": occ2, "body": "Cube", "point": [5, 5, 5], "z": [0, 0, 1]}));
-    let o_src = s.doc.assembly.origins.iter().find(|o| o.name == "OnOcc2SourceName").expect("OnOcc2SourceName");
-    assert_eq!(o_src.origin.occurrence, occ2);
-    assert_ne!(occ1, occ2);
+    let why = s.execute("joint.origin", &json!({"name": "BadMissing", "body": "NoSuchBody", "point": [5, 5, 5]})).unwrap_err().to_string();
+    assert!(why.contains("no body `NoSuchBody`"), "{why}");
+    let elsewhere = json!({"name": "BadElsewhere", "occurrence": other_occ, "body": "Cube", "point": [35, 5, 5]});
+    let why = s.execute("joint.origin", &elsewhere).unwrap_err().to_string();
+    assert!(why.contains("not on that occurrence"), "{why}");
+    assert!(on(&s, "BadMissing").is_none() && on(&s, "BadElsewhere").is_none());
 }

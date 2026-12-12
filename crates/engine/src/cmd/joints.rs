@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ORIGIN_CONTRACT)
         .output(output_schema_for::<MakeJointOriginResult>)
         .params(
-        "name?, export_frame?: bool (robot exports write it as a frame of its own), occurrence?: id|name (default: from `body`, from the pick, or the named face's or sketch's component), path?: [occurrence ids from the root] (the placement picked on, ending at the occurrence: a part in a sub-assembly placed more than once is then on that copy; default: the occurrence's first placement, or with no occurrence the placement of `body` or nearest the pick), face: [x,y,z] | \"<name>\" (centre of a planar face, or a round end of a round face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | faces: [[x,y,z],[x,y,z]] (two parallel planar faces of this part, one point on each: the plane midway between them, kept by the faces' names; optional snap?: a joint origin reference on the same occurrence whose resolved point is projected onto that midplane, e.g. a hole circle, face, edge, sketch point or named origin) | point: [x,y,z], z?: [x,y,z] | sketch: id|name, point: \"<point id or curve.center>\" | curve: \"<circle/arc/ellipse id>\" (a solved sketch point, z along the sketch's normal, re-resolved on every solve so it follows parameter changes) | plane: \"XY\"|\"XZ\"|\"YZ\"|\"o:<ids>/origin/<item>\"|\"<name>\" | axis: \"X\"|\"Y\"|\"Z\"|\"o:<ids>/origin/<item>\"|\"<name>\"; a circle's z?: [x,y,z] (the way out of the round edge, picked at its centre or on its rim or wall: its end by name when that is the frame it shows, else a point at its centre); body?: body name (world name from model.bodies, or a body on the given occurrence: selects that body's placement and disambiguates a named face); end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces and sketch points are kept by identity: the origin follows its face, circle or sketch point when the design changes",
+        "name?, export_frame?: bool (robot exports write it as a frame of its own), occurrence?: id|name (default: from `body`, from the pick, or the named face's or sketch's component), path?: [occurrence ids from the root] (the placement picked on, ending at the occurrence: a part in a sub-assembly placed more than once is then on that copy; default: the occurrence's first placement, or with no occurrence the placement of `body` or nearest the pick), face: [x,y,z] | \"<name>\" (centre of a planar face, or a round end of a round face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | faces: [[x,y,z],[x,y,z]] (two parallel planar faces of this part, one point on each: the plane midway between them, kept by the faces' names; optional snap?: a joint origin reference on the same occurrence whose resolved point is projected onto that midplane, e.g. a hole circle, face, edge, sketch point or named origin) | point: [x,y,z], z?: [x,y,z] | sketch: id|name, point: \"<point id or curve.center>\" | curve: \"<circle/arc/ellipse id>\" (a solved sketch point, z along the sketch's normal, re-resolved on every solve so it follows parameter changes) | plane: \"XY\"|\"XZ\"|\"YZ\"|\"o:<ids>/origin/<item>\"|\"<name>\" | axis: \"X\"|\"Y\"|\"Z\"|\"o:<ids>/origin/<item>\"|\"<name>\"; a circle's z?: [x,y,z] (the way out of the round edge, picked at its centre or on its rim or wall: its end by name when that is the frame it shows, else a point at its centre); body?: the body the origin is on, by its name as model.bodies lists it (a copy's name says which copy; its own name, its placement nearest the pick; with occurrence or path, a body of that placement), and the body a face name is on; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces and sketch points are kept by identity: the origin follows its face, circle or sketch point when the design changes",
     ),
     CommandSpec::new("joint.origin_frame", "Export Origin as Frame", crate::checked!("joint.origin_frame", origin_frame))
         .icon("joint_origin")
@@ -817,6 +817,11 @@ fn mesh_point_distance(body: &solidcraft_kernel::Body, p: Vec3, limit: f64) -> O
 /// world point. Each copy of a sub-assembly placed more than once is a placement of its own; on a
 /// tie, the smaller path (the earlier occurrences) wins.
 pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
+    placement_of_body_at(s, p, None)
+}
+
+/// [`placement_at`] among the placements of the body called `body` (its own name) alone.
+fn placement_of_body_at(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec<u64>> {
     let st = s.model.state();
     let placements = s.doc.placements_moved(&s.pending_moves);
     let mut of: BTreeMap<u64, Vec<&(u64, Vec<u64>, solidcraft_doc::Mat)>> = BTreeMap::new();
@@ -824,7 +829,7 @@ pub(crate) fn placement_at(s: &Session, p: Vec3) -> Option<Vec<u64>> {
         of.entry(placement.0).or_default().push(placement);
     }
     let mut candidates = Vec::new();
-    for b in &st.bodies {
+    for b in st.bodies.iter().filter(|b| body.is_none_or(|name| b.name == name)) {
         // Which body a pick is on is a model decision: its exact box, not its display mesh's.
         let Ok(bb) = b.body.exact_bounds() else { continue };
         let offset = s.doc.model_body_offset(b);
@@ -884,61 +889,74 @@ struct BodyPlacement {
     path: Vec<u64>,
 }
 
-/// Resolve an origin's `body` parameter (a placed world name as `model.bodies` lists it, or a
-/// source body name on an already-chosen occurrence) to its source body name and placement path.
-fn body_placement(s: &Session, name: &str, explicit: Option<&[u64]>, cmd: &str) -> Result<BodyPlacement> {
+/// The body an origin's `body` names, and the placement it is on. `body` is a placed body's name
+/// as `model.bodies` lists it (a copy's name says which copy), or a body's own name, which is also
+/// its first placement's. With `on` (the placement `path` or `occurrence` names), `body` must be a
+/// body of that placement or of a part inside it, and the placement stays `on`.
+fn body_placement(s: &Session, name: &str, on: Option<&[u64]>, cmd: &str) -> Result<BodyPlacement> {
     let st = s.model.state();
-    let names = solidcraft_doc::WorldNames::new(&s.doc, &st);
     let owners = s.doc.model_body_components(&st);
-    let mut by_component: BTreeMap<u64, Vec<&solidcraft_doc::ModelBody>> = BTreeMap::new();
-    for (b, owner) in st.bodies.iter().zip(&owners) {
-        by_component.entry(*owner).or_default().push(b);
-    }
-    let placements = s.doc.placements_moved(&s.pending_moves);
-    let mut seen_elsewhere = false;
-    for (comp, path, _) in &placements {
-        for b in by_component.get(comp).into_iter().flatten() {
-            let shown = names.name(&b.name, *comp, path);
-            if let Some(target_path) = explicit {
-                if path.as_slice() == target_path && (shown == name || b.name == name) {
-                    return Ok(BodyPlacement { source_name: b.name.clone(), path: path.clone() });
-                }
-                if shown == name || b.name == name {
-                    seen_elsewhere = true;
-                }
-            } else if shown == name {
-                return Ok(BodyPlacement { source_name: b.name.clone(), path: path.clone() });
-            }
+    let found = |source: &str, path: &[u64]| BodyPlacement { source_name: source.to_string(), path: path.to_vec() };
+    if let Some(on) = on {
+        // The occurrence's own bodies by their own names, without naming every placed body.
+        let component = component_of(s, on.last().copied().unwrap_or(0));
+        if let Some((b, _)) = st.bodies.iter().zip(&owners).find(|(b, c)| **c == component && b.name == name) {
+            return Ok(found(&b.name, on));
         }
-    }
-    if let Some(target_path) = explicit {
-        let occ = target_path.last().copied().unwrap_or(0);
-        let comp = component_of(s, occ);
-        if let Some(b) = by_component.get(&comp).into_iter().flatten().find(|b| b.name == name) {
-            return Ok(BodyPlacement { source_name: b.name.clone(), path: target_path.to_vec() });
+        if let Some((source, _)) = placed_body_named(s, &st, &owners, name, Some(on)) {
+            return Ok(found(&source, on));
         }
-        if seen_elsewhere || st.body(name).is_some() {
+        if st.body(name).is_some() || placed_body_named(s, &st, &owners, name, None).is_some() {
             return Err(bad(cmd, format!("body `{name}` is not on that occurrence")));
         }
         return Err(bad(cmd, format!("no body `{name}`")));
     }
-    if st.body(name).is_some() {
-        return Err(bad(cmd, format!("body `{name}` is on a component with no occurrence")));
+    if let Some((source, path)) = placed_body_named(s, &st, &owners, name, None) {
+        return Ok(found(&source, &path));
     }
-    Err(bad(cmd, format!("no body `{name}`")))
+    // A body's own name whose first placement the walk did not reach.
+    let Some(b) = st.body(name) else { return Err(bad(cmd, format!("no body `{name}`"))) };
+    match s.doc.model_body_component(b) {
+        0 => Ok(found(name, &[])),
+        component if s.doc.occurrence_of(component).is_some() => Ok(found(name, &s.doc.first_path(component))),
+        _ => Err(bad(cmd, format!("body `{name}` is on a component with no occurrence"))),
+    }
 }
 
-/// The placement resolved for an origin pick, along with the normalized source body name when
-/// `body` was given (so named-face lookup finds the body even when `body` used a placed world name).
+/// The placed body called `name` (its source name and placement path): by its placed name as
+/// `model.bodies` lists it, or with `within`, also by its own name, on a placement at or under
+/// `within`. `owners` is each model body's component.
+fn placed_body_named(s: &Session, st: &ModelState, owners: &[u64], name: &str, within: Option<&[u64]>) -> Option<(String, Vec<u64>)> {
+    let names = solidcraft_doc::WorldNames::new(&s.doc, st);
+    let mut by_component: BTreeMap<u64, Vec<&solidcraft_doc::ModelBody>> = BTreeMap::new();
+    for (b, owner) in st.bodies.iter().zip(owners) {
+        by_component.entry(*owner).or_default().push(b);
+    }
+    for (component, path, _) in s.doc.placements_moved(&s.pending_moves) {
+        if within.is_some_and(|on| !path.starts_with(on)) {
+            continue;
+        }
+        for b in by_component.get(&component).into_iter().flatten() {
+            if (within.is_some() && b.name == name) || names.name(&b.name, component, &path) == name {
+                return Some((b.name.clone(), path));
+            }
+        }
+    }
+    None
+}
+
+/// The placement an origin is on, and the own name of its `body` when one is given: a face given
+/// by its name is looked up on that body, whichever of its names `body` used.
 struct PickedPlacement {
     path: Vec<u64>,
     source_body: Option<String>,
 }
 
 /// The placement a world pick was made on, for an origin: its `path` (checked, ending at its
-/// `occurrence`), its named `body` (whose placement is selected even when another body overlaps
-/// the pick), or with neither given, the placement nearest the pick. `None` when the origin names
-/// its occurrence alone (without `body`) or names a face without `body`.
+/// `occurrence`), the placement of its `body` (even where another part's body is as near the pick;
+/// by the body's own name, its placement nearest the pick), or with neither given, the placement
+/// nearest the pick. A `body` given with `path` or `occurrence` must be on it. `None` when the
+/// origin names its occurrence alone, or a face by its name with no `body`.
 fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> Result<Option<PickedPlacement>> {
     let body = v.get("body").filter(|b| !b.is_null()).and_then(Value::as_str);
     // `null` is left out, as for the other optional keys.
@@ -956,9 +974,12 @@ fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> R
             let bp = body_placement(s, name, Some(&path), cmd)?;
             Ok(Some(PickedPlacement { path: bp.path, source_body: Some(bp.source_name) }))
         }
-        (None, None, Some(name), _) => {
+        (None, None, Some(name), world) => {
             let bp = body_placement(s, name, None, cmd)?;
-            Ok(Some(PickedPlacement { path: bp.path, source_body: Some(bp.source_name) }))
+            // A body's own name stands for any of its placements: the one nearest the pick, as
+            // before, but among that body's alone. A copy's name says which copy.
+            let near = world.filter(|_| bp.source_name == name).and_then(|world| placement_of_body_at(s, world, Some(name)));
+            Ok(Some(PickedPlacement { path: near.unwrap_or(bp.path), source_body: Some(bp.source_name) }))
         }
         (None, None, None, Some(world)) => {
             placement_at(s, world).map(|path| Some(PickedPlacement { path, source_body: None })).ok_or_else(|| bad(cmd, "no body there"))
