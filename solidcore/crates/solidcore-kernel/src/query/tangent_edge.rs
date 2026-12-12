@@ -873,89 +873,102 @@ impl Use {
 
     /// The net's `N_w` over the box `u x v` (the hull over the knot cells it meets), enclosed.
     ///
-    /// Each cell is clamped to its own knot span (when `u x v` lies inside the net's domain)
-    /// and evaluated via exact single-cell Taylor expansion about the cell box's midpoint on
-    /// control points shifted by `-centre * w`, avoiding Cox-de Boor interval dependency blowup
-    /// over wide boxes while staying 100% sound.
-    fn n_w_direct(&self, u: Ivl, v: Ivl) -> Result<I3> {
+    /// When `use_taylor` is `true` (box enclosures in `decide`), each cell is clamped to its own
+    /// knot span (when `u x v` lies inside the net's domain) and evaluated via exact single-cell
+    /// Taylor expansion about the cell box's midpoint on control points shifted by `-centre * w`,
+    /// avoiding Cox-de Boor interval dependency blowup over wide boxes while staying sound.
+    /// When `use_taylor` is `false` (point and legacy callers such as `crease_turns` and
+    /// `face_use_normal`), the direct basis evaluation is preserved bit-for-bit.
+    fn n_w_direct_mode(&self, u: Ivl, v: Ivl, use_taylor: bool) -> Result<I3> {
         let n = &self.net;
         let refuse = || invalid("a net's degenerate knots");
-        let u_dom = domain(&n.u, n.p);
-        let v_dom = domain(&n.v, n.q);
+        let u_dom = use_taylor.then(|| domain(&n.u, n.p)).flatten();
+        let v_dom = use_taylor.then(|| domain(&n.v, n.q)).flatten();
         let mut out: Option<I3> = None;
         for ku in spans_meeting(&n.u, n.p, n.nu, u.lo, u.hi) {
-            let u_cell = clamp_to_span(u, &n.u, ku, u_dom);
+            let u_cell = if use_taylor {
+                clamp_to_span(u, &n.u, ku, u_dom)
+            } else {
+                u
+            };
             for kv in spans_meeting(&n.v, n.q, n.nv, v.lo, v.hi) {
-                let v_cell = clamp_to_span(v, &n.v, kv, v_dom);
-                let n_w =
-                    if n.p <= 12 && n.q <= 12 && (u_cell.lo < u_cell.hi || v_cell.lo < v_cell.hi) {
-                        let [h, hu, hv, _, _, _] = self.second_taylor(u_cell, v_cell, (ku, kv))?;
-                        let [ax, ay, az, w] = h;
-                        let [aux, auy, auz, wu] = hu;
-                        let [avx, avy, avz, wv] = hv;
-                        if self.rational {
-                            let tu = [aux * w - ax * wu, auy * w - ay * wu, auz * w - az * wu];
-                            let tv = [avx * w - ax * wv, avy * w - ay * wv, avz * w - az * wv];
-                            cross(tu, tv)
-                        } else {
-                            cross([aux, auy, auz], [avx, avy, avz])
-                        }
+                let v_cell = if use_taylor {
+                    clamp_to_span(v, &n.v, kv, v_dom)
+                } else {
+                    v
+                };
+                let n_w = if use_taylor
+                    && n.p <= 12
+                    && n.q <= 12
+                    && (u_cell.lo < u_cell.hi || v_cell.lo < v_cell.hi)
+                {
+                    let [h, hu, hv, _, _, _] = self.second_taylor(u_cell, v_cell, (ku, kv))?;
+                    let [ax, ay, az, w] = h;
+                    let [aux, auy, auz, wu] = hu;
+                    let [avx, avy, avz, wv] = hv;
+                    if self.rational {
+                        let tu = [aux * w - ax * wu, auy * w - ay * wu, auz * w - az * wu];
+                        let tv = [avx * w - ax * wv, avy * w - ay * wv, avz * w - az * wv];
+                        cross(tu, tv)
                     } else {
-                        let (bu, du) = basis(&n.u, ku, n.p, u_cell).ok_or_else(refuse)?;
-                        let (bv, dv) = basis(&n.v, kv, n.q, v_cell).ok_or_else(refuse)?;
-                        // the cell's centre for the move: its first control point, projected
-                        let (i0, j0) = (
-                            ku.checked_sub(n.p).ok_or_else(refuse)?,
-                            kv.checked_sub(n.q).ok_or_else(refuse)?,
-                        );
-                        let first =
-                            n.pw.get(4 * (i0 * n.nv + j0)..4 * (i0 * n.nv + j0) + 4)
-                                .ok_or_else(|| invalid("a net's control point"))?;
-                        let centre = match *first {
-                            [x, y, z, w] if w > 0.0 => [x / w, y / w, z / w],
-                            _ => [0.0; 3],
-                        };
-                        let zero = Ivl::from(0.0);
-                        let (mut h, mut hu, mut hv) = ([zero; 4], [zero; 4], [zero; 4]);
-                        for (a, (fu, fdu)) in bu.iter().zip(&du).enumerate() {
-                            for (c, (fv, fdv)) in bv.iter().zip(&dv).enumerate() {
-                                let i = (ku + a).checked_sub(n.p).ok_or_else(refuse)?;
-                                let j = (kv + c).checked_sub(n.q).ok_or_else(refuse)?;
-                                let at = 4 * (i * n.nv + j);
-                                let cp =
-                                    n.pw.get(at..at + 4)
-                                        .ok_or_else(|| invalid("a net's control point"))?;
-                                let (f, f_u, f_v) = (*fu * *fv, *fdu * *fv, *fu * *fdv);
-                                let wt = Ivl::from(cp.get(3).copied().unwrap_or(1.0));
-                                for (l, x) in cp.iter().enumerate() {
-                                    // x - c w for the three coordinates, w itself kept
-                                    let x = match centre.get(l) {
-                                        Some(&c) => Ivl::from(*x) - Ivl::from(c) * wt,
-                                        None => Ivl::from(*x),
-                                    };
-                                    if let (Some(hl), Some(hul), Some(hvl)) =
-                                        (h.get_mut(l), hu.get_mut(l), hv.get_mut(l))
-                                    {
-                                        *hl = *hl + f * x;
-                                        *hul = *hul + f_u * x;
-                                        *hvl = *hvl + f_v * x;
-                                    }
+                        cross([aux, auy, auz], [avx, avy, avz])
+                    }
+                } else {
+                    let (bu, du) = basis(&n.u, ku, n.p, u_cell).ok_or_else(refuse)?;
+                    let (bv, dv) = basis(&n.v, kv, n.q, v_cell).ok_or_else(refuse)?;
+                    // the cell's centre for the move: its first control point, projected
+                    let (i0, j0) = (
+                        ku.checked_sub(n.p).ok_or_else(refuse)?,
+                        kv.checked_sub(n.q).ok_or_else(refuse)?,
+                    );
+                    let first =
+                        n.pw.get(4 * (i0 * n.nv + j0)..4 * (i0 * n.nv + j0) + 4)
+                            .ok_or_else(|| invalid("a net's control point"))?;
+                    let centre = match *first {
+                        [x, y, z, w] if w > 0.0 => [x / w, y / w, z / w],
+                        _ => [0.0; 3],
+                    };
+                    let zero = Ivl::from(0.0);
+                    let (mut h, mut hu, mut hv) = ([zero; 4], [zero; 4], [zero; 4]);
+                    for (a, (fu, fdu)) in bu.iter().zip(&du).enumerate() {
+                        for (c, (fv, fdv)) in bv.iter().zip(&dv).enumerate() {
+                            let i = (ku + a).checked_sub(n.p).ok_or_else(refuse)?;
+                            let j = (kv + c).checked_sub(n.q).ok_or_else(refuse)?;
+                            let at = 4 * (i * n.nv + j);
+                            let cp =
+                                n.pw.get(at..at + 4)
+                                    .ok_or_else(|| invalid("a net's control point"))?;
+                            let (f, f_u, f_v) = (*fu * *fv, *fdu * *fv, *fu * *fdv);
+                            let wt = Ivl::from(cp.get(3).copied().unwrap_or(1.0));
+                            for (l, x) in cp.iter().enumerate() {
+                                // x - c w for the three coordinates, w itself kept
+                                let x = match centre.get(l) {
+                                    Some(&c) => Ivl::from(*x) - Ivl::from(c) * wt,
+                                    None => Ivl::from(*x),
+                                };
+                                if let (Some(hl), Some(hul), Some(hvl)) =
+                                    (h.get_mut(l), hu.get_mut(l), hv.get_mut(l))
+                                {
+                                    *hl = *hl + f * x;
+                                    *hul = *hul + f_u * x;
+                                    *hvl = *hvl + f_v * x;
                                 }
                             }
                         }
-                        let [ax, ay, az, w] = h;
-                        let [aux, auy, auz, wu] = hu;
-                        let [avx, avy, avz, wv] = hv;
-                        if self.rational {
-                            let tu = [aux * w - ax * wu, auy * w - ay * wu, auz * w - az * wu];
-                            let tv = [avx * w - ax * wv, avy * w - ay * wv, avz * w - az * wv];
-                            cross(tu, tv)
-                        } else {
-                            // the weights one constant c: A_u x A_v is c^2 S_u x S_v, a positive
-                            // multiple of N_w, and of degree 2p + 2q - 2
-                            cross([aux, auy, auz], [avx, avy, avz])
-                        }
-                    };
+                    }
+                    let [ax, ay, az, w] = h;
+                    let [aux, auy, auz, wu] = hu;
+                    let [avx, avy, avz, wv] = hv;
+                    if self.rational {
+                        let tu = [aux * w - ax * wu, auy * w - ay * wu, auz * w - az * wu];
+                        let tv = [avx * w - ax * wv, avy * w - ay * wv, avz * w - az * wv];
+                        cross(tu, tv)
+                    } else {
+                        // the weights one constant c: A_u x A_v is c^2 S_u x S_v, a positive
+                        // multiple of N_w, and of degree 2p + 2q - 2
+                        cross([aux, auy, auz], [avx, avy, avz])
+                    }
+                };
                 out = Some(match out {
                     None => n_w,
                     Some(o) => [o[0].hull(n_w[0]), o[1].hull(n_w[1]), o[2].hull(n_w[2])],
@@ -965,26 +978,11 @@ impl Use {
         out.ok_or_else(|| invalid("a net without a cell"))
     }
 
-    /// The net's `N_w` over the box `u x v`, enclosed: [`Use::n_w_direct`], and, over a box of
-    /// one knot cell, also the centred form (the mean value theorem on the cell's polynomial),
-    /// `N_w(m) + N_w,u(box) (u - m_u) + N_w,v(box) (v - m_v)`, the two intersected. When `u x v`
-    /// is already at rounding width around a point and `direct` is already tight, `direct` is
-    /// returned directly without computing second partials.
+    /// The net's `N_w` over the box `u x v`, enclosed: direct basis evaluation, and, over a box
+    /// of one knot cell, also the centred form (the mean value theorem on the cell's polynomial),
+    /// `N_w(m) + N_w,u(box) (u - m_u) + N_w,v(box) (v - m_v)`, the two intersected.
     pub fn n_w(&self, u: Ivl, v: Ivl) -> Result<I3> {
-        let tiny_box = |x: Ivl| x.hi - x.lo <= 1.0e-12 * (1.0 + x.lo.abs().max(x.hi.abs()));
-        if tiny_box(u) && tiny_box(v) {
-            let direct = self.n_w_direct(u, v)?;
-            let n_lo = norm(direct).lo;
-            if n_lo > 0.0 {
-                let w_max = (direct[0].hi - direct[0].lo)
-                    .max(direct[1].hi - direct[1].lo)
-                    .max(direct[2].hi - direct[2].lo);
-                if w_max <= 1.0e-9 * n_lo {
-                    return Ok(direct);
-                }
-            }
-        }
-        Ok(self.n_w_with_partials(u, v)?.0)
+        Ok(self.n_w_with_partials_mode(u, v, false)?.0)
     }
 
     /// Single-cell weight `w(u, v)` evaluated over `(u, v)` on knot cell `(ku, kv)`.
@@ -1010,9 +1008,19 @@ impl Use {
     }
 
     /// [`Use::n_w`] together with its single-cell normal and weight partials `(du, dv, w, wu, wv, cell)`
-    /// when `u x v` stays inside one knot cell and has non-zero width.
+    /// when `u x v` stays inside one knot cell and has non-zero width, using single-cell Taylor
+    /// enclosures over wide boxes in `decide`.
     fn n_w_with_partials(&self, u: Ivl, v: Ivl) -> Result<(I3, Option<NwPartials>)> {
-        let direct = self.n_w_direct(u, v)?;
+        self.n_w_with_partials_mode(u, v, true)
+    }
+
+    fn n_w_with_partials_mode(
+        &self,
+        u: Ivl,
+        v: Ivl,
+        use_taylor: bool,
+    ) -> Result<(I3, Option<NwPartials>)> {
+        let direct = self.n_w_direct_mode(u, v, use_taylor)?;
         let n = &self.net;
         let (us, vs) = (
             spans_meeting(&n.u, n.p, n.nu, u.lo, u.hi),
@@ -1026,8 +1034,8 @@ impl Use {
             return Ok((direct, None));
         }
         let (mu, mv) = (u.mid(), v.mid());
-        let at_m = self.n_w_direct(Ivl::from(mu), Ivl::from(mv))?;
-        let [a, au, av, auu, auv, avv] = if n.p <= 12 && n.q <= 12 {
+        let at_m = self.n_w_direct_mode(Ivl::from(mu), Ivl::from(mv), false)?;
+        let [a, au, av, auu, auv, avv] = if use_taylor && n.p <= 12 && n.q <= 12 {
             self.second_taylor(u, v, (*ku, *kv))?
         } else {
             self.second(u, v, Some((*ku, *kv)))?
@@ -1368,7 +1376,7 @@ impl Use {
                 let d_u = add3(cross(suu3, sv3), cross(su3, suv3));
                 let d_v = add3(cross(suv3, sv3), cross(su3, svv3));
                 let (um, vm) = (Ivl::from(u_mid), Ivl::from(v_mid));
-                let n_mid = self.n_w_direct(um, vm)?;
+                let n_mid = self.n_w_direct_mode(um, vm, false)?;
                 let w_mid = self.weight_on_cell(um, vm, cku, ckv)?;
                 let (scale_w_mid, scale_w, scale_w_u, scale_w_v) = if self.rational {
                     let wm2 = w_mid * w_mid;
@@ -2320,7 +2328,7 @@ pub fn decide(
                 if std::f64::consts::PI - margin > max_angle {
                     let pt = pair.node(mid)?;
                     if pt.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
-                        counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
+                        counts.points = counts.points.saturating_add(pair.points);
                         return Ok(Some(Tangency::NotTangent));
                     }
                 }
@@ -2408,8 +2416,7 @@ pub fn decide(
                     .angle_lo
                     .is_some_and(|angle| angle - margin > max_angle)
                 {
-                    // the witness piece's points count too, its midpoint with them
-                    counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
+                    counts.points = counts.points.saturating_add(pair.points);
                     return Ok(Some(Tangency::NotTangent));
                 }
                 pair.points += 1;
@@ -2694,7 +2701,7 @@ impl Use {
     }
 
     /// Exact single-cell Taylor enclosure of `H` and its partials up to order 2 on `u x v`,
-    /// with control points translated by `-centre * w` (as in [`Use::n_w_direct`]). Because a
+    /// with control points translated by `-centre * w` (as in [`Use::n_w_direct_mode`]). Because a
     /// B-spline cell of degree `(p, q)` is a polynomial of degree `(p, q)`, expanding all
     /// derivatives up to `(p, q)` at the scalar midpoint `(u.mid(), v.mid())` and summing
     /// against exact powers of `(u - u_mid, v - v_mid)` is algebraically exact with zero

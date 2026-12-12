@@ -640,15 +640,35 @@ fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
         "expected smooth-edge refusal, got {err:?}"
     );
 
-    let to_check: Vec<usize> = target
+    let mut to_check: Vec<usize> = target
         .iter()
+        .chain(chain.members.iter())
         .chain(chain.undecided.iter())
         .copied()
         .collect();
+    to_check.sort_unstable();
+    to_check.dedup();
     session::with_body("issue_31128_counts", &body, |k, b| {
         let edges = b.edge_list().to_vec();
+        let mut checked_blend_edge = false;
         for idx in to_check {
             let e = edges[idx];
+            if solidcore::topology::edge::faces(b, e, None)?
+                .into_iter()
+                .any(|f| {
+                    b.face(f)
+                        .ok()
+                        .and_then(|fr| fr.surface.as_ref())
+                        .is_some_and(|s| {
+                            matches!(
+                                s.kind(),
+                                solidcore::surface::surface::SurfaceKind::ProceduralBlend(_)
+                            )
+                        })
+                })
+            {
+                checked_blend_edge = true;
+            }
             for eu in solidcore::topology::edge::edgeuses(b, e, None, None)? {
                 if solidcore::topology::edgeuse::p1::face(b, eu)?.is_some()
                     && solidcore::topology::edgeuse::p1::uv_trim_curve(b, eu)?
@@ -669,6 +689,10 @@ fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
                 counts.points()
             );
         }
+        assert!(
+            checked_blend_edge,
+            "expected at least one procedural-blend boundary edge in checked set"
+        );
         Ok(())
     })
     .unwrap();
