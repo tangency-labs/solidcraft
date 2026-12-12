@@ -295,7 +295,7 @@ fn components_toggle(app: &mut SolveApp, ui: &mut egui::Ui, p: &Painter, x: f32,
     let t = Tokens::get();
     let label = only.map_or_else(|| "All components".to_string(), |c| crate::timeline_fold::name(app, c));
     let galley = p.layout_no_wrap(label, egui::FontId::proportional(t.font_label), t.text);
-    let br = Rect::from_min_size(pos2(x, r.top() + 9.0), vec2(galley.size().x + 12.0, 22.0));
+    let br = Rect::from_min_size(pos2(x, r.center().y - 11.0), vec2(galley.size().x + 12.0, 22.0));
     crate::scenario::publish_handle("timeline:components", br.center());
     let resp = ui.interact(br, ui.scope_id().with("tl_components"), Sense::click());
     p.rect(br, 3.0, if resp.hovered() { t.hover } else { t.timeline_item }, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);

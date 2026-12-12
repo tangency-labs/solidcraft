@@ -1632,6 +1632,8 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
     // path, whose click asks for it in what the next frame shows.
     let reveal_at = app.tree.timeline_reveal.and_then(|id| app.session.doc.features.iter().position(|f| f.id == id));
     let reveal = reveal_at.and_then(|i| history.view.find(i));
+    let chip_row_height = t.control_height + 2.0 * t.space_6;
+    let bar_rect = Rect::from_min_size(r.min, egui::vec2(r.width(), r.height().min(chip_row_height)));
     let x = crate::timeline_scope::header(app, ui, &p, x, r).min(r.right() - t.space_24);
     // A path click asks the next view to reveal the same feature. The old view must not
     // acknowledge that new request while finishing this frame.
@@ -1658,7 +1660,7 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
             heads: &mut heads,
             tails: &mut tails,
         };
-        history_bar::strip(ui, &bar, r, strip_rect, ("history_strip", history.within), &mut steps)
+        history_bar::strip(ui, &bar, bar_rect, strip_rect, ("history_strip", history.within), &mut steps)
     };
     crate::semantic_content::set_timeline_feature_hover(app, out.hovered);
     // The design's position of a slot; at the marker's, on the side of the marker the pointer is
@@ -5114,7 +5116,8 @@ mod tests {
     /// the first frame of the same design, which builds them. `every_chip`: each feature has its
     /// own chip (no run folds), in the design's order.
     fn assert_a_warm_frame_matches_the_first(h: &mut Harness, every_chip: bool, what: &str) {
-        h.frames(2);
+        let settle = (h.ctx.global_style().animation_time * 60.0).ceil() as usize + 2;
+        h.frames(settle.max(2));
         let bar = |h: &Harness| {
             let card = h.app.shell.history.expect("the History bar is shown");
             let shapes: Vec<egui::epaint::ClippedShape> =

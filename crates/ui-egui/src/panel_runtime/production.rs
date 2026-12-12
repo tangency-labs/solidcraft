@@ -1295,11 +1295,12 @@ pub(crate) const TIMELINE_COLLAPSE: &str = "timeline-collapse";
 /// The 2D Timeline's header button that opens its options.
 pub(crate) const TIMELINE_SETTINGS: &str = "settings";
 
-/// The bottom History as a one-row strip: a 28-point chip and six-point inset on each side, plus the
-/// shared content slot's own symmetric two-point inset.
+/// The bottom History as a one-row strip: a 28-point chip, symmetric clearance above the collapsed
+/// two-point scrollbar, a seven-point hover lane below the chips so the expanding bar never covers
+/// them (#27348), plus the content slot's symmetric two-point inset.
 fn strip_height() -> f32 {
     let tokens = solidcraft_theme::Tokens::get();
-    tokens.form_header_height.max(tokens.space_24 + tokens.space_4 + 2.0 * tokens.space_6 + 2.0 * tokens.space_2)
+    tokens.form_header_height.max(tokens.space_24 + tokens.space_4 + 2.0 * tokens.space_6 + tokens.space_4 + 2.0 * tokens.space_2)
 }
 
 /// The 2D Timeline's grid heights plus the host's header and content inset above and below it.

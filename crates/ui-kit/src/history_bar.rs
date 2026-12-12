@@ -195,9 +195,17 @@ pub fn strip(
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         // A plain mouse wheel scrolls the strip sideways too (#3356).
         ui.style_mut().always_scroll_the_only_direction = true;
-        // egui uses bar_width for the hit target even before hover. Keep it below the buttons.
+        // Give the horizontal scrollbar a 7-point hover lane below the chips (2-point idle,
+        // staying subtly visible when dormant) so it is easy to grab without covering chips
+        // (#26363, #27348).
+        let t = Tokens::get();
+        let chip_bottom = bar_rect.top() + t.space_6 + t.control_height;
+        let below_chips = (rect.bottom() - chip_bottom).max(t.space_2);
         let scroll_style = &mut ui.spacing_mut().scroll;
-        scroll_style.bar_width = scroll_style.floating_width;
+        scroll_style.bar_outer_margin = 0.0;
+        scroll_style.bar_width = (t.space_4 + t.space_3).min(below_chips);
+        scroll_style.floating_width = t.space_2.min(scroll_style.bar_width);
+        scroll_style.dormant_handle_opacity = scroll_style.dormant_handle_opacity.max(0.35);
         let area = egui::ScrollArea::horizontal().id_salt(scroll).auto_shrink([false, false]);
         area.show(ui, |ui| out = lay_out(ui, *bar, bar_rect, contents));
     });
