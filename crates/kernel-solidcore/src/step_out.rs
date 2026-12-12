@@ -1248,7 +1248,7 @@ fn step_single_part_metadata_roundtrip() {
     let body = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 10.0, 5.0)).unwrap();
     let text = step_export_bodies(
         &[ExportBody { name: "P".into(), body: &body, color: None }],
-        &StepHeader { part_number: "PN-P-001".into(), revision: "B".into(), ..Default::default() },
+        &StepHeader { file_name: "P.step".into(), part_number: "PN-P-001".into(), revision: "B".into(), ..Default::default() },
     )
     .unwrap();
     assert!(text.contains("PRODUCT('PN-P-001','P'"));
