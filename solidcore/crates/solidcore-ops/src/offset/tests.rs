@@ -2635,6 +2635,86 @@ fn a_wall_with_no_room_is_refused_before_the_kernel() {
     );
 }
 
+/// A plate is narrower across its thickness than the requested end-face move. Its width limits
+/// a ball around the end of the inward step, but the end can move along the plate's length.
+#[test]
+fn a_thin_plate_end_moves_inward_along_its_length() {
+    all_fixes();
+    let b = make_box([0.0; 3], [30.0, 0.008, 20.0]).unwrap();
+    let o = order(&b);
+    let end = through(&b, &o, [30.0, 0.004, 10.0]);
+    offset_faces(&b, &o, &[end], -0.02).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 29.98 * 0.008 * 20.0) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [29.98, 0.004, 10.0], [1.0, 0.0, 0.0]);
+}
+
+/// A split can leave a planar cap's UV domain much larger than its trim. Load the cap with
+/// wider plane parameters around its unchanged 30 by 20 mm rectangle.
+#[test]
+fn a_planar_cap_with_a_large_uv_domain_moves_inward() {
+    all_fixes();
+    let input = block();
+    let (mut record, o) = input.to_record().unwrap();
+    for interval in &mut record.faces[top(&input, &o)].domain {
+        interval[1] += 10_000.0;
+    }
+    let (b, o) = Body::from_record(&record, true).unwrap();
+    let lid = through(&b, &o, [15.0, 10.0, 10.0]);
+    offset_faces_with(&b, &o, &[lid], -0.02, Contract::Closed).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 30.0 * 20.0 * 9.98) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [15.0, 10.0, 9.98], [0.0, 0.0, 1.0]);
+}
+
+/// The arms of this L-shaped cap are narrower than the first grid cell centre is from the
+/// side on every grid over its 100 mm square. Lines across that square still meet each arm.
+#[test]
+fn a_planar_cap_with_narrow_arms_moves_inward() {
+    all_fixes();
+    let block = make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap();
+    let corner = make_box([1.0, 1.0, -1.0], [100.0, 100.0, 12.0]).unwrap();
+    let b = crate::boolean::boolean(block, corner, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let lid = through(&b, &o, [0.5, 50.0, 10.0]);
+    offset_faces(&b, &o, &[lid], -0.02).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [8, 18, 12]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), (100.0 * 100.0 - 99.0 * 99.0) * 9.98) < 1e-9);
+    assert_offset_plane(&b, &o, &record, [0.5, 50.0, 9.98], [0.0, 0.0, 1.0]);
+}
+
+fn assert_offset_plane(
+    b: &Body,
+    o: &Order,
+    record: &solidcore_record::brep::Brep,
+    point: [f64; 3],
+    outward: [f64; 3],
+) {
+    let f = through(b, o, point);
+    assert!(matches!(
+        record.faces[f].surface,
+        solidcore_record::brep::Surface::Plane { .. }
+    ));
+    let normal = b.face_plane_normal(o, f).unwrap().unwrap();
+    for (got, want) in normal.value.into_iter().zip(outward) {
+        assert!((got - want).abs() <= 1e-9 + normal.bound, "{normal:?}");
+    }
+}
+
 /// `b` shelled closed by `wall`, checked: one valid body of two shells, the inner one round a
 /// void region, of `whole - cavity` (to 1e-9 of the whole and 1e-3 of the cavity, so a cavity
 /// left out fails; but never below 1e-12 of the whole, the volume's own rounding, where the
@@ -13178,6 +13258,103 @@ fn offset_non_uniformly_scaled_sphere_stays_closed_solid() {
         cut_vol > 0.0 && cut_vol < disc_vol,
         "cut volume {cut_vol} should be strictly between 0 and disc volume {disc_vol}"
     );
+}
+
+#[test]
+fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use crate::OffsetRefusal;
+
+    all_fixes();
+    // Extrude the section between a straight top and the R5 notch.
+    let extruded = |top_y, top_z, arc_end| {
+        let profile = [
+            Curve::Line {
+                start: [0.0, top_y, top_z],
+                end: [0.0, 8.0, top_z],
+            },
+            Curve::Line {
+                start: [0.0, 8.0, top_z],
+                end: [0.0, 8.0, 3.0],
+            },
+            Curve::Line {
+                start: [0.0, 8.0, 3.0],
+                end: [0.0, 4.0, 3.0],
+            },
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 5.0,
+                start: 0.643_501_108_793_284_4, // atan2(3, 4)
+                end: arc_end,
+            },
+        ];
+        extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            8.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    // At (y, z) = (0, 5) the top and the notch have opposite outward normals.
+    let tool = extruded(0.0, 5.0, PI / 2.0);
+    // Eight times the section area: 8 * (22 - 12.5 * acos(0.6)).
+    let expected_volume = 83.270_478_199_838_78;
+    let turn = [0.342_897_807_455_451_34, 0.939_372_712_847_378_9]; // sin and cos of 0.35 rad
+    for ([sin, cos], [x, y], placement) in [
+        ([0.0, 1.0], [0.0, 0.0], "axis-aligned"),
+        (turn, [0.0, 0.0], "rotated"),
+        (turn, [10_000.0, -20_000.0], "rotated and translated"),
+    ] {
+        let tool = tool.copy().unwrap();
+        tool.transform(&[
+            [cos, -sin, 0.0, 0.0],
+            [sin, cos, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, 0.0, 1.0],
+        ])
+        .unwrap();
+        assert!(tool.is_manifold_solid().unwrap(), "{placement}");
+        // The middle of the top at x = 4, y = 6, z = 5 is only on the planar face.
+        let point = [x + 4.0 * cos + 6.0 * sin, y - 4.0 * sin + 6.0 * cos, 5.0];
+        let picked = crate::pick::faces(&tool, &[point], 1e-4).unwrap().unwrap();
+        let [planar_face] = picked.as_slice() else {
+            panic!("expected one face at {point:?}");
+        };
+        for distance in [0.25, 0.5] {
+            // The plane moves to z = 5 + d and the cylinder ends at z = 5 - d.
+            // No extension of either support can close the gap of width 2d.
+            let error = offset_solid(&tool, distance, false).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::OffsetRefused {
+                        face: Some(face),
+                        why: OffsetRefusal::FacesApart,
+                    } if face == *planar_face
+                ),
+                "{placement}, {distance}: {error}"
+            );
+            assert_eq!(tool.counts().unwrap(), [6, 12, 8]);
+            assert_eq!(tool.to_record().unwrap().0.shells.len(), 1);
+            assert!(rel(volume(&tool), expected_volume) < 1e-8);
+        }
+    }
+
+    // Clipping the tangent tip brings the moved plane within the smaller cylinder.
+    let trimmed = extruded(3.0, 4.0, 0.927_295_218_001_612_2); // atan2(4, 3)
+    offset_solid(&trimmed, 0.25, false).unwrap();
+    assert!(trimmed.is_manifold_solid().unwrap());
+    assert_eq!(trimmed.counts().unwrap(), [6, 12, 8]);
+    assert_eq!(trimmed.to_record().unwrap().0.shells.len(), 1);
+    // 8.5 * (8.25 * 1.5 - (F(4.25) - F(2.75))), where for r = 4.75,
+    // F(z) = (z * sqrt(r² - z²) + r² * asin(z / r)) / 2 is the recess integral.
+    let expected_trimmed = 65.111_450_601_958_3;
+    assert!(rel(volume(&trimmed), expected_trimmed) < 1e-8);
 }
 
 /// #30902: a planar rectangle sheet built with `Line::from_points` edges (whose lazy NURB is

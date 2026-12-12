@@ -11864,6 +11864,81 @@ fn end_plate_inspect_lists_the_free_ends_that_fit() {
     assert_eq!(r["left_out"], json!([]), "{r}");
 }
 
+/// #30889: on a mitred end the inspect reply's section (the sketch's outline) and the default
+/// plate are where the member meets the end plate's back face: on the end face itself for
+/// outward plates; for inward ones, moved along the tilt by the depth the member is cut back,
+/// 10 for a plate 10 thick and 22 with a face plate 12 thick on it (45°: tan = 1).
+#[test]
+fn end_plate_on_a_mitred_end_draws_the_section_where_the_member_meets_the_plate() {
+    let mut s = Session::default();
+    l_corner(&mut s);
+    run(&mut s, "frame.member", json!({"sketch": "L", "profile": tube(), "corner": "mitre", "names": {"l1": "A", "l2": "B"}}));
+    let r = 0.5f64.sqrt();
+    let end = face_pick(&s, "A", [18.5, 18.5, 0.0], [-r, r, 0.0]);
+    let middle = |lo: f64, hi: f64| (lo + hi) / 2.0;
+    let mut got = Vec::new();
+    for (direction, face) in [("outward", None), ("inward", None), ("inward", Some(12.0))] {
+        let mut p = json!({"faces": [end.clone()], "direction": direction});
+        if let Some(t) = face {
+            p["face_plate"] = json!({"x0": -60, "x1": 60, "y0": -40, "y1": 40, "thickness": t});
+        }
+        let id = run(&mut s, "frame.end_plate", p)["feature"].as_u64().unwrap();
+        let reply = run(&mut s, "frame.end_plate.inspect", json!({"feature": id}));
+        let outline: Vec<[f64; 2]> =
+            reply["section"][0].as_array().unwrap().iter().map(|q| [q[0].as_f64().unwrap(), q[1].as_f64().unwrap()]).collect();
+        let (lo, hi) = outline.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
+            ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
+        });
+        let solidcraft_doc::FeatureKind::FrameEndPlate { plate, .. } = &s.doc.feature(id).unwrap().kind else { panic!() };
+        let num = |e: &solidcraft_doc::Expr| e.trim_end_matches(" mm").parse::<f64>().unwrap();
+        got.push(([middle(lo[0], hi[0]), middle(lo[1], hi[1])], [middle(num(&plate.x0), num(&plate.x1)), middle(num(&plate.y0), num(&plate.y1))]));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let [(face_own, _), (ten, _), (twenty_two, _)] = got[..] else { panic!("{got:?}") };
+    assert!(face_own[0].abs() < 1e-6 && face_own[1].abs() < 1e-6, "outward: on the end face, about its centre: {got:?}");
+    assert!((ten[0].abs() - 10.0).abs() < 1e-6 && ten[1].abs() < 1e-6, "inward 10: moved 10 along the tilt: {got:?}");
+    assert!((twenty_two[0] - 2.2 * ten[0]).abs() < 1e-6 && twenty_two[1].abs() < 1e-6, "inward 10 + 12: 22 the same way: {got:?}");
+    for (section, plate) in &got {
+        assert!((section[0] - plate[0]).abs() < 1e-3 && (section[1] - plate[1]).abs() < 1e-3, "the default plate centred on the section: {got:?}");
+    }
+}
+
+/// The default plate covers every end's section where its member meets the plate: a symmetric
+/// profile takes mitres that slope opposite ways on one type, their sections moved apart.
+#[test]
+fn an_inward_default_plate_covers_each_ends_section_where_its_member_meets_it() {
+    let mut s = Session::default();
+    l_corner(&mut s);
+    run(&mut s, "frame.member", json!({"sketch": "L", "profile": tube(), "corner": "mitre", "names": {"l1": "A", "l2": "B"}}));
+    let r = 0.5f64.sqrt();
+    let a = face_pick(&s, "A", [18.5, 18.5, 0.0], [-r, r, 0.0]);
+    let b = face_pick(&s, "B", [18.5, 18.5, 0.0], [r, -r, 0.0]);
+    let face_plate = json!({"x0": -60, "x1": 60, "y0": -40, "y1": 40, "thickness": 12});
+    let id = run(&mut s, "frame.end_plate", json!({"faces": [a, b], "face_plate": face_plate}))["feature"].as_u64().unwrap();
+    let f = s.doc.feature(id).unwrap();
+    let solidcraft_doc::FeatureKind::FrameEndPlate { ends, plate, .. } = &f.kind else { panic!() };
+    assert_eq!(ends.len(), 2, "both ends on one type");
+    let (vals, before) = (s.doc.evaluation_values(), s.model.state_before(id));
+    let boxes: Vec<([f64; 2], [f64; 2])> = ends
+        .iter()
+        .map(|e| {
+            let fr = solidcraft_doc::end_plate::end_frame(&s.doc, &vals, f.component, &before, e).unwrap();
+            fr.section_at(22.0)[0].iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
+                ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
+            })
+        })
+        .collect();
+    let centre = |(lo, hi): ([f64; 2], [f64; 2])| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+    let (c0, c1) = (centre(boxes[0]), centre(boxes[1]));
+    assert!((c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() > 40.0, "the two sections lie apart: {boxes:?}");
+    let lo = [boxes[0].0[0].min(boxes[1].0[0]), boxes[0].0[1].min(boxes[1].0[1])];
+    let hi = [boxes[0].1[0].max(boxes[1].1[0]), boxes[0].1[1].max(boxes[1].1[1])];
+    let num = |e: &solidcraft_doc::Expr| e.trim_end_matches(" mm").parse::<f64>().unwrap();
+    let got = [num(&plate.x0), num(&plate.y0), num(&plate.x1), num(&plate.y1)];
+    let want = [lo[0] - 20.0, lo[1] - 20.0, hi[0] + 20.0, hi[1] + 20.0];
+    assert!(got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1e-3), "both sections and 20 all round: {got:?} {want:?}");
+}
+
 /// The faces an end can be (what `fitting` tries, and the view picks through the frame while the
 /// Endplate Connector picks ends): a member's faces across its line, not those along it.
 #[test]

@@ -287,3 +287,65 @@ fn weld_standard_preference_is_validated_reset_on_design_and_copied_at_start() {
     crate::prefs::control(&mut app, &json!({"open":"Design","button":"defaults"})).unwrap();
     assert_eq!(app.preferences.weld_symbol_standard, "iso2553_2019_a");
 }
+
+/// The second half's face and height (#24180 W23) are sent only while "Different shape per half"
+/// is on for a fillet, with the first half's h; a flat half's height is not sent; an empty h2
+/// takes the first half's, an empty first half 0.5 mm (#29353).
+#[test]
+fn the_dialog_sends_the_second_half_only_when_different_halves_is_on() {
+    use crate::weld_panel::{Face, WeldType};
+    let mut dialog = WeldDialog::default();
+    dialog.panel.face2 = Face::Flat;
+    dialog.panel.size.h2 = "0.5".into();
+    let p = params(&dialog).unwrap();
+    assert!(p.get("face2").is_none() && p["size"].get("h2").is_none() && p["size"].get("h").is_none(), "{p}");
+    dialog.panel.different_halves = true;
+    let p = params(&dialog).unwrap();
+    assert_eq!((&p["face2"], &p["different_halves"]), (&json!("flat"), &json!(true)));
+    assert!(p["size"].get("h2").is_none(), "a flat half has no height: {p}");
+    assert_eq!(p["size"]["h"], "0.5", "the first half's height, at its default");
+    let mut app = app();
+    app.run("weld.create", p).unwrap();
+    let saved = &app.session.doc.welds[0].settings;
+    assert_eq!((saved.face2.as_deref(), saved.size.get("h"), saved.size.get("h2")), (Some("flat"), Some(&0.5), None));
+    let contour = |w: &solidcraft_engine::doc::weld::WeldRecord| w.symbol.as_ref().and_then(|s| s.arrow_side.as_ref()).map(|side| side.contour);
+    assert_eq!(contour(&app.session.doc.welds[0]), Some(None), "convex and flat halves: no contour");
+    dialog.panel.face2 = Face::Convex;
+    dialog.panel.size.h2.clear();
+    dialog.panel.size.h1 = "2".into();
+    assert_eq!(params(&dialog).unwrap()["size"]["h2"], "2", "the first half's");
+    dialog.panel.size.h1.clear();
+    let p = params(&dialog).unwrap();
+    assert_eq!((&p["size"]["h"], &p["size"]["h2"]), (&json!("0.5"), &json!("0.5")), "else 0.5 mm");
+    dialog.panel.pick_type(WeldType::Butt);
+    let p = params(&dialog).unwrap();
+    assert!(p.get("face2").is_none() && p["size"].get("h2").is_none(), "{p}");
+    app.run("weld.create", p).unwrap();
+    dialog.panel.pick_type(WeldType::Fillet);
+    dialog.panel.different_halves = false;
+    assert!(params(&dialog).unwrap()["size"].get("h").is_none(), "off: today's JSON");
+}
+
+/// A flat half's leftover height does not block Apply (#29353): a 0 typed in a half's height, then
+/// that half set flat, is not sent; and a flat first half's 0 is not carried into the second
+/// half's empty height, which starts at 0.5 mm instead.
+#[test]
+fn a_flat_halfs_leftover_height_is_not_sent() {
+    use crate::weld_panel::Face;
+    let mut dialog = WeldDialog::default();
+    dialog.panel.different_halves = true;
+    dialog.panel.size.h2 = "0".into();
+    dialog.panel.face2 = Face::Flat;
+    let p = params(&dialog).unwrap();
+    assert!(p["size"].get("h2").is_none(), "{p}");
+    let mut app = app();
+    app.run("weld.create", p).unwrap();
+    dialog.panel.size.h2.clear();
+    dialog.panel.size.h1 = "0".into();
+    dialog.panel.face = Face::Flat;
+    dialog.panel.face2 = Face::Convex;
+    let p = params(&dialog).unwrap();
+    assert!(p["size"].get("h").is_none(), "{p}");
+    assert_eq!(p["size"]["h2"], "0.5", "{p}");
+    app.run("weld.create", p).unwrap();
+}
