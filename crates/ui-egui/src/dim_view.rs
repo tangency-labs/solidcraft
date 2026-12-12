@@ -1703,6 +1703,11 @@ pub(crate) fn auto_place(app: &SolveApp) -> bool {
 /// The Sketch palette's Automatic placement checkbox was clicked: `on` holds for this session.
 pub(crate) fn set_auto_place(on: bool) {
     AUTO_PLACE.with(|a| a.set(Some(on)));
+    // Switched off, the spot chosen before is no longer shown, so Enter must not add it
+    // (#29997 review).
+    if !on {
+        AUTO_SPOT.with(|s| *s.borrow_mut() = None);
+    }
 }
 
 /// The sector an angle between two lines measures for the pointer's text spot `pointer`
@@ -2343,6 +2348,16 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 *s.borrow_mut() =
                     key.zip(spot).map(|(k, spot)| (k, spot, c.kind.clone(), measured, solidcraft_engine::sketch::decode_text(&frame, spot)))
             });
+        } else if is_draft && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+            // The pointer is over a panel or in another view: the spot chosen in the view the
+            // pointer left is still what Enter adds, so it is what this draft shows (#29997
+            // review).
+            let key = draft.as_ref().map(|(param, _)| param.as_str());
+            let kept = AUTO_SPOT
+                .with(|s| s.borrow().as_ref().filter(|(k, _, kind, ..)| Some(k.as_str()) == key && *kind == c.kind).map(|(_, stored, ..)| *stored));
+            if kept.is_some() {
+                text = kept;
+            }
         }
         let mut lay = dim_layout_reaching(&frame, text, px, half, reach);
         // #44: a text that would land on an already-drawn dimension's text steps to the next
@@ -3399,6 +3414,20 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 
 #[cfg(test)]
 mod tests {
+    /// #29997 review: switching Automatic placement off forgets the spot it chose, so Enter adds
+    /// the value where the manual preview now shows it. On the old code the spot stayed and
+    /// `apply_auto_spot` still sent it.
+    #[test]
+    fn switching_automatic_placement_off_forgets_its_spot() {
+        let kind = ConstraintKind::Length { l: 0, value: 40.0 };
+        AUTO_SPOT.with(|s| *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind, Some("aligned"), Vec2::new(20.0, 25.0))));
+        set_auto_place(false);
+        let mut p = json!({"entities": ["l1"]});
+        apply_auto_spot("d1", &mut p, |_| None);
+        AUTO_PLACE.with(|a| a.set(None));
+        assert!(p.get("text_offset").is_none() && p.get("text_at").is_none(), "{p}");
+    }
+
     /// #29997 review: two circles' gap is sent with the axis it was drafted with, so the command
     /// does not read the axis again from the spot Automatic placement chose. Circles at (0, 0)
     /// and (100, 100), radius 5, drafted horizontal (a gap of 90): with its spot moved to
