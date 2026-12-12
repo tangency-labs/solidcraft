@@ -4622,9 +4622,7 @@ fn full_revolve_closes_a_circular_arc_with_two_axis_ends() {
     // Projection cannot increase the distance to the joint. The shortened
     // endpoint misses it by at most the missing arc length, 5 * 2e-11 mm.
     assert!(poles.iter().any(|p| (p.x - 5.0).abs() <= rounding));
-    assert!(poles
-        .iter()
-        .any(|p| (p.y - 5.0).abs() <= 1e-10 + rounding));
+    assert!(poles.iter().any(|p| (p.y - 5.0).abs() <= 1e-10 + rounding));
 
     // At distance x along the chord from its midpoint, the radius is
     // sqrt(25 - x*x) - d with d = 5/sqrt(2). Integrate pi times its square
