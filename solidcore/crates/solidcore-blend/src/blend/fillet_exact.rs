@@ -2094,8 +2094,44 @@ fn keep_circle_chord(
         circle_chord_feet(blend).ok_or_else(|| refused("the class gives the chamfer no feet"))?;
     let mut inputs = inputs;
     let offsets = inputs.offsets.map(f64::abs);
+    let feet_wedge = || -> Result<f64> {
+        // each face's unit normal at its foot towards the spine, in the half-plane
+        let mut inward = [Point2::new(0.0, 0.0); 2];
+        for (n, f) in inward.iter_mut().zip(feet) {
+            let (x, y) = (spine.x - f.x, spine.y - f.y);
+            let l = det::hypot(x, y);
+            if l.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+                return Err(refused("a foot is the spine: no wedge"));
+            }
+            *n = Point2::new(x / l, y / l);
+        }
+        let [n0, n1] = inward;
+        Ok(core::f64::consts::PI - det::acos((n0.x * n1.x + n0.y * n1.y).clamp(-1.0, 1.0)))
+    };
     let s = ops.solver();
     let chamfer = match s.chamfer {
+        Some(c) if c.constant_setback().is_some() => {
+            // A station-wise equal-setback chamfer solves its rolling radius at the feet's
+            // own tangent-plane wedge, which on curved supports differs from the edge's
+            // reference wedge stored on `c`. Re-evaluate `c.size` at the circle's constant
+            // feet wedge and verify the solved offsets match it within tolerance.
+            let local = ChamferDefinition::new(c.size, feet_wedge()?)?.at_every_station()?;
+            if !local.holds(offsets) {
+                let own = local.offsets()?;
+                if own.iter().zip(offsets).any(|(a, b)| {
+                    !matches!(
+                        (a - b).abs().partial_cmp(&inputs.tol),
+                        Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
+                    )
+                }) {
+                    return Err(refused("the chamfer's sizes are not its solver's offsets"));
+                }
+                for (o, a) in inputs.offsets.iter_mut().zip(own) {
+                    *o = o.signum() * a;
+                }
+            }
+            local
+        }
         Some(c) if c.holds(offsets) => c,
         // (the class's offsets are measured on the offset faces, to the solver's tolerance,
         // not to rounding: sizes within the class's tolerance of them are the solver's, and
@@ -2115,22 +2151,7 @@ fn keep_circle_chord(
             }
             c
         }
-        None => {
-            // each face's unit normal at its foot towards the spine, in the half-plane
-            let mut inward = [Point2::new(0.0, 0.0); 2];
-            for (n, f) in inward.iter_mut().zip(feet) {
-                let (x, y) = (spine.x - f.x, spine.y - f.y);
-                let l = det::hypot(x, y);
-                if l.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
-                    return Err(refused("a foot is the spine: no wedge"));
-                }
-                *n = Point2::new(x / l, y / l);
-            }
-            let [n0, n1] = inward;
-            let wedge =
-                core::f64::consts::PI - det::acos((n0.x * n1.x + n0.y * n1.y).clamp(-1.0, 1.0));
-            ChamferDefinition::of_offsets(offsets, wedge)?
-        }
+        None => ChamferDefinition::of_offsets(offsets, feet_wedge()?)?,
     };
     let support = |rail: usize| -> Result<&Surface> {
         Ok(s.surface(rail)?

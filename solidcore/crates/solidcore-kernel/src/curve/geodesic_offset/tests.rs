@@ -1,6 +1,7 @@
 //! Geodesic offsets against closed forms: a line on a plane (a parallel line), a circle round a
 //! cylinder (the circles above and below it), the equator of a sphere (the latitudes `d / R`
-//! from it); the parameter box left; the inputs refused.
+//! from it); the parameter box left; the inputs refused. One geodesic from a point (a helix, a ruling
+//! stopped at the box) and one station's end with its carried tangent.
 
 use super::*;
 use crate::math::det;
@@ -421,4 +422,91 @@ fn an_offset_off_the_surface_and_bad_inputs_are_refused() {
         geodesic_offset(&k, &s, &dom, &line, &point, 1.0, Side::Left, 1e-6),
         Err(SolidError::InvalidInput { .. })
     ));
+}
+
+/// The wall of the cylinder of radius 5 about z (10 high) and its parameter box.
+fn wall(k: &mut Kernel) -> (Surface, Extent2d) {
+    let b = create_cylinder(k, Point3::ZERO, 5.0, 10.0).unwrap();
+    face_of(&b, |s, d| {
+        s.drop_point::<NoObject>(k, Vec3::new(5.0, 0.0, 5.0), d, &DropPointOptions::default())
+            .is_ok_and(|f| f.success && f.gap <= 1e-9)
+    })
+}
+
+/// On the cylinder of radius 5 the geodesic from (5, 0, 1) leaving at 30 degrees to the circle
+/// round it is the helix `(5 cos(s cos a / 5), 5 sin(s cos a / 5), 1 + s sin a)` on its arc
+/// length `s` (unrolled, a straight line), across the seam. Straight up it is the ruling, and it
+/// stops where it meets the wall's top (z = 10): 9 long, not the 20 asked.
+#[test]
+fn a_geodesic_from_a_point_is_the_helix_and_stops_at_the_box() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let a = std::f64::consts::FRAC_PI_6;
+    let (ca, sa) = (det::cos(a), det::sin(a));
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 1.0),
+        Vec3::new(0.0, ca, sa),
+        8.0,
+        1e-7,
+    )
+    .unwrap();
+    assert!(g.worst <= 1e-7, "{}", g.worst);
+    let ivl = g.curve.natural_interval();
+    assert!(
+        (ivl.min()).abs() <= 1e-12 && (ivl.max() - 8.0).abs() <= 1e-12,
+        "{ivl:?}"
+    );
+    for i in 0..=64 {
+        let at = 8.0 * f64::from(i) / 64.0;
+        let p = g.curve.evaluate_point(&k, at).unwrap();
+        let th = at * ca / 5.0;
+        let want = Vec3::new(5.0 * det::cos(th), 5.0 * det::sin(th), 1.0 + at * sa);
+        assert!(p.distance(want) <= 1e-6, "{at}: {p:?} vs {want:?}");
+    }
+    let up = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 1.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        20.0,
+        1e-7,
+    )
+    .unwrap();
+    let ivl = up.curve.natural_interval();
+    assert!((ivl.max() - 9.0).abs() <= 1e-6, "{ivl:?}");
+    let end = up.curve.evaluate_point(&k, ivl.max()).unwrap();
+    assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-6, "{end:?}");
+}
+
+/// The circle at z = 5 round the cylinder of radius 5: the geodesic 2 across it at its point
+/// at angle `th` ends at `(5 cos th, 5 sin th, 5 +- 2)` (a ruling), and the circle's tangent
+/// carried there is still `(-sin th, cos th, 0)`, the offset circle's own direction.
+#[test]
+fn a_geodesic_end_is_the_ruling_end_and_carries_the_tangent() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let round = Curve::from(
+        crate::primitive::api_curves::create_arc(Point3::new(0.0, 0.0, 5.0), 5.0, 0.0, 360.0)
+            .unwrap(),
+    );
+    let ivl = round.natural_interval();
+    let mut zs = Vec::new();
+    for side in [Side::Left, Side::Right] {
+        for f in [0.1, 0.25, 0.7] {
+            let t = ivl.evaluate(f);
+            let on = round.evaluate_point(&k, t).unwrap();
+            let th = det::atan2(on.y, on.x);
+            let (p, carried) = geodesic_end(&k, &s, &dom, &round, t, 2.0, side, 1e-7).unwrap();
+            assert!((det::hypot(p.x - on.x, p.y - on.y)) <= 1e-7, "{p:?}");
+            assert!(((p.z - 5.0).abs() - 2.0).abs() <= 1e-7, "{p:?}");
+            let want = Vec3::new(-det::sin(th), det::cos(th), 0.0);
+            assert!(carried.distance(want) <= 1e-7, "{carried:?} vs {want:?}");
+            zs.push(p.z);
+        }
+    }
+    assert!(zs.iter().any(|z| *z > 6.0) && zs.iter().any(|z| *z < 4.0));
 }
