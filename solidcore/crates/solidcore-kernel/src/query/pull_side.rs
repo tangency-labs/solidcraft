@@ -21,13 +21,14 @@
 //! Deviations: no upstream counterpart.
 
 use crate::error::ErrorClass;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_zone_tol_3d, xsect_tol_3d_from_zones, zone_tol3d, SmallTopoType};
 use crate::query::api_queries::{
-    closest_to_members, face_normal_at_uv, face_parameters_at_point, Probe,
+    brep_bounding_box, closest_to_members, face_normal_at_uv, face_parameters_at_point, Probe,
 };
 use crate::query::brep::{face_hits, Ray};
 use crate::query::face_normal_angle::normal_angle_interval;
-use crate::query::same_surface::Analytic;
+use crate::query::same_surface::{same_surface, Analytic};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::topology_traverser::face_edges;
 use crate::{Brep, BrepId, FaceId, Kernel, Point3, Result, SolidError, Vec3};
@@ -166,7 +167,8 @@ pub struct FaceFacts {
     /// cylinder or the plane it rounds into.
     pub tangent: Vec<Tangent>,
     /// For a plane, the index of the first face on the same plane (its own when none comes
-    /// before it), so faces on one plane, such as the pieces of a plane a cut split, share it.
+    /// before it), so faces on one plane, such as the pieces of a plane a cut split, share it;
+    /// `None` for any other surface, and when the kernel gives no box for the body.
     pub plane: Option<usize>,
     /// A cylinder tangent to two parallel planes on opposite sides of it: a full-round end,
     /// not a corner round between two faces at an angle.
@@ -361,14 +363,14 @@ fn tangent(a: &Analytic, b: &Analytic) -> bool {
     }
 }
 
-/// Whether planes (`n`, `p`) and (`m`, `q`) are one plane, either normal's sense: parallel, and
-/// apart by at most `tol` (mm). The separation is measured between the planes, so it doesn't
-/// grow with their distance from the origin.
-fn same_plane(n: Vec3, p: Point3, m: Vec3, q: Point3, tol: f64) -> bool {
-    let (Some(n), Some(m)) = (unit(n), unit(m)) else {
-        return false;
-    };
-    n.cross(m).length() < SQUARE && (q - p).dot(n).abs() <= tol
+/// Whether planes `a` and `b` are one plane within `tol` (mm) everywhere inside `region` (the
+/// body's box), either normal's sense: [`same_surface`]'s plane test, which measures every corner
+/// of the box against both planes and counts its rounding, so two planes a little tilted are two
+/// over a large body however close they are at one point, and the test doesn't grow with their
+/// distance from the origin. A plane [`same_surface`] refuses (a zero normal, a number not
+/// finite) is one plane with no other.
+fn same_plane(a: &Analytic, b: &Analytic, tol: f64, region: &Extent3d) -> bool {
+    matches!(same_surface(a, b, tol, region), Ok(true))
 }
 
 /// Whether surface `k` of `surfaces` is a full-round end: a cylinder tangent to two parallel
@@ -585,6 +587,8 @@ pub fn faces_on_side(
     // how far apart two faces may be and still lie on one plane: the record's tangency scale,
     // from the body's size rather than its place
     let plane_tol = 1e-7 * pull.size.max(1.0);
+    // the box the faces' planes are compared over; with none, no face shares a plane id
+    let region = answer(brep_bounding_box(k, b, false))?;
     let surfaces: Vec<Option<Analytic>> = faces.iter().map(|f| f.surface).collect();
     let mut out = Vec::new();
     for (i, face) in faces.iter().enumerate() {
@@ -616,9 +620,9 @@ pub fn faces_on_side(
                 });
             }
         }
-        let plane = match surface {
-            Some(&Analytic::Plane { normal, point }) => faces.iter().position(|g| {
-                matches!(g.surface, Some(Analytic::Plane { normal: m, point: q }) if same_plane(normal, point, m, q, plane_tol))
+        let plane = match (surface, region.as_ref()) {
+            (Some(a @ Analytic::Plane { .. }), Some(region)) => faces.iter().position(|g| {
+                matches!(&g.surface, Some(other @ Analytic::Plane { .. }) if same_plane(a, other, plane_tol, region))
             }),
             _ => None,
         };
@@ -768,45 +772,57 @@ mod tests {
         assert!(tangent(&torus, &side) && tangent(&side, &torus));
         assert!(tangent(&torus, &top) && tangent(&top, &torus));
         assert!(!tangent(&flat, &top));
-        let z = Vec3::new(0.0, 0.0, 1.0);
         let tol = 1e-6;
+        let around = |centre: [f64; 3], half: f64| {
+            let c = Vec3::new(centre[0], centre[1], centre[2]);
+            let h = Vec3::new(half, half, half);
+            Extent3d::from_points(c - h, c + h)
+        };
+        let small = around([0.0, 0.0, 6.0], 10.0);
         assert!(same_plane(
-            z,
-            Vec3::new(0.0, 0.0, 6.0),
-            z * -1.0,
-            Vec3::new(4.0, 2.0, 6.0),
-            tol
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, 6.0]),
+            &plane([0.0, 0.0, -1.0], [4.0, 2.0, 6.0]),
+            tol,
+            &small
         ));
         assert!(!same_plane(
-            z,
-            Vec3::new(0.0, 0.0, 6.0),
-            z,
-            Vec3::new(0.0, 0.0, 5.0),
-            tol
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, 6.0]),
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, 5.0]),
+            tol,
+            &small
         ));
         // the same two pairs far from the origin: one plane stays one, 1 mm apart stays two, and
         // 0.05 mm apart is two planes too
         let far = 1e8;
+        let distant = around([0.0, 0.0, far], 10.0);
         assert!(same_plane(
-            z,
-            Vec3::new(0.0, 0.0, far),
-            z,
-            Vec3::new(3.0, 1.0, far),
-            tol
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, far]),
+            &plane([0.0, 0.0, 1.0], [3.0, 1.0, far]),
+            tol,
+            &distant
         ));
         assert!(!same_plane(
-            z,
-            Vec3::new(0.0, 0.0, far),
-            z,
-            Vec3::new(0.0, 0.0, far + 1.0),
-            tol
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, far]),
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, far + 1.0]),
+            tol,
+            &distant
         ));
         assert!(!same_plane(
-            z,
-            Vec3::new(0.0, 0.0, 1e6),
-            z,
-            Vec3::new(0.0, 0.0, 1e6 + 0.05),
-            tol
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, 1e6]),
+            &plane([0.0, 0.0, 1.0], [0.0, 0.0, 1e6 + 0.05]),
+            tol,
+            &around([0.0, 0.0, 1e6], 10.0)
+        ));
+        // two planes through one point, 5e-7 rad apart: within 1e-4 mm of each other over a box
+        // 20 mm across, but 5e-4 mm apart at the corners of a box 2 m across, so two planes there
+        let tilted = plane([5e-7, 0.0, 1.0], [0.0, 0.0, 6.0]);
+        let level = plane([0.0, 0.0, 1.0], [0.0, 0.0, 6.0]);
+        assert!(same_plane(&level, &tilted, 1e-4, &small));
+        assert!(!same_plane(
+            &level,
+            &tilted,
+            1e-4,
+            &around([0.0, 0.0, 6.0], 1000.0)
         ));
     }
 

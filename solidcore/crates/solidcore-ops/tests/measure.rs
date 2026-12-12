@@ -2212,6 +2212,53 @@ fn pull_side_finds_each_face_s_facts_on_a_block() {
         faces.iter().all(|f| f.catch != Catch::Overhang),
         "{faces:?}"
     );
+    // A window whose floor lies just behind the plane (x = -0.005, nearer than the 0.014 mm the
+    // ray starts under the ceiling): the ray meets the floor, but behind the plane, so the
+    // window still opens onto it.
+    let behind = make_box([-0.005, -6000.0, -5.0], [7.005, 12000.0, 10.0]).unwrap();
+    let b = boolean(big(), behind, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = b.pull_side(&order, &surfaces, &wide).unwrap().faces;
+    assert!(
+        faces.iter().all(|f| f.catch != Catch::Overhang),
+        "{faces:?}"
+    );
+
+    // The grooved block a million millimetres from the origin, beside the plane: the two
+    // pieces of its top are still one plane, and no two other faces share one.
+    let off = 1e6;
+    let far_block = make_box([-20.0, off - 15.0, off - 10.0], [40.0, 30.0, 20.0]).unwrap();
+    let far_groove = make_box([3.0, off - 20.0, off + 5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(far_block, far_groove, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let tops: Vec<usize> = (0..surfaces.len())
+        .filter(|&i| {
+            matches!(surfaces.get(i), Some(Some(solidcore_ops::face_surface::Analytic::Plane { normal, point })) if normal[2] > 0.99 && (point[2] - (off + 10.0)).abs() < 1e-6)
+        })
+        .collect();
+    let ids: Vec<Option<usize>> = tops
+        .iter()
+        .map(|&i| faces.get(i).and_then(|f| f.plane))
+        .collect();
+    assert!(
+        tops.len() == 2 && ids.iter().all(|id| id.is_some() && *id == ids[0]),
+        "{tops:?} {ids:?}"
+    );
+    let mut planes: Vec<Option<usize>> = faces.iter().map(|f| f.plane).collect();
+    planes.sort_unstable();
+    planes.dedup();
+    // bottom, top, the groove's floor and two walls, two ends and two sides
+    assert!(
+        planes.len() == 9 && planes.iter().all(Option::is_some),
+        "{planes:?} {faces:?}"
+    );
 
     let b = block();
     let (record, order) = b.to_record().unwrap();
