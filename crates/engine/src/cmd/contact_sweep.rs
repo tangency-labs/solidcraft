@@ -75,8 +75,8 @@ struct CachedBody {
     /// shape), else the chord tolerance it was tessellated to.
     chord: f64,
     outlines: Outlines,
-    /// The axis it is a solid of revolution about, read when first asked for.
-    axis: Arc<OnceLock<Option<(Vec3, Vec3)>>>,
+    /// The axis it is a whole solid of revolution about, read when first asked for.
+    axis: Arc<OnceLock<Option<([f64; 3], [f64; 3])>>>,
 }
 
 /// Most faces read to find a body's axis of revolution.
@@ -87,20 +87,17 @@ impl CachedBody {
         self.outlines.get_or_init(|| outlines(&self.body))
     }
 
-    /// A point on the axis it is a solid of revolution about and the axis's direction, in its own
-    /// frame: every face is a plane square to that axis or a surface turned about it
-    /// ([`solidcraft_kernel::common_axis`]). `None` for any other body.
-    fn axis(&self) -> Option<(Vec3, Vec3)> {
+    /// A point on the axis it is a whole solid of revolution about and the axis's unit direction,
+    /// in its own frame ([`solidcraft_kernel::revolution_axis`]): turning it about that axis
+    /// leaves the space it fills as it was. `None` for any other body, a half cylinder or a cam
+    /// among them.
+    fn axis(&self) -> Option<([f64; 3], [f64; 3])> {
         *self.axis.get_or_init(|| {
             let faces = self.body.face_count();
             if faces == 0 || faces > MAX_AXIS_FACES {
                 return None;
             }
-            let all: Vec<(&solidcraft_kernel::Body, usize)> = (0..faces).map(|f| (&self.body, f)).collect();
-            match solidcraft_kernel::common_axis(&all).ok()? {
-                solidcraft_kernel::CommonAxis::About { origin, axis, .. } => Some((Vec3::from(origin), Vec3::from(axis).normalized()?)),
-                _ => None,
-            }
+            solidcraft_kernel::revolution_axis(&self.body).ok().flatten()
         })
     }
 }
@@ -931,13 +928,7 @@ impl ContactGeometry {
             Some(mat_mul(&mat_inverse(&theirs)?, &mine))
         };
         let (Some(x), Some(y)) = (seen(from), seen(to)) else { return false };
-        let reach = body.size.max(1.0);
-        let across = if dir.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-        let Some(side) = dir.cross(across).normalized() else { return false };
-        let (p, q, off) = (on, on + dir * reach, on + side * reach);
-        let still = |v: Vec3| apply_point(&x, v).dist(apply_point(&y, v)) <= tol;
-        let (px, qx, ox, oy) = (apply_point(&x, p), apply_point(&x, q), apply_point(&x, off), apply_point(&y, off));
-        still(p) && still(q) && (ox.dist(px) - oy.dist(px)).abs() <= tol && (ox.dist(qx) - oy.dist(qx)).abs() <= tol
+        cad_geom::affine::turned_about_axis(&x, &y, on, dir, body.size.max(1.0), tol)
     }
 
     /// The set members pair `i` is between.

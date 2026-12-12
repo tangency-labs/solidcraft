@@ -355,6 +355,37 @@ fn a_hub_turning_in_its_bore_is_not_measured() {
     assert_eq!(r["turning_in_place"], json!([]), "{r}");
 }
 
+/// A half hub (the half y >= 0 of a 40 mm cylinder, 30 tall) in the 40 mm bore of a 120 x 120 x
+/// 20 plate, turning about the bore's axis, with a 10 x 20 x 10 stop joined on the plate over the
+/// bore's other half (x -5..5, y -30..-10). Turning about its own axis still moves what it fills:
+/// the pair is measured, not named in `turning_in_place`, and the hub's flat meets the stop's
+/// inner corner after atan(10 / 5) - 90° = 63.4° either way round. Left out, it would turn
+/// through the stop.
+#[test]
+fn a_half_hub_turning_in_its_bore_is_still_measured() {
+    let mut s = Session::default();
+    block(&mut s, "Base", [-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]);
+    run(&mut s, "solid.hole", json!({"faces": [[0, 0, 20]], "position": [0, 0, 20], "diameter": 40, "extent": "all"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [-5, -30, 20], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Hub", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 30}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 25, "height": 32, "corner": [-25, -25, -1], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Base"), "b": at("Hub"), "flip": true, "name": "Turn"}));
+
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Turn", "from": 0, "to": 360}));
+    let pair = |v: &Value| v.as_array().is_some_and(|p| p.contains(&json!("Hub:1")) && p.contains(&json!("Base:1")));
+    let touching = r["touching_at_start"].as_array().cloned().unwrap_or_default();
+    assert!(touching.len() == 1 && pair(&touching[0]), "{r}");
+    assert_eq!(r["turning_in_place"], json!([]), "{r}");
+    assert!(by_parts(&r["stopped_by"], "Hub:1", "Base:1"), "{r}");
+    assert!((60.0..68.0).contains(&num(&r["stopped_at"])), "{r}");
+}
+
 /// A point turned about `c` by `a` radians in the XY plane.
 fn turn(p: Vec3, c: Vec3, a: f64) -> Vec3 {
     let (sin, cos) = a.det_sin_cos();
