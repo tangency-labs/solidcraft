@@ -1804,6 +1804,59 @@ mod tests {
         box_unchanged(&cold);
     }
 
+    /// Surface Fillet and Chamfer with the second surface in a part moved 7 mm along x, drawn at
+    /// x = -7 so that it is shown at x = 0, standing across the root's sheet A (x, y -10…10).
+    /// Each is built where they are shown, as in one component: two flats of 10 × 20 cut back by
+    /// 2 (8 × 20 each) and a quarter cylinder of radius 2 along 20 (fillet), or a bevel 2 √2
+    /// wide (chamfer), at x 0…10, z 0…10. Then the box of
+    /// `surface_fillet_rounds_a_sheet_standing_on_a_solid_face` in a part moved the same way,
+    /// drawn at x -17…3 so that it is shown at x -10…10 under the root's standing sheet: the
+    /// same 80 + 10 π.
+    #[test]
+    fn surface_fillet_and_chamfer_meet_a_surface_in_a_placed_component_where_it_is_shown() {
+        let flats = 2.0 * 8.0 * 20.0;
+        for (cmd, size, want) in [
+            ("surface.fillet", json!({"radius": 2}), flats + std::f64::consts::FRAC_PI_2 * 2.0 * 20.0),
+            ("surface.chamfer", json!({"distance": 2}), flats + 2.0 * 2.0_f64.sqrt() * 20.0),
+        ] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+            run(&mut s, "component.create", json!({"name": "BPart", "grounded": false}));
+            run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": -7, "name": "B plane"}));
+            sheet(&mut s, "B plane", "B", [-10.0, -10.0], [10.0, 10.0]);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "BPart:1", "space": "world", "translate": [7, 0, 0]}));
+            let mut p = json!({"a": {"body": "A", "point": [5, 3, 0]}, "b": {"body": "B", "point": [0, 3, 5]}});
+            if let (Some(m), Some(e)) = (p.as_object_mut(), size.as_object()) {
+                m.extend(e.clone());
+            }
+            run(&mut s, cmd, p);
+            let check = |s: &Session| {
+                let got = area(s, "A");
+                assert!((got - want).abs() < 0.01 * want, "{cmd}: {got} vs {want}");
+                let bb = bbox(s, "A");
+                assert!(
+                    bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6,
+                    "{cmd}: {bb:?}"
+                );
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        }
+        let mut s = Session::default();
+        sheet(&mut s, "YZ", "S", [0.0, -5.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "BoxPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-17, 0, -10], "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "BoxPart:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.fillet", json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 5, 0]}, "radius": 2}));
+        let want = 80.0 + std::f64::consts::FRAC_PI_2 * 2.0 * 10.0;
+        assert!((area(&s, "S") - want).abs() < 1e-3, "{} vs {want}", area(&s, "S"));
+        let bb = bbox(&s, "S");
+        assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 2.0).abs() < 1e-6 && bb.min.z.abs() < 1e-6 && (bb.max.z - 10.0).abs() < 1e-6, "{bb:?}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
     /// A sheet crossing the box's top face at 45 degrees: the box x -10..10, y -5..5, z -10..0;
     /// the sheet in the plane x = -z (an XZ sketch line, whose v runs along -z, extruded 10 across
     /// y), rising to z = 5 on the -x side: 5 sqrt 2 of it above the face. On the +x side of the
@@ -4743,6 +4796,62 @@ mod tests {
         let l = &st.body("Floor").unwrap().body;
         assert_eq!((l.face_count(), l.edge_count()), (2, 7));
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "{}", area(&s, "Floor"));
+    }
+
+    /// The L of `mutual_trim_stitches_crossing_sheets_into_an_l`, with the wall in a part moved
+    /// 7 mm along x: the wall is drawn at x = -7 so that it is shown at x = 0, across the root's
+    /// floor. The two are cut where they are shown: stitched, the L of 200 at x 0…10, z 0…10, as
+    /// in one component (read where the wall is drawn, 270). Without stitching, each keeps its
+    /// half (100 each), and the wall's half stays in its part, shown at x = 0 below the floor.
+    #[test]
+    fn mutual_trim_cuts_a_sheet_in_a_placed_component_where_it_is_shown() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.create", json!({"name": "WallPart", "grounded": false}));
+        run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": -7, "name": "Wall plane"}));
+        sheet(&mut s, "Wall plane", "Wall", [0.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "WallPart:1", "space": "world", "translate": [7, 0, 0]}));
+        run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 5, 5], "stitch": true}));
+        let check = |s: &Session| {
+            let st = s.world_state().unwrap();
+            assert!(st.body("Wall").is_none(), "sewn into the floor");
+            let l = &st.body("Floor").unwrap().body;
+            assert_eq!((l.face_count(), l.edge_count()), (2, 7), "one connected sheet");
+            assert!((area(s, "Floor") - 200.0).abs() < 1e-9, "{}", area(s, "Floor"));
+            let bb = bbox(s, "Floor");
+            assert!(bb.min.x.abs() < 1e-9 && bb.min.z.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9 && (bb.max.z - 10.0).abs() < 1e-9, "{bb:?}");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [-5, 5, 0], "with": "Wall", "keep_with": [0, 5, -5]}));
+        let check = |s: &Session| {
+            assert!((area(s, "Floor") - 100.0).abs() < 1e-9 && (area(s, "Wall") - 100.0).abs() < 1e-9, "{} {}", area(s, "Floor"), area(s, "Wall"));
+            let (floor, wall) = (bbox(s, "Floor"), bbox(s, "Wall"));
+            assert!((floor.min.x + 10.0).abs() < 1e-9 && floor.max.x.abs() < 1e-9, "{floor:?}");
+            assert!(wall.min.x.abs() < 1e-9 && wall.max.x.abs() < 1e-9 && (wall.min.z + 10.0).abs() < 1e-9 && wall.max.z.abs() < 1e-9, "{wall:?}");
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
+
+    /// `mutual-trim-moved-part-0.62.0.sc`: the stitched trim of
+    /// `mutual_trim_cuts_a_sheet_in_a_placed_component_where_it_is_shown`, saved by SolidCraft
+    /// 0.62.0, which cut the wall where it is modelled: 270. It opens showing what it saved, and
+    /// the rebuild beside the window, which cuts the wall where it is shown, says that the floor
+    /// came out differently; Undo shows the rebuilt L of 200.
+    #[test]
+    fn a_mutual_trim_saved_by_0_62_with_a_sheet_in_a_placed_component_rebuilds_once() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mutual-trim-moved-part-0.62.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((area(&s, "Floor") - 270.0).abs() < 1e-6, "shown as saved: {}", area(&s, "Floor"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Floor came out differently"), "{said}");
+        assert!((area(&s, "Floor") - 270.0).abs() < 1e-6, "kept as saved: {}", area(&s, "Floor"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "the rebuilt L: {}", area(&s, "Floor"));
     }
 
     /// The slot |x| ≤ 3, round ends at z = 12 and 28 (overall 9…31), drawn on XZ and swept along
