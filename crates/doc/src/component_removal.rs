@@ -13,7 +13,8 @@ pub struct RemovedTree {
     pub components: Vec<u64>,
     /// The features that were inside them, in timeline order.
     pub features: Vec<u64>,
-    /// Every deleted feature: `features`, then features elsewhere built on their sketches.
+    /// Every deleted feature: `features` and the Patterns of components left with nothing to
+    /// place, then features elsewhere built on their sketches.
     pub deleted: Vec<u64>,
     /// The removed occurrences: placements of the components and placements inside them.
     pub occurrences: Vec<u64>,
@@ -150,7 +151,13 @@ impl Document {
         let features: Vec<u64> = self.features.iter().filter(|f| inside.contains(&f.component)).map(|f| f.id).collect();
         let feature_bodies: Vec<(u64, Vec<String>)> =
             self.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
-        let deleted = if features.is_empty() { Vec::new() } else { self.delete_features(&features)? };
+        // A Pattern of components outside the tree that places only removed components has nothing
+        // left to place: it goes with them rather than stay in the timeline placing nothing.
+        let emptied_patterns = self.features.iter().filter(|f| !inside.contains(&f.component)).filter(|f| {
+            matches!(&f.kind, FeatureKind::Pattern { components, .. } if !components.is_empty() && components.iter().all(|c| removed_components.contains(c)))
+        });
+        let doomed: Vec<u64> = features.iter().copied().chain(emptied_patterns.map(|f| f.id)).collect();
+        let deleted = if doomed.is_empty() { Vec::new() } else { self.delete_features(&doomed)? };
 
         let occurrences: BTreeSet<u64> =
             self.occurrences.iter().filter(|o| removed_components.contains(&o.component) || inside.contains(&o.parent)).map(|o| o.id).collect();
@@ -166,6 +173,15 @@ impl Document {
             })
             .collect();
         let joints = self.remove_occurrences(&occurrences);
+        // One that places other components too keeps placing those.
+        for f in &mut self.features {
+            if let FeatureKind::Pattern { components, occurrences: copies, .. } = &mut f.kind
+                && components.iter().any(|c| removed_components.contains(c))
+            {
+                components.retain(|c| !removed_components.contains(c));
+                copies.retain(|o| !occurrences.contains(o));
+            }
+        }
 
         let mut bodies: BTreeSet<String> = self.body_components.iter().filter(|(_, c)| inside.contains(*c)).map(|(name, _)| name.clone()).collect();
         self.body_components.retain(|_, c| !inside.contains(c));

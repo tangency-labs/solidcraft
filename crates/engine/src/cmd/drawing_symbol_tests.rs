@@ -303,6 +303,33 @@ fn a_placement_goes_with_its_view_as_a_note_does() {
     assert!(s.drawing("test").unwrap().placed_symbols.is_empty());
 }
 
+/// A placement on a view turns with it, as a note on the view does: its place is a paper offset from
+/// the view's centre, so a turn of 90 degrees takes one at (-30, 20) to (-20, -30), and one on an edge
+/// at (60, 40) to (-40, 60), and turning back takes them home. Left unturned, the one on the edge
+/// stood where it was on the sheet while the edge it points at turned away. Its own angle stays.
+#[test]
+fn a_placement_turns_with_its_view_as_a_note_does() {
+    let (mut s, view, part, mark) = viewed();
+    let v = ids::encode(view);
+    let on_view = place_one(&mut s, json!({"symbol": mark, "anchor": {"view": v}, "at": [-30, 20], "angle": 15}))["placement"].clone();
+    let edge = json!({"edge": {"view": v, "edge": {"point": [40, 0, 0], "path": [part]}}});
+    let on_edge = place_one(&mut s, json!({"symbol": mark, "anchor": edge, "at": [60, 40]}))["placement"].clone();
+    let on_sheet = place_one(&mut s, json!({"symbol": mark, "anchor": {"sheet": "Sheet 1"}, "at": [40, 25]}))["placement"].clone();
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        let placed = |id: &Value| d.placed_symbols.by_id(ids::decode(id.as_str().unwrap()).unwrap()).map(|p| (p.at, p.angle)).unwrap();
+        [placed(&on_view), placed(&on_edge), placed(&on_sheet)]
+    };
+    let angle = 15f64.to_radians();
+    for (rotation, want) in [
+        (90, [([-20.0, -30.0], angle), ([-40.0, 60.0], 0.0), ([40.0, 25.0], 0.0)]),
+        (0, [([-30.0, 20.0], angle), ([60.0, 40.0], 0.0), ([40.0, 25.0], 0.0)]),
+    ] {
+        run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"rotation": rotation}}));
+        assert_eq!(places(&s), want, "{rotation}");
+    }
+}
+
 fn inspect_placed(s: &mut Session, placement: &Value) -> Value {
     let reply = s.execute(PLACED_INSPECT, &json!({"placement": placement})).unwrap_or_else(|e| panic!("{PLACED_INSPECT}: {e}"));
     let schema = output_schema_for::<PlacedInspectResult>();
