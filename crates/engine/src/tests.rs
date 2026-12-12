@@ -1592,6 +1592,26 @@ fn revolve_and_primitives() {
     assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), PI * 125.0 * 5.0 / 2.0) < 5e-4);
 }
 
+/// #31117: a ball cut from a box where it touches the box's +X face at one point. The ball's
+/// face is the whole sphere, bounded by its seam, which points along +X and so meets the face
+/// there: the touch splits the seam in two. Each body is valid (every face meshes), whichever
+/// face the ball touches or none, and holds the box less the whole ball.
+#[test]
+fn a_ball_cut_where_its_seam_touches_a_face_leaves_a_valid_body() {
+    let want = 52.5 * 55.0 * 32.5 - 4.0 / 3.0 * PI * 2.5 * 2.5 * 2.5;
+    for centre in [[50.0, 10.0, 17.5], [50.0, 10.0, 5.0], [50.0, 2.5, 17.5], [2.5, 10.0, 17.5], [30.0, 2.5, 17.5], [30.0, 10.0, 17.5]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 52.5, "width": 55.0, "height": 32.5}));
+        run(&mut s, "solid.sphere", json!({"center": centre, "radius": 2.5, "operation": "cut"}));
+        let st = s.model.state();
+        let body = &st.body("Body1").unwrap().body;
+        assert!(body.validity().is_empty(), "{centre:?}: {:?}", body.validity());
+        assert_eq!(body.face_count(), 7, "{centre:?}");
+        drop(st);
+        assert!(rel(volume(&mut s), want) < 1e-9, "{centre:?}");
+    }
+}
+
 /// #726: a revolve swept each profile edge into two or three patches and left the planar ones
 /// apart, so a pick on such a face took part of it, and a sketch or an extrude there was refused
 /// ("the selected planar face no longer exists") until a later feature merged them.
