@@ -27,7 +27,7 @@ use crate::query::api_queries::{
     brep_bounding_box, closest_to_members, face_normal_at_uv, face_parameters_at_point, Probe,
 };
 use crate::query::brep::{face_hits, Ray};
-use crate::query::face_normal_angle::normal_angle_interval;
+use crate::query::face_normal_angle::normal_angle_interval_on_arc;
 use crate::query::same_surface::{same_surface, Analytic};
 use crate::topology::face::p2::outer_faceuse;
 use crate::topology::topology_traverser::face_edges;
@@ -158,7 +158,7 @@ pub struct FaceFacts {
     /// Its kind of surface.
     pub shape: Shape,
     /// The proved range `[lo, hi]` (radians, within `0..=pi`) of the angle between its outward
-    /// normals and the pull ([`normal_angle_interval`]); `None` where none is proved.
+    /// normals and the pull ([`normal_angle_interval_on_arc`]); `None` where none is proved.
     pub normals: Option<[f64; 2]>,
     /// What keeps it from pulling free along the pull, for a plane square to the pull or a
     /// cylinder across it ([`Catch`]).
@@ -610,7 +610,7 @@ fn interval(k: &Kernel, b: &mut Brep, f: FaceId, p: Vec3) -> Result<Option<[f64;
     let Some(fu) = answer(outer_faceuse(b, f))?.flatten() else {
         return Ok(None);
     };
-    normal_angle_interval(k, b, f, fu, p)
+    normal_angle_interval_on_arc(k, b, f, fu, p)
 }
 
 /// Whether faces `f` and `g` of `b` share an edge.
@@ -713,7 +713,7 @@ fn across_the_pull(
 ///
 /// [`SolidError::InvalidInput`] for a pull with no direction, a number that is not finite, or
 /// a negative size or distance from the plane; a cancelled call, and those of the kernel's
-/// proved normal-angle interval ([`normal_angle_interval`]), of the body's box
+/// proved normal-angle interval ([`normal_angle_interval_on_arc`]), of the body's box
 /// ([`brep_bounding_box`]) and of the faces' edges, other than where the kernel finds no
 /// answer about the geometry (then the fact reads as none: for the box, no face has a plane
 /// id).

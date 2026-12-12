@@ -110,6 +110,57 @@ pub fn normal_angle_interval(
     Ok(native_failure(interval(k, b, f, fu, direction))?.flatten())
 }
 
+/// [`normal_angle_interval`] narrowed, for a cylinder face less than a whole turn, by the arc of
+/// its own normals ([`cylinder_arc_interval`], exact but for rounding, where the closed forms
+/// reach some 0.0175° past a quarter round's): for a caller that needs the tighter bound (the
+/// pull-side query, `query::pull_side`). [`normal_angle_interval`] itself is left as it was, so
+/// what other features read from it (an overhang report, a weld's footprint) does not change.
+///
+/// # Errors
+///
+/// Those of [`normal_angle_interval`].
+pub fn normal_angle_interval_on_arc(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let base = normal_angle_interval(k, b, f, fu, direction)?;
+    let arc = native_failure(arc_interval(k, b, f, fu, direction))?.flatten();
+    Ok(intersect_intervals(base, arc))
+}
+
+/// [`cylinder_arc_interval`] of face `f` (its use `fu`) from `direction`, where `f` is on a
+/// cylinder whose net isn't fitted; `None` for any other face, a direction with no length or a
+/// use that isn't the face's.
+fn arc_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    direction: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let len = direction.length();
+    if !(len.is_finite() && above(len, 0.0)) {
+        return Ok(None);
+    }
+    let d = direction / len;
+    let use_ = b.faceuse(fu)?;
+    if use_.face != Some(f) || use_.orientation == OrientType::Unknown {
+        return Ok(None);
+    }
+    let Some(surface) = fp2::surface(b, f)? else {
+        return Ok(None);
+    };
+    match surface.kind() {
+        SurfaceKind::Cone(c) if c.semi_angle_deg() == 0.0 && !surface.net_is_fitted() => {
+            cylinder_arc_interval(k, b, f, fu, surface, d)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// [`normal_angle_interval`], a construction's refusal as an error.
 fn interval(
     k: &Kernel,
@@ -158,16 +209,7 @@ fn interval(
             } else {
                 circle.and_then(|normals| normals.axis_interval(d))
             };
-            // a cylinder less than a whole turn: the arc of its normals, exact but for rounding
-            let arc = if c.semi_angle_deg() == 0.0 && !surface.net_is_fitted() {
-                native_failure(cylinder_arc_interval(k, b, f, fu, surface, d))?.flatten()
-            } else {
-                None
-            };
-            Ok(intersect_intervals(
-                intersect_intervals(oriented, other),
-                arc,
-            ))
+            Ok(intersect_intervals(oriented, other))
         }
         _ => closed_form_interval(k, b, f, fu, surface, d, None),
     }
@@ -874,6 +916,61 @@ mod tests {
         }
     }
 
+    /// Each sense's [`normal_angle_interval_on_arc`] of a sheet of `surface` from `d`, sorted by
+    /// its least angle: checked to hold the normals at a grid of points and to come within
+    /// `slack` of the grid's range, as [`sheet_intervals`] checks [`normal_angle_interval`]'s, and
+    /// never wider than [`normal_angle_interval`] for the same use.
+    fn arc_sheet_intervals(k: &mut Kernel, surface: Surface, d: Vec3, slack: f64) -> [[f64; 2]; 2] {
+        let (b, f) = sheet_on(k, surface, 1e-6).unwrap();
+        let (one, other) = fp2::faceuses(&b, f).unwrap();
+        let bx = fp2::surface(&b, f)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(k)
+            .unwrap();
+        let mut got = Vec::new();
+        for fu in [one.unwrap(), other.unwrap()] {
+            let sense = b.faceuse(fu).unwrap().orientation;
+            let [lo, hi] = normal_angle_interval_on_arc(k, &b, f, fu, d)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{sense:?}: no interval"));
+            if let Some([wlo, whi]) = normal_angle_interval(k, &b, f, fu, d).unwrap() {
+                assert!(
+                    lo >= wlo - 1e-12 && hi <= whi + 1e-12,
+                    "{sense:?}: [{lo}, {hi}] wider than [{wlo}, {whi}]"
+                );
+            }
+            let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..=10 {
+                for j in 0..=10 {
+                    let (s, t) = (f64::from(i) / 10.0, f64::from(j) / 10.0);
+                    let uv = Point2::new(
+                        bx.min().x + s * (bx.max().x - bx.min().x),
+                        bx.min().y + t * (bx.max().y - bx.min().y),
+                    );
+                    let Some(n) = outward_at(k, &b, f, uv, fu).unwrap() else {
+                        continue;
+                    };
+                    let a = angle(n.value, d);
+                    let off = 2.0 * n.bound + 1e-12;
+                    assert!(
+                        (lo - off..=hi + off).contains(&a),
+                        "{sense:?} at {uv:?}: {a} outside [{lo}, {hi}]"
+                    );
+                    least = least.min(a);
+                    most = most.max(a);
+                }
+            }
+            assert!(
+                lo >= least - slack && hi <= most + slack,
+                "{sense:?}: [{lo}, {hi}] against the grid's [{least}, {most}]"
+            );
+            got.push([lo, hi]);
+        }
+        got.sort_by(|x, y| x[0].total_cmp(&y[0]));
+        [got[0], got[1]]
+    }
+
     /// A cylinder face less than a whole turn bounds its normals by their own arc, to rounding
     /// (the net's pieces reached about 0.0175° past a quarter round's, more than a draft's
     /// undercut slack): about the axis `Z`, over the angles `[a0, a1]`, from `d` with
@@ -881,6 +978,7 @@ mod tests {
     /// arc, the other's `pi` less those, swapped parameters or not.
     #[test]
     fn a_partial_cylinder_bounds_its_normals_by_their_own_arc() {
+        let sheet_intervals = arc_sheet_intervals;
         let mut k = Kernel::default();
         let deg = PI / 180.0;
         let acos = |c: f64| det::acos(c);
@@ -956,7 +1054,9 @@ mod tests {
                 let (b, f) = sheet_on(&mut k, Surface::from(cylinder), 1e-6).unwrap();
                 let (one, other) = fp2::faceuses(&b, f).unwrap();
                 for fu in [one.unwrap(), other.unwrap()] {
-                    if let Some([lo, hi]) = normal_angle_interval(&k, &b, f, fu, Vec3::X).unwrap() {
+                    if let Some([lo, hi]) =
+                        normal_angle_interval_on_arc(&k, &b, f, fu, Vec3::X).unwrap()
+                    {
                         assert!(
                             lo <= 1e-9 && hi >= PI - 1e-9,
                             "{origin:?} {swap}: [{lo}, {hi}] leaves normals out"
