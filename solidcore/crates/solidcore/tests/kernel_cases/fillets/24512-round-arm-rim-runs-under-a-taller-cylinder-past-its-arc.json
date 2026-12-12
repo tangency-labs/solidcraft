@@ -321,7 +321,7 @@
       "rel": 1e-07
     },
     "volume_mm3": 31643.933993389,
-    "what": "Obstacle 1 of #24512, reduced: a cylinder R42 (z 0 to 5) with an arm 2 tall (to x = 60, side walls y = +-39) whose side walls join the cylinder on concave arcs R10, tangent to the cylinder at T and to the wall at J. The r 1 round on the arm's +y top edge chain (the arc T-J and the line y = 39) runs on under the cylinder for 21.97 degrees about the arc's centre, more than the arc's 19.56 degrees, so its contact line comes out from under the cylinder 0.48 mm along the straight edge. The right result keeps r 1 and trims the round along its crease with the cylinder's wall carried on downwards (generic-blend.md 3.4 and 5); today it is refused as running into the material, 'the largest radius that fits is 0.76697'."
+    "what": "Obstacle 1 of #24512, reduced: a cylinder R42 (z 0 to 5) with an arm 2 tall (to x = 60, side walls y = +-39) whose side walls join the cylinder on concave arcs R10, tangent to the cylinder at T and to the wall at J. The r 1 round on the arm's +y top edge chain (the arc T-J and the line y = 39) runs on under the cylinder for 21.97 degrees about the arc's centre, more than the arc's 19.56 degrees, so its contact line comes out from under the cylinder 0.48 mm along the straight edge. The right result keeps r 1 and trims the round along its crease with the cylinder's wall carried on downwards (generic-blend.md 3.4 and 5). It was refused as running into the material, 'the largest radius that fits is 0.76697' (solidcraft#29160)."
   },
   "expressible": true,
   "operation_expressible": true,
@@ -336,6 +336,6 @@
     "tangency-labs/solidcraft#24512"
   ],
   "ungraded": [],
-  "what": "Obstacle 1 of #24512, reduced: a cylinder R42 (z 0 to 5) with an arm 2 tall (to x = 60, side walls y = +-39) whose side walls join the cylinder on concave arcs R10, tangent to the cylinder at T and to the wall at J. The r 1 round on the arm's +y top edge chain (the arc T-J and the line y = 39) runs on under the cylinder for 21.97 degrees about the arc's centre, more than the arc's 19.56 degrees, so its contact line comes out from under the cylinder 0.48 mm along the straight edge. The right result keeps r 1 and trims the round along its crease with the cylinder's wall carried on downwards (generic-blend.md 3.4 and 5); today it is refused as running into the material, 'the largest radius that fits is 0.76697'.",
+  "what": "Obstacle 1 of #24512, reduced: a cylinder R42 (z 0 to 5) with an arm 2 tall (to x = 60, side walls y = +-39) whose side walls join the cylinder on concave arcs R10, tangent to the cylinder at T and to the wall at J. The r 1 round on the arm's +y top edge chain (the arc T-J and the line y = 39) runs on under the cylinder for 21.97 degrees about the arc's centre, more than the arc's 19.56 degrees, so its contact line comes out from under the cylinder 0.48 mm along the straight edge. The right result keeps r 1 and trims the round along its crease with the cylinder's wall carried on downwards (generic-blend.md 3.4 and 5). It was refused as running into the material, 'the largest radius that fits is 0.76697' (solidcraft#29160).",
   "why_not": []
 }
