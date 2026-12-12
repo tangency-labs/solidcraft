@@ -69,9 +69,14 @@ pub fn enter(app: &mut crate::SolveApp, workspace: &str) -> Result<(), String> {
     if workspace.starts_with("plugin:") {
         return crate::plugin_workspaces::enter(app, workspace);
     }
+    if workspace == "fieldcraft" {
+        return crate::embed_workspace::enter(app);
+    }
     if !matches!(workspace, "design" | "render" | "drawing") {
         return Err(tr!(app, "ui.plugin_workspace.unknown").to_owned());
     }
+    // FieldCraft keeps running, out of sight, until it is closed: coming back is instant.
+    crate::embed_workspace::hide(app);
     // Leaving is best effort: a plugin workspace that cannot restore its layout must never trap
     // the user away from the built-in workspaces.
     if let Some(reason) = crate::plugin_workspaces::leave_best_effort(app) {
