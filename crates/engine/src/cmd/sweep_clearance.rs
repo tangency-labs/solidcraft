@@ -271,7 +271,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     if positions.len() > MAX_STEPS {
         return Err(bad(CMD, format!("at most {MAX_STEPS} positions: raise `step` or bring `from` and `to` closer")));
     }
-    let cache: Arc<Mutex<PairCache>> = Arc::default();
+    // The sweep's own pair cache, which keeps the bodies' triangle sets too until the sweep ends.
+    let cache: Arc<Mutex<PairCache>> = Arc::new(Mutex::new(PairCache::keeping_sets()));
     let cancelled = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
 
     let occurrence = super::joints::occurrence_id(s, p.get("occurrence"), CMD)?;

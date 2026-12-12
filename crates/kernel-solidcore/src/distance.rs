@@ -12,7 +12,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
@@ -36,7 +36,8 @@ pub struct DistanceShape<'a> {
     /// Optional column-major rigid transform mapping `mesh` into `body`'s world frame (`None`:
     /// identity), so placed occurrences share one definition mesh without cloning it.
     mesh_transform: Option<[[f64; 4]; 4]>,
-    set: TriangleSet,
+    /// Read only once built, so shapes of one mesh where it stands may share it.
+    set: Arc<TriangleSet>,
     chord: f64,
     faces: OnceLock<Vec<OnceLock<Option<ExactSurface>>>>,
     edges: OnceLock<Vec<OnceLock<Option<(ExactCurve, [f64; 2])>>>>,
@@ -71,6 +72,18 @@ impl<'a> DistanceShape<'a> {
         mesh: &'a Mesh,
         mesh_transform: Option<[[f64; 4]; 4]>,
         set: TriangleSet,
+        chord: f64,
+    ) -> DistanceShape<'a> {
+        Self::with_shared_triangle_set(body, mesh, mesh_transform, Arc::new(set), chord)
+    }
+
+    /// [`DistanceShape::with_triangle_set`] with a set another shape may hold too: one built
+    /// before from the same mesh and placement, so it is not built again.
+    pub fn with_shared_triangle_set(
+        body: &'a Body,
+        mesh: &'a Mesh,
+        mesh_transform: Option<[[f64; 4]; 4]>,
+        set: Arc<TriangleSet>,
         chord: f64,
     ) -> DistanceShape<'a> {
         let chord = if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
