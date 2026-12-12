@@ -1,0 +1,1 @@
+blend: a round along a tangent chain across a corner cylinder that a face cuts at a shallow angle builds, where it failed at its corner or was refused as too large (#29741)
