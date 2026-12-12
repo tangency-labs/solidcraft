@@ -49,13 +49,15 @@ pub(super) struct Draft {
 }
 
 /// The wrap width typed in the Wrap width field: None when it is empty (lines as long as the text),
-/// else a number of millimetres, with or without its unit, in [`WRAP_MM`]; Err for anything else.
+/// else a number of millimetres, with or without its unit, in [`WRAP_MM`]; Err for anything else,
+/// the unit alone (`mm`) or twice (`10mmmm`) among it: only an empty field takes the width away.
 fn wrap_mm(typed: &str) -> Result<Option<f64>, ()> {
-    let typed = typed.trim().trim_end_matches("mm").trim();
+    let typed = typed.trim();
     if typed.is_empty() {
         return Ok(None);
     }
-    typed.parse::<f64>().ok().filter(|width| WRAP_MM.contains(width)).map(Some).ok_or(())
+    let number = typed.strip_suffix("mm").unwrap_or(typed).trim();
+    number.parse::<f64>().ok().filter(|width| WRAP_MM.contains(width)).map(Some).ok_or(())
 }
 
 /// How finely a preview's letters are flattened, on paper.
@@ -194,5 +196,25 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: crate::d
             }
             Err(error) => app.set_status(error, true),
         }
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_mm;
+
+    #[test]
+    fn a_wrap_width_is_a_number_with_or_without_its_unit_and_only_an_empty_field_clears_it() {
+        assert_eq!(wrap_mm(""), Ok(None));
+        assert_eq!(wrap_mm("   "), Ok(None));
+        assert_eq!(wrap_mm("90"), Ok(Some(90.0)));
+        assert_eq!(wrap_mm(" 90 mm "), Ok(Some(90.0)));
+        assert_eq!(wrap_mm("90mm"), Ok(Some(90.0)));
+        // The unit alone, or twice, is a mistake, not a request to take the width away.
+        assert_eq!(wrap_mm("mm"), Err(()));
+        assert_eq!(wrap_mm(" mm "), Err(()));
+        assert_eq!(wrap_mm("10mmmm"), Err(()));
+        assert_eq!(wrap_mm("ten"), Err(()));
+        assert_eq!(wrap_mm("0"), Err(()));
     }
 }

@@ -2,7 +2,7 @@
   "en": {
     "ui.drawing_note.wrap": "Wrap width",
     "ui.drawing_note.wrap_none": "None",
-    "ui.drawing_note.wrap_range": "A wrap width is a number of millimetres from 1 to 5000, or empty for no wrapping."
+    "ui.drawing_note.wrap_range": "A wrap width is a number of millimeters from 1 to 5000, or empty for no wrapping."
   },
   "ar": {
     "ui.drawing_note.wrap": "عرض الالتفاف",
