@@ -9,7 +9,7 @@ use cad_refusals::{DatumRefusal, DomeRefusal};
 
 use crate::BackendError;
 use crate::fit::{BlendFit, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, trimmed_mm};
-use crate::refusals::{CallError, HealFailure, LipRefusal, RepairRefusal};
+use crate::refusals::{CallError, EmbossRefusal, HealFailure, LipRefusal, RepairRefusal};
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum KernelError {
@@ -52,6 +52,11 @@ pub enum KernelError {
     /// A dome the face or the height cannot take.
     #[error("the operation failed: {0}")]
     Dome(#[from] DomeRefusal),
+    /// An emboss raised along a face's normal, stopped at a face's edge or put on several faces
+    /// that does not apply to the face or the profiles (#21423); worded as the emboss's other
+    /// refusals.
+    #[error("invalid input: emboss: {0}")]
+    Emboss(#[from] EmbossRefusal),
     /// An offset (`op`: a thicken, a shell, an offset) whose wall is thicker than a face curves,
     /// so the face's offset would fold: SMLib's refusal from solidcore's one construction, with the
     /// face's least radius of curvature on that side (the kernel's largest wall; the words name it
@@ -192,6 +197,8 @@ impl From<KernelError> for BackendError {
             KernelError::Repair(r) => BackendError::Failed(r.to_string()),
             KernelError::Heal(h) => BackendError::Failed(h.to_string()),
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
+            // The words after "invalid input: ", as the emboss's other refusals read.
+            KernelError::Emboss(r) => BackendError::Invalid(format!("emboss: {r}")),
             KernelError::WallFolds { op, largest, at } => BackendError::Invalid(fold_words(&op, &largest, &at)),
             KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
             KernelError::Refused { op, kernel, why } => {

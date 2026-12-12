@@ -7,19 +7,19 @@ use solidcraft_math::prelude::*;
 
 /// The directions at the line where a plane touches a cylindrical wall.
 #[derive(Clone, Copy)]
-pub(super) struct WallFrame {
+pub(crate) struct WallFrame {
     /// From the axis to the line of contact.
-    pub(super) radial: Vec3,
+    pub(crate) radial: Vec3,
     /// The direction a profile's x runs in on the wall: the axis crossed with `radial` outside,
     /// `radial` crossed with the axis in a bore.
-    pub(super) tangent: Vec3,
+    pub(crate) tangent: Vec3,
 }
 
 /// The frame of the plane with unit `normal`, through the point `w` from a point of the axis
 /// (unit direction `axis`), on the wall of radius `radius`: `None` unless the plane is parallel
 /// to the axis and `tol` (times ten) from touching the wall. An exterior wall needs the normal
 /// pointing away from the axis; a bore takes either side.
-pub(super) fn wall_frame(normal: Vec3, w: Vec3, axis: Vec3, radius: f64, convex: bool, tol: f64) -> Option<WallFrame> {
+pub(crate) fn wall_frame(normal: Vec3, w: Vec3, axis: Vec3, radius: f64, convex: bool, tol: f64) -> Option<WallFrame> {
     if normal.dot(axis).abs() > 1e-8 {
         return None;
     }

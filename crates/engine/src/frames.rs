@@ -28,6 +28,8 @@ enum K {
     ToolPicks,
     /// A point that places new geometry: into the active component's frame.
     Make,
+    /// A list of such points (an Emboss's more target faces, picked in the frame its `face` is).
+    Makes,
     /// A point on a sheet, or a list of them, that the feature reads in its own component's frame
     /// and takes into its sheet's component itself, as the design places the two (a fold's or a
     /// jog's line and fixed point, `relative_transform` in the doc): into the frame of the body
@@ -165,7 +167,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
-        "solid.emboss" => &[("face", Make)],
+        "solid.emboss" => &[("face", Make), ("faces", Makes)],
         "solid.dome" => &[("face", Pick), ("body", Body)],
         "solid.draft" => &[("faces", Picks), ("neutral", Plane), ("pull", Dir), ("body", Body)],
         "solid.press_pull" => &[("face", Pick), ("edges", Picks), ("body", Body), ("face_body", Body)],
@@ -1894,6 +1896,7 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                Makes => v.as_array().map(|a| Value::Array(a.iter().map(|p| m.make(p).unwrap_or_else(|| p.clone())).collect())),
                 SheetPoints => m.sheet_points(v, body.as_deref()),
                 ActiveDir => m.active_dir(v),
                 Dir => m.dir(v),
