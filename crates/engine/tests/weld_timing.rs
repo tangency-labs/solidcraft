@@ -496,6 +496,17 @@ fn weld_interactions_timing() {
             .collect::<Vec<_>>()
             .join("; ")
     };
+    // the stages inside the general fillet builder and the pass layout, by their whole time (the
+    // kernel's booleans and sweeps under them included)
+    let stage_spans = || {
+        solidcraft_profile::report()
+            .sorted()
+            .iter()
+            .filter(|r| r.category == "weld" && (r.name.starts_with("fillet_") || r.name.starts_with("passes_")))
+            .map(|r| format!("{:.0} ms {} x{}", r.total.as_secs_f64() * 1e3, r.name, r.count))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     let one = |f: fn(&ModelState) -> Option<WeldSettings>| -> Case { Box::new(move |w: &ModelState| f(w).map(|s| vec![s])) };
     let drag = |f: fn(&ModelState, u32) -> Option<WeldSettings>| -> Case { Box::new(move |w: &ModelState| (0..8).map(|k| f(w, k)).collect()) };
     let cases: Vec<(&str, Case)> = vec![
@@ -548,9 +559,30 @@ fn weld_interactions_timing() {
         };
         solidcraft_profile::reset();
         solidcraft_profile::set_enabled(true);
+        // with the engine's `solidcore-profile` feature, the kernel's own scopes inside the cold
+        // preview's solidcore-ops calls (a bead sweep's stations, fits and checks) by own time
+        #[cfg(feature = "solidcore-profile")]
+        let ((cold, outcome), calls) = solidcraft_doc::kernel::profiled(|| preview(&steps[0], world));
+        #[cfg(not(feature = "solidcore-profile"))]
         let (cold, outcome) = preview(&steps[0], world);
         solidcraft_profile::set_enabled(false);
+        #[cfg(feature = "solidcore-profile")]
+        {
+            let mut by: std::collections::BTreeMap<&str, (u64, u64, u64)> = std::collections::BTreeMap::new();
+            for summary in calls.iter().flat_map(|c| &c.profile.summary) {
+                let row = by.entry(summary.name).or_default();
+                row.0 += summary.count;
+                row.1 += summary.total_ns.unwrap_or(0);
+                row.2 += summary.self_ns.unwrap_or(0);
+            }
+            let mut rows: Vec<(&str, (u64, u64, u64))> = by.into_iter().collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.1.2));
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let top: Vec<String> = rows.iter().take(14).map(|(n, (c, t, s))| format!("{:.0}/{:.0} ms {n} x{c}", ms(*s), ms(*t))).collect();
+            println!("WI   kernel own/total (cold) {}", top.join("; "));
+        }
         let cold_spans = spans();
+        let cold_stages = stage_spans();
         if steps.len() == 1 {
             let (warm, _) = preview(&steps[0], world);
             println!("WI | {name} | cold {} | warm {} | {outcome} |", stages(cold), stages(warm));
@@ -561,6 +593,7 @@ fn weld_interactions_timing() {
             println!("WI | {name} | cold {} | warm steps {lo:.0}/{mean:.0}/{hi:.0} ms (min/mean/max of {}) | {outcome} |", stages(cold), warm.len());
         }
         println!("WI   spans (cold) {cold_spans}");
+        println!("WI   stages (cold) {cold_stages}");
     }
     // 2: the third click on curved sheets, the preview of the first two kept: only its spot built
     let name = "2 spot curved, 3rd click, 2 kept";

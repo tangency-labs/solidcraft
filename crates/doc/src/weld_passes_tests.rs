@@ -62,6 +62,14 @@ fn a_v_groove_s_passes_fill_it_round_bead_on_round_bead() {
             assert!(inside <= 1e-9 * vol(&weld), "pass {} enters a plate by {inside}", p.number);
         }
     }
+    // no two passes share material (the cuts left out between passes whose boxes stay clear
+    // took nothing from them)
+    for (k, p) in passes.iter().enumerate() {
+        for q in &passes[k + 1..] {
+            let shared = solidcraft_kernel::boolean(&p.body, &q.body, BoolOp::Intersect).unwrap().map_or(0.0, |b| vol(&b));
+            assert!(shared <= 1e-9 * vol(&weld), "passes {} and {} share {shared}", p.number, q.number);
+        }
+    }
     // every point of the weld lies in a pass
     let bodies: Vec<&Body> = passes.iter().map(|p| &p.body).collect();
     assert!(left_over(&weld, &bodies) <= 1e-9 * vol(&weld), "the passes leave a gap in the weld");

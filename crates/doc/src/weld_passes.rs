@@ -106,10 +106,12 @@ pub fn weld_passes(weld: &Body, frame: &Plane, parts: &[&Body], layout: &[u32]) 
     }
     // the room round the weld: a box well past it, less the parts
     let mut room = box_solid(Vec3::new(x0 - dx, y0 - dy, z0 - 1.0), Vec3::new(x1 + dx, y1 + dy, z1 + 1.0))?;
+    let room_span = solidcraft_profile::span("weld", "passes_room");
     for part in parts {
         let part = transform_matrix(part, to_frame)?;
         room = solidcraft_kernel::boolean(&room, &part, BoolOp::Cut)?.ok_or(PassRefusal::Invalid("parts that leave no room round the weld"))?;
     }
+    drop(room_span);
     // one round bar along the weld, of radius 1, scaled into each pass's ellipse
     let circle = [Curve::Arc { center: [0.0, 0.0, z0], axis: [0.0, 0.0, 1.0], reference: [1.0, 0.0, 0.0], radius: 1.0, start: 0.0, end: TAU }];
     let bar = profiles::extrude_curves(&circle, [0.0, 0.0, 1.0], z1 - z0, true)?;
@@ -118,26 +120,43 @@ pub fn weld_passes(weld: &Body, frame: &Plane, parts: &[&Body], layout: &[u32]) 
     for (j, &m) in layout.iter().enumerate() {
         let (ya, yb) = (y0 + j as f64 * height, y0 + (j + 1) as f64 * height);
         let slab = box_solid(Vec3::new(x0 - 1.0, ya, z0 - 1.0), Vec3::new(x1 + 1.0, yb, z1 + 1.0))?;
-        let layer = solidcraft_kernel::boolean(&w, &slab, BoolOp::Intersect)?.ok_or(PassRefusal::Invalid("a layer the weld does not reach"))?;
+        let layer = {
+            let _span = solidcraft_profile::span("weld", "passes_layer");
+            solidcraft_kernel::boolean(&w, &slab, BoolOp::Intersect)?.ok_or(PassRefusal::Invalid("a layer the weld does not reach"))?
+        };
         let lb = layer.exact_bounds()?;
         let width = (lb.max.x - lb.min.x) / f64::from(m);
         for i in 0..m {
             let (hx, hy) = (width / 2.0, height / 2.0);
             let (cx, cy) = (lb.min.x + (f64::from(i) + 0.5) * width, (ya + yb) / 2.0);
             let ellipse = [[SQRT_2 * hx, 0.0, 0.0, 0.0], [0.0, SQRT_2 * hy, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [cx, cy, 0.0, 1.0]];
-            let bead = solidcraft_kernel::boolean(&transform_matrix(&bar, ellipse)?, &room, BoolOp::Intersect)?;
+            let bead = {
+                let _span = solidcraft_profile::span("weld", "passes_bead");
+                solidcraft_kernel::boolean(&transform_matrix(&bar, ellipse)?, &room, BoolOp::Intersect)?
+            };
             let number = beads.len() + 1;
             beads.push((j, bead.ok_or(PassRefusal::Covered { number })?));
         }
     }
+    // each bead's box: a later bead whose box stays clear of a bead's cuts nothing from it, so
+    // that cut is not made (each cut is a boolean of spline faces, ~135 ms)
+    let boxes = beads.iter().map(|(_, b)| b.exact_bounds().map(|bb| bb.inflated(1e-3))).collect::<std::result::Result<Vec<_>, _>>()?;
+    let clear = |a: usize, b: usize| {
+        let (p, q) = (&boxes[a], &boxes[b]);
+        p.min.x > q.max.x || q.min.x > p.max.x || p.min.y > q.max.y || q.min.y > p.max.y || p.min.z > q.max.z || q.min.z > p.max.z
+    };
     let mut passes = Vec::with_capacity(beads.len());
     for (k, (layer, bead)) in beads.iter().enumerate() {
         let mut body = bead.clone();
         // a bead reaches only into its own layer's later cells and the next layer's
-        for (later_layer, later) in beads.iter().skip(k + 1) {
+        for (l, (later_layer, later)) in beads.iter().enumerate().skip(k + 1) {
             if *later_layer > layer + 1 {
                 break;
             }
+            if clear(k, l) {
+                continue;
+            }
+            let _span = solidcraft_profile::span("weld", "passes_cut_later");
             body = solidcraft_kernel::boolean(&body, later, BoolOp::Cut)?.ok_or(PassRefusal::Covered { number: k + 1 })?;
         }
         passes.push(Pass { layer: *layer, number: k + 1, body: transform_matrix(&body, to_model)? });
