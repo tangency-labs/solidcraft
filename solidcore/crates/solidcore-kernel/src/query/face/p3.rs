@@ -984,8 +984,7 @@ pub fn calculate_tight_bounding_box_into(
     } else {
         let mut tops = [0.0; 6];
         for (top, &(dir, best)) in tops.iter_mut().zip(&starts) {
-            *top =
-                face_directed_max(k, lb, f, surface, &uv_domain, face_zone_tol_3d, dir, best)?;
+            *top = face_directed_max(k, lb, f, surface, &uv_domain, face_zone_tol_3d, dir, best)?;
         }
         tops
     };
