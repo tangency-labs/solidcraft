@@ -4925,8 +4925,12 @@ pub(crate) fn evaluate_binormal_in(
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::EdgeWithoutCurve))?;
     let eu_orientation = orientation(b, eu)?;
 
-    // evaluate the unoriented curve position and tangent values
-    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, true, true)?);
+    // Evaluate from inside the edge's own parameter interval so a sub-interval edge ending
+    // at a C0 knot of a composite curve reads its own side of the kink, not the adjacent
+    // span past `edge_ivl.max()`.
+    let from_right = !(edge_ivl.length() > 0.0
+        && (edge_ivl.max() - parameter).abs() <= EFF_ZERO * (1.0 + edge_ivl.max().abs()));
+    let mut curve_pv = pv3(&curve_3d.evaluate(k, parameter, 1, from_right, true)?);
 
     // while tangent length is zero - step along curve looking for a nonDegenerate
     // tangent direction

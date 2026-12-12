@@ -22471,10 +22471,9 @@ fn issue_31120_equal_radius_fillet_on_corner_sphere_cut() {
     }
 }
 
-/// #31041: chamfering the bottom loop of a smooth loft through overlapping two-circle
-/// sections must succeed at every size, not fail inside `CalcFilletIntSideFace` when
-/// `adjust_concave_corner_topology_with` recognizes the lofted side face as a
-/// `SurfOfRevolution` and leaves its sides round the axis unextended (`AroundAxis`).
+/// #31041: chamfering or rounding the 2-arc bottom loop of a smooth 3-section loft through
+/// overlapping two-circle sections must succeed at every size across both concave corners,
+/// covering direct mitres, sub-2x-tolerance bevel-gap patches, and wider bevel-gap patches.
 #[test]
 fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
     use solidcore_ops::blend::{blend_ordered, BlendOptions};
@@ -22522,7 +22521,9 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
         }
         let base_vol = band().volume(1e-9).unwrap();
         let mut prev_vol: Option<f64> = None;
-        for d in [0.01, 0.02, 0.03, 0.05, 0.1, 0.2, 0.35] {
+        for d in [
+            0.01, 0.02, 0.03, 0.05, 0.08, 0.09, 0.1, 0.12, 0.15, 0.17, 0.18, 0.2, 0.25, 0.35,
+        ] {
             let body = band();
             let order = body.own_order();
             let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
@@ -22530,7 +22531,7 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
                 .filter(|&e| !samples[e].is_empty() && samples[e].iter().all(|p| p[2].abs() < 1e-9))
                 .collect();
             assert_eq!(bottom.len(), 2, "expected 2 bottom arc edges");
-            blend_ordered(
+            let res = blend_ordered(
                 &body,
                 &order,
                 Blend::Chamfer,
@@ -22539,10 +22540,11 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
                 &[],
                 Corners::Filled,
                 BlendOptions::default(),
-            )
-            .unwrap_or_else(|e| {
-                panic!("chamfer d={d} all_on={all_on} failed: {e}");
-            });
+            );
+            assert!(
+                res.is_ok(),
+                "chamfer d={d} all_on={all_on} must succeed: {res:?}"
+            );
             let check = body.check(CheckLevel::All).unwrap();
             assert!(
                 check.is_valid(),
@@ -22565,6 +22567,57 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
                 );
             }
             prev_vol = Some(vol);
+        }
+
+        // Rounding the same bottom loop must also succeed cleanly across all regimes.
+        let mut prev_round_vol: Option<f64> = None;
+        for r in [0.05, 0.1, 0.2, 0.35] {
+            let body = band();
+            let order = body.own_order();
+            let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+            let bottom: Vec<usize> = (0..order.edges.len())
+                .filter(|&e| !samples[e].is_empty() && samples[e].iter().all(|p| p[2].abs() < 1e-9))
+                .collect();
+            assert_eq!(bottom.len(), 2, "expected 2 bottom arc edges");
+            let res = blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &bottom,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            );
+            assert!(
+                res.is_ok(),
+                "round r={r} all_on={all_on} must succeed: {res:?}"
+            );
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "round r={r} all_on={all_on} must produce a valid solid: {}",
+                check.text
+            );
+            let vol = body.volume(1e-9).unwrap();
+            let removed = base_vol - vol;
+            // Leading-order round removed volume on a dihedral angle alpha = pi/2 + beta
+            // (with outward wall flare beta ~ 11 deg at z = 0) is
+            // r^2 * (cot(alpha / 2) - (pi - alpha) / 2) * L.
+            let alpha = std::f64::consts::FRAC_PI_2 + 0.192_f64.atan();
+            let half_alpha = 0.5 * alpha;
+            let approx_removed = r * r * (1.0 / half_alpha.tan() - 0.5 * (PI - alpha)) * perimeter;
+            assert!(
+                removed > 0.80 * approx_removed && removed < 1.20 * approx_removed,
+                "round r={r} all_on={all_on}: removed volume {removed:.6} outside [0.80, 1.20] * {approx_removed:.6}"
+            );
+            if let Some(prev) = prev_round_vol {
+                assert!(
+                    vol < prev,
+                    "round r={r} all_on={all_on}: volume {vol:.6} should decrease from {prev:.6}"
+                );
+            }
+            prev_round_vol = Some(vol);
         }
     }
     all_fixes();
