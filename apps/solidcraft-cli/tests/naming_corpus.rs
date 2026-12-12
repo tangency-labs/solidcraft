@@ -407,12 +407,25 @@ impl Compared {
     }
 }
 
+/// Whether two dump lines ([`dump_lines`]) say the same: the same text, or the same face or edge
+/// name at one place ([`same_place`]). Kernels compare no closer than two builds on one kernel
+/// do ([`differences`]).
+fn alike(a: &str, b: &str) -> bool {
+    fn place(line: &str) -> Option<(&str, [f64; 4])> {
+        let (head, at) = line.rsplit_once('\t')?;
+        let at: Vec<f64> = at.strip_prefix('[')?.strip_suffix(']')?.split(", ").map(|x| x.parse().ok()).collect::<Option<_>>()?;
+        Some((head, at.try_into().ok()?))
+    }
+    a == b || matches!((place(a), place(b)), (Some((n, x)), Some((m, y))) if n == m && same_place(&x, &y))
+}
+
 /// Design `name` on another kernel (`other`, its dump lines) against solidcore (`ours`): how it
 /// compares, with the lines that differ (solidcore's `-`, the other kernel's `+`, at most 40).
+/// A face or edge counts as where solidcore has it within the mesh's rounding ([`alike`]).
 fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
     let fails = |lines: &[String]| lines.iter().any(|l| l.split('\t').nth(1) == Some("does not load"));
-    let mut apart: Vec<String> = ours.iter().filter(|l| !other.contains(l)).map(|l| format!("- {l}")).collect();
-    apart.extend(other.iter().filter(|l| !ours.contains(l)).map(|l| format!("+ {l}")));
+    let mut apart: Vec<String> = ours.iter().filter(|l| !other.iter().any(|o| alike(l, o))).map(|l| format!("- {l}")).collect();
+    apart.extend(other.iter().filter(|l| !ours.iter().any(|o| alike(l, o))).map(|l| format!("+ {l}")));
     let how = if fails(other) && !fails(ours) {
         Compared::FailsToBuild
     } else if apart.is_empty() && ours.len() == other.len() {
@@ -426,6 +439,25 @@ fn compare(ours: &[String], other: &[String]) -> (Compared, Vec<String>) {
     };
     apart.truncate(40);
     (how, apart)
+}
+
+/// A face or edge another kernel places where solidcore does, to the mesh's last bits, compares
+/// identical, as two builds on solidcore do; one placed elsewhere, or under another name, does not.
+#[test]
+fn kernels_compare_places_to_the_meshs_rounding() {
+    let lines = |name: &str, at: &str| vec![format!("d\tBody1 (1) edge {name}\t{at}"), "d\tref\tF (1): F1:top\ttrue".to_owned()];
+    // fixtures/t4812-spline-cut-sliver-rim-round's edge, as two runs on solidcore placed it.
+    let (a, b) = (
+        "[21.212188115677257, -50.68410665063372, 32.61898752997683, 14.77572830453223]",
+        "[21.212188115677257, -50.68410665063372, 32.61898752997683, 14.775728304532226]",
+    );
+    assert_eq!(compare(&lines("F7:blend", a), &lines("F7:blend", b)), (Compared::Identical, Vec::new()));
+    let moved = "[21.212188115677257, -50.68410665063372, 32.61898752997683, 14.8]";
+    assert_eq!(compare(&lines("F7:blend", a), &lines("F7:blend", moved)).0, Compared::VerifiedDiffer);
+    assert_eq!(compare(&lines("F7:blend", a), &lines("F8:blend", a)).0, Compared::VerifiedDiffer);
+    let mut refs = lines("F7:blend", a);
+    refs[1] = "d\tref\tF (1): F1:top\tfalse".to_owned();
+    assert_eq!(compare(&lines("F7:blend", a), &refs).0, Compared::VerifiedDiffer);
 }
 
 /// With `NAMING_CORPUS_KERNEL=<name>`: the corpus built again with `SOLIDCRAFT_KERNEL=<name>` (a
@@ -570,8 +602,7 @@ fn differences(a: &Build, b: &Build, cap: usize) -> Vec<String> {
         out.push(format!("{} named faces and edges, then {}", a.names.len(), b.names.len()));
     }
     for ((n, x), (m, y)) in a.names.iter().zip(&b.names) {
-        let scale = x.iter().chain(y).fold(1.0f64, |s, v| s.max(v.abs()));
-        if n != m || x.iter().zip(y).any(|(p, q)| (p - q).abs() > 1e-6 * scale) {
+        if n != m || !same_place(x, y) {
             out.push(format!("{n} at {x:?}, then {m} at {y:?}"));
         }
     }
@@ -585,6 +616,14 @@ fn differences(a: &Build, b: &Build, cap: usize) -> Vec<String> {
     }
     out.truncate(cap);
     out
+}
+
+/// Whether two places of a face or edge ([`placed_names`]) are one: apart by no more than 1e-6 of
+/// its size, to the mesh's rounding. Two builds of a design need not repeat a mesh's last bits
+/// (fixtures/t4812-spline-cut-sliver-rim-round does not, on solidcore, from one run to the next).
+fn same_place(x: &[f64; 4], y: &[f64; 4]) -> bool {
+    let scale = x.iter().chain(y).fold(1.0f64, |s, v| s.max(v.abs()));
+    x.iter().zip(y).all(|(p, q)| (p - q).abs() <= 1e-6 * scale)
 }
 
 /// Designs whose names differ from one build to the next today: (design, why). Their
