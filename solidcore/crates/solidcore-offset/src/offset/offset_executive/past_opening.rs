@@ -287,6 +287,16 @@ fn passes_opening(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Resul
     Ok(None)
 }
 
+/// Runs `f` and hands the kernel's `doing_boolean` back as it came: a Boolean leaves it set
+/// on its error exits (`OffsetExecutive::shell_brep` in `p2.rs` hands it back for that), and a
+/// declined construction must leave the ordinary offset the kernel it would have had.
+fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
+    let doing_boolean = k.context.doing_boolean();
+    let result = f(k);
+    k.context.set_doing_boolean(doing_boolean);
+    result
+}
+
 /// One side of the opening's plane: the part of the body there, and its faces on the
 /// plane, which its inset keeps open.
 struct Side {
@@ -305,12 +315,14 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
             return Ok(None);
         };
         let whole = b.clone_standing_for_self_keeping_definitions()?;
-        let cut = privately(k, |k| {
-            if beyond {
-                boolean_intersection(k, whole, cutter)
-            } else {
-                boolean_difference(k, whole, cutter)
-            }
+        let cut = as_it_came(k, |k| {
+            privately(k, |k| {
+                if beyond {
+                    boolean_intersection(k, whole, cutter)
+                } else {
+                    boolean_difference(k, whole, cutter)
+                }
+            })
         });
         let mut part = match cut {
             Ok(part) => part,
@@ -380,7 +392,9 @@ pub(super) fn cavity(
         open: kept,
     } in parts
     {
-        let Some(mut made) = declined(isolated::private_cavity(k, &mut part, options, &kept))?
+        let Some(mut made) = declined(as_it_came(k, |k| {
+            isolated::private_cavity(k, &mut part, options, &kept)
+        }))?
         else {
             return Ok(None);
         };
@@ -391,7 +405,9 @@ pub(super) fn cavity(
         united = match united {
             None => Some(made),
             Some(first) => {
-                let Some(both) = declined(privately(k, |k| boolean_union(k, first, made)))? else {
+                let Some(both) = declined(as_it_came(k, |k| {
+                    privately(k, |k| boolean_union(k, first, made))
+                }))? else {
                     return Ok(None);
                 };
                 Some(both)
