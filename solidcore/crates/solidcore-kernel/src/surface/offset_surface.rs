@@ -123,6 +123,9 @@
 //!   `SmSurface` reference, so a base that is itself an offset runs the `SmSurface` body
 //!   too: `SmOffsetSurface::GetSingularities()` (no arguments, returning the stored
 //!   flags) hides the virtual rather than overriding it.
+//! - **Normal past the domain.** Not upstream: where the base extends as itself, and at a
+//!   clamped base pole where the #13610 limit applies, `EvaluateNormal` answers with the
+//!   base's (or its extension's) normal instead of differentiating the offset.
 
 use crate::math::det;
 use core::f64::consts::PI;
@@ -379,7 +382,7 @@ fn get(out: &[Vec3], idx: usize) -> Result<Vec3> {
 /// every formula of the regular path. `N`'s derivatives are those of the product
 /// (Leibniz), from the base's derivatives up to the order `hod + 2`.
 ///
-/// Returns `None`, writing nothing, and the existing path runs: where the base cannot give
+/// Returns `false`, writing nothing, and the existing path runs: where the base cannot give
 /// the order `hod + 2`; where `|Bu x Bv|` is not negligible against `G` over the inward
 /// `span` (the point is regular and keeps the normal of its actual tangents); and where
 /// `|G| < tol` (no limit normal), as main's limit declines.
@@ -397,7 +400,7 @@ fn collapsed_boundary_limit(
     tol: f64,
     offset_distance: f64,
     out: &mut [Vec3],
-) -> Result<Option<Vec3>> {
+) -> Result<bool> {
     const BINOMIAL: [[f64; 4]; 4] = [
         [1.0, 0.0, 0.0, 0.0],
         [1.0, 1.0, 0.0, 0.0],
@@ -429,7 +432,7 @@ fn collapsed_boundary_limit(
         {
             // SrfInVolume, also under CurveBounded or Step, reports its order cap 3 as
             // invalid input; each order up to 3 already succeeded at this point
-            return Ok(None);
+            return Ok(false);
         }
         Err(e) => return Err(e),
     };
@@ -473,11 +476,11 @@ fn collapsed_boundary_limit(
     let c = g(0, 0)?;
     let m_len = c.length();
     if d(1, 0)?.cross(d(0, 1)?).length() > 10.0 * EFF_ZERO * m_len * (1.0 + span) {
-        return Ok(None);
+        return Ok(false);
     }
     if m_len < tol {
         // No limit normal either (a higher-order degenerate pole): the existing path runs.
-        return Ok(None);
+        return Ok(false);
     }
     let n = c / m_len;
     put(out, 0, d(0, 0)? + offset_distance * n)?;
@@ -520,13 +523,13 @@ fn collapsed_boundary_limit(
     if hv >= 2 {
         put(out, 2, d(0, 2)? + offset_distance * nvv)?;
     }
-    Ok(Some(n))
+    Ok(true)
 }
 
 /// The gate of [`collapsed_boundary_limit`] (#13610): `uv` on a boundary of `domain` that
 /// the base's own record verifies as collapsed, with the base's derivatives `d` (up to
-/// order `hod + 1`) showing it a pole. Returns the limit normal where the limit is taken
-/// and written to `out`, `None` where the existing path runs.
+/// order `hod + 1`) showing it a pole. Returns whether the limit was taken and written
+/// to `out`; `false` where the existing path runs.
 #[allow(clippy::too_many_arguments)]
 fn collapsed_pole_limit(
     k: &Kernel,
@@ -541,7 +544,7 @@ fn collapsed_pole_limit(
     tol: f64,
     offset_distance: f64,
     out: &mut [Vec3],
-) -> Result<Option<Vec3>> {
+) -> Result<bool> {
     let mut on = 0;
     if domain.x_length() > 0.0 {
         let u_tol = 10.0 * EFF_ZERO * (1.0 + domain.x_length());
@@ -555,7 +558,7 @@ fn collapsed_pole_limit(
         || hod + 2 > crate::nurbs::math::MAX_DERIVATIVE
         || d(1, 0)?.cross(d(0, 1)?).length() >= tol
     {
-        return Ok(None);
+        return Ok(false);
     }
     let mut constant_along_v = true;
     let mut constant_along_u = true;
@@ -587,7 +590,7 @@ fn collapsed_pole_limit(
         _ => None,
     };
     let Some(across) = across else {
-        return Ok(None);
+        return Ok(false);
     };
     let span = if across.0 {
         domain.x_length()
@@ -1623,7 +1626,10 @@ impl OffsetSurface {
 
     /// The unit normal at `uv` (`EvaluateNormal`): the base surface's inside its
     /// domain, else the `SmSurface::EvaluateNormal` body on the offset (whose
-    /// evaluations may extend the base).
+    /// evaluations may extend the base). Not upstream's: past the domain, an extension
+    /// that is the base carried on ([`Self::as_itself_normal`]), and a clamped pole where
+    /// the #13610 limit applies ([`Self::clamped_pole_normal`]: the base's normal at the
+    /// clamped point), answer before that body.
     ///
     /// # Errors
     ///
@@ -1764,7 +1770,7 @@ impl OffsetSurface {
             offset_distance,
             &mut scratch,
         );
-        if !matches!(limit, Ok(Some(_))) {
+        if !matches!(limit, Ok(true)) {
             return None;
         }
         self.surface.evaluate_normal(k, uv, u_side, v_side).ok()
@@ -2439,7 +2445,6 @@ impl OffsetSurface {
                 offset_distance,
                 out,
             )?
-            .is_some()
         {
             return Ok(());
         }
@@ -5087,6 +5092,20 @@ mod tests {
             base_evaluate_normal(k, &OffsetEval::new(&off), uv, Side::Left, Side::Left).unwrap();
         let got = off.evaluate_normal(k, uv, Side::Left, Side::Left).unwrap();
         assert!((got - want).length() < 1e-15, "{got:?} want {want:?}");
+    }
+
+    /// Where the pole probe cannot run (offsets nested three deep: the nested base is
+    /// refused) the generic body answers or reports as before, never the probe's error.
+    #[test]
+    fn issue_13610_normal_past_a_pole_the_probe_cannot_take_is_the_generic_bodys() {
+        let k = &Kernel::default();
+        let inner = OffsetSurface::new(k, 0.1, Surface::from(dome_13610()), true, SS_NONE).unwrap();
+        let off = OffsetSurface::new(k, 0.1, Surface::from(inner), true, SS_NONE).unwrap();
+        for uv in [Point2::new(-0.5, 0.5), Point2::new(-0.5, 1.5)] {
+            let want = base_evaluate_normal(k, &OffsetEval::new(&off), uv, Side::Left, Side::Left);
+            let got = off.evaluate_normal(k, uv, Side::Left, Side::Left);
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
+        }
     }
 
     /// A third-order limit needs base derivatives of order 5, past the evaluator's largest
