@@ -40,10 +40,12 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      are reported as not checked, never as clear; not with `against` — call twice to compare); wall?: {occurrence: id|name or occurrence path, \
      point: [x,y,z] on the plane, normal: [x,y,z] naming the cable's own side} — a planar wall the \
      cable leans on, read where the part places it and turning with it: the solve at each reached \
-     pose finds the cable's equilibrium leaning on it (one touch, pushed and never pulled; a dip \
-     the cable would take along a stretch is refused with the reason, never passed off as clear); \
-     the bends, the self-contact and `solved_against` all read the leaned shape (shape.wall says \
-     what the cable did at each pose: free | contact {at} | unsupported {reason} | not_solved); \
+     pose finds the cable's equilibrium leaning on it (one touch, pushed and never pulled; a \
+     stretch the cable would take along it held with its two lift-off ends, never passed off as \
+     clear); the bends, the self-contact and `solved_against` all read the leaned shape (shape.wall \
+     says what the cable did at each pose: free | contact {from, to, bend_mm?} — a touch's ends \
+     meet, a stretch's are apart, the bend a rounded wall props open | unsupported {reason} | \
+     not_solved); \
      cut_length?: the length the cable is cut to (mm, above 0): the \
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
      (above 0, at most 86400; past them they stop with what they found); study: id|name, or joint: id|name with from and to (degrees for \
