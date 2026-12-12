@@ -403,14 +403,13 @@ jobs:
                   | grep -c '"head_branch": *"batch/' || echo 0)
               fi
             fi
-            # A release's version PR changes Cargo.lock (a cache key) and its batch already tested this very
-            # commit: build the caches (`warm`, below) instead of testing it a third time. Only when the push
-            # merges into main (first parent BEFORE) a pull request head that is exactly a release
-            # (scripts/ci/release_pr.py) and a passing batch run tested the merge.
+            # A release's version PR changes Cargo.lock (a cache key) and its batch already passed this very
+            # commit: build the caches (`warm`, below) instead of testing it again. Only when the pushed tree is
+            # exactly main before the push (BEFORE) plus the release steps (scripts/ci/release_pr.py; a merge
+            # commit or a fast-forward to the release head alike) and a passing batch run had this commit.
             if [ -n "$cache_key" ] && [ "$GITHUB_REF_NAME" = main ] \
-              && [ "$(git rev-parse -q --verify "$PUSH_SHA^1" 2>/dev/null)" = "$BEFORE_SHA" ] \
-              && git rev-parse -q --verify "$PUSH_SHA^2" > /dev/null 2>&1; then
-              release=$(python3 -I scripts/ci/release_pr.py --base "$BEFORE_SHA" --head "$PUSH_SHA^2" | sed -n 's/^release=//p')
+              && git merge-base --is-ancestor "$BEFORE_SHA" "$PUSH_SHA" 2>/dev/null; then
+              release=$(python3 -I scripts/ci/release_pr.py --base "$BEFORE_SHA" --head "$PUSH_SHA" | sed -n 's/^release=//p')
               if [ -n "$release" ]; then
                 tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
@@ -514,31 +513,35 @@ jobs:
             # version bump and format fold, its tree is tested main plus a deterministic edit, so nothing is
             # tested again: `ci` passes on Select checks alone (main's required check). The head must be cut
             # from this very main: if main moved since the cut, the fold would sit on main the release never saw,
-            # so this fails and asks for a re-cut. A batch whose head is not exactly a release runs everything.
+            # so this fails and asks for a re-cut. The tip may be a merge commit or the release head itself (a
+            # fast-forward): its tree is what is proven. A batch whose tip is not exactly a release runs everything.
             case "$GITHUB_REF" in
               refs/heads/batch/*-release-jump)
+                # A merge onto main (parent 1 = main) of a release head cut from an older main: re-cut.
                 if [ "$(git rev-parse -q --verify "$GROUP_HEAD_SHA^1" 2>/dev/null)" = "$GROUP_BASE_SHA" ] \
                   && pr_head=$(git rev-parse -q --verify "$GROUP_HEAD_SHA^2" 2>/dev/null) \
-                  && ! git rev-parse -q --verify "$GROUP_HEAD_SHA^3" > /dev/null 2>&1; then
-                  release=$(python3 -I scripts/ci/release_pr.py --base "$GROUP_BASE_SHA" --head "$pr_head" | sed -n 's/^release=//p')
-                  if [ -n "$release" ] && [ "$(git merge-base "$GROUP_BASE_SHA" "$pr_head")" != "$GROUP_BASE_SHA" ]; then
-                    msg="Release $release was cut from $(git merge-base "$GROUP_BASE_SHA" "$pr_head"), but main is now $GROUP_BASE_SHA. Re-cut the version PR on current main (scripts/fold-format-pending.sh and the version bump again) and push it."
-                    echo "::error title=Re-cut the release version PR::$msg"
-                    echo "$msg" >> "$GITHUB_STEP_SUMMARY"
-                    exit 1
-                  fi
-                  if [ -n "$release" ]; then
-                    echo "Release $release batch: tested main $GROUP_BASE_SHA plus the version bump and format fold; nothing to test."
-                    release_batch=$release
-                    native=false
-                    windows=false
-                    gpu_paths=false
-                    deps=false
-                    wasm=false
-                    solidcore=false
-                    python=false
-                    typescript=false
-                  fi
+                  && [ "$(git merge-base "$GROUP_BASE_SHA" "$pr_head")" != "$GROUP_BASE_SHA" ] \
+                  && cut=$(python3 -I scripts/ci/release_pr.py --base "$GROUP_BASE_SHA" --head "$pr_head" | sed -n 's/^release=//p') \
+                  && [ -n "$cut" ]; then
+                  msg="Release $cut was cut from $(git merge-base "$GROUP_BASE_SHA" "$pr_head"), but main is now $GROUP_BASE_SHA. Re-cut the version PR on current main (release/version-pr.sh, or the version bump and scripts/fold-format-pending.sh again) and push it."
+                  echo "::error title=Re-cut the release version PR::$msg"
+                  echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+                  exit 1
+                fi
+                # The batch tip itself, whatever its shape (a merge commit onto main, or main fast-forwarded to
+                # the release head): its tree must be exactly main plus the release steps.
+                release=$(python3 -I scripts/ci/release_pr.py --base "$GROUP_BASE_SHA" --head "$GROUP_HEAD_SHA" | sed -n 's/^release=//p')
+                if [ -n "$release" ]; then
+                  echo "Release $release batch: tested main $GROUP_BASE_SHA plus the version bump and format fold; nothing to test."
+                  release_batch=$release
+                  native=false
+                  windows=false
+                  gpu_paths=false
+                  deps=false
+                  wasm=false
+                  solidcore=false
+                  python=false
+                  typescript=false
                 fi ;;
             esac
           elif [ "$EVENT_NAME" != pull_request ]; then
