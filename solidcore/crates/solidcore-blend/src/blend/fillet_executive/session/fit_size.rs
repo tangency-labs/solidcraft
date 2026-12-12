@@ -345,7 +345,13 @@ impl EdgeSpine {
                 let fan_lo = step.min().y;
                 let fan_hi = step.max().y;
                 let fan_span = fan_hi - fan_lo;
-                if !(fan_span.is_finite() && fan_span > 0.0 && fan_span < 360.0) {
+                let major = torus.major_radius();
+                if !(major.is_finite()
+                    && major > 0.0
+                    && fan_span.is_finite()
+                    && fan_span > 0.0
+                    && fan_span < 360.0)
+                {
                     return None;
                 }
                 let lo_rad = fan_lo * DEG_TO_RAD;
@@ -355,7 +361,7 @@ impl EdgeSpine {
                     x: pos.x_axis(),
                     y: pos.y_axis(),
                     z: pos.z_axis(),
-                    major: torus.major_radius(),
+                    major,
                     fan_mid: fan_lo + 0.5 * fan_span,
                     fan_half: 0.5 * fan_span,
                     lo_cs: (det::cos(lo_rad), det::sin(lo_rad)),
@@ -384,6 +390,9 @@ impl EdgeSpine {
                 } else {
                     (cone.bot_height(), cone.top_height())
                 };
+                if !(z0.is_finite() && z1.is_finite()) {
+                    return None;
+                }
                 let (x, y) = (pos.x_axis(), pos.y_axis());
                 let lo_rad = fan_lo * DEG_TO_RAD;
                 let hi_rad = fan_hi * DEG_TO_RAD;
@@ -776,16 +785,7 @@ impl BallSearch {
         let Some((rho, chord, centre)) = self.ball_touching(k, solver, lk, q, max, ratio)? else {
             return Ok(None);
         };
-        let (curve, ivl, closed) = if let Some((curve, ivl, closed)) = &self.edge {
-            (curve, *ivl, *closed)
-        } else {
-            let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
-                SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
-            })?;
-            let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
-            let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
-            let ivl = edge::interval(target, e)?;
-            let closed = edge::is_closed(target, e)?;
+        let on_edge = |curve: &crate::curve::curve::Curve, ivl: Extent1d, closed: bool| {
             let dropped = curve.drop_point(
                 k,
                 &ivl,
@@ -800,22 +800,19 @@ impl BallSearch {
                 && (closed
                     || (dropped.parameter > ivl.min() + ends
                         && dropped.parameter < ivl.max() - ends));
-            return Ok(found.then_some((rho, chord, dropped.parameter)));
+            Ok(found.then_some((rho, chord, dropped.parameter)))
         };
-        let dropped = curve.drop_point(
-            k,
-            &ivl,
-            centre,
-            None,
-            EFF_ZERO,
-            None,
-            SolverOperation::Minimize,
-        )?;
-        let ends = 1.0e-9 * (1.0 + ivl.length());
-        let found = dropped.success
-            && (closed
-                || (dropped.parameter > ivl.min() + ends && dropped.parameter < ivl.max() - ends));
-        Ok(found.then_some((rho, chord, dropped.parameter)))
+        if let Some((curve, ivl, closed)) = &self.edge {
+            return on_edge(curve, *ivl, *closed);
+        }
+        let edgeuse = solver.base().edgeuse(0)?.ok_or_else(|| {
+            SolidError::blend_solver(OP, SolverFailure::SolverEdgeUseMissing { index: 0 })
+        })?;
+        let e = eu::edge(target, edgeuse)?.ok_or_else(|| edgeuse_without_edge(edgeuse))?;
+        let curve = edge::evaluation_curve(target, e)?.ok_or_else(|| edge_without_curve(e))?;
+        let ivl = edge::interval(target, e)?;
+        let closed = edge::is_closed(target, e)?;
+        on_edge(&curve, ivl, closed)
     }
 
     /// [`ball_through`] reusing this prepared solver and filleted-edge state.
