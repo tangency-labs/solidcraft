@@ -559,6 +559,9 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
         "all_around":p.all_around,
         "passes_shown":p.passes_shown,
         "passes":passes(p)?,
+        // how the passes are laid: fillet and butt welds only (the section shows for those)
+        "pass_height":(p.passes_shown_for() && !p.pass_height.trim().is_empty()).then_some(&p.pass_height),
+        "passes_vertical":(p.passes_shown_for() && p.passes_vertical == 1).then_some(true),
         "penetration_shown":p.penetration_shown,
         "side":if p.side == 1 && !both_sides {"other"} else {"arrow"},
         "ends":ends,

@@ -290,6 +290,12 @@ pub struct WeldPanelState {
     pub passes_shown: bool,
     /// Passes per layer, root first, as typed ("1, 2, 3"); empty: one pass.
     pub passes_layout: String,
+    /// Each layer of passes no taller than this, as typed (mm); empty: from the standard.
+    pub pass_height: String,
+    /// How the layers lie: 0 stacked up out of the joint, 1 side by side across it.
+    pub passes_vertical: usize,
+    /// The Multiple passes section's rows are shown.
+    pub passes_open: bool,
     pub penetration_shown: bool,
     pub advanced_open: bool,
     pub density: String,
@@ -347,7 +353,8 @@ impl Default for WeldPanelState {
             side: 0,
             face: Face::Standard,
             blend_toes: false,
-            surfacing_rows: false,
+            // separate rows, as a surfacing job lays them (pg2 group 5, 12 Dec)
+            surfacing_rows: true,
             sheet_picked: false,
             tangent_chain: false,
             span_count: String::new(),
@@ -382,6 +389,9 @@ impl Default for WeldPanelState {
             spot_look: 0,
             passes_shown: false,
             passes_layout: String::new(),
+            pass_height: String::new(),
+            passes_vertical: 0,
+            passes_open: false,
             penetration_shown: false,
             advanced_open: false,
             density: String::new(),
@@ -470,6 +480,11 @@ impl WeldPanelState {
         let low = k.checked_sub(1).map_or(0.0, |j| spans[j].1[0] + spans[j].1[1]);
         let high = spans.get(k + 1).map_or_else(|| along(run[1]), |(_, s)| s[0]);
         Some(SectionSpan { run: *run, start, length, room: [low, high], of: row.len() })
+    }
+
+    /// The Multiple passes section is offered: fillet and butt welds.
+    pub fn passes_shown_for(&self) -> bool {
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt)
     }
 
     /// Staggered is offered: a fillet's intermittent lengths on both sides (6b).

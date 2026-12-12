@@ -117,31 +117,78 @@ fn texture_index(number: &str) -> Option<usize> {
     }
 }
 
-/// A groove weld built pass by pass: the toggle and its layout, shown under Advanced.
-pub(super) fn passes(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
-    render(sink, [Field::toggle("passes", "Multiple passes", &mut state.passes_shown)]);
-    if state.passes_shown {
-        // a first layout to see passes at once: three layers stacked up through the groove
-        if state.passes_layout.trim().is_empty() {
-            state.passes_layout = "3".into();
+/// A fillet or groove weld built pass by pass, a section of its own closed until asked for (pg2
+/// group 5): the pass height, the number of passes and how the layers lie. With none set, a weld
+/// taller than one pass lays is laid in passes by itself, from the standard's limits
+/// (`solidcraft_engine::doc::weld_passes::pass_limits`), and says so in a notice.
+pub(super) fn passes(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    if !state.passes_shown_for() {
+        return;
+    }
+    // what the standard lets one pass lay with this process and position, for the closed row
+    // and the pass height's placeholder (English for now)
+    let fillet = state.weld_type == WeldType::Fillet;
+    let position = (!state.position.trim().is_empty()).then_some(state.position.trim());
+    let limits = solidcraft_engine::doc::weld_passes::pass_limits(Some(&state.process), position, fillet);
+    let label = if state.passes_shown && !state.passes_layout.trim().is_empty() {
+        format!("Multiple passes: {}", state.passes_layout.trim())
+    } else if !state.pass_height.trim().is_empty() {
+        format!("Multiple passes: layers {} mm", state.pass_height.trim())
+    } else {
+        "Multiple passes: by the standard".to_owned()
+    };
+    let placeholder = limits.map(|l| format!("{:.0}", l.fill)).unwrap_or_default();
+    group_titled(host, "passes", "Multiple passes", |sink| {
+        render(
+            sink,
+            [Field::accessory("passes_open", crate::tool_form::Accessory::Disclosure { label: &label, expanded: &mut state.passes_open })
+                .target("weld:passes")],
+        );
+        if !state.passes_open {
+            return;
         }
+        let standard = match limits {
+            Some(l) if fillet => {
+                format!("One pass lays a fillet leg of up to {:.0} mm here ({}); a larger weld is laid in passes by itself.", l.fillet, l.table)
+            }
+            Some(l) => format!(
+                "One pass lays up to {:.0} mm at the root and {:.0} mm a layer over it here ({}); a taller weld is laid in passes by itself.",
+                l.root, l.fill, l.table
+            ),
+            None => "The standard gives no single-pass limit for this process: the weld is one pass unless set here.".to_owned(),
+        };
         render(
             sink,
             [
-                Field::text("passes_layout", "Layers", &mut state.passes_layout, "3"),
-                Field::hint(
-                    "passes_layout_hint",
-                    "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer.",
-                ),
+                Field::hint("passes_standard", &standard),
+                Field::text("pass_height", "Pass height", &mut state.pass_height, &placeholder),
+                Field::choice("passes_vertical", "Layers", &mut state.passes_vertical, &["Stacked (horizontal)", "Side by side (vertical)"]),
+                Field::toggle("passes", "Set the passes", &mut state.passes_shown),
             ],
         );
-    }
+        if state.passes_shown {
+            // a first layout to see passes at once: three layers stacked up through the weld
+            if state.passes_layout.trim().is_empty() {
+                state.passes_layout = if fillet { "1, 2" } else { "3" }.into();
+            }
+            render(
+                sink,
+                [
+                    Field::text("passes_layout", "Number of passes", &mut state.passes_layout, "3"),
+                    Field::hint(
+                        "passes_layout_hint",
+                        "One number: that many layers, one pass each, root first. A list (1, 2, 3): the passes side by side in each layer.",
+                    ),
+                ],
+            );
+        }
+    });
 }
 
 /// How a spot looks; the other types have nothing to choose here (their bead is as built).
 pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     state.penetration_shown = false;
-    if state.weld_type != WeldType::Butt {
+    if !state.passes_shown_for() {
         state.passes_shown = false;
     }
     if state.weld_type != WeldType::Spot {

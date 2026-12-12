@@ -189,10 +189,12 @@ fn groove_sketch_shows_depth_cap_root_and_sides() {
 
 #[test]
 fn surfacing_sketch_is_one_layer_or_rows() {
-    let layer = panel(WeldType::Surfacing);
+    // separate rows by default (pg2 group 5); one smooth layer when turned off
+    assert!(panel(WeldType::Surfacing).surfacing_rows);
+    let layer = WeldPanelState { surfacing_rows: false, ..panel(WeldType::Surfacing) };
     // the thickness and the number of layers
     assert_eq!(from_panel(&layer).shown.into_iter().collect::<Vec<_>>(), ["n", "t"]);
-    let mut rows = WeldPanelState { surfacing_rows: true, ..panel(WeldType::Surfacing) };
+    let mut rows = panel(WeldType::Surfacing);
     rows.size.w = "6".into();
     assert_eq!(from_panel(&rows).shown.into_iter().collect::<Vec<_>>(), ["n", "o", "t", "w"]);
     assert_ne!(check(&layer), check(&rows));
