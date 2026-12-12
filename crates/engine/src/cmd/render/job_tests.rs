@@ -558,6 +558,26 @@ fn additional_executor_routes_by_capability_and_survives_document_adoption() {
 }
 
 #[test]
+fn missing_image_host_reports_availability_and_supported_cli_entry_points() {
+    let mut s = Session::default();
+    // The report's script, up to its refused third command.
+    s.execute("solid.box", &json!({"length":100,"width":60,"height":40,"body_name":"Block"})).unwrap();
+    s.execute("render.settings.set", &json!({"name":"cpu_check","set":{"width":320,"height":200,"job":{"method":"cpu_raytrace"}}})).unwrap();
+    for (command, params) in
+        [("render.preflight", json!({"setup":"cpu_check"})), ("render.preflight", json!({})), ("render.start", json!({"setup":"cpu_check"}))]
+    {
+        let error = s.execute(command, &params).unwrap_err();
+        assert!(matches!(&error, crate::EngineError::Disabled(id, _) if id == command), "{error}");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "`{command}` is not available right now: no image host is installed; this command requires an image host, which solidcraft-cli run and exec do not install; use a headless MCP session or solidcraft-cli render"
+            )
+        );
+    }
+}
+
+#[test]
 fn missing_image_host_is_rejected_before_stale_scene_capture() {
     let mut s = Session::default();
     for (command, params) in [
