@@ -141,6 +141,46 @@ fn hostile_iges_never_panics() {
     }
 }
 
+/// An edge or a vertex numbered past what a `usize` holds once it is multiplied by its record's
+/// width (5 fields per edge, 3 per vertex) is refused as outside its list, not an overflow panic
+/// (and, on a 32-bit target such as the browser build, not a wrapped number that names another
+/// edge). A declared list length of billions is only a number: the list itself is short.
+#[test]
+fn an_edge_or_vertex_number_too_large_to_index_is_refused_not_overflowed() {
+    let good = iges_export_bodies(
+        &[ExportBody { name: "B".into(), body: &box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap(), color: None }],
+        &StepHeader::default(),
+    )
+    .unwrap();
+    // Replace the first parameter line that starts with `prefix` (the lines are 64 columns of data,
+    // then the directory pointer and sequence number).
+    let swap_first = |text: &str, prefix: &str, data: &str| {
+        let mut done = false;
+        text.lines()
+            .map(|l| {
+                if !done && l.as_bytes().get(72) == Some(&b'P') && l.starts_with(prefix) {
+                    done = true;
+                    format!("{data:<64}{}", &l[64..])
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // Edge 4e18 of 4e18: 5 * (4e18 - 1) is more than u64::MAX.
+    let edge = swap_first(&swap_first(&good, "504,", "504,4000000000000000000;"), "508,", "508,1,0,27,4000000000000000000,1,0;");
+    // Vertex 8e18 of 8e18 (edge 1 of the list): 3 * (8e18 - 1) is more than u64::MAX.
+    let vertex =
+        swap_first(&swap_first(&good, "504,", "504,1,3,1,8000000000000000000,1,8000000000000000000;"), "502,", "502,8000000000000000000,0.,0.,0.;");
+    for (what, text) in [("edge", edge), ("vertex", vertex)] {
+        let result = std::panic::catch_unwind(|| iges_import(&text).map(|i| i.bodies.len()));
+        let result = result.unwrap_or_else(|_| panic!("a {what} number too large to index panicked"));
+        let Err(error) = result else { panic!("{what}: read as {result:?}") };
+        assert!(!error.to_string().contains("internal error"), "{what}: {error}");
+    }
+}
+
 /// An IGES file from (type, form, parameters) entities, in order (pointers are 2k + 1).
 fn iges_file(ents: &[(i64, i64, String)]) -> String {
     let placed: Vec<(i64, i64, String, i64)> = ents.iter().map(|(t, f, p)| (*t, *f, p.clone(), 0)).collect();
@@ -647,6 +687,21 @@ fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
     let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (118, 1, "1,1,0,0,0".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
+}
+
+/// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
+/// names it, as a curve is, and the good patch beside it still comes in. It used to panic on an
+/// inverted clamp while its natural boundary was evaluated (#30880).
+#[test]
+fn a_surface_whose_knots_decrease_is_refused_not_a_panic() {
+    let good = bilinear_patch([20.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 10.0, 0.0], [20.0, 10.0, 0.0]);
+    let net = "0.,0.,0.,10.,0.,0.,0.,10.,0.,10.,10.,0.";
+    for (u, v) in [("0.,9.8,9.3,1.", "0.,0.,1.,1."), ("0.,0.,1.,1.", "0.,9.8,9.3,1.")] {
+        let bad = (128, 0, format!("1,1,1,1,0,0,1,0,0,{u},{v},1.,1.,1.,1.,{net},0.,1.,0.,1."));
+        let imp = iges_import(&iges_file(&[bad, good.clone()])).unwrap();
+        assert!(imp.warnings.iter().any(|w| w.contains("DE 1 (type 128") && w.contains("knots out of order")), "{u} / {v}: {:?}", imp.warnings);
+        assert!((imported_area(&imp) - 100.0).abs() < 1e-6, "{u} / {v}: area {}", imported_area(&imp));
+    }
 }
 
 /// The box of `trimmed_surfaces_sew_into_a_solid` with some pieces of every trim curve written

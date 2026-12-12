@@ -689,7 +689,19 @@ fn operation_length_defaults_follow_every_design_unit() {
         for &(command, numbers) in CASES {
             let mut d = crate::dialogs::Dialog::for_command(&h.app, command).unwrap_or_else(|| panic!("no dialog for {command}"));
             let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
-            let expected: Vec<_> = numbers.iter().map(|n| if n.is_empty() { String::new() } else { format!("{n} {units}") }).collect();
+            let mut expected: Vec<_> = numbers.iter().map(|n| if n.is_empty() { String::new() } else { format!("{n} {units}") }).collect();
+            // Both Extrude distances start at 10 mm, snapped to a round number of the unit (#7407).
+            if command == "solid.extrude" {
+                let d = match units {
+                    "mm" => "10 mm",
+                    "cm" => "1 cm",
+                    "m" => "0.01 m",
+                    "in" => "0.5 in",
+                    _ => "0.02 ft",
+                };
+                expected[0] = d.to_string();
+                expected[1] = d.to_string();
+            }
             assert_eq!(values, expected, "{command} in {units}");
         }
         // The Solid Fillet's radius is the size the tool ships with (2 mm), shown in the
@@ -711,14 +723,15 @@ fn operation_length_defaults_keep_the_fillet_radius_at_the_shipped_size() {
     assert_eq!(values, vec!["0.07874 in".to_string(), "0.07874 in".to_string()], "a new Solid Fillet in an inch design");
 }
 
-/// #12418: only the Solid Fillet's radius changes. Every other operation keeps the number the
-/// design's unit reads, and the preference brings the old Fillet default back.
+/// #12418: only the Solid Fillet's radius changes that way. Every other operation keeps the number
+/// the design's unit reads, except the Extrude distance, which starts at 10 mm snapped to a round
+/// inch number (#7407). The preference brings the old Fillet default back.
 #[test]
 fn operation_length_defaults_keep_every_other_operation_on_the_design_unit() {
     let h = design("in");
     let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.extrude").unwrap_or_else(|| panic!("no dialog for solid.extrude"));
     let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
-    assert_eq!(values[0], "10 in", "a new Extrude in an inch design");
+    assert_eq!(values[0], "0.5 in", "a new Extrude in an inch design starts at 10 mm, snapped");
 
     let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.chamfer").unwrap_or_else(|| panic!("no dialog for solid.chamfer"));
     let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
@@ -732,27 +745,28 @@ fn operation_length_defaults_keep_every_other_operation_on_the_design_unit() {
     assert_eq!(values, vec!["2 in".to_string(), "2 in".to_string()], "the preference keeps the old Fillet default");
 }
 
-/// A new Extrude's distance (`extrude_start`): 10 in the design's unit by default, as before; the
-/// last new extrude's distance or a typed length when asked for; and 10 again where that value
-/// isn't a usable length. The remembered distance is kept with the preferences.
+/// A new Extrude's distance (`extrude_start`): 10 mm by default, shown in the design's unit
+/// snapped to a round number of it (#7407); the last new extrude's distance or a typed length
+/// when asked for; and the 10 mm again where that value isn't a usable length. The remembered
+/// distance is kept with the preferences.
 #[test]
-fn new_extrude_starts_at_ten_unless_the_preference_asks_for_the_last_or_a_typed_distance() {
+fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typed_distance() {
     let opened = |h: &Harness| match crate::dialogs::Dialog::for_command(&h.app, "solid.extrude").map(|d| d.kind) {
         Some(Kind::Extrude { distance, .. }) => distance,
         _ => panic!("no dialog for solid.extrude"),
     };
     let mut h = design("in");
     assert_eq!(h.app.preferences.extrude_start, crate::prefs::ExtrudeStart::Fixed);
-    assert_eq!(opened(&h), "10 in", "the default is unchanged");
+    assert_eq!(opened(&h), "0.5 in", "the default is 10 mm, snapped to a round inch number");
     // Fixed ignores whatever was applied or typed.
     h.call("ui.prefs", json!({"extrude_custom_distance": "25 mm", "extrude_last_distance": "7 mm"}));
-    assert_eq!(opened(&h), "10 in");
+    assert_eq!(opened(&h), "0.5 in");
     h.call("ui.prefs", json!({"extrude_start": "custom"}));
     assert_eq!(opened(&h), "25 mm");
     h.call("ui.prefs", json!({"extrude_custom_distance": "nonsense"}));
-    assert_eq!(opened(&h), "10 in", "a custom value that isn't a length gives the fixed 10");
+    assert_eq!(opened(&h), "0.5 in", "a custom value that isn't a length gives the fixed 10 mm");
     h.call("ui.prefs", json!({"extrude_start": "last_used", "extrude_last_distance": ""}));
-    assert_eq!(opened(&h), "10 in", "no extrude applied yet");
+    assert_eq!(opened(&h), "0.5 in", "no extrude applied yet");
     h.call("ui.prefs", json!({"extrude_last_distance": "7 mm"}));
     assert_eq!(opened(&h), "7 mm");
     let mut other = design("in");

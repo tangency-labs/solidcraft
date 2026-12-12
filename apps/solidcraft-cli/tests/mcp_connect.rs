@@ -396,6 +396,45 @@ mod scratch_cleanup {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A client on Windows stops its server by terminating it, so the server's own shutdown never
+    /// runs: Windows removes the empty scratch folder as the process ends, where each such run
+    /// used to leave one in the temporary folder. A file left in the folder keeps it.
+    #[cfg(windows)]
+    #[test]
+    fn a_terminated_server_leaves_no_empty_scratch_folder() {
+        for keep in [false, true] {
+            let (dir, mut command) = command(if keep { "terminated-nonempty" } else { "terminated" });
+            let mut child = command.spawn().unwrap();
+            let mut input = child.stdin.take().unwrap();
+            writeln!(input, "{}", initialize()).unwrap();
+            let mut reply = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
+            let scratch = scratch_folders(&dir);
+            assert_eq!(scratch.len(), 1, "the server made its scratch folder: {reply}");
+            let saved = scratch[0].join("keep.txt");
+            if keep {
+                std::fs::write(&saved, "saved output").unwrap();
+            }
+            child.kill().unwrap();
+            child.wait().unwrap();
+            drop(input);
+            if keep {
+                assert_eq!(std::fs::read_to_string(&saved).unwrap(), "saved output");
+            } else {
+                // Another program looking at the folder (a virus scanner) as the server ends
+                // keeps it listed until it lets go: a short while, not for good.
+                for _ in 0..100 {
+                    if scratch_folders(&dir).is_empty() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                assert!(scratch_folders(&dir).is_empty(), "a terminated server left {:?}", scratch_folders(&dir));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
     #[test]
     fn failed_screenshot_scratch_folder_is_removed_without_a_path_scope() {
         let (dir, mut command) = command("screenshot");
