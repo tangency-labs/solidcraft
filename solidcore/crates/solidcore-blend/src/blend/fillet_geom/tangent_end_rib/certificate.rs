@@ -676,6 +676,15 @@ impl Rib<'_, '_> {
     /// Krawczyk's test runs on `z = y − c(t)`, `c` the quadratic through the three Newton
     /// roots: `F(t, c(t))` is enclosed by its mean-value form about the middle, which
     /// shrinks with the piece's width squared where a fixed centre's shrinks with it once.
+    /// Its slope is `S_sigma sigma′ + F_y c′` with `c′ = beta + 2 (t − t_m) gamma`, taken as
+    /// `F_y beta + 2 (t − t_m) (F_y gamma)`: each product is summed over the Jacobian's
+    /// columns before the piece's `t − t_m` scales it. Near a tangent end the roots are ill
+    /// conditioned along the Jacobian's least singular direction, and `gamma`, their second
+    /// difference over `h²`, carries their rounding magnified by `1 / h²`; that part lies
+    /// along the direction the columns cancel in, so `F_y gamma` stays small, while a column
+    /// scaled by its own `beta_i + 2 (t − t_m) gamma_i` is as wide as `gamma_i` is large, and
+    /// the three widths add (#28037: `F(t, c(t))` kept a width of 1e-9 to 6e-9 mm on pieces
+    /// 1.5e-5 to 5e-7 wide, which no halving shrank, against the `u` row of `C` of 1.4e5).
     /// `None` also where an end's box ([`End::root`]) is not inside the path there: its
     /// errors are then not proved to be the path's.
     fn path_over(&self, a: &End, b: &End, mid: [f64; 3]) -> Result<Option<Path>> {
@@ -701,7 +710,10 @@ impl Rib<'_, '_> {
         let d = t - Ivl::from(tm);
         let two = Ivl::from(2.0);
         let c = coef.map(|(m, be, ga)| Ivl::from(m) + Ivl::from(be) * d + Ivl::from(ga) * (d * d));
-        let [dc0, dc1, dc2] = coef.map(|(_, be, ga)| Ivl::from(be) + two * Ivl::from(ga) * d);
+        let [be, ga] = [
+            coef.map(|(_, be, _)| Ivl::from(be)),
+            coef.map(|(_, _, ga)| Ivl::from(ga)),
+        ];
         let shift = |[z0, z1, z2]: [Ivl; 3]| {
             let [c0, c1, c2] = c;
             [c0 + z0, c1 + z1, c2 + z2]
@@ -719,9 +731,17 @@ impl Rib<'_, '_> {
             let Some(e) = partials_over(self.end, cu, cv, 1) else {
                 return Ok(None);
             };
+            // F_y c′ = F_y beta + 2 (t − t_m) (F_y gamma): each product summed over the
+            // Jacobian's columns before t − t_m scales it
+            let jac = |[c0, c1, c2]: [Ivl; 3]| {
+                v_add(
+                    v_scale(s(0, 1), c0),
+                    neg(v_add(v_scale(e.at(1, 0), c1), v_scale(e.at(0, 1), c2))),
+                )
+            };
             let slope = v_add(
-                v_add(v_scale(s(1, 0), ds), v_scale(s(0, 1), dc0)),
-                neg(v_add(v_scale(e.at(1, 0), dc1), v_scale(e.at(0, 1), dc2))),
+                v_add(v_scale(s(1, 0), ds), jac(be)),
+                v_scale(jac(ga), two * d),
             );
             // (with a standoff F's derivative in t gains lambda' n)
             let slope = match self.shift(t) {
