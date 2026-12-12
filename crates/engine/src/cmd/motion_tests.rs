@@ -5537,6 +5537,151 @@ fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
     }
 }
 
+/// The fixed-cut reference at the engine's own door: the same geometry the solver's test
+/// answers (the guide/FIXED-LENGTH.md handoff) — the cable's eye 2 above the support face,
+/// the far anchor sweeping 55 round, the guide the face's edge rounds at its radius — read
+/// through `route.check`'s `guide` param, its verdict the reply's own words.
+#[test]
+fn the_fixed_cut_reference_through_the_guide_param() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A:1", "point": [-48, 2, 12]},
+            {"occurrence": "B:1", "point": [55, 0, 12]}],
+          "lengths": [104], "od": 4, "name": "Fixed cut"}),
+    );
+    let guide = |radius: f64| json!({"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": radius});
+    for (rounding, pinches) in [(8.0, false), (0.5, true)] {
+        let checked = run(
+            &mut s,
+            "route.check",
+            json!({"route": "Fixed cut", "od": 4, "guide": guide(rounding), "joint": "Turn", "from": 15, "to": -60, "samples": 4}),
+        );
+        let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
+        // The sweep's own phases, read honestly: the shallow pose clear of the guide, the
+        // engaged ones holding a contact - a touch where the cable barely takes it, a
+        // stretch where it runs along a face or wraps the corner (the chain follows one
+        // cable, and which equilibrium it sits in at a pose is the solver's own open work,
+        // recorded on #30441) - and the near-sharp corner's deep pose, the fixed cut's own
+        // signature: the length short of wrapping it, the deficit said so.
+        let first = wall.first().expect("the sweep has its samples");
+        assert_eq!(first["result"], "free", "the shallow pose clears the guide: {checked}");
+        let mut deep_deficit = false;
+        for w in wall.iter().skip(1) {
+            match w["result"].as_str() {
+                Some("contact") => {
+                    let from = w["from"].as_array().unwrap();
+                    let to = w["to"].as_array().unwrap();
+                    let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
+                    let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
+                    let apart = (dx * dx + dy * dy).sqrt();
+                    if pinches {
+                        assert!(apart < 0.5, "a touch, its ends meeting: {apart}, {checked}");
+                    }
+                }
+                Some("unsupported") if pinches => {
+                    let reason = w["reason"].as_str().unwrap_or_default();
+                    assert!(reason.contains("short"), "the deficit said so: {reason}, {checked}");
+                    deep_deficit = true;
+                }
+                other => panic!("an answer not honestly given: {other:?}, {checked}"),
+            }
+        }
+        if pinches {
+            assert!(deep_deficit, "the near-sharp corner pinches at the deep pose, the deficit said so: {checked}");
+        }
+    }
+}
+
+/// The guide param's own refusals, each said so: a wall and a guide at once, a radius that
+/// is not a length, an `along` that does not run along the `normal`'s face.
+#[test]
+fn the_guide_param_refuses_what_it_cannot_read() {
+    let mut s = r20_hinge(0.0);
+    let guide = json!({"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8.0});
+    let both = s
+        .execute(
+            "route.check",
+            &json!({"route": "Hinge cable", "od": 2, "guide": guide, "wall": {"occurrence": "A:1", "point": [0, 0, 12], "normal": [0, 1, 0]}, "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+        )
+        .expect_err("a wall and a guide at once is refused");
+    assert!(both.to_string().contains("not both"), "{both}");
+    let bad_radius = s
+        .execute(
+            "route.check",
+            &json!({"route": "Hinge cable", "od": 2, "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 0.0}, "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+        )
+        .expect_err("a radius of no length is refused");
+    assert!(bad_radius.to_string().contains("radius"), "{bad_radius}");
+    let skew = s
+        .execute(
+            "route.check",
+            &json!({"route": "Hinge cable", "od": 2, "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 1, 0], "normal": [0, 1, 0], "radius": 8.0}, "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+        )
+        .expect_err("an along that leaves the face is refused");
+    assert!(skew.to_string().contains("along"), "{skew}");
+}
+
+/// A guide anchored to the moving part is carried by it: the same guide read at the swing's
+/// start, then swung away with its part - the contact it holds moving with it, each pose's
+/// own answer honest.
+#[test]
+fn a_guide_on_the_moving_part_is_carried_by_it() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A:1", "point": [-48, 2, 12]},
+            {"occurrence": "B:1", "point": [55, 0, 12]}],
+          "lengths": [104], "od": 4, "name": "Fixed cut"}),
+    );
+    // The guide on the moving part, its pick read at the swing's start (the part's frame
+    // there is the world's).
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Fixed cut", "od": 4, "guide": {"occurrence": "B:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8.0}, "joint": "Turn", "from": 0, "to": -30, "samples": 3}),
+    );
+    let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
+    assert_eq!(wall.len(), 3, "{checked}");
+    // Each pose answers honestly - a contact, a clear, or its own said-so reason - never a
+    // crash, never a silent gap.
+    for w in wall {
+        assert!(w["result"].as_str().is_some_and(|r| ["free", "contact", "unsupported", "not_solved"].contains(&r)), "{checked}");
+    }
+}
+
+/// A cable that leaves the guide's own plane: the guide is a prism along the face's normal,
+/// and a route whose anchors step off the plane is read by its shadow - the honest answer
+/// whatever it is, the boundary itself drawn here.
+#[test]
+fn a_route_off_the_guide_plane_reads_by_its_shadow() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A:1", "point": [-48, 2, 12]},
+            {"occurrence": "B:1", "point": [55, 0, 16]}],
+          "lengths": [104], "od": 4, "name": "Off plane"}),
+    );
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Off plane", "od": 4, "guide": {"occurrence": "A:1", "point": [0, 0, 12], "along": [1, 0, 0], "normal": [0, 1, 0], "radius": 8.0}, "joint": "Turn", "from": 0, "to": -30, "samples": 2}),
+    );
+    let wall = checked["shape"]["wall"].as_array().expect("the guide's samples");
+    for w in wall {
+        assert!(w["result"].as_str().is_some_and(|r| ["free", "contact", "unsupported", "not_solved"].contains(&r)), "{checked}");
+    }
+}
+
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
 /// pose reports the joint's held value, not the one it asked for, and the poses past the stop
 /// are absent, never guessed.

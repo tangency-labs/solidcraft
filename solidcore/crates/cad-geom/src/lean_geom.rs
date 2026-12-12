@@ -164,14 +164,25 @@ impl GuideProfile {
     /// profile the solve leans on is the centreline's: the corner's arc grown by the
     /// cable's radius, the support plane lifted by it, both about the material's own
     /// corner centre.
-    pub fn over_edge(point: Vec3, along: Vec3, normal: Vec3, corner_radius: f64, cable_radius: f64) -> Option<Self> {
+    pub fn over_edge(
+        point: Vec3,
+        along: Vec3,
+        normal: Vec3,
+        corner_radius: f64,
+        cable_radius: f64,
+    ) -> Option<Self> {
         let along = along.normalized().filter(|v| v.is_finite())?;
         let normal = normal.normalized().filter(|v| v.is_finite())?;
         // The edge runs along the face: its direction lies in the face's plane.
         if along.dot(normal).abs() > 1e-6 {
             return None;
         }
-        if !corner_radius.is_finite() || !(0.0..=1e6).contains(&corner_radius) || !cable_radius.is_finite() || cable_radius < 0.0 {
+        if !corner_radius.is_finite()
+            || corner_radius <= 0.0
+            || corner_radius > 1e6
+            || !cable_radius.is_finite()
+            || cable_radius < 0.0
+        {
             return None;
         }
         Some(GuideProfile {
@@ -387,6 +398,47 @@ mod guide_tests {
         Vec3::new(x, y, 0.0)
     }
 
+    #[test]
+    fn a_guide_over_an_edge_derives_its_own_profile() {
+        // The fixed-cut reference's own numbers: the edge at the origin, the support face's
+        // normal up, the cable's way +x, the corner R8, the cable OD 4 (its radius 2). The
+        // centreline's profile: the tangency 2 above the face and 8 back along it, the arc
+        // about the material's own corner centre, the radius grown by the cable's own.
+        let profile = GuideProfile::over_edge(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            8.0,
+            2.0,
+        )
+        .unwrap();
+        assert_eq!(profile.join, Vec3::new(-8.0, 2.0, 0.0));
+        assert_eq!(profile.centre, Vec3::new(-8.0, -8.0, 0.0));
+        assert_eq!(profile.along, Vec3::new(1.0, 0.0, 0.0));
+        assert_eq!(profile.radius, 10.0);
+        // An `along` that leaves the face is no edge: refused.
+        assert!(
+            GuideProfile::over_edge(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                8.0,
+                2.0
+            )
+            .is_none()
+        );
+        // A corner of no radius is no corner: refused.
+        assert!(
+            GuideProfile::over_edge(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                0.0,
+                2.0
+            )
+            .is_none()
+        );
+    }
     #[test]
     fn the_guides_own_path_walks_line_then_corner() {
         // The fixed-cut guide's R8 corner: the join at (-8, 2), the centre at (-8, -8), the
