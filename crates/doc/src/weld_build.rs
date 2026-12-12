@@ -809,16 +809,48 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// on the far side of the standing part), or one bead on each.
 /// Also the `start` pick its intermittent lengths chose afresh (T345), from the side picked.
 fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
-    // a run closed round its joint (a ring round a stud, a rod or a tube) has one side only
+    // a run closed round its joint (a ring round a stud, a rod or a tube)
     let closed = fillet_runs_closed(s, parts);
     // all around a part standing on a flat foot: one bead round every edge of the foot, its
     // corners wrapped; where that does not build, a bead on each side as below
-    if s.all_around
-        && !closed
-        && let Some(around) = around_picks(s, parts)
-        && let Ok(built) = fillet_side(s, parts, level, false, Some(around), 0.0, false)
-    {
-        return Ok(built);
+    let around = if s.all_around && !closed { around_picks(s, parts) } else { None };
+    // all around, or closed round its joint, it keeps its side (12 Dec): the other side is the
+    // inside of a tube or a box section, both is inside and outside
+    if closed || around.is_some() {
+        let (inside, outside) = (s.both_sides || s.side == "other", s.both_sides || s.side != "other");
+        let built = if outside { Some(fillet_side(s, parts, level, false, around.clone(), 0.0, false)) } else { None };
+        // (where the joint all around does not build: a bead on each side, as below)
+        let falls_through = around.is_some() && !inside && !built.as_ref().is_some_and(Result::is_ok);
+        if !falls_through {
+            let joints = match &around {
+                Some(around) => around.clone(),
+                None => fillet_joints(&picked(s, "line", parts)?, parts).0,
+            };
+            let far = if !inside {
+                None
+            } else if has_inside(&joints, parts) {
+                Some(fillet_side(s, parts, level, true, around, 0.0, true))
+            } else {
+                Some(Err(WeldBuildRefusal::Picks(NO_INSIDE)))
+            };
+            return match (built, far) {
+                (Some(built), None) => built,
+                (None, Some(far)) => far,
+                (Some(built), Some(far)) => {
+                    let (mut built, start) = built?;
+                    // an inside that does not build: the outside alone, and the user told why
+                    match far {
+                        Ok((far, _)) => {
+                            built.bodies.extend(far.bodies);
+                            built.notices.extend(far.notices);
+                        }
+                        Err(why) => built.notices.push(WeldNotice::OtherSideNotBuilt { why: why.to_string() }),
+                    }
+                    Ok((built, start))
+                }
+                (None, None) => Err(WeldBuildRefusal::Picks("a fillet needs an edge, or the two faces that meet in its corner")),
+            };
+        }
     }
     if s.both_sides && !closed {
         let (mut built, start) = fillet_side(s, parts, level, false, None, 0.0, false)?;
@@ -873,6 +905,103 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         }
     }
     Ok((built, start))
+}
+
+/// Why a fillet all around has no other side: its standing part has no inside.
+const NO_INSIDE: &str = "this part has no inside to weld (a solid bar or a single wall): pick the arrow side";
+
+/// Whether the standing part of every joint in `joints` has an inside (a tube's, a box
+/// section's): at the root of the joint behind its wall ([`far_pick`]) the free sector
+/// ([`free_sector`]) is enclosed, its space running along one part into the other one across a
+/// hollow. The part the deposit lies on is carried from station to station: every joint must
+/// find the same one. False for a solid bar or a web, whose far side is out in the open.
+fn has_inside(joints: &[FilletPick], parts: &[(&str, &Body)]) -> bool {
+    let mut carried: Option<usize> = None;
+    !joints.is_empty()
+        && joints.iter().all(|pick| {
+            let Some((pair, on)) = far_pick(pick, parts).and_then(|far| joint_faces(&far, parts)) else { return false };
+            let Some(sector) = free_sector(pair, on, parts) else { return false };
+            // along the free ray beside one part, the space runs into the other part (across a
+            // tube's or a box's hollow to its far wall); out in the open it runs into nothing
+            let floor = (0..2).find(|&i| {
+                let wall = sector.labels[1 - i];
+                parts[wall].1.face_hits_by_ray(sector.witness, sector.edges[i]).is_ok_and(|hits| hits.iter().any(|h| h.distance > SECTOR_REACH))
+            });
+            floor.is_some_and(|i| *carried.get_or_insert(sector.labels[i]) == sector.labels[i])
+        })
+}
+
+/// How many short rays round a joint's root sample its free sector, and how long they are (mm):
+/// short against any bead, long against where the root is found.
+const SECTOR_RAYS: usize = 72;
+const SECTOR_REACH: f64 = 0.25;
+
+/// The free sector at a joint's root ([`free_sector`]).
+struct Sector {
+    /// A point inside the sector, off the root.
+    witness: [f64; 3],
+    /// The parts holding its two boundaries, in turning order.
+    labels: [usize; 2],
+    /// The directions of the free rays next to each boundary.
+    edges: [[f64; 3]; 2],
+}
+
+/// The free sector at the root of the joint named by `pair` (a point on each of its faces, each
+/// on the part, face and normal `on`): short rays round the root in the plane square to the
+/// seam, each classed by the part holding its end (on a face counts as held). The wedge comes
+/// from the parts' material, never from the angle between the normals, which only place the root
+/// and the seam's direction. `None` where the faces are near parallel at the root (under 5°: the
+/// seam is not pinned there), a ray cannot be classed, or the rays find no free run or more
+/// than one.
+fn free_sector(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<Sector> {
+    let (na, nb) = (on[0].2, on[1].2);
+    let t = cross(na, nb);
+    if dot(t, t).sqrt() < 5.0_f64.to_radians().sin() {
+        return None;
+    }
+    let t = vunit(t)?;
+    // the root: on both faces' tangent planes, from the point on the first
+    let u = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
+    let slope = dot(u, nb);
+    if slope.abs() < 1e-6 {
+        return None;
+    }
+    let root = vadd(pair[0], vscale(u, dot(vsub(pair[1], pair[0]), nb) / slope));
+    let v = cross(t, u);
+    let ray = |k: usize| {
+        let angle = std::f64::consts::TAU * k as f64 / SECTOR_RAYS as f64;
+        vadd(vscale(u, angle.cos()), vscale(v, angle.sin()))
+    };
+    let ends: Vec<Vec3> = (0..SECTOR_RAYS).map(|k| vadd(root, vscale(ray(k), SECTOR_REACH)).into()).collect();
+    // the part holding each ray's end (none: free)
+    let mut held: Vec<Option<usize>> = vec![None; SECTOR_RAYS];
+    for (i, (_, body)) in parts.iter().enumerate() {
+        if body.exact_bounds().is_ok_and(|b| !near_box([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z], root, 1.0)) {
+            continue;
+        }
+        let classes = body.classify_points(&ends).ok()?;
+        for (slot, class) in held.iter_mut().zip(classes) {
+            if slot.is_none() && class != solidcraft_kernel::PointClass::Outside {
+                *slot = Some(i);
+            }
+        }
+    }
+    // the free runs, round the circle from a held ray
+    let first_held = held.iter().position(Option::is_some)?;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for step in 1..=SECTOR_RAYS {
+        let k = (first_held + step) % SECTOR_RAYS;
+        let before = (k + SECTOR_RAYS - 1) % SECTOR_RAYS;
+        match (held[before], held[k]) {
+            (Some(_), None) => runs.push((step, step)),
+            (None, None) => runs.last_mut()?.1 = step,
+            _ => {}
+        }
+    }
+    let [(from, to)] = runs[..] else { return None };
+    let at = |step: usize| (first_held + step) % SECTOR_RAYS;
+    let labels = [held[at(from - 1)]?, held[at(to + 1)]?];
+    Some(Sector { witness: vadd(root, vscale(ray(at((from + to) / 2)), SECTOR_REACH)), labels, edges: [ray(at(from)), ray(at(to))] })
 }
 
 /// A bead across each end of a round bar lying on a flat face (a rod on a plate), for a fillet
@@ -1353,7 +1482,8 @@ fn fillet_side(
     let face = fillet_face(s);
     // a run closed round its joint (a ring round a stud, a rod or a tube) has no ends to shape
     let closed = picks.iter().all(|pick| closed_joint(pick, parts));
-    let ends = if closed { [End::Square; 2] } else { end_shapes(s) };
+    // (nor one all around, 12 Dec: the Weld panel offers it none)
+    let ends = if closed || s.all_around { [End::Square; 2] } else { end_shapes(s) };
     // a weld on the stretch of its joint left where another part stands on it (T241: weld all
     // found joints): along that stretch only, which the gap builder takes as its joint; the
     // direct and kernel builds below run the whole edge, through the other part
@@ -4120,12 +4250,33 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
         }
         match (named.len(), curved) {
             (0, _) => None,
-            (1, true) => Some("plug"),
+            // a hole's wall over another part: a plug or slot weld; any other round face of one
+            // part (a pipe's bevel at a 90° V, which `looks_across` cannot tell) with a part
+            // across a gap from it: a butt weld in that groove
+            (1, true) if picks.iter().any(|p| !p.2 && part_of(p.0).is_some_and(|i| hole_wall(parts, i, p.1, p.3))) => Some("plug"),
+            (1, true) => {
+                let (a, at) = (named[0], picks.first()?.3);
+                (0..parts.len())
+                    .filter(|&o| o != a)
+                    .any(|o| {
+                        let d = distance_within(parts[o].1, at, NEIGHBOUR_REACH);
+                        d > TOUCH && d <= NEIGHBOUR_REACH
+                    })
+                    .then_some("butt")
+            }
             (_, true) => Some("fillet"),
             (1, false) if picks.iter().any(|p| p.2) => Some("fillet"),
             _ => None,
         }
     })
+}
+
+/// Whether face `face` of part `part` (clicked at `at`) is a wall of a hole that opens over a
+/// part near it ([`crate::weld_plug::plug_holes`]): where a plug or slot weld goes.
+fn hole_wall(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3]) -> bool {
+    let near = |&o: &usize| o != part && distance_within(parts[o].1, at, NEIGHBOUR_REACH) <= NEIGHBOUR_REACH;
+    let holed = |o: usize| crate::weld_plug::plug_holes(parts[part].1, parts[o].1).is_ok_and(|holes| holes.iter().any(|h| h.faces.contains(&face)));
+    (0..parts.len()).filter(near).any(holed)
 }
 
 /// Whether face `face` of part `part` looks at another part near `at` (a point on the face): a

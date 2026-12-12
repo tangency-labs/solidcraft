@@ -292,6 +292,8 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             side_choice(sink, state, "side", "Side");
             let side_hint = if groove {
                 "Other side: welded from the opposite face. Both: one bead from each face of the double groove."
+            } else if state.weld_type == WeldType::Fillet && (state.closed_run || state.all_around) {
+                "Other side: inside the tube or box section. Both: inside and outside."
             } else if state.weld_type == WeldType::Edge {
                 "Other side: the plates' far ends, behind the joint. Both: one bead at each end."
             } else {
@@ -306,7 +308,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
         if state.weld_type == WeldType::Fillet {
             render(sink, [Field::toggle("all_around", tr!("ui.weld.all_around"), &mut state.all_around)]);
             let hint = if state.closed_run {
-                Some("This joint runs closed (a ring): the bead goes all the way round, with no ends and no other side.")
+                Some("This joint runs closed (a ring): the bead goes all the way round, with no ends.")
             } else if state.all_around {
                 Some("All around: the bead runs round the standing part's foot, its ends too.")
             } else {
@@ -324,12 +326,12 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
     });
 }
 
-/// Whether the bead can be built on the arrow side, the other side or both: a fillet (not one
-/// all around its joint, which has no side left to choose), and a groove weld whose plates are
-/// cut from both faces (an X or a K groove, as read from the parts).
+/// Whether the bead can be built on the arrow side, the other side or both: a fillet (all around
+/// its joint too, 12 Dec: the other side is the inside of a tube or a box section), and a groove
+/// weld whose plates are cut from both faces (an X or a K groove, as read from the parts).
 pub(super) fn sided(state: &WeldPanelState) -> bool {
     match state.weld_type {
-        WeldType::Fillet => !(state.closed_run || state.all_around),
+        WeldType::Fillet => true,
         // (an edge weld's other side: the plates' far ends behind the joint)
         WeldType::Edge => true,
         WeldType::Butt => matches!(state.groove, 7 | 8),
@@ -476,14 +478,20 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                         &mut state.root,
                         &[tr!("ui.weld.root.as_welded"), tr!("ui.weld.root.melt_through"), tr!("ui.weld.root.backing_run")],
                     ),
-                    Field::hint("root_hint", "Melt-through and backing run add a root bead under the plates."),
+                    // (the back run is on the root side of any fusion weld, ISO 2553:2019 3.13; on a
+                    // T joint ISO 9692-1:2003 Table 2 No. 2.10 lays it in the corner behind the stem)
+                    Field::hint(
+                        "root_hint",
+                        "Melt-through and backing run add a root bead on the root side: under the plates of a butt joint, in the corner behind the stem of a T joint.",
+                    ),
                 ],
             );
         }
         // a fillet's and an edge weld's bead take end shapes, its start's and its last end's
         // each (6c; a fillet closed round its joint has no ends). English for now, as the Length
         // section.
-        let ring = state.weld_type == WeldType::Fillet && state.closed_run;
+        // (nor one all around, 12 Dec)
+        let ring = state.weld_type == WeldType::Fillet && (state.closed_run || state.all_around);
         if matches!(state.weld_type, WeldType::Fillet | WeldType::Edge) && !ring {
             let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
             render(

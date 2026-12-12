@@ -1099,7 +1099,7 @@ fn weld_side_is_three_icons_with_the_side_names_as_hover_text() {
 }
 
 #[test]
-fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
+fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     use crate::dialogs::tool_body::{Picks, ToolBody};
     use crate::tool_form::Field;
 
@@ -1130,22 +1130,23 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     state.spans = true;
     assert!(has(&shown(&mut state), "ends_hint"));
     state.spans = false;
-    // a ring round a stud is all around by itself: no other side, no ends
+    // a ring round a tube is all around by itself, with no ends; it keeps its side (12 Dec: other
+    // side = the tube's inside, both = inside and outside) (Test change: the side was hidden)
     state.closed_run = true;
     state.side = 1;
     let closed = shown(&mut state);
     assert!(
-        has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
+        has(&closed, "all_around") && has(&closed, "all_around_hint") && has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
         "{closed:?}"
     );
-    // the side set in the symbol editor is kept; the editor says the ring has no other side
     assert_eq!((state.side, state.both_sides), (1, false));
-    assert!(super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("no other side")));
-    // all around an open joint: a bead on each side, so no side to choose; its ends stay
+    assert!(!super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("other side")), "the inside is built");
+    // all around an open joint keeps its side too, and has no ends (Test change: the side was
+    // hidden and the ends shown)
     state.closed_run = false;
     state.all_around = true;
     let around = shown(&mut state);
-    assert!(!has(&around, "side") && has(&around, "ends") && has(&around, "all_around_hint"), "{around:?}");
+    assert!(has(&around, "side") && !has(&around, "ends") && !has(&around, "last_end") && has(&around, "all_around_hint"), "{around:?}");
     // another weld type has no such mark in the panel
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));

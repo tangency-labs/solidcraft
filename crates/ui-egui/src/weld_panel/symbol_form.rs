@@ -171,12 +171,14 @@ pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
     let mut said = Vec::new();
     let name = |state: &WeldPanelState| tr(state.weld_type.info().label).to_owned();
     let other = sides_on(state).1;
-    if other && state.weld_type == WeldType::Fillet && state.closed_run {
-        said.push("The fillet runs closed round its joint, so it has no other side: the other side is on the symbol only.".to_owned());
-    } else if other && !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge) {
+    // (a fillet all around or closed round its joint keeps its side: the other side is the inside
+    // of a tube or a box section)
+    if other && !matches!(state.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge) {
         said.push(format!("{} welds are built where they are picked, on no side: the other side is on the symbol only.", name(state)));
     }
-    if state.all_around && state.weld_type != WeldType::Fillet {
+    // (an edge weld whose picked edges close a loop is built all around)
+    let edge_loop = state.weld_type == WeldType::Edge && state.closed_run;
+    if state.all_around && state.weld_type != WeldType::Fillet && !edge_loop {
         said.push("All around is built on fillets only: here it is a mark on the symbol.".to_owned());
     }
     for side in std::iter::once(state).chain(state.other.as_deref().filter(|_| state.both_sides)) {

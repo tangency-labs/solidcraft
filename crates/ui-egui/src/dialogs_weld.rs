@@ -362,8 +362,12 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             if let Ok(preview) = &built.beads {
                 app.session.keep_weld_preview(built.from.0, &built.from.1, preview.beads.clone());
             }
+            // edges picked all round the plates close an edge weld's loop: all around as well
+            let loop_closed = built.beads.as_ref().is_ok_and(|preview| {
+                solidcraft_engine::doc::weld_build::WeldNotice::AllAround.text().is_some_and(|all| preview.notes.contains(&all))
+            });
             show_preview(state, built.beads);
-            read_closed(state, built.closed);
+            read_closed(state, built.closed || loop_closed);
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
             if built.groove != state.read_groove {
