@@ -1191,6 +1191,18 @@ fn hide_all_sketches_from_the_design_menu_is_one_undo_step() {
 
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(shown(&app), [true, true]);
+
+    // #31115: with everything showing the menu keeps Show All Sketches away, as it does Show All
+    // Bodies; once hidden, the way back comes from the same menu at the same scope in one undo step.
+    let entries = context_menu::entries(&app, &Target::Component { id: 0 });
+    assert!(!entries.iter().any(|i| i.label == "Show All Sketches"));
+    act(&mut app, &Target::Component { id: 0 }, "Hide All Sketches");
+    let entries = context_menu::entries(&app, &Target::Component { id: 0 });
+    assert!(entries.iter().any(|i| i.label == "Show All Sketches"));
+    let undo = app.session.undo.len();
+    act(&mut app, &Target::Component { id: 0 }, "Show All Sketches");
+    assert_eq!(shown(&app), [true, true]);
+    assert_eq!(app.session.undo.len(), undo + 1);
 }
 
 #[test]
