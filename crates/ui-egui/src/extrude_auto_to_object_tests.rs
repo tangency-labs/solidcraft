@@ -876,3 +876,46 @@ fn editing_an_older_join_to_object_keeps_its_hidden_to_body_joined() {
     assert!(h.app.dialog.is_none(), "OK closed it");
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "the hidden target stays joined");
 }
+
+/// The frames that draw one To Object pick ask for its height once, not at every frame: on a
+/// face among complex fillets each answer held the window for seconds (#30787).
+#[test]
+fn a_to_object_pick_is_measured_once_for_the_frames_that_draw_it() {
+    let mut h = scene_with(false);
+    h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
+    let before = crate::canvas::heights_found();
+    assert!(click(&mut h, curved_hit));
+    h.frames(10);
+    assert_eq!(crate::canvas::heights_found() - before, 1);
+}
+
+/// A kept height is the one the model gives, for each end, place and model of its own.
+#[test]
+fn a_kept_object_height_is_the_models_own() {
+    use solidcraft_engine::doc::ObjectEnd;
+    let with_radius = |radius: f64| {
+        let mut h = Harness::new();
+        h.app.run("solid.cylinder", json!({"radius": radius, "height": 30, "base": [70, 10, 0]})).unwrap();
+        crate::open_meshing::session_world(&h.app.session)
+    };
+    let worlds = [with_radius(5.0), with_radius(4.0)];
+    let plane = cad_values::Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap();
+    // Both ways along the line through the cylinder's middle, and off it.
+    let asked = [(66.0, 10.0), (74.0, 10.0), (66.0, 12.0)].map(|(x, y)| (Vec3::new(0.0, y, 5.0), Vec3::new(x, y, 5.0)));
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        for st in &worlds {
+            for end in [ObjectEnd::From, ObjectEnd::To] {
+                for (centre, p) in asked {
+                    let kept = crate::canvas::object_height(st, end, &plane, centre, p);
+                    assert_eq!(crate::canvas::object_height(st, end, &plane, centre, p).to_bits(), kept.to_bits(), "asked again");
+                    assert_eq!(kept.to_bits(), end.height(st, &plane, centre, p).to_bits(), "the model's own");
+                    answers.push(kept);
+                }
+            }
+        }
+    }
+    // The near side of the first cylinder and of the second, along X.
+    assert!((answers[0] - 65.0).abs() < 1e-9 && (answers[6] - 66.0).abs() < 1e-9, "{answers:?}");
+}

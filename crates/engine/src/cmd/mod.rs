@@ -325,7 +325,7 @@ pub(crate) use component::matrix::tolerance as matrix_tolerance;
 pub(crate) use component::matrix::with_exprs as matrix_with_exprs;
 pub(crate) use component::move_vector;
 pub(crate) use measure_sel::measure_items;
-pub(crate) use measure_sel::shape_of;
+pub(crate) use measure_sel::{face_shape_of, shape_of};
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;

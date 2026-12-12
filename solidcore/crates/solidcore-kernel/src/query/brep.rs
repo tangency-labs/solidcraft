@@ -118,7 +118,7 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::api_intersectors::{
-    intersect_curve_face, intersect_curve_face_within, CurveHits, CURVE_TOLERANCE,
+    intersect_curve_face_keeping, CurveHits, CURVE_TOLERANCE,
 };
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::topology_solver::p1::TopologySolver;
@@ -1050,7 +1050,9 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
         if ray_clear_of_face(k, b, f, ray, solve_reach)? {
             continue;
         }
-        if let Some(found) = solved(intersect_curve_face_within(k, &segment, b, f, tolerance))? {
+        let mut caches = FaceCaches::new();
+        let first = intersect_curve_face_keeping(k, &segment, b, f, tolerance, &mut caches);
+        if let Some(found) = solved(first)? {
             for curve in &found.curves {
                 let interval = curve.natural_interval();
                 let p = curve.evaluate_point(k, interval.min())?;
@@ -1067,7 +1069,9 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
-        if let Some(found) = solved(intersect_curve_face(k, &segment, b, f))? {
+        // (on the cache the first made of the face, the costly part of a solve on a blend)
+        let second = intersect_curve_face_keeping(k, &segment, b, f, CURVE_TOLERANCE, &mut caches);
+        if let Some(found) = solved(second)? {
             points.extend(found.points);
         }
     }
@@ -1139,7 +1143,10 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
 /// edges ([`qf1::calculate_bounding_box`]), grown by the face's tolerance as the B-rep's box
 /// grows it ([`calculate_bounding_box`]): the face lies between its edges, which may lie off
 /// its plane by that much. That of any other face is its surface's certified box over the
-/// face's UV domain ([`Surface::certified_bounding_box`]), the domain the solves run over.
+/// face's UV domain ([`Surface::certified_bounding_box`]), the domain the solves run over; a
+/// blend's is its net's, grown by the net's bound from the definition
+/// ([`crate::surface::procedural_blend::ProceduralBlend::calculate_bounding_box`]), by which
+/// the solves' own tree rules the line out.
 /// Only ever a saving: a face with no such box, or an empty one, is not ruled out.
 ///
 /// # Errors
@@ -1161,7 +1168,13 @@ fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> R
         let Some(domain) = qf1::probe(face::p2::uv_domain(b, f))? else {
             return Ok(false);
         };
-        qf1::probe(surface.certified_bounding_box(k, &domain))?.flatten()
+        match surface.kind() {
+            SurfaceKind::ProceduralBlend(blend) if blend.bound().is_finite() => {
+                let boxes = surface.calculate_bounding_box(k, &domain, [true, false, false], false);
+                qf1::probe(boxes)?.and_then(|boxes| boxes.normal_box)
+            }
+            _ => qf1::probe(surface.certified_bounding_box(k, &domain))?.flatten(),
+        }
     };
     Ok(face_box.is_some_and(|face_box| {
         !face_box.has_negative_volume() && !face_box.meets_ray(ray.origin, ray.direction, reach)
@@ -3436,6 +3449,47 @@ mod tests {
                 .unwrap();
         assert_eq!(near_and_met(&k, &mut cylinder, 3.0, 10.0), (1, 2));
         assert_eq!(near_and_met(&k, &mut cylinder, 12.0, 10.0), (0, 0));
+    }
+
+    /// A blend held by its definition is passed clear of by its net's box too: the ball of
+    /// radius 2 rolled along x over the planes y = 0 and z = 0 (a quarter cylinder about
+    /// y = z = 2, its net within 0..2 of y and z). Along +y, the ray at z = 1 meets it once, at
+    /// y = 2 - sqrt(3); 0.005 past its edge z = 2 the ray is near it and meets nothing; at
+    /// z = 3 it is clear of it.
+    #[test]
+    fn a_ray_is_clear_of_a_blend_whose_net_it_passes() {
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        let (mut k, blend) = crate::surface::extend::test_support::round_blend(1, true);
+        assert!(blend.bound() < 1e-6, "{}", blend.bound());
+        let domain = blend.net().natural_uv_domain();
+        let unset = crate::geom::tol::USE_DEFAULT;
+        let mut b = crate::topology::brep::p3::new_brep(&mut k, unset, unset).unwrap();
+        let mut state = bp2::ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = crate::topology::topology_traverser::Marks::default();
+        let this_face = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        let face = create_face_from_surface(&mut k, &mut b, Some(blend.into()), &domain, &mut fenv)
+            .unwrap();
+        // whether the ray at `z` is clear of the face, and where it meets it
+        let mut at = |z: f64| {
+            let ray = Ray::new(Point3::new(5.0, -20.0, z), Vec3::new(0.0, 1.0, 0.0)).unwrap();
+            let reach = brep_zone_tol_3d(&k, &b, SmallTopoType::NormalSize).max(CURVE_TOLERANCE);
+            let clear = ray_clear_of_face(&k, &b, face, ray, reach).unwrap();
+            (clear, face_hits(&k, &mut b, ray).unwrap())
+        };
+        let (clear, hits) = at(1.0);
+        assert!(!clear);
+        let [hit] = hits.as_slice() else {
+            panic!("{hits:?}")
+        };
+        assert!((hit.point.y - (2.0 - 3f64.sqrt())).abs() < 1e-6, "{hit:?}");
+        assert_eq!(at(2.005), (false, Vec::new()));
+        assert_eq!(at(3.0), (true, Vec::new()));
     }
 
     /// A ray's direction is made unit whatever its finite length: (1e200, 0, 0), whose squared

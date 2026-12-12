@@ -8,6 +8,7 @@ use solidcore_ops::axial_section::Revolved;
 use solidcore_ops::eval_surface::ExactSurface as RecordSurfaceEval;
 use solidcore_ops::face_surface::{Exact, FaceSurface as ExactSurface};
 use solidcore_record::Vec3;
+use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
 use solidcore_record::brep::{Brep, Curve, Face, Surface};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
@@ -343,7 +344,16 @@ fn find_torus(eval: &RecordSurfaceEval, u0: f64, u1: f64, v0: f64, v1: f64, tol:
 /// The analytic surface of face `face` of the record `b`, as the record holds it; a round kept
 /// as its definition is the torus that definition gives, when it is one.
 pub(crate) fn surface_of(b: &Brep, face: usize) -> Option<FaceSurface> {
-    if matches!(b.faces.get(face)?.surface, Surface::Blend { .. }) {
+    if let Surface::Blend { definition } = &b.faces.get(face)?.surface {
+        // Only a round of the exact circle class is ever a torus
+        // (`solidcore::surface::face_evaluation::circle_round_torus`). Any other blend has no
+        // analytic surface, and building it only to say so proves its net against its definition
+        // again, seconds of work for a complex fillet (#30787).
+        if !matches!(definition.as_ref(), BlendDefinition::ExactRound(round) if round.class == ExactClassRecord::Circle) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::BLENDS_BUILT.with(|n| n.set(n.get() + 1));
         return match *ExactSurface::of(b, face).ok()?.exact() {
             Exact::Torus { centre, axis, major, minor } => {
                 Some(FaceSurface::Torus { center: Vec3::from(centre), axis: Vec3::from(axis).unit()?, major, minor })
@@ -720,6 +730,45 @@ fn carried_levels(surface: &FaceSurface, plane: &solidcore_record::Plane, points
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    thread_local! {
+        /// How many blends [`surface_of`] built from their definitions on this thread.
+        pub(super) static BLENDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Asking a fillet's surface builds it only where it can be a torus (#30787): a round between
+    /// crossing cylinders, whose ball's centre runs on no circle, has no analytic surface, and
+    /// building it proves its net against its definition again. The answer is the one building
+    /// every blend gives.
+    #[test]
+    fn only_a_round_that_can_be_a_torus_is_built_to_name_its_surface() {
+        let pipe = crate::cylinder(Vec3::new(-30.0, 0.0, 0.0), Vec3::X, 10.0, 60.0).unwrap();
+        let boss = crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 25.0).unwrap();
+        let joined = crate::boolean(&pipe, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        let crossing = crate::fillet(&joined, &[Vec3::new(5.0, 0.0, 10.0)], 1.0).unwrap();
+        let body = crate::fillet(&crossing, &[Vec3::new(5.0, 0.0, 25.0)], 1.0).unwrap();
+        let record = body.record();
+        let (mut tori, mut others) = (0, 0);
+        for face in 0..record.faces.len() {
+            let Surface::Blend { definition } = &record.faces[face].surface else { continue };
+            let built = match ExactSurface::of(record, face).ok().map(|s| s.exact().clone()) {
+                Some(Exact::Torus { centre, axis, major, minor }) => {
+                    Some(FaceSurface::Torus { center: Vec3::from(centre), axis: Vec3::from(axis).unit().unwrap(), major, minor })
+                }
+                _ => None,
+            };
+            let before = BLENDS_BUILT.with(std::cell::Cell::get);
+            assert_eq!(face_surface(&body, face), built, "face {face}: {definition:?}");
+            let made = BLENDS_BUILT.with(std::cell::Cell::get) - before;
+            assert_eq!(made, usize::from(built.is_some()), "face {face}: {definition:?}");
+            if built.is_some() {
+                tori += 1;
+            } else {
+                others += 1;
+            }
+        }
+        assert!(tori > 0 && others > 0, "{tori} tori, {others} other blends");
+    }
 
     fn near(a: Option<Vec3>, b: Vec3) -> bool {
         a.is_some_and(|a| a.dist(b) < 1e-12)

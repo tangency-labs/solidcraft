@@ -341,6 +341,86 @@ fn profile(ss: &solidcraft_doc::SolvedSketch, index: usize) -> Option<Item> {
     Some(Item { geo, dir: planar, json, shape, slot, exact: None })
 }
 
+/// The surface face `index` of `b` lies on.
+fn surface_of(b: &solidcraft_doc::ModelBody, index: usize) -> Option<solidcraft_kernel::FaceSurface> {
+    #[cfg(test)]
+    SURFACES_READ.with(|n| n.set(n.get() + 1));
+    solidcraft_kernel::face_surface(&b.body, index)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many faces' surfaces this thread read ([`surface_of`]).
+    static SURFACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A picked face's patch, triangles and exact shape, with nothing measured on it.
+struct FaceGeo {
+    /// The faces of the surface the picked one is a piece of.
+    patch: Vec<usize>,
+    tris: Vec<[Vec3; 3]>,
+    /// The normal of a flat face.
+    planar: Option<UnitVec3>,
+    /// The triangles' corners.
+    verts: Vec<Vec3>,
+    surface: Option<solidcraft_kernel::FaceSurface>,
+    shape: Shape,
+}
+
+/// Face `index` of `b`, whose mesh is `m`.
+fn face_geo(b: &solidcraft_doc::ModelBody, m: &Mesh, index: usize) -> FaceGeo {
+    let patch = m.surface_patch(index);
+    let tris = patch.iter().flat_map(|f| face_tris(m, *f)).collect::<Vec<_>>();
+    let normals: Vec<UnitVec3> = tris.iter().filter_map(|[a, b, c]| (*b - *a).cross(*c - *a).unit()).collect();
+    let planar = normals.first().copied().filter(|n0| normals.iter().all(|n| n.dot(*n0) > 1.0 - 1e-6));
+    let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
+    let surface = surface_of(b, index);
+    let shape = match surface {
+        Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
+            super::measure_shape::cylinder(origin, axis, radius, &verts).unwrap_or(Shape::Other)
+        }
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) if planar.is_some() => Shape::Plane { point, normal },
+        None => match (planar, verts.first()) {
+            (Some(normal), Some(point)) => Shape::Plane { point: *point, normal },
+            _ => Shape::Other,
+        },
+        _ => Shape::Other,
+    };
+    FaceGeo { patch, tris, planar, verts, surface, shape }
+}
+
+/// A picked edge's points and shape, with nothing measured on it.
+struct EdgeGeo {
+    index: usize,
+    /// The pieces of the whole circle the edge is one of; the edge alone otherwise.
+    rim: Vec<usize>,
+    points: Vec<Vec3>,
+    /// The direction of a straight edge.
+    straight: Option<Vec3>,
+    shape: Shape,
+    /// Whether `shape` is the kernel's own.
+    exact: bool,
+}
+
+/// Edge `index` of `b`, whose mesh is `m`, picked at `point`.
+fn edge_geo(b: &solidcraft_doc::ModelBody, m: &Mesh, index: usize, point: Vec3) -> Option<EdgeGeo> {
+    let index = edge_index(m, Some(index), point)?;
+    let pts = m.edges.get(index)?;
+    let rim = m.circular_rim(index);
+    if rim.len() > 1 {
+        let points = rim.iter().filter_map(|&i| m.edges.get(i)).flat_map(|p| densify(p)).collect();
+        let (shape, exact) = edge_round(b, m, index, true).unwrap_or((Shape::Other, false));
+        return Some(EdgeGeo { index, rim, points, straight: None, shape, exact });
+    }
+    let (a, z) = (*pts.first()?, *pts.last()?);
+    let straight = (z - a).normalized().filter(|d| pts.iter().all(|p| (*p - a).cross(*d).len() < 1e-6 * (1.0 + a.dist(z))));
+    let (shape, exact) = match straight {
+        Some(_) => (Shape::Line { a, b: z }, false),
+        None => edge_round(b, m, index, false).unwrap_or((Shape::Other, false)),
+    };
+    Some(EdgeGeo { index, rim, points: densify(pts), straight, shape, exact })
+}
+
 /// A slot this cylindrical face is one end of, from the body's other faces.
 fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3]) -> Option<Slot> {
     let faces = m.tri_face.iter().map(|f| *f as usize + 1).max().unwrap_or(0);
@@ -354,7 +434,7 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
         }
     }
     let surfaces: Vec<(solidcraft_kernel::FaceSurface, Vec<Vec3>)> =
-        verts.into_iter().enumerate().filter_map(|(i, v)| Some((solidcraft_kernel::face_surface(&b.body, i)?, v))).collect();
+        verts.into_iter().enumerate().filter_map(|(i, v)| Some((surface_of(b, i)?, v))).collect();
     super::measure_shape::slot_from_faces(shape, pts, &surfaces)
 }
 
@@ -414,43 +494,30 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let index = edge_index(&m, Some(*index), *point)?;
+            let EdgeGeo { index, rim, points, straight, shape, exact } = edge_geo(b, &m, *index, *point)?;
             let pts = m.edges.get(index)?;
-            let rim = m.circular_rim(index);
             if rim.len() > 1 {
-                let pieces: Vec<&Vec<Vec3>> = rim.iter().filter_map(|&i| m.edges.get(i)).collect();
-                let len: f64 = pieces.iter().map(|p| polyline_len(p)).sum();
-                let points = pieces.iter().flat_map(|p| densify(p)).collect();
-                let (shape, exact) = edge_round(b, &m, index, true).unwrap_or((Shape::Other, false));
+                let len: f64 = rim.iter().filter_map(|&i| m.edges.get(i)).map(|p| polyline_len(p)).sum();
                 let mut json = json!({"type": "edge", "length_mm": curve_len(&shape, exact, len)});
                 add_round(&mut json, &shape);
                 let exact = Some(Exact::Edges { body: body.clone(), edges: rim.clone() });
                 return Some(Item { geo: Geo::Points(points), dir: None, json, shape, slot: None, exact });
             }
-            let (a, z) = (*pts.first()?, *pts.last()?);
-            let straight = (z - a).normalized().filter(|d| pts.iter().all(|p| (*p - a).cross(*d).len() < 1e-6 * (1.0 + a.dist(z))));
-            let (shape, exact) = match straight {
-                Some(_) => (Shape::Line { a, b: z }, false),
-                None => edge_round(b, &m, index, false).unwrap_or((Shape::Other, false)),
-            };
             let length = if straight.is_some() { polyline_len(pts) } else { body_edge_len(b, index, pts, Some((shape, exact)), edge_tolerance(&m)) };
             let mut json = json!({"type": "edge", "length_mm": length});
             add_round(&mut json, &shape);
             let exact = Some(Exact::Edges { body: body.clone(), edges: vec![index] });
-            Some(Item { geo: Geo::Points(densify(pts)), dir: straight, json, shape, slot: None, exact })
+            Some(Item { geo: Geo::Points(points), dir: straight, json, shape, slot: None, exact })
         }
         Sel::Face { body, index, .. } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let patch = m.surface_patch(*index);
-            let tris = patch.iter().flat_map(|f| face_tris(&m, *f)).collect::<Vec<_>>();
+            let FaceGeo { patch, tris, planar, verts, surface, shape } = face_geo(b, &m, *index);
             let on_mesh: f64 = tris.iter().map(|[a, b, c]| (*b - *a).cross(*c - *a).len() * 0.5).sum();
             // A face is measured on the surface it lies on and the exact edges around it, not
             // on the triangles of the display mesh, which run inside every curve: a curved
             // face's and a round hole's alike.
             let area = super::measure_exact::patch_area(&b.body, &m, &patch).unwrap_or(on_mesh);
-            let normals: Vec<UnitVec3> = tris.iter().filter_map(|[a, b, c]| (*b - *a).cross(*c - *a).unit()).collect();
-            let planar = normals.first().copied().filter(|n0| normals.iter().all(|n| n.dot(*n0) > 1.0 - 1e-6));
             let mut json = json!({"type": "face", "area_mm2": area, "planar": planar.is_some()});
             // Each border edge counts for what Measure shows for that edge on its own.
             let tol = edge_tolerance(&m);
@@ -465,19 +532,6 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                     json["inner_perimeter_mm"] = json!(inner);
                 }
             }
-            let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
-            let surface = solidcraft_kernel::face_surface(&b.body, *index);
-            let shape = match surface {
-                Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
-                    super::measure_shape::cylinder(origin, axis, radius, &verts).unwrap_or(Shape::Other)
-                }
-                Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) if planar.is_some() => Shape::Plane { point, normal },
-                None => match (planar, verts.first()) {
-                    (Some(normal), Some(point)) => Shape::Plane { point: *point, normal },
-                    _ => Shape::Other,
-                },
-                _ => Shape::Other,
-            };
             add_round(&mut json, &shape);
             super::measure_shape::add_curved(&mut json, surface);
             let slot = if matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
@@ -544,8 +598,38 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
 }
 
 /// A picked item's exact shape with its points (an edge's polyline) and triangles (a face's),
-/// as Measure sees it: what [`crate::snap`] takes an item's centres, middle and ends from.
-pub(crate) fn shape_of(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>, Vec<[Vec3; 3]>)> {
+/// as Measure sees it: what [`crate::snap`] takes an item's centres, middle and ends from. A
+/// hover asks for this, so an edge's length, a face's area and perimeter and the slot it ends,
+/// which reads the surface of every face of the body, are left out (#30787).
+pub(crate) fn shape_of(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>)> {
+    let world = s.world_state().ok()?;
+    if let Sel::Edge { body, index, point } = sel {
+        let b = world.body(body)?;
+        let edge = edge_geo(b, &b.mesh(), *index, *point)?;
+        return Some((edge.shape, edge.points));
+    }
+    let item = describe(s, &world, sel)?;
+    let Geo::Points(points) = item.geo else { return None };
+    Some((item.shape, points))
+}
+
+/// [`shape_of`] a face: its exact shape, its triangles and the surface it lies on.
+#[allow(clippy::type_complexity)]
+pub(crate) fn face_shape_of(b: &solidcraft_doc::ModelBody, index: usize) -> (Shape, Vec<[Vec3; 3]>, Option<solidcraft_kernel::FaceSurface>) {
+    let face = face_geo(b, &b.mesh(), index);
+    (face.shape, face.tris, face.surface)
+}
+
+/// How many faces' surfaces this thread has read.
+#[cfg(test)]
+pub(crate) fn surfaces_read() -> usize {
+    SURFACES_READ.with(std::cell::Cell::get)
+}
+
+/// A picked item's shape, points and triangles as a measurement of it has them: what
+/// [`shape_of`] and [`face_shape_of`] must give with nothing measured.
+#[cfg(test)]
+pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>, Vec<[Vec3; 3]>)> {
     let world = s.world_state().ok()?;
     let item = describe(s, &world, sel)?;
     Some(match item.geo {

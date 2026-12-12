@@ -371,9 +371,63 @@ pub(crate) fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane
         ObjectEnd::To => "To Object",
     };
     match crate::dialogs::object_place(&app.session, &d.inputs, label)? {
-        crate::dialogs::ObjectPlace::Point(p) => Some(end.height(&crate::open_meshing::session_world(&app.session), plane, centre, p)),
+        crate::dialogs::ObjectPlace::Point(p) => Some(object_height(&crate::open_meshing::session_world(&app.session), end, plane, centre, p)),
         crate::dialogs::ObjectPlace::Plane(to) => solidcraft_engine::doc::kernel::level_on_plane(plane, centre, &to).ok(),
     }
+}
+
+/// What [`object_height`] was asked: the model, the end, and the bits of the plane and points.
+type HeightAsked = (std::sync::Weak<solidcraft_engine::doc::ModelState>, ObjectEnd, [u64; 15]);
+
+thread_local! {
+    /// The last answers of [`object_height`], the last asked first: an extrude's window asks for
+    /// its From end and its To end in turn. The models are held weakly, so one gone since is not
+    /// kept alive by them.
+    static OBJECT_HEIGHTS: std::cell::RefCell<Vec<(HeightAsked, f64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    static HEIGHTS_FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`ObjectEnd::height`] in `st`, kept for the frames that ask the same again: it fires the
+/// kernel's exact rays at every face of the picked body, seconds of work where those are complex
+/// blends (#30787).
+pub(crate) fn object_height(
+    st: &std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    end: ObjectEnd,
+    plane: &cad_values::Plane,
+    centre: Vec3,
+    p: Vec3,
+) -> f64 {
+    /// The two ends of an extrude, each before and after what was last changed.
+    const KEPT: usize = 4;
+    let [o, x, y, c, p3] = [plane.origin, plane.x, plane.y, centre, p].map(|v| [v.x, v.y, v.z].map(f64::to_bits));
+    let mut bits = [0; 15];
+    bits.iter_mut().zip([o, x, y, c, p3].iter().flatten()).for_each(|(to, from)| *to = *from);
+    let known = OBJECT_HEIGHTS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        let same = |(model, e, b): &HeightAsked| *e == end && *b == bits && model.upgrade().is_some_and(|m| std::sync::Arc::ptr_eq(&m, st));
+        let at = kept.iter().position(|(asked, _)| same(asked))?;
+        kept.get_mut(..=at)?.rotate_right(1);
+        kept.first().map(|(_, height)| *height)
+    });
+    if let Some(height) = known {
+        return height;
+    }
+    #[cfg(test)]
+    HEIGHTS_FOUND.with(|n| n.set(n.get() + 1));
+    let height = end.height(st, plane, centre, p);
+    OBJECT_HEIGHTS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        kept.insert(0, ((std::sync::Arc::downgrade(st), end, bits), height));
+        kept.truncate(KEPT);
+    });
+    height
+}
+
+/// How many heights [`object_height`] had to work out on this thread.
+#[cfg(test)]
+pub(crate) fn heights_found() -> usize {
+    HEIGHTS_FOUND.with(std::cell::Cell::get)
 }
 
 /// The two faces at an edge, near `p`: for each, the normal and centroid of its triangle nearest

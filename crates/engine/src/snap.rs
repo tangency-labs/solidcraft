@@ -137,7 +137,7 @@ pub(crate) fn merged(found: Vec<Found>, body: &str) -> Vec<(SnapPoint, SnapSourc
 /// An edge's or sketch curve's points: a whole circle its centre; an arc its centre, ends and
 /// middle; anything else its ends and middle.
 fn edge_points(s: &Session, sel: &Sel) -> Vec<(Vec3, SnapKind)> {
-    let Some((shape, pts, _)) = crate::cmd::shape_of(s, sel) else { return Vec::new() };
+    let Some((shape, pts)) = crate::cmd::shape_of(s, sel) else { return Vec::new() };
     let ends = |v: &mut Vec<(Vec3, SnapKind)>| {
         v.extend(pts.first().map(|p| (*p, SnapKind::End)));
         v.extend(pts.last().map(|p| (*p, SnapKind::End)));
@@ -245,11 +245,11 @@ fn face_points(s: &Session, sel: &Sel) -> Vec<Found> {
     let Sel::Face { body, index, point } = sel else { return Vec::new() };
     let Ok(st) = s.world_state() else { return Vec::new() };
     let Some(b) = st.body(body) else { return Vec::new() };
-    let Some((shape, _, tris)) = crate::cmd::shape_of(s, sel) else { return Vec::new() };
+    let (shape, tris, surface) = crate::cmd::face_shape_of(b, *index);
     let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
     let on = SnapSource { face: Some(*point), ..SnapSource::default() };
     let tagged = |points: Vec<(Vec3, SnapKind)>| -> Vec<Found> { points.into_iter().map(|(at, kind)| (at, kind, on.clone())).collect() };
-    match solidcraft_kernel::face_surface(&b.body, *index) {
+    match surface {
         Some(solidcraft_kernel::FaceSurface::Sphere { center, .. } | solidcraft_kernel::FaceSurface::Torus { center, .. }) => {
             return tagged(vec![(center, SnapKind::Centre)]);
         }
