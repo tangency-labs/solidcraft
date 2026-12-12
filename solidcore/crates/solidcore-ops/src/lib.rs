@@ -67,6 +67,7 @@ pub mod dome;
 mod dome_tests;
 pub mod dxf;
 pub mod edge_contacts;
+pub mod emboss;
 pub mod endpoint_incidence;
 pub mod error;
 pub mod eval_curve;

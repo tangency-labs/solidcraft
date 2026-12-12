@@ -316,8 +316,13 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             }
             slab
         } else {
-            let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
-            let slab = solidcraft_kernel::thicken(&sheet, hi - lo, false)?;
+            // A freeform face's offset is certified patch by patch and never at a pole (#21347).
+            let slab = if solidcraft_kernel::face_surface(body, face).is_some() {
+                let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
+                solidcraft_kernel::thicken(&sheet, hi - lo, false)?
+            } else {
+                solidcraft_kernel::surfaces::emboss_slab_under(body, face, at, plane, regions, lo, hi)?.ok_or_else(|| refuse(NOT_FITTING))?
+            };
             let (h0, h1) = span(slab.exact_bounds()?, plane.origin, plane.normal());
             let (start, end) = (h0 - d - 1.0, h1 + d + 1.0);
             prisms = solidcraft_kernel::extrude(plane, regions, start, end)?;

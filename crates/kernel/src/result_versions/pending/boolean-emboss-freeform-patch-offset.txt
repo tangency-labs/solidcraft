@@ -1,0 +1,1 @@
+boolean: an emboss on a freeform face offsets only the part under its profiles, so one on a face reaching a pole builds (#21347)
