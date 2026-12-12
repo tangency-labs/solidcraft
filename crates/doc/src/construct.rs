@@ -1721,7 +1721,9 @@ fn touched<'a>(ctx: &Ctx<'a>, g: &GeoRef) -> Result<Touched<'a>> {
     }
 }
 
-/// [`touched`] for a tangent plane, which reads only the face's surface: a face saved as a piece
+/// [`touched`] for a tangent plane, which reads only the face's surface. A face merged into
+/// another on the same analytic surface is recovered by its verified history alias at the
+/// saved pick ([`crate::name_lookup::merged_surface_face`], #4361). A face saved as a piece
 /// that no name or point finds any more is the one face its stem names now
 /// ([`crate::name_lookup::whole_again_surface_face`]), and [`whole_again_note`] says so. A name
 /// that flat faces of several bodies carry at the point, all on one plane, is that plane
