@@ -1091,18 +1091,57 @@ impl PendingChecks {
 #[derive(serde::Deserialize)]
 struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
 
+/// Whether a saved sketch record's 3D wire solve failed (`report.wires.ok` is not `true`).
+fn sketch_wires_failed(sk: &Json) -> bool {
+    sk.get("report").and_then(|rep| rep.get("wires")).and_then(Json::as_object).is_some_and(|w| w.get("ok").and_then(Json::as_bool) != Some(true))
+}
+
+/// Whether saved state `state_index` carries any sketch whose 3D wire solve failed.
+/// Returns `None` if the state record or its sketch runs are malformed.
+fn state_has_failed_wires(states: &[Json], failing_sketches: &[bool], state_index: usize) -> Option<bool> {
+    let runs = states.get(state_index)?.get("sketches")?.as_array()?;
+    for run in runs {
+        let first = run.get(0).and_then(Json::as_u64).and_then(|i| usize::try_from(i).ok())?;
+        let count = run.get(1).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok())?;
+        let end = first.checked_add(count)?;
+        let slice = failing_sketches.get(first..end)?;
+        if slice.iter().any(|&failed| failed) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 impl SavedModel {
     /// The model another build saved, kept up to the first feature whose result this build may
     /// make otherwise: one whose tag of kernel families and their numbers
-    /// (`kernel::result_versions`) is not this build's, or that has no tag. That feature and every
-    /// one after it lose their states, so [`Model::adopt`] evaluates them again as it does those a
-    /// file left out; the features before keep that build's results, whose fingerprints must
-    /// match. `None` when the first feature already differs (nothing to keep) or the records are
-    /// not well formed.
+    /// (`kernel::result_versions`) is not this build's, or that has no tag, or whose saved state
+    /// carries a 3D sketch with a failing wire solve (`report.wires.ok` not `true`). That feature
+    /// and every one after it lose their states, so [`Model::adopt`] evaluates them again as it
+    /// does those a file left out; the features before keep that build's results, whose fingerprints
+    /// must match. `None` when the first feature already differs (nothing to keep) or the records
+    /// are not well formed.
     #[must_use]
     pub fn up_to_first_changed(&self) -> Option<SavedModel> {
         let features = self.records.get("features")?.as_array()?;
-        let first = features.iter().position(|r| saved_results(r).is_none()).unwrap_or(features.len());
+        let states = self.records.get("states")?.as_array()?;
+        let sketches = self.records.get("sketches")?.as_array()?;
+        let failing_sketches: Vec<bool> = sketches.iter().map(sketch_wires_failed).collect();
+        let any_failed_wires = failing_sketches.iter().any(|&failed| failed);
+        let mut first = features.len();
+        for (i, r) in features.iter().enumerate() {
+            if saved_results(r).is_none() {
+                first = i;
+                break;
+            }
+            if any_failed_wires && let Some(state_val) = r.get("state") {
+                let state_idx = state_val.as_u64().and_then(|s| usize::try_from(s).ok())?;
+                if state_has_failed_wires(states, &failing_sketches, state_idx)? {
+                    first = i;
+                    break;
+                }
+            }
+        }
         if first == 0 {
             return None;
         }
@@ -2730,6 +2769,115 @@ mod tests {
         let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
         untagged.records["features"][0].as_object_mut().expect("record").remove("results");
         assert!(untagged.up_to_first_changed().is_none());
+    }
+
+    /// A 3D sketch whose saved 3D wire solve failed (`report.wires.ok` not `true`) must not stand
+    /// across builds in `up_to_first_changed`, even though a sketch has an empty kernel result tag
+    /// (`results: {}`): opening re-solves it with the new solver while keeping features before it
+    /// and keeping healthy 3D sketches cached.
+    #[test]
+    fn another_builds_failing_3d_sketch_state_does_not_stand_on_open() {
+        use solidcraft_sketch::{WireConstraintKind, WireSpace};
+
+        let build_filleted_3d_sketch = || {
+            let mut sk = Sketch::new();
+            let p0 = Vec3::new(0.0, 0.0, -20.0);
+            let p1 = Vec3::new(0.0, 0.0, -10.0);
+            let p2 = Vec3::new(20.0, 0.0, -10.0);
+            let l0 = sk.add_drawn_wire_in(&[p0, p1], WireSpace::Component).unwrap();
+            let l1 = sk.add_drawn_wire_in(&[p1, p2], WireSpace::Component).unwrap();
+            sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+            for (r, pos) in [(format!("{l0}.start"), p0), (format!("{l0}.end"), p1), (format!("{l1}.end"), p2)] {
+                let wp = sk.wire_point(&r).unwrap();
+                sk.add_wire_constraint(WireConstraintKind::Fix { p: wp, at: pos, exprs: Default::default() }).unwrap();
+            }
+            let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+            sk.add_wire_dimension(WireConstraintKind::Radius { arc: done.arc.clone(), value: 3.0 }, None, false).unwrap();
+            (sk, done.arc)
+        };
+
+        let (sk, arc_id) = build_filleted_3d_sketch();
+        let mut doc = Document::new("failing 3d sketch");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+
+        // Healthy 3D sketch: kept by up_to_first_changed, nothing re-evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed().expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // Simulate a 0.62.0 save where the 3D wire solve failed (warning + wires.ok == false + stale
+        // arc coordinates, while keeping an empty `results` tag).
+        let mut failing = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        for sk_rec in failing.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(sk_id) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+                sk_rec["report"]["wires"]["failing"] = json!(["k5"]);
+                for w in sk_rec["sketch"]["wires"].as_array_mut().unwrap() {
+                    if w["id"].as_str() == Some(arc_id.as_str()) {
+                        for pt in w["fit"].as_array_mut().unwrap() {
+                            for coord in pt.as_array_mut().unwrap() {
+                                *coord = json!(coord.as_f64().unwrap() + 5.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failing.records["features"][1]["warning"] = json!("the 3D sketch constraints conflict (k5)");
+
+        let kept = failing.up_to_first_changed().expect("keeps box before failing sketch");
+        assert!(kept.records["features"][0].get("state").is_some());
+        assert!(kept.records["features"][1].get("state").is_none());
+
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the failing 3D sketch is evaluated again");
+        let taken_state = taken.state();
+        let solved_sk = taken_state.sketch(sk_id).expect("sketch");
+        let rep = solved_sk.report.wires.as_ref().expect("wire report");
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        assert!(taken.result(sk_id).unwrap().warning.is_none());
+        let expected_fit = model.state().sketch(sk_id).unwrap().sketch.wires.iter().find(|w| w.id == arc_id).unwrap().fit.clone();
+        let actual_fit = solved_sk.sketch.wires.iter().find(|w| w.id == arc_id).unwrap().fit.clone();
+        assert_eq!(actual_fit.len(), expected_fit.len());
+        for (a, e) in actual_fit.iter().zip(&expected_fit) {
+            assert!(a.dist(*e) < 1e-6, "arc fit point mismatch: {a:?} vs {e:?}");
+        }
+
+        // Malformed sketch run bounds return None without panicking.
+        let mut malformed = SavedModel { records: failing.records.clone(), bodies: failing.bodies.clone() };
+        malformed.records["states"][1]["sketches"] = json!([[999, 1]]);
+        assert!(malformed.up_to_first_changed().is_none());
+
+        // A failing 3D sketch at index 0 leaves nothing to keep.
+        let (sk_only, _) = build_filleted_3d_sketch();
+        let mut first_doc = Document::new("failing first 3d sketch");
+        let first_sk_id =
+            first_doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_only }, None).unwrap();
+        let mut first_model = Model::new();
+        first_model.evaluate(&first_doc);
+        let mut first_saved = first_model.saved(&first_doc).expect("saved");
+        for sk_rec in first_saved.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(first_sk_id) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+            }
+        }
+        assert!(first_saved.up_to_first_changed().is_none());
     }
 
     /// A saved model from before the face list, opened with Certify geometry off, names the
