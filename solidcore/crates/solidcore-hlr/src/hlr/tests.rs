@@ -8493,3 +8493,86 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
         );
     }
 }
+
+/// A wall 10 high on a closed cubic B-spline profile of two Bézier pieces, as one face whose
+/// seam is the line up from the profile's first point: the teardrop of #31051, its pieces
+/// meeting at a 77° corner at the origin and tangentially at (14, 0). `start_at_corner` starts
+/// the profile at the corner (the seam is a crease), otherwise at (14, 0) (the seam is smooth).
+fn teardrop_wall(start_at_corner: bool) -> Brep {
+    let a = [[0., 0.], [10., -8.], [14., -4.], [14., 0.]];
+    let b = [[14., 0.], [14., 4.], [10., 8.], [0., 0.]];
+    let profile: Vec<[f64; 2]> = if start_at_corner {
+        vec![a[0], a[1], a[2], a[3], b[1], b[2], b[3]]
+    } else {
+        vec![b[0], b[1], b[2], b[3], a[1], a[2], a[3]]
+    };
+    let at = |p: [f64; 2], z: f64| [p[0], p[1], z];
+    let knots = vec![0., 0., 0., 0., 0.5, 0.5, 0.5, 1., 1., 1., 1.];
+    let ring = |z: f64, v: u32| Edge {
+        vertices: [v, v],
+        curve: Curve::Spline {
+            knots: knots.clone(),
+            points: profile.iter().map(|p| at(*p, z)).collect(),
+        },
+    };
+    let first = profile[0];
+    let seam = Edge {
+        vertices: [0, 1],
+        curve: Curve::Line {
+            start: at(first, 0.),
+            end: at(first, 10.),
+        },
+    };
+    let face = Face {
+        loops: vec![vec![
+            uses(0, true),
+            uses(2, true),
+            uses(1, false),
+            uses(2, false),
+        ]],
+        surface: Surface::Spline {
+            u_knots: knots.clone(),
+            v_knots: vec![0., 0., 1., 1.],
+            points: profile
+                .iter()
+                .map(|p| vec![at(*p, 0.), at(*p, 10.)])
+                .collect(),
+        },
+        forward: true,
+    };
+    Brep {
+        shells: vec![Shell {
+            vertices: vec![at(first, 0.), at(first, 10.)],
+            edges: vec![ring(0., 0), ring(10., 1), seam],
+            faces: vec![face],
+        }],
+    }
+}
+
+/// #31051: a face's own seam where its two sides meet at an angle is a crease, and drawn: the
+/// teardrop wall's corner line, seen from the front, is visible as it is when the corner lies
+/// between two faces. A seam across which the face is smooth is still not drawn.
+#[test]
+fn a_crease_along_a_faces_own_seam_is_drawn() {
+    let view = View::new(Vec3::new(1., 0.4, -0.5), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    for (start_at_corner, drawn) in [(true, true), (false, false)] {
+        let def = prepare(&teardrop_wall(start_at_corner), &opts).unwrap();
+        assert_eq!(
+            def.report.seam_edges,
+            usize::from(!drawn),
+            "starting at the corner: {start_at_corner}"
+        );
+        let d = hidden_lines(&[def], &[identity(0, [0.; 3])], &view, &opts, &never).unwrap();
+        let seen = d.lines.iter().any(|l| {
+            matches!(l.source, Source::Edge { edge: 2, .. })
+                && l.pieces
+                    .iter()
+                    .any(|p| p.visibility == Visibility::Visible && !p.covered)
+        });
+        assert_eq!(seen, drawn, "starting at the corner: {start_at_corner}");
+    }
+}
