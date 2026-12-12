@@ -8,7 +8,7 @@
 //! is the name the record would give, whichever kernel holds the body and however it orders its
 //! lists.
 
-use solidcore_record::brep::history::{EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
+use solidcore_record::brep::history::{EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
 use std::collections::HashMap;
 
 use solidcraft_kernel_api::HeldHistory;
@@ -33,7 +33,18 @@ fn bad(what: &str) -> KernelError {
 /// the topology does not have or one it has that the history leaves out, an origin on an
 /// operand past the operands or on an id its operand does not have. What it gives is checked as
 /// every history is ([`crate::history::BodyHistory::check`]) by whoever keeps it.
-pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopology<'_>, operands: &[Option<&Numbering>]) -> Result<History> {
+///
+/// A history that names faces only (no edge at all, of a body that has edges) gets each edge's
+/// origins from the faces on each side ([`edge_origins_from_faces`]), read over the operands'
+/// topologies (`operand_topologies`, canonical, as the operands' records number them; `None`
+/// where it is not known).
+pub fn renumber_history(
+    h: &HeldHistory,
+    result: &Numbering,
+    topology: BodyTopology<'_>,
+    operands: &[Option<&Numbering>],
+    operand_topologies: &[Option<BodyTopology<'_>>],
+) -> Result<History> {
     if operands.len() != h.operands {
         return Err(bad(&format!("a history over {} operands, given {}", h.operands, operands.len())));
     }
@@ -68,6 +79,14 @@ pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopol
     }
     let faces = faces.into_iter().collect::<Option<Vec<_>>>().ok_or_else(|| bad("the history leaves a face out"))?;
 
+    if h.edges.is_empty() && topology.edge_count() > 0 {
+        let meets: Vec<HashMap<[usize; 2], Vec<usize>>> = operand_topologies.iter().map(|t| t.map(face_pairs).unwrap_or_default()).collect();
+        let edges = (0..topology.edge_count())
+            .map(|e| EdgeProv { faces: topology.edge_faces(e), origins: edge_origins_from_faces(&faces, topology, &meets, e) })
+            .collect();
+        return Ok(History { operands: h.operands, faces, edges });
+    }
+
     let mut edges: Vec<Option<Vec<EdgeOrigin>>> = vec![None; topology.edge_count()];
     for (id, origins) in &h.edges {
         let at = result.edges.get(id).ok_or_else(|| bad(&format!("the history names edge {id}, which the topology does not have")))?;
@@ -93,6 +112,51 @@ pub fn renumber_history(h: &HeldHistory, result: &Numbering, topology: BodyTopol
         .collect::<Option<Vec<_>>>()
         .ok_or_else(|| bad("the history leaves an edge out"))?;
     Ok(History { operands: h.operands, faces, edges })
+}
+
+/// The faces edge `e` of `topology` lies between, lower index first: the same face twice for a
+/// seam (an edge on one face only); `None` for an edge on more than two.
+fn sides(topology: BodyTopology<'_>, e: usize) -> Option<[usize; 2]> {
+    match topology.edge_faces(e)[..] {
+        [f] => Some([f, f]),
+        [f, g] => Some([f.min(g), f.max(g)]),
+        _ => None,
+    }
+}
+
+/// Each pair of faces of `topology` that meet ([`sides`]), and the edges they meet along.
+fn face_pairs(topology: BodyTopology<'_>) -> HashMap<[usize; 2], Vec<usize>> {
+    let mut pairs: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    for e in 0..topology.edge_count() {
+        if let Some(pair) = sides(topology, e) {
+            pairs.entry(pair).or_default().push(e);
+        }
+    }
+    pairs
+}
+
+/// The origins of edge `e` of a body whose history names its faces only (`faces`, in canonical
+/// indices), read from the faces on each side of it ([`sides`]), as solidcore's own operations
+/// give them: where the two faces each come from one face of the same operand, and those two met
+/// along exactly one edge there (`meets`: each operand's [`face_pairs`]; a seam of one face is
+/// its own pair), that edge carried on; else, where the two sides have different origins, the
+/// meeting of those sides ([`EdgeOrigin::meet`]); else none (a split line between two pieces of
+/// one face, an edge on more than two faces). A kernel whose history names faces and not edges
+/// gets its edges named this way.
+fn edge_origins_from_faces(faces: &[FaceProv], topology: BodyTopology<'_>, meets: &[HashMap<[usize; 2], Vec<usize>>], e: usize) -> Vec<EdgeOrigin> {
+    let Some([f, g]) = sides(topology, e) else { return Vec::new() };
+    let (Some(a), Some(b)) = (faces.get(f), faces.get(g)) else { return Vec::new() };
+    if let ([FaceOrigin::Face { operand, face: fa }], [FaceOrigin::Face { operand: other, face: fb }]) = (&a.origins[..], &b.origins[..])
+        && operand == other
+        && (fa != fb || f == g)
+        && let Some([edge]) = meets.get(*operand).and_then(|m| m.get(&[*fa.min(fb), *fa.max(fb)])).map(Vec::as_slice)
+    {
+        return vec![EdgeOrigin::Edge { operand: *operand, edge: *edge }];
+    }
+    match (Side::new(a.origins.iter().copied()), Side::new(b.origins.iter().copied())) {
+        (Some(a), Some(b)) if a != b => vec![EdgeOrigin::meet(a, b)],
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +236,29 @@ mod tests {
             assert_eq!(numbering.edges.len(), record.edges.len(), "{what}");
             assert_eq!(numbering.vertices.len(), record.vertices.len(), "{what}");
         }
+    }
+
+    /// A history that names faces only gets its edges from the faces on each side: for a drilled
+    /// box, exactly the edge origins solidcore's own cut gives (the box's edges carried on, the
+    /// hole's rims where the cylinder meets the box's faces, the cylinder's seam carried on).
+    #[test]
+    fn a_history_of_faces_only_gets_its_edges_from_the_faces_either_side() {
+        let boxed = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let tool = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let told = drilled.history().expect("a cut's history").clone();
+        let given =
+            HeldHistory { operands: 2, faces: told.faces.iter().enumerate().map(|(f, prov)| (f as u64, prov.clone())).collect(), edges: Vec::new() };
+        let (_, result) = canonical(&of_record(drilled.record())).unwrap();
+        let derived = renumber_history(&given, &result, drilled.topology(), &[None, None], &[Some(boxed.topology()), Some(tool.topology())]).unwrap();
+        assert_eq!(derived.faces, told.faces);
+        assert_eq!(derived.edges, told.edges);
+        // With the operands' topologies unknown, no edge is carried on: each is where its sides meet.
+        let blind = renumber_history(&given, &result, drilled.topology(), &[None, None], &[None, None]).unwrap();
+        assert!(blind.edges.iter().flat_map(|e| &e.origins).all(|o| matches!(o, EdgeOrigin::Meet { .. })));
+        // A history that names some edges and leaves others out is still refused.
+        let partial = HeldHistory { edges: vec![(0, Vec::new())], ..given };
+        assert!(renumber_history(&partial, &result, drilled.topology(), &[None, None], &[None, None]).is_err());
     }
 
     /// A kernel that gives a record's topology in its own ids and order, and the record only
