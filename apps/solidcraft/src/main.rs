@@ -1355,7 +1355,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             std::env::var_os("APPDIR").as_deref(),
             std::path::Path::is_file,
         )
-        .map(|program| (program, graphics_restart_args(std::env::args().skip(1)))),
+        .map(|program| (program, graphics_restart_args(solidcraft_cli::text_arguments(std::env::args_os().skip(1))))),
         graphics_path: graphics_path().map(|p| p.to_string_lossy().to_string()),
         browser_safari: false,
         window_system: window_system_now(),
@@ -1983,8 +1983,11 @@ fn main() -> eframe::Result {
     // crafted link may have split into more arguments) is ignored, never taken as options or files.
     let open_url = startup::open_url_argument(std::env::args_os().skip(1));
     let mut links: Vec<String> = open_url.clone().flatten().into_iter().collect();
-    let mut args: Box<dyn Iterator<Item = String>> =
-        if open_url.is_some() { Box::new(std::iter::empty()) } else { Box::new(std::env::args().skip(1)) };
+    let mut args: Box<dyn Iterator<Item = String>> = if open_url.is_some() {
+        Box::new(std::iter::empty())
+    } else {
+        Box::new(solidcraft_cli::text_arguments(std::env::args_os().skip(1)).into_iter())
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
             // A `file:` URL names a local file; one that doesn't (another host, a bad escape) is dropped.

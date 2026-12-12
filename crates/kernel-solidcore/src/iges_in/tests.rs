@@ -649,6 +649,21 @@ fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
     assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
 }
 
+/// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
+/// names it, as a curve is, and the good patch beside it still comes in. It used to panic on an
+/// inverted clamp while its natural boundary was evaluated (#30880).
+#[test]
+fn a_surface_whose_knots_decrease_is_refused_not_a_panic() {
+    let good = bilinear_patch([20.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 10.0, 0.0], [20.0, 10.0, 0.0]);
+    let net = "0.,0.,0.,10.,0.,0.,0.,10.,0.,10.,10.,0.";
+    for (u, v) in [("0.,9.8,9.3,1.", "0.,0.,1.,1."), ("0.,0.,1.,1.", "0.,9.8,9.3,1.")] {
+        let bad = (128, 0, format!("1,1,1,1,0,0,1,0,0,{u},{v},1.,1.,1.,1.,{net},0.,1.,0.,1."));
+        let imp = iges_import(&iges_file(&[bad, good.clone()])).unwrap();
+        assert!(imp.warnings.iter().any(|w| w.contains("DE 1 (type 128") && w.contains("knots out of order")), "{u} / {v}: {:?}", imp.warnings);
+        assert!((imported_area(&imp) - 100.0).abs() < 1e-6, "{u} / {v}: area {}", imported_area(&imp));
+    }
+}
+
 /// The box of `trimmed_surfaces_sew_into_a_solid` with some pieces of every trim curve written
 /// end to start (the first piece on half the faces): each face's loop still closes and the box
 /// is a solid.
