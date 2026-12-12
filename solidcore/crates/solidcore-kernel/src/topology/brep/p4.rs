@@ -11,6 +11,7 @@
 //! | [`stitch_faces`]           | `SmBrep::StitchFaces`         |
 //! | [`StitchOutcome`]          | its `rlStitchedEdges` .. `rdMaxEdgeFaceTrimCurveGap` outputs |
 //! | [`shrink_geometry`]        | `SmBrep::ShrinkGeometry`      |
+//! | [`shrink_folded_faces`]    | (not upstream)                |
 //! | [`destroy`]                | `SmBrep::~SmBrep`             |
 //! | [`DeleteEnv`]              | the objects' addresses and `SmTopology` members the notifications use |
 //!
@@ -117,7 +118,8 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p2 as query_face2;
-use crate::surface::surface::assert_valid::fails_internal_pole_test;
+use crate::surface::surface::assert_valid::{fails_internal_pole_test, fails_net_fold_test};
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::{self as brep1, LockBrepBox};
 use crate::topology::brep::p2::{self as brep2, NotifyArg};
 use crate::topology::edge::{self, NotifyEnv};
@@ -2424,6 +2426,36 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// (not upstream) The faces of `b` whose B-spline surface's control net doubles back on
+/// itself (`SmBSplineSurface` test #5, [`fails_net_fold_test`]) each shrunk to the part of
+/// the surface it uses ([`face1::shrink_geometry`]: the face's domain shrunk to its trim
+/// curves, the surface trimmed to it by knot insertion, so its points on the face do not
+/// move). A wall swept round a bend tighter than its profile folds through itself on the
+/// side towards the bend; where a boolean keeps only the wall's other side (a cut whose fold
+/// lies outside the body it cuts, inside a hole or in open space), the trimmed surface no
+/// longer folds. A face whose
+/// surface passes the test, and every other kind of surface, is left as it is, so a body the
+/// check takes is unchanged; a surface that still folds over its face stays as it was for
+/// the check to refuse. Returns how many faces were shrunk.
+///
+/// # Errors
+///
+/// Those of [`fails_net_fold_test`] and [`face1::shrink_geometry`].
+pub fn shrink_folded_faces(k: &Kernel, b: &mut Brep) -> Result<usize> {
+    let mut shrunk = 0;
+    for f in brep1::faces(b, None)? {
+        let folds = match face2::surface(b, f)? {
+            Some(s) if matches!(s.kind(), SurfaceKind::BSpline(_)) => fails_net_fold_test(k, s)?,
+            _ => false,
+        };
+        if folds {
+            face1::shrink_geometry(k, b, f, &loopuse::notify_ref)?;
+            shrunk += 1;
+        }
+    }
+    Ok(shrunk)
 }
 
 // ---- ~SmBrep -------------------------------------------------------------------------------

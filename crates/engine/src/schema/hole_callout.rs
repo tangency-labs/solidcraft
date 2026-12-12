@@ -266,7 +266,3 @@ impl From<&doc::HoleCallout> for CalloutValues {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "hole_callout_tests.rs"]
-mod tests;

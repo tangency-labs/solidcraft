@@ -106,22 +106,126 @@ pub fn regions_area(regions: &[Region2]) -> Result<f64> {
     Ok(total)
 }
 
+/// Whether a piece touches the loop's open end, within `close` at either of its own ends.
+fn touches(s: &Seg2, end: Vec2, close: f64) -> bool {
+    #[cfg(test)]
+    PREDICATE_CALLS.with(|c| c.set(c.get() + 1));
+    s.start().distance(end) <= close || s.end().distance(end) <= close
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Calls of [`touches`] on this thread, for the parity and count tests.
+    static PREDICATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Largest cell coordinate the chaining grid accepts; anything beyond scans in full.
+const GRID_LIMIT: f64 = 1e12;
+
+/// A spatial index of the pieces still to chain, keyed by the cells of their two ends. It only
+/// narrows the candidates: [`touches`] still decides, and the lowest remaining slot wins, exactly
+/// as the linear scan's first match does.
+struct EndGrid {
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+    /// Each piece's current slot in the remaining list, `usize::MAX` once taken.
+    slot: Vec<usize>,
+}
+
+impl EndGrid {
+    /// `None` when any coordinate or `close` is not usable: the caller then scans in full.
+    fn new(first: &Seg2, segs: &[Seg2], close: f64) -> Option<Self> {
+        if !(close.is_finite() && close > 0.0) {
+            return None;
+        }
+        // Twice the reach, so rounding in the distance can't move a match past a neighbour cell.
+        let mut grid = Self { cell: close * 2.0, cells: std::collections::HashMap::new(), slot: (0..segs.len()).collect() };
+        grid.cell_of(first.start())?;
+        grid.cell_of(first.end())?;
+        for (id, s) in segs.iter().enumerate() {
+            let (a, b) = (grid.cell_of(s.start())?, grid.cell_of(s.end())?);
+            grid.cells.entry(a).or_default().push(id);
+            if b != a {
+                grid.cells.entry(b).or_default().push(id);
+            }
+        }
+        Some(grid)
+    }
+
+    fn cell_of(&self, p: Vec2) -> Option<(i64, i64)> {
+        let (x, y) = (p.x / self.cell, p.y / self.cell);
+        if !(x.is_finite() && y.is_finite() && x.abs() < GRID_LIMIT && y.abs() < GRID_LIMIT) {
+            return None;
+        }
+        Some((x.floor() as i64, y.floor() as i64))
+    }
+
+    /// The lowest remaining slot whose piece touches `end`, or `None` when no piece does.
+    fn first_match(&mut self, segs: &[Seg2], end: Vec2, close: f64) -> Option<usize> {
+        let Some((cx, cy)) = self.cell_of(end) else {
+            return segs.iter().position(|s| touches(s, end, close));
+        };
+        let mut best: Option<usize> = None;
+        for dx in -1..=1_i64 {
+            for dy in -1..=1_i64 {
+                let Some(list) = self.cells.get_mut(&(cx + dx, cy + dy)) else { continue };
+                let slots = &self.slot;
+                list.retain(|id| slots.get(*id).is_some_and(|s| *s != usize::MAX));
+                for id in list.iter() {
+                    let Some(&at) = self.slot.get(*id) else { continue };
+                    if best.is_some_and(|b| b <= at) {
+                        continue;
+                    }
+                    if segs.get(at).is_some_and(|s| touches(s, end, close)) {
+                        best = Some(at);
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
 /// Join the pieces of one trimmed loop in the recorded traversal order.
 pub fn chain(segs: Vec<Seg2>, tolerance: f64) -> Result<Loop2> {
     let close = 10.0 * tolerance;
     let mut iter = segs.into_iter();
     let first = iter.next().ok_or_else(|| invalid("gusset support face has an empty loop"))?;
     let mut segs: Vec<_> = iter.collect();
+    let mut grid = EndGrid::new(&first, &segs, close);
+    // The piece id at each slot, kept in step with `segs` through the swap-removals.
+    let mut ids: Vec<usize> = (0..segs.len()).collect();
     let mut out = vec![first];
     while !segs.is_empty() {
         let end = out.last().map(Seg2::end).ok_or_else(|| invalid("gusset support face has an empty loop"))?;
-        let next = segs.iter().position(|s| s.start().distance(end) <= close || s.end().distance(end) <= close);
+        let next = match grid.as_mut() {
+            Some(g) => g.first_match(&segs, end, close),
+            None => segs.iter().position(|s| touches(s, end, close)),
+        };
         let i = next.ok_or_else(|| invalid("gusset support face has an open loop"))?;
         // Preserve swap_remove's traversal order, using checked accesses only.
         let s = *segs.get(i).ok_or_else(|| invalid("gusset support face has an open loop"))?;
         let last = segs.pop().ok_or_else(|| invalid("gusset support face has an open loop"))?;
+        let last_id = ids.pop().ok_or_else(|| invalid("gusset support face has an open loop"))?;
         if let Some(slot) = segs.get_mut(i) {
             *slot = last;
+            if let Some(id) = ids.get_mut(i) {
+                if let Some(g) = grid.as_mut()
+                    && let Some(at) = g.slot.get_mut(*id)
+                {
+                    *at = usize::MAX;
+                }
+                *id = last_id;
+                if let Some(g) = grid.as_mut()
+                    && let Some(at) = g.slot.get_mut(last_id)
+                {
+                    *at = i;
+                }
+            }
+        } else if let Some(g) = grid.as_mut()
+            && let Some(at) = g.slot.get_mut(last_id)
+        {
+            *at = usize::MAX;
         }
         out.push(if s.start().distance(end) <= close { s } else { s.reversed() });
     }
@@ -342,3 +446,7 @@ pub fn plan([a, b]: [&Face; 2], d: Dimensions, placement: Placement) -> Result<P
     }
     Ok(Plan { plane, profile: Region2 { outer, holes: Vec::new() }, start, end, contacts })
 }
+
+#[cfg(test)]
+#[path = "gusset_tests.rs"]
+mod tests;

@@ -243,6 +243,17 @@ pub fn tree_row_rect(ui: &egui::Ui, row: &Row<'_>) -> Rect {
 }
 
 pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
+    tree_row_with_badges(ui, id, row, |_| None, |_, _| 0.0)
+}
+
+/// Render host-supplied badge controls in the trailing space before allocating the name.
+pub(crate) fn tree_row_with_badges(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    row: &Row,
+    action_id: impl Fn(usize) -> Option<egui::Id>,
+    badges: impl FnOnce(&mut egui::Ui, Rect) -> f32,
+) -> RowResp {
     let handle = row.handle.unwrap_or(row.label);
     let t = Tokens::get();
     // Rows scrolled out of view only take their space: no widgets, no painting.
@@ -296,7 +307,9 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         let response = ui
             .push_id(action.target, |ui| {
                 ui.add_enabled_ui(action.reason.is_none(), |ui| {
-                    if show {
+                    if show && let Some(id) = action_id(index) {
+                        super::actions::quiet_icon_button_with_id(ui, id, rect, action.icon, action.label)
+                    } else if show {
                         super::quiet_icon_button_at(ui, rect, action.icon, action.label)
                     } else {
                         ui.interact(rect, ui.scope_id().with(action.target), Sense::hover())
@@ -478,6 +491,8 @@ pub fn tree_row(ui: &mut egui::Ui, id: egui::Id, row: &Row) -> RowResp {
         let galley = ui.painter().layout_job(job);
         ui.painter().with_clip_rect(ui.clip_rect().intersect(r)).galley(pos2(x, r.top() + ROW_H), galley, t.text_dim);
     }
+    let available = Rect::from_min_max(pos2(x.min(right), r.top()), pos2(right, r.bottom()));
+    right -= badges(ui, available).clamp(0.0, available.width());
     let room = (right - badges_width - name_action_width - x).max(0.0);
     out.label_rect = Some(Rect::from_min_max(pos2(x, r.top() + 1.0), pos2(x + room, cy + row_height / 2.0 - 1.0)));
     let emphasis = row.emphasis.clone().filter(|span| label_display == row.label && label_display.get(span.clone()).is_some());

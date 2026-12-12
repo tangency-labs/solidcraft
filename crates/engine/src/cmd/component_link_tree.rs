@@ -90,6 +90,9 @@ pub(super) struct SourceTree {
     pub nested: Vec<u64>,
     /// What of the design's joints a flexible link cannot carry, in words.
     pub notes: Vec<String>,
+    /// The placements the design shows hidden, as paths of its own occurrence ids: a new link
+    /// hides them here too (#29358).
+    pub hidden: Vec<Vec<u64>>,
 }
 
 /// How a link is to keep its linked design, as a command asks.
@@ -268,6 +271,17 @@ pub(super) struct Synced {
     pub joints: usize,
 }
 
+/// What [`sync_doc`] found and changed on a [`Document`] before any refresh runs.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SyncedDoc {
+    pub synced: Synced,
+    /// Joints removed from the document, whose ids must be pruned from `visibility.hidden_joints`.
+    pub gone_joints: BTreeSet<u64>,
+    /// Whether the document changes require a model/assembly refresh (`false` only when the link
+    /// has no kept structure and at most its empty `LinkTree` marker changed).
+    pub needs_refresh: bool,
+}
+
 /// Rename component `id` as `component.rename` does: its placements still named after it
 /// ("Old:2") follow. A name another placement of this design has already ("Pin:1", where the
 /// design has a part of that name of its own) is not taken twice: the placement gets the first
@@ -364,17 +378,36 @@ pub(super) fn too_large(source: &SourceTree) -> bool {
     source.components.len() > MAX_KEPT_COMPONENTS || source.occurrences.len() > MAX_KEPT_OCCURRENCES
 }
 
-/// Whether this design can take `source` for its linked component `top`, kept as `keep` says:
-/// an error says why not. Asked before a command changes anything of the link, and again by
-/// [`sync`], so a link is changed as a whole or not at all.
-pub(super) fn fits(s: &Session, top: u64, source: &SourceTree, keep: Keep) -> Result<()> {
-    let top_name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
+/// Whether [`sync_doc`] is guaranteed to make no changes and succeed for `top` (a flat link
+/// with no components or joints before or after, whose `LinkTree` marker already matches `keep`),
+/// so a batch caller can avoid cloning `Document` when every queued link is a no-op.
+pub(super) fn is_noop_empty(doc: &Document, top: u64, source: &SourceTree, keep: Keep) -> bool {
+    if !source.is_empty()
+        || !source.occurrences.is_empty()
+        || !source.joints.is_empty()
+        || doc.assembly.joints.len() > solidcraft_doc::joints::MAX_JOINTS
+        || doc.components.len() > 10_000
+        || doc.occurrences.len() > 100_000
+    {
+        return false;
+    }
+    let Some(link) = doc.links.get(&top) else { return false };
+    let nothing_kept = link.tree.as_ref().is_none_or(|kept| kept.components.is_empty() && kept.occurrences.is_empty() && kept.flexible.is_empty());
+    let target = keep.structure().then(LinkTree::default);
+    nothing_kept && link.tree == target
+}
+
+/// Whether `doc` can take `source` for its linked component `top`, kept as `keep` says: an error
+/// says why not. Asked before a command changes anything of the link, and again by [`sync_doc`],
+/// so a link is changed as a whole or not at all.
+pub(super) fn fits_doc(doc: &Document, top: u64, source: &SourceTree, keep: Keep) -> Result<()> {
+    let top_name = doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     admit(&top_name, source)?;
-    let kept = s.doc.links.get(&top).and_then(|link| link.tree.as_ref());
+    let kept = doc.links.get(&top).and_then(|link| link.tree.as_ref());
     // Each flexible occurrence gets every joint the design has to carry.
-    let flexible = if source.joints.is_empty() { 0 } else { keep.flexible_in(&s.doc, top).len() };
+    let flexible = if source.joints.is_empty() { 0 } else { keep.flexible_in(doc, top).len() };
     let recorded: BTreeSet<u64> = kept.iter().flat_map(|tree| tree.flexible.values()).flat_map(|joints| joints.values().copied()).collect();
-    let others = s.doc.assembly.joints.iter().filter(|j| !recorded.contains(&j.id)).count();
+    let others = doc.assembly.joints.iter().filter(|j| !recorded.contains(&j.id)).count();
     if others.saturating_add(flexible.saturating_mul(source.joints.len())) > solidcraft_doc::joints::MAX_JOINTS {
         return Err(EngineError::Other(format!(
             "{top_name}: {flexible} flexible occurrences with the {} joints of the linked design each are more joints than a design holds ({}): make fewer occurrences flexible",
@@ -388,8 +421,8 @@ pub(super) fn fits(s: &Session, top: u64, source: &SourceTree, keep: Keep) -> Re
     let gone: BTreeSet<u64> =
         kept.iter().flat_map(|tree| tree.components.iter()).filter(|(design, _)| !still.contains(design)).map(|(_, here)| *here).collect();
     if !gone.is_empty() {
-        let lost = s.doc.components_within(&gone);
-        let made_here: Vec<&str> = s.doc.features.iter().filter(|f| lost.contains(&f.component)).map(|f| f.name.as_str()).take(4).collect();
+        let lost = doc.components_within(&gone);
+        let made_here: Vec<&str> = doc.features.iter().filter(|f| lost.contains(&f.component)).map(|f| f.name.as_str()).take(4).collect();
         if !made_here.is_empty() {
             let more = if made_here.len() > 3 { " and more" } else { "" };
             let named = made_here.iter().take(3).map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
@@ -400,7 +433,7 @@ pub(super) fn fits(s: &Session, top: u64, source: &SourceTree, keep: Keep) -> Re
         // A body moved out of such a component, or into it, is recorded in the timeline: the
         // component can't go while that record names it.
         let moved = |f: &solidcraft_doc::Feature| matches!(&f.kind, solidcraft_doc::FeatureKind::BodyTransfer { from, to, .. } if lost.contains(from) || lost.contains(to));
-        if let Some(transfer) = s.doc.features.iter().find(|f| !lost.contains(&f.component) && moved(f)) {
+        if let Some(transfer) = doc.features.iter().find(|f| !lost.contains(&f.component) && moved(f)) {
             return Err(EngineError::Other(format!(
                 "{top_name}: the linked design no longer has a component that `{}` moved a body out of or into: delete that step from the timeline, then update again",
                 transfer.name
@@ -409,14 +442,21 @@ pub(super) fn fits(s: &Session, top: u64, source: &SourceTree, keep: Keep) -> Re
     }
     // Room for what the design has gained.
     let (has_components, has_occurrences) = (kept.map_or(0, |tree| tree.components.len()), kept.map_or(0, |tree| tree.occurrences.len()));
-    if s.doc.components.len().saturating_add(source.components.len().saturating_sub(has_components)) > 10_000
-        || s.doc.occurrences.len().saturating_add(source.occurrences.len().saturating_sub(has_occurrences)) > 100_000
+    if doc.components.len().saturating_add(source.components.len().saturating_sub(has_components)) > 10_000
+        || doc.occurrences.len().saturating_add(source.occurrences.len().saturating_sub(has_occurrences)) > 100_000
     {
         return Err(EngineError::Other(format!(
             "{top_name}: this design has no room for the linked design's components (10000 components, 100000 occurrences)"
         )));
     }
     Ok(())
+}
+
+/// Whether this design can take `source` for its linked component `top`, kept as `keep` says:
+/// an error says why not. Asked before a command changes anything of the link, and again by
+/// [`sync`], so a link is changed as a whole or not at all.
+pub(super) fn fits(s: &Session, top: u64, source: &SourceTree, keep: Keep) -> Result<()> {
+    fits_doc(&s.doc, top, source, keep)
 }
 
 /// Whether a link can keep `source` as a subassembly, whatever design links it: an error says
@@ -466,62 +506,80 @@ fn way_down(top: u64, at: &HashMap<u64, (u64, u64)>, first: &HashMap<u64, u64>, 
     None
 }
 
-/// Make the components and occurrences linked component `top` keeps those of `source`, its
-/// linked design, whose bodies the link's Import feature `feature` has just built (the design
-/// is evaluated). With an empty `source` whatever the link kept goes, and the bodies are the
-/// linked component's own again.
-///
-/// A component or occurrence the link already keeps for one the design still has stays the
-/// same one here, and takes the design's name, part properties and transform. An occurrence the
-/// design has moved into another of its components stays the same one too, in the component
-/// kept for that one, and a joint origin of this design that reaches a part through it is given
-/// the way there is to it now: a joint's side, a named origin, the round face or the tip a gear
-/// or a cam reads, and the placement of the origin plane or axis any of them is on. One the
-/// design has gained is made, one it has lost is removed, with what referred to it; `warnings`
-/// names the joints that go that way. The record of what stands for what ([`LinkTree`]) is
-/// written to the link unless `keep` asks for no structure, which drops it. For each occurrence
-/// of the linked component that is flexible once `keep` is done, the design's joints are made,
-/// written again or removed in the same way, each keeping the values it has here; an occurrence
-/// made rigid loses its joints and its pose.
-///
-/// `as_it_was` is the model as it stood before the link's bodies were replaced, from a caller
-/// that replaced them in the same command: a joint that stays where it is when the link starts
-/// to keep components is found on those bodies. `None`: the model as it is now.
-pub(super) fn sync(
-    s: &mut Session,
+/// Mutate `d` in place so linked component `top` keeps the structure of `source` (see [`sync`]),
+/// without refreshing `Session`. Batch callers such as `component.update_links` call this across
+/// all structured links on one cloned `Document`, then commit and refresh once.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sync_doc(
+    d: &mut Document,
+    state: &ModelState,
     top: u64,
     feature: u64,
     source: &SourceTree,
     keep: Keep,
     as_it_was: Option<&ModelState>,
     warnings: &mut Vec<String>,
-) -> Result<Synced> {
-    let top_name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
+) -> Result<SyncedDoc> {
+    sync_doc_inner(d, Some(state), top, feature, source, keep, as_it_was, &[], warnings)
+}
+
+/// Sync a structured link's component tree, occurrences, and body assignments onto `d` before
+/// evaluation (used by `read_left_out_bodies` when opening a design saved with
+/// `linked_bodies: false` so bodies or components added to a nested linked part reach every
+/// reused placement, #29575).
+pub(super) fn sync_doc_before_eval(
+    d: &mut Document,
+    top: u64,
+    feature: u64,
+    source: &SourceTree,
+    keep: Keep,
+    removed: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<SyncedDoc> {
+    sync_doc_inner(d, None, top, feature, source, keep, None, removed, warnings)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_doc_inner(
+    d: &mut Document,
+    state: Option<&ModelState>,
+    top: u64,
+    feature: u64,
+    source: &SourceTree,
+    keep: Keep,
+    as_it_was: Option<&ModelState>,
+    removed: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<SyncedDoc> {
+    let top_name = d.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
     let fail = |e: solidcraft_doc::DocError| EngineError::Other(format!("{top_name}: {e}"));
-    fits(s, top, source, keep)?;
-    let kept = s.doc.links.get(&top).and_then(|link| link.tree.clone()).unwrap_or_default();
+    fits_doc(d, top, source, keep)?;
+    let kept = d.links.get(&top).and_then(|link| link.tree.clone()).unwrap_or_default();
     // An occurrence is flexible by the joints it has from the linked design: a design without
     // any that can be carried leaves every occurrence rigid.
-    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { keep.flexible_in(&s.doc, top) };
+    let flexible = if source.joints.is_empty() { BTreeSet::new() } else { keep.flexible_in(d, top) };
     let recorded: BTreeSet<u64> = kept.flexible.values().flat_map(|joints| joints.values().copied()).collect();
     // A design without components, linked by a link that keeps none (a part): nothing to make
     // or to remove, and only whether the link keeps structure can change.
     let nothing_kept = kept.components.is_empty() && kept.occurrences.is_empty() && kept.flexible.is_empty();
     if source.is_empty() && source.joints.is_empty() && nothing_kept && flexible.is_empty() {
         let tree = keep.structure().then(LinkTree::default);
-        let changed = s.doc.links.get(&top).is_some_and(|link| link.tree != tree);
-        if changed && let Some(link) = s.doc_mut().links.get_mut(&top) {
+        let changed = d.links.get(&top).is_some_and(|link| link.tree != tree);
+        if changed && let Some(link) = d.links.get_mut(&top) {
             link.tree = tree;
         }
-        return Ok(Synced { changed, ..Synced::default() });
+        return Ok(SyncedDoc { synced: Synced { changed, ..Synced::default() }, gone_joints: BTreeSet::new(), needs_refresh: false });
     }
-    let state = s.model.state();
-    let mut d: Document = (*s.doc).clone();
+    let mut changed = false;
     // A link that kept its design in one component and now keeps its components: the bodies
     // leave the linked component for the ones kept inside it. A joint side or a joint origin
     // found on a face or an edge of those bodies stays where it is, as a frame on the linked
     // component's occurrence, and is named so it can be picked again.
-    if kept.components.is_empty() && !source.is_empty() {
+    if kept.components.is_empty()
+        && !source.is_empty()
+        && let Some(found_on) = as_it_was.or(state)
+    {
+        let top_occs: HashSet<u64> = d.occurrences.iter().filter(|x| x.component == top).map(|x| x.id).collect();
         let on_top = |o: &JointOrigin| {
             o.inside.is_empty()
                 && matches!(
@@ -530,40 +588,53 @@ pub(super) fn sync(
                         | solidcraft_doc::joints::Snap::CircleCenter { .. }
                         | solidcraft_doc::joints::Snap::Edge { .. }
                 )
-                && s.doc.occurrences.iter().any(|x| x.id == o.occurrence && x.component == top)
+                && top_occs.contains(&o.occurrence)
         };
         // Where each stands is read from the bodies it was found on. The bodies just built
         // have only the first placement of a part the design places several times, so a side
         // on another placement would be read on the first one, or not be found.
-        let found_on = as_it_was.unwrap_or(state.as_ref());
         let frozen = |o: &JointOrigin| {
-            let frame = solidcraft_doc::joints::resolve_origin(&s.doc, found_on, o).ok()?;
+            let frame = solidcraft_doc::joints::resolve_origin(d, found_on, o).ok()?;
             Some(JointOrigin::new(o.occurrence, solidcraft_doc::joints::frame_snap(&frame)))
         };
+        let joint_updates: Vec<(usize, Option<JointOrigin>, Option<JointOrigin>)> = d
+            .assembly
+            .joints
+            .iter()
+            .enumerate()
+            .filter_map(|(i, j)| {
+                let a = on_top(&j.a).then(|| frozen(&j.a)).flatten();
+                let b = on_top(&j.b).then(|| frozen(&j.b)).flatten();
+                (a.is_some() || b.is_some()).then_some((i, a, b))
+            })
+            .collect();
+        let origin_updates: Vec<(usize, JointOrigin)> = d
+            .assembly
+            .origins
+            .iter()
+            .enumerate()
+            .filter_map(|(i, origin)| on_top(&origin.origin).then(|| frozen(&origin.origin)).flatten().map(|frame| (i, frame)))
+            .collect();
         let mut kept_in_place: Vec<String> = Vec::new();
-        for j in &mut d.assembly.joints {
-            let mut changed = false;
-            for side in [&mut j.a, &mut j.b] {
-                if on_top(side)
-                    && let Some(frame) = frozen(side)
-                {
-                    *side = frame;
-                    changed = true;
+        for (i, a, b) in joint_updates {
+            if let Some(j) = d.assembly.joints.get_mut(i) {
+                if let Some(frame) = a {
+                    j.a = frame;
                 }
-            }
-            if changed {
+                if let Some(frame) = b {
+                    j.b = frame;
+                }
                 kept_in_place.push(format!("joint {}", j.name));
             }
         }
-        for origin in &mut d.assembly.origins {
-            if on_top(&origin.origin)
-                && let Some(frame) = frozen(&origin.origin)
-            {
+        for (i, frame) in origin_updates {
+            if let Some(origin) = d.assembly.origins.get_mut(i) {
                 origin.origin = frame;
                 kept_in_place.push(format!("joint origin {}", origin.name));
             }
         }
         if !kept_in_place.is_empty() {
+            changed = true;
             warnings.push(format!(
                 "{top_name}: {} stay where they are, as frames on its occurrence, and no longer follow the faces they were picked on: pick those again on the component that now has them",
                 kept_in_place.join(", ")
@@ -575,7 +646,7 @@ pub(super) fn sync(
     // inside the linked one, an occurrence of such a component in it or in another such.
     let ours =
         |d: &Document, id: u64| id != top && !d.links.contains_key(&id) && d.components.iter().any(|c| c.id == id) && d.component_within(id, top);
-    let was: BTreeSet<u64> = kept.components.values().copied().filter(|id| ours(&d, *id)).collect();
+    let was: BTreeSet<u64> = kept.components.values().copied().filter(|id| ours(d, *id)).collect();
     let was_placed: BTreeSet<u64> = {
         let at: BTreeMap<u64, (u64, u64)> = d.occurrences.iter().map(|o| (o.id, (o.component, o.parent))).collect();
         kept.occurrences
@@ -596,24 +667,39 @@ pub(super) fn sync(
                 // Its occurrences are made below, where the design has them.
                 let id = d.add_component_unplaced(Some(&c.name), top).map_err(fail)?;
                 taken.insert(id);
+                changed = true;
                 id
             }
         };
         components.insert(c.id, id);
     }
-    let mut renamed = false;
+    let will_rename = source.components.iter().any(|c| {
+        let name = c.name.trim();
+        !name.is_empty() && components.get(&c.id).is_some_and(|&id| d.components.iter().any(|x| x.id == id && x.name != name))
+    });
+    let placed_before = state.filter(|_| will_rename).map(|st| d.body_frames_with_source(st));
+    let mut parent_before: Vec<(u64, u64)> = Vec::new();
     for c in &source.components {
         let Some(&id) = components.get(&c.id) else { continue };
         let parent = components.get(&c.parent).copied().filter(|p| *p != id).unwrap_or(top);
         let name = c.name.trim();
         if !name.is_empty() && d.components.iter().any(|x| x.id == id && x.name != name) {
-            rename(&mut d, id, name);
-            renamed = true;
+            rename(d, id, name);
+            changed = true;
         }
         if let Some(x) = d.components.iter_mut().find(|x| x.id == id) {
-            x.metadata.clone_from(&c.metadata);
-            x.properties.clone_from(&c.properties);
-            x.parent = parent;
+            if x.metadata != c.metadata {
+                x.metadata.clone_from(&c.metadata);
+                changed = true;
+            }
+            if x.properties != c.properties {
+                x.properties.clone_from(&c.properties);
+                changed = true;
+            }
+            if x.parent != parent {
+                parent_before.push((id, x.parent));
+                x.parent = parent;
+            }
         }
     }
     // Every one of them is inside the linked component, so it goes when that one is deleted: a
@@ -621,9 +707,16 @@ pub(super) fn sync(
     for id in components.values() {
         if !d.component_within(*id, top)
             && let Some(x) = d.components.iter_mut().find(|x| x.id == *id)
+            && x.parent != top
         {
+            if !parent_before.iter().any(|(cid, _)| *cid == *id) {
+                parent_before.push((*id, x.parent));
+            }
             x.parent = top;
         }
+    }
+    if !changed {
+        changed = parent_before.iter().any(|(id, old_parent)| d.components.iter().any(|x| x.id == *id && x.parent != *old_parent));
     }
 
     // The occurrences, each where the design has it. One the design has moved into another of
@@ -632,7 +725,8 @@ pub(super) fn sync(
     let mut occurrences: BTreeMap<u64, u64> = BTreeMap::new();
     let mut placed: BTreeSet<u64> = BTreeSet::new();
     let mut moved: BTreeSet<u64> = BTreeSet::new();
-    let mut names = OccurrenceNames::of(&d);
+    let mut moved_parents: Vec<(usize, u64, u64)> = Vec::new();
+    let mut names = OccurrenceNames::of(d);
     let named: HashMap<u64, String> = d.components.iter().map(|c| (c.id, c.name.clone())).collect();
     let mut counts: HashMap<u64, usize> = HashMap::new();
     for o in &d.occurrences {
@@ -658,15 +752,28 @@ pub(super) fn sync(
             .filter(|id| placed.insert(*id));
         let id = match here {
             Some(id) => {
-                if let Some(x) = index.get(&id).and_then(|at| d.occurrences.get_mut(*at)) {
+                if let Some(&at) = index.get(&id)
+                    && let Some(x) = d.occurrences.get_mut(at)
+                {
                     if x.parent != parent {
+                        moved_parents.push((at, x.parent, parent));
                         x.parent = parent;
                         moved.insert(id);
+                        changed = true;
                     }
-                    x.transform = o.transform;
-                    x.bom_type = o.bom_type;
+                    if x.transform != o.transform {
+                        x.transform = o.transform;
+                        changed = true;
+                    }
+                    if x.bom_type != o.bom_type {
+                        x.bom_type = o.bom_type;
+                        changed = true;
+                    }
                     // Grounded, it would hold the whole subassembly to the world.
-                    x.grounded = false;
+                    if x.grounded {
+                        x.grounded = false;
+                        changed = true;
+                    }
                 }
                 id
             }
@@ -690,6 +797,7 @@ pub(super) fn sync(
                     expressed_moves: Vec::new(),
                 });
                 placed.insert(id);
+                changed = true;
                 id
             }
         };
@@ -709,6 +817,55 @@ pub(super) fn sync(
             first.entry(o.component).or_insert(o.id);
         }
         let of_top: HashSet<u64> = d.occurrences.iter().filter(|o| o.component == top).map(|o| o.id).collect();
+        let needs_through = |side: &JointOrigin| !of_top.contains(&side.occurrence) && side.inside.iter().any(|id| moved.contains(id));
+        let any_through = d.assembly.joints.iter().any(|j| needs_through(&j.a) || needs_through(&j.b))
+            || d.assembly.origins.iter().any(|o| needs_through(&o.origin))
+            || d.assembly.links.iter().filter_map(|l| l.coupling.as_ref()).any(|coupling| {
+                coupling.sizes().into_iter().any(|size| matches!(size, Size::Circle(o) if needs_through(o)))
+                    || matches!(coupling, Coupling::Cam(cam) if cam.tip.as_ref().is_some_and(needs_through))
+            });
+        // Compute `through_subassembly` on the design as it was before the occurrences moved,
+        // by temporarily restoring only the moved parents rather than cloning `Document`.
+        let mut through_sides: VecDeque<JointOrigin> = VecDeque::new();
+        if any_through {
+            for &(idx, old_parent, _) in &moved_parents {
+                if let Some(o) = d.occurrences.get_mut(idx) {
+                    o.parent = old_parent;
+                }
+            }
+            for j in &d.assembly.joints {
+                for side in [&j.a, &j.b] {
+                    if needs_through(side) {
+                        through_sides.push_back(d.through_subassembly(side));
+                    }
+                }
+            }
+            for origin in &d.assembly.origins {
+                if needs_through(&origin.origin) {
+                    through_sides.push_back(d.through_subassembly(&origin.origin));
+                }
+            }
+            for coupling in d.assembly.links.iter().filter_map(|l| l.coupling.as_ref()) {
+                for size in coupling.sizes() {
+                    if let Size::Circle(o) = size
+                        && needs_through(o)
+                    {
+                        through_sides.push_back(d.through_subassembly(o));
+                    }
+                }
+                if let Coupling::Cam(cam) = coupling
+                    && let Some(tip) = &cam.tip
+                    && needs_through(tip)
+                {
+                    through_sides.push_back(d.through_subassembly(tip));
+                }
+            }
+            for &(idx, _, new_parent) in &moved_parents {
+                if let Some(o) = d.occurrences.get_mut(idx) {
+                    o.parent = new_parent;
+                }
+            }
+        }
         // `path` with the way down to the last occurrence on it that the design has moved given
         // anew. The way starts below the occurrence of the linked component that `path` hangs
         // from (`on_top`), or that it passes through.
@@ -738,9 +895,11 @@ pub(super) fn sync(
         // which can be one inside the linked component, a later placement of its component, from
         // which the way down no longer leads to the part: that one is named through the linked
         // component's occurrence first, as a joint's side always is, on the design as it was.
-        let reroute_side = |side: &mut JointOrigin| {
-            if !of_top.contains(&side.occurrence) && side.inside.iter().any(|id| moved.contains(id)) {
-                *side = s.doc.through_subassembly(side);
+        let mut reroute_side = |side: &mut JointOrigin| {
+            if needs_through(side)
+                && let Some(rewritten) = through_sides.pop_front()
+            {
+                *side = rewritten;
             }
             reroute(&mut side.inside, of_top.contains(&side.occurrence));
             if let Some(path) = super::super::joints::datum_path(&mut side.snap) {
@@ -777,12 +936,18 @@ pub(super) fn sync(
     let lost: BTreeSet<u64> = was.difference(&taken).copied().collect();
     let lost = d.components_within(&lost);
     let gone_placed: BTreeSet<u64> = was_placed.difference(&placed).copied().collect();
+    let before_joints: Vec<(u64, String)> = if gone_placed.is_empty() && lost.is_empty() {
+        Vec::new()
+    } else {
+        changed = true;
+        d.assembly.joints.iter().filter(|j| !recorded.contains(&j.id)).map(|j| (j.id, j.name.clone())).collect()
+    };
     let mut gone_joints = d.remove_occurrences(&gone_placed);
     if !lost.is_empty() {
         gone_joints.extend(d.remove_component_trees(&lost).map_err(fail)?.joints);
     }
-    for j in s.doc.assembly.joints.iter().filter(|j| gone_joints.contains(&j.id) && !recorded.contains(&j.id)) {
-        warnings.push(format!("joint {} went with the component it was on, which {top_name}'s linked design no longer has", j.name));
+    for (_, name) in before_joints.iter().filter(|(id, _)| gone_joints.contains(id)) {
+        warnings.push(format!("joint {name} went with the component it was on, which {top_name}'s linked design no longer has"));
     }
 
     // Each body (solid from the link's Import feature and mesh from its sibling Mesh Import
@@ -790,12 +955,24 @@ pub(super) fn sync(
     // feature keeps its bodies' names by body index, matching `source.bodies` / `source.mesh_bodies`:
     // a body that a later feature here removes or takes up shifts no other body's component,
     // and a feature that is suppressed or rolled back keeps its bodies' components.
-    let slots_for = |feat: u64, expected: usize| -> (Vec<&str>, Vec<(String, usize)>) {
-        let built: Vec<&str> = state.bodies.iter().filter(|b| b.feature == feat).map(|b| b.name.as_str()).collect();
+    let slots_for = |d: &Document, feat: u64, expected: usize| -> (Vec<&str>, Vec<(String, usize)>) {
+        let built: Vec<&str> = state.map_or_else(Vec::new, |st| st.bodies.iter().filter(|b| b.feature == feat).map(|b| b.name.as_str()).collect());
         let stored: Vec<String> = d.feature(feat).map(|f| f.body_names.clone()).unwrap_or_default();
         let named: BTreeSet<&str> = stored.iter().map(String::as_str).filter(|name| !name.is_empty()).collect();
         let by_slot: Vec<(String, usize)> = if stored.len() >= expected && !named.is_empty() && built.iter().all(|name| named.contains(name)) {
             stored.iter().enumerate().filter(|(_, name)| !name.is_empty()).map(|(slot, name)| (name.clone(), slot)).collect()
+        } else if state.is_none()
+            && let Some(solidcraft_doc::FeatureKind::MeshImport { meshes, .. }) = d.feature(feat).map(|f| &f.kind)
+            && !meshes.is_empty()
+        {
+            meshes
+                .iter()
+                .enumerate()
+                .map(|(slot, m)| {
+                    let name = stored.get(slot).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| m.name.clone());
+                    (name, slot)
+                })
+                .collect()
         } else {
             // Names the feature has not kept: the bodies it builds now, in the order it builds them.
             let slots = d.feature(feat).map(|f| f.body_name_slots(built.len())).unwrap_or_default();
@@ -803,20 +980,28 @@ pub(super) fn sync(
         };
         (built, by_slot)
     };
-    let (built, by_slot) = slots_for(feature, source.bodies.len());
-    let mesh_feature = super::link_mesh_feature(s, top, feature).map(|(id, _)| id);
-    let (mesh_built, mesh_by_slot) = mesh_feature.map_or_else(Default::default, |mf| slots_for(mf, source.mesh_bodies.len()));
+    let (built, by_slot) = slots_for(d, feature, source.bodies.len());
+    let mesh_feature = super::link_mesh_feature_in(d, top, feature).map(|(id, _)| id);
+    let (mesh_built, mesh_by_slot) = mesh_feature.map_or_else(Default::default, |mf| slots_for(d, mf, source.mesh_bodies.len()));
     let linked: BTreeSet<&str> = built
         .iter()
         .copied()
         .chain(by_slot.iter().map(|(name, _)| name.as_str()))
         .chain(mesh_built.iter().copied())
         .chain(mesh_by_slot.iter().map(|(name, _)| name.as_str()))
+        .chain(removed.iter().map(String::as_str))
         .collect();
     let all: BTreeSet<u64> = was.union(&taken).copied().collect();
     // A body the feature builds no more leaves no stale assignment behind.
-    let stale = |name: &str, component: u64| linked.contains(name) || (all.contains(&component) && state.body(name).is_none());
+    let stale = |name: &str, component: u64| linked.contains(name) || (all.contains(&component) && state.is_some_and(|st| st.body(name).is_none()));
     let dropped: Vec<String> = d.body_components.iter().filter(|(name, c)| stale(name.as_str(), **c)).map(|(name, _)| name.clone()).collect();
+    let affected: Vec<String> = if changed {
+        Vec::new()
+    } else {
+        dropped.iter().cloned().chain(linked.iter().map(|name| (*name).to_string())).collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    let old_bc: Vec<(&str, Option<u64>)> = affected.iter().map(|n| (n.as_str(), d.body_components.get(n).copied())).collect();
+    let old_bo: Vec<(&str, Option<Mat>)> = affected.iter().map(|n| (n.as_str(), d.body_offsets.get(n).copied())).collect();
     for name in dropped.iter().map(String::as_str).chain(linked.iter().copied()) {
         d.body_components.remove(name);
         d.body_offsets.remove(name);
@@ -830,6 +1015,10 @@ pub(super) fn sync(
                 d.body_offsets.insert(name.clone(), *offset);
             }
         }
+    }
+    if !changed {
+        changed = old_bc.iter().any(|(n, prev)| d.body_components.get(*n).copied() != *prev)
+            || old_bo.iter().any(|(n, prev)| d.body_offsets.get(*n).copied() != *prev);
     }
 
     // Each flexible occurrence of the linked component has the design's joints for itself. A
@@ -857,7 +1046,7 @@ pub(super) fn sync(
     let nested: BTreeSet<u64> =
         if flexible.is_empty() { BTreeSet::new() } else { source.nested.iter().filter_map(|o| occurrences.get(o).copied()).collect() };
     let tops: BTreeMap<u64, String> = d.occurrences.iter().filter(|o| o.component == top).map(|o| (o.id, o.name.clone())).collect();
-    let mut joint_names = JointNames::of(&d);
+    let mut joint_names = JointNames::of(d);
     let mut joints: BTreeMap<u64, BTreeMap<u64, u64>> = BTreeMap::new();
     let mut carried: BTreeSet<u64> = BTreeSet::new();
     // Where each joint is in the list, which only grows from here on.
@@ -900,7 +1089,11 @@ pub(super) fn sync(
                     let mut values = if here.kind == j.kind && here.values.len() == j.values.len() { here.values.clone() } else { j.values.clone() };
                     solidcraft_doc::joints::clamp(j, &mut values);
                     let captured = here.captured.clone();
-                    *here = Joint { id: here.id, name: here.name.clone(), suppressed: here.suppressed, captured, a, b, values, ..j.clone() };
+                    let next_joint = Joint { id: here.id, name: here.name.clone(), suppressed: here.suppressed, captured, a, b, values, ..j.clone() };
+                    if *here != next_joint {
+                        *here = next_joint;
+                        changed = true;
+                    }
                     here.id
                 }
                 None if staying.saturating_add(carried.len()) < solidcraft_doc::joints::MAX_JOINTS => {
@@ -908,6 +1101,7 @@ pub(super) fn sync(
                     let name = joint_names.next(tops.get(occurrence).map_or(top_name.as_str(), String::as_str), &j.name);
                     joint_at.insert(id, d.assembly.joints.len());
                     d.assembly.joints.push(Joint { id, name, a, b, ..j.clone() });
+                    changed = true;
                     id
                 }
                 None => {
@@ -930,10 +1124,14 @@ pub(super) fn sync(
     // A joint the design no longer has, or of an occurrence that is rigid again, goes: one the
     // record names that is on an occurrence of the linked component, and no other.
     let dropped: BTreeSet<u64> = d.assembly.joints.iter().filter(|j| theirs(j) && !carried.contains(&j.id)).map(|j| j.id).collect();
-    gone_joints.extend(dropped.iter().copied());
-    remove_joints(&mut d, &dropped);
+    if !dropped.is_empty() {
+        changed = true;
+        gone_joints.extend(dropped.iter().copied());
+        remove_joints(d, &dropped);
+    }
     // The motion links between an occurrence's joints are the design's. One made here between
     // the joints of two occurrences is this design's, and stays.
+    let links_before = (!changed && !joints.is_empty()).then(|| d.assembly.links.clone());
     for mine in joints.values() {
         let own: BTreeSet<u64> = mine.values().copied().collect();
         d.assembly.links.retain(|l| !(own.contains(&l.a) && own.contains(&l.b)));
@@ -942,6 +1140,11 @@ pub(super) fn sync(
                 d.assembly.links.push(MotionLink { a: *a, b: *b, ..l.clone() });
             }
         }
+    }
+    if let Some(before) = links_before
+        && d.assembly.links != before
+    {
+        changed = true;
     }
     // A rigid occurrence shows the design as it was saved, and a flexible one keeps a pose only
     // for what its joints still move: an occurrence whose joint the design has dropped, or which
@@ -952,6 +1155,7 @@ pub(super) fn sync(
     // The pose a flexible occurrence has for an occurrence the design has moved into another
     // component was in the component it was in: that copy stands where the design has it until
     // its joints are solved again.
+    let poses_before = (!changed && (!d.assembly.poses.is_empty() || !source.poses.is_empty())).then(|| d.assembly.poses.clone());
     d.assembly.poses.retain(|p| {
         !ours.contains(&p.occurrence)
             && !moved.contains(&p.inner)
@@ -966,36 +1170,80 @@ pub(super) fn sync(
         }
     }
     d.assembly.order_poses();
+    if let Some(before) = poses_before
+        && d.assembly.poses != before
+    {
+        changed = true;
+    }
     let carried_joints = joints.values().map(BTreeMap::len).max().unwrap_or(0);
     let tree = keep.structure().then(|| LinkTree { components: components.clone(), occurrences, flexible: joints, fixed, nested });
-    if let Some(link) = d.links.get_mut(&top) {
+    if let Some(link) = d.links.get_mut(&top)
+        && link.tree != tree
+    {
         link.tree = tree;
+        changed = true;
     }
-    if renamed {
+    if let (Some(st), Some(placed_before)) = (state, placed_before) {
         // A sketch that projects a body of one of the renamed occurrences keeps it.
-        let placed_before = s.doc.body_frames_with_source(&state);
-        super::super::sketch_project::follow_placed_renames(&mut d, &state, &placed_before, None);
+        super::super::sketch_project::follow_placed_renames(d, st, &placed_before, None);
     }
-    let changed = d.components != s.doc.components
-        || d.occurrences != s.doc.occurrences
-        || d.assembly != s.doc.assembly
-        || d.body_components != s.doc.body_components
-        || d.body_offsets != s.doc.body_offsets
-        || d.links != s.doc.links
-        || (renamed && d.features != s.doc.features);
-    if changed {
-        let failing: BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
-        s.set_doc(d);
-        s.visibility.hidden_joints.retain(|h| !gone_joints.contains(h));
-        s.refresh();
-        // A feature of this design that read the linked bodies and now fails says so here.
-        for r in s.model.results.iter().filter(|r| !failing.contains(&r.id)) {
-            if let Some(e) = &r.error {
-                warnings.push(format!("{top_name}: feature {} now fails: {e}", r.name));
+    Ok(SyncedDoc { synced: Synced { changed, components: components.len(), joints: carried_joints }, gone_joints, needs_refresh: changed })
+}
+
+/// Make the components and occurrences linked component `top` keeps those of `source`, its
+/// linked design, whose bodies the link's Import feature `feature` has just built (the design
+/// is evaluated). With an empty `source` whatever the link kept goes, and the bodies are the
+/// linked component's own again.
+///
+/// A component or occurrence the link already keeps for one the design still has stays the
+/// same one here, and takes the design's name, part properties and transform. An occurrence the
+/// design has moved into another of its components stays the same one too, in the component
+/// kept for that one, and a joint origin of this design that reaches a part through it is given
+/// the way there is to it now: a joint's side, a named origin, the round face or the tip a gear
+/// or a cam reads, and the placement of the origin plane or axis any of them is on. One the
+/// design has gained is made, one it has lost is removed, with what referred to it; `warnings`
+/// names the joints that go that way. The record of what stands for what ([`LinkTree`]) is
+/// written to the link unless `keep` asks for no structure, which drops it. For each occurrence
+/// of the linked component that is flexible once `keep` is done, the design's joints are made,
+/// written again or removed in the same way, each keeping the values it has here; an occurrence
+/// made rigid loses its joints and its pose.
+///
+/// `as_it_was` is the model as it stood before the link's bodies were replaced, from a caller
+/// that replaced them in the same command: a joint that stays where it is when the link starts
+/// to keep components is found on those bodies. `None`: the model as it is now.
+pub(super) fn sync(
+    s: &mut Session,
+    top: u64,
+    feature: u64,
+    source: &SourceTree,
+    keep: Keep,
+    as_it_was: Option<&ModelState>,
+    warnings: &mut Vec<String>,
+) -> Result<Synced> {
+    if is_noop_empty(&s.doc, top, source, keep) {
+        return Ok(Synced::default());
+    }
+    let top_name = s.doc.components.iter().find(|c| c.id == top).map(|c| c.name.clone()).unwrap_or_default();
+    let state = s.model.state();
+    let mut d: Document = (*s.doc).clone();
+    let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, warnings)?;
+    if out.synced.changed {
+        if out.needs_refresh {
+            let failing: BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
+            s.set_doc(d);
+            s.visibility.hidden_joints.retain(|h| !out.gone_joints.contains(h));
+            s.refresh();
+            // A feature of this design that read the linked bodies and now fails says so here.
+            for r in s.model.results.iter().filter(|r| !failing.contains(&r.id)) {
+                if let Some(e) = &r.error {
+                    warnings.push(format!("{top_name}: feature {} now fails: {e}", r.name));
+                }
             }
+        } else {
+            s.set_doc(d);
         }
     }
-    Ok(Synced { changed, components: components.len(), joints: carried_joints })
+    Ok(out.synced)
 }
 
 /// Names for the joints carried from a linked design: a joint's own where no joint here has

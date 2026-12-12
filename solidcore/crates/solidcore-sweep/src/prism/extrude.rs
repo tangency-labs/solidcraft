@@ -21,6 +21,7 @@ use std::f64::consts::{PI, TAU};
 use super::profile::{axes, curve_on_frame, gamma, halves, point_of, Region2, Seg2, H2};
 use crate::error::{Result, SolidError};
 use crate::eval::Frame;
+use crate::geom::certified::unit;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
@@ -95,6 +96,14 @@ const OP_RISE: &str = "prism::extrude::plane_rise";
 const OP_GAP: &str = "prism::extrude::plane_gap";
 const OP_RAISED: &str = "prism::extrude::plane_raised";
 const OP_SLAB: &str = "prism::extrude::slab_sides";
+const OP_HALVES: &str = "prism::extrude::half_planes_about";
+
+/// How far off a plane a turn's axis may lie and the plane still hold it ([`half_planes_about`]):
+/// the axis within this angle (radians) of the plane, its origin within this distance (mm) of it.
+/// A sketch line or a placement from a solve is only as exact as the solve: SolidCraft's sketch
+/// solver accepts a solution with residuals up to 1e-6 mm (`ACCEPT` in its `solver.rs`), so an
+/// axis it holds on a plane can lie that far off it.
+pub const HOLDS_AXIS: f64 = 1e-6;
 
 /// Halvings of a free-form span past which [`span_extremes`] refuses: at 2^-60 of the span's
 /// parameter a piece's enclosure has long reached its rounding (it shrinks to about a quarter
@@ -187,6 +196,34 @@ pub fn level_on_plane(frame: &Frame, point: Point3, plane: &Frame) -> Result<f64
         ));
     }
     Ok(level)
+}
+
+/// A point on each half of `plane` either side of the line through `origin` along `axis`: where
+/// a turn about that line can end on the plane, one unit off the line square to it in the plane
+/// (`origin ± m̂ × â`, `m` the plane's normal `x × y`). A revolve To a plane stops at whichever it
+/// reaches first; that is the caller's to choose, by the turn's own direction.
+///
+/// # Errors
+///
+/// `InvalidInput` for an axis or a plane with no direction (not finite, or not longer than
+/// `1e-12`), and for a plane that does not hold the line: the axis more than [`HOLDS_AXIS`]
+/// radians off the plane, or `origin` more than [`HOLDS_AXIS`] from it.
+pub fn half_planes_about(origin: Point3, axis: Vec3, plane: &Frame) -> Result<[Point3; 2]> {
+    let (p, _, _, n) = axes(plane);
+    let (Some(a), Some(m)) = (unit(axis), unit(n)) else {
+        return Err(SolidError::invalid_input(
+            OP_HALVES,
+            "an axis or a plane with no direction",
+        ));
+    };
+    if !(a.dot(m).abs() <= HOLDS_AXIS && (origin - p).dot(m).abs() <= HOLDS_AXIS) {
+        return Err(SolidError::invalid_input(
+            OP_HALVES,
+            "the plane does not hold the axis",
+        ));
+    }
+    let across = m.cross(a);
+    Ok([origin + across, origin - across])
 }
 
 /// The least and the most level of `plane` above `frame` over the outer loops of `regions` (in

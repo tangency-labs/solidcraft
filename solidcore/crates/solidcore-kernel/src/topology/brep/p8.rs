@@ -235,7 +235,7 @@ pub fn create_face_in_region_from_surface(
     uv_domain: &Extent2d,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<FaceInRegion> {
-    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, false)
+    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, false, None)
 }
 
 /// [`create_face_in_region_from_surface`] with strict vertex matching (comparing against
@@ -249,7 +249,7 @@ pub(crate) fn create_face_in_region_from_surface_strict(
     uv_domain: &Extent2d,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<FaceInRegion> {
-    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, true)
+    create_face_in_region_from_surface_impl(k, b, region, surface, uv_domain, fenv, true, None)
 }
 
 fn create_face_in_region_from_surface_impl(
@@ -260,6 +260,7 @@ fn create_face_in_region_from_surface_impl(
     uv_domain: &Extent2d,
     fenv: &mut FaceBuildEnv<'_, '_>,
     strict_vertex_tol: bool,
+    side: Option<(usize, Curve)>,
 ) -> Result<FaceInRegion> {
     // check inputs
     let surface = surface.ok_or_else(|| failure(TopologyFailure::NoSurfaceGiven))?;
@@ -274,8 +275,14 @@ fn create_face_in_region_from_surface_impl(
 
     with_editing(b, |b| {
         // get NewFace's Naturally Trimmed OuterLoop
-        let natural =
+        let mut natural =
             surface.create_natural_uv_trim_curves(k, uv_domain, SurfParamType::U, false)?;
+        if let Some((index, curve)) = side {
+            *natural
+                .curves_3d
+                .get_mut(index)
+                .ok_or_else(|| invalid("no such side of the natural trim loop"))? = curve;
+        }
 
         // UV curves must be parameterized the same as their Edges, which will be the
         // same as the 3d curves.
@@ -353,6 +360,40 @@ pub fn create_face_from_surface(
 ) -> Result<FaceId> {
     let region = b.infinite_region();
     Ok(create_face_in_region_from_surface(k, b, region, surface, uv_domain, fenv)?.face)
+}
+
+/// [`create_face_from_surface`] with the edge of natural side `side` (counted as
+/// [`Surface::create_natural_uv_trim_curves`] gives them, from the `U` minimum side) on
+/// `curve` instead of the side's iso curve; its pcurve is parameterized as `curve`. The caller
+/// holds `curve` to be that iso curve with other spans (SolidCraft change, #26829: a drafted
+/// wall's edge on the profile plane is the profile's own curve, not its rail refined onto the
+/// offset's knots).
+///
+/// # Errors
+///
+/// Those of [`create_face_in_region_from_surface`]; `InvalidInput` for a side the natural
+/// loop does not have.
+pub(crate) fn create_face_from_surface_with_side(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    uv_domain: &Extent2d,
+    side: usize,
+    curve: Curve,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<FaceId> {
+    let region = b.infinite_region();
+    let made = create_face_in_region_from_surface_impl(
+        k,
+        b,
+        region,
+        Some(surface),
+        uv_domain,
+        fenv,
+        false,
+        Some((side, curve)),
+    )?;
+    Ok(made.face)
 }
 
 // ---- CreateFacesFromSurface -----------------------------------------------------------

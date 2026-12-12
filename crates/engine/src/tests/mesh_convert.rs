@@ -1,65 +1,10 @@
 use super::*;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_derive::json;
 use solidcraft_doc::{Document, FeatureKind, MeshData};
 
-/// A design whose only feature imports a 10 x 20 x 30 mm box as the mesh body `Mesh`. The
-/// schema tests (`schema/mesh_tests.rs`) convert it too.
-pub(crate) fn imported_box() -> Session {
-    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.)).unwrap();
-    let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
-    let mut doc = Document::default();
-    doc.add_feature(
-        FeatureKind::MeshImport {
-            file: "public-safe-box.stl".into(),
-            meshes: vec![MeshData {
-                name: "Mesh".into(),
-                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
-                triangles: mesh.triangles.iter().flatten().copied().collect(),
-                color: Some([0.2, 0.5, 0.8]),
-                corner_normals: Default::default(),
-            }],
-        },
-        Some("Imported mesh"),
-    )
-    .unwrap();
-    Session::new(doc)
-}
-
-/// A closed box with planar grids dense enough to have interior collapsible edges.
-pub(crate) fn subdivided_box() -> Session {
-    let mut s = imported_box();
-    let FeatureKind::MeshImport { meshes, .. } = &mut s.doc_mut().features[0].kind else { panic!("mesh") };
-    let mesh = &mut meshes[0];
-    let mut positions = Vec::new();
-    let mut triangles = Vec::new();
-    let faces = [
-        ([0., 0., 0.], [0., 3., 0.], [3., 0., 0.]),
-        ([0., 0., 12.], [3., 0., 0.], [0., 3., 0.]),
-        ([0., 0., 0.], [3., 0., 0.], [0., 0., 3.]),
-        ([0., 12., 0.], [0., 0., 3.], [3., 0., 0.]),
-        ([0., 0., 0.], [0., 0., 3.], [0., 3., 0.]),
-        ([12., 0., 0.], [0., 3., 0.], [0., 0., 3.]),
-    ];
-    for (origin, u, v) in faces {
-        let base = (positions.len() / 3) as u32;
-        for y in 0..=4 {
-            for x in 0..=4 {
-                positions.extend((0..3).map(|i| origin[i] + u[i] * f64::from(x) + v[i] * f64::from(y)));
-            }
-        }
-        for y in 0..4 {
-            for x in 0..4 {
-                let a = base + y * 5 + x;
-                triangles.extend([a, a + 1, a + 6, a, a + 6, a + 5]);
-            }
-        }
-    }
-    mesh.positions = positions.into();
-    mesh.triangles = triangles.into();
-    s.refresh();
-    s
-}
+// In src/test_helpers.rs, shared with tests/unit/; other modules' tests name them here.
+pub(crate) use super::{imported_box, subdivided_box};
 
 #[test]
 fn reduction_persists_a_separate_mesh_for_conversion_and_undo() {
@@ -215,11 +160,33 @@ fn edits_share_an_imported_meshs_triangles_with_undo() {
         triangles: vec![0, 0, 0].into(),
         color: None,
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     })
     .unwrap();
     assert_eq!(saved, json!({"name":"M","positions":[1.5,2.0,3.0],"triangles":[0,0,0]}));
     let back: MeshData = serde_json::from_value(saved).unwrap();
     assert_eq!(&back.positions[..], &[1.5, 2.0, 3.0]);
+}
+
+#[test]
+fn fan_diagonals_round_trip_and_an_older_design_has_none() {
+    // Marks save as plain pairs of vertex indices and come back as they went (#26924).
+    let saved = serde_json::to_value(MeshData {
+        name: "Quad".into(),
+        positions: vec![0., 0., 0., 1., 0., 0., 1., 1., 0., 0., 1., 0.].into(),
+        triangles: vec![0, 1, 2, 0, 2, 3].into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: vec![0, 2].into(),
+    })
+    .unwrap();
+    assert_eq!(saved["fan_diagonals"], json!([0, 2]));
+    let back: MeshData = serde_json::from_value(saved).unwrap();
+    assert_eq!(&back.fan_diagonals[..], &[0, 2]);
+    // What an older design holds: no key at all, and the mesh loads with no marks.
+    let old = json!({"name":"Box","positions":[0.,0.,0.,1.,0.,0.,0.,1.,0.],"triangles":[0,1,2]});
+    let back: MeshData = serde_json::from_value(old).unwrap();
+    assert!(back.fan_diagonals.is_empty());
 }
 
 #[test]
@@ -270,6 +237,7 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
                 triangles: vec![0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3].into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         None,
@@ -309,6 +277,7 @@ fn damaged_box() -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -407,6 +376,7 @@ fn cube_mesh(damage: impl Fn(&mut Vec<f64>, &mut Vec<u32>)) -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -1185,6 +1155,7 @@ fn open_in_easyprint_reports_a_host_that_cannot_start_and_a_model_over_the_limit
                 triangles: [0u32, 1, 2].repeat(2_100_000).into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),
@@ -1296,7 +1267,7 @@ fn a_second_placements_mesh_body_converts_by_the_name_the_world_shows() {
 /// Preserve perpendicular analytic bores and attached sketches through moves, undo and cache-free reopen.
 #[test]
 fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use cad_values::{Loop2, Plane, Region2, Vec2};
     use solidcraft_kernel::{BoolOp, boolean, box_solid, extrude_planar_regions};
     let base = box_solid(Vec3::ZERO, Vec3::new(20., 16., 2.)).unwrap();
     let wall = box_solid(Vec3::new(4., 0., 2.), Vec3::new(8., 16., 12.)).unwrap();
@@ -1317,6 +1288,7 @@ fn perpendicular_bores_survive_conversion_undo_and_cold_reopen() {
                 triangles: mesh.triangles.iter().flatten().copied().collect(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported bracket"),
@@ -1549,6 +1521,10 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
     }
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
+    for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
+        let err = s.execute("doc.open", &json!({"path": dir.join(missing_native).to_string_lossy()})).unwrap_err().to_string();
+        assert!(!err.contains("can't open") && !err.contains("Preferences › Plugins"), "{missing_native}: {err}");
+    }
     // A design that was copied under another name opens as it did.
     let mut saved = Session::default();
     let design = dir.join("design.sc");
@@ -1556,6 +1532,27 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
     let copy = dir.join("design.sc.bak");
     std::fs::copy(&design, &copy).unwrap();
     assert!(s.execute("doc.open", &json!({"path": copy.to_string_lossy()})).is_ok());
+    // #28160: a path with no file at it is not found, with or without an extension SolidCraft
+    // knows; it is not a kind of file to export from another program.
+    for name in ["gone", "gone.f3d", "gone.sc"] {
+        let missing = dir.join(name).to_string_lossy().into_owned();
+        let error = s.execute("doc.open", &json!({"path": missing})).unwrap_err().to_string();
+        assert_eq!(error, format!("{missing}: file not found"));
+    }
+    // Outside the folders the caller may use, nothing is said of whether the file is there.
+    let outside = dir.join("gone-too").to_string_lossy().into_owned();
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": outside})).unwrap_err().to_string()
+    });
+    assert!(!refused.contains("file not found"), "{refused}");
+    // Inside them, a folder that is not there is named, with or without a design's extension.
+    for name in ["gone.sc", "gone.f3d"] {
+        let deep = dir.join("no-folder").join(name).to_string_lossy().into_owned();
+        let scope = solidcraft_io::vfs::PathScope::new([dir.clone()]);
+        let error =
+            solidcraft_io::vfs::scoped(Some(scope), || Session::default().execute("doc.open", &json!({"path": deep})).unwrap_err().to_string());
+        assert!(error.contains("its folder does not exist") && !error.contains("export STEP"), "{error}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1661,6 +1658,7 @@ fn needle_block(positions: Vec<f64>) -> Session {
                 triangles: triangles.into(),
                 color: None,
                 corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
             }],
         },
         Some("Imported mesh"),

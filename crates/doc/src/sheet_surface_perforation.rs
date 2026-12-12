@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use solidcore_record::{Loop2, Region2, Vec2};
+use cad_values::{Loop2, Region2, Vec2};
 use solidcraft_feature_sheet_metal::{Development, HoleBend, HoleMass, HolePanel, HoleRefusal, Surface};
 
 use crate::{DocError, Result, SurfaceSheet};
@@ -208,7 +208,7 @@ pub(crate) fn hole_masses(sk: &SurfaceSheet) -> Result<Vec<HoleMass>> {
 mod tests {
     use std::f64::consts::PI;
 
-    use solidcore_record::{Plane, Vec3};
+    use cad_values::{Plane, Vec3};
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel::{BoolOp, boolean, extrude};
 

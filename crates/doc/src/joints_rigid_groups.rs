@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::Vec3;
 
 use super::{Joint, JointKind, JointOrigin, Snap};
 use crate::{Document, apply_point, apply_vector};
@@ -96,6 +96,7 @@ impl Document {
                     captured: None,
                     base_values: None,
                     base_exprs: Vec::new(),
+                    starts_at: None,
                     constraint: None,
                 });
                 next = next.saturating_sub(1);

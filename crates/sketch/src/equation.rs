@@ -9,8 +9,8 @@
 //! design's parameters too. A 3D curve's coordinates are the sketch's own 3D coordinates, the
 //! space its other 3D curves are drawn in.
 
+use cad_values::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use crate::model::{CurveKind, Result, Sketch, SketchError};
 

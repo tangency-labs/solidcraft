@@ -89,6 +89,25 @@ pub struct TabSlotCut {
     pub d: Vec2,
     /// The stretches and tabs, made or skipped.
     pub plan: Vec<StretchPlan>,
+    /// The bodies the plates were made from, step by step, so a caller can follow each face of
+    /// T and S through the cut ([`TabSlotSteps`]).
+    pub steps: TabSlotSteps,
+}
+
+/// How [`Body::tab_slot_cut`] made its plates, each step one kernel boolean whose face history
+/// names its operands in the order given here. Bodies only: the geometry is the cut's.
+#[derive(Debug)]
+pub struct TabSlotSteps {
+    /// An overlap joint's T trimmed to P: the slab cut from T, and the trimmed T.
+    pub trim: Option<(Body, Body)>,
+    /// The tab prisms joined to T (or to the trimmed T), in the join's order after it.
+    pub tabs: Vec<Body>,
+    /// T (or the trimmed T) with its tabs joined: the tab plate when no root is relieved.
+    pub joined: Body,
+    /// The union of the root reliefs cut from `joined`, when any.
+    pub roots: Option<Body>,
+    /// The union of the slots cut from S, when any.
+    pub slots: Option<Body>,
 }
 
 /// One tab of a stretch: where it starts along the strip, its slot outline in P's frame, and
@@ -435,22 +454,24 @@ impl PlateBody for Body {
         // An overlap joint (T sunk into S) is planned as T trimmed to P [M2]; the tabs are joined
         // to that trimmed plate, so T keeps no material on S's side of P but its tabs. A joint
         // that makes no tab (every slot skipped) leaves T as it was.
-        let base = if joint.contact == Contact::Overlap && !slots.is_empty() { trim_to(self, p)? } else { self.clone() };
-        tabs.insert(0, base);
-        let joined = union_all(&tabs.iter().collect::<Vec<_>>()).map_err(kernel)?;
-        let tab_plate = if roots.is_empty() {
-            joined
+        let trim = if joint.contact == Contact::Overlap && !slots.is_empty() { Some(trim_to(self, p)?) } else { None };
+        let base = trim.as_ref().map_or_else(|| self.clone(), |(_, trimmed)| trimmed.clone());
+        let operands: Vec<&Body> = core::iter::once(&base).chain(&tabs).collect();
+        let joined = union_all(&operands).map_err(kernel)?;
+        let (tab_plate, roots) = if roots.is_empty() {
+            (joined.clone(), None)
         } else {
             let tool = union_all(&roots.iter().collect::<Vec<_>>()).map_err(kernel)?;
-            boolean(&joined, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?
+            (boolean(&joined, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?, Some(tool))
         };
-        let slot_plate = if slots.is_empty() {
-            slot.clone()
+        let (slot_plate, slots) = if slots.is_empty() {
+            (slot.clone(), None)
         } else {
             let tool = union_all(&slots.iter().collect::<Vec<_>>()).map_err(kernel)?;
-            boolean(slot, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?
+            (boolean(slot, &tool, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?, Some(tool))
         };
-        Ok(Ok(TabSlotCut { tab_plate, slot_plate, d, plan }))
+        let steps = TabSlotSteps { trim, tabs, joined, roots, slots };
+        Ok(Ok(TabSlotCut { tab_plate, slot_plate, d, plan, steps }))
     }
 }
 
@@ -492,7 +513,8 @@ const fn level_of(contact: Contact) -> f64 {
 /// Those of [`bounds`], of the slab and of the boolean; the `Empty` refusal when
 /// nothing of `t` lies in front of `p`.
 #[allow(clippy::float_arithmetic, reason = "the slab's size: a bound on the body's reach from p's frame origin")]
-fn trim_to(t: &Body, p: Plane) -> Result<Body> {
+/// `t` trimmed to `p`: the slab cut from it and the trimmed body.
+fn trim_to(t: &Body, p: Plane) -> Result<(Body, Body)> {
     let (lo, hi) = bounds(t)?;
     let reach = lo.iter().chain(&hi).fold(0.0_f64, |m, v| m.max(v.abs()));
     // Every point of t is within sqrt(3) * reach of the world origin, so within that plus
@@ -500,7 +522,8 @@ fn trim_to(t: &Body, p: Plane) -> Result<Body> {
     let r = 4.0 * (reach + p.offset.abs() + 1.0);
     let square = ts::slot_outline(-r, 2.0 * r, (-r, r), 0.0)?;
     let slab = slot_prism(p, &square, 2.0 * r, 0.0)?;
-    boolean(t, &slab, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))
+    let trimmed = boolean(t, &slab, BoolOp::Cut).map_err(kernel)?.ok_or_else(|| Refused::empty(OP))?;
+    Ok((slab, trimmed))
 }
 
 pub use crate::plate_contact::{slot_prism, tab_prism};
@@ -571,7 +594,7 @@ impl JointSkip {
 /// the `Argument` refusal for a plate index out of range; those of
 /// [`Body::tab_slot_plan`] and of the kernel's checks.
 pub fn tab_slot_joints(plates: &[Body], joints: &[(usize, usize, Plane)], spec: TabSlotSpec, tol: f64) -> Result<Vec<Option<JointSkip>>> {
-    Ok(plan_joints(plates, joints, &vec![spec; joints.len()], tol)?.into_iter().map(|(skip, _)| skip).collect())
+    Ok(plan_joints(plates, joints, &vec![spec; joints.len()], tol, usize::MAX)?.0.into_iter().map(|(skip, _)| skip).collect())
 }
 
 /// The exact box of `b`: its least corner then its greatest.
@@ -587,13 +610,12 @@ fn boxes_gap(a: &Body, b: &Body, tol: f64) -> Result<Option<f64>> {
 }
 
 /// [`tab_slot_joints`] with each made joint's plan (empty for a skipped joint), joint `j` laid
-/// out by `specs[j]`.
-fn plan_joints(
-    plates: &[Body],
-    joints: &[(usize, usize, Plane)],
-    specs: &[TabSlotSpec],
-    tol: f64,
-) -> Result<Vec<(Option<JointSkip>, Vec<StretchPlan>)>> {
+/// out by `specs[j]`, and the tool faces each plate's boolean takes over the made joints
+/// ([`tool_faces`]). Planning stops after the first joint that takes a plate past `cap` tool
+/// faces: a joint only adds faces, so the feature is refused whatever the later joints do, and
+/// each later joint's slots would be compared with every earlier one first. Then the answer
+/// covers the joints planned so far.
+fn plan_joints(plates: &[Body], joints: &[(usize, usize, Plane)], specs: &[TabSlotSpec], tol: f64, cap: usize) -> Result<PlannedJoints> {
     if specs.len() != joints.len() {
         return Err(Refused::argument(OP));
     }
@@ -602,6 +624,7 @@ fn plan_joints(
     // The direction each plate takes and the joint that gave it.
     let mut dirs: Vec<Option<(Vec3, usize)>> = vec![None; plates.len()];
     let mut out = Vec::with_capacity(joints.len());
+    let mut faces = vec![0_usize; plates.len()];
     for (j, (&(t, s, p), &spec)) in joints.iter().zip(specs).enumerate() {
         let (Some(tab), Some(slot)) = (plates.get(t), plates.get(s)) else {
             return Err(Refused::argument(OP));
@@ -674,10 +697,22 @@ fn plan_joints(
                 *d = Some((dir, j));
             }
         }
+        let (on_t, on_s) = tool_faces(&plan, spec.relief.as_ref().is_some_and(|r| r.tab_roots));
+        for (plate, n) in [(t, on_t), (s, on_s)] {
+            if let Some(f) = faces.get_mut(plate) {
+                *f = f.saturating_add(n);
+            }
+        }
         out.push((None, plan));
+        if faces.iter().any(|&f| f > cap) {
+            break;
+        }
     }
-    Ok(out)
+    Ok((out, faces))
 }
+
+/// What [`plan_joints`] answers: each planned joint's skip and plan, and each plate's tool faces.
+type PlannedJoints = (Vec<(Option<JointSkip>, Vec<StretchPlan>)>, Vec<usize>);
 
 /// The most tool faces one plate's boolean takes (design v2 6.4): past it a feature is refused
 /// `too_many_tool_faces`. A starting value, measured outside the repository.
@@ -689,7 +724,9 @@ pub const SLOW_TOOL_FACES: usize = 800;
 
 /// [`tab_slot_joints`] and the tool faces each plate's boolean takes over the feature's made
 /// joints ([`tool_faces`]: a joint's tab faces go to its tab plate, its slot faces to its slot
-/// plate), one count per entry of `plates`.
+/// plate), one count per entry of `plates`. Once a joint takes a plate past [`MAX_TOOL_FACES`]
+/// the later joints are not planned (the feature is refused anyway): the skips stop at that
+/// joint, and the counts are those of the joints planned, at least one of them past the cap.
 ///
 /// # Errors
 /// Those of [`tab_slot_joints`].
@@ -715,17 +752,7 @@ pub fn tab_slot_tool_faces_each(
     specs: &[TabSlotSpec],
     tol: f64,
 ) -> Result<(Vec<Option<JointSkip>>, Vec<usize>)> {
-    let planned = plan_joints(plates, joints, specs, tol)?;
-    let mut faces = vec![0_usize; plates.len()];
-    for ((&(t, s, _), (_, plan)), spec) in joints.iter().zip(&planned).zip(specs) {
-        let roots = spec.relief.as_ref().is_some_and(|r| r.tab_roots);
-        let (on_t, on_s) = tool_faces(plan, roots);
-        for (plate, n) in [(t, on_t), (s, on_s)] {
-            if let Some(f) = faces.get_mut(plate) {
-                *f = f.saturating_add(n);
-            }
-        }
-    }
+    let (planned, faces) = plan_joints(plates, joints, specs, tol, MAX_TOOL_FACES)?;
     Ok((planned.into_iter().map(|(skip, _)| skip).collect(), faces))
 }
 
@@ -1544,6 +1571,29 @@ mod tests {
         assert_eq!(over, ToolFaceCap::TooMany { plate: 1, faces: 2_150 });
         assert_eq!(over.reason_id(), "too_many_tool_faces");
         assert_eq!(check_tool_faces(&[24], 20, 10).map(|c| c.reason_id()), Some("too_many_tool_faces"));
+    }
+
+    /// Design v2 6.4 before the work it bounds: sixteen walls on one plate, a hundred laser tabs
+    /// each (600 tool faces a wall on Bottom). The fourth takes Bottom past the cap (2,400 faces)
+    /// and the feature is refused, so the twelve later walls are not planned: each would have
+    /// compared its slots with every earlier slot (seconds, growing with the square of the walls).
+    #[test]
+    fn planning_stops_at_the_joint_that_passes_the_tool_face_cap() {
+        let walls = 16;
+        let mut plates = vec![make_box([0.0, 0.0, 0.0], [220.0, 20.0 + 10.0 * walls as f64, 6.0]).unwrap()];
+        let p = Plane { normal: Vec3::Z, offset: 6.0 };
+        let mut joints = Vec::new();
+        for w in 0..walls {
+            plates.push(make_box([10.0, 10.0 + 10.0 * w as f64, 6.0], [200.0, 3.0, 60.0]).unwrap());
+            joints.push((w + 1, 0, p));
+        }
+        let spec = TabSlotSpec { layout: Layout::Spacing(2.0), width: 1.0, end_distance: 0.0, clearance: 0.0, thickness_clearance: 0.0, ..spec2() };
+        let (skips, faces) = tab_slot_tool_faces(&plates, &joints, spec, TOL).unwrap();
+        assert_eq!(skips, vec![None; 4]);
+        assert_eq!(&faces[..6], &[2_400, 600, 600, 600, 600, 0]);
+        assert_eq!(check_tool_faces(&faces, MAX_TOOL_FACES, SLOW_TOOL_FACES), Some(ToolFaceCap::TooMany { plate: 0, faces: 2_400 }));
+        // Without the face count (`tab_slot_joints`) every joint is still planned and made.
+        assert_eq!(tab_slot_joints(&plates[..6], &joints[..5], spec, TOL).unwrap(), vec![None; 5]);
     }
 
     /// Design 5.6 per tab: S (0,0,0)-(160,100,12) with x > 80 stepped up to z 6, Wall on its

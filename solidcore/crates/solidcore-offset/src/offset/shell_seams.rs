@@ -50,7 +50,9 @@
 //!
 //! The rim's pieces are the loop's edges on one
 //! parallel of the surface (a circle about its axis); a feature on a rim is every other edge
-//! of the loop and its vertices, a seam's end on the feature included. Where the notch's rim
+//! of the loop and its vertices, a seam's end on the feature included, and a point where two
+//! of the rim's pieces meet off the seam, where another face touches the rim (a boss whose
+//! side meets a frustum's top rim, #26777). Where the notch's rim
 //! grows in the offset (a Ø20 cylinder with a Ø2.4 notch on its top rim, shelled 1 in: the
 //! notch's corner moves from 6.9° to 11.9° round from its middle), a seam between the two
 //! angles has its end move off the rim onto the notch's floor, and the rim's piece between
@@ -547,7 +549,23 @@ fn placement_with(
                     continue;
                 }
                 match on_a_parallel(k, b, &position, e)? {
-                    Some(true) => continue,
+                    Some(true) => {
+                        // A rim's piece only runs along the rim, but where it ends off the
+                        // seam another face touches the rim there (a boss whose side meets a
+                        // frustum's top rim, #26777): that point is a window too, as a
+                        // feature's vertex is.
+                        for v in [s, z] {
+                            if ends.contains(&v) {
+                                continue;
+                            }
+                            let Some(a) = angle_about(&position, b.vertex(v)?.point) else {
+                                return leave(Leave::LoopNotEnclosed);
+                            };
+                            windows.push((a, 0.0));
+                            rim = true;
+                        }
+                        continue;
+                    }
                     Some(false) => {}
                     None => return leave(Leave::LoopNotEnclosed),
                 }

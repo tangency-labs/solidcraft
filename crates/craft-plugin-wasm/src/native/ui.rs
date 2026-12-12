@@ -164,6 +164,7 @@ fn declarations(value: wit::Declarations) -> model::Declarations {
                 title: panel.title,
                 zones: panel.zones.into_iter().map(zone).collect(),
                 initially_visible: true,
+                default_height: None,
                 layout: model::Layout {
                     root: panel.layout.root,
                     nodes: panel.layout.nodes.into_iter().map(|node| model::Node { widget: widget(node.widget) }).collect(),
@@ -215,11 +216,12 @@ fn event(value: &model::UiEvent) -> wit::UiEvent {
     }
 }
 fn validate(mut value: model::Declarations, runtime: &craft_plugin::RuntimeManifest) -> Result<model::Declarations> {
-    // Whether a panel starts hidden is a manifest hint the WIT declarations do not carry.
+    // Whether a panel starts hidden, and its opening height, are manifest hints the WIT declarations do not carry.
     if let Some(approved) = runtime.ui.as_ref() {
         for panel in &mut value.panels {
             if let Some(declared) = approved.panel(&panel.id) {
                 panel.initially_visible = declared.initially_visible;
+                panel.default_height = declared.default_height;
             }
         }
     }

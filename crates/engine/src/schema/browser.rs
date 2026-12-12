@@ -102,6 +102,14 @@ pub struct RepairDone {
     /// repaired within `gap`, in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap_repaired: Option<String>,
+    /// B-spline curve cusps and spurious UV trim curvature failures (`SmBSplineCurve::Test #13`
+    /// and `#14`) healed without raising tolerances, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cusp_healed: Option<String>,
+    /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
+    /// healed without growing tolerances, in a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_healed: Option<String>,
     /// That heal failed inside the kernel, and why: the repair went on from the part as it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heal_failed: Option<String>,
@@ -125,7 +133,7 @@ pub struct RepairResult {
     pub changed_bodies: Vec<String>,
     /// Bodies that are gone.
     pub removed_bodies: Vec<String>,
-    /// A warning from the evaluation (a hole left open), or `null`.
+    /// A warning from the evaluation (a hole left open, refused faces, or remaining SMLib check failures), or `null`.
     pub warning: Option<String>,
     /// How long the feature took to evaluate, in milliseconds.
     pub ms: Option<f64>,
@@ -1103,8 +1111,8 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
-    /// With `tree_folders` of groups only: also the groups inside them and every item in them,
-    /// in one step. Default: false.
+    /// With `tree_folders` of groups, Bodies folders or Sketches folders only: also the groups
+    /// inside them and every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
@@ -1513,7 +1521,8 @@ pub struct BodyRenameParams {
     #[serde(default, deserialize_with = "some_bodies", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BodyNames")]
     pub bodies: Option<BodyNames>,
-    /// The new name, 1 to 128 characters once surrounding spaces are cut; no other body may have it.
+    /// The new name, 1 to 128 characters once surrounding spaces are cut, without control
+    /// characters; no other body may have it.
     #[serde(default, deserialize_with = "some_new_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NewName")]
     pub name: Option<NewName>,
@@ -1645,7 +1654,7 @@ impl JsonSchema for ViewCamera {
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "default": 0.0},
                 "roll": {"description": "Rotation about the view direction, in radians. Default: 0.", "type": "number", "default": 0.0},
                 "up": {"description": "The world axis pointing up. Default: z.", "type": "string", "enum": ["z", "y"], "default": "z"},
-                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands give it: {front, top}, two world axes. Omitted or null: the design's current frame.", "type": ["object", "null"]}
+                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"]
         })
@@ -1676,6 +1685,11 @@ pub struct ViewSaveParams {
 pub struct ViewSaved {
     /// The name the view was kept under.
     pub view: String,
+    /// A warning when `view.apply` turns to a standard view or the Home view first for the name,
+    /// so this saved view cannot be restored by its name (#30302); left out when the name is the
+    /// view's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1732,6 +1746,11 @@ pub struct ViewRenameParams {
 pub struct ViewRenamed {
     /// The view's name now, without surrounding spaces.
     pub view: String,
+    /// A warning when `view.apply` turns to a standard view or the Home view first for the new
+    /// name, so the renamed view cannot be restored by its name (#30302); left out when the name
+    /// is the view's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1808,6 +1827,19 @@ pub struct ViewEntry {
     /// World axis pointing up, serialized as "z" or "y".
     #[schemars(with = "String")]
     pub up: solidcraft_viewport::UpAxis,
+    /// The design frame the angles are in: the design's own FRONT and TOP when the view was
+    /// saved, or the frame its camera named. Left out: the up axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<ViewEntryFrame>,
+}
+
+/// The design frame a named view's angles are in: two world axes at right angles.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewEntryFrame {
+    /// Out of the FRONT face, a world axis: [x, y, z].
+    pub front: [f64; 3],
+    /// Out of the TOP face, a world axis: [x, y, z].
+    pub top: [f64; 3],
 }
 
 /// What `view.list` returns.
@@ -1847,7 +1879,7 @@ impl JsonSchema for ApplyCamera {
                 "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "default": 0.0},
                 "roll": {"description": "Turn about the viewing direction, clockwise; a finite number, clamped to ±π. Default: 0.", "type": "number", "default": 0.0},
-                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands give it: {front, top}, two world axes. Omitted or null: the design's current frame.", "type": ["object", "null"]}
+                "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"],
             "not": {"required": ["up"]}
@@ -1930,7 +1962,7 @@ impl JsonSchema for FrameFaceParam {
 
 /// The current view `view.frame` reads (`cmd::browser::frame_camera_form`): a camera of finite
 /// numbers with a positive distance, and whether it says which frame its angles are in (a `frame`
-/// that is there and not null).
+/// key, `null` included; a bad `frame` is refused).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameCamera {
     pub camera: solidcraft_viewport::Camera,
@@ -1981,6 +2013,7 @@ pub enum ViewFrameResult {
         top: [f64; 3],
         /// The camera now, looking at the face that was set.
         #[schemars(with = "CameraParam")]
+        #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
         camera: solidcraft_viewport::Camera,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1992,6 +2025,7 @@ pub enum ViewFrameResult {
         frame: (),
         /// The camera now, at Home.
         #[schemars(with = "CameraParam")]
+        #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
         camera: solidcraft_viewport::Camera,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2255,7 +2289,3 @@ pub struct FindResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "browser_tests.rs"]
-mod tests;

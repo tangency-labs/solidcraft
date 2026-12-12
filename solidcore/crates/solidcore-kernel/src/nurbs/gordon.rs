@@ -55,7 +55,7 @@ use crate::math::Vec3;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::basis_basic::COMPATIBLE_KNOT_TOL;
-use crate::nurbs::certificate::{span_bound, Node, RailSpans};
+use crate::nurbs::certificate::{patches_of, span_bound, Node, RailSpans};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
@@ -797,6 +797,8 @@ fn inputs_on(
     tol: f64,
 ) -> Result<f64> {
     let surf = crate::surface::surface::Surface::from(surface.clone());
+    // the surface's Bézier patches, decomposed on the first span and kept for every span after it
+    let mut patches = None;
     let mut worst = 0.0_f64;
     // one family: each curve, its own crossing parameters, the common ones, and per curve and
     // site the surface's (u, v)
@@ -819,8 +821,23 @@ fn inputs_on(
             };
             for w in sites.windows(2) {
                 if let [a, b] = w {
-                    let bound =
-                        span_bound(k, &surf, &rail, &spans, start, node(*a)?, node(*b)?, tol)?;
+                    if patches.is_none() {
+                        patches = Some(patches_of(k, &surf)?);
+                    }
+                    let pat = patches
+                        .as_ref()
+                        .ok_or_else(|| bad("the surface's patches"))?;
+                    let bound = span_bound(
+                        k,
+                        &surf,
+                        pat,
+                        &rail,
+                        &spans,
+                        start,
+                        node(*a)?,
+                        node(*b)?,
+                        tol,
+                    )?;
                     worst = worst.max(bound);
                 }
             }

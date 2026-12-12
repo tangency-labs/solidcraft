@@ -1,5 +1,4 @@
 # unit	case	body	edge	class	sampled gap (diagnostic, not a bound)	new tolerance
-topology.brep_local_operation	gen0031	0	39	face-bound-loose	-	-
 topology.brep_local_operation	fc0000	0	89	line-trim	-	1e-5
 topology.brep_local_operation	fc0006	0	89	line-trim	-	1e-5
 topology.brep_local_operation	fc0008	0	89	line-trim	-	1e-5

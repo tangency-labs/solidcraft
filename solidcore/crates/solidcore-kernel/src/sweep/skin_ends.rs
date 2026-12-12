@@ -43,10 +43,28 @@
 //! centre is on. A centre within the body's tolerance of that plane is in it, and the end has
 //! no side to leave to: that is refused, never guessed.
 //!
+//! A square end can hold more than the direction ([`EndTangent::order`]): order 2 also asks
+//! the second derivative across the section to vanish, order 3 the third as well. Each row of
+//! the skin then leaves its section along `direction` and, near the section, is
+//! `P + v l(u) direction + O(v^(order+1))`: up to a change of parameter it is the straight
+//! prism `P + t direction` through the section to that order, so the skin meets that prism
+//! (an extrusion of the section square to its plane) with G2 or G3, exactly (Peters,
+//! "Geometric continuity", in the Handbook of CAGD, 2002: contact of order k is equality of
+//! derivatives up to k after a regular change of parameter). The homogeneous derivatives are
+//! `(w D, 0)`, `0` and `0`, so the weight's derivatives across the end vanish too and the
+//! Euclidean ones are those. Each column is the B-spline Hermite interpolant of its points and
+//! those derivatives ([`skin_through_hermite`]): degree `max(3, order + 1)` across the sections,
+//! its knots averaged from the parameters with each end's repeated once per derivative (the
+//! averaging of Piegl and Tiller, The NURBS Book, 9.2.2, extended to repeated parameters as de
+//! Boor, A Practical Guide to Splines, XIII, does for osculatory data), which keeps the
+//! Schoenberg-Whitney conditions, so the system has one solution. Order 1 at both ends is the
+//! skin with end tangents as it always was.
+//!
 //! | Rust                        | Upstream |
 //! |-----------------------------|----------|
 //! | [`EndTangent`]              | (none)   |
 //! | [`skin_with_end_tangents`]  | (none; builds the `der`, `ts` of `N_CreateSkinSrfBoundaryContinuity`) |
+//! | [`skin_through_hermite`], [`hermite_knots`], [`SQUARE_MOST_ORDER`] | (none) |
 //! | [`skinned_surface_with_end_tangents`] | (none; the conversions of `CreateSkinnedSurface`) |
 //! | [`SkinEnd`], [`end_tangents_of`] | (none) |
 //! | [`Leave`], [`skin_leaving`], [`skinned_surface_leaving`] | (none) |
@@ -64,7 +82,7 @@ use crate::nurbs::crv_fit::p2::{calc_matrix, MatrixEnds};
 use crate::nurbs::crv_tool::p2::{make_compatible_knot_tol_mapped, KnotMap};
 use crate::nurbs::geom::dist_pt_pt;
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{CPoint, MODEL_TOL, NOW};
+use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, MODEL_TOL, NOW};
 use crate::nurbs::srf_adv::p5::{matrix_ends, skin_column, skin_knots};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_fit::interp_params;
@@ -107,7 +125,24 @@ pub struct EndTangent {
     /// The length of the derivative over the speed of the straight row (above 0; 1 is that
     /// speed).
     pub weight: f64,
+    /// How many derivatives across the section the end fixes, 1 to [`SQUARE_MOST_ORDER`]: 1
+    /// the first alone (the direction, G1); 2 also a second derivative of 0 (no bend across
+    /// the section: G2 to the straight prism through it along `direction`); 3 also a third of
+    /// 0 (G3 to that prism).
+    pub order: usize,
+    /// The draft (radians, within [`DRAFT_MOST_ANGLE`] either way): how far each point's
+    /// direction turns from `direction` towards the section's outward normal in its plane, on
+    /// the way into the skin, so that the skin leaves along the section's drafted extrusion
+    /// (its lines along planes, its circle arcs along cones about their centres;
+    /// [`SkinEnd::Drafted`]). 0 leaves along `direction` everywhere.
+    pub angle: f64,
 }
+
+/// The largest draft a [`SkinEnd::Drafted`] end takes either way: 85 degrees, in radians.
+pub const DRAFT_MOST_ANGLE: f64 = 85.0 * std::f64::consts::PI / 180.0;
+
+/// The most derivatives across a section an [`EndTangent`] fixes: G3.
+pub const SQUARE_MOST_ORDER: usize = 3;
 
 /// The largest angle a [`Leave`] turns by either way: 85 degrees, in radians.
 pub const LEAVE_MOST_ANGLE: f64 = 85.0 * std::f64::consts::PI / 180.0;
@@ -154,10 +189,31 @@ pub enum SkinEnd {
     Free,
     /// Square to the section's plane, towards the side the next section is on, each point
     /// with `weight` times the speed of its straight row to the next section
-    /// ([`EndTangent::weight`]).
+    /// ([`EndTangent::weight`]), and with `order` derivatives across the section fixed
+    /// ([`EndTangent::order`]): 1 tangent to the section's prism square to its plane, 2 with
+    /// its curvature, 3 with its change of curvature.
     Square {
         /// The length of the derivative over the speed of the straight row (above 0).
         weight: f64,
+        /// The derivatives across the section fixed, 1 to [`SQUARE_MOST_ORDER`].
+        order: usize,
+    },
+    /// Along the section's drafted extrusion: each straight piece of the section leaves along
+    /// the plane through it that leans `angle` (radians) from square to the section's plane,
+    /// outward from the section's inside (positive) or in over it (negative), on the way into
+    /// the skin; each circle arc along the cone about its centre that leans so. The
+    /// derivatives across the section, the weight and `order` are those of
+    /// [`SkinEnd::Square`], with one length for the whole section (the weight times the mean
+    /// speed of the rows to the next section): the skin meets the drafted extrusion with G1,
+    /// G2 or G3 exactly. Only for one closed loop of lines and circle arcs, whose corners join
+    /// two lines or are smooth ([`EndTangent::angle`]); at 0 it is [`SkinEnd::Square`].
+    Drafted {
+        /// The draft, radians, within [`DRAFT_MOST_ANGLE`] either way.
+        angle: f64,
+        /// The length of the derivative over the mean speed of the straight rows (above 0).
+        weight: f64,
+        /// The derivatives across the section fixed, 1 to [`SQUARE_MOST_ORDER`].
+        order: usize,
     },
     /// Today's derivative across the section turned and scaled ([`Leave`]). Where either end
     /// is a leave that is not the default, both ends are conditioned (a free end as the
@@ -193,8 +249,14 @@ pub(crate) fn end_tangents_of(
     let last = sections.len().checked_sub(1);
     let before_last = last.and_then(|l| l.checked_sub(1));
     let one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
-        let SkinEnd::Square { weight } = end else {
-            return Ok(None);
+        let (weight, order, angle) = match end {
+            SkinEnd::Square { weight, order } => (weight, order, 0.0),
+            SkinEnd::Drafted {
+                angle,
+                weight,
+                order,
+            } => (weight, order, angle),
+            SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
         };
         let (centre, normal) = plane(at)?;
         let (other, _) = plane(beside)?;
@@ -216,7 +278,12 @@ pub(crate) fn end_tangents_of(
                 "the next section's centre lies in the end section's plane: no side to leave to",
             ));
         };
-        Ok(Some(EndTangent { direction, weight }))
+        Ok(Some(EndTangent {
+            direction,
+            weight,
+            order,
+            angle,
+        }))
     };
     let [start, end] = ends;
     Ok([
@@ -244,7 +311,7 @@ pub(crate) fn leaves_of(ends: [SkinEnd; 2]) -> Result<Option<[Leave; 2]>> {
         match end {
             SkinEnd::Leave(l) => *slot = l,
             SkinEnd::Free => {}
-            SkinEnd::Square { .. } => {
+            SkinEnd::Square { .. } | SkinEnd::Drafted { .. } => {
                 return Err(SolidError::invalid_input(
                     "sweep::skin_ends::leaves_of",
                     "an end square to its section beside an end with an angle or strength",
@@ -338,14 +405,21 @@ pub(crate) fn skinned_surface_leaving(
 /// The sections made ready for a skin with end conditions as the skin without them makes
 /// them: 3D, rational all or none, compatible (and `maps` composed with where each section's
 /// knots went); and their skinning parameters: `params` (one per section, from 0 to 1) or,
-/// with `None`, the chord-length parameters of the compatible control points.
+/// with `None`, the chord-length parameters of the compatible control points. `riders` are
+/// made ready with them and take no part in the parameters: a curve on the knots and weights
+/// of a section goes through exactly the steps that section does (each step a linear map of
+/// a curve's homogeneous control points given its knots), so it stays on the section's
+/// compatible knots, the same linear image of the new control points ([`drafted_rider`]).
 fn prepared(
     cur: &mut [Curve],
     params: Option<&[f64]>,
     maps: Option<&mut [Option<KnotMap>]>,
+    riders: &mut Vec<Curve>,
 ) -> Result<Vec<f64>> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
-    for c in cur.iter_mut() {
+    let sections = cur.len();
+    let mut all: Vec<Curve> = cur.iter().cloned().chain(std::mem::take(riders)).collect();
+    for c in &mut all {
         if !c.is_3d() {
             c.to_3d();
         }
@@ -353,14 +427,37 @@ fn prepared(
             c.prune_rat(false);
         }
     }
-    if cur.iter().any(Curve::is_rational) {
-        for c in cur.iter_mut() {
+    if all.iter().any(Curve::is_rational) {
+        for c in &mut all {
             if !c.is_rational() {
                 c.non_rat_to_rat();
             }
         }
     }
-    make_compatible_knot_tol_mapped(cur, 0.0, maps)?;
+    if all.len() == sections {
+        make_compatible_knot_tol_mapped(&mut all, 0.0, maps)?;
+    } else {
+        // (the riders map nowhere: the maps are the sections')
+        let mut every: Option<Vec<Option<KnotMap>>> = maps.as_ref().map(|m| {
+            m.iter()
+                .cloned()
+                .chain(std::iter::repeat_n(None, all.len() - sections))
+                .collect()
+        });
+        make_compatible_knot_tol_mapped(&mut all, 0.0, every.as_deref_mut())?;
+        if let (Some(maps), Some(every)) = (maps, every) {
+            for (to, from) in maps.iter_mut().zip(every) {
+                *to = from;
+            }
+        }
+    }
+    let mut all = all.into_iter();
+    for c in cur.iter_mut() {
+        *c = all
+            .next()
+            .ok_or_else(|| bad("the sections are not compatible"))?;
+    }
+    riders.extend(all);
     let ts: Vec<f64> = match params {
         Some(p) if p.len() == cur.len() => p.to_vec(),
         Some(_) => return Err(bad("one skinning parameter for each section")),
@@ -523,11 +620,19 @@ pub(crate) fn skin_with_end_tangents(
     if start.is_none() && end.is_none() {
         return Err(bad("no end condition"));
     }
-    let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64)>> {
+    let leave = |e: Option<EndTangent>| -> Result<Option<(Vec3, f64, f64)>> {
         let Some(e) = e else { return Ok(None) };
         // (written to accept: a NaN weight or direction fails the comparison)
         if !(e.weight > 0.0 && e.weight.is_finite()) {
             return Err(bad("an end condition's weight is a number above 0"));
+        }
+        if !(1..=SQUARE_MOST_ORDER).contains(&e.order) {
+            return Err(bad("an end condition fixes 1 to 3 derivatives"));
+        }
+        if e.angle.is_nan() || e.angle.abs() > DRAFT_MOST_ANGLE {
+            return Err(bad(
+                "an end condition's draft is a number within 85 degrees",
+            ));
         }
         let unit = e
             .direction
@@ -535,14 +640,30 @@ pub(crate) fn skin_with_end_tangents(
             .ok()
             .filter(|u| u.x.is_finite() && u.y.is_finite() && u.z.is_finite())
             .ok_or_else(|| bad("an end condition's direction has no length"))?;
-        Ok(Some((unit, e.weight)))
+        Ok(Some((unit, e.weight, e.angle)))
     };
+    let orders = ends.map(|e| e.map_or(0, |e| e.order));
     let (start, end) = (leave(start)?, leave(end)?);
-    let ts = prepared(cur, params, maps)?;
+    // A drafted end's directions, one per control point of its section as given (its unit
+    // field: the section moved by them), made compatible with the sections.
+    let mut riders = Vec::new();
+    let mut rider_of = [None, None];
+    for (slot, (e, at, toward)) in rider_of.iter_mut().zip([(start, 0, 1.0), (end, k, -1.0)]) {
+        if let Some((unit, _, angle)) = e.filter(|(_, _, a)| *a != 0.0) {
+            let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
+            *slot = Some(riders.len());
+            riders.push(drafted_rider(section, unit, angle * toward)?);
+        }
+    }
+    let ts = prepared(cur, params, maps, &mut riders)?;
 
     // The derivative field of an end: each control point's own derivative, homogeneous (the
     // section's point moved by it, less the point: the weight does not change across the end).
-    let field = |at: usize, beside: usize, (unit, weight): (Vec3, f64), last: bool| {
+    let field = |at: usize,
+                 beside: usize,
+                 (unit, weight, _): (Vec3, f64, f64),
+                 last: bool,
+                 rider: Option<usize>| {
         let section = cur.get(at).ok_or_else(|| bad("an end section"))?;
         let neighbour = cur.get(beside).ok_or_else(|| bad("an end section"))?;
         let (ta, tb) = match (ts.get(at), ts.get(beside)) {
@@ -555,6 +676,38 @@ pub(crate) fn skin_with_end_tangents(
         }
         if neighbour.cpts().len() != section.cpts().len() {
             return Err(bad("the sections are not compatible"));
+        }
+        if let Some(r) = rider {
+            // A drafted end: one length for the section, the weight times the mean speed of
+            // its rows, along each point's drafted direction (the rider less the section).
+            let rider = riders.get(r).ok_or_else(|| bad("an end section"))?;
+            if rider.cpts().len() != section.cpts().len() {
+                return Err(bad("the sections are not compatible"));
+            }
+            let mut sum = 0.0;
+            for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
+                sum += dist_pt_pt(p.to_euclid(), q.to_euclid());
+            }
+            #[allow(clippy::cast_precision_loss)] // a section's control points
+            let length = weight * sum / (dt * section.cpts().len() as f64);
+            if !(length > 0.0 && length.is_finite()) {
+                return Err(bad("an end derivative that is not a finite number"));
+            }
+            let mut out = Vec::new();
+            for (p, m) in section.cpts().iter().zip(rider.cpts()) {
+                let d = CPoint::diff(*m, *p).scale(length);
+                if ![d.x, d.y, d.z].iter().all(|c| c.is_finite()) {
+                    return Err(bad("an end derivative that is not a finite number"));
+                }
+                // (the weight does not change across the end)
+                out.push(CPoint::new(
+                    d.x,
+                    d.y,
+                    d.z,
+                    if p.w == NOW { NOW } else { 0.0 },
+                ));
+            }
+            return Ok(out);
         }
         let mut out = Vec::new();
         for (p, q) in section.cpts().iter().zip(neighbour.cpts()) {
@@ -584,9 +737,233 @@ pub(crate) fn skin_with_end_tangents(
         }
         Ok(out)
     };
-    let f0 = start.map(|e| field(0, 1, e, false)).transpose()?;
-    let f1 = end.map(|e| field(k, k - 1, e, true)).transpose()?;
-    skin_through_fields(cur, [f0, f1], deg, es, dir, &ts)
+    let [r0, r1] = rider_of;
+    let f0 = start.map(|e| field(0, 1, e, false, r0)).transpose()?;
+    let f1 = end.map(|e| field(k, k - 1, e, true, r1)).transpose()?;
+    // A tangent alone at each end is the skin as it always was; a higher order fixes the
+    // derivatives past the first too.
+    if orders.iter().all(|o| *o <= 1) {
+        return skin_through_fields(cur, [f0, f1], deg, es, dir, &ts);
+    }
+    let [o0, o1] = orders;
+    skin_through_hermite(
+        cur,
+        [f0.map(|f| (f, o0)), f1.map(|f| (f, o1))],
+        es,
+        dir,
+        &ts,
+    )
+}
+
+/// The knots across the sections of [`skin_through_hermite`]: degree `p`, the parameters `ts`
+/// (`ts[0..=k]`, increasing) with `ts[0]` taking `rs` derivatives and `ts[k]` taking `re`. The
+/// parameters with each end repeated once per derivative, `s[0..=n]` for `n = k + rs + re`,
+/// are averaged `p` at a time for the interior knots, `u[j + p] = (s[j] + ... + s[j + p - 1]) /
+/// p` for `j = 1..=n - p`, between `p + 1` knots at each end (The NURBS Book, 9.2.2, with
+/// repeated parameters). With at most `p - 1` derivatives at an end, no interior knot falls on
+/// an end, and two interior knots are equal only where `p + 1` parameters in a row are: none,
+/// for increasing `ts`.
+///
+/// # Errors
+///
+/// `InvalidInput` for fewer than two parameters, a degree below 1, an end with `p` or more
+/// derivatives, and parameters that do not increase or are not finite.
+pub(crate) fn hermite_knots(ts: &[f64], p: usize, rs: usize, re: usize) -> Result<Vec<f64>> {
+    let bad = |reason: &'static str| SolidError::invalid_input(OP_HERMITE, reason);
+    let (Some(&t0), Some(&tk)) = (ts.first(), ts.last()) else {
+        return Err(bad("two sections' parameters"));
+    };
+    if ts.len() < 2 || p == 0 || rs >= p || re >= p {
+        return Err(bad("an end takes fewer derivatives than the degree"));
+    }
+    if !ts
+        .windows(2)
+        .all(|w| matches!(w, [a, b] if a < b && b.is_finite()))
+        || !t0.is_finite()
+    {
+        return Err(bad("the sections' parameters increase"));
+    }
+    let interior = ts.get(1..ts.len() - 1).unwrap_or(&[]);
+    let s: Vec<f64> = std::iter::repeat_n(t0, rs + 1)
+        .chain(interior.iter().copied())
+        .chain(std::iter::repeat_n(tk, re + 1))
+        .collect();
+    let n = s.len() - 1;
+    let mut knots: Vec<f64> = vec![t0; p + 1];
+    #[allow(clippy::cast_precision_loss)] // the degree is at most 4
+    let over = 1.0 / p as f64;
+    for j in 1..=n.saturating_sub(p) {
+        let sum: f64 = s.get(j..j + p).map_or(f64::NAN, |w| w.iter().sum());
+        knots.push(sum * over);
+    }
+    knots.extend(std::iter::repeat_n(tk, p + 1));
+    Ok(knots)
+}
+
+const OP_HERMITE: &str = "sweep::skin_ends::skin_through_hermite";
+
+/// The skin through the compatible sections `cur[0..=k]` at the parameters `ts` whose ends fix
+/// more than a tangent: `fields[0]` at `cur[0]`, `fields[1]` at `cur[k]` (`None`: that end is
+/// free), each the first derivative across the section per control point (homogeneous, as
+/// [`skin_through_fields`] takes it) and the number of derivatives fixed, 1 to
+/// [`SQUARE_MOST_ORDER`]; the derivatives past the first are 0. Each column of control points
+/// is the B-spline Hermite interpolant of degree `max(3, most order + 1)` on [`hermite_knots`]:
+/// its points at `ts` and those derivatives, one square system for every column (the
+/// basis and its derivatives at the parameters), solved once with pivoting. `es` and `dir` as
+/// [`skin_through_fields`] takes them.
+///
+/// # Errors
+///
+/// `InvalidInput` for fewer than two sections, sections that are not compatible, a field of
+/// another length than the section's control points, an order outside 1 to
+/// [`SQUARE_MOST_ORDER`] or no end condition; a singular system and the errors of the basis,
+/// the surface and the weights' check.
+fn skin_through_hermite(
+    cur: &[Curve],
+    fields: [Option<(Vec<CPoint>, usize)>; 2],
+    es: f64,
+    dir: Direction,
+    ts: &[f64],
+) -> Result<Surface> {
+    let bad = |reason: &'static str| SolidError::invalid_input(OP_HERMITE, reason);
+    let k = cur
+        .len()
+        .checked_sub(1)
+        .filter(|k| *k >= 1)
+        .ok_or_else(|| bad("a skin with an end condition needs two sections"))?;
+    let first = cur.first().ok_or_else(|| bad("an end section"))?;
+    let (nc, pc, uc) = (first.n(), first.degree(), first.knots().to_vec());
+    if cur.iter().any(|c| c.n() != nc) || ts.len() != k + 1 {
+        return Err(bad("the sections are not compatible"));
+    }
+    for c in cur {
+        if c.is_rational() {
+            c.weights_are_valid()?;
+        }
+    }
+    // (made rational all or none by `prepared`)
+    let rational = first.is_rational();
+    let [start, end] = fields;
+    let order = |f: &Option<(Vec<CPoint>, usize)>| -> Result<usize> {
+        match f {
+            None => Ok(0),
+            Some((f, o)) if f.len() == nc + 1 && (1..=SQUARE_MOST_ORDER).contains(o) => Ok(*o),
+            Some(_) => Err(bad(
+                "one end derivative for each control point, and 1 to 3 derivatives",
+            )),
+        }
+    };
+    let (rs, re) = (order(&start)?, order(&end)?);
+    if rs + re == 0 {
+        return Err(bad("no end condition"));
+    }
+    let p = (rs.max(re) + 1).max(3);
+    let n = k + rs + re;
+    let knots = hermite_knots(ts, p, rs, re)?;
+    let kv = KnotVector::from_slice(&knots)?;
+    let (t0, tk) = (
+        ts.first().copied().unwrap_or(0.0),
+        ts.last().copied().unwrap_or(1.0),
+    );
+    // The rows: the first section, its derivatives, the sections between, the last section's
+    // derivatives, the last section; each the basis (or its derivative) at its parameter.
+    let mut rows: Vec<(f64, Side, usize)> = vec![(t0, Side::Right, 0)];
+    rows.extend((1..=rs).map(|d| (t0, Side::Right, d)));
+    rows.extend(
+        ts.get(1..k)
+            .unwrap_or(&[])
+            .iter()
+            .map(|t| (*t, Side::Right, 0)),
+    );
+    rows.extend((1..=re).map(|d| (tk, Side::Left, d)));
+    rows.push((tk, Side::Left, 0));
+    if rows.len() != n + 1 {
+        return Err(bad("the sections are not compatible"));
+    }
+    let mut m = RealMatrix::new(n, n, MatrixType::Full, 0)?;
+    for (r, (t, side, d)) in rows.iter().enumerate() {
+        for j in 0..=n {
+            let ders = kv.basis_i_derivs(j, p, *t, *side, *d)?;
+            let v = ders.get(*d).copied().unwrap_or(0.0);
+            if v != 0.0 {
+                m.set(r, j, v)?;
+            }
+        }
+    }
+    let pivots = m.lu_decompose_pivot()?;
+    // The right-hand side of row `r` for column `j`: a point, the first derivative, or 0.
+    let rhs = |r: usize, j: usize| -> Option<CPoint> {
+        let (_, _, d) = rows.get(r)?;
+        let field =
+            |f: &Option<(Vec<CPoint>, usize)>| f.as_ref().and_then(|(f, _)| f.get(j)).copied();
+        match (r, *d) {
+            (_, 0) => {
+                // The sections in order: row 0, then the interior rows after the start's
+                // derivatives, then the last row.
+                let i = if r == 0 {
+                    0
+                } else if r == n {
+                    k
+                } else {
+                    r - rs
+                };
+                cur.get(i).and_then(|c| c.cpts().get(j)).copied()
+            }
+            (r, 1) if r <= rs => field(&start),
+            (_, 1) => field(&end),
+            _ => Some(CPoint::new(0.0, 0.0, 0.0, 0.0)),
+        }
+    };
+    let mut net: Vec<Vec<CPoint>> = (0..=n).map(|_| Vec::new()).collect();
+    for j in 0..=nc {
+        let b: Vec<CPoint> = (0..=n)
+            .map(|r| rhs(r, j))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("the sections are not compatible"))?;
+        // Homogeneous coordinates; non-rational sections carry no weight (`NOW`), which stays.
+        let mut coords = [
+            b.iter().map(|q| q.x).collect::<Vec<f64>>(),
+            b.iter().map(|q| q.y).collect(),
+            b.iter().map(|q| q.z).collect(),
+            b.iter().map(|q| q.w).collect(),
+        ];
+        let solved = if rational { 4 } else { 3 };
+        for c in coords.iter_mut().take(solved) {
+            m.for_back_pivot(&pivots, c)?;
+        }
+        let [x, y, z, w] = &coords;
+        for (i, row) in net.iter_mut().enumerate() {
+            let w = if rational {
+                w.get(i).copied()
+            } else {
+                Some(NOW)
+            };
+            match (x.get(i), y.get(i), z.get(i), w) {
+                (Some(x), Some(y), Some(z), Some(w)) => row.push(CPoint::new(*x, *y, *z, w)),
+                _ => {
+                    return Err(bad(
+                        "the interpolation gave another number of control points",
+                    ))
+                }
+            }
+        }
+    }
+    if net
+        .iter()
+        .flatten()
+        .any(|q| ![q.x, q.y, q.z].iter().all(|c| c.is_finite()) || (rational && !q.w.is_finite()))
+    {
+        return Err(bad("an end derivative that is not a finite number"));
+    }
+    let mut s = Surface::new(net, p, pc, knots, uc)?;
+    if es > 0.0 {
+        s = remove_knots_constrained(&s, None, None, es, Direction::U)?;
+    }
+    if dir == Direction::V {
+        s.swap_uv();
+    }
+    s.weights_are_valid()?;
+    Ok(s)
 }
 
 const OP_LEAVE: &str = "sweep::skin_ends::skin_leaving";
@@ -660,7 +1037,7 @@ pub(crate) fn skin_leaving(
         .checked_sub(1)
         .filter(|k| *k >= 1)
         .ok_or_else(|| SolidError::invalid_input(OP_LEAVE, "a loft end needs two sections"))?;
-    let ts = prepared(cur, params, maps)?;
+    let ts = prepared(cur, params, maps, &mut Vec::new())?;
     let not_today = || SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "today's skin is a skin through the compatible sections, in u",
@@ -906,6 +1283,233 @@ fn turned_field(section: &Curve, field: &[CPoint], angle: f64, end: usize) -> Re
     Ok(out)
 }
 
+const OP_DRAFT: &str = "sweep::skin_ends::drafted_rider";
+
+/// One smooth piece of a drafted end's section, between two of its knots the curve passes
+/// through: a line, its outward normal in the section's plane; or a circle arc, its centre,
+/// radius and which way its outward normal runs (`1` away from the centre, `-1` towards it).
+#[derive(Clone, Copy, Debug)]
+enum DraftPiece {
+    Line {
+        tangent: Vec3,
+        outward: Vec3,
+    },
+    Arc {
+        centre: Vec3,
+        radius: f64,
+        away: f64,
+    },
+}
+
+impl DraftPiece {
+    /// The drafted direction at a point `p` of the piece's control polygon (not of unit length
+    /// off the curve): `cos a n + sin a m(p)`, `m` the outward normal, for an arc
+    /// `(p - centre) / radius` signed, which is affine in `p`.
+    fn at(&self, p: Vec3, n: Vec3, (cos, sin): (f64, f64)) -> Vec3 {
+        match *self {
+            Self::Line { outward, .. } => n * cos + outward * sin,
+            Self::Arc {
+                centre,
+                radius,
+                away,
+            } => n * cos + (p - centre) * (sin * away / radius),
+        }
+    }
+}
+
+/// The rider curve of a drafted end ([`SkinEnd::Drafted`]): `section` with each control
+/// point `P` moved by its drafted direction `cos a n + sin a m(P)`, `n` the unit `direction`
+/// the end leaves along at draft 0 and `m` the section's outward normal in its plane (outward
+/// from its winding about `n`), on the section's knots and weights. The rider less the section
+/// is the end's derivative field at unit length.
+///
+/// The field is exact on the drafted extrusion. On a line the outward normal is one vector.
+/// On a circle arc about `c` of radius `r`, `W m = (X - W c) / r` (`X`, `W` the homogeneous
+/// point and weight of the curve) is the same affine map of the homogeneous control points as
+/// of the curve, so the field's curve, `sum N_j w_j (cos a n + sin a (P_j - c) / r)`, is
+/// `W (cos a n + sin a m)` at every point of the arc: the skin leaves along the cone's rulings
+/// all along it, however the arc is held. The pieces are the spans between the knots the curve
+/// passes through (repeated the degree times); a control point between two pieces (its
+/// Greville abscissa on that knot) takes the direction both give where they join smoothly, and
+/// at a corner of two lines the line both drafted planes share, of the same height.
+///
+/// # Errors
+///
+/// `InvalidInput` for a section that is not closed or winds about nothing, a piece that is
+/// neither a line nor a circle arc about `n` (within `MODEL_TOL`), a corner where a circle arc
+/// meets another piece, and a corner whose drafted planes share no line that rises.
+fn drafted_rider(section: &Curve, direction: Vec3, angle: f64) -> Result<Curve> {
+    let bad = |reason: &'static str| SolidError::invalid_input(OP_DRAFT, reason);
+    let n = direction
+        .unitize()
+        .map_err(|_| bad("an end condition's direction has no length"))?;
+    if !section.is_closed() {
+        return Err(bad("a drafted end needs a closed section"));
+    }
+    let turn = winding(section, n)
+        .filter(|w| *w != 0.0)
+        .ok_or_else(|| bad("a drafted end needs a section that winds about its direction"))?;
+    let sense = if turn > 0.0 { 1.0 } else { -1.0 };
+    let p = section.degree();
+    let knots = section.knots();
+    let cpts = section.cpts();
+    let (Some(&u0), Some(&u1)) = (knots.get(p), knots.get(cpts.len())) else {
+        return Err(bad("a drafted end needs a clamped section"));
+    };
+    if !(u1 > u0 && u1.is_finite()) {
+        return Err(bad("a drafted end needs a clamped section"));
+    }
+    // The knots the curve passes through: the pieces' ends.
+    let mut breaks = vec![u0];
+    let mut i = p + 1;
+    while i < cpts.len() {
+        let Some(&u) = knots.get(i) else { break };
+        let repeats = knots.iter().skip(i).take_while(|k| **k == u).count();
+        if repeats >= p && u > u0 && u < u1 {
+            breaks.push(u);
+        }
+        i += repeats.max(1);
+    }
+    breaks.push(u1);
+    let point = |u: f64| section.eval(u, Side::Left);
+    let mut pieces = Vec::new();
+    for pair in breaks.windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        let samples: Vec<Vec3> = (0..=8u8)
+            .map(|i| point(a + (b - a) * f64::from(i) / 8.0))
+            .collect::<Result<_>>()?;
+        pieces.push(draft_piece(section, &samples, (a + b) * 0.5, n, sense)?);
+    }
+    let (cos, sin) = (det::cos(angle), det::sin(angle));
+    let span = u1 - u0;
+    #[allow(clippy::cast_precision_loss)] // the degree
+    let over = 1.0 / p.max(1) as f64;
+    let last_piece = pieces.len().saturating_sub(1);
+    let mut moved = Vec::new();
+    for (j, cp) in cpts.iter().enumerate() {
+        let window = knots
+            .get(j + 1..=j + p)
+            .ok_or_else(|| bad("the section's knots"))?;
+        let greville = window.iter().sum::<f64>() * over;
+        let at = cp.to_euclid();
+        let on_break = breaks
+            .iter()
+            .position(|b| (greville - b).abs() <= 1e-12 * span);
+        let d = if let Some(b) = on_break {
+            // (the closed curve's ends are one point between its last piece and its first)
+            let before = if b == 0 { last_piece } else { b - 1 };
+            let after = if b + 1 == breaks.len() { 0 } else { b };
+            let (Some(pa), Some(pb)) = (pieces.get(before), pieces.get(after)) else {
+                return Err(bad("the section's pieces"));
+            };
+            let (da, db) = (pa.at(at, n, (cos, sin)), pb.at(at, n, (cos, sin)));
+            if (da - db).length() <= 1e-9 {
+                da
+            } else if let (
+                DraftPiece::Line { tangent: ta, .. },
+                DraftPiece::Line { tangent: tb, .. },
+            ) = (pa, pb)
+            {
+                // The line both drafted planes share, risen as far as the planes' rulings.
+                let e = ta.cross(da).cross(tb.cross(db));
+                let h = e.dot(n);
+                if !(h.abs() > 1e-9 * e.length() && h.is_finite()) {
+                    return Err(bad(
+                        "a corner of a drafted end whose planes share no line that rises",
+                    ));
+                }
+                e * (cos / h)
+            } else {
+                return Err(bad(
+                    "a drafted end turns a corner only between two lines: a circle arc there must join smoothly",
+                ));
+            }
+        } else {
+            let piece = breaks
+                .windows(2)
+                .position(|w| matches!(w, [a, b] if greville > *a && greville < *b))
+                .and_then(|i| pieces.get(i))
+                .ok_or_else(|| bad("the section's pieces"))?;
+            piece.at(at, n, (cos, sin))
+        };
+        if !(d.x.is_finite() && d.y.is_finite() && d.z.is_finite()) {
+            return Err(bad("an end derivative that is not a finite number"));
+        }
+        moved.push(cp.translate(d));
+    }
+    Curve::new(moved, p, knots.to_vec())
+}
+
+/// The piece of a drafted end's section through `samples` (its points at nine even steps of
+/// its parameter, ends included), `mid` the parameter half way: a line, or a circle arc about
+/// an axis along `n`, both within `MODEL_TOL`; outward from the section's winding `sense`
+/// about `n`.
+fn draft_piece(
+    section: &Curve,
+    samples: &[Vec3],
+    mid: f64,
+    n: Vec3,
+    sense: f64,
+) -> Result<DraftPiece> {
+    let bad = |reason: &'static str| SolidError::invalid_input(OP_DRAFT, reason);
+    let (Some(&first), Some(&last)) = (samples.first(), samples.last()) else {
+        return Err(bad("the section's pieces"));
+    };
+    let tangent = unit_tangent(section, mid, Side::Left)
+        .ok_or_else(|| bad("a drafted end's section has no tangent"))?;
+    let outward = tangent
+        .cross(n)
+        .unitize()
+        .map_err(|_| bad("a drafted end's section runs along its direction"))?
+        * sense;
+    let chord = last - first;
+    if let Ok(along) = chord.unitize() {
+        if samples
+            .iter()
+            .all(|q| (*q - first).cross(along).length() <= MODEL_TOL)
+        {
+            return Ok(DraftPiece::Line {
+                tangent: along,
+                outward,
+            });
+        }
+    }
+    // A circle through three of the points, in a plane square to `n`, through all of them.
+    let (Some(&a), Some(&b), Some(&c)) = (samples.get(1), samples.get(4), samples.get(7)) else {
+        return Err(bad("the section's pieces"));
+    };
+    let (u, v) = (a - c, b - c);
+    let w = u.cross(v);
+    let ww = w.dot(w);
+    let not_arc = || bad("a drafted end follows only lines and circle arcs about its direction");
+    if !(ww > 0.0 && ww.is_finite()) || w.cross(n).length() > 1e-9 * det::sqrt(ww) {
+        return Err(not_arc());
+    }
+    let centre = c + (v * u.dot(u) - u * v.dot(v)).cross(w) * (0.5 / ww);
+    let radius = (a - centre).length();
+    if !(radius > MODEL_TOL && radius.is_finite())
+        || samples.iter().any(|q| {
+            ((*q - centre).length() - radius).abs() > MODEL_TOL
+                || (*q - centre).dot(n).abs() > MODEL_TOL
+        })
+    {
+        return Err(not_arc());
+    }
+    let at = section.eval(mid, Side::Left)?;
+    let away = if (at - centre).dot(outward) > 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Ok(DraftPiece::Arc {
+        centre,
+        radius,
+        away,
+    })
+}
+
 /// The plane through `points` (a unit normal, either way round) when they all lie within
 /// `MODEL_TOL` of it: through their mean, spanned by the farthest point from it and the
 /// point that turns farthest from that.
@@ -1030,6 +1634,8 @@ mod tests {
         EndTangent {
             direction: UP,
             weight,
+            order: 1,
+            angle: 0.0,
         }
     }
 
@@ -1157,6 +1763,139 @@ mod tests {
         }
     }
 
+    fn square(weight: f64, order: usize) -> EndTangent {
+        EndTangent {
+            direction: UP,
+            weight,
+            order,
+            angle: 0.0,
+        }
+    }
+
+    #[test]
+    fn hermite_knots_average_the_parameters_with_each_end_repeated() {
+        // Two sections, two derivatives at each end, cubic: the parameters 0 0 0 1 1 1 give
+        // the interior knots (0 + 0 + 1) / 3 and (0 + 1 + 1) / 3.
+        let k = hermite_knots(&[0.0, 1.0], 3, 2, 2).unwrap();
+        let third = 1.0 / 3.0;
+        assert_eq!(
+            k,
+            [0.0, 0.0, 0.0, 0.0, third, 2.0 * third, 1.0, 1.0, 1.0, 1.0]
+        );
+        // Three sections, three derivatives at the start, quartic: 0 0 0 0 0.25 1, so the one
+        // interior knot is (0 + 0 + 0 + 0.25) / 4.
+        let k = hermite_knots(&[0.0, 0.25, 1.0], 4, 3, 0).unwrap();
+        assert_eq!(k.len(), 6 + 4 + 1);
+        assert_eq!(k.get(5), Some(&0.0625));
+        // As many derivatives as the degree would put a knot on the end; parameters that do
+        // not increase have no interpolant.
+        assert!(hermite_knots(&[0.0, 1.0], 3, 3, 0).is_err());
+        assert!(hermite_knots(&[0.0, 0.0], 3, 2, 0).is_err());
+        assert!(hermite_knots(&[0.0, f64::NAN], 3, 2, 0).is_err());
+        assert!(hermite_knots(&[0.0], 3, 2, 0).is_err());
+    }
+
+    /// The derivatives across the sections (`d^k S / du^k`, `k` up to 3) at `(u, v)`.
+    fn across(s: &Surface, u: f64, v: f64, side: Side) -> Vec<Vec3> {
+        let d = s.derivs(u, v, side, Side::Left, false, 3, 0).unwrap();
+        d.iter().map(|row| row[0]).collect()
+    }
+
+    #[test]
+    fn higher_orders_leave_on_the_prism() {
+        // Quarter circles (rational) at z = 0, 3 and 7, the last one larger: the start fixes
+        // two derivatives, the end three. Along the whole of both end sections the skin leaves
+        // along z with no bend across the section (G2 with the prism, the extrusion of the
+        // section along z), and at the end with no change of that bend either (G3).
+        let mut cs = vec![quarter(0.0, 2.0), quarter(3.0, 2.0), quarter(7.0, 3.0)];
+        let ts = [0.0, 0.375, 1.0];
+        let s = skin_with_end_tangents(
+            &mut cs,
+            [Some(square(0.7, 2)), Some(square(1.2, 3))],
+            3,
+            0.0,
+            Direction::U,
+            Some(&ts),
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.degrees().0, 4);
+        for (c, u) in cs.iter().zip(ts) {
+            for v in [0.0, 0.3, 0.71, 1.0] {
+                let p = s.eval(u, v, Side::Left, Side::Left).unwrap();
+                let q = c.eval(v, Side::Left).unwrap();
+                assert!((p - q).length() < 1e-12, "{u} {v}");
+            }
+        }
+        for v in [0.0, 0.13, 0.5, 0.82, 1.0] {
+            let [_, d1, d2, d3] = across(&s, 0.0, v, Side::Right)[..] else {
+                panic!("four derivatives")
+            };
+            assert!(
+                d1.z > 0.0 && d1.cross(UP).length() < 1e-12 * d1.length(),
+                "{d1:?}"
+            );
+            assert!(d2.length() < 1e-9 * d1.length(), "start {v}: {d2:?}");
+            // (the third is free at the start: two derivatives fixed)
+            let _ = d3;
+            let [_, d1, d2, d3] = across(&s, 1.0, v, Side::Left)[..] else {
+                panic!("four derivatives")
+            };
+            assert!(
+                d1.z > 0.0 && d1.cross(UP).length() < 1e-12 * d1.length(),
+                "{d1:?}"
+            );
+            assert!(d2.length() < 1e-9 * d1.length(), "end {v}: {d2:?}");
+            assert!(d3.length() < 1e-9 * d1.length(), "end {v}: {d3:?}");
+        }
+    }
+
+    #[test]
+    fn a_second_order_end_keeps_the_tangent_s_length() {
+        // Two polylines 4 apart and 3 aside (every row's chord 5): the start fixes two
+        // derivatives with weight 0.9, the end one with weight 1.8. The first derivative is
+        // the weight times the row's speed (its chord over the parameter step 1) along z, at
+        // both ends, as with a tangent alone; the second vanishes at the start only.
+        let mut cs = vec![line(0.0, 0.0), line(4.0, 3.0)];
+        let s = skin_with_end_tangents(
+            &mut cs,
+            [Some(square(0.9, 2)), Some(square(1.8, 1))],
+            3,
+            0.0,
+            Direction::U,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.degrees(), (3, 1));
+        for v in [0.0, 1.0 / 3.0, 0.5, 1.0] {
+            let d = across(&s, 0.0, v, Side::Right);
+            assert!((d[1] - UP * (0.9 * 5.0)).length() < 1e-12, "{:?}", d[1]);
+            assert!(d[2].length() < 1e-12, "{:?}", d[2]);
+            let d = across(&s, 1.0, v, Side::Left);
+            assert!((d[1] - UP * (1.8 * 5.0)).length() < 1e-12, "{:?}", d[1]);
+        }
+    }
+
+    #[test]
+    fn an_order_outside_one_to_three_is_refused() {
+        for order in [0, 4, usize::MAX] {
+            let mut cs = vec![line(0.0, 0.0), line(4.0, 0.0)];
+            let ends = [Some(square(1.0, order)), None];
+            assert!(
+                skin_with_end_tangents(&mut cs, ends, 3, 0.0, Direction::U, None, None).is_err(),
+                "{order}"
+            );
+        }
+        // Each order a square end asks for reaches the tangent as given.
+        let z = |h: f64| Some((Point3::new(0.0, 0.0, h), UP));
+        for order in 1..=SQUARE_MOST_ORDER {
+            let end = SkinEnd::Square { weight: 1.0, order };
+            let [a, _] = end_tangents_of(&[z(0.0), z(1.0)], [end, SkinEnd::Free], 1e-6).unwrap();
+            assert_eq!(a.map(|t| t.order), Some(order));
+        }
+    }
+
     #[test]
     fn v_curves_skin_the_same_surface_with_u_and_v_swapped() {
         let build = |dir| {
@@ -1200,7 +1939,10 @@ mod tests {
     #[test]
     fn a_square_end_leaves_to_the_side_of_the_next_section() {
         let z = |h: f64, n: f64| Some((Point3::new(0.0, 0.0, h), Vec3::new(0.0, 0.0, n)));
-        let square = SkinEnd::Square { weight: 1.5 };
+        let square = SkinEnd::Square {
+            weight: 1.5,
+            order: 1,
+        };
         // Normals either way round: both ends run on upwards.
         for (n0, n1) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
             let planes = [z(0.0, n0), z(1.0, 1.0), z(5.0, n1)];
@@ -1221,7 +1963,13 @@ mod tests {
     #[test]
     fn a_square_end_with_no_side_to_leave_to_is_refused() {
         let at = |x: f64, h: f64| Some((Point3::new(x, 0.0, h), UP));
-        let square = [SkinEnd::Square { weight: 1.0 }, SkinEnd::Free];
+        let square = [
+            SkinEnd::Square {
+                weight: 1.0,
+                order: 1,
+            },
+            SkinEnd::Free,
+        ];
         // The neighbour's centre in the plane, within the tolerance of it, or nowhere.
         for h in [0.0, 5e-7, -5e-7, f64::NAN] {
             let planes = [at(0.0, 0.0), at(9.0, h)];
@@ -1247,6 +1995,8 @@ mod tests {
             Some(EndTangent {
                 direction: UP,
                 weight: 10.0,
+                order: 1,
+                angle: 0.0,
             }),
             None,
         ];
@@ -1265,7 +2015,14 @@ mod tests {
         let run = |ends, dir, params: Option<&[f64]>| {
             skin_with_end_tangents(&mut cs(), ends, 3, 0.0, dir, params, None)
         };
-        let t = |direction, weight| Some(EndTangent { direction, weight });
+        let t = |direction, weight| {
+            Some(EndTangent {
+                direction,
+                weight,
+                order: 1,
+                angle: 0.0,
+            })
+        };
         assert!(run([None, None], Direction::U, None).is_err());
         assert!(run([Some(tangent(1.0)), None], Direction::UV, None).is_err());
         for weight in [0.0, -1.0, f64::NAN, f64::INFINITY] {
@@ -1544,6 +2301,252 @@ mod tests {
         for weights in [[1.0; 6], [0.002, 50.0, 0.002, 0.002, 50.0, 0.002]] {
             let area = winding(&loop_of(weights), UP).unwrap();
             assert!((area - 20.0).abs() < 1e-9, "{weights:?}: {area}");
+        }
+    }
+
+    /// A full circle of radius `r` about `(cx, 0, z)`, counter-clockwise about z: four rational
+    /// quadratic quarters.
+    fn circle(cx: f64, z: f64, r: f64) -> Curve {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let corner = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let pts = corner
+            .iter()
+            .enumerate()
+            .map(|(j, (x, y))| {
+                let wj = if j % 2 == 1 { w } else { 1.0 };
+                CPoint::new((cx + r * x) * wj, r * y * wj, z * wj, wj)
+            })
+            .collect();
+        let k = vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        Curve::new(pts, 2, k).unwrap()
+    }
+
+    /// A square of side `2 h` about the z axis at height `z`, counter-clockwise about z, degree 1.
+    fn square_loop(z: f64, h: f64) -> Curve {
+        let pts = [(-h, -h), (h, -h), (h, h), (-h, h), (-h, -h)]
+            .iter()
+            .map(|(x, y)| CPoint::new(*x, *y, z, NOW))
+            .collect();
+        Curve::new(pts, 1, vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0]).unwrap()
+    }
+
+    fn drafted(angle_deg: f64, order: usize) -> EndTangent {
+        EndTangent {
+            direction: UP,
+            weight: 1.0,
+            order,
+            angle: angle_deg.to_radians(),
+        }
+    }
+
+    #[test]
+    fn a_drafted_end_leaves_along_the_cone_of_its_circle() {
+        // A circle of radius 10 lofted to one of radius 5 off to the side, 20 above: drafted
+        // 5 degrees in at the start (the cone that narrows going up), 8 out at the end (into
+        // the last section, so towards the centre on the way out of the skin). All along both
+        // ends the skin leaves along the cone's ruling through each point, at every order;
+        // past the first derivative, the asked ones vanish (the rulings are straight).
+        for (o0, o1) in [(1, 1), (2, 3), (3, 2)] {
+            let mut cs = vec![circle(0.0, 0.0, 10.0), circle(2.0, 20.0, 5.0)];
+            let s = skin_with_end_tangents(
+                &mut cs,
+                [Some(drafted(-5.0, o0)), Some(drafted(8.0, o1))],
+                3,
+                0.0,
+                Direction::U,
+                None,
+                None,
+            )
+            .unwrap();
+            for (u, side, centre, radius, angle, sign, order) in [
+                (
+                    0.0,
+                    Side::Right,
+                    Vec3::new(0.0, 0.0, 0.0),
+                    10.0,
+                    -5.0_f64,
+                    1.0,
+                    o0,
+                ),
+                (
+                    1.0,
+                    Side::Left,
+                    Vec3::new(2.0, 0.0, 20.0),
+                    5.0,
+                    8.0,
+                    -1.0,
+                    o1,
+                ),
+            ] {
+                let (sin, cos) = det::sin_cos(angle.to_radians());
+                for v in [0.0, 0.07, 0.19, 0.25, 0.33, 0.5, 0.61, 0.875, 0.99] {
+                    let p = s.eval(u, v, Side::Left, Side::Left).unwrap();
+                    assert!(((p - centre).length() - radius).abs() < 1e-9, "{u} {v}");
+                    // The cone's ruling the skin runs along across the section (up the
+                    // sections): in going up at the start; at the end, out going down into
+                    // the skin, so in going up past the last section.
+                    let m = (p - centre) * (1.0 / radius);
+                    let ruling = UP * cos + m * (sin * sign);
+                    let d = across(&s, u, v, side);
+                    let [_, d1, d2, d3] = d[..] else {
+                        panic!("four derivatives")
+                    };
+                    assert!(d1.dot(ruling) > 0.0, "{u} {v}: {d1:?}");
+                    assert!(
+                        d1.cross(ruling).length() < 1e-9 * d1.length(),
+                        "{u} {v} {order}: {d1:?} vs {ruling:?}"
+                    );
+                    if order >= 2 {
+                        assert!(d2.length() < 1e-9 * d1.length(), "{u} {v}: {d2:?}");
+                    }
+                    if order >= 3 {
+                        assert!(d3.length() < 1e-9 * d1.length(), "{u} {v}: {d3:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_drafted_end_leaves_along_the_drafted_planes_of_its_lines() {
+        // A square of side 20 lofted to one of side 8, 10 above, drafted 10 degrees out at the
+        // start with two derivatives fixed: along each side the skin leaves in that side's
+        // drafted plane, and at each corner along the line the two planes share.
+        let mut cs = vec![square_loop(0.0, 10.0), square_loop(10.0, 4.0)];
+        let s = skin_with_end_tangents(
+            &mut cs,
+            [Some(drafted(10.0, 2)), None],
+            3,
+            0.0,
+            Direction::U,
+            None,
+            None,
+        )
+        .unwrap();
+        let (sin, cos) = det::sin_cos(10.0_f64.to_radians());
+        let sides = [
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, -1.0, 0.0)),
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0)),
+            (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)),
+            (Vec3::new(0.0, -1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)),
+        ];
+        let plane = |i: usize| {
+            let (t, m) = sides[i % 4];
+            t.cross(UP * cos + m * sin).unitize().unwrap()
+        };
+        for (i, _) in sides.iter().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let v0 = 0.25 * i as f64;
+            for f in [0.0, 0.1, 0.5, 0.77, 1.0] {
+                let v = v0 + 0.25 * f;
+                let [_, d1, d2, _] = across(&s, 0.0, v.min(1.0), Side::Right)[..] else {
+                    panic!("four derivatives")
+                };
+                assert!(d1.z > 0.0, "{v}: {d1:?}");
+                assert!(
+                    d1.dot(plane(i)).abs() < 1e-9 * d1.length(),
+                    "side {i} at {v}: {d1:?}"
+                );
+                if f == 0.0 {
+                    // (the corner before this side: in the plane before it too)
+                    assert!(
+                        d1.dot(plane(i + 3)).abs() < 1e-9 * d1.length(),
+                        "corner {i}: {d1:?}"
+                    );
+                }
+                assert!(d2.length() < 1e-9 * d1.length(), "{v}: {d2:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drafted_end_is_refused_where_it_is_not_exact() {
+        // An open section, a spline piece that is no circle, and a corner on a circle arc.
+        let ends = [Some(drafted(5.0, 1)), None];
+        let mut open = vec![line(0.0, 0.0), line(4.0, 3.0)];
+        assert!(skin_with_end_tangents(&mut open, ends, 3, 0.0, Direction::U, None, None).is_err());
+        let wobbly = |z: f64| {
+            let pts = [
+                (0.0, 0.0),
+                (4.0, -1.0),
+                (8.0, 3.0),
+                (2.0, 6.0),
+                (-3.0, 2.0),
+                (0.0, 0.0),
+            ]
+            .iter()
+            .map(|(x, y)| CPoint::new(*x, *y, z, NOW))
+            .collect();
+            Curve::new(
+                pts,
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.6, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let mut spline = vec![wobbly(0.0), wobbly(5.0)];
+        assert!(
+            skin_with_end_tangents(&mut spline, ends, 3, 0.0, Direction::U, None, None).is_err()
+        );
+        // Half a circle closed by its diameter: corners where the arc meets the line.
+        let half = |z: f64| {
+            let w = std::f64::consts::FRAC_1_SQRT_2;
+            let pts = vec![
+                CPoint::new(5.0, 0.0, z, 1.0),
+                CPoint::new(5.0 * w, 5.0 * w, z * w, w),
+                CPoint::new(0.0, 5.0, z, 1.0),
+                CPoint::new(-5.0 * w, 5.0 * w, z * w, w),
+                CPoint::new(-5.0, 0.0, z, 1.0),
+                CPoint::new(0.0, 0.0, z, 1.0),
+                CPoint::new(5.0, 0.0, z, 1.0),
+            ];
+            Curve::new(
+                pts,
+                2,
+                vec![0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 1.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let mut d = vec![half(0.0), half(5.0)];
+        let e = skin_with_end_tangents(&mut d, ends, 3, 0.0, Direction::U, None, None).unwrap_err();
+        assert!(e.to_string().contains("corner"), "{e}");
+        // The same half disc square to its plane is lofted.
+        let mut d = vec![half(0.0), half(5.0)];
+        assert!(skin_with_end_tangents(
+            &mut d,
+            [Some(drafted(0.0, 1)), None],
+            3,
+            0.0,
+            Direction::U,
+            None,
+            None
+        )
+        .is_ok());
+        // A draft past 85 degrees, or not a number, is refused.
+        for a in [86.0, f64::NAN] {
+            let mut cs = vec![circle(0.0, 0.0, 10.0), circle(0.0, 20.0, 5.0)];
+            assert!(skin_with_end_tangents(
+                &mut cs,
+                [Some(drafted(a, 1)), None],
+                3,
+                0.0,
+                Direction::U,
+                None,
+                None
+            )
+            .is_err());
         }
     }
 }

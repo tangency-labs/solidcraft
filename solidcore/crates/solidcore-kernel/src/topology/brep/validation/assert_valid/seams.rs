@@ -188,6 +188,53 @@ pub(super) fn assert_test_vertex1(
     Ok((face_gap <= tolerance, face_gap))
 }
 
+/// Certified-net fast path for [`assert_test_vertex1`]: proves every incident vertexuse of
+/// `v` is within `vertex1_tolerance(k, b, v)` using cached gaps and certified B-spline net
+/// upper bounds on procedural faces, falling back to exact [`assert_test_vertex1`] whenever
+/// any face is uncached non-procedural or exceeds the certified upper bound.
+pub(super) fn assert_test_vertex1_certified(
+    k: &mut Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    net_gaps: &mut super::NetGapCache,
+) -> Result<(bool, f64)> {
+    if k.memoize_curve_caches {
+        let tolerance = vertex1_tolerance(k, b, v)?;
+        let mut all_proven = true;
+        for vu in crate::topology::vertex::vertexuses(b, v)? {
+            if !crate::topology::vertexuse::has_vertex_face_gap(b, vu)? {
+                continue;
+            }
+            let cached = b.vertexuse(vu)?.vertex_face_gap;
+            if cached.is_init() {
+                if cached.gap_3d > tolerance {
+                    all_proven = false;
+                    break;
+                }
+                continue;
+            }
+            let face = match crate::topology::vertexuse::faceuse(b, vu)? {
+                Some(fu) => b.faceuse(fu)?.face,
+                None => None,
+            };
+            let Some(f) = face else {
+                all_proven = false;
+                break;
+            };
+            if super::brep::try_certify_vertex_face_gap(k, b, f, v, vu, None, tolerance, net_gaps)?
+                .is_none()
+            {
+                all_proven = false;
+                break;
+            }
+        }
+        if all_proven {
+            return Ok((true, 0.0));
+        }
+    }
+    assert_test_vertex1(k, b, v)
+}
+
 /// The gap Vertex Test 1 allows: the vertex's own tolerance, with the body's intersection
 /// tolerance as the floor. A tolerance past `GROWTH_PAST_RATIO` times the large/small size
 /// limit (Test #82's refusal) excuses no gap, so such a vertex is held to the floor alone, as on

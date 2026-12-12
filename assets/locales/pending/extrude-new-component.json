@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.component_name": "Component",
+    "ui.component_name_hint": "Default name",
+    "ui.new_component_one_extrude": "These picks make more than one Extrude, and New Component works with one. Pick fewer faces, or only profiles"
+  },
+  "ar": {
+    "ui.component_name": "المكوّن",
+    "ui.component_name_hint": "الاسم الافتراضي",
+    "ui.new_component_one_extrude": "ينتج عن هذه التحديدات أكثر من عملية بثق، و«مكوّن جديد» يعمل مع عملية واحدة. حدّد أوجهًا أقل أو المقاطع فقط"
+  },
+  "de": {
+    "ui.component_name": "Komponente",
+    "ui.component_name_hint": "Standardname",
+    "ui.new_component_one_extrude": "Diese Auswahl ergibt mehr als eine Extrusion, Neue Komponente arbeitet mit einer. Wählen Sie weniger Flächen oder nur Profile"
+  },
+  "he": {
+    "ui.component_name": "רכיב",
+    "ui.component_name_hint": "שם ברירת המחדל",
+    "ui.new_component_one_extrude": "הבחירה הזו יוצרת יותר מבליטה אחת, ורכיב חדש פועל עם אחת. בחרו פחות פאות, או פרופילים בלבד"
+  },
+  "ja": {
+    "ui.component_name": "コンポーネント",
+    "ui.component_name_hint": "既定の名前",
+    "ui.new_component_one_extrude": "この選択では押し出しが複数になります。新規コンポーネントは 1 つの押し出しにのみ使えます。面を減らすか、プロファイルだけを選択してください"
+  },
+  "ko": {
+    "ui.component_name": "구성 요소",
+    "ui.component_name_hint": "기본 이름",
+    "ui.new_component_one_extrude": "이 선택은 돌출을 두 개 이상 만들지만 새 구성 요소는 하나에만 사용할 수 있습니다. 면을 줄이거나 프로파일만 선택하세요"
+  },
+  "vi": {
+    "ui.component_name": "Cụm chi tiết",
+    "ui.component_name_hint": "Tên mặc định",
+    "ui.new_component_one_extrude": "Các lựa chọn này tạo ra nhiều hơn một lệnh Đùn, còn Tạo mới Cụm chi tiết chỉ dùng cho một lệnh. Hãy chọn ít mặt hơn hoặc chỉ chọn biên dạng"
+  },
+  "zh": {
+    "ui.component_name": "组件",
+    "ui.component_name_hint": "默认名称",
+    "ui.new_component_one_extrude": "这些选择会生成多个拉伸，而“新建组件”只适用于一个拉伸。请少选一些面，或只选轮廓"
+  }
+}

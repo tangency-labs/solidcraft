@@ -21,7 +21,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+use cad_values::{Plane, Seg2, Vec2, Vec3};
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::prelude::*;

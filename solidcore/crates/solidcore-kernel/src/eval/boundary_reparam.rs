@@ -126,7 +126,7 @@ pub(super) fn reparametrised(
     if let Some(answer) = hit {
         return answer;
     }
-    let answer = compute(edge, iso, reversed, interval, cap);
+    let answer = compute(edge, iso, reversed, interval, cap, &mut 0);
     ANSWERS.with(|a| {
         let mut a = a.borrow_mut();
         if a.len() >= KEPT {
@@ -152,6 +152,7 @@ fn compute(
     reversed: bool,
     [t0, t1]: [f64; 2],
     cap: f64,
+    tested: &mut usize,
 ) -> Option<Reparam> {
     if !(cap.is_finite() && cap > 0.0 && t0.is_finite() && t1.is_finite() && t0 < t1) {
         return None;
@@ -167,38 +168,7 @@ fn compute(
     let samples = spans.samples(iso, reversed)?;
     let k = iso.knots();
     let (first, last) = (*k.first()?, *k.last()?);
-    let (start, end) = if reversed {
-        (last, first)
-    } else {
-        (first, last)
-    };
-    let mut params = vec![t0];
-    let mut values = vec![start];
-    let mut from = 0;
-    for i in 1..FIRST_PIECES {
-        let t = t0 + (t1 - t0) * (i as f64 / FIRST_PIECES as f64);
-        if !(t > *params.last()? && t < t1) {
-            continue;
-        }
-        let on_edge = point(edge, t)?;
-        let (s, at) = nearest(iso, &samples, from..samples.len(), on_edge)?;
-        from = at;
-        // The edge's own distance from the boundary: no map and no refinement lowers it, so a
-        // point of the edge well past the cap (with room for a search that settles short) is
-        // no boundary's.
-        if point(iso, s)?.dist(on_edge) > MISS * cap {
-            return None;
-        }
-        let prev = *values.last()?;
-        params.push(t);
-        values.push(if reversed {
-            s.min(prev).max(first)
-        } else {
-            s.max(prev).min(last)
-        });
-    }
-    params.push(t1);
-    values.push(end);
+    let (mut params, mut values) = first_map(edge, iso, reversed, [t0, t1], cap, &samples)?;
     let mut best: Option<Reparam> = None;
     for target in [cap / 10.0, cap / 100.0, cap / 1000.0, cap / 10_000.0] {
         refine(
@@ -210,6 +180,7 @@ fn compute(
             !reversed,
             &mut params,
             &mut values,
+            tested,
         )?;
         let (mut ps, mut vs) = (params.clone(), values.clone());
         let found = cross_knots(iso, reversed, &mut ps, &mut vs)
@@ -243,9 +214,61 @@ fn compute(
     best.filter(|b| b.gap <= cap)
 }
 
+/// The first, even, map of `compute`: [`FIRST_PIECES`] pieces of the edge's interval, each end
+/// at the projection of the edge's point there, kept monotone. `None` where a point of the edge
+/// is well past the cap from the boundary: no boundary's.
+fn first_map(
+    edge: &NlCurve,
+    iso: &NlCurve,
+    reversed: bool,
+    [t0, t1]: [f64; 2],
+    cap: f64,
+    samples: &[(f64, Vec3)],
+) -> Option<(Vec<f64>, Vec<f64>)> {
+    let k = iso.knots();
+    let (first, last) = (*k.first()?, *k.last()?);
+    let (start, end) = if reversed {
+        (last, first)
+    } else {
+        (first, last)
+    };
+    let mut params = vec![t0];
+    let mut values = vec![start];
+    let mut from = 0;
+    for i in 1..FIRST_PIECES {
+        let t = t0 + (t1 - t0) * (i as f64 / FIRST_PIECES as f64);
+        if !(t > *params.last()? && t < t1) {
+            continue;
+        }
+        let on_edge = point(edge, t)?;
+        let (s, at) = nearest(iso, samples, from..samples.len(), on_edge)?;
+        from = at;
+        // The edge's own distance from the boundary: no map and no refinement lowers it, so a
+        // point of the edge well past the cap (with room for a search that settles short) is
+        // no boundary's.
+        if point(iso, s)?.dist(on_edge) > MISS * cap {
+            return None;
+        }
+        let prev = *values.last()?;
+        params.push(t);
+        values.push(if reversed {
+            s.min(prev).max(first)
+        } else {
+            s.max(prev).min(last)
+        });
+    }
+    params.push(t1);
+    values.push(end);
+    Some((params, values))
+}
+
 /// Splits each piece of the map whose midpoint's projection is more than `target` mm (by the
 /// boundary's speed) from the straight piece, until none is or there are [`MOST_PIECES`].
 /// `None` where a projection fails.
+///
+/// Whether a piece is split depends on its own two points alone, so a piece found no worse than
+/// the target stays so: it is tested once, and only the halves of a split are tested again.
+/// `tested` counts the pieces tested.
 #[allow(clippy::too_many_arguments)]
 fn refine(
     edge: &NlCurve,
@@ -256,16 +279,24 @@ fn refine(
     increasing: bool,
     params: &mut Vec<f64>,
     values: &mut Vec<f64>,
+    tested: &mut usize,
 ) -> Option<()> {
+    // Per piece: whether it is tested and found within the target.
+    let mut settled = vec![false; params.len().checked_sub(1)?];
     loop {
         let mut split: Vec<(usize, f64, f64)> = Vec::new();
         for i in 0..params.len().checked_sub(1)? {
+            if *settled.get(i)? {
+                continue;
+            }
             let (ta, tb) = (*params.get(i)?, *params.get(i + 1)?);
             let (ga, gb) = (*values.get(i)?, *values.get(i + 1)?);
             let tm = 0.5 * (ta + tb);
             if !(tm > ta && tm < tb) {
+                *settled.get_mut(i)? = true;
                 continue;
             }
+            *tested = tested.saturating_add(1);
             // The straight piece is tested at several points, none of them a dyadic fraction of
             // the edge's parameter: an edge whose pace repeats on such a grid has its
             // straight-line error exactly zero at every midpoint the halving produces (the
@@ -301,12 +332,15 @@ fn refine(
                 // Inside the piece's range, so it stays monotone.
                 let s = mid_s?.max(ga.min(gb)).min(ga.max(gb));
                 split.push((i, tm, s));
+            } else {
+                *settled.get_mut(i)? = true;
             }
         }
         if split.is_empty() || params.len() + split.len() > MOST_PIECES {
             return Some(());
         }
         let (mut new_params, mut new_values) = (Vec::new(), Vec::new());
+        let mut new_settled = Vec::new();
         let mut pending = split.into_iter().peekable();
         for (i, (t, g)) in params.iter().zip(values.iter()).enumerate() {
             new_params.push(*t);
@@ -314,10 +348,15 @@ fn refine(
             if let Some((_, tm, s)) = pending.next_if(|(at, _, _)| *at == i) {
                 new_params.push(tm);
                 new_values.push(s);
+                // Both halves are new pieces.
+                new_settled.extend([false, false]);
+            } else if let Some(done) = settled.get(i) {
+                new_settled.push(*done);
             }
         }
         *params = new_params;
         *values = new_values;
+        settled = new_settled;
     }
 }
 
@@ -610,6 +649,150 @@ fn sub_range(bez: &[Vec3], la: f64, lb: f64) -> Option<Vec<Vec3>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`refine`] as it was: every piece tested again in every pass. Returns the pieces tested.
+    #[allow(clippy::too_many_arguments)]
+    fn refine_every_piece(
+        edge: &NlCurve,
+        iso: &NlCurve,
+        samples: &[(f64, Vec3)],
+        [first, last]: [f64; 2],
+        [target, limit]: [f64; 2],
+        increasing: bool,
+        params: &mut Vec<f64>,
+        values: &mut Vec<f64>,
+    ) -> Option<usize> {
+        let mut tested = 0;
+        loop {
+            let mut split: Vec<(usize, f64, f64)> = Vec::new();
+            for i in 0..params.len().checked_sub(1)? {
+                let (ta, tb) = (*params.get(i)?, *params.get(i + 1)?);
+                let (ga, gb) = (*values.get(i)?, *values.get(i + 1)?);
+                let tm = 0.5 * (ta + tb);
+                if !(tm > ta && tm < tb) {
+                    continue;
+                }
+                tested += 1;
+                let mut off = false;
+                let mut mid_s = None;
+                for f in [0.5, 0.2113, 0.7887] {
+                    let tf = ta + (tb - ta) * f;
+                    let lin = ga + (gb - ga) * f;
+                    let hint = if increasing {
+                        samples.partition_point(|x| x.0 < lin)
+                    } else {
+                        samples.partition_point(|x| x.0 > lin)
+                    }
+                    .min(samples.len().saturating_sub(1));
+                    let window = hint.saturating_sub(WINDOW)..(hint + WINDOW).min(samples.len());
+                    let on_edge = point(edge, tf)?;
+                    let (s, _) = nearest(iso, samples, window, on_edge)?;
+                    let s = s.max(first).min(last);
+                    if point(iso, s)?.dist(on_edge) > limit {
+                        return None;
+                    }
+                    let speed = norm_up_of(derivs(iso, s)?[1])?;
+                    if (s - lin).abs() * speed > target {
+                        off = true;
+                    }
+                    if f == 0.5 {
+                        mid_s = Some(s);
+                    }
+                }
+                if off {
+                    let s = mid_s?.max(ga.min(gb)).min(ga.max(gb));
+                    split.push((i, tm, s));
+                }
+            }
+            if split.is_empty() || params.len() + split.len() > MOST_PIECES {
+                return Some(tested);
+            }
+            let (mut new_params, mut new_values) = (Vec::new(), Vec::new());
+            let mut pending = split.into_iter().peekable();
+            for (i, (t, g)) in params.iter().zip(values.iter()).enumerate() {
+                new_params.push(*t);
+                new_values.push(*g);
+                if let Some((_, tm, s)) = pending.next_if(|(at, _, _)| *at == i) {
+                    new_params.push(tm);
+                    new_values.push(s);
+                }
+            }
+            *params = new_params;
+            *values = new_values;
+        }
+    }
+
+    /// A straight edge of `length` mm on a boundary that runs at an uneven pace (control points
+    /// at 0, 1/10, 9/10 and 1 of its length): the map of the edge's parameter onto the
+    /// boundary's is far from linear, so it takes many pieces.
+    fn uneven_boundary(length: f64) -> (NlCurve, NlCurve) {
+        let iso = NlCurve::new(
+            [0.0, 0.1, 0.9, 1.0]
+                .map(|x| CPoint::new(x * length, 0.0, 0.0, NOW))
+                .to_vec(),
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let edge = NlCurve::new(
+            [0.0, 1.0]
+                .map(|x| CPoint::new(x * length, 0.0, 0.0, NOW))
+                .to_vec(),
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        (edge, iso)
+    }
+
+    #[test]
+    fn a_piece_found_within_the_target_is_not_tested_again_and_the_map_is_the_same() {
+        const CAP: f64 = 1e-3;
+        for length in [10.0, 100.0, 1000.0] {
+            let (edge, iso) = uneven_boundary(length);
+            let spans = Spans::of(&iso).unwrap();
+            let samples = spans.samples(&iso, false).unwrap();
+            let first = first_map(&edge, &iso, false, [0.0, 1.0], CAP, &samples).unwrap();
+            for target in [CAP / 10.0, CAP / 100.0] {
+                let (mut params, mut values) = first.clone();
+                let (mut was_params, mut was_values) = first.clone();
+                let mut tested = 0;
+                refine(
+                    &edge,
+                    &iso,
+                    &samples,
+                    [0.0, 1.0],
+                    [target, MISS * CAP],
+                    true,
+                    &mut params,
+                    &mut values,
+                    &mut tested,
+                )
+                .unwrap();
+                let was = refine_every_piece(
+                    &edge,
+                    &iso,
+                    &samples,
+                    [0.0, 1.0],
+                    [target, MISS * CAP],
+                    true,
+                    &mut was_params,
+                    &mut was_values,
+                )
+                .unwrap();
+                assert_eq!(params, was_params, "length {length}, target {target}");
+                assert_eq!(values, was_values, "length {length}, target {target}");
+                // Each piece of the final map was tested at most once, and each piece that was
+                // split too: the pieces of the map and the splits that made them.
+                let made = 2 * params.len();
+                assert!(tested <= made, "{tested} tested, {} pieces", params.len());
+                eprintln!(
+                    "length {length} target {target:e}: {} pieces, tested {tested}, was {was}",
+                    params.len()
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_boundary_knot_replaces_only_a_sample_within_knot_resolution() {

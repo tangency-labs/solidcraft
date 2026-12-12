@@ -164,6 +164,7 @@ impl Found<'_> {
                 }
             }
             PlaneRef::AlongPath { path, .. } => self.geo(path, d),
+            PlaneRef::Sketch { sketch } => self.add(sketch.0, RelationKind::Sketch),
             PlaneRef::Face { name: None, .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } => {}
         }
     }
@@ -178,7 +179,7 @@ impl Found<'_> {
             GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
                 self.add(*sketch, RelationKind::Sketch)
             }
-            GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => self.named(name.as_ref()),
+            GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => self.feature(feature.0),
             GeoRef::Face { name: Some(name), .. } => self.face(name, RelationKind::Face),
             GeoRef::Edge { name: Some(name), .. } | GeoRef::PlacedEdge { name, .. } => self.edge(name, RelationKind::Edge),
             GeoRef::Vertex { edges: Some(edges), .. } => {
@@ -212,7 +213,11 @@ impl Found<'_> {
                 self.add(*sketch, RelationKind::Projection);
                 body(self, b);
             }
-            LinkSource::Plane { name } | LinkSource::Axis { name } | LinkSource::ConstructionPoint { name } => match self.names.get(name.as_str()) {
+            LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
+                self.add(*feature, RelationKind::Projection)
+            }
+            // An origin plane or axis, or a component origin's, by its datum key.
+            LinkSource::Plane { name } | LinkSource::Axis { name } => match self.names.get(name.as_str()) {
                 Some(&id) => self.add(id, RelationKind::Projection),
                 None => self.origin(name),
             },
@@ -249,7 +254,9 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
             | FeatureKind::Cone { .. }
+            | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }
     )

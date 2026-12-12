@@ -152,7 +152,7 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::cone::Cone;
-use crate::surface::offset_surface::SS_UNKNOWN;
+use crate::surface::offset_surface::{closed_turn, SS_UNKNOWN};
 use crate::surface::sphere::Sphere;
 use crate::surface::surface::p1::evaluate_1st_derivatives;
 use crate::surface::surface::p2::drop_vectors;
@@ -1488,6 +1488,7 @@ impl FilletSolver {
         // process the min domain boundaries
         let min = domain.min;
         let sing = singularity_status(sing_surface.is_singularity(k, min, EFF_ZERO, false))?;
+        let mut at_pole = sing.singular;
         if !sing.singular {
             // when surface is not singular - extend the min domain boundary
             domain.add_point(Point2::new(min.x - size.x, min.y - size.y));
@@ -1506,6 +1507,7 @@ impl FilletSolver {
         // process the max domain boundaries
         let max = domain.max;
         let sing = singularity_status(sing_surface.is_singularity(k, max, EFF_ZERO, false))?;
+        at_pole |= sing.singular;
         if !sing.singular {
             domain.add_point(Point2::new(max.x + size.x, max.y + size.y));
         } else if sing.direction == SurfParamType::U {
@@ -1516,6 +1518,33 @@ impl FilletSolver {
             let mut new_max = domain.max;
             new_max.y += size.y;
             domain.add_point(new_max);
+        }
+
+        // Not the fork's (#7859): at a pole every meridian is within the trace's reach of it,
+        // and the section square to an edge ending there holds the meridian a quarter turn
+        // round from the edge's, which on a narrow face is far past its parameters (a
+        // 30-degree slice of a sphere: 60 degrees past). Round the axis a surface whose offset
+        // continues as itself is taken to its closed turn (`closed_turn`), each meridian once.
+        if at_pole {
+            if let Some(dirs) = closed_turn(k, surface)? {
+                for (dir, closed) in dirs.into_iter().enumerate() {
+                    if let Some((turn, true)) = closed {
+                        let (lo, hi) = if dir == 0 {
+                            (
+                                Point2::new(turn.min(), domain.min.y),
+                                Point2::new(turn.max(), domain.max.y),
+                            )
+                        } else {
+                            (
+                                Point2::new(domain.min.x, turn.min()),
+                                Point2::new(domain.max.x, turn.max()),
+                            )
+                        };
+                        domain.add_point(lo);
+                        domain.add_point(hi);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2455,6 +2484,25 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         ))
     }
 
+    /// Not upstream: how fast the first rail's offset distance changes along the unknown that
+    /// [`FilletSolverOps::load_jacobian`] added last (it left `num_parameters` one past it), at
+    /// `x`, where that offset is a function of it: `Some((column, rate))`. The section-plane
+    /// row of [`FilletSphereSolveEnfo`] takes the first offset point's dependence on that
+    /// unknown from it. `None` (the default) for a solver whose offsets are no function of an
+    /// unknown.
+    ///
+    /// # Errors
+    ///
+    /// The solver's (a radius law that cannot be evaluated there).
+    fn first_offset_rate(
+        &mut self,
+        _k: &Kernel,
+        _x: &[f64],
+        _num_parameters: usize,
+    ) -> Result<Option<(usize, f64)>> {
+        Ok(None)
+    }
+
     /// `LoadInitialValues(rbDoSurf2Calcs, lRailIndex, crSurface1, lSurface1Index,
     /// rpSurface2, rlSurface2Index, rExtents, rPeriodicities, rGuessT)`: the base
     /// returns `SM_ERR` and touches nothing.
@@ -2897,6 +2945,15 @@ impl<'a> FilletSphereSolveEnfo<'a> {
         if let Some(j) = jacobian {
             set_j(j, 0, 0, self.plane_abc.dot(sduf))?;
             set_j(j, 0, 1, self.plane_abc.dot(sdvf))?;
+            // (not upstream) where the first offset follows an unknown (a variable radius's
+            // law parameter), so does its point: `sf` moves along the offset's unit normal at
+            // the offset's rate. Upstream's row leaves that column at zero, so the Newton step
+            // misses the plane by the radius's change: it converged slowly or not at all where
+            // the radius changes fast, and the trace crept on in small steps
+            if let Some((column, rate)) = self.solver.first_offset_rate(k, x, num_parameters)? {
+                let normal = sduf.cross(sdvf).unitize()?;
+                set_j(j, 0, column, self.plane_abc.dot(normal) * rate)?;
+            }
         }
 
         let mut found = false;

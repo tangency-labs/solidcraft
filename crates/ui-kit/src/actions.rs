@@ -200,8 +200,25 @@ fn icon_button_presentation(
     ink: Option<egui::Color32>,
     presentation: IconPresentation,
 ) -> Response {
+    let id = ui.make_persistent_id(("icon_button", icon, label));
+    icon_button_with_id(ui, id, rect, icon, label, ink, presentation)
+}
+
+pub(super) fn quiet_icon_button_with_id(ui: &mut Ui, id: egui::Id, rect: egui::Rect, icon: &str, label: &str) -> Response {
+    icon_button_with_id(ui, id, rect, icon, label, None, IconPresentation::Quiet)
+}
+
+fn icon_button_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    ink: Option<egui::Color32>,
+    presentation: IconPresentation,
+) -> Response {
     let t = Tokens::get();
-    let response = ui.interact(rect, ui.make_persistent_id(("icon_button", icon, label)), egui::Sense::click());
+    let response = ui.interact(rect, id, egui::Sense::click());
     if response.clicked() {
         response.request_focus();
     }
@@ -320,6 +337,24 @@ fn action_button_space(primary: bool, tokens: &Tokens) -> (f32, f32) {
     if primary { (tokens.space_16, tokens.space_24 * 3.0) } else { (tokens.space_12, 0.0) }
 }
 
+/// The footer width a tool card's one row of translated actions needs: the buttons, the side
+/// insets and the busy spinner's slot beside them (#29323). OK is measured in its bold face, so
+/// the width does not change when the inputs become valid.
+pub(super) fn footer_row_width(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>) -> f32 {
+    let t = Tokens::get();
+    let buttons = footer_labels(ok, cancel, apply)
+        .map(|(label, action)| {
+            let primary = action == Action::Ok;
+            let (padding, min_width) = action_button_space(primary, &t);
+            let font = if primary { crate::type_face::bold(t.font_label) } else { egui::FontId::proportional(t.font_label) };
+            let size = ui.painter().layout_no_wrap(solidcraft_ui_text::tr_label(label).to_owned(), font, t.form_ink).size();
+            (size.x.ceil() + padding * 2.0).max(min_width)
+        })
+        .sum::<f32>();
+    let gaps = (footer_labels(ok, cancel, apply).count().saturating_sub(1) as f32) * t.space_6;
+    buttons + gaps + t.space_12 * 2.0 + t.space_16 + t.space_8
+}
+
 /// The height of a stacked footer when the translated labels do not fit in one row.
 /// Measure before laying out the scrollable body so the footer always has its own space.
 pub(super) fn stacked_footer_height(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>, valid: bool) -> Option<f32> {
@@ -390,6 +425,7 @@ pub(super) fn draw_footer(
     if !no_rule {
         t.secondary_hline(ui.painter(), band.x_range(), band.top(), t.dialog_rule);
     }
+    crate::container::remember_dialog_footer(ui, band);
     solidcraft_ui_registry::publish_rect("dialog:footer", band);
     solidcraft_ui_registry::publish_count("dialog:ok:enabled", f64::from(ok_enabled && ui.is_enabled()));
     let stacked = stacked_height.is_some();
@@ -789,6 +825,20 @@ pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) 
     pointer_on_hover(ui, &response);
     let key = if matches!(options, Button::Enabled(_)) { solidcraft_ui_text::tr_label(&key) } else { &key };
     publish_button(ui, &response, key);
+    response
+}
+
+/// A named icon on the standard button, including its selected and disabled appearances.
+pub(crate) fn named_icon_button(ui: &mut Ui, label: &str, icon: &str, style: Button) -> Response {
+    let response = button(ui, super::fields::leading_icon_text(label), style);
+    let tone = match style {
+        Button::SmallSelected => ButtonTone::Selected,
+        Button::Primary => ButtonTone::Primary,
+        Button::DangerOutlined => ButtonTone::DangerOutlined,
+        _ => ButtonTone::Normal,
+    };
+    let ink = button_appearance(ui, Some(&response), tone).ink;
+    crate::icons::paint_ink(ui.painter(), super::fields::leading_icon_rect(ui, response.rect), icon, ink);
     response
 }
 

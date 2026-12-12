@@ -537,11 +537,11 @@ records what each side of the change sees:
 | What | File |
 |---|---|
 | Frame rows, DOF 3/4, held constraints, Free + one length, refusal of a second length | `crates/sketch/src/tests.rs` (beside the pattern tests at 2565-2744), `crates/sketch/tests/analysis_levels.rs` |
-| Redundancy never names the group; held constraints restored on ungroup | `crates/sketch/src/redundancy_tests.rs`, `crates/engine/src/cmd/sketch_redundant_tests.rs` |
+| Redundancy never names the group; held constraints restored on ungroup | `crates/sketch/src/redundancy_tests.rs`, `crates/engine/tests/unit/cmd/sketch_redundant_tests.rs` |
 | Drag one member, the group moves rigidly; cursor fallback component | `crates/sketch/src/least_motion_tests.rs`, `crates/engine/src/cmd/sketch_drag_live_tests.rs` |
 | Commands, refusals, delete/prune, move as a unit, clipboard | `crates/engine/src/cmd/sketch_constraints_tests.rs`, `sketch_pattern_tests.rs` (as the model for the prune tests) |
 | Insert as group | the existing insert tests beside `sketch_import.rs` |
-| A 300-point group solves within the existing budget | `crates/engine/src/cmd/sketch_perf_tests.rs` |
+| A 300-point group solves within the existing budget | `crates/engine/tests/unit/cmd/sketch_perf_tests.rs` |
 | Hostile params (empty lists, unknown ids, an axis as a member, NaN origin) never panic | the existing `hostile_params_never_panic` coverage |
 | Seed: frame ties, rigid pair cluster | `crates/sketch/src/construct_tests.rs`, `decompose_tests.rs` |
 | Edit Group Contents: open, edit, close; curves joining and leaving; a free group; undo and redo; leaving the sketch and opening a design with a group open; refusals | `crates/sketch/src/tests.rs`, `crates/engine/src/cmd/sketch_constraints_tests.rs` |

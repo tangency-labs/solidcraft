@@ -3,18 +3,20 @@
 //! directly on the body's schema 4 record (the band's walls continue the walls below, which a
 //! boolean union can't join: their faces would coincide).
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec3};
-use solidcore_record::brep::{Brep, Curve, Frame, Surface};
 use solidcraft_geom::Ring;
 use solidcraft_kernel::affine::loop_crosses_itself;
-pub use solidcraft_kernel::lip_refusal::LipRefusal;
+pub use solidcraft_kernel::api::LipRefusal;
+use solidcraft_kernel::api::record::brep::{Curve, Frame, Surface};
 use solidcraft_math::prelude::*;
 
+use solidcraft_kernel::Body;
 use solidcraft_kernel::affine::{LoopPlacement, loop_placement};
-use solidcraft_kernel::assemble::{AFace, AUse, Assembly};
-use solidcraft_kernel::body::Body;
-use solidcraft_kernel::history::{Change, FaceOrigin, FaceProv};
-use solidcraft_kernel::offset::{Surf, surf_of};
+use solidcraft_kernel::api::record::brep::history::{Change, FaceOrigin, FaceProv};
+use solidcraft_kernel::api::topology::{TopoLoop, TopoShell};
+use solidcraft_kernel::assemble::{AFace, AUse, Assembly, AssemblyError};
+use solidcraft_kernel::offset::Surf;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 fn fail(m: &str) -> KernelError {
@@ -48,7 +50,7 @@ impl Piece {
             None => self.a + (self.b - self.a) * f,
             Some(Arc { centre, sweep }) => {
                 let x = self.a - centre;
-                let (s, c) = (f * sweep).sin_cos();
+                let (s, c) = (f * sweep).det_sin_cos();
                 centre + x * c + n.cross(x) * s
             }
         }
@@ -60,8 +62,9 @@ impl Piece {
     }
 }
 
-/// The planar face of `body` at `at`: its index and outward normal.
-fn face_at(body: &Body, rec: &Brep, at: Vec3) -> Result<(usize, Vec3)> {
+/// The planar face of `body` at `at`: its index and outward normal, from the body's surface of
+/// the face ([`crate::emboss::face_surf`]), not its record.
+fn face_at(body: &Body, at: Vec3) -> Result<(usize, Vec3)> {
     let size = body.size();
     let mesh = body.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 1e-3).max(1e-3)))?;
     let near = mesh
@@ -80,7 +83,7 @@ fn face_at(body: &Body, rec: &Brep, at: Vec3) -> Result<(usize, Vec3)> {
     if d > size * 1e-3 {
         return Err(fail("no face there"));
     }
-    match surf_of(rec, f) {
+    match crate::emboss::face_surf(body, f) {
         Some(Surf::Plane { n, .. }) => Ok((f, n)),
         _ => Err(fail("the face must be planar")),
     }
@@ -127,16 +130,26 @@ fn offset_loop(pieces: &[Piece], n: Vec3, w: f64, tol: f64) -> Result<Vec<Piece>
         .collect()
 }
 
-/// The pieces of a loop (seen from outside the body, whose normal is `n`), from its record edges:
-/// lines, and arcs with their circle.
-fn pieces(asm: &Assembly, lp: &[AUse], n: Vec3) -> Result<Vec<Piece>> {
-    lp.iter()
-        .map(|u| {
-            let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
-            let (s, t) = asm.ends(u).ok_or_else(|| fail("edge"))?;
-            let (a, b) = (asm.point(s).ok_or_else(|| fail("vertex"))?, asm.point(t).ok_or_else(|| fail("vertex"))?);
+/// A boundary edge of the face as a loop runs along it: its ends in the loop's order, and its
+/// curve with its NURBS form and interval.
+struct RimEdge {
+    a: Vec3,
+    b: Vec3,
+    forward: bool,
+    curve: Curve,
+    form: Option<Curve>,
+    interval: [f64; 2],
+}
+
+/// The pieces of a loop (seen from outside the body, whose normal is `n`), from its edges
+/// ([`asm_edges`], [`body_edges`]): lines, and arcs with their circle.
+fn pieces(edges: &[RimEdge], n: Vec3) -> Result<Vec<Piece>> {
+    edges
+        .iter()
+        .map(|e| {
+            let (a, b) = (e.a, e.b);
             // The arc's angles, on the circle itself (its NURBS form, if any, is parameterised otherwise).
-            let [t0, t1] = solidcraft_kernel::curves::curve_interval(&e.curve, e.nurbs.as_ref(), e.interval).ok_or_else(|| fail("edge"))?;
+            let [t0, t1] = solidcraft_kernel::curves::curve_interval(&e.curve, e.form.as_ref(), e.interval).ok_or_else(|| fail("edge"))?;
             match &e.curve {
                 Curve::Line { .. } => Ok(Piece { a, b, arc: None }),
                 Curve::Circle { frame, .. } => {
@@ -145,7 +158,7 @@ fn pieces(asm: &Assembly, lp: &[AUse], n: Vec3) -> Result<Vec<Piece>> {
                     if z.cross(n).len() > 1e-9 {
                         return Err(fail("an arc not in the face's plane"));
                     }
-                    let along = if u.forward { 1.0 } else { -1.0 };
+                    let along = if e.forward { 1.0 } else { -1.0 };
                     let sweep = (t1 - t0) * along * z.dot(n).signum();
                     Ok(Piece { a, b, arc: Some(Arc { centre: Vec3::from(frame.origin), sweep }) })
                 }
@@ -154,6 +167,35 @@ fn pieces(asm: &Assembly, lp: &[AUse], n: Vec3) -> Result<Vec<Piece>> {
                 Curve::Spline { .. } | Curve::RationalSpline { .. } => Err(LipRefusal::RimCurve("a spline").into()),
                 Curve::SurfaceIntersection { .. } => Err(LipRefusal::RimCurve("a curve where two surfaces meet").into()),
             }
+        })
+        .collect()
+}
+
+/// The edges of a loop of the assembly, from its record edges.
+fn asm_edges(asm: &Assembly, lp: &[AUse]) -> Result<Vec<RimEdge>> {
+    lp.iter()
+        .map(|u| {
+            let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
+            let (s, t) = asm.ends(u).ok_or_else(|| fail("edge"))?;
+            let (a, b) = (asm.point(s).ok_or_else(|| fail("vertex"))?, asm.point(t).ok_or_else(|| fail("vertex"))?);
+            Ok(RimEdge { a, b, forward: u.forward, curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval })
+        })
+        .collect()
+}
+
+/// The edges of a loop of `body`'s face, each edge with whether the loop runs along it: what
+/// [`asm_edges`] reads from the record, read from the body's edges and vertices
+/// ([`Body::edge_exact`], [`Body::vertex_point`]) instead.
+fn body_edges(body: &Body, lp: &[(u32, bool)]) -> Result<Vec<RimEdge>> {
+    let topology = body.topology();
+    lp.iter()
+        .map(|&(edge, forward)| {
+            let e = body.edge_exact(edge as usize).ok_or_else(|| fail("edge"))?;
+            let [v0, v1] = topology.edge_vertices(edge as usize).ok_or_else(|| fail("edge"))?;
+            let (s, t) = if forward { (v0, v1) } else { (v1, v0) };
+            let point = |v: u32| body.vertex_point(v as usize).ok_or_else(|| fail("vertex"));
+            let (a, b) = (point(s)?, point(t)?);
+            Ok(RimEdge { a, b, forward, curve: e.curve, form: e.form, interval: e.interval })
         })
         .collect()
 }
@@ -170,8 +212,76 @@ fn turn(pieces: &[Piece], n: Vec3) -> f64 {
 fn rim_loops(asm: &Assembly, fi: usize, n: Vec3) -> Result<(Vec<AUse>, Vec<AUse>)> {
     let f = asm.faces.get(fi).and_then(Option::as_ref).ok_or_else(|| fail("face"))?;
     let [a, b] = f.loops.as_slice() else { return Err(fail("the face must have an outer and one inner loop (a rim)")) };
-    let (ta, tb) = (turn(&pieces(asm, a, n)?, n), turn(&pieces(asm, b, n)?, n));
+    let (ta, tb) = (turn(&pieces(&asm_edges(asm, a)?, n)?, n), turn(&pieces(&asm_edges(asm, b)?, n)?, n));
     Ok(if ta >= tb { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) })
+}
+
+/// [`rim_loops`] for face `fi` of `body`, read from its topology rather than its record: the
+/// face's two loops, outer then inner, each edge with whether the loop runs along it, seen from
+/// outside (turned round where its shell uses the face against its surface's natural normal, as
+/// the assembly turns them).
+fn body_rim_loops(body: &Body, fi: usize, n: Vec3) -> Result<(Vec<(u32, bool)>, Vec<(u32, bool)>)> {
+    let topology = body.topology();
+    let loops = topology.face_loops(fi).ok_or_else(|| fail("face"))?;
+    let natural_out = topology
+        .shells()
+        .iter()
+        .find_map(|s| match s {
+            TopoShell::Faces { faces, .. } => faces.iter().find(|(f, _)| *f as usize == fi).map(|(_, forward)| *forward),
+            _ => None,
+        })
+        .ok_or_else(|| fail("face"))?;
+    let seen: Vec<Vec<(u32, bool)>> = loops
+        .into_iter()
+        .filter_map(|l| match l {
+            TopoLoop::Edges(mut edges) => {
+                if !natural_out {
+                    edges.reverse();
+                    for u in &mut edges {
+                        u.1 = !u.1;
+                    }
+                }
+                Some(edges)
+            }
+            TopoLoop::Vertex(_) => None,
+        })
+        .collect();
+    let [a, b] = seen.as_slice() else { return Err(fail("the face must have an outer and one inner loop (a rim)")) };
+    let (ta, tb) = (turn(&pieces(&body_edges(body, a)?, n)?, n), turn(&pieces(&body_edges(body, b)?, n)?, n));
+    Ok(if ta >= tb { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) })
+}
+
+/// The bodies [`Assembly::from_record`] refuses, refused in its words, read from `body`'s
+/// topology: a wire or vertex shell, wire edges inside a shell, a face two shells use or none
+/// does, and a vertex loop. [`rim_band`] reads the body without assembling it and refuses these
+/// still, so a groove's profile is refused where a lip on the same rim is.
+fn assembles(body: &Body) -> Result<()> {
+    let refused = |m: &str| KernelError::Failed(format!("rebuilding the B-rep: {m}"));
+    let topology = body.topology();
+    let mut used = vec![false; topology.face_count()];
+    let mut vertex_loop = false;
+    for shell in topology.shells() {
+        let TopoShell::Faces { faces, wires } = shell else { return Err(refused("a wire or vertex shell")) };
+        if !wires.is_empty() {
+            return Err(refused("wire edges inside a shell"));
+        }
+        for (f, _) in faces {
+            let loops = topology.face_loops(f as usize).ok_or_else(|| refused("face reference"))?;
+            vertex_loop |= loops.iter().any(|l| matches!(l, TopoLoop::Vertex(_)));
+            let slot = used.get_mut(f as usize).ok_or_else(|| refused("face reference"))?;
+            if *slot {
+                return Err(refused("a face used by two shells"));
+            }
+            *slot = true;
+        }
+    }
+    if used.contains(&false) {
+        return Err(refused("a face no shell uses"));
+    }
+    if vertex_loop {
+        return Err(refused("a vertex loop"));
+    }
+    Ok(())
 }
 
 fn profile(pieces: &[Piece], plane: &Plane) -> Result<Loop2> {
@@ -219,14 +329,13 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
     if !(width.is_finite() && width > 0.0 && free.is_finite() && free >= 0.0) {
         return Err(KernelError::Invalid("invalid rim band width".into()));
     }
-    // Solidcore's operation, on its own form of the body.
-    let rec = solidcraft_kernel::native::shared_brep_record(body)?;
-    let (fi, n) = face_at(body, &rec, at)?;
+    // Read from the body, not its record: a profile, nothing assembled.
+    let (fi, n) = face_at(body, at)?;
     guard("rim band", || {
-        let asm = Assembly::from_record(&rec)?;
-        let (outer, inner) = rim_loops(&asm, fi, n)?;
+        assembles(body)?;
+        let (outer, inner) = body_rim_loops(body, fi, n)?;
         let along = if outside { outer } else { inner };
-        let p = pieces(&asm, &along, n)?;
+        let p = pieces(&body_edges(body, &along)?, n)?;
         let tol = (body.size() * 1e-5).max(1e-7);
         let plane = Plane::from_normal(at, n).ok_or_else(|| fail("rim plane"))?;
         let into = profile(&offset_loop(&p, n, width, tol)?, &plane)?;
@@ -341,24 +450,24 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         return Err(KernelError::Invalid("the band's width and height must be positive".into()));
     }
     // Solidcore's operation, on its own form of the body.
-    let rec = solidcraft_kernel::native::shared_brep_record(body)?;
+    let rec = solidcraft_kernel::shared_brep_record(body)?;
     if rec.shells.len() != 1 {
         return Err(fail("a body in one piece"));
     }
     let size = body.size();
     let tol = (size * 1e-7).max(1e-9) * 100.0;
-    let (fi, n) = face_at(body, &rec, at)?;
+    let (fi, n) = face_at(body, at)?;
     guard("lip", || {
         let mut asm = Assembly::from_record(&rec)?;
         let (outer, inner) = rim_loops(&asm, fi, n)?;
         let (along, other) = if outside { (outer, inner) } else { (inner, outer) };
         let face = asm.faces.get_mut(fi).and_then(Option::take).ok_or_else(|| fail("face"))?;
-        let below = pieces(&asm, &along, n)?;
+        let below = pieces(&asm_edges(&asm, &along)?, n)?;
         let moved = offset_loop(&below, n, width, tol)?;
         // Where the band's far edge lies against the face's other loop, decided by the kernel from
         // the two loops' exact lines and arcs, loops within `tol` (from the body's size) meeting.
         let plane = Plane::from_normal(at, n).ok_or_else(|| fail("rim plane"))?;
-        let (far, other_loop) = (profile(&moved, &plane)?, profile(&pieces(&asm, &other, n)?, &plane)?);
+        let (far, other_loop) = (profile(&moved, &plane)?, profile(&pieces(&asm_edges(&asm, &other)?, n)?, &plane)?);
         // The kernel's offset meets only neighbouring pieces: moved past a neck narrower than
         // twice the band, the far edge crosses itself, and bounds no face.
         if loop_crosses_itself(&far, tol).ok_or_else(|| fail("whether the band's far edge crosses itself"))? {
@@ -376,10 +485,10 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         let k = moved.len();
         let up = n * height;
         // The band's other edge, on the face, and the band's top edges above both.
-        let cverts: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a)).collect::<Result<_>>()?;
+        let cverts: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a)).collect::<std::result::Result<_, AssemblyError>>()?;
         let averts: Vec<u32> = along.iter().map(|u| asm.ends(u).map(|e| e.0).ok_or_else(|| fail("edge"))).collect::<Result<_>>()?;
-        let atop: Vec<u32> = below.iter().map(|p| asm.vertex(p.a + up)).collect::<Result<_>>()?;
-        let ctop: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a + up)).collect::<Result<_>>()?;
+        let atop: Vec<u32> = below.iter().map(|p| asm.vertex(p.a + up)).collect::<std::result::Result<_, AssemblyError>>()?;
+        let ctop: Vec<u32> = moved.iter().map(|p| asm.vertex(p.a + up)).collect::<std::result::Result<_, AssemblyError>>()?;
         let lift = |p: &Piece| p.moved(up);
         let (mut cedges, mut aup, mut cup, mut atops, mut ctops) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         // The NURBS forms of the walls on arcs of the face's loop that have their own: the wall on
@@ -454,22 +563,21 @@ pub fn raise_band(body: &Body, at: Vec3, width: f64, height: f64, outside: bool)
         // rises from (the band's inner wall along the edge it runs beside), and the band's top
         // an offset of the face.
         let loop_edges: Vec<Option<usize>> = along.iter().map(|u| asm.edges.get(u.edge as usize).and_then(|e| e.source)).collect();
-        let mut history: Vec<FaceProv> = solidcraft_kernel::record::kept_except(rec.faces.len(), fi).collect();
-        history.push(solidcraft_kernel::record::from_face(0, fi, Change::Modified));
+        let mut history: Vec<FaceProv> = solidcraft_kernel::api::history::kept_except(rec.faces.len(), fi).collect();
+        history.push(solidcraft_kernel::api::history::from_face(0, fi, Change::Modified));
         for _ in 0..2 {
             for e in &loop_edges {
                 let e = e.ok_or_else(|| fail("a loop edge the body doesn't have"))?;
-                history.push(solidcraft_kernel::record::generated(vec![FaceOrigin::Edge { operand: 0, edge: e }]));
+                history.push(solidcraft_kernel::api::history::generated(vec![FaceOrigin::Edge { operand: 0, edge: e }]));
             }
         }
-        history.push(solidcraft_kernel::record::generated(vec![FaceOrigin::Offset { operand: 0, face: fi }]));
+        history.push(solidcraft_kernel::api::history::generated(vec![FaceOrigin::Offset { operand: 0, face: fi }]));
         asm.face(rest);
         for w in walls {
             asm.face(w);
         }
         asm.face(top);
-        let finished = asm.finish()?;
-        let b = solidcraft_kernel::assemble::body_with_history(finished, &asm, body, history)?;
+        let b = solidcraft_kernel::assemble::body_with_history(&asm, body, history)?;
         let problems = b.validity();
         if !problems.is_empty() {
             return Err(fail(&problems.join("; ")));

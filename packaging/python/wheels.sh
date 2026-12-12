@@ -10,7 +10,7 @@
 #   solidcraft-cli-<version>-linux-<arch>.tar.gz
 #   solidcraft-cli-<version>-freebsd-x86_64.tar.gz
 #   solidcraft-cli-<version>-windows-<arch>.zip
-# macOS needs none: solidcraft-cli-<version>-macos-universal.zip is already the notarized CLI alone.
+# macOS needs none: solidcraft-cli-<version>-macos-<arch>.zip is already the notarized CLI alone.
 # OUT gets the archives and one py3-none-any wheel, which carries no binary. The bindings are
 # generated from the Linux x86_64 CLI, which runs here; every binary of one release has the same
 # commands.

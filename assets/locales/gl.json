@@ -1331,6 +1331,7 @@
   "config.column_filter_empty": "Non hai columnas que coincidan",
   "config.rule_parameter_columns": "Só se listan os parámetros que teñen unha columna na táboa. Engade unha con Engadir columna (+) para usala aquí.",
   "config.rule_suppression_columns": "Só se listan as operacións que teñen unha columna Suprimir na táboa. Engade unha con Engadir columna (+) para controlalas desde aquí.",
+  "config.update": "Actualizar",
   "contact.components_count": "{count} compoñentes",
   "contact.enabled_label": "activado",
   "coupling.gear_1": "Engrenaxe 1",

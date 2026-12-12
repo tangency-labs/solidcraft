@@ -6,7 +6,7 @@
 
 use solidcore::math::det;
 use solidcore_ssi::patches::piece::{norm, sub, V3};
-use solidcore_ssi::patches::{intersect_bodies, shapes, Intersection, Options, Patch};
+use solidcore_ssi::patches::{intersect_bodies, shapes, CurveKind, Intersection, Options, Patch};
 
 const S: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
@@ -135,6 +135,7 @@ fn a_plane_through_an_exact_sphere_crosses_it_in_one_circle_every_point_on_both(
     assert_eq!(result.curves.len(), 1);
     let curve = &result.curves[0];
     assert!(curve.closed);
+    assert_eq!(curve.kind, CurveKind::Crossing);
     for q in &curve.points {
         assert!((norm(q.p) - 1.0).abs() < 1e-10);
         assert!((q.p[2] - z).abs() < 1e-10);
@@ -165,6 +166,7 @@ fn two_exact_spheres_meet_in_the_circle_x_one_half_across_both_seams_and_every_s
     assert_eq!(result.curves.len(), 1);
     let curve = &result.curves[0];
     assert!(curve.closed);
+    assert_eq!(curve.kind, CurveKind::Crossing);
     for q in &curve.points {
         assert!((q.p[0] - 0.5).abs() < 1e-10);
         assert!((det::hypot(q.p[1], q.p[2]) - 0.75_f64.sqrt()).abs() < 1e-10);
@@ -283,6 +285,7 @@ fn patches_on_one_plane_meet_in_the_boundary_of_the_region_they_share() {
     assert_eq!(result.curves.len(), 1);
     let curve = &result.curves[0];
     assert!(curve.closed);
+    assert_eq!(curve.kind, CurveKind::RegionBoundary);
     // Every point on the boundary of [1, 2]^2, and every corner of it reached.
     for q in &curve.points {
         assert!(
@@ -319,6 +322,7 @@ fn parallel_planes_1e_7_apart_are_proved_apart_not_refused() {
 fn one_loop_about_z(result: &Intersection, z: f64, radius: f64, within: f64) {
     assert_eq!(result.curves.len(), 1);
     assert!(result.curves[0].closed);
+    assert_eq!(result.curves[0].kind, CurveKind::Crossing);
     assert!(result.points.is_empty());
     for q in &result.curves[0].points {
         assert!(

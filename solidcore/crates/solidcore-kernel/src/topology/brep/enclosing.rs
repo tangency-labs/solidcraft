@@ -27,6 +27,17 @@ const OP: &str = "topology::brep::enclosing::put_enclosing_shells_first";
 /// refused instead of ray casting without end.
 pub const MAX_CONTAINMENT_TESTS: usize = 1 << 16;
 
+std::thread_local! {
+    static CONTAINMENT_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of `SmShell::IsInnerShellOf` containment tests run by [`put_enclosing_shells_first`] on
+/// the current thread.
+#[must_use]
+pub fn containment_tests() -> usize {
+    CONTAINMENT_TESTS.with(std::cell::Cell::get)
+}
+
 /// Puts each bounded region's enclosing shell first in its list.
 ///
 /// # Errors
@@ -79,6 +90,7 @@ fn put_enclosing_shells_first_with_bbox(
                     continue;
                 }
                 tests += 1;
+                CONTAINMENT_TESTS.with(|c| c.set(c.get().saturating_add(1)));
                 if tests > MAX_CONTAINMENT_TESTS {
                     return Err(SolidError::invalid_input(
                         OP,

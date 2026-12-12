@@ -181,6 +181,14 @@ If the file is missing or is not a theme file, the last theme that loaded stays 
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="AllowCrashReports">Allow crash reports</string>
+      <string id="AllowCrashReports_Explain">When SolidCraft crashes or hits an internal error, it writes a crash report in its crashes folder on this computer. A report often holds the design and the commands that led to the error. Reports are never sent anywhere unless a person sends one with Report a problem.
+
+Enabled or Not configured: SolidCraft writes crash reports.
+
+Disabled: SolidCraft writes no crash report, so it keeps no copy of a design for one. Reports written before stay in the folder until they are deleted.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="SettingsProfile">Settings profile</string>
       <string id="SettingsProfile_Explain">A settings profile file (.json) that gives each new person your preferred settings, such as the toolbar buttons and the Donate and Discord buttons. Export it in SolidCraft with the settings.profile.export command.
 
@@ -362,6 +370,16 @@ In the export dialog the setting shows as set by the organization. The person's 
       <string id="Theme_solarized-light">Solarized Light</string>
       <string id="Theme_solidcraft-95">SolidCraft 95</string>
       <string id="Theme_tokyo-night">Tokyo Night</string>
+      <string id="LogFolder">Log folder</string>
+      <string id="LogFolder_Explain">The folder SolidCraft writes its log in: solidcraft.log, and the run before's solidcraft.previous.log. The log has every command and how it went and every message shown, and a problem report attaches its end.
+
+Enabled: enter the full path of a folder on this computer, for example C:\ProgramData\ACME\SolidCraft logs. The path may use environment variables, filled in for the person running SolidCraft: %LOCALAPPDATA%\ACME\SolidCraft logs, or C:\ProgramData\ACME\SolidCraft logs\%USERNAME%. SolidCraft makes the folder if it is missing; logs already in its data folder stay there until deleted. Choose a local folder: SolidCraft writes each line as it happens, so a slow network share slows it down. Everyone who uses SolidCraft needs to be able to write there. Two people running SolidCraft at once with the same folder share the one log; use %USERNAME% in the path, or a variable such as %LOCALAPPDATA%, to give each person their own folder.
+
+If the folder can't be made or written, SolidCraft keeps its log in its data folder and the log says why. A path that is not a full path, has more than one line, or uses a variable that is not set (or a % that doesn't start or end a variable) is ignored.
+
+Disabled or Not configured: the log stays in the logs folder of SolidCraft's data folder.
+
+The change applies the next time SolidCraft starts.</string>
     </stringTable>
     <presentationTable>
       <presentation id="CheckForUpdates" />
@@ -405,6 +423,7 @@ In the export dialog the setting shows as set by the organization. The person's 
           <label>Theme file path:</label>
         </textBox>
       </presentation>
+      <presentation id="AllowCrashReports" />
       <presentation id="SettingsProfile">
         <textBox refId="SettingsProfile">
           <label>Settings profile path:</label>
@@ -444,6 +463,11 @@ In the export dialog the setting shows as set by the organization. The person's 
       <presentation id="DxfTolerance">
         <textBox refId="DxfTolerance">
           <label>Tolerance in mm (0.001 to 1):</label>
+        </textBox>
+      </presentation>
+      <presentation id="LogFolder">
+        <textBox refId="LogFolder">
+          <label>Log folder path:</label>
         </textBox>
       </presentation>
     </presentationTable>

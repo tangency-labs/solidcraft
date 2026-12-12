@@ -300,6 +300,9 @@ inherits `RUST_TEST_THREADS` and `ACTION_MATRIX_JOBS` of `max(1, cpus / jobs)` �
 parallelism shared between the binaries in flight — unless you set either one explicitly;
 explicit caller overrides always win. Cargo's build-job setting remains an independent caller
 override; this limit does not change test filters, timeouts or baselines.
+The tests in nextest's `gpu-path` group (`.config/nextest.toml`: the GPU path tracer's) run one
+at a time in a batch of their own, as under nextest, unless you choose tests or threads yourself
+(test arguments after `--`, or `RUST_TEST_THREADS`).
 Tests run beside each other on a busy machine, so a test must not depend on wall-clock timing.
 
 **Ready pull requests test what they touch.** CI maps changed files to workspace packages and
@@ -327,6 +330,22 @@ Check that validation after merging. They are listed in
 - `solidcraft-kernel`: `tests::boolean_identity_on_tangent_primitives`, `tspline::tests::hostile_tsplines_never_panic`, and the `boolean_props` property tests
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
+- the tests that take over a minute on a CI runner (#25666):
+  - `solidcraft-engine`: `cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge`,
+    `thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build`,
+    `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,
+    `cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused`,
+    `cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why`,
+    `cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes`
+  - `solidcraft-ui-egui`: `icon_audit::requested_menu_icons_have_artwork_and_match_manifest`,
+    `file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws`,
+    `prefs::tests::smed_is_a_driver_choice_where_it_runs`
+  - `solidcraft-doc`: `eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole`
+  - `solidcraft-kernel`: `sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union`,
+    `tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole`
+  - `solidcraft-smlib`: `core::blend_tests::a_curvature_round_takes_each_wedges_equal_area_in_one_call`,
+    `ssi_corpus::solidcore_global_intersect_at_1e_6`
+  - `solidcraft-feature-shaft-spline`: `tests::hostile::hostile_numbers_through_every_public_function_never_panic_or_hang`
 
 **The action matrix** tries every ordinary action on every face, edge, vertex and body of a
 corpus of designs against a checked-in ratchet ([docs/action-matrix.md](docs/action-matrix.md)).
@@ -381,6 +400,24 @@ files into `crates/doc/src/format/v<N>/` and fixes that number for good (see
 [docs/releasing.md](docs/releasing.md)). Never add a file to a `v<N>/` folder afterwards. Drawings
 follow the same rules with their own numbers, from 1, in `crates/doc/src/drawing/format/` (see its
 `pending/README.md`), and the same script folds them.
+
+## Changing a kernel result
+
+A saved design keeps each feature's result, tagged with the number of every kernel family the
+feature used (make, boolean, blend, offset, split, exchange). If your kernel change makes a
+family's operations give another result for the same input, raise that family's number. **Add one
+file, and edit nothing shared:**
+
+1. Create `crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`.
+2. Write one line in it: `<family>: <why>`, for example
+   `boolean: a cut whose flat end grazes a cylindrical face keeps the face whole (#27975)`.
+3. Don't touch `BASE` or `RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`.
+
+The build gives each family its base number plus its pending files, so two pull requests that
+change one family merge without a conflict and each raises the number. The rig tells you when a
+case gives another result with the same number, and which family to raise.
+`crates/kernel/src/result_versions/pending/README.md` has the details. **At release time**
+`scripts/fold-format-pending.sh` also folds these files into the base table.
 
 ## Lists many changes add to
 
@@ -441,13 +478,19 @@ and a fresh CI run:
 2. Branch from `main` and keep the PR to one topic.
 3. Run `cargo xtask ci` before pushing: it runs what your change needs, including the i18n and
    kernel-case coverage checks when your change touches their paths, and prints what it skipped
-   and why (`--all` runs everything). The pull
+   and why (`--all` runs everything). A change that can make geometry slower or worse (the
+   kernel, `solidcore/`, evaluation, feature commands) also runs `cargo xtask perf --area <area>`
+   (or `--ladder`): the kernel rig's cases on your build and on main's, side by side. Run it before
+   you push a kernel speed change: CI does not time pull requests, it compares main nightly and
+   opens an issue for a case made more than 2× and 0.25 s slower, or with a worse output
+   ([tests/kernel-cases/README.md](tests/kernel-cases/README.md), "The speed and quality gate"); a
+   slowdown worth its price is a maintainer's decision, with the `slowdown-accepted` label. The pull
    request runs the tests of the packages your change affects; the wasm build, the doc tests and
    the heavy tests run in the merge queue, so a green pull request run does not show that they pass.
    Heavy CI runs after review: a pull request gets the formatting and repository checks and a
    quick compile (`cargo check`) when you push. Once a maintainer has reviewed it they add the
    `approved-for-ci` label when the PR is ready to merge, which runs the full CI (build, tests,
-   goldens, Clippy); every push after that runs the full set again. Contributors don't queue or
+   kernel rig, Clippy); every push after that runs the full set again. Contributors don't queue or
    merge their own pull requests. A maintainer or steward adds `ready to merge` (and `approved-for-ci`
    for a pull request from a fork), and the merge shepherd then enqueues it once it is green and
    passes the review gates: CodeRabbit's threads are resolved, and a change to CI or workflow files
@@ -539,7 +582,7 @@ comments only when they're about crashes, wrong results, data loss or security.
 
 Two quick checks run on every pull request (`.github/workflows/pr-checks.yml`, not required): it
 fails when a lower-numbered open PR by someone else already closes the same issue (the label
-`not-a-duplicate` skips it), or when the description lacks the `Changes a default: no` / `Changes a default: yes — <what>, old behaviour kept behind preference <name>` line (docs-only and bot PRs are exempt). A default here is a UX default only: a control, setting, preference or tool behaviour a user sees by default; a changed kernel or geometry result is `Changes a default: no`. Fixing janky or unintended behaviour is a bug fix, so `no` (a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. `yes` is only for a deliberate change to established, intentional behaviour users rely on (sketch endpoints now merge instead of getting a coincident constraint).
+`not-a-duplicate` skips it), or when the description lacks the `Changes a default: no` / `Changes a default: yes — <what>, old behaviour kept behind preference <name>` line (docs-only and bot PRs are exempt). A default here is a UX default only: a control, setting, preference or tool behaviour a user sees by default; a changed kernel or geometry result is `Changes a default: no`. Fixing janky or unintended behaviour is a bug fix, so `no` (a drag that cancelled now floats). Don't add a setting to keep old behaviour nobody would choose. `yes` is only for a deliberate change to established, intentional behaviour users rely on (sketch endpoints now merge instead of getting a coincident constraint). A new button, command or tool is not a default change either, unless it replaces, moves or rearranges UI people already use. A change the owner approved with no preference to keep the old behaviour behind says `Changes a default: yes — <what>, approved by the owner` and carries the `owner-approved` label.
 
 ## Labels and triage
 

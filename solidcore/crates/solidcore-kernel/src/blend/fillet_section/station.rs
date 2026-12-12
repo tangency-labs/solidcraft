@@ -30,6 +30,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{NurbCell, SurfParamType};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+pub use crate::nurbs::curve_enclosure::{ders_basis_flat, knot, span, Mat};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::nurbs::nurbs_crv::MAX_DERIV;
@@ -46,56 +47,6 @@ pub(crate) fn smax(a: f64, b: f64) -> f64 {
     } else {
         b
     }
-}
-
-/// A row-major matrix read and written by signed indices, as the fork's nested vectors
-/// are; an index outside it reads 0 and is not written (the fork's indices stay inside).
-#[derive(Clone, Debug)]
-pub(crate) struct Mat<T> {
-    cols: usize,
-    data: Vec<T>,
-}
-
-impl<T: GnScalar> Mat<T> {
-    pub(crate) fn zeros(rows: usize, cols: usize) -> Self {
-        Self {
-            cols,
-            data: vec![T::of(0.0); rows * cols],
-        }
-    }
-
-    fn index(&self, i: isize, j: isize) -> Option<usize> {
-        let i = usize::try_from(i).ok()?;
-        let j = usize::try_from(j).ok()?;
-        if j >= self.cols {
-            return None;
-        }
-        Some(i * self.cols + j)
-    }
-
-    pub(crate) fn at(&self, i: isize, j: isize) -> T {
-        self.index(i, j)
-            .and_then(|x| self.data.get(x))
-            .copied()
-            .unwrap_or_else(|| T::of(0.0))
-    }
-
-    pub(crate) fn set(&mut self, i: isize, j: isize, v: T) {
-        if let Some(x) = self.index(i, j).and_then(|x| self.data.get_mut(x)) {
-            *x = v;
-        }
-    }
-}
-
-/// `crU[i]` of a knot vector by a signed index (NaN outside it: never, for the fork's
-/// indices, and a NaN shows in the result if it did).
-#[inline]
-pub fn knot(u: &[f64], i: isize) -> f64 {
-    usize::try_from(i)
-        .ok()
-        .and_then(|i| u.get(i))
-        .copied()
-        .unwrap_or(f64::NAN)
 }
 
 /// `sm_Partials`: a face's partial derivatives at a point, `P[a][b] = d^(a+b) S / du^a dv^b`
@@ -394,20 +345,6 @@ impl Nurbs {
     }
 }
 
-/// `sm_Span`: the span k (`U[k] <= u < U[k+1]`, `p <= k < n`) of a parameter, the end spans
-/// continued past the knots' range.
-#[must_use]
-pub fn span(u: &[f64], p: usize, n: usize, x: f64) -> usize {
-    let mut k = p;
-    while k + 1 < n && x >= knot(u, k as isize + 1) {
-        k += 1;
-    }
-    while k > p && knot(u, k as isize) >= knot(u, k as isize + 1) {
-        k -= 1;
-    }
-    k
-}
-
 /// `sm_SidedSpan` (3bc54a4): [`span`], except at a knot line (within `1e-9 (1 + |x|)` of
 /// it), where `side` -1 takes the piece before it and +1 the piece after it; 0 the span
 /// [`span`] finds.
@@ -577,97 +514,6 @@ pub(crate) fn ders_basis_into<T: GnScalar>(
     let mut right = [zero; MAX_STACK_DIM];
     let mut a = [zero; 2 * MAX_STACK_DIM];
     ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
-}
-
-/// Flat matrix version of [`ders_basis`], returning `ders.at(r, j)` for `0 <= r <= d`,
-/// `0 <= j <= p` without allocating a `Vec<Vec<T>>`.
-#[must_use]
-pub(crate) fn ders_basis_flat<T: GnScalar>(
-    u: &[f64],
-    k: usize,
-    p: usize,
-    x: T,
-    d: usize,
-) -> Mat<T> {
-    let (k, p) = (k as isize, p as isize);
-    let pu = p as usize;
-    let mut ndu = Mat::zeros(pu + 1, pu + 1);
-    let mut left = vec![T::of(0.0); pu + 1];
-    let mut right = vec![T::of(0.0); pu + 1];
-    let at = |v: &[T], i: isize| {
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| v.get(i))
-            .copied()
-            .unwrap_or_else(|| T::of(0.0))
-    };
-    let put = |v: &mut [T], i: isize, x: T| {
-        if let Some(y) = usize::try_from(i).ok().and_then(|i| v.get_mut(i)) {
-            *y = x;
-        }
-    };
-    ndu.set(0, 0, T::of(1.0));
-    for j in 1..=p {
-        put(&mut left, j, x - T::of(knot(u, k + 1 - j)));
-        put(&mut right, j, T::of(knot(u, k + j)) - x);
-        let mut saved = T::of(0.0);
-        for r in 0..j {
-            // the knots are exact: their difference is rounded in T (outward for an
-            // interval), never as a double first (#2559)
-            ndu.set(
-                j,
-                r,
-                T::of(knot(u, k + r + 1)) - T::of(knot(u, k + 1 - j + r)),
-            );
-            let temp = ndu.at(r, j - 1) / ndu.at(j, r);
-            ndu.set(r, j, saved + at(&right, r + 1) * temp);
-            saved = at(&left, j - r) * temp;
-        }
-        ndu.set(j, j, saved);
-    }
-    let mut ders = Mat::zeros(d + 1, pu + 1);
-    for j in 0..=p {
-        ders.set(0, j, ndu.at(j, p));
-    }
-    let mut a = Mat::zeros(2, pu + 1);
-    let du = if (d as isize) < p { d as isize } else { p };
-    for r in 0..=p {
-        let (mut s1, mut s2) = (0_isize, 1_isize);
-        a.set(0, 0, T::of(1.0));
-        for kk in 1..=du {
-            let mut dd = T::of(0.0);
-            let rk = r - kk;
-            let pk = p - kk;
-            if r >= kk {
-                a.set(s2, 0, a.at(s1, 0) / ndu.at(pk + 1, rk));
-                dd = a.at(s2, 0) * ndu.at(rk, pk);
-            }
-            let j1 = if rk >= -1 { 1 } else { -rk };
-            let j2 = if r - 1 <= pk { kk - 1 } else { p - r };
-            for j in j1..=j2 {
-                a.set(
-                    s2,
-                    j,
-                    (a.at(s1, j) - a.at(s1, j - 1)) / ndu.at(pk + 1, rk + j),
-                );
-                dd = dd + a.at(s2, j) * ndu.at(rk + j, pk);
-            }
-            if r <= pk {
-                a.set(s2, kk, (T::of(0.0) - a.at(s1, kk - 1)) / ndu.at(pk + 1, r));
-                dd = dd + a.at(s2, kk) * ndu.at(r, pk);
-            }
-            ders.set(kk, r, dd);
-            core::mem::swap(&mut s1, &mut s2);
-        }
-    }
-    let mut f = p as f64;
-    for kk in 1..=du {
-        for j in 0..=p {
-            ders.set(kk, j, ders.at(kk, j) * T::of(f));
-        }
-        f *= (p - kk) as f64;
-    }
-    ders
 }
 
 /// `sm_DersBasis`: the non-zero basis functions `N_{k-p..k}` and their derivatives up to

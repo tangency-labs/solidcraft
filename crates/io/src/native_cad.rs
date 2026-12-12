@@ -70,7 +70,7 @@ const STEP_HEADER_ENDS: usize = 64;
 
 /// A STEP file's FILE_NAME originating system and preprocessor version and its FILE_DESCRIPTION,
 /// read by SolidCraft's own STEP parser from the file's HEADER section alone, so they are exactly
-/// what a read of the whole file with SolidCraft's reader gives. cadmpeg's STEP decoder (0.6.12)
+/// what a read of the whole file with SolidCraft's reader gives. cadmpeg's STEP decoder (0.7.0)
 /// checks the header and keeps none of it. The header ends at an `ENDSEC`; one inside a string or
 /// comment is not it, so each is tried in turn until the header parses. Empty when the start of
 /// the file holds no header that parses.
@@ -562,6 +562,15 @@ pub fn native_cad_sketches(bytes: &[u8], file: &str) -> Result<NativeDesign, Str
     })
 }
 
+/// The sketches of a FreeCAD file that holds no solid or surface, only sketches or other edges
+/// (#26882), as [`native_cad_sketches`] makes them, for a file whose solids import finds nothing
+/// to build: `None` when the file holds a face, or when its design cannot be read (the import's
+/// own error then stands); else the sketches, or why none can be read.
+pub fn native_cad_shapeless_sketches(bytes: &[u8], file: &str) -> Option<Result<NativeDesign, String>> {
+    let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+    solidcraft_kernel::guard("cadmpeg sketches", || Ok(convert::shapeless_sketches(&name, bytes))).ok().flatten()
+}
+
 mod design;
 pub use design::NativeDesign;
 
@@ -686,7 +695,7 @@ mod convert {
 
     /// The design history of a FreeCAD file (`name`), as `crates/cadmpeg` reads it, whether or not
     /// the file's bodies read.
-    fn history(name: &str, bytes: &[u8]) -> Result<solidcraft_cadmpeg::DesignHistory, String> {
+    pub(super) fn history(name: &str, bytes: &[u8]) -> Result<solidcraft_cadmpeg::DesignHistory, String> {
         let format = solidcraft_cadmpeg::detect(bytes).unwrap_or(solidcraft_cadmpeg::Format::FreeCad);
         let options = solidcraft_cadmpeg::ImportOptions { bodies: false, history: true, ..super::cadmpeg_options(name) };
         let imported = solidcraft_cadmpeg::import(bytes, format, &options).map_err(|e| e.to_string())?;
@@ -701,6 +710,13 @@ mod convert {
     /// The sketches of a FreeCAD file (`name`) alone.
     pub(super) fn sketches(name: &str, bytes: &[u8]) -> Result<super::NativeDesign, String> {
         super::design::sketches(&history(name, bytes)?)
+    }
+
+    /// The sketches of a FreeCAD file (`name`) that holds no face; `None` when it holds one, or
+    /// when its design cannot be read.
+    pub(super) fn shapeless_sketches(name: &str, bytes: &[u8]) -> Option<Result<super::NativeDesign, String>> {
+        let arenas = history(name, bytes).ok()?;
+        (arenas.faces == 0).then(|| super::design::sketches(&arenas))
     }
 }
 

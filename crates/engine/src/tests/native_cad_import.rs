@@ -12,6 +12,46 @@ const BLOCK_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/b
 const BLOCK_3DM: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/block.3dm");
 const BRACKET_FCSTD: &[u8] = solidcraft_io::BRACKET_FCSTD;
 const SHELLED_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/shelled.FCStd");
+const SKETCH_ONLY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/sketch_only.FCStd");
+const EMPTY_BODY_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/empty_body.FCStd");
+const FAR_LINE_FCSTD: &[u8] = include_bytes!("../../../io/src/native_cad/fixtures/far_line_block.FCStd");
+
+/// A placed FreeCAD box whose lines are held 705 m from their edges used to import and measure
+/// correctly but write a record its reader refused. Exercise the real import → linked design →
+/// save → fresh uncached reopen path, not just the still-live bodies from the saving session.
+#[test]
+fn a_freecad_box_on_far_held_lines_survives_a_linked_design_round_trip() {
+    let (dir, path) = file("far-held-lines", "far_line_block.FCStd", FAR_LINE_FCSTD);
+    let source = dir.join("source.sc");
+    let host = dir.join("host.sc");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": path, "reader": "cadmpeg"}));
+    assert!((volume(&mut part) - 6000.0).abs() < 1e-6);
+    run(&mut part, "file.save_as", json!({"path": source, "cache": false}));
+    drop(part);
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut assembly = Session::default();
+    run(&mut assembly, "component.insert_design", json!({"path": source, "structure": true}));
+    let names = body_names(&assembly);
+    assert_eq!(names.len(), 1);
+    // Keep the records but no evaluated-body cache: a reopen must actually read the record
+    // that Insert Design made from the placed body, rather than reuse its live geometry.
+    run(&mut assembly, "file.save_as", json!({"path": host, "linked_bodies": true, "cache": false}));
+    drop(assembly);
+    solidcraft_kernel::forget_recent_step_imports();
+    let mut reopened = Session::default();
+    let reply = run(&mut reopened, "doc.open", json!({"path": host}));
+    assert_eq!(body_names(&reopened), names, "the placed box must not disappear: {reply}");
+    assert!((volume(&mut reopened) - 6000.0).abs() < 1e-6);
+    assert!(
+        reopened.model.results.iter().all(|r| r
+            .import_report
+            .as_ref()
+            .is_none_or(|report| { report.issues.iter().all(|i| !solidcraft_doc::import_defects::lost_kind(i.kind)) })),
+        "{reply}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
 
 /// `bytes` saved as `name` in a fresh temp directory.
 fn file(tag: &str, name: &str, bytes: &[u8]) -> (std::path::PathBuf, String) {
@@ -75,6 +115,20 @@ fn freecad_and_rhino_files_come_in_as_a_component_named_after_the_file() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A FreeCAD file whose history is rebuilt replies with the name of the feature its `feature`
+/// gives, as every insert does; the component's name is `component_name`.
+#[test]
+fn a_rebuilt_freecad_history_replies_with_its_first_features_name() {
+    let (dir, path) = file("fcname", "block.FCStd", BLOCK_FCSTD);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["history"], "features", "{r}");
+    let feature = r["feature"].as_u64().unwrap();
+    assert_eq!(r["name"].as_str(), s.doc.feature(feature).map(|f| f.name.as_str()), "{r}");
+    assert_eq!(r["component_name"], "block", "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A broken file is refused with a message naming it, and the design is left as it was.
@@ -212,6 +266,49 @@ fn an_unrebuilt_freecad_history_brings_its_sketches_beside_the_solids() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A FreeCAD file with a sketch and no solid (#26882) comes in as its sketch alone, through
+/// `file.insert_step` and `doc.open` and with either reader: a component named after the file
+/// holds the editable sketch (its 30 x 20 mm rectangle and 4 mm circle), with no bodies and a
+/// warning that the file has no solids. `history: solids` refuses it, saying it holds only
+/// sketches, and a file with no sketch either is refused, saying so; neither leaves anything behind.
+#[test]
+fn a_freecad_file_with_only_a_sketch_brings_the_sketch_alone() {
+    let (dir, path) = file("sketchonly", "sketch_only.FCStd", SKETCH_ONLY_FCSTD);
+    for reader in ["solidcraft", "cadmpeg"] {
+        for cmd in ["file.insert_step", "doc.open"] {
+            let mut s = Session::default();
+            let r = run(&mut s, cmd, json!({"path": path, "reader": reader}));
+            let at = format!("{cmd} reader={reader}: {r}");
+            assert_eq!((r["history"].as_str(), r["component_name"].as_str()), (Some("sketches"), Some("sketch_only")), "{at}");
+            assert!(r["bodies"].as_array().is_some_and(Vec::is_empty), "{at}");
+            assert!(r["warnings"][0].as_str().is_some_and(|w| w.contains("no solids")), "{at}");
+            let component = r["component"].as_u64().unwrap();
+            let [f] = s.doc.features.as_slice() else { panic!("one feature, no Import feature: {at}") };
+            let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &f.kind else { panic!("{}: {at}", f.kind.type_name()) };
+            assert_eq!((f.name.as_str(), f.component), ("Outline", component), "{at}");
+            let circles = sketch.curves.iter().filter(|c| matches!(c.kind, solidcraft_doc::sketch::CurveKind::Circle { .. })).count();
+            assert_eq!((sketch.curves.len(), circles), (5, 1), "{at}");
+            assert!(sketch.constraints.iter().any(|c| c.kind.value().is_some_and(|v| (v - 30.0).abs() < 1e-9)), "{at}");
+            assert!(s.model.state().bodies.is_empty(), "{at}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{at}");
+            assert_eq!(r["features_added"], json!([f.id]), "{at}");
+        }
+    }
+    let mut s = Session::default();
+    let e = s.execute("file.insert_step", &json!({"path": path, "history": "solids"})).expect_err("history: solids");
+    assert!(e.to_string().contains("FreeCAD file has no solids, only sketches"), "{e}");
+    assert!(s.doc.features.is_empty() && s.doc.components.len() == Session::default().doc.components.len(), "nothing is left behind");
+    let (empty_dir, empty) = file("emptybody", "empty_body.FCStd", EMPTY_BODY_FCSTD);
+    for cmd in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        let e = s.execute(cmd, &json!({"path": empty})).expect_err(cmd);
+        assert!(e.to_string().contains("FreeCAD file has no solid and no sketch that can be read"), "{cmd}: {e}");
+        assert!(s.doc.features.is_empty(), "{cmd}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&empty_dir);
+}
+
 /// A rebuilt history that cannot be inserted (here the design is at its feature limit) falls
 /// back to the file's solids with a warning, and leaves the design as it was: no features,
 /// parameters or component of the attempt stay behind.
@@ -227,6 +324,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         requested_body_names: Vec::new(),
         param_names: Vec::new(),
         component: 0,
+        started_component: 0,
         edge_refs: Vec::new(),
         edge_names: Vec::new(),
         face_names: Vec::new(),
@@ -236,11 +334,15 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         kernel_piece_order: false,
         least_face_piece_order: false,
         section_face_order: false,
+        plate_face_history: false,
         pattern_names_in_order: false,
-        inserted: false,
+        made_component: None,
         link_faces: Vec::new(),
         link_threads: Vec::new(),
         touching: solidcraft_doc::Touching::Separate,
+        keep_removed: false,
+        kept_names: Vec::new(),
+        requested_kept_names: Vec::new(),
         profile_frame: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
@@ -304,7 +406,7 @@ fn the_reader_option_chooses_the_step_route_or_the_records() {
 /// (186) in an IGES file, as SolidCraft's IGES export writes them: two solids, 12000 mm³
 /// together, spanning 0..110 × 0..20 × 0..30.
 fn two_boxes_iges() -> Vec<u8> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let a = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let b = crate::kernel::box_solid(Vec3::new(100.0, 0.0, 0.0), Vec3::new(110.0, 20.0, 30.0)).unwrap();
     let bodies = [
@@ -450,56 +552,30 @@ fn exact_boxes() -> Vec<[i64; 6]> {
     want
 }
 
-/// `file.export` writes a `.3dm` file (any case) from the design: every box where the design shows
-/// it, as an exact solid that both Rhino readers bring back with its volume, and the cylinder,
-/// which cadmpeg's Rhino writer cannot hold exactly yet, as its mesh with a warning naming it.
-/// The components are not kept, and a warning says so.
+/// `file.export` writes a `.3dm` file (any case) from the design: every box and the cylinder where
+/// the design shows it, as exact solids that both Rhino readers bring back with their volumes
+/// (cadmpeg 0.7.1 writes a cylinder's faces to Rhino). The components are not kept, and a warning
+/// says so.
 #[test]
 fn file_export_writes_rhino_and_it_reads_back() {
     let (dir, _) = file("rhino-out", "unused", b"");
     let mut s = parts();
-    let cylinder = s.world_state().unwrap().bodies.iter().find(|b| b.name.starts_with("Pin")).map(|b| b.name.clone()).unwrap();
     for name in ["parts.3dm", "PARTS.3DM"] {
         let path = dir.join(name).to_string_lossy().to_string();
         let out = run(&mut s, "file.export", json!({"path": path}));
         assert_eq!(out["format"], "Rhino", "{out}");
         let warnings = out["warnings"].to_string();
-        assert!(warnings.contains(&format!("{cylinder}: written as its mesh only")), "{out}");
+        assert!(!warnings.contains("written as its mesh only"), "{out}");
         assert!(warnings.contains("components and placements are not written"), "{out}");
         for reader in ["solidcraft", "cadmpeg"] {
             let mut back = Session::default();
             run(&mut back, "file.insert_step", json!({"path": path, "reader": reader}));
-            // SolidCraft's own Rhino reader leaves the cylinder's mesh out; cadmpeg's brings it in
-            // as a mesh body spanning the cylinder (radius 6 mm, 15 mm high, at x = 80 mm).
             let mut want = exact_boxes();
-            let mut mesh_volume = 0.0;
-            if reader == "cadmpeg" {
-                let world = back.world_state().unwrap();
-                let meshes: Vec<_> = world.bodies.iter().filter(|b| b.body.is_mesh()).collect();
-                let [mesh] = meshes.as_slice() else { panic!("{name}: one mesh body, got {}", meshes.len()) };
-                let m = solidcraft_kernel::measure(&mesh.body).unwrap();
-                let bb = [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z];
-                for (got, want) in bb.iter().zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
-                    assert!((got - want).abs() < 0.01, "{name}: {bb:?}");
-                }
-                want.push(bb.map(|v| (v * 1e3).round() as i64));
-                want.sort();
-                // The cylinder's volume is π r² h = 540π mm³. Its mesh is a prism on a
-                // polygon inscribed in the circle, at a chord tolerance of at most 2e-4 of the
-                // body's size (its 22.6 mm diagonal: a sagitta s ≤ 0.0046 mm), so short of it by
-                // less than (4/3) s / r ≈ 0.1%; 1% allows that, and the file's single-precision
-                // points (≈1e-6 relative) cannot take it past π r² h by 1e-4.
-                let exact = CYLINDER_VOLUME_MM3;
-                assert!(
-                    m.volume > 0.99 * exact && m.volume < exact * (1.0 + 1e-4),
-                    "{name}: the cylinder's mesh holds {} mm³, not {exact}",
-                    m.volume
-                );
-                mesh_volume = m.volume;
-            }
+            want.push(um([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]));
+            want.sort();
             assert_eq!(shown_boxes(&back), want, "{name} {reader}");
             let v = volume(&mut back);
-            assert!((v - (1000.0 + 2.0 * (4000.0 + 1000.0)) - mesh_volume).abs() < 1e-6, "{name} {reader}: {v}");
+            assert!((v - (1000.0 + 2.0 * (4000.0 + 1000.0) + CYLINDER_VOLUME_MM3)).abs() < 1e-6, "{name} {reader}: {v}");
         }
     }
     // Chosen bodies only.

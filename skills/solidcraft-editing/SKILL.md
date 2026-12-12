@@ -8,6 +8,8 @@ description: "Use when changing, fixing or extending an existing SolidCraft desi
 ## Overview
 Edit an existing design through its parameters instead of rebuilding it. Every sketch dimension and feature input is already a parameter (`d1`, `d2`, ...), so most edits are a `parameters.change` each, sent together in one batch. Map the design with a few compact calls rather than walking the timeline one feature at a time. For command shapes and traps, in SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. Elsewhere, use `reference.md` from the `solidcraft-modeling` skill.
 
+**Build, check, fix.** Before the edit, write down what the design must still pass afterwards and what the edit must change, with numbers. Edit, run the checks, fix and repeat until they pass, and report the results. "The check loop" in `solidcraft-checking` has the loop and the command for each check.
+
 ## Map the design (3-4 calls)
 1. **Open:** if the design is not open yet, run `open {path}`. When the server is bridged to the app and the current design is `dirty`, ask before opening anything.
 2. **Overview:** `inspect_design {"measure":false,"sketches":false}` lists the user parameters, the sketch dimensions (`d1`, `d2`, ... with their expressions), the features in order, and their errors.
@@ -35,7 +37,7 @@ Inspect one feature of each kind, not every copy.
   3. `timeline.roll_to {}` to return to the end.
 
   Everything after the insert recomputes, and a feature that worked can now fail. Seen: a corner fillet after an inserted chamfer.
-- **Risky or multi-step edits:** take `edit.checkpoint` in its own call first. `edit.restore_checkpoint {checkpoint}` goes back exactly. Restoring uses the checkpoint up (and any later ones): take a new one to go back again. Only the last 16 are kept. A `batch` rolls itself back; separate `execute` calls do not.
+- **Risky or multi-step edits:** take `edit.checkpoint` in its own call first. `edit.restore_checkpoint {checkpoint}` goes back exactly. Restoring uses the checkpoint up (and any later ones): take a new one to go back again, or pass `keep: true` to leave it and the later ones in place (build A, checkpoint, go back, build B, checkpoint, restore the better one). Only the last 16 are kept. A `batch` rolls itself back; separate `execute` calls do not.
 - **Deleting:** `timeline.dependents {feature}` first. It lists what is deleted with it and what would fail.
 - **Ambiguous wording:** "2 mm higher" on a value written as `wall + 6` can be relative (`wall + 8`) or absolute.
   - Keep the design's intent, which is the relative reading.
@@ -43,11 +45,11 @@ Inspect one feature of each kind, not every copy.
 - **New constants** such as a chamfer size go in user parameters, so the user can change them later.
 
 ## Verify
-1. **Predict, then measure once.** Send the independent changes in one batch, predict the total volume change, then run `measure` once.
-   - A move does not change the volume. To confirm a moved sketch, read its points' world coordinates with `sketch.inspect`. You can also predict the COM shift, `Δcom = V_moved · Δz / V_body`, but only when nothing else in that batch changes the volume.
+1. **Predict, then check.** Say what each change should do (this hole 8 mm instead of 6, this wall 3 mm, the bbox 20 mm longer), send the independent changes in one batch with `report: true`, and compare the report and the checks with that.
+   - To confirm a moved sketch, read its points' world coordinates with `sketch.inspect`; a moved hole, with `inspect.holes`.
    - If it matches to about 0.01%, you are done.
    - If not, restore the checkpoint, take a new one, then apply the changes one at a time, measuring after each.
-   - A cut or chamfer that leaves the volume unchanged has missed.
+   - A cut or chamfer that changed no body in the report has missed.
 2. **Timeline health:** run `inspect_design {"measure":false,"sketches":false}`. Every `error` and `warning` must be null. If something broke, restore or `undo` before you try anything else.
 3. **Interior features:** take one top-view screenshot, `{"source":"model","view":"top","width":480,"height":320}`. When the server is bridged, `view` also turns the user's camera. The iso view hides standoffs behind the walls.
 4. **Still parametric:** if the user wants it kept parametric, change one driving size, `measure`, then set it back.

@@ -1009,6 +1009,12 @@ impl PrimitiveCreation {
 
     /// Full analytic torus, including the valid spindle representation.
     /// Maps clear and temporary edit mode restores even on constructor failure.
+    ///
+    /// A horn torus (`minor == major`, the rule [`Self::create_partial_torus`] uses to
+    /// start its circle at -180 degrees) has its tube's angle run from -180 to 180
+    /// degrees: the tube starts at the axis, so the pole where it touches the axis lies
+    /// on the tube's seam, on the face's boundary, and not on an interior knot line,
+    /// which the surface check refuses as an internal pole (SolidCraft #20428).
     pub fn create_torus(
         &mut self,
         k: &mut Kernel,
@@ -1021,8 +1027,15 @@ impl PrimitiveCreation {
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
         let result = (|| {
-            let torus =
-                Torus::create_canonical(k, frame, major, minor, TorusOptions::default(), None)?;
+            let horn = (minor == major).then(|| Extent2d::from_bounds(0.0, -180.0, 360.0, 180.0));
+            let torus = Torus::create_canonical(
+                k,
+                frame,
+                major,
+                minor,
+                TorusOptions::default(),
+                horn.as_ref(),
+            )?;
             let domain = torus.base().base().natural_uv_domain();
             torus_face(k, brep, &torus, domain).map(|_| ())
         })();
@@ -1572,7 +1585,8 @@ impl PrimitiveCreation {
                         && distance * frame.z_axis().cross(sweep_dir).length() <= brep.tolerance()
                     {
                         square_to_sweep(&mut frame, curve, radius, sweep_dir, arc_zero(k, curve)?)?;
-                        if sweep_dir.dot(frame.z_axis()) < 0.0 {
+                        let against = sweep_dir.dot(frame.z_axis()) < 0.0;
+                        if against {
                             frame.rotate_about_axis_at_point(
                                 180.0 * core::f64::consts::PI / 180.0,
                                 frame.origin(),
@@ -1590,6 +1604,13 @@ impl PrimitiveCreation {
                             let alone = was_empty
                                 && one_solid_as_built(brep, &frame, &[radius, radius, distance]);
                             let side = cone_face(k, brep, &cylinder, domain)?;
+                            if !cap_ends && against {
+                                // Flipping the frame for a sweep against the arc's normal leaves
+                                // the cylinder's normal pointing radially outward (-(t x d)).
+                                // Reverse the face on uncapped sweeps so every wall follows
+                                // t x d regardless of curve type or listing order (#31030).
+                                crate::topology::face::p1::swap_uv(k, brep, side)?;
+                            }
                             if alone {
                                 single_cylinder = Some(side);
                             }
@@ -1604,11 +1625,15 @@ impl PrimitiveCreation {
                         && distance * frame.z_axis().cross(sweep_dir).length() <= brep.tolerance()
                     {
                         square_to_sweep(&mut frame, curve, radius, sweep_dir, arc_zero(k, curve)?)?;
+                        let against = sweep_dir.dot(frame.z_axis()) < 0.0;
                         if let Some(cylinder) =
                             arc_sweep_cylinder(k, frame, radius, (start, end), sweep_dir, distance)?
                         {
                             let domain = cylinder.rev.base().natural_uv_domain();
-                            cone_face(k, brep, &cylinder, domain)?;
+                            let side = cone_face(k, brep, &cylinder, domain)?;
+                            if !cap_ends && against {
+                                crate::topology::face::p1::swap_uv(k, brep, side)?;
+                            }
                             continue;
                         }
                     }
@@ -2097,6 +2122,44 @@ mod tests {
     use super::*;
     use crate::topology::topology_traverser::Marks;
     use crate::topology::{Face, ShellId};
+
+    /// SolidCraft #20428: a horn torus (minor radius equal to the major radius) touches
+    /// its axis at one point, a pole of its tube. Built with the tube's seam on the
+    /// outer equator, that pole was an interior knot line of the face and the kernel's
+    /// own check reported "Bad Internal Pole". With the tube starting at the axis the
+    /// pole lies on the seam, and the body passes the check at every scale; its volume
+    /// is the closed form `2 pi^2 R r^2`. The ring torus (2, 1) is unchanged and valid.
+    #[test]
+    fn a_horn_torus_passes_the_check_with_its_pole_on_the_seam() {
+        use crate::topology::brep::validation::{check_brep, CheckLevel};
+        for (major, minor) in [(2.0, 2.0), (1e5, 1e5), (1e-3, 1e-3), (2.0, 1.0)] {
+            let k = &mut Kernel::default();
+            let mut b = crate::primitive::api_primitives::create_torus(
+                k,
+                Vec3::new(0.0, 0.0, 0.0),
+                major,
+                minor,
+            )
+            .unwrap();
+            assert_eq!(b.face_list().len(), 1, "{major} {minor}");
+            for level in [CheckLevel::Level0, CheckLevel::Level2] {
+                let check = check_brep(k, &mut b, level).unwrap();
+                let failures: Vec<_> = check.failures().map(|r| r.name).collect();
+                assert!(
+                    failures.is_empty(),
+                    "{major} {minor} {level:?}: {failures:?}"
+                );
+                assert_eq!(check.assert_valid, Some(true), "{major} {minor} {level:?}");
+            }
+            let volume =
+                crate::mass::integrator::properties::brep_volume_default(k, &mut b, 1e-8).unwrap();
+            let exact = 2.0 * std::f64::consts::PI * std::f64::consts::PI * major * minor * minor;
+            assert!(
+                (volume - exact).abs() <= 1e-6 * exact,
+                "{major} {minor}: {volume} {exact}"
+            );
+        }
+    }
 
     /// SolidCraft #11394's cubic, `shift` along x, as drawn or the other way round.
     fn near_straight_cubic(shift: f64, reversed: bool) -> Curve {

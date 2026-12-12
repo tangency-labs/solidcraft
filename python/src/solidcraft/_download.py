@@ -64,7 +64,8 @@ def asset_names(version: str) -> list[str]:
         arch = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
         return [f"solidcraft-cli-{version}-linux-{arch}.tar.gz", f"solidcraft-{version}-linux-{arch}.tar.gz"] if arch else []
     if sys.platform == "darwin":
-        return [f"solidcraft-cli-{version}-macos-universal.zip"]
+        arch = {"x86_64": "x86_64", "arm64": "aarch64"}.get(machine)
+        return [f"solidcraft-cli-{version}-macos-{arch}.zip"] if arch else []
     if sys.platform == "win32":
         arch = {"win-amd64": "x64", "win32": "x86", "win-arm64": "arm64"}.get(sysconfig.get_platform())
         return [f"solidcraft-cli-{version}-windows-{arch}.zip", f"solidcraft-{version}-windows-{arch}-portable.zip"] if arch else []

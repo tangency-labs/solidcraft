@@ -113,6 +113,7 @@ use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, FilletSetUp, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::SolutionObject;
 use crate::geom::vector2d::Point2;
@@ -272,17 +273,43 @@ impl FilletCorner {
         split_face: FaceId,
         corners: &[FilletCorner],
     ) -> Result<()> {
+        self.update_split_face_with_breps_apart_from(
+            k, pseudo, target, orig_face, split_face, corners, None,
+        )
+    }
+
+    /// [`Self::update_split_face_with_breps`] with a proved box holding the split-off
+    /// face: a vertex or edge apart from it stays on its face without classifying a
+    /// point. A saving only; not upstream (#2811).
+    pub(crate) fn update_split_face_with_breps_apart_from(
+        &self,
+        k: &Kernel,
+        pseudo: &mut FilletBrep,
+        target: &mut Brep,
+        orig_face: FaceId,
+        split_face: FaceId,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<()> {
         for &v in &self.vertices {
-            pseudo.update_split_face(k, v, target, orig_face, split_face)?;
+            pseudo.update_split_face_apart_from(
+                k,
+                v,
+                target,
+                orig_face,
+                split_face,
+                new_face_box,
+            )?;
         }
         for &e in &self.edges {
-            pseudo.update_edge_split_face(
+            pseudo.update_edge_split_face_apart_from(
                 k,
                 e,
                 Some(orig_face),
                 Some(split_face),
                 target,
                 corners,
+                new_face_box,
             )?;
         }
         Ok(())

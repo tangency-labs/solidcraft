@@ -249,7 +249,7 @@ pub fn same_face_read(current: &str, wanted: &FaceName) -> bool {
 }
 
 /// Whether `name` holds a name inside a name, in either form.
-fn holds_a_name(name: &str) -> bool {
+pub(crate) fn holds_a_name(name: &str) -> bool {
     name.contains(":blend:") || name.contains(":inner:") || name.contains(":blend(") || name.contains(":inner(")
 }
 
@@ -409,6 +409,8 @@ impl EdgeName {
 
 mod lexer;
 mod parser;
+#[cfg(test)]
+pub(crate) use parser::FACE_PARSES;
 #[cfg(test)]
 mod tests;
 mod text;

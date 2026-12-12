@@ -541,6 +541,42 @@ fn configuration_inventory_keeps_library_rules_preview_and_inline_row_lifecycle(
 }
 
 #[test]
+fn a_configuration_that_fails_to_rebuild_says_so_under_its_activate_button_until_it_builds() {
+    // #28994: the switch goes ahead; the configuration names what failed, and keeps saying so
+    // after another is activated, until it builds (Rebuild All, or switching to it again).
+    let mut h = fixture();
+    h.app.run("parameters.change", json!({"name":"radius","expression":"10 mm"})).unwrap();
+    h.app.run("solid.sphere", json!({"radius":"radius","name":"Ball","center":[30,0,0]})).unwrap();
+    h.app.run("config.configure", json!({"params":["radius"]})).unwrap();
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"-1 mm"}})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    let warning = crate::tr!("config.fails_to_rebuild", features = "Ball");
+    assert!(h.widget(&warning).is_none());
+    h.step(&json!({"click":{"handle":"config:activate:Inside out"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Inside out"));
+    assert!(h.widget(&warning).is_some(), "the configuration names the feature it fails on: {warning}");
+    assert!(scenario::rect_of("dialog:report:config_error").is_none(), "a switch that went ahead is not an error");
+    // Under its Activate button.
+    let (button, line) = (scenario::handle_at("config:activate:Default").unwrap(), scenario::rect_of("config:problem:Inside out:failures").unwrap());
+    assert!(line.top() > button.y, "the line is under the Inside out row");
+    // Remembered after leaving it.
+    h.step(&json!({"click":{"handle":"config:activate:Default"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"));
+    assert!(h.widget(&warning).is_some(), "still failing: it has not been rebuilt");
+    // Its value fixed, it is still marked until it is rebuilt; Rebuild All does that.
+    h.app.run("config.row", json!({"name":"Inside out","values":{"radius":"4 mm"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_some());
+    h.step(&json!({"click":{"handle":"config:rebuild_all"}})).unwrap();
+    h.frames(3);
+    assert!(h.widget(&warning).is_none(), "it builds now");
+    assert_eq!(h.app.session.doc.configs.active.as_deref(), Some("Default"), "Rebuild All changes nothing");
+}
+
+#[test]
 fn configuration_rows_rename_by_double_click_and_move_with_the_arrows() {
     // #17287: a Configuration is renamed by double-clicking its name, and moved up or down the
     // table with the arrows, without deleting and recreating it.
@@ -618,6 +654,36 @@ fn configuration_add_column_menu_filters_as_typed_and_resets_on_close() {
     assert!(h.widget(&format!("Suppress {feature}")).is_none(), "an added column leaves the menu");
     h.step(&json!({"key":"Escape"})).unwrap();
     assert!(h.app.dialog.is_some(), "menu Escape leaves the card open");
+}
+
+#[test]
+fn configuration_add_column_menu_offers_each_of_two_features_with_one_name() {
+    // Two features named Peg: each is offered with its id, and each picked gets a column of its own.
+    let mut h = fixture();
+    let mut pegs = Vec::new();
+    for x in [20, 40] {
+        let made = h.app.run("solid.box", json!({"corner":[x,0,0],"length":5,"width":5,"height":5,"name":"Peg"})).unwrap();
+        pegs.push(made["feature"].as_u64().unwrap());
+    }
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    for id in &pegs {
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+        h.frames(2);
+        assert!(h.widget(&format!("Suppress Peg (#{id})")).is_some(), "each peg is offered with its id");
+        // The filter narrows the long list to this one peg, and Enter picks it.
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column:filter"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"text": format!("(#{id})")})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+    }
+    let suppressed: Vec<_> = pegs.iter().map(|id| solidcraft_engine::doc::config::Column::Suppress(*id)).collect();
+    assert_eq!(h.app.session.doc.configs.columns[1..], suppressed[..]);
+    for id in &pegs {
+        assert!(h.widget(&format!("Suppress: Peg (#{id})")).is_some(), "each column's heading names its peg");
+    }
 }
 
 #[test]
@@ -1383,6 +1449,167 @@ fn configurations_as_columns_swap_the_table_and_its_keys() {
     h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
     h.frames(3);
     assert!(scenario::rect_of("dialog:table:configuration_table:viewport").is_some(), "and switched back");
+}
+
+/// In Configurations-as-columns mode, the top bar converts "+ Add column" to "+ Add row",
+/// places a frozen "+" button in the top-right header corner behind a vertical divider so
+/// scrolling configuration columns reveal from its left, and the empty Configuration rules
+/// table keeps a left margin on "No matching rows." aligned with its headers.
+#[test]
+fn configurations_as_columns_top_bar_and_empty_rules_margin() {
+    let mut h = configuration_cells();
+    let t = solidcraft_theme::Tokens::get();
+    // Default mode: "+ Add column" on the top bar, "+ Add configuration" below the table.
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_some());
+    assert!(scenario::rect_of("dialog:menu:Add Row").is_none());
+    let bottom_add = scenario::rect_of("dialog:table:configuration_table:add").unwrap();
+    let col_btn = scenario::rect_of("dialog:menu:Add Column").unwrap();
+    assert!(bottom_add.top() > col_btn.bottom(), "Add configuration sits below the table in rows mode");
+
+    // Empty Configuration rules table: "No matching rows." aligns with the first column header.
+    let rules_vp = scenario::rect_of("dialog:table:configuration_rules:viewport").unwrap();
+    let rules_header = scenario::rect_of("dialog:column:configuration_rules:Enabled").unwrap();
+    let rules_note = scenario::rect_of("dialog:note:configuration_rules").unwrap();
+    assert!(
+        rules_note.left() >= rules_vp.left() + t.space_12 - 1.0,
+        "No matching rows should not touch the left edge: note={rules_note:?}, viewport={rules_vp:?}"
+    );
+    assert!(
+        (rules_note.left() - rules_header.left()).abs() <= 1.0,
+        "No matching rows should line up with the Enabled header: note={rules_note:?}, header={rules_header:?}"
+    );
+
+    // Switch to Configurations as columns.
+    let toggle_before = scenario::handle_at("config:as_columns").unwrap();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::rect_of("dialog:menu:Add Column").is_none(), "Add column is replaced in columns mode");
+    let row_btn = scenario::rect_of("dialog:menu:Add Row").unwrap();
+    let toggle_after = scenario::handle_at("config:as_columns").unwrap();
+    assert!(
+        (row_btn.width() - col_btn.width()).abs() <= 0.5 && (toggle_after.x - toggle_before.x).abs() <= 0.5,
+        "Configurations as columns checkbox stays put when Add column becomes Add row: col={col_btn:?}, row={row_btn:?}, toggle={toggle_before:?}->{toggle_after:?}"
+    );
+    let plus_btn = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let table_vp = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    let divider = scenario::rect_of("dialog:table:configuration_table_swapped:frozen_right_divider").unwrap();
+    let first_col = scenario::rect_of("dialog:column:configuration_table_swapped:Default").unwrap();
+    assert!(
+        (plus_btn.center().y - first_col.center().y).abs() <= 2.0,
+        "+ button sits in the swapped table header row: plus={plus_btn:?}, header={first_col:?}"
+    );
+    assert!(
+        plus_btn.right() <= table_vp.right() && plus_btn.right() >= table_vp.right() - t.space_16,
+        "+ button is pinned in the top-right corner of the table: plus={plus_btn:?}, table={table_vp:?}"
+    );
+    assert!(divider.left() < plus_btn.left(), "vertical divider separates scrollable columns from +");
+
+    // Clicking "+ Add row" opens the same filtered menu; clicking "+" adds a configuration column
+    // and keeps "+" frozen at the right edge even when columns overflow and scroll sideways.
+    h.step(&json!({"click":{"handle":"dialog:menu:Add Row"}})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at("dialog:menu:Add Row:filter").is_some(), "Add row opens the filterable item menu");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    let before = h.app.session.doc.configs.rows.len();
+    for _ in 0..4 {
+        h.step(&json!({"click":{"handle":"dialog:table:configuration_table_swapped:add"}})).unwrap();
+        h.frames(3);
+    }
+    assert_eq!(h.app.session.doc.configs.rows.len(), before + 4, "+ in the header adds configurations");
+    let plus_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:add").unwrap();
+    let vp_overflow = scenario::rect_of("dialog:table:configuration_table_swapped:viewport").unwrap();
+    assert!(
+        plus_overflow.right() <= vp_overflow.right() && (plus_overflow.right() - plus_btn.right()).abs() <= 2.0,
+        "+ stays frozen at the right edge when columns overflow: before={plus_btn:?}, overflow={plus_overflow:?}, vp={vp_overflow:?}"
+    );
+}
+
+/// Clicking the header "+" button in the same frame as leaving an edited parameter cell commits
+/// the pending edit before copying the active configuration into the new one.
+#[test]
+fn swapped_plus_button_copies_pending_same_frame_cell_edit() {
+    let mut h = configuration_cells();
+    let active = h.app.session.doc.configs.rows[0].name.clone();
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    // Focus Default's width cell and type a new value without pressing Enter so the draft is still pending.
+    h.run(&json!([{"click":{"handle":format!("config:cell:{active}:param:width")}}, {"key":"A","cmd":true}, {"text":"55 mm"}, {"frames":1}]))
+        .unwrap();
+    let plus = scenario::handle_at("dialog:table:configuration_table_swapped:add").unwrap();
+    let before_count = h.app.session.doc.configs.rows.len();
+    // Same-frame press + release on "+": value_cell commits "55 mm" before config.row copies active.
+    h.frame_with(vec![
+        egui::Event::PointerMoved(plus),
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton { pos: plus, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.frames(2);
+    assert_eq!(h.app.session.doc.configs.rows.len(), before_count + 1, "+ added a configuration");
+    let created = h.app.session.doc.configs.rows.last().unwrap().name.clone();
+    assert_eq!(config_cell(&h, &active, 0), "55 mm", "active configuration committed its draft");
+    assert_eq!(config_cell(&h, &created, 0), "55 mm", "copied configuration includes the pending same-frame edit");
+}
+
+/// In Configurations-as-columns mode, double-clicking a configuration column heading opens the
+/// inline rename editor: Escape cancels without renaming, Enter or losing focus commits the
+/// rename, and a dragged width follows the renamed configuration.
+#[test]
+fn configurations_as_columns_double_click_header_renames_configuration() {
+    let mut h = configuration_cells();
+    let names = |h: &Harness| h.app.session.doc.configs.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let original = names(&h);
+    let second = original[1].clone();
+
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::handle_at(&format!("config:name:{second}")).is_some(), "column header exposes rename handle");
+
+    // Escape cancels an in-progress rename and leaves the dialog open.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at(&format!("config:rename:{second}")).is_some(), "double-click opens inline header rename editor");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Cancelled"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "Escape cancels only the rename editor, not the dialog");
+    assert_eq!(names(&h), original, "Escape discards the rename");
+
+    // Double-click and Enter commits the rename.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Tall"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let mut expected = original.clone();
+    expected[1] = "Tall".to_owned();
+    assert_eq!(names(&h), expected, "Enter renames configuration column");
+    assert!(scenario::handle_at("config:name:Tall").is_some(), "renamed header publishes new handle");
+
+    // Drag the column wider, then rename by blurring focus and confirm the dragged width sticks.
+    let before_drag = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    let divider = scenario::rect_of("dialog:column_divider:configuration_table_swapped:2").unwrap();
+    h.step(&json!({"drag":[[divider.center().x, divider.center().y],[divider.center().x + 60.0, divider.center().y]]})).unwrap();
+    h.frames(3);
+    let dragged = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    assert!(dragged.width() > before_drag.width() + 30.0, "column resized: {before_drag:?} -> {dragged:?}");
+
+    h.frames(40);
+    h.step(&json!({"click":{"handle":"config:name:Tall"},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Extra tall"})).unwrap();
+    // Click Default's header (outside the rename field) to blur and commit.
+    h.step(&json!({"click":{"handle":format!("config:name:{}", original[0])}})).unwrap();
+    h.frames(3);
+    expected[1] = "Extra tall".to_owned();
+    assert_eq!(names(&h), expected, "blur commits configuration rename");
+    let renamed = scenario::rect_of("dialog:column:configuration_table_swapped:Extra tall").unwrap();
+    assert!((renamed.width() - dragged.width()).abs() <= 2.0, "dragged width follows renamed column: {dragged:?} -> {renamed:?}");
 }
 #[test]
 fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {

@@ -4,14 +4,14 @@
 
 pub use crate::ops::plate_contact::{
     Contact, JointSkip, Layout, MAX_TOOL_FACES, NearPair, PairSkip, Plane, SLOW_TOOL_FACES, SlotRelief, SlotSkip, StretchPlan, StretchSkip, TabPlan,
-    TabSkip, TabSlotPlan, TabSlotSpec, ToolFaceCap, check_tool_faces, stretch_seed,
+    TabSkip, TabSlotPlan, TabSlotSpec, TabSlotSteps, ToolFaceCap, check_tool_faces, stretch_seed,
 };
 
 use crate::Refused;
 use crate::ops::plate_contact::PlateBody as _;
 
 use cad_values::Vec3;
-use solidcraft_kernel::body::Body;
+use solidcraft_kernel::Body;
 use solidcraft_kernel::{KernelError, Result, guard};
 
 /// What the guard and the messages name.
@@ -26,6 +26,8 @@ pub struct TabSlotCut {
     pub slot_plate: Body,
     /// The stretches and tabs, made or skipped.
     pub plan: Vec<StretchPlan>,
+    /// The bodies the plates were made from, step by step.
+    pub steps: TabSlotSteps,
 }
 
 fn kernel_error(e: Refused) -> KernelError {
@@ -63,7 +65,7 @@ pub fn cut(tab: &Body, slot: &Body, p: Plane, spec: TabSlotSpec, tol: f64) -> Re
     let (t, s) = (solid(tab, "tab")?, solid(slot, "slot")?);
     guard(WHAT, || match t.tab_slot_cut(s, p, spec, tol).map_err(kernel_error)? {
         Err(skip) => Ok(Err(skip)),
-        Ok(c) => Ok(Ok(TabSlotCut { tab_plate: c.tab_plate, slot_plate: c.slot_plate, plan: c.plan })),
+        Ok(c) => Ok(Ok(TabSlotCut { tab_plate: c.tab_plate, slot_plate: c.slot_plate, plan: c.plan, steps: c.steps })),
     })
 }
 

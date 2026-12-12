@@ -57,7 +57,19 @@
 //! (a corner of the chain; at an end of the chain the round ends on, or rolls over, the faces
 //! past it, solidcraft#17345), a side edge not of the chain, proved no longer than the blend
 //! reaches there, that ends on a seam split of the face the blend rolls on, is joined as above
-//! ([`splits_beside`]).
+//! ([`splits_beside`]). At an end of the chain the same is done only where the split runs up to
+//! the chain: a cylinder cut by a slanted flat whose seam ruling passes 3.04 from the flat's
+//! lower corner is split there from its bottom rim up to the flat's edge, 6.86 along the edge.
+//! The wedge between the edge, the rim and the split is 3.04 wide at the rim, and a round of
+//! the edge whose contact line on the cylinder passes the split's foot (from radius 4.903) has
+//! no edge of the wedge to end on (solidcraft#26811).
+//!
+//! **A piece that is not picked.** Where a picked edge ends at a seam split's vertex and its
+//! curve runs on into a piece that is not picked ([`across_seam_split`]), the split is joined
+//! whatever the pieces' length: the two are one edge that the seam alone splits, no blend ends
+//! in the middle of a smooth edge, and the session runs a picked edge on across a seam's own
+//! vertex in the same way (`runs_on_across_seams`, #2864). The picked edge is then the whole
+//! edge (solidcraft#26811).
 //!
 //! The Roll-over's second pass does the same for its cylinders
 //! ([`crate::blend::blend_corner::rollover::chain_off_seams`], #19505). The seam is not put back
@@ -69,7 +81,13 @@
 //! is the seam, the two pieces G1 between the same two faces; or [`across_seam_split`]: the
 //! only other edge there is a seam split's, the two pieces G1 between one face and the
 //! split's two), the two asked at one reach and
-//! one of them proved no longer than it ([`Curve::proved_length_at_most`]). A chain whose
+//! one of them proved no longer than it ([`Curve::proved_length_at_most`]), or than the reach
+//! of the chain's corner at its other end ([`corner_reach_factor`]: a ball against the walls of
+//! two chain edges meeting at an angle a touches each r cot(a / 2) from their vertex). A boss's
+//! seam 0.70 mm short of a pocket's side wall, the boss's floor edge meeting the wall's at
+//! 48.19 degrees, lies within the corner's reach from a round of 0.313: the corner's round runs
+//! on past the seam into the piece across it, which the piece's own round does not reach, and
+//! rounds of 0.35 to 0.55 were refused (solidcraft#30374). A chain whose
 //! pieces at a seam are all longer, or asked at different sizes (joined, they are one edge,
 //! which takes one size), or chamfered along different sides (one along the seam's face, the
 //! other along the face across: one edge runs along one face), is blended as before: the Join
@@ -91,6 +109,16 @@
 //! edges at the vertex are one seam; a torus's or a closed B-spline's u and v seams meeting
 //! there are not read as a touch.
 //!
+//! **Seams of both faces at one vertex.** Where the seams of both the chain's faces end at the
+//! chain's vertex (two tubes mitred, both tubes' seams on the mitre's plane, so the mitre's half
+//! is two edges there: [`across_seams`]), no seam alone splits the chain, and the session blends
+//! the two pieces as two faces joined there. Both faces, cylinders, have their seams turned
+//! through the chain's end ([`chain_end`], [`cylinder_seam_through`]) rather than into the
+//! middle of the gap: the end is a vertex already, so the new seam splits no other edge of the
+//! face (the middle of the gap is often where the other half of the mitre runs). The second turn
+//! leaves the vertex joining the pieces alone, and [`turn_seam`] joins them: one edge, one blend
+//! face. Taken whatever the pieces' length, asked at one size and along one side as above.
+//!
 //! Deviations: not a port. No recursion.
 //!
 //! [`Curve::proved_length_at_most`]: crate::curve::curve::Curve::proved_length_at_most
@@ -99,14 +127,16 @@
 
 use crate::blend::blend_corner::end::side_edgeuse_across_seam_vertex;
 use crate::blend::chain_seams::{analytic_seam_in_gap, spline_seam_in_gap};
+use crate::blend::fillet_corner::g1::ignored;
 use crate::blend::fillet_executive::p2::RunOn;
 use crate::blend::fillet_executive::session::runs_on_across_seams;
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{det, Point3, Vec3};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{
-    join_across_seam, seam_split, sphere_seam_split, turn_seam, SeamSplit,
+    angle_about, join_across_seam, join_split_ends, seam_split, sphere_seam_split, turn_seam,
+    turned_by, SeamSplit,
 };
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -153,8 +183,10 @@ pub fn chain_off_short_seam_pieces(
         faces,
         splits,
         run_on,
+        through,
+        joins,
     } = pieces(k, b, edges, reach, along)?;
-    if faces.is_empty() && splits.is_empty() {
+    if faces.is_empty() && splits.is_empty() && through.is_empty() && joins.is_none() {
         return Ok(None);
     }
     // each chain edge's faces and its middle, for the edge that takes its place
@@ -231,6 +263,35 @@ pub fn chain_off_short_seam_pieces(
         };
         turn_seam(k, b, f, turned)?;
         moved = true;
+    }
+    // seams that end together at a vertex the chain runs on through, each turned through the
+    // chain's end: the last turn leaves the vertex joining the two pieces alone, and joins them
+    for (f, p) in through {
+        let f = joined_into(&joined, f);
+        let Some(surface) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        let Some(seam) = seam_point(k, b, f)? else {
+            continue;
+        };
+        let Some(turned) = cylinder_seam_through(k, &surface, seam, p)? else {
+            continue;
+        };
+        turn_seam(k, b, f, turned)?;
+        moved = true;
+    }
+    // the pieces of a half of a mitre that meet alone at a vertex inside it, joined: one edge,
+    // one blend face (each face's trims made again for the joined edge)
+    if let Some(([f, g], at)) = joins {
+        let at: Vec<VertexId> = at
+            .into_iter()
+            .filter(|v| b.vertex_list().contains(v))
+            .collect();
+        if !at.is_empty() {
+            join_split_ends(k, b, joined_into(&joined, f), &at)?;
+            join_split_ends(k, b, joined_into(&joined, g), &[])?;
+            moved = true;
+        }
     }
     if !moved {
         return Ok(None);
@@ -328,10 +389,26 @@ pub fn short_seam_piece_faces(
     reach: &[f64],
 ) -> Result<Vec<FaceId>> {
     let Pieces {
-        mut faces, splits, ..
+        mut faces,
+        splits,
+        through,
+        joins,
+        ..
     } = pieces(k, b, edges, reach, &[])?;
+    if let Some((pair, _)) = joins {
+        for f in pair {
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+    }
     for split in splits {
         faces.extend(split.faces);
+    }
+    for (f, _) in through {
+        if !faces.contains(&f) {
+            faces.push(f);
+        }
     }
     Ok(faces)
 }
@@ -347,6 +424,12 @@ struct Pieces {
     /// Each next piece past a touching seam that is not picked, one the session runs a picked
     /// edge on into.
     run_on: Vec<EdgeId>,
+    /// Each cylinder face whose seam ends, with the other face's, at a vertex the chain runs on
+    /// through ([`across_seams`]), and the chain's end its seam is turned through.
+    through: Vec<(FaceId, Point3)>,
+    /// A half of a mitre's two faces and the vertices inside it where only two of its pieces
+    /// meet ([`tip_turns`]): joined once the seams are turned.
+    joins: Option<([FaceId; 2], Vec<VertexId>)>,
 }
 
 /// The seams that cut off a piece of the chain `edges` no longer than `reach`, or touch it, as
@@ -381,8 +464,24 @@ fn pieces(
         ));
     }
     let reach_of = |i: usize| reach.get(if reach.len() == 1 { 0 } else { i }).copied();
+    // every edge's size: the name reach is one edge's size further down
+    let reaches = reach;
     let tol_deg = k.tolerances.ang_tol_deg;
     let mut out = Pieces::default();
+    // a half of a mitre between two tubes, asked at one size along one side: both seams through
+    // one of its ends ([`tip_turns`]), before the rules below
+    let one_size = reach
+        .iter()
+        .all(|r| reach.first().is_some_and(|q| q.to_bits() == r.to_bits()));
+    let one_side = along.iter().all(|f| along.first() == Some(f));
+    if one_size && one_side {
+        if let Some(tips) = tip_turns(k, b, edges)? {
+            out.through = tips.turns;
+            if !tips.joins.is_empty() {
+                out.joins = Some((tips.faces, tips.joins));
+            }
+        }
+    }
     // the pieces the session runs a picked edge on into across seams' vertices (#2864), each
     // blended at that edge's size along its side, as found within the kernel's angular
     // tolerance; read once, where a seam touches the chain
@@ -399,10 +498,48 @@ fn pieces(
         for at in [start, end].into_iter().flatten() {
             if let Some(r) = reach_of(i) {
                 for split in splits_beside(k, b, e, at, edges, r)? {
-                    if !out.splits.iter().any(|s| s.edge == split.edge) {
+                    if asked_at_one_size(b, &split, edges, reaches)?
+                        && !out.splits.iter().any(|s| s.edge == split.edge)
+                    {
                         out.splits.push(split);
                     }
                 }
+            }
+            // seams of both faces ending at one vertex the chain runs on through: every seam
+            // there is turned through the chain's end, whatever the pieces' length
+            if let Some(n) = across_seams(k, b, e, at, tol_deg)? {
+                let Some(j) = edges.iter().position(|&x| x == n) else {
+                    continue;
+                };
+                let one_size = reach_of(j)
+                    .is_some_and(|r| reach_of(i).is_some_and(|q| q.to_bits() == r.to_bits()));
+                let one_side = match (along.get(i), along.get(j)) {
+                    (Some(p), Some(q)) => p == q,
+                    _ => true,
+                };
+                if !(one_size && one_side) {
+                    // a turn scheduled elsewhere must not join these pieces either
+                    apart.extend(seam_faces_at(k, b, at, e, n)?);
+                    continue;
+                }
+                let Some(end) = chain_end(b, edges, e, n, at)? else {
+                    continue;
+                };
+                let seam_faces = seam_faces_at(k, b, at, e, n)?;
+                let mut cylinders = true;
+                for &f in &seam_faces {
+                    cylinders &= b.face(f)?.surface.as_ref().is_some_and(is_cylinder);
+                }
+                if !cylinders {
+                    continue;
+                }
+                let p = vertex::point(b, end)?;
+                for f in seam_faces {
+                    if !out.through.iter().any(|&(g, _)| g == f) {
+                        out.through.push((f, p));
+                    }
+                }
+                continue;
             }
             let (n, split, touch) = match side_edgeuse_across_seam_vertex(k, b, eu, at, tol_deg)? {
                 Some(next) => match eu1::edge(b, next)? {
@@ -432,7 +569,19 @@ fn pieces(
                     };
                     r.source
                 }
-                None => continue,
+                // a seam split's next piece that is not picked: the picked edge's curve runs
+                // on into it, split there by the seam alone, and no blend ends in the middle
+                // of a smooth edge. Joined, the picked edge is the whole edge
+                None => {
+                    if let Some(split) = split {
+                        if asked_at_one_size(b, &split, edges, reaches)?
+                            && !out.splits.iter().any(|s| s.edge == split.edge)
+                        {
+                            out.splits.push(split);
+                        }
+                    }
+                    continue;
+                }
             };
             let Some(reach) =
                 reach_of(j).filter(|r| reach_of(i).is_some_and(|q| q.to_bits() == r.to_bits()))
@@ -469,23 +618,15 @@ fn pieces(
                 }
                 continue;
             }
-            if !(no_longer_than(k, b, e, reach)? || no_longer_than(k, b, n, reach)?) {
+            if !(within_corner_reach(k, b, e, at, edges, reach)?
+                || within_corner_reach(k, b, n, at, edges, reach)?)
+            {
                 continue;
             }
             if let Some(split) = split {
-                // the join makes one edge of the pieces at both of the split's ends: chain
-                // edges asked at different sizes there are left apart
-                let mut one_size = true;
-                for &v in &split.ends {
-                    let mut sizes = Vec::new();
-                    for x in vertex::edges(b, v, None)? {
-                        if let Some(r) = edges.iter().position(|&y| y == x).and_then(reach_of) {
-                            sizes.push(r.to_bits());
-                        }
-                    }
-                    one_size &= sizes.first().is_none_or(|q| sizes.iter().all(|r| r == q));
-                }
-                if one_size && !out.splits.iter().any(|s| s.edge == split.edge) {
+                if asked_at_one_size(b, &split, edges, reaches)?
+                    && !out.splits.iter().any(|s| s.edge == split.edge)
+                {
                     out.splits.push(split);
                 }
                 continue;
@@ -500,7 +641,335 @@ fn pieces(
     // a face's seam is turned whole: [`turn_seam`] joins the pieces at every vertex it ended
     // at, and the joined edge takes one size and one side
     out.faces.retain(|f| !apart.contains(f));
+    out.through.retain(|(f, _)| !apart.contains(f));
+    // a face turned through the chain's end is not also turned into a gap
+    let through = &out.through;
+    out.faces.retain(|f| !through.iter().any(|(g, _)| g == f));
     Ok(out)
+}
+
+/// Whether the chain `edges` at each end of seam split `split` are asked at one size (`reach`:
+/// one for all, or one an edge). The join makes one edge of the pieces at both of the split's
+/// ends, and one edge takes one size: chain edges asked at different sizes there are left apart.
+///
+/// # Errors
+/// Those of the topology walks.
+fn asked_at_one_size(b: &Brep, split: &SeamSplit, edges: &[EdgeId], reach: &[f64]) -> Result<bool> {
+    if reach.len() == 1 {
+        return Ok(true);
+    }
+    for &v in &split.ends {
+        let mut sizes = Vec::new();
+        for x in vertex::edges(b, v, None)? {
+            if let Some(r) = edges
+                .iter()
+                .position(|&y| y == x)
+                .and_then(|i| reach.get(i))
+            {
+                sizes.push(r.to_bits());
+            }
+        }
+        if !sizes.first().is_none_or(|q| sizes.iter().all(|r| r == q)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The chain edge `e` continued across its end `at` where the seams of both its faces end
+/// together (a mitre between two tubes, both tubes' seams on the mitre's plane): `at`'s other
+/// edges are N, between the same two faces as `e` and G1 with it at `at` (within
+/// `ang_tol_deg`), and a seam of each of those faces (each with both its sides on it). N;
+/// `None` otherwise, for a closed `e` or N, and where one seam alone ends there
+/// ([`side_edgeuse_across_seam_vertex`] reads that).
+///
+/// # Errors
+/// Those of the topology walks, the seam test and the tangent test.
+fn across_seams(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    at: VertexId,
+    ang_tol_deg: f64,
+) -> Result<Option<EdgeId>> {
+    if edge::is_closed(b, e)? {
+        return Ok(None);
+    }
+    let mut on_e = edge::faces(b, e, None)?;
+    on_e.sort();
+    let [f, g] = *on_e.as_slice() else {
+        return Ok(None);
+    };
+    let mut next = None;
+    // the seams on `f` and on `g`
+    let mut seams = [0_usize; 2];
+    for x in vertex::edges(b, at, None)? {
+        if x == e {
+            continue;
+        }
+        let on = edge::faces(b, x, None)?;
+        if let [h] = on.as_slice() {
+            if (*h == f || *h == g) && edge::is_seam(k, b, x)? {
+                if let Some(s) = seams.get_mut(usize::from(*h == g)) {
+                    *s += 1;
+                }
+                continue;
+            }
+        }
+        if next.is_some() {
+            return Ok(None);
+        }
+        next = Some(x);
+    }
+    let Some(n) = next else {
+        return Ok(None);
+    };
+    // one seam of each face: two seams of one face are that face's seam running through the
+    // vertex, a touch ([`seam_touch`] reads it)
+    if seams.contains(&0) || edge::is_closed(b, n)? {
+        return Ok(None);
+    }
+    let mut on_n = edge::faces(b, n, None)?;
+    on_n.sort();
+    if on_n != on_e {
+        return Ok(None);
+    }
+    let (g1, _) = crate::blend::fillet_corner::p1::test_g1_continuity(
+        k,
+        b,
+        Some(at),
+        Some(e),
+        Some(n),
+        ang_tol_deg,
+    )?;
+    Ok(g1.then_some(n))
+}
+
+/// The end of the chain `edges` that `e` or `n` (two of its pieces, meeting at `at`) reaches:
+/// the far vertex of `e`, or else of `n`, that no other chain edge ends at. A seam turned
+/// through it stays off the chain, as the chain's arc on the face ends there. `None` where
+/// the chain runs on past both (a longer chain, or a closed one).
+///
+/// # Errors
+/// Those of the topology walks.
+fn chain_end(
+    b: &Brep,
+    edges: &[EdgeId],
+    e: EdgeId,
+    n: EdgeId,
+    at: VertexId,
+) -> Result<Option<VertexId>> {
+    for piece in [e, n] {
+        let (s, z) = edge::start_end_vertices(b, piece)?;
+        let Some(far) = (if s == Some(at) { z } else { s }) else {
+            continue;
+        };
+        if far == at {
+            continue;
+        }
+        let mut others = 0_usize;
+        for &x in edges {
+            if x == piece {
+                continue;
+            }
+            let (xs, xz) = edge::start_end_vertices(b, x)?;
+            if xs == Some(far) || xz == Some(far) {
+                others += 1;
+            }
+        }
+        if others == 0 {
+            return Ok(Some(far));
+        }
+    }
+    Ok(None)
+}
+
+/// The least sine of the angle between two cylinders' normals at a vertex for them not to touch
+/// there (2 degrees, the fillet removal's tangency).
+const TOUCH_SINE: f64 = 0.034_899_496_702_500_97;
+
+/// The turns that put both seams of a chain's two cylinders through one end of it, where the
+/// chain is a half of a mitre between two tubes: every edge of `edges` lies between the same two
+/// cylinder faces, they make one open run (no vertex of three of them), and at both its ends the
+/// cylinders touch (their normals within [`TOUCH_SINE`] of one line), as two tubes are tangent
+/// where the mitre's ellipse turns over. Where a seam of either face touches the run (ends at
+/// one of its vertices), each face whose seam does not already end at the chosen end is turned
+/// through it ([`cylinder_seam_through`]): the end a seam already ends at, else the run's first.
+/// Both seams then end at a vertex where the run ends anyway: they split no edge of the run, nor
+/// of the other half of the mitre (which ends there too), so either half is one edge, blended as
+/// one face, before and after the other half is. A face without a seam (a cylinder split into
+/// pieces) is not turned. The vertices inside the run where only two of its pieces meet (a
+/// boolean's tool left them) are joined too ([`join_split_ends`]). `None` where the chain is
+/// not such a run, or nothing touches it.
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+fn tip_turns(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<Option<Tips>> {
+    let Some(&first) = edges.first() else {
+        return Ok(None);
+    };
+    let mut pair = edge::faces(b, first, None)?;
+    pair.sort();
+    let [f, g] = *pair.as_slice() else {
+        return Ok(None);
+    };
+    for &e in edges {
+        let mut on = edge::faces(b, e, None)?;
+        on.sort();
+        if on != pair || edge::is_closed(b, e)? {
+            return Ok(None);
+        }
+    }
+    let axis = |x: FaceId| -> Result<Option<(Point3, Vec3)>> {
+        Ok(match b.face(x)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Cone(c)) if c.is_cylinder() => {
+                let p = *c.rev().position();
+                Some((p.origin(), p.z_axis()))
+            }
+            _ => None,
+        })
+    };
+    let (Some(af), Some(ag)) = (axis(f)?, axis(g)?) else {
+        return Ok(None);
+    };
+    // each vertex of the run and how many of its edges end there
+    let mut count: Vec<(VertexId, usize)> = Vec::new();
+    for &e in edges {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        for v in [s, z].into_iter().flatten() {
+            match count.iter_mut().find(|(w, _)| *w == v) {
+                Some((_, n)) => *n += 1,
+                None => count.push((v, 1)),
+            }
+        }
+    }
+    if count.iter().any(|&(_, n)| n > 2) {
+        return Ok(None);
+    }
+    let ends: Vec<VertexId> = count
+        .iter()
+        .filter(|&&(_, n)| n == 1)
+        .map(|&(v, _)| v)
+        .collect();
+    let [ta, tb] = *ends.as_slice() else {
+        return Ok(None);
+    };
+    let radial = |(o, d): (Point3, Vec3), p: Point3| {
+        let w = p - o;
+        (w - d * w.dot(d)).unitize().ok()
+    };
+    let mut touch = true;
+    for v in [ta, tb] {
+        let p = vertex::point(b, v)?;
+        touch &= match (radial(af, p), radial(ag, p)) {
+            (Some(x), Some(y)) => x.cross(y).length() <= TOUCH_SINE,
+            _ => false,
+        };
+    }
+    if !touch {
+        return Ok(None);
+    }
+    // where each face's seam ends
+    let mut seam_ends = Vec::new();
+    for x in [f, g] {
+        let mut at: Vec<VertexId> = Vec::new();
+        for e in crate::topology::face::p4::edges(b, x, None, false, None)? {
+            if edge::faces(b, e, None)?.as_slice() == [x] && edge::is_seam(k, b, e)? {
+                let (s, z) = edge::start_end_vertices(b, e)?;
+                at.extend([s, z].into_iter().flatten());
+            }
+        }
+        seam_ends.push((x, at));
+    }
+    let on_run = |v: &VertexId| count.iter().any(|(w, _)| w == v);
+    // the vertices inside the half where nothing but two of its pieces meet
+    let mut joins = Vec::new();
+    for &(v, n) in &count {
+        if n == 2 && vertex::edges(b, v, None)?.len() == 2 {
+            joins.push(v);
+        }
+    }
+    let touched = seam_ends.iter().any(|(_, at)| at.iter().any(on_run));
+    if !touched && joins.is_empty() {
+        return Ok(None);
+    }
+    let target = [ta, tb]
+        .into_iter()
+        .find(|t| seam_ends.iter().any(|(_, at)| at.contains(t)))
+        .unwrap_or(ta);
+    let p = vertex::point(b, target)?;
+    let turns = if touched {
+        seam_ends
+            .into_iter()
+            .filter(|(_, at)| !at.is_empty() && !at.contains(&target))
+            .map(|(x, _)| (x, p))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Some(Tips {
+        faces: [f, g],
+        turns,
+        joins,
+    }))
+}
+
+/// What [`tip_turns`] plans for a half of a mitre.
+struct Tips {
+    /// The half's two faces.
+    faces: [FaceId; 2],
+    /// Each face whose seam is turned, with the end it is turned through.
+    turns: Vec<(FaceId, Point3)>,
+    /// The vertices inside the half where only two of its pieces meet.
+    joins: Vec<VertexId>,
+}
+
+/// Whether `s` is a cylinder: a cone of no angle.
+fn is_cylinder(s: &Surface) -> bool {
+    matches!(s.kind(), SurfaceKind::Cone(c) if c.is_cylinder())
+}
+
+/// A point of face `f`'s seam: an end of an edge with the face on both its sides. `None` for a
+/// face without a seam.
+///
+/// # Errors
+/// Those of the topology walks and the seam test.
+fn seam_point(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Point3>> {
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        if edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
+            let (s, _) = edge::start_end_vertices(b, e)?;
+            if let Some(v) = s {
+                return Ok(Some(vertex::point(b, v)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// `surface`, a cylinder whose seam runs through `seam`, turned about its axis so that its seam
+/// runs through `p`: by the angle about the axis from `seam` to `p`, whatever angle its
+/// parameterisation starts its seam at ([`turned_by`]). `None` for another surface, or a point
+/// on the axis.
+///
+/// # Errors
+/// Those of placing the surface.
+fn cylinder_seam_through(
+    k: &Kernel,
+    surface: &Surface,
+    seam: Point3,
+    p: Point3,
+) -> Result<Option<Surface>> {
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(None);
+    };
+    if !c.is_cylinder() {
+        return Ok(None);
+    }
+    let position = *c.rev().position();
+    let (Some(from), Some(to)) = (angle_about(&position, seam), angle_about(&position, p)) else {
+        return Ok(None);
+    };
+    Ok(Some(turned_by(k, surface, &position, to - from)?))
 }
 
 /// The faces of the seam edges at vertex `at` other than `e` and `n` (each with both its sides
@@ -643,13 +1112,18 @@ fn on_cones_or_spheres(b: &Brep, x: EdgeId) -> Result<bool> {
     Ok(cones || spheres)
 }
 
-/// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`, where
-/// the chain runs on through `at` into another of its edges (a corner of the chain): for each
-/// other edge S at `at` not of the chain `edges`, proved no longer than `reach`, each seam split
-/// X ([`split_of`]) at S's other end whose faces include a face of both `e` and S, the face the
-/// blend rolls on, which X narrows to a strip as wide as S. Joined, the strip is the face again
-/// and S runs on to the next edge, so the corner's rails end on it. (At an end of the chain the
-/// round ends on, or rolls over, the faces past it, solidcraft#17345: none is taken there.)
+/// Not upstream (solidcraft#20980): the seam splits beside chain edge `e` at its end `at`: for
+/// each other edge S at `at` not of the chain `edges`, proved no longer than `reach`, each seam
+/// split X ([`split_of`]) at S's other end whose faces include a face of both `e` and S, the
+/// face the blend rolls on, which X narrows to a strip as wide as S. Joined, the strip is the
+/// face again and S runs on to the next edge, so the blend's rails end on it.
+/// - Where the chain runs on through `at` into another of its edges (a corner of the chain):
+///   every such split.
+/// - At an end of the chain: only a split that runs from S's far end up to the chain
+///   (solidcraft#26811). The chain, S and X then close the face off as a wedge with its tip
+///   on the chain, and a rail that passes S's far end has no edge of the wedge to end on. Any
+///   other split there is left: the round ends on, or rolls over, the faces past it
+///   (solidcraft#17345).
 ///
 /// # Errors
 /// Those of the topology walks, the length enclosure and of reading a split.
@@ -663,9 +1137,7 @@ fn splits_beside(
 ) -> Result<Vec<SeamSplit>> {
     let mut found = Vec::new();
     let through = vertex::edges(b, at, None)?;
-    if !through.iter().any(|&x| x != e && edges.contains(&x)) {
-        return Ok(found);
-    }
+    let corner = through.iter().any(|&x| x != e && edges.contains(&x));
     let on_e = edge::faces(b, e, None)?;
     for side in through {
         if edges.contains(&side) || edge::is_closed(b, side)? {
@@ -687,7 +1159,18 @@ fn splits_beside(
             if !narrows {
                 continue;
             }
-            if let Some(split) = split_of(k, b, x)? {
+            let Some(split) = split_of(k, b, x)? else {
+                continue;
+            };
+            // at an end of the chain, only a split that runs up to the chain
+            let mut to_chain = corner;
+            for &v in &split.ends {
+                if to_chain {
+                    break;
+                }
+                to_chain = v != far && vertex::edges(b, v, None)?.iter().any(|y| edges.contains(y));
+            }
+            if to_chain {
                 beside.push(split);
             }
         }
@@ -778,6 +1261,111 @@ fn no_longer_than(k: &Kernel, b: &Brep, e: EdgeId, limit: f64) -> Result<bool> {
         Err(SolidError::Unsupported { .. }) => Ok(false),
         Err(x) => Err(x),
     }
+}
+
+/// Whether piece `piece` of the chain `edges`, one end at the seam's vertex `at`, is proved no
+/// longer than the blend reaches along it from its other end: `reach` (how far the blend
+/// reaches from its edge at a right wedge) times the factor of the chain's corner there
+/// ([`corner_reach_factor`]). A piece within that reach has the corner's blend run on past the
+/// seam, which the piece's solver does not reach (solidcraft#30374).
+///
+/// # Errors
+/// Those of the topology walks, the curve evaluation and the length enclosure.
+fn within_corner_reach(
+    k: &Kernel,
+    b: &Brep,
+    piece: EdgeId,
+    at: VertexId,
+    edges: &[EdgeId],
+    reach: f64,
+) -> Result<bool> {
+    let (s, z) = edge::start_end_vertices(b, piece)?;
+    let far = if s == Some(at) { z } else { s };
+    let factor = match far {
+        Some(far) if far != at => {
+            corner_reach_factor(k, b, piece, far, edges, k.tolerances.ang_tol_deg)?
+        }
+        _ => 1.0,
+    };
+    no_longer_than(k, b, piece, reach * factor)
+}
+
+/// How far, in sizes, a blend reaches along edge `e` of the chain `edges` from its end `v`: the
+/// most, at least 1, over each other edge X of the chain at `v` that shares a face with `e` (a
+/// corner of the chain), of cot(a / 2), a the angle at `v` between `e` and X leaving it. Only
+/// the chain's own edges count: an edge not blended there (a seam, a wall's edge where the
+/// chain ends) bounds no blend that runs on along `e`. A ball of radius r against the two
+/// walls the edges bound, upright on the face both lie on, sits on the angle's bisector and
+/// touches each edge r cot(a / 2) from `v`: past r where the edges meet at less than a right
+/// angle (a pocket's side wall meeting a round boss at 48.19 degrees, 2.236 r). An edge that
+/// leaves `v` along `e` within `ang_tol_deg` (a cusp: a line running tangentially into an arc,
+/// the face between them narrowing to nothing, solidcraft#22151) makes no wedge for the ball,
+/// and the blend corner's Roll-over takes it; it adds nothing, nor does an edge whose tangent
+/// there cannot be evaluated. The factor is therefore at most cot(`ang_tol_deg` / 2).
+///
+/// # Errors
+/// Those of the topology walks and an evaluation's cancellation.
+fn corner_reach_factor(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    v: VertexId,
+    edges: &[EdgeId],
+    ang_tol_deg: f64,
+) -> Result<f64> {
+    // the cosine of the angle within which two edges leaving `v` are a cusp
+    let cusp = det::cos(ang_tol_deg.to_radians());
+    let Some(te) = leaving(k, b, e, v)? else {
+        return Ok(1.0);
+    };
+    let on_e = edge::faces(b, e, None)?;
+    let mut factor: f64 = 1.0;
+    for x in vertex::edges(b, v, None)? {
+        if x == e
+            || !edges.contains(&x)
+            || !edge::faces(b, x, None)?.iter().any(|f| on_e.contains(f))
+        {
+            continue;
+        }
+        let Some(tx) = leaving(k, b, x, v)? else {
+            continue;
+        };
+        // cot(a / 2) = sqrt((1 + cos a) / (1 - cos a)), the tangents of unit length
+        let c = te.dot(tx).clamp(-1.0, 1.0);
+        if c <= 0.0 || c >= cusp {
+            // a right angle or wider: the ball reaches r or less along the piece; or a cusp
+            continue;
+        }
+        factor = factor.max(((1.0 + c) / (1.0 - c)).sqrt());
+    }
+    Ok(factor)
+}
+
+/// The unit tangent of edge `e` leaving its end `v` (into the edge); `None` for an edge
+/// without a curve, an evaluation that fails, or a tangent of zero length. A closed edge leaves
+/// `v` from its start.
+///
+/// # Errors
+/// Those of the topology walks; the evaluation's that [`ignored`] passes on (a cancellation,
+/// `Unported`, out of fuel, not certified).
+fn leaving(k: &Kernel, b: &Brep, e: EdgeId, v: VertexId) -> Result<Option<Vec3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let from_start = edge::start_vertex(b, e)? == Some(v);
+    let t = if from_start {
+        interval.min()
+    } else {
+        interval.max()
+    };
+    let pv = ignored(curve.evaluate(k, t, 1, true, true).map(Some), None)?;
+    let Some([_, d, ..]) = pv.as_deref() else {
+        return Ok(None);
+    };
+    let d = *d;
+    let d = if from_start { d } else { -d };
+    Ok(d.unitize().ok())
 }
 
 /// The surface of face `f`, a cone or a torus, turned about its axis so that its seam is in the

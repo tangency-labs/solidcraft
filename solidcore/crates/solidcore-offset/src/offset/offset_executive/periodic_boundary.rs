@@ -34,6 +34,7 @@ use crate::topology::edge::{self, NotificationStores, NotifyState};
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face;
 use crate::topology::topology;
+use crate::topology::vertex;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "offset::offset_executive::periodic_boundary";
@@ -48,9 +49,26 @@ pub(super) struct BoundaryEnd {
     pub(super) point: Point3,
 }
 
-/// (#22792) A closed rim cut between two roots: the source rim and the roots, in the order
-/// the cut runs between the branches that end at them.
-type RimCut = (EdgeId, Point3, Point3);
+/// (#22792) A rim cut between two roots: the source rim edge, the roots in the order the cut
+/// runs between the branches that end at them, and what of the edge the cut keeps.
+#[derive(Clone, Copy)]
+struct RimCut {
+    rim: EdgeId,
+    p: Point3,
+    q: Point3,
+    kept: RimKept,
+}
+
+/// (#22792) What a cut keeps of one edge of its rim.
+#[derive(Clone, Copy)]
+enum RimKept {
+    /// A rim that is one closed edge: the arc between the roots that leaves out its vertex.
+    Between,
+    /// An edge of a rim that is a closed chain of edges: this interval of its offset.
+    Piece(Extent1d),
+    /// An edge of a rim that is a closed chain of edges, wholly on the side the cut leaves out.
+    Nothing,
+}
 
 /// (#22792) What a use of a face whose seams disappear is to [`OffsetExecutive::seam_run_plan`].
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -193,6 +211,120 @@ fn rim_parameter_if_on(k: &Kernel, b: &Brep, edge: EdgeId, point: Point3) -> Res
     Ok(Some(t))
 }
 
+/// (#22792) The cut of a rim that is a closed chain of edges, between the roots `p` and `q`:
+/// for each use of `chain` (in loop order: its index in the loop, the use, its source edge),
+/// the interval of its offset the cut keeps, `None` where it keeps none of it. The chain must
+/// be closed and simple: its edges lie between the same two faces, the first starts and the
+/// last ends at the seam's foot (the one vertex both share with a seam of the run,
+/// `seam_vertices`), and each joint of two edges is a vertex of those two edges only. The kept
+/// arc runs along the chain from one root to the other and leaves out the foot, as the arc of
+/// a rim of one closed edge leaves out its vertex. `None` when the chain is not such a chain,
+/// or a root does not lie inside exactly one of its edges.
+fn rim_chain_cut(
+    k: &Kernel,
+    original: &Brep,
+    b: &Brep,
+    chain: &[(usize, EdgeuseId, EdgeId)],
+    seam_vertices: &[VertexId],
+    p: Point3,
+    q: Point3,
+) -> Result<Option<Vec<Option<Extent1d>>>> {
+    let (Some(&(_, _, first)), Some(&(_, _, last))) = (chain.first(), chain.last()) else {
+        return Ok(None);
+    };
+    let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
+        let mut faces = edge::faces(original, e, None)?;
+        faces.sort_unstable();
+        faces.dedup();
+        Ok(faces)
+    };
+    let vertices_of =
+        |e: EdgeId| -> Result<Vec<VertexId>> { Ok(original.edge(e)?.vertices.to_vec()) };
+    let faces = faces_of(first)?;
+    let last_vertices = vertices_of(last)?;
+    let mut feet = vertices_of(first)?
+        .into_iter()
+        .filter(|v| last_vertices.contains(v) && seam_vertices.contains(v));
+    let (Some(foot), None) = (feet.next(), feet.next()) else {
+        return Ok(None);
+    };
+    // from the foot along the chain back to it
+    let mut joint = foot;
+    for (i, &(_, _, e)) in chain.iter().enumerate() {
+        let [a, z] = vertices_of(e)?[..] else {
+            return Ok(None);
+        };
+        let next = if a == joint {
+            z
+        } else if z == joint {
+            a
+        } else {
+            return Ok(None);
+        };
+        if next == joint || faces_of(e)? != faces {
+            return Ok(None);
+        }
+        match chain.get(i + 1) {
+            None if next != foot => return Ok(None),
+            None => {}
+            Some(&(_, _, following)) => {
+                let mut at = vertex::edges(original, next, None)?;
+                at.sort_unstable();
+                at.dedup();
+                let mut pair = vec![e, following];
+                pair.sort_unstable();
+                if next == foot || at != pair {
+                    return Ok(None);
+                }
+            }
+        }
+        joint = next;
+    }
+    // a root's place along the chain: the edge it lies inside, and its parameter there, signed
+    // to grow along the loop
+    let place = |point: Point3| -> Result<Option<(usize, f64)>> {
+        let mut found = None;
+        for (i, &(_, u, _)) in chain.iter().enumerate() {
+            let e = edge_of(b, u)?;
+            let interval = b.edge(e)?.interval;
+            let Some(t) = rim_parameter_if_on(k, b, e, point)? else {
+                continue;
+            };
+            if found.is_some() || !(interval.min() < t && t < interval.max()) {
+                return Ok(None);
+            }
+            let forward = eu::orientation(b, u)? == OrientType::Same;
+            found = Some((i, if forward { t } else { -t }));
+        }
+        Ok(found)
+    };
+    let (Some(a), Some(z)) = (place(p)?, place(q)?) else {
+        return Ok(None);
+    };
+    let (lo, hi) = if a.0 < z.0 || (a.0 == z.0 && a.1 < z.1) {
+        (a, z)
+    } else if z.0 < a.0 || (z.0 == a.0 && z.1 < a.1) {
+        (z, a)
+    } else {
+        return Ok(None);
+    };
+    let mut pieces = Vec::new();
+    for (i, &(_, u, _)) in chain.iter().enumerate() {
+        let interval = b.edge(edge_of(b, u)?)?.interval;
+        let forward = eu::orientation(b, u)? == OrientType::Same;
+        let parameter = |along: f64| if forward { along } else { -along };
+        let (start, end) = if forward {
+            (interval.min(), interval.max())
+        } else {
+            (interval.max(), interval.min())
+        };
+        let from = if i == lo.0 { parameter(lo.1) } else { start };
+        let to = if i == hi.0 { parameter(hi.1) } else { end };
+        pieces.push((lo.0 <= i && i <= hi.0).then(|| Extent1d::from_min_max(from, to)));
+    }
+    Ok(Some(pieces))
+}
+
 struct Plan {
     face: FaceId,
     input: FaceCurvesInput,
@@ -313,7 +445,7 @@ impl OffsetExecutive {
             // (#22792) a face beyond the cut rims whose loops are all cut rims, two or more,
             // each cut at the same two roots: its loops join into one
             let mut joined = BTreeSet::new();
-            for &(rim, _, _) in &cuts {
+            for &RimCut { rim, .. } in &cuts {
                 for g in edge::faces(original, rim, None)? {
                     if seam_faces.contains(&g) || joined.contains(&g) {
                         continue;
@@ -546,6 +678,41 @@ impl OffsetExecutive {
             vertices.push(e.vertex);
             branches.push(edge_of(original, e.edgeuse)?);
         }
+        // (#22792) the rest of each rim that is a chain of edges: an edge that continues a rim
+        // through a vertex only those two edges use, between the same two faces, is the same
+        // rim (`rim_chain_cut` checks that the chain closes). Each edge joins once, so the walk
+        // ends.
+        let faces_of = |e: EdgeId| -> Result<Vec<FaceId>> {
+            let mut faces = edge::faces(original, e, None)?;
+            faces.sort_unstable();
+            faces.dedup();
+            Ok(faces)
+        };
+        let mut chained: Vec<EdgeId> = Vec::new();
+        let mut frontier = rims.clone();
+        while let Some(e) = frontier.pop() {
+            let faces = faces_of(e)?;
+            for &v in &original.edge(e)?.vertices {
+                let mut at = vertex::edges(original, v, None)?;
+                at.sort_unstable();
+                at.dedup();
+                let [x, y] = at[..] else {
+                    continue;
+                };
+                let other = if x == e {
+                    y
+                } else if y == e {
+                    x
+                } else {
+                    continue;
+                };
+                if !rims.contains(&other) && !chained.contains(&other) && faces_of(other)? == faces
+                {
+                    chained.push(other);
+                    frontier.push(other);
+                }
+            }
+        }
         let seam = *required!(seams.first())?;
         let incidence = || {
             Failure::new(
@@ -584,7 +751,7 @@ impl OffsetExecutive {
             if seams.contains(&source) {
                 return Ok(RunKind::Seam);
             }
-            if rims.contains(&source) {
+            if rims.contains(&source) || chained.contains(&source) {
                 return Ok(RunKind::Rim);
             }
             let v = &original.edge(source)?.vertices;
@@ -655,25 +822,6 @@ impl OffsetExecutive {
                         .copied()
                         .filter(|&r| kinds.get(r) == Some(&RunKind::Rim))
                         .collect();
-                    let [rim_at] = rim_uses.as_slice() else {
-                        return Err(incidence());
-                    };
-                    let rim_at = *rim_at;
-                    let rim = *required!(source_edges.get(rim_at))?;
-                    let rim_vertices = &original.edge(rim)?.vertices;
-                    let mut far_of_seam = false;
-                    for &r in &run {
-                        let e = *required!(source_edges.get(r))?;
-                        if kinds.get(r) == Some(&RunKind::Seam)
-                            && original
-                                .edge(e)?
-                                .vertices
-                                .iter()
-                                .any(|v| rim_vertices.contains(v))
-                        {
-                            far_of_seam = true;
-                        }
-                    }
                     let first = *required!(run.first())?;
                     let last = *required!(run.last())?;
                     let before = wrap(first + n - 1);
@@ -690,6 +838,68 @@ impl OffsetExecutive {
                     ) else {
                         return Err(incidence());
                     };
+                    let mut seam_vertices: Vec<VertexId> = Vec::new();
+                    for &r in &run {
+                        if kinds.get(r) == Some(&RunKind::Seam) {
+                            let e = *required!(source_edges.get(r))?;
+                            seam_vertices.extend(original.edge(e)?.vertices.iter().copied());
+                        }
+                    }
+                    // (#22792) a rim of several edges (Split Body leaves the rim of a ball cut
+                    // by a plane as two arcs): a closed chain between the same two faces
+                    if rim_uses.len() > 1 {
+                        let rim_at: Vec<(usize, EdgeuseId, EdgeId)> = rim_uses
+                            .iter()
+                            .map(|&r| {
+                                Ok((
+                                    r,
+                                    *required!(uses.get(r))?,
+                                    *required!(source_edges.get(r))?,
+                                ))
+                            })
+                            .collect::<Result<_>>()?;
+                        let consecutive = run
+                            .iter()
+                            .position(|&r| Some(&r) == rim_uses.first())
+                            .and_then(|from| run.get(from..from + rim_uses.len()))
+                            == Some(rim_uses.as_slice());
+                        let Some(pieces) = consecutive
+                            .then(|| {
+                                rim_chain_cut(
+                                    k,
+                                    original,
+                                    b,
+                                    &rim_at,
+                                    &seam_vertices,
+                                    p.point,
+                                    q.point,
+                                )
+                            })
+                            .transpose()?
+                            .flatten()
+                        else {
+                            return Err(incidence());
+                        };
+                        for ((r, _, rim), piece) in rim_at.into_iter().zip(pieces) {
+                            if let Some(piece) = piece {
+                                kept.push((r, Some(piece)));
+                            }
+                            cuts.push(RimCut {
+                                rim,
+                                p: p.point,
+                                q: q.point,
+                                kept: piece.map_or(RimKept::Nothing, RimKept::Piece),
+                            });
+                        }
+                        continue;
+                    }
+                    let [rim_at] = rim_uses.as_slice() else {
+                        return Err(incidence());
+                    };
+                    let rim_at = *rim_at;
+                    let rim = *required!(source_edges.get(rim_at))?;
+                    let rim_vertices = &original.edge(rim)?.vertices;
+                    let far_of_seam = rim_vertices.iter().any(|v| seam_vertices.contains(v));
                     if rim_vertices.is_empty()
                         || rim_vertices.first() != rim_vertices.last()
                         || !far_of_seam
@@ -715,7 +925,12 @@ impl OffsetExecutive {
                     // The rim's vertex is the far end of the seam, so the arc through it is the
                     // seam's side; validate_plan verifies the direction against both ends.
                     kept.push((rim_at, Some(Extent1d::from_min_max(tp, tq))));
-                    cuts.push((rim, p.point, q.point));
+                    cuts.push(RimCut {
+                        rim,
+                        p: p.point,
+                        q: q.point,
+                        kept: RimKept::Between,
+                    });
                 }
             } else {
                 kept.extend((0..n).map(|i| (i, None)));
@@ -769,10 +984,12 @@ impl OffsetExecutive {
         ))
     }
 
-    /// (#22792) The image of `source_face`, beyond cut rims, when every use of its loops is
-    /// a rim of `cuts`, two or more, each cut at the same two roots: the loops join into one,
-    /// each rim cut to its arc between the roots that leaves out its own vertex. `None` for
-    /// any other face, which the later steps resolve as before.
+    /// (#22792) The image of `source_face`, beyond cut rims, when it has two or more loops and
+    /// every use of them is a rim of `cuts`, each cut at the same two roots: the loops join
+    /// into one, each rim cut to its arc between the roots that leaves out its own vertex
+    /// (its seam's foot, for a rim that is a chain of edges). Loops are counted, not uses: a
+    /// face with one loop has nothing to join, though its loop may be a chain of several
+    /// edges. `None` for any other face, which the later steps resolve as before.
     fn joined_rims_plan(
         &mut self,
         k: &Kernel,
@@ -789,23 +1006,26 @@ impl OffsetExecutive {
         if eu::faceuse_orientation(b, fu)? != OrientType::Same {
             fu = required!(eu::faceuse_mate(b, fu)?)?;
         }
+        // one entry per use: a rim that is a chain of edges gives one per edge, so the loops
+        // are counted apart
         let mut on_face = Vec::new();
-        for lu in eu::faceuse_loopuses(b, fu, false, None)? {
+        let loops = eu::faceuse_loopuses(b, fu, false, None)?;
+        for &lu in &loops {
             for u in eu::loopuse_edgeuses(b, lu)? {
                 let source = self.source_edge_of_use(original, b, u)?;
-                let Some(&cut) = cuts.iter().find(|(rim, _, _)| *rim == source) else {
+                let Some(&cut) = cuts.iter().find(|c| c.rim == source) else {
                     return Ok(None);
                 };
                 on_face.push(cut);
             }
         }
-        let Some(&(_, p, q)) = on_face.first() else {
+        let Some(&RimCut { p, q, .. }) = on_face.first() else {
             return Ok(None);
         };
-        if on_face.len() < 2
+        if loops.len() < 2
             || !on_face
                 .iter()
-                .all(|&(_, a, z)| (same(a, p) && same(z, q)) || (same(a, q) && same(z, p)))
+                .all(|c| (same(c.p, p) && same(c.q, q)) || (same(c.p, q) && same(c.q, p)))
         {
             return Ok(None);
         }
@@ -835,35 +1055,67 @@ impl OffsetExecutive {
         let mut curves = Vec::new();
         let mut uvs = Vec::new();
         for lu in eu::faceuse_loopuses(b, fu, false, None)? {
+            // (#22792) each use's kept interval, in loop order, and whether it starts at a
+            // root: a rim of one closed edge keeps one arc, from root to root; a rim that is a
+            // chain of edges keeps pieces of them, from one root to the other, so the loop is
+            // taken from the piece that starts at a root
+            let mut pieces: Vec<(EdgeuseId, Extent1d, bool)> = Vec::new();
             for u in eu::loopuse_edgeuses(b, lu)? {
                 let source_edge = self.source_edge_of_use(original, b, u)?;
                 old_uses.push(u);
-                let &(_, p, q) = cuts
-                    .iter()
-                    .find(|(rim, _, _)| *rim == source_edge)
-                    .ok_or_else(|| {
+                let &RimCut { p, q, kept, .. } =
+                    cuts.iter().find(|c| c.rim == source_edge).ok_or_else(|| {
                         unsupported("a joined loop holds an incidence that is not cut")
                     })?;
                 let rim_edge = edge_of(b, u)?;
                 let record = b.edge(rim_edge)?;
-                if record.vertices.first() != record.vertices.last() {
-                    return Err(unsupported("a cut rim's offset is not closed"));
+                match kept {
+                    RimKept::Nothing => {}
+                    RimKept::Piece(piece) => {
+                        let at_root = if eu::orientation(b, u)? == OrientType::Same {
+                            piece.min() != record.interval.min()
+                        } else {
+                            piece.max() != record.interval.max()
+                        };
+                        pieces.push((u, piece, at_root));
+                    }
+                    RimKept::Between => {
+                        if record.vertices.first() != record.vertices.last() {
+                            return Err(unsupported("a cut rim's offset is not closed"));
+                        }
+                        let tp = rim_parameter(k, b, rim_edge, p)?;
+                        let tq = rim_parameter(k, b, rim_edge, q)?;
+                        if tp == tq
+                            || ![tp, tq]
+                                .iter()
+                                .all(|&t| record.interval.min() < t && t < record.interval.max())
+                        {
+                            return Err(unsupported(
+                                "boundary roots do not cut the interior of their closed rim",
+                            ));
+                        }
+                        pieces.push((u, Extent1d::from_min_max(tp, tq), true));
+                    }
                 }
+            }
+            let mut at_root = pieces
+                .iter()
+                .enumerate()
+                .filter(|(_, x)| x.2)
+                .map(|(i, _)| i);
+            let (Some(start), None) = (at_root.next(), at_root.next()) else {
+                return Err(unsupported(
+                    "a cut rim's loop does not run from one root to the other",
+                ));
+            };
+            let (Some(head), Some(tail)) = (pieces.get(start..), pieces.get(..start)) else {
+                return Err(unsupported("a cut rim's loop has no piece at its start"));
+            };
+            for &(u, piece, _) in head.iter().chain(tail) {
+                let record = b.edge(edge_of(b, u)?)?;
                 let mut curve = required!(record.curve.as_ref())?.copy(k)?;
                 let mut uv = self.boundary_uv(k, original, b, u)?;
-                let tp = rim_parameter(k, b, rim_edge, p)?;
-                let tq = rim_parameter(k, b, rim_edge, q)?;
-                if tp == tq
-                    || ![tp, tq]
-                        .iter()
-                        .all(|&t| record.interval.min() < t && t < record.interval.max())
-                {
-                    return Err(unsupported(
-                        "boundary roots do not cut the interior of their closed rim",
-                    ));
-                }
-                let interval =
-                    common_trim_interval(k, &[&curve, &uv], Extent1d::from_min_max(tp, tq), OP)?;
+                let interval = common_trim_interval(k, &[&curve, &uv], piece, OP)?;
                 trim_unsnapped(k, &mut curve, interval, OP)?;
                 trim_unsnapped(k, &mut uv, interval, OP)?;
                 curves.push(Some(curve));
@@ -1060,7 +1312,7 @@ impl OffsetExecutive {
                 }
             }
             for (v, tolerance) in vertex_copies {
-                crate::topology::vertex::set_tolerance(b, v, tolerance, true, false)?;
+                vertex::set_tolerance(b, v, tolerance, true, false)?;
             }
             for old in [source_use, required!(eu::mate(b, source_use)?)?] {
                 let old_fu = required!(eu::faceuse(b, old)?)?;

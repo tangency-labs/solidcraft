@@ -71,6 +71,10 @@
     <binary>solidcraft</binary>
     <binary>solidcraft-cli</binary>
     <mediatype>application/x-solidcraft</mediatype>
+    <mediatype>application/x-solidcraft-part</mediatype>
+    <mediatype>application/x-solidcraft-assembly</mediatype>
+    <mediatype>application/x-solidcraft-drawing</mediatype>
+    <mediatype>application/x-solidcraft-drawing-template</mediatype>
     <!-- The app and desktop ids of earlier releases (docs/compatibility.md). -->
     <id>ai.storyteller.solidcraft</id>
     <id>ai.storyteller.solidcraft.desktop</id>

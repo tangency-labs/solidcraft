@@ -1,0 +1,377 @@
+[
+  {
+    "call": {
+      "command": "solid.dogbone",
+      "params": {
+        "diameter": "$V",
+        "edges": [
+          [
+            25.4,
+            20.32,
+            3
+          ]
+        ]
+      }
+    },
+    "field": ".diameter",
+    "note": "reads the area of the first relief's cylinder face (model.faces index 10), which is linear in the diameter; the plate has a through pocket so the edge picks can move along z",
+    "read": {
+      "path": "faces.10.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Plate"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 253.35374,
+        "text": 253.35374,
+        "unit": 253.35374
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Plate",
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "1 in",
+            "0.8 in",
+            "-0.1 in"
+          ],
+          "height": "1.2 in",
+          "length": "2 in",
+          "operation": "cut",
+          "width": "1.4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.dogbone",
+      "params": {
+        "diameter": "0.1 in",
+        "edges": [
+          [
+            25.4,
+            20.32,
+            "$V"
+          ]
+        ]
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>",
+    "note": "reads the area of the first relief's cylinder face (model.faces index 10), which is linear in the diameter; the plate has a through pocket so the edge picks can move along z",
+    "read": {
+      "path": "faces.10.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Plate"
+        }
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 101.341496,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.dogbone): invalid parameters for `solid.dogbone`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Plate",
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "1 in",
+            "0.8 in",
+            "-0.1 in"
+          ],
+          "height": "1.2 in",
+          "length": "2 in",
+          "operation": "cut",
+          "width": "1.4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.dogbone",
+      "params": {
+        "diameter": "0.1 in",
+        "edges": [
+          {
+            "point": [
+              25.4,
+              20.32,
+              "$V"
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".edges<EdgeRefs>[]<EdgeRef>.point",
+    "note": "reads the area of the first relief's cylinder face (model.faces index 10), which is linear in the diameter; the plate has a through pocket so the edge picks can move along z",
+    "read": {
+      "path": "faces.10.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Plate"
+        }
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 101.341496,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.dogbone): invalid parameters for `solid.dogbone`: an edge is a point [x,y,z], {point} or {body, index}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Plate",
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "1 in",
+            "0.8 in",
+            "-0.1 in"
+          ],
+          "height": "1.2 in",
+          "length": "2 in",
+          "operation": "cut",
+          "width": "1.4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.dogbone",
+      "params": {
+        "diameter": "0.1 in",
+        "faces": [
+          [
+            "$V",
+            12,
+            25.4
+          ]
+        ]
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>",
+    "note": "reads the area of the first relief's cylinder face (model.faces index 10), which is linear in the diameter; the plate has a through pocket so the edge picks can move along z",
+    "read": {
+      "path": "faces.10.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Plate"
+        }
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 101.341496,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.dogbone): invalid parameters for `solid.dogbone`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Plate",
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "1 in",
+            "0.8 in",
+            "-0.1 in"
+          ],
+          "height": "1.2 in",
+          "length": "2 in",
+          "operation": "cut",
+          "width": "1.4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.dogbone",
+      "params": {
+        "diameter": "0.1 in",
+        "faces": [
+          {
+            "point": [
+              "$V",
+              12,
+              25.4
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".faces<FaceRefs>[]<FaceRef>.point",
+    "note": "reads the area of the first relief's cylinder face (model.faces index 10), which is linear in the diameter; the plate has a through pocket so the edge picks can move along z",
+    "read": {
+      "path": "faces.10.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Plate"
+        }
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 101.341496,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.dogbone): invalid parameters for `solid.dogbone`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Plate",
+          "height": "1 in",
+          "length": "4 in",
+          "width": "3 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "1 in",
+            "0.8 in",
+            "-0.1 in"
+          ],
+          "height": "1.2 in",
+          "length": "2 in",
+          "operation": "cut",
+          "width": "1.4 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.dogbone",
+      "params": {
+        "diameter": "3 in",
+        "edges": [
+          [
+            25.4,
+            25.4,
+            3
+          ]
+        ],
+        "gap": "$V",
+        "style": "minimal"
+      }
+    },
+    "field": ".gap",
+    "note": "not measurable linearly: with style minimal the relief's cylinder face area is not linear in the gap (1507.38, 1162.58, 657.75 mm2 for 0.25 mm, 0.25 in, 0.5 in at diameter 3 in); the part's box does not change. A gap above about 0.5 x the radius is refused (gap too large), so v is 0.1",
+    "read": {
+      "path": "faces.12.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "Plate"
+        }
+      }
+    },
+    "recorded": {
+      "skip": "the reading isn't linear in the length (3v in reads as 7.906828566181799 mm)",
+      "unit": 1386.363889
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "Plate",
+          "height": "1 in",
+          "length": "10 in",
+          "width": "9 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            "1 in",
+            "1 in",
+            "-0.1 in"
+          ],
+          "height": "1.2 in",
+          "length": "8 in",
+          "operation": "cut",
+          "width": "7 in"
+        }
+      }
+    ],
+    "value": 0.1
+  }
+]

@@ -1,0 +1,94 @@
+{
+  "en": {
+    "ui.fillet_continuity_curvature_note": "Curvature continuous: a section without a kink in reflections where it meets flat faces (G2).",
+    "ui.fillet_types_tip": "Constant radius: one radius all along the edge.\nChord length: the width across the round stays the same, whatever angle the faces meet at.\nVariable radius: a radius at each end, and more along the edge if you add them.\nSpline: the radius along the edge follows control radii you set.\nTwo distances gives each adjacent face its own setback."
+  },
+  "ar": {
+    "ui.fillet_continuity_curvature_note": "متصل الانحناء: مقطع بلا انكسار في الانعكاسات حيث يلتقي بالوجوه المستوية (G2).",
+    "ui.fillet_types_tip": "نصف قطر ثابت: نصف قطر واحد على طول الحافة.\nطول الوتر: يبقى عرض التقويس نفسه مهما كانت الزاوية بين الوجوه.\nنصف قطر متغيّر: نصف قطر عند كل طرف، ومزيد على طول الحافة إن أضفته.\nمنحنى شريحي: يتبع نصف القطر على طول الحافة أنصاف أقطار تحكّم تحدّدها."
+  },
+  "ca": {
+    "ui.fillet_continuity_curvature_note": "Curvatura contínua: una secció sense trencament en els reflexos on troba cares planes (G2).",
+    "ui.fillet_types_tip": "Radi constant: un radi al llarg de tota l'aresta.\nLongitud de corda: l'amplada a través de l'arrodoniment es manté, sigui quin sigui l'angle amb què es troben les cares.\nRadi variable: un radi a cada extrem, i més al llarg de l'aresta si els afegiu.\nSpline: el radi al llarg de l'aresta segueix els radis de control que poseu."
+  },
+  "cs": {
+    "ui.fillet_continuity_curvature_note": "Spojitost křivosti: průřez bez zlomu v odrazech v místě, kde navazuje na rovinné plochy (G2).",
+    "ui.fillet_types_tip": "Konstantní poloměr: jeden poloměr po celé délce hrany.\nDélka tětivy: šířka zaoblení zůstává stejná bez ohledu na úhel, pod kterým se plochy stýkají.\nProměnný poloměr: poloměr na každém konci a další podél hrany, pokud je přidáte.\nSpline: poloměr podél hrany sleduje řídicí poloměry, které nastavíte."
+  },
+  "de": {
+    "ui.fillet_continuity_curvature_note": "Krümmungsstetig: ein Querschnitt ohne Knick in den Spiegelungen, wo er auf ebene Flächen trifft (G2).",
+    "ui.fillet_types_tip": "Konstanter Radius: ein Radius entlang der ganzen Kante.\nSehnenlänge: die Breite der Rundung bleibt gleich, in welchem Winkel die Flächen auch aufeinandertreffen.\nVariabler Radius: ein Radius an jedem Ende und weitere entlang der Kante, wenn Sie sie hinzufügen.\nSpline: der Radius entlang der Kante folgt Steuerradien, die Sie festlegen."
+  },
+  "es": {
+    "ui.fillet_continuity_curvature_note": "Curvatura continua: una sección sin quiebre en los reflejos donde encuentra caras planas (G2).",
+    "ui.fillet_types_tip": "Radio constante: un radio a lo largo de toda la arista.\nLongitud de cuerda: el ancho a través del redondeo se mantiene, sea el ángulo que sea de las caras.\nRadio variable: un radio en cada extremo, y más a lo largo de la arista si los añades.\nSpline: el radio a lo largo de la arista sigue los radios de control que pones."
+  },
+  "fi": {
+    "ui.fillet_continuity_curvature_note": "Kaarevuusjatkuva: profiili, jonka heijastuksissa ei ole mutkaa siinä, missä se kohtaa tasopinnat (G2).",
+    "ui.fillet_types_tip": "Vakiosäde: yksi säde koko särmän matkalla.\nJänteen pituus: pyöristyksen leveys pysyy samana, missä kulmassa pinnat kohtaavatkin.\nMuuttuva säde: säde kummassakin päässä ja lisää särmää pitkin, jos lisäät niitä.\nSplini: säde särmää pitkin seuraa asettamiasi ohjaussäteitä."
+  },
+  "fr": {
+    "ui.fillet_continuity_curvature_note": "Continuité de courbure : une section sans cassure des reflets à la jonction avec les faces planes (G2).",
+    "ui.fillet_types_tip": "Rayon constant : un seul rayon sur toute l’arête.\nLongueur de corde : la largeur de l’arrondi reste identique, quel que soit l’angle entre les faces.\nRayon variable : un rayon à chaque extrémité, et d’autres le long de l’arête si vous en ajoutez.\nSpline : le rayon le long de l’arête suit les rayons de contrôle que vous définissez."
+  },
+  "he": {
+    "ui.fillet_continuity_curvature_note": "רציף בעקמומיות: חתך בלי שבר בהשתקפויות היכן שהוא פוגש פאות מישוריות (G2).",
+    "ui.fillet_types_tip": "רדיוס קבוע: רדיוס אחד לכל אורך הקצה.\nאורך מיתר: רוחב העיגול נשאר זהה, בכל זווית שבה הפאות נפגשות.\nרדיוס משתנה: רדיוס בכל קצה, ועוד לאורך הקצה אם מוסיפים.\nספליין: הרדיוס לאורך הקצה עוקב אחרי רדיוסי בקרה שאתם קובעים."
+  },
+  "it": {
+    "ui.fillet_continuity_curvature_note": "Continuità di curvatura: una sezione senza spezzare i riflessi dove incontra le facce piane (G2).",
+    "ui.fillet_types_tip": "Raggio costante: un solo raggio lungo tutto lo spigolo.\nLunghezza della corda: la larghezza del raccordo resta la stessa, qualunque sia l'angolo tra le facce.\nRaggio variabile: un raggio a ogni estremità, e altri lungo lo spigolo se li aggiungi.\nSpline: il raggio lungo lo spigolo segue i raggi di controllo che imposti."
+  },
+  "ja": {
+    "ui.fillet_continuity_curvature_note": "曲率連続: 平面との境界で映り込みが折れない断面 (G2) にします。",
+    "ui.fillet_types_tip": "一定半径: エッジ全体を通して1つの半径で丸めます。\n弦長: 面の交わる角度にかかわらず、フィレットの幅（弦長）を一定に保ちます。\n可変半径: 始点と終点の半径に加え、必要に応じてエッジ上に中間半径を追加して変化させます。\nスプライン: 設定した制御半径に沿ってエッジの半径を変化させます。\n2 つの距離: 隣接する2つの面それぞれに個別のセットバック距離を指定します。"
+  },
+  "ka": {
+    "ui.fillet_continuity_curvature_note": "სიმრუდის უწყვეტობით: კვეთი, რომელიც ბრტყელ წახნაგებთან შეხვედრისას ანარეკლებს არ ტეხს (G2).",
+    "ui.fillet_types_tip": "მუდმივი რადიუსი: ერთი რადიუსი წიბოს მთელ სიგრძეზე.\nქორდის სიგრძე: მომრგვალების სიგანე უცვლელია, რა კუთხითაც არ უნდა ხვდებოდეს წახნაგები ერთმანეთს.\nცვლადი რადიუსი: რადიუსი თითოეულ ბოლოში და მეტი წიბოს გასწვრივ, თუ დაამატებთ.\nსპლაინი: რადიუსი წიბოს გასწვრივ თქვენ მიერ მითითებულ საკონტროლო რადიუსებს მიჰყვება."
+  },
+  "ko": {
+    "ui.fillet_continuity_curvature_note": "곡률 연속: 평면과 만나는 곳에서 반사가 꺾이지 않는 단면(G2).",
+    "ui.fillet_types_tip": "일정한 반지름: 모서리 전체에 하나의 반지름.\n현 길이: 면이 어떤 각도로 만나든 라운드의 폭이 같습니다.\n가변 반지름: 양 끝의 반지름과, 추가하면 모서리를 따라 더.\n스플라인: 모서리를 따라 반지름이 설정한 제어 반지름을 따릅니다."
+  },
+  "lv": {
+    "ui.fillet_continuity_curvature_note": "Izliekuma nepārtrauktība: šķērsgriezums bez lūzuma atspulgos tur, kur tas satiekas ar plakanām skaldnēm (G2).",
+    "ui.fillet_types_tip": "Nemainīgs rādiuss: viens rādiuss visā šķautnes garumā.\nHordas garums: platums pāri noapaļojumam paliek nemainīgs neatkarīgi no leņķa, kādā skaldnes satiekas.\nMainīgs rādiuss: rādiuss katrā galā un vēl citi gar šķautni, ja tos pievienojat.\nSplains: rādiuss gar šķautni seko jūsu iestatītajiem kontrolrādiusiem."
+  },
+  "pl": {
+    "ui.fillet_continuity_curvature_note": "Ciągłość krzywizny: przekrój bez załamania odbić w miejscu styku z płaskimi ścianami (G2).",
+    "ui.fillet_types_tip": "Stały promień: jeden promień na całej krawędzi.\nDługość cięciwy: szerokość zaokrąglenia pozostaje taka sama, niezależnie od kąta między ścianami.\nZmienny promień: promień na każdym końcu i dodatkowe wzdłuż krawędzi, jeśli je dodasz.\nSplajn: promień wzdłuż krawędzi przechodzi płynnie przez ustawione promienie kontrolne."
+  },
+  "pt-BR": {
+    "ui.fillet_continuity_curvature_note": "Continuidade de curvatura: uma seção sem dobra nos reflexos onde encontra faces planas (G2).",
+    "ui.fillet_types_tip": "Raio constante: um único raio ao longo de toda a aresta.\nComprimento da corda: a largura através do arredondamento permanece a mesma, qualquer que seja o ângulo entre as faces.\nRaio variável: um raio em cada extremidade, e mais ao longo da aresta se você os adicionar.\nSpline: o raio ao longo da aresta segue raios de controle que você define."
+  },
+  "ru": {
+    "ui.fillet_continuity_curvature_note": "Непрерывность кривизны: сечение без излома в отражениях там, где оно встречается с плоскими гранями (G2).",
+    "ui.fillet_types_tip": "Постоянный радиус: один радиус вдоль всего ребра.\nДлина хорды: ширина скругления остаётся одинаковой при любом угле между гранями.\nПеременный радиус: радиус на каждом конце и дополнительные вдоль ребра, если их добавить.\nСплайн: радиус вдоль ребра следует заданным управляющим радиусам."
+  },
+  "sr": {
+    "ui.fillet_continuity_curvature_note": "Непрекидна закривљеност: пресек без прелома у рефлексијама где се сусреће са равним лицима (G2).",
+    "ui.fillet_types_tip": "Константан полупречник: један полупречник целом дужином ивице.\nДужина тетиве: ширина преко заобљења остаје иста, без обзира на угао под којим се лица сусрећу.\nПроменљиви полупречник: полупречник на сваком крају и више дуж ивице ако их додате.\nСплајн: полупречник дуж ивице прати контролне полупречнике које постављате."
+  },
+  "tr": {
+    "ui.fillet_continuity_curvature_note": "Eğrilik sürekliliği: düz yüzeylerle buluştuğu yerlerde yansımalarda kırılma olmayan bir kesit (G2).",
+    "ui.fillet_types_tip": "Sabit yarıçap: kenar boyunca tek bir yarıçap.\nKiriş uzunluğu: yüzeyler hangi açıyla buluşursa buluşsun yuvarlatma genişliği aynı kalır.\nDeğişken yarıçap: her iki uçta birer yarıçap ve isterseniz kenar boyunca ek yarıçaplar.\nSpline: kenar boyunca yarıçap, belirlediğiniz kontrol yarıçaplarını izler."
+  },
+  "uk": {
+    "ui.fillet_continuity_curvature_note": "Неперервна кривина: переріз без зламу у відбиттях у місці з'єднання з плоскими гранями (G2).",
+    "ui.fillet_types_tip": "Сталий радіус: один радіус уздовж усього ребра.\nДовжина хорди: ширина заокруглення лишається незмінною за будь-якого кута між гранями.\nЗмінний радіус: радіус на кожному кінці та більше вздовж ребра, якщо їх додати.\nСплайн: радіус уздовж ребра підкоряється заданим контрольним радіусам.\nДві відстані дають кожній суміжній грані власний відступ."
+  },
+  "vi": {
+    "ui.fillet_continuity_curvature_note": "Liên tục độ cong: mặt cắt không làm gãy phản chiếu tại nơi gặp các mặt phẳng (G2).",
+    "ui.fillet_types_tip": "Bán kính không đổi: một bán kính dọc suốt cạnh.\nĐộ dài dây cung: độ rộng ngang đường bo giữ nguyên, bất kể góc gặp nhau của các mặt.\nBán kính thay đổi: một bán kính ở mỗi đầu, và thêm dọc cạnh nếu bạn thêm vào.\nSpline: bán kính dọc cạnh theo các bán kính điều khiển bạn đặt."
+  },
+  "zh": {
+    "ui.fillet_continuity_curvature_note": "曲率连续：与平面相接处反射没有折痕的截面 (G2)。",
+    "ui.fillet_types_tip": "恒定半径：整条边一个半径。\n弦长：无论面以什么角度相交，圆角宽度都相同。\n可变半径：两端各一个半径，添加后沿边还有更多。\n样条：沿边的半径跟随您设置的控制半径。"
+  },
+  "zh-TW": {
+    "ui.fillet_continuity_curvature_note": "曲率連續：與平面相接處反射沒有折痕的截面 (G2)。",
+    "ui.fillet_types_tip": "恆定半徑：整條邊一個半徑。\n弦長：無論面以什麼角度相交，圓角寬度都相同。\n可變半徑：兩端各一個半徑，添加後沿邊還有更多。\n樣條：沿邊的半徑跟隨您設置的控制半徑。"
+  }
+}

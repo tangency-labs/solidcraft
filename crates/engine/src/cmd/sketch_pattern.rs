@@ -9,6 +9,7 @@ use crate::schema::sketch_modify::PatternResult;
 
 pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
     let cmd = if circular { "sketch.pattern.circular" } else { "sketch.pattern.rectangular" };
+    let sketch_id = super::sketch_store::target(s, p, cmd).ok();
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
         if sk.patterns.len() >= solidcraft_sketch::limits::max_constraints() {
             return Err(bad(cmd, "too many sketch patterns"));
@@ -262,15 +263,103 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions,
             count_expression,
         };
+        // Only a sketch a thin extrude follows has curves to take out of it, so only then are the
+        // copies' ids collected.
+        let followed = sketch_id.filter(|id| {
+            doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == *id))
+        });
+        let copies_before: Vec<String> = if followed.is_some() {
+            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect()
+        } else {
+            Vec::new()
+        };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
+        // A pattern that now makes fewer copies deletes their curves: a thin extrude that followed
+        // them stops following them instead of failing on an unknown curve (#30887).
+        if let Some(sketch_id) = followed {
+            let now: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
+            let gone: std::collections::HashSet<&str> = copies_before.iter().map(String::as_str).filter(|id| !now.contains(id)).collect();
+            if !gone.is_empty() {
+                for f in &mut doc.features {
+                    if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
+                        && sketch.0 == sketch_id
+                    {
+                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
+                        if !kept.is_empty() {
+                            thin.curves = kept;
+                        }
+                    }
+                }
+            }
+        }
+        let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let curves: Vec<_> = pattern.instances.iter().flat_map(|instance| instance.curves.iter().take(reported_curve_count).cloned()).collect();
         let constraints: Vec<_> = pattern.instances.iter().flat_map(|i| i.constraints.iter().cloned()).collect();
-        Ok((id, center_id, curves, constraints))
+        Ok((id, center_id, curves, constraints, dimensions))
     })?;
-    let (pattern, center, curves, constraints) = out;
-    reply(cmd, PatternResult { pattern, center, curves, constraints, sketch: info, created: None, param_warnings: Vec::new() })
+    let (pattern, center, curves, constraints, dimensions) = out;
+    s.doc_mut().prune_model_params();
+    reply(cmd, PatternResult { pattern, center, curves, constraints, dimensions, sketch: info, created: None, param_warnings: Vec::new() })
+}
+
+/// One spacing dimension for each direction of a rectangular pattern set by count and spacing
+/// with a copy along it, as `sketch.offset` makes one for its distance. Its parameter takes the
+/// spacing's expression. A spacing the call gives changes a driving dimension's parameter. For a
+/// driven one, only the spacing it has is taken. A direction that no longer steps loses its
+/// dimension, and the pattern keeps a driving one's expression.
+fn spacing_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, index: usize, p: &Value, cmd: &str) -> Result<Vec<String>> {
+    let pattern = sk.patterns.get(index).cloned().ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
+    let SketchPatternKind::Rectangular { count, count2, spacing, spacing2, row, row2, .. } = &pattern.kind else {
+        return Ok(Vec::new());
+    };
+    let mut every = Vec::new();
+    let mut expressions = pattern.expressions.clone();
+    for (second, n, value, row, key) in [(false, *count, *spacing, row, "spacing"), (true, *count2, *spacing2, row2, "spacing2")] {
+        let existing = sk
+            .constraints
+            .iter()
+            .find(|c| matches!(&c.kind, ConstraintKind::PatternSpacing { pattern: id, second: s, .. } if *id == pattern.id && *s == second))
+            .cloned();
+        if n < 2 || row.distance != PatternDistance::CountSpacing {
+            if let Some(c) = existing {
+                if let Some(param) = c.param.as_deref().and_then(|p| doc.param(p)) {
+                    expressions.entry(key.to_string()).or_insert_with(|| param.expr.clone());
+                }
+                sk.constraints.retain(|k| k.id != c.id);
+            }
+            continue;
+        }
+        let expression = expressions.remove(key).unwrap_or_else(|| doc.design_length(value).1);
+        match existing {
+            None => {
+                let param = doc.new_model_param(&expression, "mm").map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+                every.push(sk.add_constraint(ConstraintKind::PatternSpacing { pattern: pattern.id.clone(), second, value }, Some(param))?);
+            }
+            Some(c) => {
+                if p.get(key).is_some() {
+                    let Some(param) = c.param.as_deref() else {
+                        // The pattern's window sends a driven spacing to the 6 places `design_length` keeps.
+                        if c.kind.value().is_some_and(|set| (set - value).abs() <= 1e-6) {
+                            every.push(c.id);
+                            continue;
+                        }
+                        return Err(bad(cmd, format!("other constraints set the {key}: make {} driving to give it", c.id)));
+                    };
+                    doc.change_param(param, &expression, None, None).map_err(|e| bad(cmd, format!("{key}: {e}")))?;
+                    if let Some(slot) = sk.constraints.iter_mut().find(|k| k.id == c.id) {
+                        slot.kind.set_value(value);
+                    }
+                }
+                every.push(c.id);
+            }
+        }
+    }
+    if let Some(slot) = sk.patterns.get_mut(index) {
+        slot.expressions = expressions;
+    }
+    Ok(every)
 }
 
 /// Direction `k`'s row (`1` or `2`) as its distance type reads `extent<k>`, `spacing_list<k>` and

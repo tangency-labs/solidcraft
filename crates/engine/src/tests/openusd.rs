@@ -3,6 +3,7 @@
 //! file, the prim tree as nested components. Expected boxes are those the design's own
 //! dimensions give; nothing is taken from SolidCraft's output.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 use super::run;
@@ -589,8 +590,9 @@ fn physics_writes_joints_grounding_and_mass() {
 /// With `physics`, gears and a rack couple their joints as PhysX does: G1 (radius 10) meshing G2
 /// (radius 20) turns it half as far the other way, a PhysX gear joint of ratio 0.5 from G1's
 /// hinge to G2's; a 10 mm pinion moves its rack 10 mm per radian, 0.1 rad/mm, which the stage
-/// writes in degrees per metre. An internal gear turns its mate the same way, which PhysX's gear
-/// joint does not: it is left out with a warning.
+/// writes in degrees per metre. An internal gear turns its mate the same way: G3 (radius 15)
+/// inside G2 turns 20/15 as far the same way, which CADIR states as the signed ratio 4/3 (cadmpeg
+/// 0.7.0) and PhysX as gearRatio −4/3.
 #[test]
 fn physics_writes_gears_and_racks_as_couplings() {
     let dir = temp_dir("gears");
@@ -621,10 +623,10 @@ fn physics_writes_gears_and_racks_as_couplings() {
     run(&mut s, "joint.gear", json!({"a": "H2", "b": "H3", "ra": 20, "rb": 15, "internal": true}));
     let path = dir.join("gears.usda");
     let reply = run(&mut s, "file.export", json!({"path": path.to_string_lossy(), "physics": true}));
-    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
-    assert!(warnings.iter().any(|w| w.starts_with("motion link 3 between `H2` and `H3`: its gears turn the same way")), "{warnings:?}");
+    let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap_or_default();
+    assert!(!warnings.iter().any(|w| w.starts_with("motion link")), "{warnings:?}");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 1, "{text}");
+    assert_eq!(text.matches("def PhysxPhysicsGearJoint").count(), 2, "{text}");
     assert_eq!(text.matches("def PhysxPhysicsRackAndPinionJoint").count(), 1, "{text}");
     // Each coupled joint: the revolute or prismatic joint whose prim the relationship names,
     // found by the part its B side moves.
@@ -641,10 +643,14 @@ fn physics_writes_gears_and_racks_as_couplings() {
     // Each coupling is named after the joints it couples.
     assert!(text.contains("def PhysxPhysicsGearJoint \"H1_H2\""), "{text}");
     assert!(text.contains("def PhysxPhysicsRackAndPinionJoint \"H1_Rail\""), "{text}");
-    let gear = text.find("def PhysxPhysicsGearJoint").unwrap();
+    let gear = text.find("def PhysxPhysicsGearJoint \"H1_H2\"").unwrap();
     assert!((value_after(&text, gear, "float physics:gearRatio = ")[0] - 0.5).abs() < 1e-6, "{text}");
     assert!(moves(&target(gear, "rel physics:hinge0 = ")).ends_with("/G1_1"), "{text}");
     assert!(moves(&target(gear, "rel physics:hinge1 = ")).ends_with("/G2_1"), "{text}");
+    let internal = text.find("def PhysxPhysicsGearJoint \"H2_H3\"").unwrap_or_else(|| panic!("no internal gear:\n{text}"));
+    assert!((value_after(&text, internal, "float physics:gearRatio = ")[0] + 4.0 / 3.0).abs() < 1e-6, "{text}");
+    assert!(moves(&target(internal, "rel physics:hinge0 = ")).ends_with("/G2_1"), "{text}");
+    assert!(moves(&target(internal, "rel physics:hinge1 = ")).ends_with("/G3_1"), "{text}");
     let rack = text.find("def PhysxPhysicsRackAndPinionJoint").unwrap();
     let ratio = 0.1 * 1000.0 * 180.0 / std::f64::consts::PI;
     assert!((value_after(&text, rack, "float physics:ratio = ")[0] - ratio).abs() < 1e-3, "{text}");
@@ -842,7 +848,7 @@ fn render_setup_optics_are_written_as_transmission() {
     assert_eq!(value_after(&text, pbr, "float inputs:transmission_weight = "), [1.0]);
     let colour = value_after(&text, pbr, "color3f inputs:transmission_color = ");
     assert_eq!(colour.len(), 3, "{colour:?}");
-    for (got, want) in colour.iter().zip([(-0.1f64).exp(), 1.0, (-2.0f64).exp()]) {
+    for (got, want) in colour.iter().zip([(-0.1f64).det_exp(), 1.0, (-2.0f64).det_exp()]) {
         assert!((got - want).abs() < 1e-6, "{colour:?}");
     }
     assert!((value_after(&text, pbr, "float inputs:transmission_depth = ")[0] - 0.001).abs() < 1e-9, "{text}");

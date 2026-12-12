@@ -451,7 +451,7 @@ mod tests {
         h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Seed".into() }];
         h.app.start("solid.pattern.rectangular");
         let dialog = h.app.dialog.as_mut().ok_or("rectangular pattern dialog did not open")?;
-        dialog.inputs[1].items = vec![solidcraft_engine::Sel::Axis { name: "X".into() }];
+        dialog.inputs[1].items = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
         dialog.set_pattern_skipped(
             vec![PatternAddress::Steps(vec![solidcraft_engine::doc::PatternStep(solidcraft_engine::doc::FeatureId::DANGLING, 2, 0)])],
             Vec::new(),
@@ -463,6 +463,62 @@ mod tests {
         let (send, result) = std::sync::mpsc::channel();
         app.viewport.pattern_marker_jobs.running = Some(Running { key, result });
         send
+    }
+
+    #[test]
+    fn empty_taps_wait_for_current_pattern_markers() {
+        use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+        for source in [Source::Pen, Source::Touch] {
+            let mut h = pattern_dialog().unwrap();
+            h.app.preferences.pencil_mode = source == Source::Touch;
+            h.app.set_origin_shown(false);
+            h.call("ui.view", json!({"view":"top"}));
+            h.call("ui.camera", json!({"target":[36,5,0],"distance":150}));
+            h.frames_after_preview(4);
+            h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+            h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+            h.settle();
+            assert!(active(&h.app));
+            let key = key_for_dialog(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            let ready = compute(key.clone(), h.app.session.scratch());
+            h.app.viewport.pattern_skip_cache = None;
+            let send = hold_job(&mut h.app, key);
+            let pos = h.app.viewport.layout.as_ref().unwrap().drawable.left_top() + egui::vec2(40.0, 80.0);
+            let tap = |h: &mut crate::scenario::Harness, id| {
+                for (phase, time) in [(Phase::Down, 1.0), (Phase::Up, 1.1)] {
+                    let pressed = phase == Phase::Down;
+                    let mut event = PointerEvent::new(source, id, phase, pos, time);
+                    event.buttons = u16::from(pressed);
+                    event.button = Some(0);
+                    let mut events = vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                    ];
+                    if source == Source::Touch {
+                        events.push(egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1),
+                            id: egui::TouchId(id as u64),
+                            phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                            pos,
+                            force: None,
+                        });
+                        if !pressed {
+                            events.push(egui::Event::PointerGone);
+                        }
+                    }
+                    h.frame_with_input(events, PointerFrame { events: vec![event], ..Default::default() });
+                }
+            };
+            assert!(busy(&h.app));
+            tap(&mut h, 1);
+            assert!(h.app.dialog.is_some(), "an empty tap waits while the current pattern markers are unavailable: {source:?}");
+            assert!(send.send(ready).is_ok());
+            h.settle();
+            assert!(!busy(&h.app));
+            tap(&mut h, 2);
+            h.frames_after_preview(4);
+            assert!(h.app.dialog.is_none(), "an empty tap can finish after the current marker result arrives: {source:?}");
+        }
     }
 
     #[test]

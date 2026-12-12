@@ -1330,6 +1330,7 @@
   "config.column_filter_empty": "Inga matchande kolumner",
   "config.rule_parameter_columns": "Endast parametrar med en kolumn i tabellen listas. Lägg till en kolumn med Lägg till kolumn (+) för att använda parametern här.",
   "config.rule_suppression_columns": "Endast funktioner med en kolumn Undertryck i tabellen listas. Lägg till en kolumn med Lägg till kolumn (+) för att styra undertryckningen här.",
+  "config.update": "Uppdatera",
   "contact.components_count": "{count} komponenter",
   "contact.enabled_label": "aktiverad",
   "coupling.gear_1": "Kugghjul 1",

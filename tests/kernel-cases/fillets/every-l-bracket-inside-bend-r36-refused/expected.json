@@ -4,5 +4,5 @@
  "source": "invariants",
  "method": "a concave round adds material, and an r36 one would touch the inside faces 36 from the bend, past their 35: it would hang over the legs' ends. Owner rule: concave overflow stays refused, naming SMLib's largest fitting radius directly without searching (#10849: 35 less SMLib's open fit margin, 34.99).",
  "outcome": "refused",
- "refusal": "the largest radius that fits is 34.9"
+ "refusal": "it builds at a radius of 34.9"
 }

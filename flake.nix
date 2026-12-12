@@ -153,6 +153,10 @@
                 icon=$out/share/icons/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png
                 mkdir -p "$(dirname "$icon")"
                 cp assets/icons/app/linux/exports/hicolor/''${size}x''${size}/apps/io.tangencylabs.solidcraft.png "$icon" >/dev/null
+                # The file types' document icons, named in the shared-mime-info file.
+                mkdir -p $out/share/icons/hicolor/''${size}x''${size}/mimetypes
+                cp assets/icons/documents/linux/exports/hicolor/''${size}x''${size}/mimetypes/*.png \
+                  $out/share/icons/hicolor/''${size}x''${size}/mimetypes/
               done
             ''}
           '';

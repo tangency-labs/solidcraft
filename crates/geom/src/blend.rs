@@ -3,7 +3,7 @@
 //! geometry `sketch.blend_curve` builds; it knows nothing about sketches or the document.
 
 use crate::MAX_DERIVATIVE_ORDER;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_math::binom;
 
 /// Control points of the Bézier of degree `2k + 1`, `k = d0.len()`, that starts at `p0` with

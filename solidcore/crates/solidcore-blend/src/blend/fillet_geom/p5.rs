@@ -155,6 +155,7 @@ use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -185,6 +186,11 @@ use crate::topology::brep_cache::CacheObject;
 const OP_INT_FILLET: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int_fillet";
 const OP_CROSS: &str = "blend::fillet_geom::p5::FilletBrep::calc_cross_section";
 const OP_SIDE: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int_side_face";
+
+/// The parameters inside a cross section's interval at which its UV line on the other round of
+/// a pair is evaluated against the section ([`FilletBrep::section_trim_on_other_round`]): its
+/// interval in this many equal steps.
+const SLIP_SAMPLES: u32 = 16;
 
 /// `SER(SM_ERR)` at a step that fails through the kernel's fault: a
 /// [`BlendFailure::Defect`] whose reason `why` (one of the named `const`s at the end of the
@@ -792,9 +798,10 @@ fn fillet_edge_update_split_face(
     new_face: Option<FaceId>,
     target: &mut Brep,
     corners: &[FilletCorner],
+    new_face_box: Option<&Extent3d>,
 ) -> Result<()> {
     // fork 9b7cd48 passes this on (SER)
-    fb.update_edge_split_face(k, e, orig_face, new_face, target, corners)
+    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, new_face_box)
 }
 
 /// Actual solver records and extended surfaces used by a corner edge calculation.
@@ -1668,7 +1675,12 @@ impl FilletBrep {
                     50.0 * tol,
                 )?;
                 // the duplicate 3D curve and an unexpected second UV curve are deleted
-                uv.uv_curve1
+                match uv.uv_curve1 {
+                    Some(line) => {
+                        Some(self.section_trim_on_other_round(k, e, &surface2, line, tol)?)
+                    }
+                    None => None,
+                }
             };
             self.set_uv(mate, trim)?;
             self.geom_mut(g2)?.add_side_fillet_edgeuse(mate);
@@ -1677,6 +1689,70 @@ impl FilletBrep {
         }
 
         Ok(())
+    }
+
+    /// Not upstream (T-4812): the trim of the cross section `e` on the other round of the pair,
+    /// `surface2`, from `line`, the UV line joining the section's ends on that round. The
+    /// section's curve is the first round's section, lifted at that round's own parameters, and
+    /// the line is a trim of it only where the round puts the line's point at each parameter on
+    /// the edge's point at the same one. Two rounds parametrise the section they share alike
+    /// only where their sections are built alike: beside a round kept as its definition (its
+    /// section an arc in one rational span), a round built exactly (an arc in two) puts the
+    /// line's points up to 0.15 mm from the edge's at the same parameter, though both lie on the
+    /// same arc, and the face is cut where the trim runs (its mesh left the face out). So the
+    /// line is evaluated on the round at [`SLIP_SAMPLES`] parameters inside the edge's interval:
+    /// one farther than the drop's own tolerance (`50 tol`, as [`super::p4::create_uv_curve`]
+    /// drops the ends) from the edge's point shows the line slipping along the section, and the
+    /// trim is then the edge lifted onto the round at its own parameters ([`lifted_trim`], as for
+    /// a section running across a round, #23151), proved within `tol`, else within `50 tol`. A
+    /// line that does not slip at any of them is kept, as before, and so is one no lifted trim
+    /// is proved for (a point of the section with no foot on the round: never refused here).
+    /// Bounded: the samples and [`lifted_trim`]'s own bound.
+    ///
+    /// # Errors
+    ///
+    /// Those of the evaluations, the drops, the fit and the enclosure.
+    ///
+    /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
+    fn section_trim_on_other_round(
+        &self,
+        k: &Kernel,
+        e: EdgeId,
+        surface2: &Surface,
+        line: Curve,
+        tol: f64,
+    ) -> Result<Curve> {
+        use crate::blend::blend_corner::proved_trim::lifted_trim;
+        let section = self
+            .brep()
+            .edge(e)?
+            .curve
+            .clone()
+            .ok_or_else(|| broken_link(OP_CROSS, SECTION_NO_CURVE))?;
+        let reach = 50.0 * tol;
+        let ivl = section.natural_interval();
+        let mut slips = false;
+        for i in 1..SLIP_SAMPLES {
+            let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(i) / f64::from(SLIP_SAMPLES));
+            let uv = line.evaluate_point(k, t)?;
+            let on_round = surface2.evaluate_point(k, Point2::new(uv.x, uv.y))?;
+            // (NaN compares false: a point that does not evaluate is not a slip shown)
+            if on_round.distance(section.evaluate_point(k, t)?) > reach {
+                slips = true;
+                break;
+            }
+        }
+        if !slips {
+            return Ok(line);
+        }
+        for within in [tol, reach] {
+            if let Some(lifted) = lifted_trim(k, surface2, &section, within)? {
+                return Ok(lifted);
+            }
+        }
+        // a section whose points have no foot on the round (along a side of its domain) keeps
+        // the line, as before
+        Ok(line)
     }
 
     /// Not upstream (#15767): the side curve on a tangent roll-over's rolled piece of
@@ -3794,6 +3870,22 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
+        self.update_geom_split_face_apart_from(k, g, orig_face, new_face, target, corners, None)
+    }
+
+    /// [`Self::update_geom_split_face`] with a proved box holding the split-off face: a
+    /// rail apart from it stays on its original face without classifying a point (a
+    /// saving only, #2811; [`FilletBrep::should_swap_faces`]).
+    pub(crate) fn update_geom_split_face_apart_from(
+        &mut self,
+        k: &Kernel,
+        g: FilletGeomId,
+        orig_face: Option<FaceId>,
+        new_face: Option<FaceId>,
+        target: &mut Brep,
+        corners: &[FilletCorner],
+        new_face_box: Option<&Extent3d>,
+    ) -> Result<()> {
         // For both rails:
         for ii in 0..2 {
             // Collect all extra rails for this rail.
@@ -3807,7 +3899,16 @@ impl FilletBrep {
                 &geom.other_rails2
             });
             for rail in all_rails {
-                fillet_edge_update_split_face(self, k, rail, orig_face, new_face, target, corners)?;
+                fillet_edge_update_split_face(
+                    self,
+                    k,
+                    rail,
+                    orig_face,
+                    new_face,
+                    target,
+                    corners,
+                    new_face_box,
+                )?;
             }
         }
 
@@ -3816,7 +3917,14 @@ impl FilletBrep {
             if let Some(fe) = self.brep().edgeuse(feu)?.edge {
                 if self.fillet_edge(fe).is_ok() {
                     fillet_edge_update_split_face(
-                        self, k, fe, orig_face, new_face, target, corners,
+                        self,
+                        k,
+                        fe,
+                        orig_face,
+                        new_face,
+                        target,
+                        corners,
+                        new_face_box,
                     )?;
                 }
             }

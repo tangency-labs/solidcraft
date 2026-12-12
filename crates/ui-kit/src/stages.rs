@@ -183,9 +183,8 @@ impl StageBar {
         )
     }
 
-    /// Stage chips, primary/cancel actions, then the existing command-search editor. No done
-    /// badges are drawn: a selected stage is navigation, not evidence that work is complete.
-    pub fn header(ui: &mut Ui, selected: usize, labels: &[&str], actions: &[StageAction<'_>]) -> StageResponse {
+    /// Draw just the selectable stages inside a host-owned header.
+    pub(crate) fn chips(ui: &mut Ui, selected: usize, labels: &[&str], mut observe: impl FnMut(&egui::Response)) -> StageResponse {
         let t = Tokens::get();
         let accent = TabAccent::current(ui.ctx());
         let mut result = StageResponse { stage: None, action: None, chips: Vec::new(), actions: Vec::new() };
@@ -237,11 +236,20 @@ impl StageBar {
                 false,
             );
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, *label));
+            observe(&response);
             result.chips.push(chip.intersect(ui.clip_rect()));
             if response.clicked() {
                 result.stage = Some(index);
             }
         }
+        result
+    }
+
+    /// Stage chips, primary/cancel actions, then the existing command-search editor. No done
+    /// badges are drawn: a selected stage is navigation, not evidence that work is complete.
+    pub fn header(ui: &mut Ui, selected: usize, labels: &[&str], actions: &[StageAction<'_>]) -> StageResponse {
+        let t = Tokens::get();
+        let mut result = Self::chips(ui, selected, labels, |_| {});
         let search_width = super::CommandSearch::closed_width(ui.ctx(), Some("S")).max(188.0);
         let action_width = actions.iter().map(|a| super::actions::icon_label_width(ui, a.label, a.icon, a.primary)).sum::<f32>();
         ui.add_space((ui.available_width() - search_width - action_width - t.space_4 * (actions.len() + 2) as f32).max(t.space_8));

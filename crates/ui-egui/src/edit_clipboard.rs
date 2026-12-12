@@ -529,7 +529,8 @@ fn sketch_point(app: &SolveApp, at: Option<Pos2>) -> Option<[f64; 2]> {
         return None;
     }
     let proj = crate::viewport::projection(app, rect);
-    let (p, _) = crate::viewport::sketch_point_at(app, &proj, at)?;
+    // Paste goes where the cursor is, not to a point-cloud sample's projection (#14352).
+    let (p, _) = crate::sketch_tools::without_cloud_snap(|| crate::viewport::sketch_point_at(app, &proj, at))?;
     Some([p.x, p.y])
 }
 
@@ -667,7 +668,7 @@ pub fn paste_into(app: &mut SolveApp, at: Option<Pos2>, new_copy: bool, into: Op
 /// Place the copied design's origin on the pointed solid surface, otherwise its parent's
 /// XY plane. With no viewport point or a parallel/behind-camera ray, use the parent origin.
 fn paste_placement(app: &SolveApp, at: Option<Pos2>) -> (Vec<u64>, [f64; 3]) {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::doc;
     let path = app.session.active_occurrence_path.clone().unwrap_or_else(|| app.session.doc.first_path(app.session.active_component));
     let frame = app.session.occurrence_placement(&path).map(|p| p.world).unwrap_or(doc::IDENTITY);
