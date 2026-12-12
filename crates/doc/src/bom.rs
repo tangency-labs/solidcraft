@@ -507,7 +507,7 @@ fn copied_parts<'a>(doc: &'a Document, children: &HashMap<u64, Vec<Placed>>, bod
         }
         // How many copies each of its own bodies has: a copy of a copy is one of the body first copied.
         let mut per_body: HashMap<&'a str, usize> =
-            own.iter().copied().map(|b| b.name.as_str()).filter(|n| !seeds.contains_key(n)).map(|n| (n, 0)).collect();
+            own.iter().copied().map(|b| b.name.as_str()).filter(|n| !seeds.contains_key(*n)).map(|n| (n, 0)).collect();
         let mut whole = true;
         for &copy in seeds.keys() {
             let mut from = copy;
