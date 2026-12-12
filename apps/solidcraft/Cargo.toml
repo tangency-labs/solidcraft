@@ -172,10 +172,11 @@ signal-hook = { version = "0.4.5", default-features = false, features = ["iterat
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["x11"] }
 # Bringing the window forward on X11 when a close asks about unsaved designs (src/come_forward.rs):
-# the window's id, and the window manager request winit doesn't send (MIT OR Apache-2.0; both
-# already in the tree through eframe and winit).
+# the window's id, and the window manager request winit doesn't send; the pen and mouse devices
+# through XInput2 (src/x11_pointers.rs) (MIT OR Apache-2.0; both already in the tree through eframe
+# and winit, which uses x11rb's xinput too).
 raw-window-handle = "0.6"
-x11rb = { version = "0.13", default-features = false }
+x11rb = { version = "0.13", default-features = false, features = ["xinput"] }
 # The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
 # API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
 rustix = { version = "1", default-features = false, features = ["std", "process"] }
