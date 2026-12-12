@@ -608,12 +608,11 @@ fn side_extended(
     finish(k, r, Expect::FACES)
 }
 
-/// Where record edge `side` of `sheet`, continued straight on past its end at record vertex
-/// `vertex`, goes against record face `face`, which `side` bounds and whose boundary runs on
-/// into record edge `next` there: the kernel's [`past_corner`], its corner decided past
-/// `straight` radians (in `(0, pi / 2)`) of a straight angle. Ops maps the record indices; the
-/// kernel computes. The sheet is only read: the kernel works on a copy (the binormal it takes
-/// may build a missing pcurve).
+/// Where record edge `side` of record face `face` of `sheet`, continued straight on past its end
+/// at record vertex `vertex`, goes against every other face round that vertex: the kernel's
+/// [`past_corner`], decided past `straight` radians (in `(0, pi / 2)`). Ops maps the record
+/// indices; the kernel computes. The sheet is only read: the kernel works on a copy (the
+/// binormal it takes may build a missing pcurve).
 ///
 /// # Errors
 /// - [`Error::Argument`]: an index past the order;
@@ -623,22 +622,20 @@ pub fn past_corner_ordered(
     sheet: &Body,
     order: &Order,
     side: usize,
-    next: usize,
     face: usize,
     vertex: usize,
     straight: f64,
 ) -> Result<PastCorner> {
     let (copy, mapped) = sheet.copy_with_order(order)?;
     with_body("past_corner_ordered", &copy, |k, b| {
-        let (Some(&s), Some(&n), Some(&f), Some(&v)) = (
+        let (Some(&s), Some(&f), Some(&v)) = (
             mapped.edges.get(side),
-            mapped.edges.get(next),
             mapped.faces.get(face),
             mapped.vertices.get(vertex),
         ) else {
             return Ok(Err(Error::Argument));
         };
-        Ok(Ok(past_corner(k, b, s, n, f, v, straight)?))
+        Ok(Ok(past_corner(k, b, s, f, v, straight)?))
     })?
 }
 
@@ -651,6 +648,10 @@ mod tests {
     use solidcore::geom::vector3d::Vec3;
     use solidcore::surface::cone::Cone;
     use solidcore::surface::surface::SurfaceKind;
+
+    use crate::session;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    use solidcore::math::det;
 
     /// The quarter cylinder sheet r 10, 20 high (the rig's `cov-extend-quarter-cylinder-along-
     /// its-axis`), and its order (the kernel's own lists).
@@ -821,6 +822,131 @@ mod tests {
         }
         assert_eq!(
             extend_sheet(&sheet, &order, 99, 1.0, Continuation::Natural).err(),
+            Some(Error::Argument)
+        );
+    }
+
+    /// The issue's corner (tangency-labs/solidcraft#31078): the square 0..20 x 0..20 in z = 0,
+    /// a ruled strip off its edge x = 20 leaning `a` degrees up, 5 long, and one off its edge
+    /// y = 20 leaning `b` degrees up, 8 long, sewn into one sheet, with its order and record.
+    fn corner(a: f64, b: f64) -> (Body, Order, solidcore_record::brep::Brep) {
+        session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+        let line =
+            |start: [f64; 3], end: [f64; 3]| solidcore_record::brep::Curve::Line { start, end };
+        let (a, b) = (a.to_radians(), b.to_radians());
+        let base = extrude(
+            &[Curve::Line {
+                start: [0.0; 3],
+                end: [20.0, 0.0, 0.0],
+            }],
+            [0.0, 1.0, 0.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap();
+        let (ax, az) = (20.0 + 5.0 * det::cos(a), 5.0 * det::sin(a));
+        let strip_a = crate::surface::ruled(
+            &line([20.0, 0.0, 0.0], [20.0, 20.0, 0.0]),
+            &line([ax, 0.0, az], [ax, 20.0, az]),
+            false,
+        )
+        .unwrap();
+        let (by, bz) = (20.0 + 8.0 * det::cos(b), 8.0 * det::sin(b));
+        let strip_b = crate::surface::ruled(
+            &line([0.0, 20.0, 0.0], [20.0, 20.0, 0.0]),
+            &line([0.0, by, bz], [20.0, by, bz]),
+            false,
+        )
+        .unwrap();
+        let (strip_a, _) = Body::from_record(&strip_a, true).unwrap();
+        let (strip_b, _) = Body::from_record(&strip_b, true).unwrap();
+        let sheet = crate::stitch::sew(&[&base, &strip_a, &strip_b], 1e-6)
+            .unwrap()
+            .body;
+        let (record, order) = sheet.to_record().unwrap();
+        (sheet, order, record)
+    }
+
+    /// The record index of the vertex at `p`.
+    fn vertex_at(record: &solidcore_record::brep::Brep, p: [f64; 3]) -> usize {
+        record
+            .vertices
+            .iter()
+            .position(|v| (0..3).all(|i| (v.point[i] - p[i]).abs() < 1e-9))
+            .unwrap()
+    }
+
+    /// The 30 degree strip's seam with the square, its face (the one its end edge at the corner
+    /// bounds) and the corner (20, 20, 0).
+    fn strip_side(body: &Body, order: &Order, record: &solidcore_record::brep::Brep) -> [usize; 3] {
+        let a = 30f64.to_radians();
+        let seam = edge_at(body, order, [20.0, 10.0, 0.0]);
+        let end = edge_at(
+            body,
+            order,
+            [20.0 + 2.5 * det::cos(a), 20.0, 2.5 * det::sin(a)],
+        );
+        let face = record.edges[end].uses[0].face as usize;
+        [seam, face, vertex_at(record, [20.0, 20.0, 0.0])]
+    }
+
+    /// The 30 degree strip's seam continued past the corner (along +y): it leaves the square
+    /// (a 90 degree corner turning away) and leaves the 15 degree strip's tangent plane (15
+    /// degrees out of it, past the half degree asked): out of every face. With the second strip
+    /// flat (0 degrees, in the square's plane) the continuation runs along that strip's end edge
+    /// (x = 20, y 20..28): along. A whole degree asked leaves 15 degrees out still out.
+    #[test]
+    fn a_seam_continued_past_the_corner_leaves_or_runs_along() {
+        let half = 0.5f64.to_radians();
+        let (body, order, record) = corner(30.0, 15.0);
+        let [seam, face, v] = strip_side(&body, &order, &record);
+        assert_eq!(
+            past_corner_ordered(&body, &order, seam, face, v, half).unwrap(),
+            PastCorner::Leaves
+        );
+        assert_eq!(
+            past_corner_ordered(&body, &order, seam, face, v, 1f64.to_radians()).unwrap(),
+            PastCorner::Leaves
+        );
+        let (flat, order, record) = corner(30.0, 0.0);
+        let [seam, face, v] = strip_side(&flat, &order, &record);
+        assert_eq!(
+            past_corner_ordered(&flat, &order, seam, face, v, half).unwrap(),
+            PastCorner::Along
+        );
+        // The second strip leaning 0.4 degrees: the continuation is 0.4 degrees out of its plane,
+        // within half a degree (in it, along its end edge: along) and past 0.3 (out of it).
+        let (tilted, order, record) = corner(30.0, 0.4);
+        let [seam, face, v] = strip_side(&tilted, &order, &record);
+        assert_eq!(
+            past_corner_ordered(&tilted, &order, seam, face, v, half).unwrap(),
+            PastCorner::Along
+        );
+        assert_eq!(
+            past_corner_ordered(&tilted, &order, seam, face, v, 0.3f64.to_radians()).unwrap(),
+            PastCorner::Leaves
+        );
+    }
+
+    /// Refused: a straight angle out of (0, pi / 2); a side that doesn't bound the face (the
+    /// square's free edge y = 0 against the strip); a vertex that isn't an end of the side (the
+    /// square's corner (0, 0, 0)); an index past the order.
+    #[test]
+    fn a_corner_asked_wrongly_is_refused() {
+        let half = 0.5f64.to_radians();
+        let (body, order, record) = corner(30.0, 15.0);
+        let [seam, face, v] = strip_side(&body, &order, &record);
+        for straight in [0.0, -1.0, std::f64::consts::FRAC_PI_2, f64::NAN] {
+            assert!(past_corner_ordered(&body, &order, seam, face, v, straight).is_err());
+        }
+        let free = edge_at(&body, &order, [10.0, 0.0, 0.0]);
+        assert!(past_corner_ordered(&body, &order, free, face, v, half).is_err());
+        let far = vertex_at(&record, [0.0, 0.0, 0.0]);
+        assert!(past_corner_ordered(&body, &order, seam, face, far, half).is_err());
+        assert_eq!(
+            past_corner_ordered(&body, &order, 999, face, v, half).err(),
             Some(Error::Argument)
         );
     }

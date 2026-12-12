@@ -243,47 +243,50 @@ pub fn convex_at(
     Ok(Some(side.lo > 0.0))
 }
 
-/// Where an edge continued straight on past its end goes, against a face it bounds there
-/// ([`past_corner`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where an edge continued straight on past its end goes, against the faces round that end
+/// ([`past_corner`]). Ordered from the best answer to the worst: a fan of faces answers with its
+/// worst face's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PastCorner {
-    /// Out of the face: the face's corner there is less than a straight angle, by more than
-    /// the caller's angle. The face ends at the vertex, seen from the edge running on.
+    /// Out of every face round the vertex: each either turns a corner of less than a straight
+    /// angle away from the edge's line or leaves the line's direction out of its tangent plane,
+    /// both by more than the caller's angle.
     Leaves,
-    /// Into the face: the face's corner there is more than a straight angle, by more than the
-    /// caller's angle (a re-entrant corner). The edge running on would cross the face.
-    Enters,
-    /// Along the face's next edge (its corner a straight angle within the caller's angle, or
-    /// folded back on the edge), or a direction undefined there: neither out nor in is proved.
+    /// Along an edge of a face round the vertex (the continuation within the caller's angle of
+    /// it), or a corner the test can't read (a face with other than two edges at the vertex, a
+    /// direction undefined there): neither out nor in is proved.
     Along,
+    /// Into a face round the vertex: the continuation lies in its tangent plane and inside its
+    /// corner there (a re-entrant corner, or a face the vertex lies on the side of), by more
+    /// than the caller's angle.
+    Enters,
 }
 
-/// Where edge `side`, continued straight on past its end `v`, goes against face `face`, which
-/// `side` bounds and whose boundary runs on from `side` into edge `next` at `v`
-/// ([`PastCorner`]).
+/// Where edge `side` of face `face`, continued straight on past its end `v`, goes against every
+/// other face round `v` ([`PastCorner`], the worst of them).
 ///
-/// The face lies beside `side` on the side its edge use's binormal points to (into the face,
-/// whichever of the face's uses the edge use is on: the normal and the tangent both turn over
-/// on the other). Its corner at `v` is the turn from `side` leaving `v` to `next` leaving `v`,
-/// through the face: `next` leaving towards the face's side of `side` (a positive component
-/// along the binormal, the sine of the corner) closes a corner of less than a straight angle,
-/// and `side` continued on past `v` (the opposite of its own leaving direction) then runs
-/// outside the face; a negative component is a re-entrant corner, which the continuation
-/// enters. The component is decided only past the sine of `straight` (radians, in
-/// `(0, pi / 2)`): a corner within `straight` of a straight angle, or of folding back on
-/// `side`, is [`PastCorner::Along`]. The directions are the evaluators' (`leaving`'s tangent
-/// and the binormal), taken at `v` only: this says where the continuation starts out, not
-/// whether a curved face comes back across it further on.
+/// The continuation leaves `v` along `q`, the opposite of the direction `side` leaves `v` in
+/// ([`leaving`], one-sided from inside the edge). A face `h` round `v` whose unit normal there
+/// is more than `straight` (radians, in `(0, pi / 2)`) from square to `q` (`|q . n| > sin
+/// straight`) is left at once: the continuation crosses out of its tangent plane, as a strip's
+/// side leaves a strip standing at an angle beside it. Otherwise `h`'s corner at `v` is read
+/// from its two edges there, `a` and `c`: in the frame of `a`'s one-sided leaving direction
+/// `t` and the direction `w = n x t` into `h` (turned to agree with the sense of `a`'s edge use
+/// binormal on `h`, which only fixes the side: a binormal evaluated at a C0 knot may read the
+/// span beyond), the corner spans the angles from 0 to `c`'s angle `C` in `(0, 2 pi)`, and `q`
+/// at angle `Q` lies inside it when `straight < Q < C - straight`, along an edge of it within
+/// `straight` of 0 or of `C`, else outside. The directions are taken at `v` only: this says
+/// where the continuation starts out, not whether a curved face comes back across it further
+/// on, nor whether the face grown past `v` crosses another face.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for a `straight` angle out of range, a vertex that is not an
-/// end of `side`, or a `side` with no edge use on `face`; those of the evaluations.
+/// end of `side`, or a `side` that does not bound `face`; those of the evaluations.
 pub fn past_corner(
     k: &Kernel,
     b: &mut Brep,
     side: EdgeId,
-    next: EdgeId,
     face: FaceId,
     v: VertexId,
     straight: f64,
@@ -291,36 +294,112 @@ pub fn past_corner(
     if !(straight > 0.0 && straight < std::f64::consts::FRAC_PI_2) {
         return Err(invalid("a straight angle not in (0, pi / 2)"));
     }
-    let Some((t, _)) = end_at(b, side, v)? else {
+    if end_at(b, side, v)?.is_none() {
+        return Ok(PastCorner::Along);
+    }
+    if !edge::faces(b, side, None)?.contains(&face) {
+        return Err(invalid("an edge that does not bound the face"));
+    }
+    let Some(back) = leaving(k, b, side, v)? else {
         return Ok(PastCorner::Along);
     };
+    let q = back * -1.0;
+    let mut round = Vec::new();
+    for x in vertex::edges(b, v, None)? {
+        for h in edge::faces(b, x, None)? {
+            if h != face && !round.contains(&h) {
+                round.push(h);
+            }
+        }
+    }
+    let margin = det::sin(straight);
+    let mut worst = PastCorner::Leaves;
+    for h in round {
+        k.check_cancelled(OP)?;
+        let here = match corner_of(k, b, h, v)? {
+            None => PastCorner::Along,
+            Some(c) if q.dot(c.normal).abs() > margin => PastCorner::Leaves,
+            Some(c) => c.holds(q, straight),
+        };
+        worst = worst.max(here);
+    }
+    Ok(worst)
+}
+
+/// A face's corner at a vertex ([`corner_of`]): its unit normal there, and in the frame of its
+/// first edge's leaving direction `along` and the direction `into` the face square to it, the
+/// angle its second edge leaves at, in `(0, 2 pi)`.
+struct Corner {
+    normal: Vec3,
+    along: Vec3,
+    into: Vec3,
+    turn: f64,
+}
+
+impl Corner {
+    /// Where direction `q` (near the face's tangent plane) lies against the corner, decided past
+    /// `straight` radians of its edges.
+    fn holds(&self, q: Vec3, straight: f64) -> PastCorner {
+        let mut at = det::atan2(q.dot(self.into), q.dot(self.along));
+        if at < 0.0 {
+            at += 2.0 * PI;
+        }
+        let near_edge =
+            at <= straight || at >= 2.0 * PI - straight || (at - self.turn).abs() <= straight;
+        if near_edge {
+            PastCorner::Along
+        } else if at < self.turn {
+            PastCorner::Enters
+        } else {
+            PastCorner::Leaves
+        }
+    }
+}
+
+/// Face `h`'s corner at vertex `v` ([`Corner`]); `None` where `h` has other than two edges at
+/// `v` (a seam, a pole), an edge there is closed, or a direction or the normal is undefined.
+fn corner_of(k: &Kernel, b: &mut Brep, h: FaceId, v: VertexId) -> Result<Option<Corner>> {
+    let edges = vertex::edges(b, v, Some(h))?;
+    let [a, c] = *edges.as_slice() else {
+        return Ok(None);
+    };
+    let Some((t, _)) = end_at(b, a, v)? else {
+        return Ok(None);
+    };
     let mut on_face = None;
-    for eu in edge::edgeuses(b, side, None, None)? {
-        if eu1::face(b, eu)? == Some(face) {
+    for eu in edge::edgeuses(b, a, None, None)? {
+        if eu1::face(b, eu)? == Some(h) {
             on_face = Some(eu);
             break;
         }
     }
     let Some(eu) = on_face else {
-        return Err(invalid("an edge that does not bound the face"));
+        return Ok(None);
     };
-    let Some(leaves) = leaving(k, b, next, v)? else {
-        return Ok(PastCorner::Along);
+    let (Some(along), Some(other)) = (leaving(k, b, a, v)?, leaving(k, b, c, v)?) else {
+        return Ok(None);
     };
     let options = BinormalOptions::default();
-    let into = evaluate_binormal(k, b, eu, t, false, &options)?.binormal;
-    let Ok(into) = into.unitize() else {
-        return Ok(PastCorner::Along);
+    let eval = evaluate_binormal(k, b, eu, t, false, &options)?;
+    let Ok(normal) = eval.face_normal.unitize() else {
+        return Ok(None);
     };
-    let sine = leaves.dot(into);
-    let margin = det::sin(straight);
-    Ok(if sine > margin {
-        PastCorner::Leaves
-    } else if sine < -margin {
-        PastCorner::Enters
-    } else {
-        PastCorner::Along
-    })
+    let Ok(mut into) = normal.cross(along).unitize() else {
+        return Ok(None);
+    };
+    if into.dot(eval.binormal) < 0.0 {
+        into = into * -1.0;
+    }
+    let mut turn = det::atan2(other.dot(into), other.dot(along));
+    if turn < 0.0 {
+        turn += 2.0 * PI;
+    }
+    Ok(Some(Corner {
+        normal,
+        along,
+        into,
+        turn,
+    }))
 }
 
 /// Whether the two faces of edge `e` have normals within `angle` radians of one line at its
