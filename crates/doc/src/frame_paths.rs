@@ -40,7 +40,7 @@ fn check_options(kind: &FeatureKind) -> Result<()> {
     let FeatureKind::FrameMember { corner, corners, fit_ends, coped, flip, gap, continuous, pairs, groups, up, .. } = kind else {
         return Err(DocError::Invalid("not a frame member feature".into()));
     };
-    if !up.is_z() {
+    if !matches!(up, frame::UpAxis::Automatic | frame::UpAxis::Z) {
         return Err(DocError::Invalid(
             "not supported yet: curved or continuous members take world Z as up; use separate Frame Members for straight lines with another up axis"
                 .into(),

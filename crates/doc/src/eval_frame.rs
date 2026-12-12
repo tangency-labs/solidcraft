@@ -181,7 +181,7 @@ fn built(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut M
     }
     // Each member's Rotate turn (#15070), by its line: a piece of a turned line turns with it.
     let (ats, group_turns, own) = member_placing(&lines, &placing, (at, turn), &turns, centre);
-    let (axes, plain) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, up)?;
+    let (axes, plain) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, (up, *corner, &drawn))?;
     let (placed, unreversed) = (placer(&axes, &ats), unreversed_placer(&plain, &ats));
     // Fit Ends to Earlier Frames (None never fits): the earlier Frame Members' tubes and their copies, as cutting
     // tools, and this frame's own tubes laid before each free end (ruling A14), whether or not an earlier one exists.
@@ -1444,8 +1444,9 @@ fn later_pieces(pieces: &[frame_layout::Piece], segments: &[(String, Vec3, Vec3)
 /// ([`member_section`]) all place it alike. Under Auto (`plan`) sections line up (#4003 Goal 7): a member in a sketch
 /// plane takes the sketch's normal as up and runs the way its group lays it, an outer member round the outline
 /// ([`frame_layout::Rank`]); members in no sketch plane chained in one plane take that plane's normal, pointing up
-/// ([`chain_ups`]). Any other member, and every member of a frame that isn't Auto, keeps [`frame::member_axes`] with `frame_up`.
-/// Also, for each member Auto runs against its line, its axes running the way the line is drawn, to name its faces
+/// ([`chain_ups`]). Automatic up on a closed planar Mitre frame uses the same outline without
+/// changing how the ends are cut. Other members keep [`frame::member_axes`] with the chosen up axis.
+/// Also, for each member run against its line, its axes running the way the line is drawn, to name its faces
 /// by ([`member_body`]).
 fn section_axes(
     segments: &[(String, Vec3, Vec3)],
@@ -1453,18 +1454,28 @@ fn section_axes(
     plan: Option<&Plan>,
     turn: &[f64],
     own: &[f64],
-    frame_up: frame::UpAxis,
+    (frame_up, corner, drawn): (frame::UpAxis, CornerType, &[usize]),
 ) -> Result<(Vec<Axes>, Vec<Option<Axes>>)> {
     let mut ups: Vec<Option<Vec3>> = vec![None; segments.len()];
     let mut reverse = vec![false; segments.len()];
-    if let Some(plan) = plan {
-        ups = chain_ups(segments, &plan.chained);
+    // One two-member corner per line accounts for every end; all ranks must be on the same outline.
+    let mitre_outline = (frame_up == frame::UpAxis::Automatic
+        && corner == CornerType::Mitre
+        && segments.len() >= 3
+        && planes.iter().all(Option::is_some)
+        && frame_corners::find_corners(segments).len() == segments.len())
+    .then(|| frame_layout::ranks(segments, planes, drawn))
+    .filter(|ranks| ranks.iter().all(|rank| rank.outer && rank.group == 0));
+    if let Some(ranks) = plan.map(|p| p.ranks.as_slice()).or(mitre_outline.as_deref()) {
+        if let Some(plan) = plan {
+            ups = chain_ups(segments, &plan.chained);
+        }
         for (up, plane) in ups.iter_mut().zip(planes) {
             if let Some((normal, _)) = plane {
                 *up = Some(*normal);
             }
         }
-        for r in &plan.ranks {
+        for r in ranks {
             if let Some(v) = reverse.get_mut(r.member) {
                 *v = r.reverse;
             }
@@ -1543,7 +1554,7 @@ fn plane_up(points: &[Vec3]) -> Option<Vec3> {
 }
 
 /// Member m's section plane, square to its line, placed at `p` on it: `axes` from [`section_axes`], `at` the profile
-/// point that sits on the line. A member Auto runs against its line has x × y against it too ([`along`]).
+/// point that sits on the line. A member run against its line has x × y against it too ([`along`]).
 fn placer<'a>(axes: &'a [Axes], ats: &'a [Vec2]) -> impl Fn(usize, Vec3) -> Plane + 'a {
     move |m, p| section_plane(axes.get(m).copied().unwrap_or((Vec3::X, Vec3::Y)), ats.get(m).copied().unwrap_or(Vec2::ZERO), p)
 }
@@ -1560,7 +1571,7 @@ fn section_plane((x, y): Axes, at: Vec2, p: Vec3) -> Plane {
 }
 
 /// A member's body: `regions` on its section `plane` at its start, built along its line `d` ([`along`]) from `lo` to
-/// `hi`, each face named `face:<k>`. A member Auto runs against its line is built from its regions mirrored, which
+/// `hi`, each face named `face:<k>`. A member run against its line is built from its regions mirrored, which
 /// the kernel numbers otherwise, so its faces are named as the same member built on `unreversed` (its plane running
 /// the way its line is drawn) numbers them ([`matched_numbers`]), each cap as the cap at the same end:
 /// - each side face as the face at the same place in the section, measured from the centre of the section's box: a
@@ -2557,14 +2568,14 @@ pub fn section_view(doc: &Document, st: &ModelState, f: &Feature, placed: &crate
     let (vals, _) = doc.param_values();
     let Layout { segments, regions, at, turn, sketch_x, drawn, planes, origin, up, .. } = layout(doc, &vals, f, st)?;
     let (line, a, b) = segments.first().cloned().ok_or_else(|| DocError::Invalid("the member feature has no lines".into()))?;
-    // The axes as the body is made ([`member_pivot`]'s way): under Auto they follow the frame's plan.
+    // Use the same axes as the body and [`member_pivot`].
     let gap = gap_value(&vals, gap.as_ref(), "`gap`")?;
     let corners = &overrides(*corner, (&segments, &planes, &drawn, sketch_x), corners, Some((&vals, gap)))?;
     let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn)?;
-    let (segments, planes, _) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
+    let (segments, planes, drawn) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
     // The piece from the first line's start keeps the line's id.
     let m = segments.iter().position(|s| s.0 == line).ok_or_else(|| DocError::Invalid("the member feature has no lines".into()))?;
-    let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &vec![turn; segments.len()], &vec![0.0; segments.len()], up)?;
+    let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &vec![turn; segments.len()], &vec![0.0; segments.len()], (up, *corner, &drawn))?;
     let (x, y) = axes.get(m).copied().ok_or_else(|| DocError::Invalid("the first line has no length".into()))?;
     // The whole carried to world as the component is shown.
     let t = placed;
@@ -2675,7 +2686,7 @@ fn laid_sections(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st
     let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
     let (ats, group_turns, own) = member_placing(&lines, &placing, (at, turn), &turns, centre);
     let (segments, planes, drawn) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
-    let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, up)?;
+    let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, (up, *corner, &drawn))?;
     // Each end where the member is cut, when the cut is square to its line (a mitre is not: End
     // Cap refuses it from the face itself).
     // ponytail: a corner or chain corner Fit Ends turns Free (inside a tube) is read here as jointed, as is an end
@@ -2739,11 +2750,11 @@ pub(crate) fn member_pivot(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
     let (plan, crossing) = plans(*corner, &segments, &planes, corners, &drawn)?;
     let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
     let (ats, group_turns, _) = member_placing(&lines, &placing, (at, turn), &BTreeMap::new(), centre);
-    let (segments, planes, _) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
+    let (segments, planes, drawn) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
     let unknown = || DocError::Unknown(format!("line `{line}` of the member feature"));
     let m = segments.iter().position(|s| s.0 == line).ok_or_else(unknown)?;
     let at = ats.get(m).copied().unwrap_or(at);
-    let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &vec![0.0; segments.len()], up)?;
+    let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &vec![0.0; segments.len()], (up, *corner, &drawn))?;
     let (x, y) = axes.get(m).copied().ok_or_else(|| DocError::Invalid(format!("line `{line}` has no length")))?;
     let (a, b) = segments.get(m).map(|s| (s.1, s.2)).ok_or_else(unknown)?;
     Ok(a + x * (centre.x - at.x) + y * (centre.y - at.y) + (b - a) * 0.5)

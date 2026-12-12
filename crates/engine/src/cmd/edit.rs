@@ -4225,6 +4225,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("allow_open").or_insert_with(|| json!(true));
     }
+    if let FeatureKind::FrameMember { up, .. } = &old.kind
+        && cid == "frame.member"
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("up").or_insert_with(|| json!(up));
+    }
     // A stored length is sent through the command again, which reads a bare number in the
     // design's units; a stored bare number is millimetres, so say so.
     let millimetres = s.doc.units.trim() != "mm";

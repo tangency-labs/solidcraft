@@ -87,8 +87,8 @@ fn corner_index(corner: &CornerType) -> usize {
     CORNER_TYPES.iter().position(|c| name.as_ref().and_then(Value::as_str) == Some(c.0)).unwrap_or(NONE)
 }
 
-/// The up axes as `frame.member` names them, and their labels: world +Z (the default) first.
-const UP_AXES: &[(&str, &str)] = &[("Z", "Z"), ("Y", "Y"), ("X", "X"), ("-Z", "-Z"), ("-Y", "-Y"), ("-X", "-X")];
+/// The up axes as `frame.member` names them, with Automatic first.
+const UP_AXES: &[&str] = &["auto", "Z", "Y", "X", "-Z", "-Y", "-X"];
 
 /// The anchor at `index` in [`ANCHORS`], whose order is `Anchor::ALL`'s.
 pub(crate) fn anchor_at(index: usize) -> Option<Anchor> {
@@ -153,7 +153,7 @@ pub struct Member {
     params_applied: Option<String>,
     pub angle: String,
     pub mirror: bool,
-    /// The world axis that is up for the profile (an index into `UP_AXES`; 0, Z, is the default).
+    /// The profile's up axis (an index into `UP_AXES`; 0 is Automatic).
     pub up: usize,
     pub name: String,
     pub groups: Vec<Group>,
@@ -1435,7 +1435,8 @@ fn member_rows(app: &SolveApp, host: &mut impl ToolBody, m: &mut Member, inputs:
             )],
         );
     }
-    let ups: Vec<&str> = UP_AXES.iter().map(|a| a.1).collect();
+    let automatic = tr!(app, "ui.frame_up_automatic");
+    let ups: Vec<&str> = UP_AXES.iter().map(|&axis| if axis == "auto" { automatic } else { axis }).collect();
     render(host, [Field::choice("frame_up", "Up Axis", &mut m.up, &ups)]);
     render(host, [Field::toggle("ghost_frame_members", "Ghost Frame Members", &mut m.ghost)]);
     sync_offset(app, m, inputs, extra);
@@ -1870,9 +1871,7 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
     if !corners.is_empty() {
         p["corners"] = json!(corners);
     }
-    if m.up != 0
-        && let Some((up, _)) = UP_AXES.get(m.up)
-    {
+    if let Some(up) = UP_AXES.get(m.up) {
         p["up"] = json!(up);
     }
     // Each picked line's and kept pair's own turn, and a continuous member's (`$path`); a pair's or a continuous
@@ -2009,7 +2008,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
     m.angle = angle.as_deref().map(|a| shown_expr(a, ValueKind::Angle)).unwrap_or_default();
     m.mirror = *mirror;
     let up = serde_json::to_value(up).ok();
-    m.up = UP_AXES.iter().position(|(a, _)| up.as_ref().and_then(Value::as_str) == Some(*a)).unwrap_or(0);
+    m.up = UP_AXES.iter().position(|&a| up.as_ref().and_then(Value::as_str) == Some(a)).unwrap_or(0);
     m.locate = *locate;
     m.name = body_name.clone().unwrap_or_default();
     // A located point stays as the feature has it (`m.locate`: the member stays where it is

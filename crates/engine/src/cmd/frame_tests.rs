@@ -451,12 +451,12 @@ fn members_of_a_y_up_part_stand_on_y() {
     assert!(!s.doc.to_json().contains("\"up\""));
     let (_, z) = place("XY", [0.0, 500.0], Some("Z"));
     assert_eq!(z, rail);
-    // Anything but a world axis is refused with the choices.
+    // Unknown up values are refused with the choices.
     let mut s = Session::default();
     rectangle_frame(&mut s);
     for bad in [json!("y"), json!("W"), json!(1), json!([0, 1, 0])] {
         let err = s.execute("frame.member", &json!({"sketch": "Frame", "profile": tube(), "up": bad})).unwrap_err().to_string();
-        assert!(err.contains("`up` must be X, -X, Y, -Y, Z or -Z"), "{bad}: {err}");
+        assert!(err.contains("`up` must be auto, X, -X, Y, -Y, Z or -Z"), "{bad}: {err}");
     }
 }
 
@@ -4029,24 +4029,52 @@ fn an_angle_section_keeps_its_face_names() {
 }
 
 #[test]
-fn mitre_frames_keep_todays_placement() {
-    // Only Auto lines sections up: the vertical rectangle under Mitre places each bar as stage 1 does, by world Z.
+fn mitre_frames_keep_the_saved_world_z_placement() {
+    // Explicit world Z (also the value of an older feature with no saved up axis) keeps the stage 1 placement.
     let mut s = Session::default();
     vertical_rectangle_frame(&mut s);
-    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": flat_bar(), "corner": "mitre"}));
+    let params = json!({"sketch": "Frame", "profile": flat_bar(), "corner": "mitre"});
+    let mut explicit = params.clone();
+    explicit["up"] = json!("Z");
+    let made = run(&mut s, "frame.member", explicit);
     // The 600s lie flat: width along Y (y −20…20), height in the plane (z ±10). The 400s stand on edge: width along X
     // (x ±20), height along Y (y −10…10). Each mitre plane bisects its corner, through the corner point, so the
     // 600s' outer faces (z −10, 410) reach x −10 and 610, and the 400s' (x −20, 620) reach z −20 and 420. A plane
     // through the centreline keeps A × the line: A·600 = 480000, A·400 = 320000.
-    assert_boxes(
-        &sorted_boxes(&mut s),
-        &[
-            ([-20.0, -10.0, -20.0], [20.0, 10.0, 420.0], 320_000.0),
-            ([-10.0, -20.0, -10.0], [610.0, 20.0, 10.0], 480_000.0),
-            ([-10.0, -20.0, 390.0], [610.0, 20.0, 410.0], 480_000.0),
-            ([580.0, -10.0, -20.0], [620.0, 10.0, 420.0], 320_000.0),
-        ],
-    );
+    let expected = [
+        ([-20.0, -10.0, -20.0], [20.0, 10.0, 420.0], 320_000.0),
+        ([-10.0, -20.0, -10.0], [610.0, 20.0, 10.0], 480_000.0),
+        ([-10.0, -20.0, 390.0], [610.0, 20.0, 410.0], 480_000.0),
+        ([580.0, -10.0, -20.0], [620.0, 10.0, 420.0], 320_000.0),
+    ];
+    assert_boxes(&sorted_boxes(&mut s), &expected);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_boxes(&sorted_boxes(&mut reopened), &expected);
+    run(&mut reopened, "timeline.redefine", json!({"feature": made["feature"], "command": "frame.member", "params": params}));
+    assert_boxes(&sorted_boxes(&mut reopened), &expected);
+}
+
+#[test]
+fn automatic_up_aligns_a_closed_vertical_mitre_frame() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Frame"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 200], [200, 200], [200, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let profile = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "outer_radius": 0});
+    run(&mut s, "frame.member", json!({"sketch": "Frame", "profile": profile, "corner": "mitre", "anchor": "left"}));
+
+    // The lines run clockwise, but the left anchor puts all four tubes 40 mm inside the loop.
+    // Each tube's midline is 200 - 2*20 mm long between the mitres, with area 40² - 34².
+    let volume = (200.0 - 2.0 * 20.0) * (40.0 * 40.0 - 34.0 * 34.0);
+    let expected = [
+        ([-20.0, 0.0, 0.0], [20.0, 40.0, 200.0], volume),
+        ([-20.0, 0.0, 0.0], [20.0, 200.0, 40.0], volume),
+        ([-20.0, 0.0, 160.0], [20.0, 200.0, 200.0], volume),
+        ([-20.0, 160.0, 0.0], [20.0, 200.0, 200.0], volume),
+    ];
+    assert_boxes(&sorted_boxes(&mut s), &expected);
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_boxes(&sorted_boxes(&mut reopened), &expected);
 }
 
 // ---------------------------------------------------------------------------------------------

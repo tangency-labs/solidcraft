@@ -1,0 +1,10 @@
+{
+  "ar": {"ui.frame_up_automatic": "تلقائي"},
+  "de": {"ui.frame_up_automatic": "Automatisch"},
+  "en": {"ui.frame_up_automatic": "Automatic"},
+  "he": {"ui.frame_up_automatic": "אוטומטי"},
+  "ja": {"ui.frame_up_automatic": "自動"},
+  "ko": {"ui.frame_up_automatic": "자동"},
+  "vi": {"ui.frame_up_automatic": "Tự động"},
+  "zh": {"ui.frame_up_automatic": "自动"}
+}

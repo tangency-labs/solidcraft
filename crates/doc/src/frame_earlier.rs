@@ -364,7 +364,7 @@ impl Members {
         let lines = member_lines_of(&segments, plan.as_ref().or(crossing.as_ref()));
         let (ats, group_turns, own) = member_placing(&lines, &placing, (at, turn), &turns, centre);
         let (segments, planes, drawn) = pieced(segments, planes, drawn, plan.as_ref().or(crossing.as_ref()))?;
-        let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, up)?;
+        let (axes, _) = section_axes(&segments, &planes, plan.as_ref(), &group_turns, &own, (up, *corner, &drawn))?;
         let inside = regions.first().map(|r| r.interior_point()).ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
         let (ends, points) = {
             let placed = placer(&axes, &ats);

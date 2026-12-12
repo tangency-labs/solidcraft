@@ -2443,8 +2443,7 @@ pub enum FeatureKind {
         /// The profile mirrored across its y axis (before it turns).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         mirror: bool,
-        /// The world axis the profile's y takes as up (see `frame::member_axes`); world +Z when
-        /// not saved.
+        /// Profile alignment (see `frame::member_axes`). Older features that omit it use world +Z.
         #[serde(default, skip_serializing_if = "crate::frame::UpAxis::is_z")]
         up: crate::frame::UpAxis,
         /// What members without a name of their own are named after (`Rail`, `Rail (2)`...); none:

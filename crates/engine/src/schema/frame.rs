@@ -169,7 +169,7 @@ impl JsonSchema for AnchorParam {
 }
 
 /// The refusal of an `up` that is not a world axis.
-pub const UP_MESSAGE: &str = "`up` must be X, -X, Y, -Y, Z or -Z";
+pub const UP_MESSAGE: &str = "`up` must be auto, X, -X, Y, -Y, Z or -Z";
 
 /// The world axis a member takes as up, as `UpAxis` is spelled in JSON.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -187,7 +187,7 @@ impl JsonSchema for UpParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The world axis that is up for a member's profile: Z (the default), or another axis for a part drawn with that axis up.",
+            "description": "The profile's up axis. Automatic (the default for Mitre) aligns a closed planar mitre frame to its sketch; otherwise it uses Z.",
             "type": "string",
             "enum": UP_AXES
         })
@@ -1298,9 +1298,8 @@ pub struct FrameMemberKeys {
     /// world X).
     #[serde(default)]
     pub angle: Option<MemberAngle>,
-    /// The world axis that is up for the profile: its y points that way as far as each line
-    /// allows, and lines along it are vertical members (their x along world X, or world Y when X
-    /// is up). Default: Z.
+    /// The world axis that is up for the profile, or `auto` to align a closed planar Mitre
+    /// frame to its sketch. Default: `auto` for Mitre; Z otherwise.
     #[serde(default)]
     pub up: Option<UpParam>,
     /// The profile mirrored across its y axis, before it turns. Default: false.

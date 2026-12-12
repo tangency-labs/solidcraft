@@ -537,6 +537,9 @@ pub enum Anchor {
 /// along it are the vertical members.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpAxis {
+    /// Align a closed planar mitre frame to its sketch; otherwise use world Z.
+    #[serde(rename = "auto")]
+    Automatic,
     #[serde(rename = "X")]
     X,
     #[serde(rename = "-X")]
@@ -553,7 +556,7 @@ pub enum UpAxis {
 }
 
 /// Every [`UpAxis`] as JSON spells it.
-pub const UP_AXES: [&str; 6] = ["X", "-X", "Y", "-Y", "Z", "-Z"];
+pub const UP_AXES: [&str; 7] = ["auto", "X", "-X", "Y", "-Y", "Z", "-Z"];
 
 impl UpAxis {
     pub fn is_z(&self) -> bool {
@@ -567,7 +570,7 @@ impl UpAxis {
             UpAxis::NegX => -Vec3::X,
             UpAxis::Y => Vec3::Y,
             UpAxis::NegY => -Vec3::Y,
-            UpAxis::Z => Vec3::Z,
+            UpAxis::Automatic | UpAxis::Z => Vec3::Z,
             UpAxis::NegZ => -Vec3::Z,
         }
     }
@@ -1074,7 +1077,7 @@ pub fn mirrored(region: &Region2) -> Region2 {
 /// world +Z as up; another up axis turns the world so that it is +Z and `across` is +X, and back.
 pub fn member_axes(d: Vec3, angle: f64, up: UpAxis) -> Option<(Vec3, Vec3)> {
     let axes = |d| solidcraft_feature_frames::frames_route::member_axes(d, angle).ok().flatten();
-    if up.is_z() {
+    if matches!(up, UpAxis::Automatic | UpAxis::Z) {
         return axes(d);
     }
     let (z, x) = (up.up(), up.across());
