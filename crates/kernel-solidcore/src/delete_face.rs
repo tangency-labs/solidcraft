@@ -3229,6 +3229,42 @@ mod tests {
         sound(&pointed);
     }
 
+    /// A cone heal that fails its check where nothing overlaps the plug (here the loop check
+    /// cannot run, the first time it is asked) is no overlap: the pick heals as it did before,
+    /// by extending the neighbours, not with the cone's refusal.
+    #[test]
+    fn a_cone_whose_check_fails_without_an_overlap_leaves_the_plain_extension() {
+        let post = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+        let chamfered = chamfer(&post, &[Vec3::new(10.0, 0.0, 30.0)], 2.0).unwrap();
+        let top = faces_where(&chamfered, |p| (p.z - 30.0).abs() < 1e-6);
+        assert_eq!(top.len(), 1, "{top:?}");
+        let rec = crate::native::brep_record(&chamfered).unwrap();
+        let del: std::collections::BTreeSet<usize> = top.iter().copied().collect();
+        let extended = super::heal_extending_curved(&chamfered, &rec, &del).unwrap().unwrap();
+        let pointed = delete_faces(&chamfered, &top).unwrap();
+        let same = |a: &crate::Body, b: &crate::Body| {
+            let (va, vb) = (a.volume_at(1e-3).unwrap(), b.volume_at(1e-3).unwrap());
+            a.face_count() == b.face_count() && (va - vb).abs() < 1e-6 * va
+        };
+        assert!(!same(&pointed, &extended));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let first_fails = move || {
+            calls.set(calls.get() + 1);
+            (calls.get() == 1).then(|| crate::KernelError::Failed("the loop check could not run".into()))
+        };
+        let back = with_loop_check_error(first_fails, || delete_faces(&chamfered, &top)).unwrap();
+        assert!(same(&back, &extended));
+    }
+
+    /// A stop at any check of the cone run on a pin's top is the run's answer, never "not that
+    /// shape".
+    #[test]
+    fn a_stop_during_the_cone_run_on_a_pin_is_not_a_refusal() {
+        let chamfered = chamfered_pin();
+        let top = faces_where(&chamfered, |p| (p.z - 15.0).abs() < 1e-6);
+        a_stop_is_never_no_heal(|| super::heal_by_cone(&chamfered, &top));
+    }
+
     /// The chamfered pin under an overhang of the same part, 3 over its top or 1 (the tip's apex
     /// is 4 over the top, its middle too in the roof for the second): the tip would run into it,
     /// so the refusal stands. The neighbours extended alone would leave the tip inside the roof.
