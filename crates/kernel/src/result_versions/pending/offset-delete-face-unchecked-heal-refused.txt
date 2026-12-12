@@ -1,0 +1,1 @@
+offset: Delete Face no longer keeps a heal whose check could not run; it closes the gap by the wedge where that checks clean, else refuses (#25777 review)
