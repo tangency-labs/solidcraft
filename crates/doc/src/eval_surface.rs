@@ -370,7 +370,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface } => {
+        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -385,6 +385,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => 0.0,
             };
             let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
+            if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
+                return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
+            }
             let out = match up_to {
                 None => {
                     kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?
@@ -398,8 +401,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     if target == body {
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
-                    let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
-                    kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                    if *extend_target {
+                        // The target's faces the extension stops on grow to meet it (#31077): the
+                        // target is changed in place, under its name.
+                        let j = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                        let Some(tb) = st.bodies.get(j).cloned() else { return Err(DocError::Invalid("body".into())) };
+                        let limit = at(kernel::ExtendLimit::UpToBody(&tb.body));
+                        let (out, grown) = kernel::extend_surface_growing_target(&mb.body, &crate::plain(edges), &limit)?;
+                        if let (Some(grown), Some(slot)) = (grown, st.bodies.get_mut(j)) {
+                            *slot = tb.remade(Traced::step(grown, &[&tb.traced()]));
+                        }
+                        out
+                    } else {
+                        let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                        kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                    }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
                     let tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
