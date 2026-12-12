@@ -58,7 +58,7 @@ use crate::weld_spot::{
 use crate::weld_stake::{StakeNotice, StakeRefusal, StakeTolerances, StakeWeld, stake_site, stake_weld};
 use crate::weld_stud::{StudNotice, StudProcess, StudRefusal, stud_site_at_point, stud_site_from_edge, stud_site_from_side};
 use crate::weld_surfacing::{LayerEdges, Rows, SurfacingNotice, SurfacingRefusal, SurfacingStyle, surfacing};
-use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_groove, tab_in_slot};
+use crate::weld_tab_slot::{SlotRefusal, TabInSlot, slot_cap, slot_groove, slot_groove_capped, tab_in_slot, tab_in_slot_by_edge};
 use crate::weld_tack::{TackJoint, TackNotice, TackPlacement, TackRefusal, tack_weld};
 use crate::weld_tolerance::{Deviation, Family, Joint, Level, Sizes};
 
@@ -2680,19 +2680,33 @@ fn to_segment(q: [f64; 3], [a, b]: [[f64; 3]; 2]) -> f64 {
 }
 
 /// The tab through a slot, its top flush with the plate's, that two top faces picked name (T264),
-/// and which part is the plate; None for any other picks. A read that fails is not a tab in a slot:
-/// the weld builds as it would anyway.
+/// or an edge of the gap round it (pg2: the slot's top edge or the tab's), and which part is the
+/// plate; None for any other picks. A read that fails is not a tab in a slot: the weld builds as
+/// it would anyway.
 fn slot_of(parts: &[(&str, &Body)], picks: &[Picked]) -> Option<(TabInSlot, usize)> {
     let faces: Vec<&Picked> = picks.iter().filter(|p| !p.edge).collect();
-    let [a, b] = faces[..] else {
-        return None;
-    };
-    if a.part == b.part {
+    if let [a, b] = faces[..]
+        && a.part != b.part
+    {
+        return [(a, b), (b, a)].into_iter().find_map(|(plate, tab)| {
+            let slot = tab_in_slot(parts[plate.part].1, plate.index, plate.at?, parts[tab.part].1, tab.index).ok()??;
+            Some((slot, plate.part))
+        });
+    }
+    if !faces.is_empty() {
         return None;
     }
-    [(a, b), (b, a)].into_iter().find_map(|(plate, tab)| {
-        let slot = tab_in_slot(parts[plate.part].1, plate.index, plate.at?, parts[tab.part].1, tab.index).ok()??;
-        Some((slot, plate.part))
+    picks.iter().filter(|p| p.edge).find_map(|p| slot_at_edge(parts, p))
+}
+
+/// The tab through a slot whose gap's edge `p` is, read with the part across the gap.
+fn slot_at_edge(parts: &[(&str, &Body)], p: &Picked) -> Option<(TabInSlot, usize)> {
+    let q = p.at?;
+    let body = parts[p.part].1;
+    let faces: Vec<usize> = body.edge_faces_and_points().get(p.index)?.0.iter().map(|&f| f as usize).collect();
+    (0..parts.len()).filter(|&o| o != p.part && distance_within(parts[o].1, q, NEIGHBOUR_REACH) <= NEIGHBOUR_REACH).find_map(|o| {
+        let (slot, mine) = tab_in_slot_by_edge(body, &faces, q, parts[o].1).ok()??;
+        Some((slot, if mine { p.part } else { o }))
     })
 }
 
@@ -2703,15 +2717,21 @@ fn butt(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     if crate::weld::FLARE_GROOVES.contains(&s.groove.as_str()) {
         return flare(s, parts);
     }
-    // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it
+    // a flush tab in a slot: the clearance filled all round, or with none a flat mark round it;
+    // as welded (no finish given, or convex) with a cap on top, a flat face flush (pg2, 12 Dec)
     if let Some((slot, plate)) = slot_of(parts, &picked(s, "groove", parts)?) {
         if s.add_fillet {
             return Err(WeldBuildRefusal::NotBuiltYet("a butt weld's added fillet from the saved weld"));
         }
         let depth = if s.penetration == "partial" { Some(size(s, "s")?) } else { None };
-        let body = match slot_groove(&slot, depth)? {
-            Some(body) => body,
-            None => slot_cap(&slot, parts[plate].1, None, Some(EdgeFace::Flush), corner_of(s))?,
+        let body = match (s.face.as_str(), slot_groove(&slot, depth)?) {
+            ("flat" | "concave", Some(body)) => body,
+            ("flat" | "concave", None) => slot_cap(&slot, parts[plate].1, None, Some(EdgeFace::Flush), corner_of(s))?,
+            // the cap `h` high where typed, else the edge weld's own height for its width
+            (face, _) => {
+                let height = s.size.get("h").copied().filter(|_| face == "convex");
+                slot_groove_capped(&slot, parts[plate].1, depth, height.map(|height| EdgeFace::Convex { height }), corner_of(s))?
+            }
         };
         let notices = if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
         return Ok(BuiltWeld { bodies: vec![body], notices });
@@ -4058,10 +4078,16 @@ fn surfacing_layers(s: &WeldSettings) -> usize {
     }
 }
 
-/// How an edge weld's cap turns its path's corners: following the material (a mitre at a square
-/// corner) unless the user asked to wrap them round.
+/// How an edge weld's cap turns its path's corners: as `corners` asks, else (older designs)
+/// following the material (a mitre at a square corner) unless `wrap_corners` wraps them round.
 fn corner_of(s: &WeldSettings) -> EdgeCorner {
-    if s.wrap_corners { EdgeCorner::Wrap } else { EdgeCorner::Material }
+    match s.corners.as_str() {
+        "mitred" => EdgeCorner::Material,
+        "rounded" => EdgeCorner::Round,
+        "wrapped" => EdgeCorner::Wrap,
+        _ if s.wrap_corners => EdgeCorner::Wrap,
+        _ => EdgeCorner::Material,
+    }
 }
 
 /// The shapes of a weld's start end and last end (`ends`, `last_end`; 6c): each intermittent
@@ -4149,7 +4175,8 @@ fn edge(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Buil
     for (i, (joint, free)) in joints.iter().zip(free).enumerate() {
         let mine = own.get(i).copied().unwrap_or_default();
         let ends = [0, 1].map(|k| if free[k] { mine[k].unwrap_or(shapes[k]) } else { End::Square });
-        let asked = EdgeAsked { face, ends: ends.map(edge_end), side, width: None };
+        // with no width typed, each plate's edge melted (EDGE_MELT), not a lid over the plates
+        let asked = EdgeAsked { face, ends: ends.map(edge_end), side, width: None, melt: true };
         // the arrow side first (or the one side asked), then the other side's
         let mut welds = edge_weld_found_as(pair, joint, &asked, s, level)?.into_iter();
         let Some(weld) = welds.next() else { continue };
@@ -4302,6 +4329,15 @@ pub fn weld_type_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f64;
             })
             .collect()
     };
+    // one edge of the gap round a flush tab in a slot: the square butt weld that fills the gap
+    // (ISO 9692-1:2004 Table 1 ref. 1.2; pg2, 12 Dec), not an edge weld's cap over the plate
+    if let [p] = picks
+        && p.2
+        && let Some(part) = part_of(p.0)
+        && slot_at_edge(parts, &Picked { part, index: p.1, at: Some(p.3), edge: true }).is_some()
+    {
+        return Some("butt");
+    }
     // a face looking across a gap at another part (a bevel, a groove's wall, a square end, a
     // tube's bevelled end) and none of its part's two large sides: a butt weld in that groove,
     // whatever else is picked

@@ -1283,19 +1283,23 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
 }
 
 /// #28084: an edge weld with no `w` (the panel's empty width, and older designs once their hidden
-/// 6 mm is dropped) spans the whole stack, here 10 wide, with no notice.
+/// 6 mm is dropped) builds with no notice. pg2 (12 Dec): it melts each plate's edge at most
+/// EDGE_MELT (2 mm, ISO 9692-1:2004 Table 1 ref. 1.1) in from the joint: two 1.5 mm sheets are
+/// spanned whole (3 mm), two 5 mm plates get a 4 mm cap on the joint, not a 10 mm lid.
 #[test]
-fn an_edge_weld_with_no_width_spans_the_whole_stack() {
-    let [a, b] = [block([0.0, 0.0, -15.0], [5.0, 30.0, 0.0]), block([5.0, 0.0, -15.0], [10.0, 30.0, 0.0])];
-    let (p, q) = ([2.5, 15.0, 0.0], [7.5, 15.0, 0.0]);
-    let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
-    let s = saved("edge", &[], vec![("area", area)], |_| ());
-    let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap();
-    // only the path's length, which the panel shows and has no text
-    assert_eq!(built.notices, vec![WeldNotice::PathLength { length: 30.0 }]);
-    let [cap] = &built.bodies[..] else { panic!("one cap: {}", built.bodies.len()) };
-    let bb = cap.exact_bounds().unwrap();
-    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 10.0).abs() < 1e-6, "the whole 10 mm stack: {bb:?}");
+fn an_edge_weld_with_no_width_melts_each_edge_at_most_2_mm() {
+    for (t, from, to) in [(1.5, 0.0, 3.0), (5.0, 3.0, 7.0)] {
+        let [a, b] = [block([0.0, 0.0, -15.0], [t, 30.0, 0.0]), block([t, 0.0, -15.0], [2.0 * t, 30.0, 0.0])];
+        let (p, q) = ([t / 2.0, 15.0, 0.0], [1.5 * t, 15.0, 0.0]);
+        let area = vec![face("a", face_at(&a, UP, p), p), face("b", face_at(&b, UP, q), q)];
+        let s = saved("edge", &[], vec![("area", area)], |_| ());
+        let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap();
+        // only the path's length, which the panel shows and has no text
+        assert_eq!(built.notices, vec![WeldNotice::PathLength { length: 30.0 }], "{t}");
+        let [cap] = &built.bodies[..] else { panic!("one cap: {}", built.bodies.len()) };
+        let bb = cap.exact_bounds().unwrap();
+        assert!((bb.min.x - from).abs() < 1e-6 && (bb.max.x - to).abs() < 1e-6, "{t} mm plates: {from}..{to}, {bb:?}");
+    }
 }
 
 #[test]

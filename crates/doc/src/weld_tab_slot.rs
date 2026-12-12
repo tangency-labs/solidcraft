@@ -9,7 +9,9 @@
 //! |-----------------|---------------------------------------------------------------------|
 //! | [`TabInSlot`]   | The slot, the tab's top and the plate's thickness, in the top plane  |
 //! | [`tab_in_slot`] | Whether two top faces picked are a flush tab in a slot               |
+//! | [`tab_in_slot_by_edge`] | The same, from the gap's edge picked                         |
 //! | [`slot_groove`] | The butt weld: the clearance filled through the plate                |
+//! | [`slot_groove_capped`] | The butt weld with its cap on top, as welded                  |
 //! | [`slot_cap`]    | The edge weld: a cap round the slot on top                           |
 //! | [`SlotRefusal`] | Why one is refused                                                   |
 //!
@@ -22,7 +24,7 @@
 
 use solidcraft_kernel::api::{Plane, Region2, Seg2, Vec2};
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, affine, extrude_planar_regions, planar_faces_on, planar_regions_boolean, profiles, regions_overlap,
+    Body, BoolOp, KernelError, affine, boolean, extrude_planar_regions, planar_faces_on, planar_regions_boolean, profiles, regions_overlap,
 };
 
 use crate::weld_edge::{EdgeCorner, EdgeEnd, EdgeFace, EdgeRefusal, EdgeWeld, edge_weld_cornered, proposed_height};
@@ -126,6 +128,68 @@ pub fn tab_in_slot(plate: &Body, plate_top: usize, at: [f64; 3], tab: &Body, tab
     };
     let depth = thickness()?.ok_or(SlotRefusal::Invalid("the plate's thickness beside the tab cannot be read at the pick"))?;
     Ok(Some(TabInSlot { plane, normal, hole, tab: tab_region.clone(), depth }))
+}
+
+/// How far off the slot's edge the plate's thickness is read when the gap's edge was picked (mm).
+const OFF_EDGE: f64 = 0.05;
+
+/// The tab through a slot whose gap's edge was picked (pg2, 12 Dec): `edge_part`'s edge, whose
+/// faces are `edge_faces`, an edge of the slot's top or of the tab's, `q` the click on it, `other`
+/// the part across the gap. Each flat face of the edge is tried as a top with each face of `other`
+/// in its plane, the edge's part as the plate, then as the tab ([`tab_in_slot`]); the plate's
+/// thickness is read [`OFF_EDGE`] off the slot beside the click. `Some((slot, true))` where the
+/// edge's part is the plate.
+///
+/// # Errors
+/// The kernel's failure reading the faces.
+pub fn tab_in_slot_by_edge(edge_part: &Body, edge_faces: &[usize], q: [f64; 3], other: &Body) -> Result<Option<(TabInSlot, bool)>> {
+    let zone = zone()?;
+    for &f in edge_faces {
+        let Some(plane) = edge_part.planar_face(f) else {
+            continue;
+        };
+        for g in planar_faces_on(other, &plane, zone)? {
+            for (plate, top, tab, tab_top, mine) in [(edge_part, f, other, g.face, true), (other, g.face, edge_part, f, false)] {
+                let Some(at) = beside_slot(plate, top, tab, tab_top, q)? else {
+                    continue;
+                };
+                if let Some(slot) = tab_in_slot(plate, top, at, tab, tab_top)? {
+                    return Ok(Some((slot, mine)));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A point of `plate`'s face `top` [`OFF_EDGE`] off its point nearest `q`, away from `tab`'s face
+/// `tab_top` across the gap; None with no gap to take the way from.
+fn beside_slot(plate: &Body, top: usize, tab: &Body, tab_top: usize, q: [f64; 3]) -> Result<Option<[f64; 3]>> {
+    let o = [0.0; 3];
+    let Some(foot) = plate.closest_to_point(&[top], &[], q)? else {
+        return Ok(None);
+    };
+    let Some(near) = tab.closest_to_point(&[tab_top], &[], foot.to)? else {
+        return Ok(None);
+    };
+    let Some(away) = affine::directed_unit(affine::parallelogram_point(foot.to, near.to, o, -1.0, 0.0)) else {
+        return Ok(None);
+    };
+    Ok(Some(affine::parallelogram_point(foot.to, away, o, OFF_EDGE, 0.0)))
+}
+
+/// [`slot_groove`]'s fill with a cap on it ([`slot_cap`], `face` as it takes it), one body: the
+/// square butt weld as welded, its weld standing proud of the plate (ISO 9692-1:2004 Table 1
+/// ref. 1.2's weld illustration). With no clearance, the cap alone.
+///
+/// # Errors
+/// Those of [`slot_groove`] and [`slot_cap`]; the kernel's failure joining them.
+pub fn slot_groove_capped(slot: &TabInSlot, plate: &Body, depth: Option<f64>, face: Option<EdgeFace>, corner: EdgeCorner) -> Result<Body> {
+    let cap = slot_cap(slot, plate, None, face, corner)?;
+    let Some(fill) = slot_groove(slot, depth)? else {
+        return Ok(cap);
+    };
+    boolean(&fill, &cap, BoolOp::Union)?.ok_or(SlotRefusal::Invalid("a fill and its cap that join to nothing"))
 }
 
 /// The butt weld round `slot`: the clearance between the slot and the tab filled from the plate's
