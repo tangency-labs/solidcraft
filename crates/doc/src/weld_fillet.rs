@@ -1818,7 +1818,8 @@ mod tests {
     /// 5817 1.20, ISO 10042 1.13, AWS D1.1 Table 8.1): legs 4.5 at 90°, concave 0.5, build the
     /// throat 4.5 / sqrt 2 - 0.5 = 2.68 under the size 3.18, told once with the band's source in
     /// each family. A throat given keeps itself (the dip goes on the legs), and a dip within the
-    /// band's accuracy (0.1) or a flat face is silent. Never a refusal: the weld builds.
+    /// band's accuracy (0.1), a flat face or a convex one (0.5 proud) is silent. Never a refusal:
+    /// the weld builds.
     #[test]
     fn a_concave_face_that_takes_the_throat_below_the_size_is_told() {
         let (part, edge) = tee_of(10.0, 10.0);
@@ -1843,5 +1844,8 @@ mod tests {
         assert!(concavities_told(&within).is_empty(), "{within:?}");
         let flat = fillet_weld(&weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), FilletFace::Flat)).unwrap().notices;
         assert!(concavities_told(&flat).is_empty(), "{flat:?}");
+        let convex = FilletFace::Convex { height: 0.5 };
+        let proud = fillet_weld(&weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), convex)).unwrap().notices;
+        assert!(concavities_told(&proud).is_empty(), "{proud:?}");
     }
 }
