@@ -1444,6 +1444,45 @@ fn edit_refuses_unknown_fields() {
     assert_eq!(def["combine"], json!(true), "{def}");
 }
 
+/// `timeline.edit` changes a feature's definition. Its name, its suppression and the component
+/// that holds it are changed by `timeline.rename`, `timeline.suppress` and
+/// `component.move_features`, which check what they change; a change to one given in `set` is
+/// refused, says which command makes it, and changes nothing. Given at the value it has, as a
+/// script that sends back a feature's fields does, it is no change and the edit goes ahead. A
+/// 10 mm box is 1000 mm³.
+#[test]
+fn edit_refuses_the_name_the_suppression_and_the_component() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "Taken"}));
+    for (set, field, command) in [
+        (json!({"name": "Taken"}), "name", "timeline.rename"),
+        (json!({"name": "Fresh"}), "name", "timeline.rename"),
+        (json!({"suppressed": true}), "suppressed", "timeline.suppress"),
+        (json!({"component": part}), "component", "component.move_features"),
+        (json!({"length": "20", "name": "Fresh"}), "name", "timeline.rename"),
+    ] {
+        let e = s
+            .execute("timeline.edit", &json!({"feature": "Base", "set": set}))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| panic!("{set} was accepted"));
+        assert!(e.contains(&format!("`{field}`")) && e.contains(command), "{set}: {e}");
+        let base = s.doc.features.iter().find(|f| f.name == "Base").unwrap_or_else(|| panic!("{set} renamed Base"));
+        assert!(!base.suppressed && base.component == 0, "{set} changed Base");
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Base", "Taken"], "{set}");
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 2000.0).abs() < 1e-6, "{set}: {volume}");
+    }
+    // The definition still edits as before, with the three at the values they have.
+    run(&mut s, "timeline.edit", json!({"feature": "Base", "set": {"length": "20", "name": "Base", "suppressed": false, "component": 0}}));
+    let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 3000.0).abs() < 1e-6, "{volume}");
+}
+
 /// The check before a delete (`timeline.dependents`) evaluates on the session's model, so it
 /// shares the evaluation cache (#2678): the delete that follows finds the features after the
 /// deleted one already computed instead of computing them again. (What it reports is covered by

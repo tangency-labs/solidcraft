@@ -1,7 +1,7 @@
 //! Schematic cross sections shared by the Hole tool and its illustrated choice menus.
 use egui::{Color32, Pos2, Rect, Shape, Stroke, pos2, vec2};
-use solidcraft_panel_layout::form::{HoleDimension as Dim, HoleSection as Section};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::form::{HoleDimension as Dim, HoleSection as Section};
 
 pub fn preview(ui: &mut egui::Ui, s: &Section) {
     let t = Tokens::get();
