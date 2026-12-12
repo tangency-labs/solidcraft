@@ -19263,10 +19263,9 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                 };
                 let (_, mults) = curve.knots(None)?;
                 let held = mults.iter().filter(|&&m| m == 2).count();
-                let size = curve
-                    .control_points()?
-                    .iter()
-                    .fold(0.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
+                let size = curve.control_points()?.iter().fold(0.0_f64, |m, p| {
+                    m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+                });
                 let inserted = 8.0 * solidcore::nurbs::math::gamma(12 * (held + 1)) * size;
                 assert!(
                     rail.gap_3d >= bound,

@@ -1450,7 +1450,10 @@ mod tests {
         assert!(d < 1e-13, "C1 rows put back: {d}");
 
         let delta = 1e-3;
-        let kinked = [span(0.0, 1.0, Vec3::ZERO), span(1.0, 4.0, Vec3::new(delta, 0.0, 0.0))];
+        let kinked = [
+            span(0.0, 1.0, Vec3::ZERO),
+            span(1.0, 4.0, Vec3::new(delta, 0.0, 0.0)),
+        ];
         assert!(!c1_spans(&ss, &kinked, ld)[1], "a kink is not C1");
         let net = net_of_spans(&ss, &kinked, ld, &held).unwrap();
         let d = stored_net_distance(&net, &kinked, ld).unwrap();
