@@ -2587,9 +2587,10 @@ mod tests {
 
     /// The round at (3, 17), whose planar heal fails its check and is closed by the wedge
     /// ([`deleting_a_pocket_round_whose_sharp_corner_breaks_through_the_side`]), is refused where
-    /// the wedge's loop check cannot run: the planar heal's check runs (its first call) and
-    /// fails, the wedge's (every later call) cannot run, and the wedge is not kept. The refusal is
-    /// the planar heal's, naming the test its result failed.
+    /// the wedge's loop check cannot run. The planar heal's result fails SMLib's local check
+    /// (SmFace test #38) before its loop check is reached; the wedge's result reaches its loop
+    /// check, which cannot run, and the wedge is not kept. The refusal is the planar heal's,
+    /// naming the test its result failed.
     #[test]
     fn a_wedge_heal_whose_loop_check_cannot_run_is_refused() {
         let pocketed = plate_with_a_pocket();
