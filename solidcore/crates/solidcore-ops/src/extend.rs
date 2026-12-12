@@ -25,10 +25,17 @@
 //! along their tangents to meet it, its holes kept; every continuation is the plane itself.
 //!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
+//!
+//! An application that grows the faces of a sheet one by one asks where a side of a grown face
+//! goes past its end, against the face beside it ([`past_corner_ordered`]: the kernel's
+//! [`past_corner`]): out of that face, where the face may grow alone with the side running on
+//! free past the corner, or into it, where it may not.
 
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::edge_closest_point;
+use solidcore::query::edge_turn::past_corner;
+pub use solidcore::query::edge_turn::PastCorner;
 use solidcore::surface::extend::{Continuity, ExtendRefusal, Extended};
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
@@ -43,7 +50,7 @@ use solidcore_convert::brep::Order;
 
 use crate::body::{copy_attributes, finish, upward, Body, Expect};
 use crate::error::status;
-use crate::session::read_body;
+use crate::session::{read_body, with_body};
 use crate::{Error, Result};
 
 /// How a surface continues past its side.
@@ -599,6 +606,40 @@ fn side_extended(
         copy_attributes(b, EntityRef::Edge(old), &mut r, EntityRef::Edge(new))?;
     }
     finish(k, r, Expect::FACES)
+}
+
+/// Where record edge `side` of `sheet`, continued straight on past its end at record vertex
+/// `vertex`, goes against record face `face`, which `side` bounds and whose boundary runs on
+/// into record edge `next` there: the kernel's [`past_corner`], its corner decided past
+/// `straight` radians (in `(0, pi / 2)`) of a straight angle. Ops maps the record indices; the
+/// kernel computes. The sheet is only read: the kernel works on a copy (the binormal it takes
+/// may build a missing pcurve).
+///
+/// # Errors
+/// - [`Error::Argument`]: an index past the order;
+/// - the kernel's refusals ([`past_corner`]: a `straight` angle out of range, a vertex that is
+///   not an end of `side`, a `side` that does not bound `face`) and its errors.
+pub fn past_corner_ordered(
+    sheet: &Body,
+    order: &Order,
+    side: usize,
+    next: usize,
+    face: usize,
+    vertex: usize,
+    straight: f64,
+) -> Result<PastCorner> {
+    let (copy, mapped) = sheet.copy_with_order(order)?;
+    with_body("past_corner_ordered", &copy, |k, b| {
+        let (Some(&s), Some(&n), Some(&f), Some(&v)) = (
+            mapped.edges.get(side),
+            mapped.edges.get(next),
+            mapped.faces.get(face),
+            mapped.vertices.get(vertex),
+        ) else {
+            return Ok(Err(Error::Argument));
+        };
+        Ok(Ok(past_corner(k, b, s, n, f, v, straight)?))
+    })?
 }
 
 #[cfg(test)]

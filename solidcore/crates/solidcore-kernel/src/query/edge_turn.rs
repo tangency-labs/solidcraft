@@ -1,6 +1,7 @@
 //! At a vertex where edges meet: the direction an edge leaves it in, how far one edge turns
-//! from running straight on into another there, whether an edge is convex there, and where a
-//! crease closes. The measures a tangent-chain walk takes at each vertex.
+//! from running straight on into another there, whether an edge is convex there, where an edge
+//! continued past its end goes against a face beside it, and where a crease closes. The
+//! measures a tangent-chain walk (and a sheet's extension past a corner) takes at each vertex.
 //!
 //! Upstream: none (not in SMLib).
 //!
@@ -9,6 +10,7 @@
 //! | [`leaving`], [`leaving_derivative`] | (none) |
 //! | [`turn_at`]   | (none)   |
 //! | [`convex_at`] | (none)   |
+//! | [`past_corner`] | (none) |
 //! | [`crease_closings`] | (none) |
 //! | [`cylinders_touch`] | (none) |
 //! | [`joint_turn`] | (none)  |
@@ -28,7 +30,7 @@ use crate::nurbs::math::UNIT;
 use crate::query::tangent_edge::face_use_normal;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
-use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "query::edge_turn";
 
@@ -239,6 +241,86 @@ pub fn convex_at(
         return Ok(None);
     }
     Ok(Some(side.lo > 0.0))
+}
+
+/// Where an edge continued straight on past its end goes, against a face it bounds there
+/// ([`past_corner`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PastCorner {
+    /// Out of the face: the face's corner there is less than a straight angle, by more than
+    /// the caller's angle. The face ends at the vertex, seen from the edge running on.
+    Leaves,
+    /// Into the face: the face's corner there is more than a straight angle, by more than the
+    /// caller's angle (a re-entrant corner). The edge running on would cross the face.
+    Enters,
+    /// Along the face's next edge (its corner a straight angle within the caller's angle, or
+    /// folded back on the edge), or a direction undefined there: neither out nor in is proved.
+    Along,
+}
+
+/// Where edge `side`, continued straight on past its end `v`, goes against face `face`, which
+/// `side` bounds and whose boundary runs on from `side` into edge `next` at `v`
+/// ([`PastCorner`]).
+///
+/// The face lies beside `side` on the side its edge use's binormal points to (into the face,
+/// whichever of the face's uses the edge use is on: the normal and the tangent both turn over
+/// on the other). Its corner at `v` is the turn from `side` leaving `v` to `next` leaving `v`,
+/// through the face: `next` leaving towards the face's side of `side` (a positive component
+/// along the binormal, the sine of the corner) closes a corner of less than a straight angle,
+/// and `side` continued on past `v` (the opposite of its own leaving direction) then runs
+/// outside the face; a negative component is a re-entrant corner, which the continuation
+/// enters. The component is decided only past the sine of `straight` (radians, in
+/// `(0, pi / 2)`): a corner within `straight` of a straight angle, or of folding back on
+/// `side`, is [`PastCorner::Along`]. The directions are the evaluators' (`leaving`'s tangent
+/// and the binormal), taken at `v` only: this says where the continuation starts out, not
+/// whether a curved face comes back across it further on.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `straight` angle out of range, a vertex that is not an
+/// end of `side`, or a `side` with no edge use on `face`; those of the evaluations.
+pub fn past_corner(
+    k: &Kernel,
+    b: &mut Brep,
+    side: EdgeId,
+    next: EdgeId,
+    face: FaceId,
+    v: VertexId,
+    straight: f64,
+) -> Result<PastCorner> {
+    if !(straight > 0.0 && straight < std::f64::consts::FRAC_PI_2) {
+        return Err(invalid("a straight angle not in (0, pi / 2)"));
+    }
+    let Some((t, _)) = end_at(b, side, v)? else {
+        return Ok(PastCorner::Along);
+    };
+    let mut on_face = None;
+    for eu in edge::edgeuses(b, side, None, None)? {
+        if eu1::face(b, eu)? == Some(face) {
+            on_face = Some(eu);
+            break;
+        }
+    }
+    let Some(eu) = on_face else {
+        return Err(invalid("an edge that does not bound the face"));
+    };
+    let Some(leaves) = leaving(k, b, next, v)? else {
+        return Ok(PastCorner::Along);
+    };
+    let options = BinormalOptions::default();
+    let into = evaluate_binormal(k, b, eu, t, false, &options)?.binormal;
+    let Ok(into) = into.unitize() else {
+        return Ok(PastCorner::Along);
+    };
+    let sine = leaves.dot(into);
+    let margin = det::sin(straight);
+    Ok(if sine > margin {
+        PastCorner::Leaves
+    } else if sine < -margin {
+        PastCorner::Enters
+    } else {
+        PastCorner::Along
+    })
 }
 
 /// Whether the two faces of edge `e` have normals within `angle` radians of one line at its
