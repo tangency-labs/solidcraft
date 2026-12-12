@@ -819,6 +819,45 @@ fn motion_play_preview_keeps_an_exploded_views_shift() {
     assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
 }
 
+/// A study keying a suppressed joint moves nothing there, and leaves the joint as it was: its
+/// value and the expression it follows. Playing it stored the keyed value, so the part jumped to
+/// it when the joint was unsuppressed, as a drive of a suppressed joint once did (#9742).
+#[test]
+fn a_study_leaves_a_suppressed_joint_as_it_was() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "10 mm"}));
+    for (name, x) in [("A", 0), ("B", 20)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "values": ["gap"], "name": "Rail"}));
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "{}", b_x(&s));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": true}));
+    let rail =
+        |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| (j.values.clone(), j.exprs.value(0).map(|e| e.to_string())));
+    let before = rail(&s);
+    let r = run(&mut s, "motion.play", json!({"study": "Push", "step": 10, "quiet": true}));
+    assert_eq!(r["moved"], false, "{r}");
+    assert_eq!(r["unmoved"][0]["reason"], "Rail is suppressed", "{r}");
+    assert_eq!(rail(&s), before, "playing the study changed the suppressed joint");
+    // Sweeping it, which drives it the same way, is refused with the reason.
+    for (cmd, p) in [("joint.sweep", json!({"joint": "Rail", "from": 10, "to": 30, "apply": true})), ("joint.find_limits", json!({"joint": "Rail"}))]
+    {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("Rail is suppressed"), "{cmd}: {e}");
+    }
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "suppressed": false}));
+    assert!((b_x(&s) - 20.0).abs() < 1e-6, "unsuppressed, B jumped to {}", b_x(&s));
+    // Unsuppressed, the study moves it.
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 10}));
+    assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
+}
+
 /// A part kept at the mirror image of a moving part follows it through a study wherever the study
 /// is sampled, as it does when the study is played. B slides 20 mm along x, and its mirror image
 /// across XZ slides with it: exported, traced, plotted and previewed, it used to stay put.
