@@ -4208,9 +4208,10 @@ impl SolveApp {
             }
             // A selection the constraint takes whole runs it at once (`CommandSpec::for_selection`).
             if let Some(params) = solidcraft_engine_app::find_command(id).and_then(|c| c.for_selection(&self.session)) {
-                if self.run(id, params).is_ok() {
+                if let Ok(reply) = self.run(id, params) {
                     let _ = self.session.execute("select.clear", &json!({}));
-                    self.set_status("Constraint applied", false);
+                    // What the command had to say comes first, as in the tool (#30210).
+                    self.set_status(tools::result_note(&reply).unwrap_or("Constraint applied"), false);
                 }
                 return;
             }
@@ -4431,12 +4432,27 @@ impl SolveApp {
         // component, so the one remembered here is the one the user sees before this click.
         dialogs::cancel(self);
         self.return_from_feature_edit();
-        let context = (self.session.active_component, self.session.active_occurrence_path.clone());
+        // A sketch opened from a placement's row would give its component back as the editor
+        // finishes it, so the editor would open outside that component. The editor takes that
+        // over: the component active before the sketch comes back once the editor ends.
+        let active_sketch = self.session.active_sketch;
+        let active_component = self.session.active_component;
+        let sketch_return = self.pre_sketch_component.take_if(|pre| Some(pre.sketch) == active_sketch && pre.opened_in == active_component);
+        let context = match &sketch_return {
+            Some(pre) => (pre.component, pre.path.clone()),
+            None => (self.session.active_component, self.session.active_occurrence_path.clone()),
+        };
         let _ = self.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path}));
         let opened_in = self.session.active_component;
         let moved = (opened_in, &self.session.active_occurrence_path) != (context.0, &context.1);
         self.pre_edit_component = moved.then_some(PreEditComponent { feature: id, component: context.0, path: context.1, opened_in });
         self.edit_feature(id);
+        // Nothing opened and the sketch is still open: it gives its component back itself.
+        if sketch_return.is_some() && self.session.active_sketch.is_some() {
+            self.pre_sketch_component = sketch_return;
+            self.pre_edit_component = None;
+            return;
+        }
         // Nothing opened (a feature without an editor goes to the command palette): the
         // component comes back at once.
         self.return_from_feature_edit();
@@ -4873,9 +4889,9 @@ impl SolveApp {
 
     /// Is the browser's Origin folder shown? The design keeps it once it is toggled; until then
     /// the Origin visibility preference decides. Automatic follows the model as shown, so it saves
-    /// nothing in the design: undoing the first body, or rolling back before it, shows the Origin
-    /// again. While a dialog edits a feature it follows the design from before that edit's own
-    /// rollback, so editing the first body leaves the Origin hidden.
+    /// nothing in the design ([`control::automatic_origin_shown`]). While a dialog edits a feature
+    /// it follows the design from before that edit's own rollback, so editing the first body
+    /// leaves the Origin hidden.
     pub fn origin_shown(&self) -> bool {
         if let Some(hidden) = self.session.visibility.origin_hidden {
             return !hidden;
@@ -4884,7 +4900,7 @@ impl SolveApp {
             prefs::OriginDisplay::Shown => true,
             prefs::OriginDisplay::Automatic => {
                 let session = self.editing_state.as_ref().map_or(&self.session, |editing| &editing.original);
-                session.model.state().bodies.is_empty()
+                control::automatic_origin_shown(session)
             }
             prefs::OriginDisplay::Hidden => false,
         }

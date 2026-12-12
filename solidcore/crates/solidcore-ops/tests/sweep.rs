@@ -4646,6 +4646,111 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
     );
 }
 
+#[test]
+fn revolve_near_axis_profile_stays_valid_solid() {
+    use solidcore_ops::session;
+
+    // Exact revolved volume of [[r, -90], [95, -20], [120, 0], [r, 0]] about Z:
+    // two outer frustums (heights 70 and 20) minus the inner bore cylinder (height 90).
+    let expected_volume = |r: f64| {
+        (PI * 70.0 / 3.0) * (r * r + 95.0 * r + 95.0 * 95.0)
+            + (PI * 20.0 / 3.0) * (95.0 * 95.0 + 95.0 * 120.0 + 120.0 * 120.0)
+            - PI * r * r * 90.0
+    };
+    let four_line_profile = |r: f64| -> Vec<Curve> {
+        let p = [
+            [r, 0.0, -90.0],
+            [95.0, 0.0, -20.0],
+            [120.0, 0.0, 0.0],
+            [r, 0.0, 0.0],
+        ];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+
+    // With all opt-in fixes enabled, every radius from 1e-2 down to 0 (straddling the
+    // sub-tolerance circle-collapse boundary around tol / (4 * sqrt(2)) ≈ 1.768e-6) must
+    // yield one valid manifold solid with the exact Pappus volume (#31024).
+    rig_fixes();
+    for r in [
+        1e-2, 1e-3, 1e-4, 1e-5, 2e-6, 1.768e-6, 1.767e-6, 1.7e-6, 1e-6, 7e-7, 6e-7, 5e-7, 1e-7,
+        1e-9, 0.0,
+    ] {
+        let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
+            .unwrap_or_else(|e| panic!("revolve failed for r={r:e}: {e:?}"));
+        let rep = body.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "revolve invalid for r={r:e}: {}", rep.text);
+        assert!(body.is_manifold_solid().unwrap(), "r={r:e} not manifold");
+        assert_eq!(body.solid_count().unwrap(), 1, "r={r:e} solid count");
+        let vol = body.volume(1e-7).unwrap();
+        let want = expected_volume(r);
+        assert!(
+            rel(vol, want) < 1e-6,
+            "r={r:e}: volume {vol} != expected {want}"
+        );
+    }
+
+    // A closed 3-line triangle with a single vertex inside the collapse band (no vertical
+    // axis edge and no planar cap) must also snap both slanted cones cleanly to the axis.
+    for r in [1e-4, 1e-6, 5e-7, 0.0] {
+        let p = [[r, 0.0, 0.0], [20.0, 0.0, -10.0], [20.0, 0.0, 10.0]];
+        let tri: Vec<Curve> = (0..3)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 3],
+            })
+            .collect();
+        let body = revolve(&tri, [0.0; 3], Z, TAU, true)
+            .unwrap_or_else(|e| panic!("triangle revolve failed for r={r:e}: {e:?}"));
+        let rep = body.check(CheckLevel::All).unwrap();
+        assert!(
+            rep.is_valid(),
+            "triangle revolve invalid for r={r:e}: {}",
+            rep.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "tri r={r:e} not manifold"
+        );
+        assert_eq!(body.solid_count().unwrap(), 1, "tri r={r:e} solid count");
+        // Cylinder of radius 20, height 20 minus two frustums of height 10 from r to 20.
+        let frustum = (PI * 10.0 / 3.0) * (r * r + 20.0 * r + 20.0 * 20.0);
+        let want = PI * 20.0 * 20.0 * 20.0 - 2.0 * frustum;
+        let vol = body.volume(1e-7).unwrap();
+        assert!(
+            rel(vol, want) < 1e-5,
+            "tri r={r:e}: volume {vol} != expected {want}"
+        );
+    }
+
+    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes
+    // (larger near-axis radii such as r = 1e-3 without `keep_exact_pcurves` are tracked
+    // separately in #31024).
+    session::set_thread_fixes([]).unwrap();
+    for r in [1.7e-6, 1e-6, 5e-7, 0.0] {
+        let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
+            .unwrap_or_else(|e| panic!("no-fixes revolve failed for r={r:e}: {e:?}"));
+        let rep = body.check(CheckLevel::All).unwrap();
+        assert!(
+            rep.is_valid(),
+            "no-fixes revolve invalid for r={r:e}: {}",
+            rep.text
+        );
+        assert!(body.is_manifold_solid().unwrap());
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let vol = body.volume(1e-7).unwrap();
+        let want = expected_volume(r);
+        assert!(
+            rel(vol, want) < 1e-6,
+            "no-fixes r={r:e}: volume {vol} != expected {want}"
+        );
+    }
+}
+
 /// #31025: circular rims of round holes extruded through a planar plate must be bounded
 /// against their coaxial cylinder walls in closed form (`0` bisection pieces) rather than
 /// falling through to ~2,460-piece bisection per rim.

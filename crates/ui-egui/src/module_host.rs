@@ -6,7 +6,10 @@ use crate::ui_intent::{
     ActKind, Described, Dimensions, Effect, Frame, Host, HostCaps, InputSource, InstanceEpoch, IntentSink, ModuleId, PointerPrecision, Role, Screen,
     TextEntry,
 };
-use crate::ui_kit::{PresentationState, present::status_line};
+use crate::ui_kit::{
+    PresentationState,
+    present::{selection_filter, status_line},
+};
 pub(crate) use agent::Describe;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +20,7 @@ use std::sync::mpsc::Sender;
 pub(super) struct DesktopState {
     presentation: PresentationState,
     dispatch_context: Option<egui::Context>,
+    selection_filter: std::cell::RefCell<Option<crate::ui_intent::Described>>,
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
     frame: u64,
@@ -152,6 +156,15 @@ impl SolveApp {
         }
     }
 
+    /// These two Classic menus are placed by their surrounding ribbon or navigation bar.
+    pub(crate) fn selection_filter_rows(&self, placement: selection_filter::Placement) -> Vec<crate::ui_kit::Item> {
+        let frame = self.ui_runtime.describe_matching(self, |id| id.as_str() == "selection_filter");
+        let Some(module) = frame.modules.into_iter().next() else { return Vec::new() };
+        let rows = selection_filter::items(&module, placement);
+        self.module_presentation.selection_filter.replace(Some(module));
+        rows
+    }
+
     #[cfg(test)]
     pub(crate) fn painted_ribbon(&self) -> Option<&Arc<Described>> {
         self.module_presentation.catalog.as_ref().map(|p| &p.description)
@@ -245,13 +258,21 @@ impl SolveApp {
         };
         let shown = |id: &ModuleId| search_shown(id) || viewport_shown(id) || (id.as_str() == "app_menu" && menu_shown);
         let search = state.search.iter().filter(|m| selected(&m.module) && search_shown(&m.module));
+        // The selection filter is shown while one of its menus (ribbon or navigation bar) is on screen.
+        let filter_shown = painted(state.painted) && !self.home.open && !solidcraft_ui_registry::handles("intent:selection_filter/").is_empty();
+        let filter = state.selection_filter.borrow();
+        let visible_filter = filter.iter().filter(|m| filter_shown && selected(&m.module));
         let mut other = self.ui_runtime.describe_matching(self, |id| {
-            selected(id) && !cached(id) && !(search_shown(id) && state.search.is_some()) && (query.all || query.module.is_some() || shown(id))
+            selected(id)
+                && !cached(id)
+                && !(search_shown(id) && state.search.is_some())
+                && !(id.as_str() == "selection_filter" && filter_shown)
+                && (query.all || query.module.is_some() || shown(id))
         });
         // Keep the command catalog ahead of menu placements of the same commands in the agent response.
         other.modules.sort_by_key(|m| m.role == Role::AppMenu);
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
-        let modules = visible.chain(search).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, shown(&m.module))));
+        let modules = visible.chain(search).chain(visible_filter).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
     }
 

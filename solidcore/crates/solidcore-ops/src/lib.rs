@@ -103,6 +103,7 @@ pub mod label;
 pub mod like_features;
 pub mod line_split;
 pub mod lines;
+pub mod lump;
 pub mod measure;
 pub mod mesh_edit;
 pub mod mesh_fit;
