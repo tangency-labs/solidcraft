@@ -904,7 +904,7 @@ pub const ELEMENTS: &[Element] = &[
         });
     }),
     element!("form_picture_choices", "dialog:control:Direction", None, |ui, s| {
-        use solidcraft_panel_layout::form::{FigureMark, PictureOption};
+        use solidcraft_ui_intent::form::{FigureMark, PictureOption};
         let section = FigureMark::Circle { centre: [0.0, -0.35], radius: 0.5 };
         let options = [
             PictureOption {

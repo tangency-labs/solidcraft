@@ -231,8 +231,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
 /// The Emboss Direction icons (#25634), in the order of the dialog's index: Normal to sketch, the
 /// sketch's line over a cylinder's section with the profile pushed straight down from it; Normal
 /// to face, the section with lines out of its centre and the profile standing on them.
-fn emboss_direction_pictures() -> Vec<solidcraft_panel_layout::form::PictureOption> {
-    use solidcraft_panel_layout::form::{FigureMark, PictureOption};
+fn emboss_direction_pictures() -> Vec<solidcraft_ui_intent::form::PictureOption> {
+    use solidcraft_ui_intent::form::{FigureMark, PictureOption};
     // The section: centre (0, -0.35), radius 0.5; the emboss reaches radius 0.68.
     let section = FigureMark::Circle { centre: [0.0, -0.35], radius: 0.5 };
     let sketch = PictureOption {
