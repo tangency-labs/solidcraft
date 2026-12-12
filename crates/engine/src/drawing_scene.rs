@@ -1645,7 +1645,10 @@ fn draw(
             // The pictures, then the hatching, go under the strokes, so the owners start with one empty
             // entry for each.
             let mut under = picture_items(id, &view_parts(&set, styles), rect, window.map(detail_window::to_clip));
-            under.extend(hatch_items(&hatched.bodies, view.line_group.value));
+            match hatch_items(&hatched.bodies, view.line_group.value, window.as_ref()) {
+                Ok(items) => under.extend(items),
+                Err(why) => return none(Status::Failed(why)),
+            }
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
@@ -1949,12 +1952,33 @@ pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result
 }
 /// A section view's hatching as paper items: each filled body's cut faces painted solid, then each
 /// other body's hatch lines, thin, each its own stroke.
-fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup) -> Vec<Item> {
+/// The hatching's fills and lines. A detail of a section view (#30348) keeps only what lies in its
+/// `window`: each hatch line cut to it, and each filled cut face to its part inside, by the
+/// kernel's region boolean, since a fill can't be clipped where it crosses the window's edge.
+fn hatch_items(hatched: &[crate::drawing_view::BodyHatch], group: LineGroup, window: Option<&Shape>) -> std::result::Result<Vec<Item>, String> {
     let width_mm = LineKind::Thin.width_mm(group);
-    let fills = hatched.iter().filter(|h| h.filled).flat_map(|h| h.regions.iter().cloned().map(|region| Item::Fill { region }));
+    let regions: Vec<Region2> = hatched.iter().filter(|h| h.filled).flat_map(|h| h.regions.iter().cloned()).collect();
     let strokes = hatched.iter().flat_map(|h| &h.strokes).map(|seg| Item::Stroke { path: vec![*seg], closed: false, width_mm, pattern: None });
-    fills.chain(strokes).collect()
+    let Some(window) = window else {
+        return Ok(regions.into_iter().map(|region| Item::Fill { region }).chain(strokes).collect());
+    };
+    let fills = if regions.is_empty() {
+        Vec::new()
+    } else {
+        // The window's path runs anticlockwise, as an outer loop does.
+        let inside = Region2 { outer: Loop2 { segs: window.path() }, holes: Vec::new() };
+        solidcraft_kernel::planar_regions_boolean(&regions, &[inside], solidcraft_kernel::BoolOp::Intersect, HATCH_CUT_TOLERANCE_MM)
+            .map_err(|e| format!("its hatching can't be cut to its region: {e}"))?
+    };
+    let lines = Group { object: 0, kind: ObjectKind::View, items: strokes.collect() };
+    let lines =
+        solidcraft_geom::paper::clip::clipped(&lines, &detail_window::to_clip(*window)).map_err(|e| format!("its region can't be cut: {e}"))?;
+    Ok(fills.into_iter().map(|region| Item::Fill { region }).chain(lines.items).collect())
 }
+
+/// How near, in paper millimetres, a filled cut face's edge and a detail window's edge count as one
+/// where the face is cut to the window.
+const HATCH_CUT_TOLERANCE_MM: f64 = 1e-6;
 
 /// Flat pattern view `id`, drawing as `view` does, of its body's flat `of` ([`crate::drawing_view::flat`]):
 /// centred on the view as [`draw`]'s lines are. Its lines name no body, so nothing is picked on them.
