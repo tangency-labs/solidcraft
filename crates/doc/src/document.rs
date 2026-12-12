@@ -5538,7 +5538,8 @@ impl FeatureKind {
         )
     }
 
-    /// Profile sketch id for a constructor feature that captures `Feature::profile_frame`.
+    /// Profile sketch id (a Pipe's path sketch) for a constructor feature that captures
+    /// `Feature::profile_frame`.
     pub fn constructor_profile_sketch(&self) -> Option<u64> {
         match self {
             FeatureKind::Extrude { sketch, .. }
@@ -5546,6 +5547,8 @@ impl FeatureKind {
             | FeatureKind::SurfaceExtrude { sketch, .. }
             | FeatureKind::SurfaceRevolve { sketch, .. }
             | FeatureKind::Sweep { sketch, .. } => Some(sketch.0),
+            // A pipe has no profile sketch: its path sketch places it.
+            FeatureKind::Pipe { path_sketch, path_body: None, .. } => Some(path_sketch.0),
             _ => None,
         }
     }

@@ -21125,7 +21125,14 @@ fn feature_tools_with_constructor(
                 Some(body) => edge_path_segments(st, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
                 None => {
                     let ps = require_sketch(doc, st, path_sketch.0, "sketch")?;
-                    let mapped = path_in_frame(doc, ps, f.component)?;
+                    // The path is read through the frame captured when the pipe was made, as a
+                    // sweep's is, so the body moves with the pipe's own component (#27764).
+                    // Without a captured frame this is `path_in_frame`.
+                    let owner = doc.feature(path_sketch.0).map(|g| g.component).unwrap_or(0);
+                    let frames = ReadFrames::of(doc, f, &[owner], true);
+                    let inverse = crate::mat_inverse(&doc.component_transform(f.component))
+                        .ok_or_else(|| DocError::Invalid("path consumer frame is not invertible".into()))?;
+                    let mapped = path_with_frame(ps, &frames.relative(doc, owner)?, &inverse)?;
                     let ps = mapped.as_ref();
                     if let Some(along) = path_points(&curves_in(ps, path), Vec3::new(f64::NAN, f64::NAN, f64::NAN))? {
                         let pts = along.points();
