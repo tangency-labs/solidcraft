@@ -62,12 +62,28 @@ fn methods_per_installation() {
         InstallKind::Deb { repo: true },
         InstallKind::Deb { repo: false },
         InstallKind::Rpm,
-        InstallKind::LinuxTarball,
         InstallKind::Other,
         InstallKind::Dev,
     ] {
         assert_eq!(method(&never, Some(exe)), None, "{never:?} is never replaced in place");
     }
+    // A release-named folder that is not on disk is still the archive's own top folder.
+    let named = Path::new("/no-such-solidcraft-dir/solidcraft-0.1.0-linux-x86_64/bin/solidcraft");
+    assert!(!named.exists(), "this path must stay missing so the name is what the check sees");
+    assert_eq!(
+        method(&InstallKind::LinuxTarball, Some(named)),
+        Some(Method::Tarball(PathBuf::from("/no-such-solidcraft-dir/solidcraft-0.1.0-linux-x86_64")))
+    );
+    assert_eq!(
+        method(&InstallKind::LinuxTarball, Some(Path::new("/no-such-solidcraft-dir/solidcraft-0.1.0/bin/solidcraft"))),
+        None,
+        "a folder that is not named like a release, and is not on disk, is not replaced"
+    );
+    assert_eq!(tarball_prefix(Path::new("/opt/solidcraft")), Some(PathBuf::from("/opt")), "a program not inside bin/");
+    assert_eq!(tarball_prefix(Path::new("/solidcraft")), None, "the filesystem root is not an install folder");
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(Path::new("/opt/bin/solidcraft"))), None, "a top-level folder is not replaced");
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(Path::new("/x/solidcraft.exe"))), None, "a top-level folder is not replaced");
+    assert_eq!(method(&InstallKind::LinuxTarball, None), None, "no program path, so no folder to replace");
 }
 
 const BASE: &str = "https://github.com/bherbruck/solidcraft/releases/download/v9.9.9/";
@@ -587,4 +603,282 @@ mod feed {
         assert_eq!(asked, [FEED.to_string()], "GitHub is never asked");
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
     }
+}
+
+fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut encoded = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoded.write_all(raw).unwrap();
+    encoded.finish().unwrap()
+}
+
+/// A ustar archive. `typeflag` is `b'0'` for a file. Used when the `tar` builder would refuse the name.
+fn raw_tar(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+    let mut archive = Vec::new();
+    for (name, typeflag, data) in entries {
+        assert!(name.len() <= 100, "{name}");
+        let mut header = vec![0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        let octal = |value: u64, width: usize| {
+            let text = format!("{:0width$o}", value, width = width - 1);
+            let mut bytes = text.into_bytes();
+            bytes.push(0);
+            bytes
+        };
+        header[100..108].copy_from_slice(&octal(0o755, 8));
+        header[108..116].copy_from_slice(&octal(0, 8));
+        header[116..124].copy_from_slice(&octal(0, 8));
+        header[124..136].copy_from_slice(&octal(data.len() as u64, 12));
+        header[136..148].copy_from_slice(&octal(0, 12));
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = *typeflag;
+        header[257..262].copy_from_slice(b"ustar");
+        header[263] = 0;
+        header[264..266].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|b| u32::from(*b)).sum();
+        let checksum = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        archive.extend_from_slice(&header);
+        archive.extend_from_slice(data);
+        archive.extend(std::iter::repeat(0u8).take((512 - (data.len() % 512)) % 512));
+    }
+    archive.extend(std::iter::repeat(0u8).take(1024));
+    archive
+}
+
+/// A gzip-compressed tar archive of `files` (`name` is the path inside the archive).
+fn gzip_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw);
+        for (name, bytes) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, *name, *bytes).unwrap();
+        }
+        builder.finish().unwrap();
+    }
+    gzip_bytes(&raw)
+}
+
+fn write_rel(prefix: &Path, rel: &str, bytes: &[u8]) {
+    let path = prefix.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// The paths a current release `.tar.gz` ships, plus one file from an older app id.
+fn write_release_tree(prefix: &Path, program: &[u8]) {
+    write_rel(prefix, "bin/solidcraft", program);
+    write_rel(prefix, "bin/solidcraft-cli", b"cli");
+    write_rel(prefix, "bin/solvecraft-cli", b"old-cli");
+    write_rel(prefix, "lib/solidcraft/SolidCraft.sym.gz", b"syms");
+    write_rel(prefix, "share/applications/io.tangencylabs.solidcraft.desktop", b"desktop");
+    write_rel(prefix, "share/applications/io.tangencylabs.solidcraft.workshop-links.desktop", b"links");
+    write_rel(prefix, "share/applications/ai.storyteller.solvecraft.desktop", b"legacy");
+    write_rel(prefix, "share/mime/packages/io.tangencylabs.solidcraft.xml", b"mime");
+    write_rel(prefix, "share/metainfo/io.tangencylabs.solidcraft.metainfo.xml", b"meta");
+    write_rel(prefix, "share/metainfo/ai.storyteller.solidcraft.metainfo.xml", b"old-meta");
+    write_rel(prefix, "share/icons/hicolor/48x48/apps/io.tangencylabs.solidcraft.png", b"icon");
+    write_rel(prefix, "share/icons/hicolor/48x48/mimetypes/io.tangencylabs.solidcraft.part.png", b"part");
+    write_rel(prefix, "share/icons/hicolor/48x48/mimetypes/io.tangencylabs.solidcraft.drawing-template.png", b"template");
+    write_rel(prefix, "share/doc/solidcraft/README.md", b"readme");
+    write_rel(prefix, "share/doc/solidcraft/LICENSE-MIT", b"mit");
+    write_rel(prefix, "share/doc/solidcraft/LICENSE-APACHE", b"apache");
+    write_rel(prefix, "share/doc/solidcraft/NOTICE", b"notice");
+    write_rel(prefix, "share/doc/solidcraft/THIRD-PARTY-LICENSES.txt", b"third");
+}
+
+#[test]
+fn a_tarball_replaces_its_install_folder_only_when_it_verifies() {
+    let dir = scratch("tarball");
+    // The name is not `solidcraft-<version>-linux-<arch>`. The folder holds only release files, so
+    // it is still an unpacked release.
+    let prefix = dir.join("solidcraft-9.9.8");
+    let exe = prefix.join("bin").join("solidcraft");
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"old version").unwrap();
+    std::fs::write(prefix.join("bin").join("solidcraft-cli"), b"old cli").unwrap();
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(&exe)), Some(Method::Tarball(prefix.clone())));
+
+    let name = "solidcraft-9.9.9-linux-x86_64.tar.gz";
+    let payload = gzip_tar(&[
+        ("solidcraft-9.9.9-linux-x86_64/bin/solidcraft", b"new version"),
+        ("solidcraft-9.9.9-linux-x86_64/bin/solidcraft-cli", b"new cli"),
+        ("solidcraft-9.9.9-linux-x86_64/share/doc/solidcraft/README.md", b"notes"),
+    ]);
+    let release = release_with(&[(name, payload.len()), (SUMS, 100)]);
+    let method = Method::Tarball(prefix.clone());
+
+    let wrong = format!("{}  {name}\n", hex(b"something else"));
+    let bad = net(vec![(name.into(), payload.clone()), (SUMS.into(), wrong.into_bytes())]);
+    let err = run(&release, &InstallKind::LinuxTarball, &method, "x86_64", &bad, &dir.join("staging"), &Progress::default()).unwrap_err();
+    assert!(err.contains("doesn't match"), "{err}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old version", "a bad checksum leaves the install");
+    assert!(!dir.join("solidcraft-9.9.8.old").exists());
+
+    let sums = format!("{}  {name}\n", hex(&payload));
+    let good = net(vec![(name.into(), payload), (SUMS.into(), sums.into_bytes())]);
+    let out = run(&release, &InstallKind::LinuxTarball, &method, "x86_64", &good, &dir.join("staging"), &Progress::default()).unwrap();
+    assert_eq!(out, Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new version");
+    assert_eq!(std::fs::read(prefix.join("bin/solidcraft-cli")).unwrap(), b"new cli");
+    assert_eq!(std::fs::read(prefix.join("share/doc/solidcraft/README.md")).unwrap(), b"notes");
+    let backup = dir.join("solidcraft-9.9.8.old");
+    assert_eq!(std::fs::read(backup.join("bin/solidcraft")).unwrap(), b"old version", "the previous folder is kept until the next start");
+    clean_up_after_update(Some(&exe));
+    assert!(!backup.exists(), "the next start removes the previous folder");
+
+    let evil = gzip_bytes(&raw_tar(&[("solidcraft-9.9.9-linux-x86_64/../../escaped", b'0', b"bad")]));
+    let evil_path = dir.join("evil.tar.gz");
+    std::fs::write(&evil_path, &evil).unwrap();
+    let err = apply(&Method::Tarball(prefix.clone()), &evil_path).unwrap_err();
+    assert!(err.contains("unsafe"), "{err}");
+    assert!(!dir.join("escaped").exists());
+    assert!(!dir.join("solidcraft-9.9.8.update-new").exists());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new version");
+
+    let empty = gzip_tar(&[("solidcraft-9.9.9-linux-x86_64/README.md", b"only notes")]);
+    let empty_path = dir.join("empty.tar.gz");
+    std::fs::write(&empty_path, &empty).unwrap();
+    assert!(apply(&Method::Tarball(prefix.clone()), &empty_path).unwrap_err().contains("no solidcraft program"));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new version");
+    assert!(!dir.join("solidcraft-9.9.8.update-new").exists());
+
+    let mut raw = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw);
+        let mut header = tar::Header::new_gnu();
+        header.set_path("solidcraft-9.9.9-linux-x86_64/bin/solidcraft").unwrap();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_link_name("elsewhere").unwrap();
+        header.set_cksum();
+        builder.append(&header, std::io::empty()).unwrap();
+        builder.finish().unwrap();
+    }
+    let link_path = dir.join("link.tar.gz");
+    std::fs::write(&link_path, gzip_bytes(&raw)).unwrap();
+    let err = apply(&Method::Tarball(prefix.clone()), &link_path).unwrap_err();
+    assert!(err.contains("refusing"), "{err}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new version", "a symlink archive does not replace the program");
+    assert!(!dir.join("solidcraft-9.9.8.update-new").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unpacked_release_tree_can_be_replaced() {
+    let dir = scratch("release-tree");
+    let prefix = dir.join("solidcraft-1.2.3-linux-x86_64");
+    write_release_tree(&prefix, b"old version");
+    let exe = prefix.join("bin/solidcraft");
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(&exe)), Some(Method::Tarball(prefix.clone())));
+
+    let archive = dir.join("new.tar.gz");
+    std::fs::write(&archive, gzip_tar(&[("solidcraft-9.9.9-linux-aarch64/bin/solidcraft", b"new version")])).unwrap();
+    let out = apply(&Method::Tarball(prefix.clone()), &archive).unwrap();
+    assert_eq!(out, Outcome::Restart(exe.clone()));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"new version");
+    assert_eq!(std::fs::read(dir.join("solidcraft-1.2.3-linux-x86_64.old/bin/solidcraft")).unwrap(), b"old version");
+    assert!(dir.join("solidcraft-1.2.3-linux-x86_64.old/share/doc/solidcraft/README.md").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_release_folder_with_other_files_is_not_replaced() {
+    let dir = scratch("extra-files");
+    let prefix = dir.join("solidcraft-1.2.3-linux-x86_64");
+    let exe = prefix.join("bin/solidcraft");
+    write_rel(&prefix, "bin/solidcraft", b"old");
+    write_rel(&prefix, "my-drawing.sc", b"mine");
+    let archive = dir.join("new.tar.gz");
+    std::fs::write(&archive, gzip_tar(&[("solidcraft-9.9.9-linux-x86_64/bin/solidcraft", b"new")])).unwrap();
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(&exe)), None, "Update now stays Download");
+    let err = apply(&Method::Tarball(prefix.clone()), &archive).unwrap_err();
+    assert!(err.contains("not an unpacked release"), "{err}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+    assert_eq!(std::fs::read(prefix.join("my-drawing.sc")).unwrap(), b"mine");
+    assert!(!dir.join("solidcraft-1.2.3-linux-x86_64.old").exists());
+    assert!(!dir.join("solidcraft-1.2.3-linux-x86_64.update-new").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A copied `~/.local/bin/solidcraft` must not make Update now rename `~/.local`.
+#[test]
+fn a_copied_local_bin_is_not_replaced() {
+    let dir = scratch("local-bin");
+    let archive = dir.join("new.tar.gz");
+    std::fs::write(&archive, gzip_tar(&[("solidcraft-9.9.9-linux-x86_64/bin/solidcraft", b"new")])).unwrap();
+
+    // Only the copied program. The folder still must not be treated as a release: its name is `.local`.
+    let local = dir.join(".local");
+    let exe = local.join("bin/solidcraft");
+    write_rel(&local, "bin/solidcraft", b"installed");
+    write_rel(&local, "bin/solidcraft-cli", b"cli");
+    let local_old = dir.join(".local.old");
+    write_rel(&local_old, "bin/solidcraft", b"previous");
+    write_rel(&local_old, "share/keep.txt", b"keep");
+
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(&exe)), None);
+    let err = apply(&Method::Tarball(local.clone()), &archive).unwrap_err();
+    assert!(err.contains("not an unpacked release"), "{err}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"installed");
+    assert_eq!(std::fs::read(local.join("bin/solidcraft-cli")).unwrap(), b"cli");
+    assert!(!dir.join(".local.update-new").exists(), "nothing was staged");
+    assert_eq!(std::fs::read(local_old.join("bin/solidcraft")).unwrap(), b"previous", "nothing was renamed over .old");
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"installed");
+    assert_eq!(std::fs::read(local_old.join("share/keep.txt")).unwrap(), b"keep", "the next start does not delete .local.old");
+
+    // The same copy sitting in a `.local` that already holds other programs and files.
+    let busy = dir.join("home").join(".local");
+    let busy_exe = busy.join("bin/solidcraft");
+    write_rel(&busy, "bin/solidcraft", b"installed");
+    write_rel(&busy, "bin/other-tool", b"other");
+    write_rel(&busy, "share/notes.txt", b"notes");
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(&busy_exe)), None);
+    assert!(apply(&Method::Tarball(busy.clone()), &archive).is_err());
+    assert_eq!(std::fs::read(&busy_exe).unwrap(), b"installed");
+    assert_eq!(std::fs::read(busy.join("bin/other-tool")).unwrap(), b"other");
+    assert_eq!(std::fs::read(busy.join("share/notes.txt")).unwrap(), b"notes");
+    assert!(!dir.join("home").join(".local.old").exists());
+    assert!(!dir.join("home").join(".local.update-new").exists());
+    clean_up_after_update(Some(&busy_exe));
+    assert!(busy.join("share/notes.txt").is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `solidcraft` binary dropped into a folder that already has other files.
+#[test]
+fn a_loose_binary_in_a_busy_folder_is_not_replaced() {
+    let dir = scratch("busy-folder");
+    let busy = dir.join("Downloads");
+    let exe = busy.join("solidcraft");
+    std::fs::create_dir_all(&busy).unwrap();
+    std::fs::write(&exe, b"loose").unwrap();
+    std::fs::write(busy.join("photo.jpg"), b"jpeg").unwrap();
+    std::fs::write(busy.join("notes.txt"), b"notes").unwrap();
+    let busy_old = dir.join("Downloads.old");
+    std::fs::create_dir_all(&busy_old).unwrap();
+    std::fs::write(busy_old.join("keep.txt"), b"keep").unwrap();
+    let archive = dir.join("new.tar.gz");
+    std::fs::write(&archive, gzip_tar(&[("solidcraft-9.9.9-linux-x86_64/bin/solidcraft", b"new")])).unwrap();
+
+    assert_eq!(method(&InstallKind::LinuxTarball, Some(&exe)), None);
+    let err = apply(&Method::Tarball(busy.clone()), &archive).unwrap_err();
+    assert!(err.contains("not an unpacked release"), "{err}");
+    assert_eq!(std::fs::read(&exe).unwrap(), b"loose");
+    assert_eq!(std::fs::read(busy.join("photo.jpg")).unwrap(), b"jpeg");
+    assert_eq!(std::fs::read(busy.join("notes.txt")).unwrap(), b"notes");
+    assert!(!dir.join("Downloads.update-new").exists());
+    assert_eq!(std::fs::read(busy_old.join("keep.txt")).unwrap(), b"keep", "nothing was renamed");
+    clean_up_after_update(Some(&exe));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"loose");
+    assert_eq!(std::fs::read(busy.join("photo.jpg")).unwrap(), b"jpeg");
+    assert_eq!(std::fs::read(busy_old.join("keep.txt")).unwrap(), b"keep", "the next start does not delete the folder");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -37,7 +37,8 @@ Where SolidCraft can replace itself safely, the window also has **Update now**:
 | Windows installer (`.msi`) | **Install (closes SolidCraft)**: downloads and verifies the `.msi`, closes SolidCraft (asking about unsaved designs first) and starts the installer |
 | Windows portable `.zip` or `.exe` | Downloads and verifies the package, swaps in the new `solidcraft.exe` (and `solidcraft-cli.exe`) and offers **Restart now**; the old file is removed at the next start |
 | macOS | **Download and open**: downloads and verifies the `.dmg` and opens it; quit SolidCraft, then drag the new SolidCraft to Applications to replace the old copy (macOS won't replace an app that is running) |
-| Flatpak, Snap, `.deb`, `.rpm`, `.tar.gz` | Nothing: your package manager updates these (the window shows the command), or you unpack the new archive |
+| `.tar.gz` | Downloads the new archive, verifies it, unpacks it over the installed folder and offers **Restart now**. The previous folder is kept beside it as `<name>.old` until the next start. This runs only when that folder is clearly an unpacked release: it is named `solidcraft-<version>-linux-<arch>`, or it holds only the files a release archive ships (and it is not your home directory or `~/.local`). A copied `~/.local/bin/solidcraft`, a binary loose in another folder, or a folder that also holds your own files is left alone, and **Download** is how you update it |
+| Flatpak, Snap, `.deb`, `.rpm` | Nothing: your package manager updates these (the window shows the command) |
 
 Every download is verified before anything changes: its SHA-256 must match the release's
 `SHA256SUMS.txt`, fetched over HTTPS from the same release, and, once the project signs its
@@ -49,8 +50,10 @@ replacing the app itself: you drag the new app to Applications, as you did the f
 app and the disk image are signed with a Developer ID and notarized by Apple, so macOS opens the
 new copy without a warning.
 
-Update now needs write access to the installed file: an AppImage in a folder you can't write to
-fails with a message, and **Download** is the way to update it.
+Update now needs write access to the installed file (or, for a `.tar.gz`, to its folder and the
+folder that contains it). An AppImage or archive in a folder you can't write fails with a message,
+and **Download** is the way to update it. A `.tar.gz` whose folder is not an unpacked release keeps
+**Download** as well.
 
 ### Windows: the installer fails with error 1603
 
@@ -165,7 +168,7 @@ and SolidCraft picks the one matching how it was installed:
 | `.deb` from the [apt repository](getting-started.md#linux-apt-repository) | under `/usr`, dpkg knows `solidcraft`, and `/etc/apt/sources.list.d/solidcraft.list` (or `solidcraft.sources`) exists | release page | `sudo apt update && sudo apt upgrade` |
 | `.deb` | under `/usr`, dpkg knows `solidcraft` | `solidcraft-linux-<arch>.deb` | `sudo apt install ./solidcraft-linux-<arch>.deb` |
 | `.rpm` | under `/usr`, an rpm database exists | `solidcraft-linux-<arch>.rpm` | `sudo dnf install ./solidcraft-linux-<arch>.rpm` |
-| `.tar.gz` | anywhere else on Linux | `solidcraft-<version>-linux-<arch>.tar.gz` | Unpack over the old copy |
+| `.tar.gz` | anywhere else on Linux | `solidcraft-<version>-linux-<arch>.tar.gz` | **Update now** unpacks it over an unpacked release folder; otherwise unpack the archive yourself |
 | Windows installer | under Program Files, or in the folder the installer recorded (an install just for you is updated just for you, with no administrator) | `solidcraft-windows-<arch>.msi` | Run the installer |
 | Windows portable | `solidcraft-cli.exe` beside it | `solidcraft-windows-<arch>-portable.zip` | Unzip over the old copy |
 | Windows `.exe` | anywhere else on Windows | `solidcraft-windows-<arch>-portable.zip` (its `solidcraft.exe`; `SolidCraft-<version>-windows-x64.exe` for releases without the zip) | Replace the old `.exe` with the zip's `solidcraft.exe` |
