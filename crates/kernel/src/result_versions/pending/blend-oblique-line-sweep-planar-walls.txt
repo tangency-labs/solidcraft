@@ -1,0 +1,1 @@
+blend: a line swept obliquely inside a fillet or weld bead makes a planar wall, not a surface of extrusion (#31191)

@@ -31,14 +31,44 @@ impl Drop for Folder {
     }
 }
 
-/// Writes `bytes` to an image file of its own for a test and returns its path: an image is given
-/// to `canvas.insert` and `canvas.decal` as a file, never as text.
+/// Writes `bytes` to an image file for a test and returns its path: an image is given to
+/// `canvas.insert` and `canvas.decal` as a file, never as text. The file is named for its bytes, in
+/// one folder every test process shares: the same picture is one file however many tests use it,
+/// and a test run no longer leaves a folder of its own per test process in the temporary folder.
 pub(crate) fn image_file(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let dir = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-test-images-{}", std::process::id()));
+    let mut hasher = std::hash::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let name = format!("{:016x}-{}", hasher.finish(), bytes.len());
+    let dir = solidcraft_io::vfs::temp_dir().join("solidcraft-test-images");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{}.img", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&path, bytes).unwrap();
+    let path = dir.join(format!("{name}.img"));
+    let in_place = || std::fs::read(&path).is_ok_and(|kept| kept == bytes);
+    if !in_place() {
+        // Written beside it and moved into place, so a test in another process reading the same
+        // picture never sees half a file; one put in place by another process meanwhile stays. A
+        // virus scanner can hold the new file for a moment: a few tries before giving up.
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let part = dir.join(format!("{name}.{}-{n}.part", std::process::id()));
+        std::fs::write(&part, bytes).unwrap();
+        let mut failed = None;
+        for _ in 0..20 {
+            failed = match std::fs::rename(&part, &path) {
+                Ok(()) => None,
+                Err(_) if in_place() => None,
+                Err(e) => Some(e),
+            };
+            if failed.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&part);
+        if let Some(e) = failed {
+            panic!("test image {}: {e}", path.display());
+        }
+    }
     path.to_string_lossy().into_owned()
 }
 

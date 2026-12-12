@@ -65,6 +65,8 @@ use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
 
+use crate::display_units::{NumberFormat, unit_scale};
+use crate::drafting_profile::DraftingProfile;
 use crate::format::{CheckNumbers as _, DRAWING};
 use crate::ids::{self, IdSource};
 use crate::{DocError, Metadata, Result, expr};
@@ -177,6 +179,9 @@ pub struct Drawing {
     pub properties: Arc<Metadata>,
     #[serde(default)]
     pub units: Units,
+    /// The drawing's own copy of a drafting profile, if specified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafting_profile: Option<DraftingProfile>,
     /// How a dimension writes its length: a decimal, or fractional inches where the unit is the
     /// inch. Saved only when it isn't the decimal.
     #[serde(default, skip_serializing_if = "LengthFormat::is_default")]
@@ -281,6 +286,7 @@ const RECORD_FIELDS: &[&str] = &[
     "sources",
     "properties",
     "units",
+    "drafting_profile",
     "length_format",
     "projection",
     "updates",
@@ -475,22 +481,51 @@ pub struct OnSheet {
 }
 
 impl OnSheet {
+    /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
+    /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
+    fn kinds(&self) -> [&[u64]; 14] {
+        let OnSheet {
+            views,
+            dimensions,
+            balloons,
+            images,
+            tags,
+            tables,
+            notes,
+            centre_marks,
+            centre_lines,
+            sketches,
+            fills,
+            placed_symbols,
+            feature_frames,
+            datum_features,
+        } = self;
+        [
+            views,
+            dimensions,
+            balloons,
+            images,
+            tags,
+            tables,
+            notes,
+            centre_marks,
+            centre_lines,
+            sketches,
+            fills,
+            placed_symbols,
+            feature_frames,
+            datum_features,
+        ]
+    }
+
     /// Nothing is on the sheet.
     pub fn is_empty(&self) -> bool {
-        self.views.is_empty()
-            && self.dimensions.is_empty()
-            && self.balloons.is_empty()
-            && self.images.is_empty()
-            && self.tags.is_empty()
-            && self.tables.is_empty()
-            && self.notes.is_empty()
-            && self.centre_marks.is_empty()
-            && self.centre_lines.is_empty()
-            && self.sketches.is_empty()
-            && self.fills.is_empty()
-            && self.placed_symbols.is_empty()
-            && self.feature_frames.is_empty()
-            && self.datum_features.is_empty()
+        self.kinds().iter().all(|ids| ids.is_empty())
+    }
+
+    /// Whether `object` is on the sheet, of any kind.
+    pub fn contains(&self, object: u64) -> bool {
+        self.kinds().iter().any(|ids| ids.contains(&object))
     }
 }
 
@@ -537,6 +572,7 @@ impl Drawing {
             sources: Vec::new(),
             properties: Arc::default(),
             units: Units::default(),
+            drafting_profile: None,
             length_format: LengthFormat::default(),
             projection: Projection::default(),
             updates: Updates::default(),
@@ -570,6 +606,28 @@ impl Drawing {
         };
         drawing.validate()?;
         Ok(drawing)
+    }
+
+    /// The saved profile, or the built-in for a drawing's standard when it has no profile.
+    pub fn drafting_profile(&self) -> &DraftingProfile {
+        self.drafting_profile.as_ref().unwrap_or_else(|| {
+            use solidcraft_geom::gdt::Standard;
+            let [default, _, asme] = DraftingProfile::built_ins();
+            match self.gdt_standard_in_use() {
+                Standard::AsmeY14_5_2018 => asme,
+                Standard::Iso1101_2017Iso5459_2024 => default,
+            }
+        })
+    }
+
+    /// Number presentation for dimensions in their resolved length unit.
+    pub fn dimension_number_format(&self, units: &str) -> NumberFormat {
+        let profile = self.drafting_profile();
+        let mut number = profile.number;
+        if profile.trailing_zeros_outside_mm && unit_scale(units).1 != "mm" {
+            number.trailing_zeros = true;
+        }
+        number
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
@@ -824,6 +882,7 @@ impl Drawing {
             || self.sheet_images.by_id(id).is_some()
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
+            || self.tables.by_id(id).is_some()
     }
 
     /// What is on sheet `id`: its views and their annotations, and its images, sketches and fills.
@@ -985,6 +1044,9 @@ impl Drawing {
         })?;
         if let Units::Fixed { unit } = &self.units {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
+        }
+        if let Some(profile) = &self.drafting_profile {
+            profile.validate()?;
         }
         require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
         for record in &self.sketches {
@@ -1286,6 +1348,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     units: Units,
     #[serde(default)]
+    drafting_profile: Option<DraftingProfile>,
+    #[serde(default)]
     length_format: LengthFormat,
     #[serde(default)]
     projection: Projection,
@@ -1357,6 +1421,7 @@ impl DrawingWire<'_> {
             sources: self.sources,
             properties: self.properties,
             units: self.units,
+            drafting_profile: self.drafting_profile,
             length_format: self.length_format,
             projection: self.projection,
             updates: self.updates,
@@ -1553,3 +1618,21 @@ pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -
 #[cfg(test)]
 #[path = "drawing_tests.rs"]
 mod tests;
+
+#[test]
+fn a_drawing_keeps_its_saved_drafting_profile() {
+    let mut drawing = tests::plate();
+    let saved = drawing.to_json().unwrap();
+    let value: Value = serde_json::from_str(&saved).unwrap();
+    assert!(value.get("drafting_profile").is_none());
+    assert_eq!(Drawing::from_json(&saved).unwrap().drafting_profile().id, "iso_decimal_point");
+
+    let profile = DraftingProfile::library().into_iter().find(|p| p.id == "asme_y14_5").unwrap();
+    drawing.drafting_profile = Some(profile.clone());
+    let saved = drawing.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap().drafting_profile(), &profile);
+    let mut value: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(Drawing::from_value(value.clone()).unwrap().drafting_profile(), &profile);
+    value["drafting_profile"]["version"] = serde_json::json!(0);
+    assert!(Drawing::from_json(&value.to_string()).unwrap_err().to_string().contains("version starts at 1"));
+}
