@@ -1877,3 +1877,42 @@ fn midplane_origin_with_snap_refuses_invalid_inputs_and_reports_missing_face() {
     assert_eq!(errs.len(), 1, "{solved}");
     assert!(errs[0]["why"].as_str().unwrap().contains("no longer exists"), "{solved}");
 }
+
+/// A `circle` picked on a hole's rim or wall with a `z` is the centre of that end of the hole,
+/// kept by the wall's name so it follows the hole, as it is without `z`: `z` only says which way
+/// the frame points. It was kept as a point at the pick, on the rim, with no warning.
+#[test]
+fn a_circle_picked_on_the_rim_with_z_is_the_holes_centre_and_follows_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "HX", "expression": "30 mm"}));
+    run(&mut s, "component.create", json!({"name": "Plate", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 100, "base": ["HX", 20, -50], "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Pin"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 20, "base": [100, 20, 0], "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (plate, pin) = (occ(&s, "Plate"), occ(&s, "Pin"));
+    // The top rim, the wall nearer the top, and the top centre (as the joint dialog sends it).
+    for (name, pick) in [("Rim", [35, 20, 10]), ("Wall", [30, 25, 6]), ("Centre", [30, 20, 10])] {
+        run(&mut s, "joint.origin", json!({"occurrence": plate, "circle": pick, "z": [0, 0, 1], "name": name}));
+    }
+    // joint.edit reads a side the same way.
+    let pin_end = json!({"occurrence": pin, "circle": [100, 20, 0], "z": [0, 0, -1]});
+    let r = run(&mut s, "joint.create", json!({"type": "rigid", "name": "Seat", "a": {"occurrence": plate, "face": [5, 5, 10]}, "b": pin_end}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    let r = run(&mut s, "joint.edit", json!({"joint": "Seat", "a": {"occurrence": plate, "circle": [35, 20, 10], "z": [0, 0, 1]}}));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    for hx in [30.0, 22.0] {
+        run(&mut s, "parameters.change", json!({"name": "HX", "expression": format!("{hx} mm")}));
+        let named = |n: &'static str| s.doc.assembly.origins.iter().find(|o| o.name == n).map(|o| (n, o.origin.clone()));
+        let seat = s.doc.assembly.joints.iter().find(|j| j.name == "Seat").map(|j| ("Seat", j.a.clone()));
+        for (name, o) in [named("Rim"), named("Wall"), named("Centre"), seat].into_iter().flatten() {
+            assert!(matches!(o.snap, Snap::CircleCenter { face: Some(_), .. }), "HX {hx}, {name}: kept by the hole's wall: {:?}", o.snap);
+            let m = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &o).unwrap();
+            let (at, z) = (solidcraft_doc::apply_point(&m, Vec3::ZERO), solidcraft_doc::apply_vector(&m, Vec3::Z));
+            assert!(near(at, Vec3::new(hx, 20.0, 10.0)) && near(z, Vec3::Z), "HX {hx}, {name}: {at:?} {z:?}");
+        }
+        assert!(near(place(&s, "Pin", Vec3::new(100.0, 20.0, 0.0)), Vec3::new(hx, 20.0, 10.0)), "HX {hx}: the pin sits on the hole");
+    }
+}
