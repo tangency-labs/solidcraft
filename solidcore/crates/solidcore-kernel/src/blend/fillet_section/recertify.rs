@@ -376,17 +376,6 @@ fn net_points(net: &BSplineSurface) -> Result<(Vec<Vec3>, Vec<f64>, Vec3)> {
     Ok((points, weights, (lo + hi) * 0.5))
 }
 
-/// The reference point of a blend's own frame: the centre of its net's control points'
-/// box. Its certificate, its net's distance from its rows and its floor are taken in
-/// coordinates about it, so they follow the round's size, not where it lies.
-///
-/// # Errors
-///
-/// `SM_ERR` without NURB data.
-pub(crate) fn frame_centre(net: &BSplineSurface) -> Result<Vec3> {
-    Ok(net_points(net)?.2)
-}
-
 /// The rounding of a rigid motion with a uniform scale applied to a net: each homogeneous
 /// coordinate is a sum of three products and the weighted translation (six operations),
 /// on coordinates of at most the moved net's size, divided by the least weight.
@@ -405,21 +394,26 @@ pub(crate) fn transform_rounding(net: &BSplineSurface) -> Result<f64> {
     Ok(gamma(6) * (w_hi / w_lo) * m)
 }
 
-/// The rounding of moving a blend to its own frame: subtracting the centre rounds each
-/// coordinate once, by at most `u |x - c|`, in the net and in the supports, so the net
-/// and S move by at most `gamma_1` times the net's size about the centre, divided by the
-/// least weight: twice that between them.
-fn frame_rounding(net: &BSplineSurface) -> Result<f64> {
+/// The round's own frame: the centre of its net's control points' box (its certificate,
+/// net's distance from its rows and floor are taken in coordinates about it, so they follow
+/// the round's size, not where it lies), the rounding of moving the blend there (subtracting
+/// the centre rounds each coordinate once, by at most `u |x - c|`, in the net and in the
+/// supports, so the net and S move by at most `gamma_1` times the net's size about the
+/// centre, divided by the least weight: twice that between them), and its farthest control
+/// point from the origin before that move (the coordinate magnitude at which the stored
+/// numbers were rounded).
+fn frame_of(net: &BSplineSurface) -> Result<(Vec3, f64, f64)> {
     let (points, weights, centre) = net_points(net)?;
     let m = points
         .iter()
         .fold(0.0_f64, |a, p| a.max((*p - centre).length()));
+    let reach = points.iter().fold(0.0_f64, |a, p| a.max(p.length()));
     let (w_lo, w_hi) = weights
         .iter()
         .fold((f64::INFINITY, 0.0_f64), |(lo, hi), &w| {
             (lo.min(w), hi.max(w))
         });
-    Ok(2.0 * gamma(1) * (w_hi / w_lo) * m)
+    Ok((centre, 2.0 * gamma(1) * (w_hi / w_lo) * m, reach))
 }
 
 /// A span's Hermite rows ([`NetForm::span`]) as a grid `[i along s][j across]`.
@@ -568,10 +562,10 @@ pub(super) fn pieces(pb: &ProceduralBlend, ld: usize, degree_s: usize) -> Result
 /// definition (its definition is not enclosed yet); those of the station solves and the
 /// certificate.
 ///
-/// The work is done in the round's own frame ([`frame_centre`]): the blend is moved by
+/// The work is done in the round's own frame ([`frame_of`]): the blend is moved by
 /// minus its centre (supports, leader and net), so the certificate's enclosures, the
 /// net's distance from its rows and the floor follow the round's size, not where it lies;
-/// the move's own rounding ([`frame_rounding`]) is added to the net's distance.
+/// the move's own rounding is added to the net's distance.
 pub fn recertify(k: &Kernel, pb: &ProceduralBlend) -> Result<f64> {
     Ok(recertify_with_thumbweight(k, pb)?.0)
 }
@@ -588,9 +582,9 @@ pub fn recertify_with_thumbweight(
     pb: &ProceduralBlend,
 ) -> Result<(f64, Option<[f64; 2]>)> {
     crate::profile::profile_scope!(k, "blend::certificate::recertify");
-    let centre = frame_centre(pb.net())?;
+    let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    recertify_in_frame(k, &local, pb.bound(), frame_rounding(pb.net())?)?.ok_or_else(|| {
+    recertify_in_frame(k, &local, pb.bound(), shift, reach)?.ok_or_else(|| {
         SolidError::invalid_input(OP, "the net is not within its bound of its definition")
     })
 }
@@ -611,10 +605,9 @@ pub fn recertify_with_thumbweight(
 /// one of its definition's stations, the station solves, the certificate); `InvalidInput`
 /// for a bound that is not finite.
 pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<f64>> {
-    let centre = frame_centre(pb.net())?;
+    let (centre, shift, reach) = frame_of(pb.net())?;
     let local = pb.translated(k, centre * -1.0)?;
-    let Some((achieved, _)) = recertify_in_frame(k, &local, ceiling, frame_rounding(pb.net())?)?
-    else {
+    let Some((achieved, _)) = recertify_in_frame(k, &local, ceiling, shift, reach)? else {
         return Ok(None);
     };
     let floor = precision_floor(k, local.supports(), local.definition().order, local.net())?;
@@ -630,7 +623,8 @@ pub fn rebound(k: &Kernel, pb: &ProceduralBlend, ceiling: f64) -> Result<Option<
 }
 
 /// [`recertify_with_thumbweight`] of a blend already in its own frame, against `bound`,
-/// its net's distance from its rows taken as at least `shift` more.
+/// its net's distance from its rows taken as at least `shift` more; `reach` is the blend's
+/// farthest control point from the origin before moving to its own frame.
 /// `None` where the net is not proved within `bound`.
 #[allow(clippy::too_many_lines)]
 fn recertify_in_frame(
@@ -638,11 +632,12 @@ fn recertify_in_frame(
     pb: &ProceduralBlend,
     bound: f64,
     shift: f64,
+    reach: f64,
 ) -> Result<Option<(f64, Option<[f64; 2]>)>> {
     // a round between a plane and a wall pushed out of it, built in closed form on the
     // profile: its own certificate, the build's (`wall_plane`); any other net, or one it
     // does not prove, as below
-    match super::wall_plane::closed_form_distance(k, pb, bound, shift) {
+    match super::wall_plane::closed_form_distance(k, pb, bound, shift, reach) {
         Ok(Some(achieved)) => return Ok(Some((achieved, None))),
         Err(e) if e.is_cancelled() || e.is_out_of_fuel() => return Err(e),
         Ok(None) | Err(_) => {}

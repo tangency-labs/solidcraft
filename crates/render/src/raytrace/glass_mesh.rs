@@ -4,19 +4,30 @@
 //! boxes retain the legacy raw-bit edge policy). Sheets may have manifold boundary
 //! edges, concavity and holes; geometric contact is
 //! permitted only along the same body's actual shared topological simplex.
-use super::{Bounds, Triangle, WorkBudget};
-use crate::optical_boundary::{coplanar_edge_bad, in_triangle, key, opposite, predicate_domain, project, projection, side};
+
+mod contact;
+mod containment;
+mod corners;
+mod edges;
+mod load;
+
+use super::{Bounds, WorkBudget};
+use crate::optical_boundary::key;
 pub(super) use crate::optical_boundary::{forbidden_contact, origin_crossing};
 use crate::{
     ProductScene,
     job::{self, CancelToken, DielectricBoundary, RaytraceOptions},
 };
 use cad_values::Vec3;
-use robust::orient2d;
+pub(super) use contact::{origin_on_plane, origin_segment_contact, same_plane};
 use std::mem::size_of;
 
 fn invalid(message: &str) -> job::JobError {
     job::JobError::new(job::ErrorCode::InvalidScene, message)
+}
+/// A refusal of one body's glass, naming the body, as the overlap refusals do (#30319).
+fn refused(message: &str, input: &job::DielectricOptions) -> job::JobError {
+    invalid(&format!("{message}: {}", input.body_name))
 }
 fn memory() -> job::JobError {
     job::JobError::new(job::ErrorCode::LimitExceeded, "CPU glass certification memory exceeds admission")
@@ -221,8 +232,8 @@ impl Task {
                                 // Path sheets use this task's charged planar/manifold proof.
                                 DielectricBoundary::ThinSheet => {}
                                 DielectricBoundary::ClosedBox => {
-                                    if !(12..=super::dielectric::MAX_BOX_TRIANGLES).contains(&body.mesh.triangles.len()) {
-                                        return Err(invalid("unsupported dielectric boundary tessellation"));
+                                    if !(12..=crate::raytrace::dielectric::MAX_BOX_TRIANGLES).contains(&body.mesh.triangles.len()) {
+                                        return Err(refused("unsupported dielectric boundary tessellation", input));
                                     }
                                 }
                                 DielectricBoundary::ClosedMesh => {}
@@ -256,7 +267,7 @@ impl Task {
                 let Some(indices) = body.mesh.triangles.get(self.triangle) else {
                     region.end = self.faces.len();
                     if region.end == region.begin {
-                        return Err(invalid("CPU glass boundary has no triangles"));
+                        return Err(refused("CPU glass boundary has no triangles", input));
                     }
                     self.medium += 1;
                     self.triangle = 0;
@@ -266,23 +277,23 @@ impl Task {
                 for (v, index) in p.iter_mut().zip(indices) {
                     *v = *body.mesh.positions.get(*index as usize).ok_or_else(|| invalid("CPU glass vertex index"))?;
                 }
-                predicate_domain(&p)?;
-                if Triangle::new(p).map_err(super::image::error)?.geometric_normal().is_none() {
-                    return Err(invalid("CPU glass boundary contains a degenerate triangle"));
+                crate::optical_boundary::predicate_domain(&p)?;
+                if super::Triangle::new(p).map_err(super::image::error)?.geometric_normal().is_none() {
+                    return Err(refused("CPU glass boundary contains a degenerate triangle", input));
                 }
-                region.bounds = region.bounds.include(Triangle::new(p).map_err(super::image::error)?.bounds());
+                region.bounds = region.bounds.include(super::Triangle::new(p).map_err(super::image::error)?.bounds());
                 if input.boundary == DielectricBoundary::ThinSheet
                     && let Some(first) = self.faces.get(region.begin)
                 {
                     if !same_plane(first.p, p) {
-                        return Err(invalid("CPU thin sheet must have one exact planar boundary"));
+                        return Err(refused("CPU thin sheet must have one exact planar boundary", input));
                     }
-                    let drop = projection(first.p);
-                    let a = first.p.map(|p| project(p, drop));
-                    let b = p.map(|p| project(p, drop));
-                    let winding = orient2d(b[0], b[1], b[2]);
-                    if winding == 0.0 || opposite(orient2d(a[0], a[1], a[2]), winding) {
-                        return Err(invalid("CPU thin sheet triangles must have consistent winding"));
+                    let drop = crate::optical_boundary::projection(first.p);
+                    let a = first.p.map(|p| crate::optical_boundary::project(p, drop));
+                    let b = p.map(|p| crate::optical_boundary::project(p, drop));
+                    let winding = robust::orient2d(b[0], b[1], b[2]);
+                    if winding == 0.0 || crate::optical_boundary::opposite(robust::orient2d(a[0], a[1], a[2]), winding) {
+                        return Err(refused("CPU thin sheet triangles must have consistent winding", input));
                     }
                 }
                 if self.faces.len() == self.faces.capacity() {
@@ -293,253 +304,17 @@ impl Task {
                 self.faces.push(Face { p, medium: self.medium });
                 self.triangle += 1;
             }
-            Stage::BoxAxes => {
-                if let Some(face) = self.faces.get(self.i) {
-                    let input = options.dielectrics.get(face.medium).ok_or_else(|| invalid("CPU box plane target"))?;
-                    if input.boundary == DielectricBoundary::ClosedBox {
-                        let normal = Triangle::new(face.p).map_err(super::image::error)?.geometric_normal().ok_or_else(|| invalid("box normal"))?;
-                        let axis = if normal.x.abs() == 1.0 {
-                            0
-                        } else if normal.y.abs() == 1.0 {
-                            1
-                        } else if normal.z.abs() == 1.0 {
-                            2
-                        } else {
-                            return Err(invalid("box face is not axis aligned"));
-                        };
-                        let bounds = self.regions.get(face.medium).ok_or_else(|| invalid("CPU box plane bounds"))?.bounds;
-                        let positive = super::component(normal, axis) > 0.0;
-                        // Region bounds union Triangle::bounds, whose finite extrema
-                        // each take exactly one outward representable step. Undo
-                        // only that padding for the raw face-plane comparison;
-                        // keep the stored bounds and raw endpoint edge keys intact.
-                        // The inverse is value-exact, including subnormals. ±0
-                        // compare equally here; signed-zero topology still uses
-                        // the original referenced coordinates' unchanged bits.
-                        let padded = super::component(if positive { bounds.max() } else { bounds.min() }, axis);
-                        let plane = if positive { padded.next_down() } else { padded.next_up() };
-                        if face.p.iter().any(|p| super::component(*p, axis) != plane) {
-                            return Err(invalid("box winding or face plane"));
-                        }
-                        self.i += 1;
-                    } else {
-                        self.i = self.regions.get(face.medium).ok_or_else(|| invalid("CPU box skip region"))?.end;
-                    }
-                } else {
-                    self.i = 0;
-                    self.stage = Stage::Edges;
-                }
-            }
-            Stage::Edges => {
-                if let Some(face) = self.faces.get(self.i) {
-                    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
-                        let a = target_key(face.p[a], face.medium, options)?;
-                        let b = target_key(face.p[b], face.medium, options)?;
-                        if a == b {
-                            return Err(invalid("CPU glass collapsed edge"));
-                        }
-                        self.edges.push(Edge { medium: face.medium, a: a.min(b), b: a.max(b), face: self.i, forward: a < b });
-                        self.scratch.push(Edge::default());
-                    }
-                    self.i += 1;
-                } else {
-                    self.stage = Stage::Sort;
-                    self.begin = 0;
-                    self.out = 0;
-                }
-            }
-            Stage::Sort => {
-                if self.width >= self.edges.len() {
-                    self.stage = if self.vertex_sort { Stage::VertexLinks } else { Stage::Pairs };
-                    self.i = 0;
-                    return Ok(());
-                }
-                if self.out == self.begin {
-                    self.left = self.begin;
-                    self.right = (self.begin + self.width).min(self.edges.len());
-                    self.end = (self.right + self.width).min(self.edges.len());
-                }
-                let middle = (self.begin + self.width).min(self.edges.len());
-                let take_left = self.left < middle && (self.right >= self.end || self.edges.get(self.left) <= self.edges.get(self.right));
-                let at = if take_left {
-                    let n = self.left;
-                    self.left += 1;
-                    n
-                } else {
-                    let n = self.right;
-                    self.right += 1;
-                    n
-                };
-                let value = *self.edges.get(at).ok_or_else(|| invalid("CPU glass merge input"))?;
-                *self.scratch.get_mut(self.out).ok_or_else(|| invalid("CPU glass merge output"))? = value;
-                self.out += 1;
-                if self.out == self.end {
-                    self.begin = self.end;
-                    if self.begin == self.edges.len() {
-                        std::mem::swap(&mut self.edges, &mut self.scratch);
-                        self.width = self.width.checked_mul(2).ok_or_else(memory)?;
-                        self.begin = 0;
-                        self.out = 0;
-                    }
-                }
-            }
-            Stage::Pairs => {
-                let Some(a) = self.edges.get(self.i).copied() else {
-                    self.stage = Stage::Connected;
-                    self.i = 0;
-                    return Ok(());
-                };
-                let group = |x: Edge| (x.medium, x.a, x.b);
-                let Some(b) = self.edges.get(self.i + 1).copied().filter(|b| group(a) == group(*b)) else {
-                    if options.dielectrics.get(a.medium).is_some_and(|input| input.boundary == DielectricBoundary::ThinSheet) {
-                        self.i += 1;
-                        return Ok(());
-                    }
-                    return Err(invalid("CPU glass requires closed edges"));
-                };
-                if a.forward == b.forward || self.edges.get(self.i + 2).is_some_and(|x| group(*x) == group(a)) {
-                    return Err(invalid("CPU glass requires at most two oppositely wound faces per edge; closed boundaries require exactly two"));
-                }
-                let ra = self.root(a.face)?;
-                let rb = self.root(b.face)?;
-                self.join(ra, rb)?;
-                self.i += 2;
-            }
-            Stage::Connected => {
-                if let Some(face) = self.faces.get(self.i) {
-                    let region = self.regions.get(face.medium).ok_or_else(|| invalid("CPU glass region missing"))?;
-                    if self.root(self.i)? != self.root(region.begin)? {
-                        return Err(invalid("each CPU glass body must contain one edge-connected boundary"));
-                    }
-                    self.i += 1;
-                } else {
-                    self.stage = Stage::CornerInit;
-                    self.i = 0;
-                }
-            }
-            Stage::CornerInit => {
-                let count = self.faces.len().checked_mul(3).ok_or_else(memory)?;
-                if self.i == count {
-                    self.stage = Stage::CornerEdges;
-                    self.i = 0;
-                    self.vertex = 0;
-                    return Ok(());
-                }
-                if let Some(parent) = self.parents.get_mut(self.i) {
-                    *parent = self.i;
-                } else {
-                    self.parents.push(self.i);
-                }
-                if let Some(rank) = self.ranks.get_mut(self.i) {
-                    *rank = 0;
-                } else {
-                    self.ranks.push(0);
-                }
-                self.i += 1;
-            }
-            Stage::CornerEdges => {
-                let Some(a) = self.edges.get(self.i).copied() else {
-                    self.stage = Stage::CornerRecords;
-                    self.i = 0;
-                    return Ok(());
-                };
-                let Some(b) = self.edges.get(self.i + 1).copied().filter(|b| (a.medium, a.a, a.b) == (b.medium, b.a, b.b)) else {
-                    // Sheet boundary edges have one face and do not join two
-                    // corner records. Closed-edge completeness was proved above.
-                    self.i += 1;
-                    self.vertex = 0;
-                    return Ok(());
-                };
-                let coordinate = if self.vertex == 0 { a.a } else { a.b };
-                let corner = |edge: Edge| -> job::Result<usize> {
-                    let face = self.faces.get(edge.face).ok_or_else(|| invalid("CPU glass corner face"))?;
-                    let mut local = None;
-                    for (index, p) in face.p.into_iter().enumerate() {
-                        if target_key(p, face.medium, options)? == coordinate {
-                            local = Some(index);
-                            break;
-                        }
-                    }
-                    let local = local.ok_or_else(|| invalid("CPU glass corner endpoint"))?;
-                    edge.face.checked_mul(3).and_then(|n| n.checked_add(local)).ok_or_else(memory)
-                };
-                let ra = self.root(corner(a)?)?;
-                let rb = self.root(corner(b)?)?;
-                self.join(ra, rb)?;
-                self.vertex += 1;
-                if self.vertex == 2 {
-                    self.vertex = 0;
-                    self.i += 2;
-                }
-            }
-            Stage::CornerRecords => {
-                let Some(face) = self.faces.get(self.i / 3).copied() else {
-                    self.vertex_sort = true;
-                    self.width = 1;
-                    self.begin = 0;
-                    self.out = 0;
-                    self.stage = Stage::Sort;
-                    return Ok(());
-                };
-                let coordinate = target_key(*face.p.get(self.i % 3).ok_or_else(|| invalid("CPU glass corner position"))?, face.medium, options)?;
-                *self.edges.get_mut(self.i).ok_or_else(|| invalid("CPU glass corner record"))? =
-                    Edge { medium: face.medium, a: coordinate, b: [0; 3], face: self.i, forward: false };
-                self.i += 1;
-            }
-            Stage::VertexLinks => {
-                let Some(a) = self.edges.get(self.i).copied() else {
-                    self.contact_index = Some(crate::optical_boundary::ContactIndex::new(self.faces.len())?);
-                    self.stage = Stage::ContactBuild;
-                    self.pair = (0, 0);
-                    return Ok(());
-                };
-                if let Some(b) = self.i.checked_sub(1).and_then(|i| self.edges.get(i)).copied()
-                    && (a.medium, a.a) == (b.medium, b.a)
-                    && self.root(a.face)? != self.root(b.face)?
-                {
-                    return Err(invalid(
-                        "CPU glass vertex link must be one connected cycle or sheet boundary path; pinched or touching fans are unsupported",
-                    ));
-                }
-                self.i += 1;
-            }
-            Stage::ContactBuild => {
-                let index = self.contact_index.as_mut().ok_or_else(|| invalid("missing CPU optical contact hierarchy"))?;
-                if index.step(|i| self.faces.get(i).map(|face| face.p), cancel)? {
-                    self.stage = Stage::Contact;
-                }
-            }
-            Stage::Contact => {
-                let Some(a) = self.faces.get(self.pair.0).copied() else {
-                    self.contact_index = None;
-                    self.contact_query = None;
-                    self.stage = Stage::Sources;
-                    self.medium = 0;
-                    self.triangle = 0;
-                    self.vertex = 0;
-                    return Ok(());
-                };
-                let index = self.contact_index.as_ref().ok_or_else(|| invalid("missing CPU optical contact hierarchy"))?;
-                if self.contact_query.is_none() {
-                    self.contact_query = Some(index.query(a.p)?);
-                }
-                let query = self.contact_query.as_mut().ok_or_else(|| invalid("missing CPU optical contact traversal"))?;
-                match index.query_step(query, cancel)? {
-                    None => {
-                        self.contact_query = None;
-                        self.pair.0 += 1;
-                    }
-                    Some(Some(other)) if other > self.pair.0 => {
-                        let b = self.faces.get(other).ok_or_else(|| invalid("missing CPU optical contact candidate"))?;
-                        if forbidden_contact(a.p, b.p, a.medium == b.medium) {
-                            let first = options.dielectrics.get(a.medium).map_or("unknown", |input| input.body_name.as_str());
-                            let second = options.dielectrics.get(b.medium).map_or("unknown", |input| input.body_name.as_str());
-                            return Err(invalid(&format!("CPU glass boundaries intersect, touch, overlap or self-intersect: {first} / {second}")));
-                        }
-                    }
-                    Some(_) => {}
-                }
-            }
+            Stage::BoxAxes => self.step_box_axes(options)?,
+            Stage::Edges => self.step_edges(options)?,
+            Stage::Sort => self.step_sort()?,
+            Stage::Pairs => self.step_pairs(options)?,
+            Stage::Connected => self.step_connected()?,
+            Stage::CornerInit => self.step_corner_init()?,
+            Stage::CornerEdges => self.step_corner_edges(options)?,
+            Stage::CornerRecords => self.step_corner_records(options)?,
+            Stage::VertexLinks => self.step_vertex_links()?,
+            Stage::ContactBuild => self.step_contact_build(cancel)?,
+            Stage::Contact => self.step_contact(options, cancel)?,
             Stage::Sources => {
                 let Some(input) = options.dielectrics.get(self.medium) else {
                     self.stage = Stage::Volume;
@@ -565,7 +340,7 @@ impl Task {
                     let u = vector(light.edge_u_mm) * 0.5;
                     let v = vector(light.edge_v_mm) * 0.5;
                     let q = [c - u - v, c + u - v, c + u + v, c - u + v];
-                    predicate_domain(&q)?;
+                    crate::optical_boundary::predicate_domain(&q)?;
                     if forbidden_contact(p, [q[0], q[1], q[2]], false) || forbidden_contact(p, [q[0], q[2], q[3]], false) {
                         return Err(invalid("CPU glass cannot touch an analytic area emitter"));
                     }
@@ -574,8 +349,10 @@ impl Task {
                     self.vertex.checked_sub(areas).and_then(|at| options.punctual_lights.as_ref().and_then(|lights| lights.get(at)))
                 {
                     let q = Vec3::new(light.position_mm[0], light.position_mm[1], light.position_mm[2]);
-                    predicate_domain(&[q])?;
-                    if side(p, q) == 0.0 && in_triangle(p, q, projection(p)) {
+                    crate::optical_boundary::predicate_domain(&[q])?;
+                    if crate::optical_boundary::side(p, q) == 0.0
+                        && crate::optical_boundary::in_triangle(p, q, crate::optical_boundary::projection(p))
+                    {
                         return Err(invalid("CPU point or spot source lies on a glass boundary"));
                     }
                     self.vertex += 1;
@@ -584,119 +361,10 @@ impl Task {
                     self.vertex = 0;
                 }
             }
-            Stage::Volume => {
-                let Some(input) = options.dielectrics.get(self.medium) else {
-                    self.stage = Stage::Parents;
-                    self.outer = 0;
-                    self.inner = 1;
-                    return Ok(());
-                };
-                let region = *self.regions.get(self.medium).ok_or_else(|| invalid("CPU exact glass volume region"))?;
-                if input.boundary == DielectricBoundary::ThinSheet {
-                    self.medium += 1;
-                    return Ok(());
-                }
-                if self.vertex == 0 {
-                    self.i = region.begin;
-                    self.volume = Default::default();
-                    self.vertex = 1;
-                }
-                if self.i == region.end {
-                    if !self.volume.positive() {
-                        return Err(invalid("CPU glass must enclose positive exact outward-oriented volume"));
-                    }
-                    self.medium += 1;
-                    self.vertex = 0;
-                    return Ok(());
-                }
-                let p = self.faces.get(self.i).ok_or_else(|| invalid("CPU exact glass volume face"))?.p;
-                self.volume.add_term(p, self.vertex - 1)?;
-                self.vertex += 1;
-                if self.vertex == 7 {
-                    self.vertex = 1;
-                    self.i += 1;
-                }
-            }
-            Stage::Parents => {
-                if self.outer >= self.count {
-                    for child in 0..self.count {
-                        let mut parent = self.regions[child].parent;
-                        let mut depth = 1;
-                        while let Some(at) = parent {
-                            depth += 1;
-                            if depth > job::MAX_NESTED_MEDIA {
-                                return Err(job::JobError::new(job::ErrorCode::LimitExceeded, "at most 16 nested dielectric layers are supported"));
-                            }
-                            parent = self.regions.get(at).ok_or_else(|| invalid("CPU glass parent identity"))?.parent;
-                        }
-                    }
-                    self.finish();
-                    return Ok(());
-                }
-                if self.inner >= self.count {
-                    self.outer += 1;
-                    self.inner = self.outer + 1;
-                    return Ok(());
-                }
-                let a = self.regions[self.outer];
-                let b = self.regions[self.inner];
-                if disjoint(a.bounds, b.bounds) {
-                    self.inner += 1;
-                    return Ok(());
-                }
-                let oa = options.dielectrics.get(self.outer).ok_or_else(|| invalid("CPU glass outer options"))?;
-                let ob = options.dielectrics.get(self.inner).ok_or_else(|| invalid("CPU glass inner options"))?;
-                if oa.boundary == DielectricBoundary::ThinSheet || ob.boundary == DielectricBoundary::ThinSheet {
-                    return Err(invalid("CPU thin sheets may not touch or overlap a closed medium's bounds"));
-                }
-                self.i = a.begin;
-                self.winding = 0;
-                self.stage = Stage::WindingA;
-            }
-            Stage::WindingA | Stage::WindingB => {
-                let second = matches!(self.stage, Stage::WindingB);
-                let (container, sample) = if second { (self.inner, self.outer) } else { (self.outer, self.inner) };
-                let region = self.regions[container];
-                if self.i < region.end {
-                    let face = self.faces.get(self.i).ok_or_else(|| invalid("CPU glass winding face"))?;
-                    let point = self.faces.get(self.regions[sample].begin).ok_or_else(|| invalid("CPU glass winding sample"))?.p[0];
-                    self.winding += i32::from(origin_crossing(face.p, point)?);
-                    self.i += 1;
-                } else {
-                    if !(0..=1).contains(&self.winding) {
-                        return Err(invalid("CPU glass boundary has ambiguous containment winding"));
-                    }
-                    if !second {
-                        self.inside_a = self.winding == 1;
-                        self.winding = 0;
-                        self.i = self.regions[self.inner].begin;
-                        self.stage = Stage::WindingB;
-                    } else {
-                        let inside_b = self.winding == 1;
-                        if self.inside_a && inside_b {
-                            return Err(invalid("CPU glass containment cycle"));
-                        }
-                        let relation = if self.inside_a {
-                            Some((self.outer, self.inner))
-                        } else if inside_b {
-                            Some((self.inner, self.outer))
-                        } else {
-                            None
-                        };
-                        if let Some((parent, child)) = relation {
-                            if !contains(self.regions[parent].bounds, self.regions[child].bounds) {
-                                return Err(invalid("CPU glass containment contradicts its certified bounds"));
-                            }
-                            let old = self.regions[child].parent;
-                            if old.is_none_or(|old| contains(self.regions[old].bounds, self.regions[parent].bounds)) {
-                                self.regions[child].parent = Some(parent);
-                            }
-                        }
-                        self.inner += 1;
-                        self.stage = Stage::Parents;
-                    }
-                }
-            }
+            Stage::Volume => self.step_volume(options)?,
+            Stage::Parents => self.step_parents(options)?,
+            Stage::WindingA => self.step_winding(false)?,
+            Stage::WindingB => self.step_winding(true)?,
             Stage::Done => return Err(invalid("CPU glass certification already complete")),
         }
         Ok(())
@@ -709,61 +377,4 @@ impl Task {
         self.parents = Vec::new();
         self.ranks = Vec::new();
     }
-}
-fn disjoint(a: Bounds, b: Bounds) -> bool {
-    let a0 = a.min();
-    let a1 = a.max();
-    let b0 = b.min();
-    let b1 = b.max();
-    a1.x < b0.x || b1.x < a0.x || a1.y < b0.y || b1.y < a0.y || a1.z < b0.z || b1.z < a0.z
-}
-fn contains(a: Bounds, b: Bounds) -> bool {
-    let a0 = a.min();
-    let a1 = a.max();
-    let b0 = b.min();
-    let b1 = b.max();
-    a0.x <= b0.x && a0.y <= b0.y && a0.z <= b0.z && a1.x >= b1.x && a1.y >= b1.y && a1.z >= b1.z
-}
-
-/// Source-plane exclusion is limited to the producing body and the exact f64
-/// plane, so a parallel opposite interface or another body's occluder remains.
-pub(super) fn same_plane(a: [Vec3; 3], b: [Vec3; 3]) -> bool {
-    b.into_iter().all(|p| side(a, p) == 0.0)
-}
-
-/// Exact contact between a finite pre-clip segment and one optical triangle.
-/// Touches, endpoints and coplanar stretches count: none is silently classified
-/// as a constant medium. The existing camera's clipped projection is not changed.
-pub(super) fn origin_segment_contact(t: [Vec3; 3], a: Vec3, b: Vec3) -> job::Result<bool> {
-    predicate_domain(&[a, b])?;
-    let sa = side(t, a);
-    let sb = side(t, b);
-    if (sa > 0.0 && sb > 0.0) || (sa < 0.0 && sb < 0.0) {
-        return Ok(false);
-    }
-    let drop = projection(t);
-    if (sa == 0.0 && in_triangle(t, a, drop)) || (sb == 0.0 && in_triangle(t, b, drop)) {
-        return Ok(true);
-    }
-    if opposite(sa, sb) {
-        let signs = [side([a, b, t[0]], t[1]), side([a, b, t[1]], t[2]), side([a, b, t[2]], t[0])];
-        return Ok(!signs.iter().any(|s| *s < 0.0) || !signs.iter().any(|s| *s > 0.0));
-    }
-    if sa == 0.0 && sb == 0.0 {
-        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-            if coplanar_edge_bad([[a, b], [t[i], t[j]]], [t, t], false, drop) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-/// A scattered origin must not round back onto its producing/endpoint plane.
-/// This conservative precision check uses the same exact predicate domain as
-/// the certificate; it never nudges a point to manufacture an interior sample.
-pub(super) fn origin_on_plane(triangle: [Vec3; 3], point: Vec3) -> job::Result<bool> {
-    predicate_domain(&triangle)?;
-    predicate_domain(&[point])?;
-    Ok(side(triangle, point) == 0.0)
 }

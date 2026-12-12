@@ -1,13 +1,17 @@
 //! Circles and arcs for the view drawing. The drawing's curved edges come from a tessellation, so
 //! a round hole arrives as a ring of short straight lines. A machining program or a CAD program
 //! can't pick that as a circle. This finds the chains of visible lines that are a tessellated
-//! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line.
+//! circle or arc and writes them as `CIRCLE` and `ARC` entities; every other line stays a line. A
+//! chain that is neither as a whole is read run by run, so a rounded corner between two straight
+//! edges is an `ARC` too.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 
 use solidcraft_geom::prelude::*;
 use solidcraft_io::DxfShape;
-use solidcraft_kernel::api::record::Vec2;
+use solidcraft_kernel::affine::segment_distance;
+use solidcraft_kernel::api::record::{Seg2, Vec2};
 
 /// A closed ring needs this many segments to count as a circle, an open run this many to count as
 /// an arc. A hexagon or an octagon has every corner on a circle too; the chord check below turns
@@ -48,16 +52,79 @@ pub(super) fn recognise(mut segments: Vec<(Vec2, Vec2)>, tolerance: f64) -> Vec<
         let chain = chain_from(start, &segments, &nodes, &mut used, &key);
         match fit(&chain.points, chain.closed, tolerance) {
             Some(shape) => out.push(shape),
-            None => {
-                for w in chain.points.windows(2) {
-                    if let [a, b] = w {
-                        out.push(DxfShape::Line(*a, *b));
-                    }
-                }
-            }
+            None => runs(chain, tolerance, &mut out),
         }
     }
     out
+}
+
+/// A chain that is no circle or arc as a whole, in its parts: each run of it that is an arc as an
+/// `ARC`, every other segment a line. An outline of straight edges and rounded corners is one
+/// chain, so its arcs are found run by run (#29064).
+fn runs(mut chain: Chain, tolerance: f64, out: &mut Vec<DxfShape>) {
+    // A closed chain may begin in the middle of an arc. It is turned to begin where its first arc
+    // ends, a point no arc runs through, so no arc is cut in two at the seam. The first arc is
+    // looked for round the seam too (the points twice over): the chain may begin inside its only one.
+    if chain.closed {
+        chain.points.pop();
+        let around = chain.points.len();
+        let twice: Vec<Vec2> = chain.points.iter().chain(chain.points.iter()).copied().collect();
+        if let Some((_, end)) =
+            (0..around).find_map(|from| arc_from(twice.get(..=(from + around).min(twice.len().saturating_sub(1)))?, from, tolerance))
+        {
+            chain.points.rotate_left(end % around.max(1));
+        }
+        if let Some(first) = chain.points.first().copied() {
+            chain.points.push(first);
+        }
+    }
+    let mut from = 0;
+    while from + 1 < chain.points.len() {
+        match arc_from(&chain.points, from, tolerance) {
+            Some((shape, end)) => {
+                out.push(shape);
+                from = end;
+            }
+            None => {
+                if let (Some(a), Some(b)) = (chain.points.get(from), chain.points.get(from + 1)) {
+                    out.push(DxfShape::Line(*a, *b));
+                }
+                from += 1;
+            }
+        }
+    }
+}
+
+/// The longest arc that begins at point `from` of `points`, with the index of its last point. A
+/// run that is an arc stays one when it is cut short, so the end is found by doubling the run's
+/// length and then halving the gap, not by trying every length. A short piece of a wide arc is
+/// nearly straight, so the search takes straight runs too; the arc it ends with must not be one.
+fn arc_from(points: &[Vec2], from: usize, tolerance: f64) -> Option<(DxfShape, usize)> {
+    let arc_to = |end: usize| points.get(from..=end).and_then(|run| circle(run, false, tolerance));
+    let last = points.len().checked_sub(1)?;
+    // `good` is the longest run known to be an arc, `bad` the shortest known not to be one.
+    let mut good = from + MIN_OPEN;
+    let mut found = arc_to(good)?;
+    let mut bad = last + 1;
+    while good < last {
+        let next = (from + 2 * (good - from)).min(last);
+        match arc_to(next) {
+            Some(longer) => (found, good) = (longer, next),
+            None => {
+                bad = next;
+                break;
+            }
+        }
+    }
+    while bad - good > 1 {
+        let middle = good + (bad - good) / 2;
+        match arc_to(middle) {
+            Some(longer) => (found, good) = (longer, middle),
+            None => bad = middle,
+        }
+    }
+    let run = points.get(from..=good)?;
+    (!straight(run, &found, tolerance)).then_some((found, good))
 }
 
 /// Moves every point to the first point seen within `reach` of it, so near-coincident points of the
@@ -132,8 +199,28 @@ fn chain_from(
     Chain { points, closed }
 }
 
-/// The circle or arc a chain of points is a tessellation of, or `None`.
+/// The circle or arc a chain of points is a tessellation of, or `None`. An open chain that is
+/// straight within the fit's slack stays lines: an almost straight edge fits a circle of any size,
+/// and as an arc its centre can lie past what a DXF file holds (#30869).
 pub(super) fn fit(points: &[Vec2], closed: bool, tolerance: f64) -> Option<DxfShape> {
+    circle(points, closed, tolerance).filter(|shape| closed || !straight(points, shape, tolerance))
+}
+
+/// How far a point may lie off a fitted circle of radius `r` and still be on it.
+fn slack(r: f64, tolerance: f64) -> f64 {
+    (1e-4 * r + 1e-6).min(tolerance)
+}
+
+/// Whether every one of `points` lies within the slack of `arc`'s radius of the straight segment
+/// from the first to the last.
+fn straight(points: &[Vec2], arc: &DxfShape, tolerance: f64) -> bool {
+    let (DxfShape::Arc { r, .. }, Some(first), Some(last)) = (arc, points.first(), points.last()) else { return false };
+    let (chord, slack) = (Seg2::Line { a: *first, b: *last }, slack(*r, tolerance));
+    points.iter().all(|p| segment_distance(&chord, *p).is_some_and(|d| d <= slack))
+}
+
+/// The circle or arc through a chain of points, straight or not, or `None`.
+fn circle(points: &[Vec2], closed: bool, tolerance: f64) -> Option<DxfShape> {
     let segments = points.len().saturating_sub(1);
     if segments < if closed { MIN_CLOSED } else { MIN_OPEN } {
         return None;
@@ -165,13 +252,13 @@ pub(super) fn fit(points: &[Vec2], closed: bool, tolerance: f64) -> Option<DxfSh
         return None;
     }
     // Every point sits on the circle.
-    let slack = (1e-4 * r + 1e-6).min(tolerance);
+    let slack = slack(r, tolerance);
     if pts.iter().any(|p| ((*p - c).len() - r).abs() > slack) {
         return None;
     }
     // Consecutive points go the same way round, and each chord sags from the circle by no more than
     // the drawing's own chord tolerance (twice it, for rounding): a polygon's sides sag far more.
-    let angle = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
+    let angle = |p: Vec2| (p.y - c.y).det_atan2(p.x - c.x);
     let mut sweep = 0.0;
     let mut direction = 0.0_f64;
     for w in points.windows(2) {

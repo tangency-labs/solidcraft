@@ -1,6 +1,7 @@
 //! `sketch.spline.control_knots`: a control point spline with the degree, knot vector and weights
 //! it is given, drawn and extruded exactly as given (#19524).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::MeshGeom;
@@ -20,7 +21,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 }
 
 fn new_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
 }
@@ -33,7 +34,7 @@ fn sketch(s: &Session) -> Sketch {
 
 /// The 33 control points of the issue's example: a wave along X.
 fn issue_points() -> Vec<[f64; 2]> {
-    (0..33).map(|i| [i as f64 * 0.7, (i as f64 * 0.9).sin() * 3.0]).collect()
+    (0..33).map(|i| [i as f64 * 0.7, (i as f64 * 0.9).det_sin() * 3.0]).collect()
 }
 
 /// The clamped knot vector of 33 points of degree 3: 30 knot spans of 1/64 (28 of them), 1/2 and
@@ -171,7 +172,7 @@ fn a_spline_with_knots_is_saved_and_read_back_bit_identically() {
     let knots = issue_knots();
     let s = closed_profile(&points, 3, &knots);
     let json = s.doc.to_json();
-    let back = Session::new(solidcraft_doc::Document::from_json(&json).unwrap());
+    let back = crate::session_new(solidcraft_doc::Document::from_json(&json).unwrap());
     let sk = sketch(&back);
     let ci = spline_index(&sk);
     let CurveKind::Spline { nurbs: Some(nurbs), .. } = &sk.curves[ci].kind else { panic!("{:?}", sk.curves[ci].kind) };

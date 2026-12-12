@@ -781,8 +781,12 @@ pub fn beads_apart(
     frames.iter().map(|f| f.sweep(k, 0.0, f.length)).collect()
 }
 
-/// The sagitta that fits, where `refused` is a refusal with one.
+/// The sagitta that fits, where `refused` is a refusal with one, and 0 where it found that no
+/// sagitta builds ([`crate::error::Failure::none_builds`]): none fits below it.
 fn sagitta_fit_of(refused: &SolidError) -> Option<f64> {
+    if refused.none_builds() == Some(FitMeasure::Sagitta) {
+        return Some(0.0);
+    }
     refused
         .fit()
         .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
@@ -2311,7 +2315,8 @@ fn carried_beads(
 /// parameters.
 type JointBlend = ([f64; 2], crate::blend::foot_blend::FootBlend, Vec<[f64; 2]>);
 
-/// `refused` as it is, unless it names a sagitta that fits and, at that sagitta, a span of
+/// `refused` as it is, unless it names a sagitta that fits (0 where no sagitta builds,
+/// [`sagitta_fit_of`]) and, at that sagitta, a span of
 /// one of `joints` (each its legs, foot blend and spans as leader parameters) is too short
 /// for its shaped `ends`: then that span's refusal, the one a retry at the fit would meet, in
 /// its place (#23931). An end's zone is the bead's height (a taper) or reach (a rounded end),
@@ -2327,13 +2332,10 @@ fn ends_at_sagitta_fit(
     if ends == [BeadEnd::Square; 2] {
         return refused;
     }
-    let Some(fit) = refused
-        .fit()
-        .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
-    else {
+    let Some(fit) = sagitta_fit_of(&refused) else {
         return refused;
     };
-    let at = fit.size.copysign(sagitta);
+    let at = fit.copysign(sagitta);
     for (legs, blend, params) in joints {
         if let Err(short) = blend.ends_fit(k, *legs, at, params, ends) {
             return short;
@@ -2345,9 +2347,9 @@ fn ends_at_sagitta_fit(
 /// `refused` without its size where that is a leg below the smallest a body of `tolerance` builds
 /// ([`is_radius_supported`]: eight times its tolerance): a retry at such a leg is refused for
 /// its size before anything else is read ([`bead_body`]'s first pass, as the planar bead's
-/// frame), so it is not a size that builds, and none is named. 0 is not named either: that
-/// no leg on that side builds would rest on the feet missed at the stations tried, which
-/// are samples, not a proof.
+/// frame), so it is not a size that builds, and none is named. Nor does it say that no leg
+/// builds ([`crate::error::Failure::none_builds`]): that no leg on that side builds would rest
+/// on the feet missed at the stations tried, which are samples, not a proof.
 fn no_leg_below_resolution(tolerance: f64, refused: SolidError) -> SolidError {
     let mut failure = match refused {
         SolidError::Failed(failure) => failure,
@@ -2357,6 +2359,9 @@ fn no_leg_below_resolution(tolerance: f64, refused: SolidError) -> SolidError {
         if matches!(fit.measure, FitMeasure::Leg) && !is_radius_supported(fit.size, tolerance) {
             failure.fit = None;
         }
+    }
+    if failure.none_builds == Some(FitMeasure::Leg) {
+        failure.none_builds = None;
     }
     SolidError::Failed(failure)
 }
@@ -2386,9 +2391,18 @@ fn smallest_sagitta_fit(
         SolidError::Failed(failure) => failure,
         other => return other,
     };
+    // where no sagitta builds, the joints after `at` are looked at as for a sagitta of 0:
+    // none fits below it, and one that fails otherwise is returned as for any sagitta
+    let none = (failure.none_builds == Some(FitMeasure::Sagitta)).then_some(Fit::closed(
+        0.0,
+        FitMeasure::Sagitta,
+        Bound::AtMost,
+        None,
+    ));
     let Some(mut fit) = failure
         .fit
         .filter(|f| matches!(f.measure, FitMeasure::Sagitta))
+        .or(none)
     else {
         return SolidError::Failed(failure);
     };
@@ -2415,7 +2429,7 @@ fn smallest_sagitta_fit(
             failure.site.edge = edge;
         }
     }
-    failure.fit = Some(fit);
+    failure.set_fit(fit);
     SolidError::Failed(failure)
 }
 
@@ -4071,5 +4085,31 @@ mod tests {
         assert!(!overlap(&first, &second) && !overlap(&second, &first));
         let (near, far) = (joint(0.0, 40.0), joint(60.0, 100.0));
         assert!(!overlap(&near, &far) && !overlap(&far, &near));
+    }
+
+    /// A sagitta refusal where no sagitta builds (a bound of 0, below or not a number) has no
+    /// fit, and the readers that look on from it (`beads_apart`'s edges after it, the shaped
+    /// ends of `ends_at_sagitta_fit`) read it as a sagitta of 0, as they read the fit of 0 it
+    /// gave before. A leg below the body's resolution names no fit and does not say that no
+    /// leg builds either.
+    #[test]
+    fn where_no_sagitta_builds_the_sagitta_read_on_is_0() {
+        use super::{no_leg_below_resolution, sagitta_fit_of, sagitta_refusal, OP};
+        use crate::error::blend::BlendFailure;
+        use crate::error::{Bound, Failure, Fit, FitMeasure};
+        let edge = crate::topology::EdgeId::from_index(2);
+        for bound in [0.0, -1.0, f64::NAN] {
+            let refused = sagitta_refusal(edge, bound);
+            assert_eq!(refused.fit(), None, "{bound}");
+            assert_eq!(refused.none_builds(), Some(FitMeasure::Sagitta), "{bound}");
+            assert_eq!(sagitta_fit_of(&refused), Some(0.0), "{bound}");
+        }
+        let below = f64::from_bits(1.5f64.to_bits() - 1);
+        assert_eq!(sagitta_fit_of(&sagitta_refusal(edge, 1.5)), Some(below));
+        let no_leg = Failure::new(OP, BlendFailure::NoRoom(super::NoRoomReason::NoToeAtLeg))
+            .with_fit(Fit::closed(0.0, FitMeasure::Leg, Bound::AtMost, None))
+            .into_error();
+        let kept = no_leg_below_resolution(1e-6, no_leg);
+        assert_eq!((kept.fit(), kept.none_builds()), (None, None));
     }
 }

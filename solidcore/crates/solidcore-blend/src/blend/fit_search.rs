@@ -51,6 +51,30 @@ pub fn fit_step(size: f64) -> f64 {
     det::powf(10.0, det::log10(size).floor() - 3.0)
 }
 
+/// (not upstream, SolidCraft #27832) The candidate of [`largest_that_fits`] for a blend asked
+/// at `size` (a multiple of [`fit_step`]) that lies next under the open bound `bound`: the
+/// size that search ends on where every size under the bound builds and none at or past it
+/// does. Under the bound by more than rounding, so a bound that is itself a candidate (3, for a
+/// round asked at 3.5) gives the one before it (2.999). `None` where it is not past `past` (an
+/// estimate of the largest that fits, taken a margin under the bound) by more than rounding,
+/// not under `size`, or no size at all (a bound within a step of 0, or not finite).
+///
+/// For a refusal that names a size: the kernel's estimate is the bound less a fixed margin
+/// (`fit_margin`, a thousand tolerances), which is wider than the search's step for most
+/// sizes, so the search, started from the estimate, climbs past it. A refusal that builds
+/// this size instead names the one the search builds.
+#[must_use]
+pub fn candidate_under(bound: f64, size: f64, past: f64) -> Option<f64> {
+    if !(bound.is_finite() && bound > 0.0 && size.is_finite() && size > 1e-6) {
+        return None;
+    }
+    let q = fit_step(size);
+    // `n as f64 * q` is the search's own candidate, bit for bit
+    let n = (bound / q * (1.0 - 1e-9)).floor();
+    let candidate = n * q;
+    (n >= 1.0 && candidate > past * (1.0 + 1e-9) && candidate < size).then_some(candidate)
+}
+
 /// The largest size n·q below `size` (q: [`fit_step`], three significant digits of it) at which
 /// `blend` builds, over at most `budget` blends. `refusal` says how a candidate failed. A
 /// candidate refused ([`FitRefusal::TooLarge`] or [`FitRefusal::Failed`]) narrows the search: a size that does not build is not one
@@ -222,3 +246,7 @@ pub fn largest_that_fits<B, E>(
         tried,
     })
 }
+
+#[cfg(test)]
+#[path = "fit_search_tests.rs"]
+mod tests;

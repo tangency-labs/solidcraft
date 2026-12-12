@@ -33,6 +33,7 @@ use super::certify::{
 };
 use super::convexity::{patch_curvatures, sector_conditions, sector_rows, SectorConditions};
 use super::qp::{dual_qp_rows_with_stats, dual_qp_source, QpOutcome, QpStats};
+use super::scale::WORKER_STACK;
 use super::{
     affine_solutions, along_line, axpy, bern_elevate, bern_mul, binomial, corner_step, el, el_mut,
     el_ref, monomials, over_patch, past_table, second_on, smax, tensor_elevate, Face, Fill,
@@ -465,14 +466,15 @@ pub(super) fn graph_gk(
     // it (the scale search's attempts, as the fork's 3843ddb fills them). Proven unmet at 9
     // (the QP's certificate), the sector conditions are unmet at every degree, and the
     // search stops. Else the least degree whose fill is certified, or 9's.
-    let mut top: Vec<Net> = Vec::new();
-    let mut top_degree = 0;
     let probe_only = probe.as_ref().is_some_and(|p| !p.fill);
     let mut degrees: Vec<usize> = vec![9];
     if !probe_only {
         degrees.extend(nc..9);
     }
-    'degrees: for &d in &degrees {
+    let attempt = |d: usize,
+                   stats: &mut FillStats,
+                   mut probe: Option<&mut Probe>|
+     -> core::result::Result<Step, Refusal> {
         let mono = monomials(d);
         let big_m = mono.len();
         // the unknowns: h's coefficients
@@ -730,10 +732,10 @@ pub(super) fn graph_gk(
         let Some(affine) =
             affine_solutions(aeq, beq.clone(), beq.len(), unknowns, 1.0e-9 * (1.0 + size))?
         else {
-            continue;
+            return Ok(Step::Skip);
         };
         if affine.z.is_empty() {
-            continue;
+            return Ok(Step::Skip);
         }
         let (yp, zn) = (affine.x0, affine.z);
         let free = zn.len();
@@ -961,7 +963,7 @@ pub(super) fn graph_gk(
                 &mut work,
             );
             stats.record_qp_work(work);
-            return match outcome? {
+            let margin: core::result::Result<Fill, Refusal> = match outcome? {
                 QpOutcome::Solved(tm) => {
                     pr.margin_value = el(&tm, free)?;
                     Ok(Fill::default())
@@ -979,6 +981,7 @@ pub(super) fn graph_gk(
                     Err(corner_step(CornerStep::SetbackMarginUnresolved).into())
                 }
             };
+            return margin.map(Step::Return);
         }
         let rows = sector_rows(&patches, &curvatures, &kernel, &yp, &zn, free)?;
         stats.solves += 1;
@@ -988,42 +991,113 @@ pub(super) fn graph_gk(
         let outcome = outcome?;
         if let Some(pr) = probe.as_deref_mut().filter(|p| !p.fill) {
             pr.feasible = matches!(outcome, QpOutcome::Solved(_));
-            return Ok(Fill::default());
+            return Ok(Step::Return(Fill::default()));
         }
         let t = match outcome {
             QpOutcome::Solved(t) => t,
-            QpOutcome::Infeasible { proven: true } if d == 9 => break 'degrees,
-            _ => continue,
+            QpOutcome::Infeasible { proven: true } if d == 9 => return Ok(Step::Proven),
+            _ => return Ok(Step::Skip),
         };
-        let Some(mut nets) = nets_at(&t)? else {
+        let Some(nets) = nets_at(&t)? else {
             // SER(netsAt): SM_ERR
             return Err(corner_step(CornerStep::SetbackFacePointOffFace).into());
         };
         let plane_sides = sides_on_planes(&nets, n, &faces, cycle_face);
         if certified_convex(&nets, &plane_sides, e, GRAPH_DEPTH)?.is_err() {
-            continue;
+            return Ok(Step::Skip);
         }
-        // only whether a degree certifies: this one does
-        if probe.as_ref().is_some_and(|p| p.certify_only) {
-            return Ok(Fill::default());
+        Ok(Step::Certified(nets))
+    };
+    // The degrees in their order, each step as the loop takes it: where a caller asks
+    // (`Probe::lower_beside`; never on wasm or with fewer than three threads), the degrees
+    // below 9 run in order on a scoped thread while 9 runs here, up to the first that would
+    // end the search, and are taken from there in the same order. Where 9 ends the search
+    // the worker is told to stop before its next degree and what it made is dropped. A step
+    // reads only its degree, so the fill, its refusal and its work are the same either way.
+    let certify_only = probe.as_ref().is_some_and(|p| p.certify_only);
+    let lower_beside = !cfg!(target_arch = "wasm32")
+        && degrees.len() > 1
+        && probe.as_ref().is_some_and(|p| p.lower_beside)
+        && std::thread::available_parallelism().map_or(1, usize::from) >= 3;
+    let mut made: Vec<Option<Made>> = (0..degrees.len()).map(|_| None).collect();
+    if lower_beside {
+        let flags = probe.as_deref().copied();
+        let lower = degrees.get(1..).unwrap_or(&[]);
+        let attempt = &attempt;
+        let stop = &core::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .stack_size(WORKER_STACK)
+                .spawn_scoped(scope, move || {
+                    let mut out = Vec::new();
+                    for &d in lower {
+                        if stop.load(core::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut work = FillStats::default();
+                        let mut copy = flags;
+                        let step = attempt(d, &mut work, copy.as_mut());
+                        let ends = !matches!(step, Ok(Step::Skip));
+                        out.push((step, work));
+                        if ends {
+                            break;
+                        }
+                    }
+                    out
+                })
+                .ok();
+            if let (Some(&d), Some(slot)) = (degrees.first(), made.first_mut()) {
+                let mut work = FillStats::default();
+                let step = attempt(d, &mut work, probe.as_deref_mut());
+                // 9 ends the search: its proof, a probe's answer, a refusal, or (certify
+                // only) its certificate
+                let ends = match &step {
+                    Ok(Step::Skip) => false,
+                    Ok(Step::Certified(_)) => certify_only,
+                    _ => true,
+                };
+                if ends {
+                    stop.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
+                *slot = Some((step, work));
+            }
+            // a worker that did not start or finish leaves its degrees to this thread
+            if let Some(out) = worker.and_then(|w| w.join().ok()) {
+                for (slot, step) in made.iter_mut().skip(1).zip(out) {
+                    *slot = Some(step);
+                }
+            }
+        });
+    }
+    let mut top: Option<(Vec<Net>, usize)> = None;
+    for (i, &d) in degrees.iter().enumerate() {
+        let (step, work) = if let Some(step) = made.get_mut(i).and_then(Option::take) {
+            step
+        } else {
+            let mut work = FillStats::default();
+            let step = attempt(d, &mut work, probe.as_deref_mut());
+            (step, work)
+        };
+        stats.solves += work.solves;
+        stats.qp_rows_built = stats.qp_rows_built.saturating_add(work.qp_rows_built);
+        stats.qp_peak_rows_held = stats.qp_peak_rows_held.max(work.qp_peak_rows_held);
+        stats.qp_steps = stats.qp_steps.saturating_add(work.qp_steps);
+        match step? {
+            Step::Return(fill) => return Ok(fill),
+            Step::Skip => {}
+            Step::Proven => break,
+            // only whether a degree certifies: this one does
+            Step::Certified(_) if certify_only => return Ok(Fill::default()),
+            Step::Certified(nets) if d == 9 => top = Some((nets, d)),
+            Step::Certified(mut nets) => {
+                to_world(&mut nets)?;
+                return Ok(fill_from(&nets, cycle_round, cycle_face, cycle_rev, d)?);
+            }
         }
-        if d == 9 {
-            top = nets;
-            top_degree = d;
-            continue;
-        }
+    }
+    if let Some((mut nets, d)) = top {
         to_world(&mut nets)?;
         return Ok(fill_from(&nets, cycle_round, cycle_face, cycle_rev, d)?);
-    }
-    if !top.is_empty() {
-        to_world(&mut top)?;
-        return Ok(fill_from(
-            &top,
-            cycle_round,
-            cycle_face,
-            cycle_rev,
-            top_degree,
-        )?);
     }
     stats.uncertified = true;
     Err(Refusal::unbuildable(
@@ -1035,3 +1109,18 @@ pub(super) fn graph_gk(
         },
     ))
 }
+
+/// One degree's step of [`graph_gk`]'s search.
+enum Step {
+    /// A probe's answer, given at once (its margin or feasibility at 9).
+    Return(Fill),
+    /// Not certified at this degree (no fill, or one not shown convex): the next degree.
+    Skip,
+    /// Proven unmet at 9: no degree meets the conditions.
+    Proven,
+    /// Certified convex: its nets, about the corner's vertex.
+    Certified(Vec<Net>),
+}
+
+/// A degree's step and the work it took.
+type Made = (core::result::Result<Step, Refusal>, FillStats);

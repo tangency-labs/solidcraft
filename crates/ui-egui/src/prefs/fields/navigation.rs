@@ -82,7 +82,8 @@ macro_rules! navigation_preferences {
             navigator_texture: NavigatorTexture = NavigatorTexture::default(), PAGE_NAVIGATION;
             /// Show the axes navigator's half-turn button; disabling it restores the previous layout.
             navigator_turn_around: bool = true, PAGE_NAVIGATION;
-            /// What an orbit turns around.
+            /// What an orbit turns around: a drag's, and the 3D mouse's when its Orbit is Classic (the
+            /// 3D mouse's Traced orbit picks the model in the middle of the view instead, #10452).
             orbit_around: OrbitAround = OrbitAround::default(), PAGE_NAVIGATION;
             /// While something is selected, a mouse orbit, a trackpad twist and the 3D mouse turn
             /// about the middle of the selection's box instead of the Orbit around point. Off by

@@ -13,6 +13,7 @@
 use crate::bspline::{Dir, HPoint, NurbsSurface, Side, SplineError, SplineResult, find_span, invalid, local_basis_array};
 use crate::fill_solve::Band;
 use crate::prelude::*;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 /// Most loop points a fill takes.
@@ -383,7 +384,7 @@ fn crown_net(
     let degree = base.degree();
     let knots = base.knots();
     let domain = base.domain();
-    let size = (domain[0][1] - domain[0][0]).hypot(domain[1][1] - domain[1][0]);
+    let size = (domain[0][1] - domain[0][0]).det_hypot(domain[1][1] - domain[1][0]);
     if !(size > 0.0 && size.is_finite()) {
         return invalid("the loop's extent is not finite");
     }
@@ -542,13 +543,13 @@ pub(crate) fn check_projectable(points: &[Vec3], uv: &[[f64; 2]]) -> SplineResul
     };
     for k in 0..m {
         let d = step(k);
-        let flat = d[0].hypot(d[1]);
+        let flat = d[0].det_hypot(d[1]);
         let space = p(k).dist(p(k + 1));
         if space > 0.0 && flat < MIN_STEP_SLOPE * space {
             return Err(SplineError::Unsupported("filling a loop that runs along its plane's normal".into()));
         }
         let e = step(k + 1);
-        let fe = e[0].hypot(e[1]);
+        let fe = e[0].det_hypot(e[1]);
         if flat > 0.0 && fe > 0.0 && (d[0] * e[0] + d[1] * e[1]) < FOLD_COS * flat * fe {
             return Err(SplineError::Unsupported("filling a loop that folds back on itself".into()));
         }
@@ -760,6 +761,7 @@ impl Grid {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// The closed polygon through `corners` in space, side `k` from corner `k` to `k+1`.
     fn polygon3(corners: &[Vec3]) -> impl FnMut(usize, f64) -> Option<Vec3> + '_ {
@@ -780,7 +782,7 @@ mod tests {
     }
 
     fn ring(n: usize, r: f64) -> Vec<[f64; 2]> {
-        (0..n).map(|k| k as f64 * std::f64::consts::TAU / n as f64).map(|a| [r * a.cos(), r * a.sin()]).collect()
+        (0..n).map(|k| k as f64 * std::f64::consts::TAU / n as f64).map(|a| [r * a.det_cos(), r * a.det_sin()]).collect()
     }
 
     /// The farthest the surface is from `z` over the polygon's inside (sampled on a grid).
@@ -878,7 +880,7 @@ mod tests {
             let place = |p: Vec3| {
                 // Scaled, turned by 0.9 about `axis` (Rodrigues), moved.
                 let p = p * scale;
-                let (c, s) = (0.9f64.cos(), 0.9f64.sin());
+                let (c, s) = (0.9f64.det_cos(), 0.9f64.det_sin());
                 p * c + axis.cross(p) * s + axis * (axis.dot(p) * (1.0 - c)) + shift * scale
             };
             let mut moved = |k: usize, t: f64| lifted(&arrow, &z)(k, t).map(place);
@@ -926,7 +928,7 @@ mod tests {
         let back = [[0.0, 0.0], [10.0, 0.0], [4.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
         assert!(unsupported(fill_loop(5, &mut lifted(&back, &flat), 1e-4, 0.0)));
         // A loop too wavy for one surface.
-        let wavy = |x: f64, y: f64| (x * 9.0).sin() * (y * 7.0).cos();
+        let wavy = |x: f64, y: f64| (x * 9.0).det_sin() * (y * 7.0).det_cos();
         assert!(unsupported(fill_loop(64, &mut lifted(&ring(64, 10.0), &wavy), 1e-6, 0.0)));
     }
 
@@ -966,7 +968,7 @@ mod tests {
         // The middle of the box rises by `crown` times the loop's size: the bubble is 1 there.
         let [du, dv] = plain.surface.domain();
         let (uc, vc) = ((du[0] + du[1]) / 2.0, (dv[0] + dv[1]) / 2.0);
-        let size = (du[1] - du[0]).hypot(dv[1] - dv[0]);
+        let size = (du[1] - du[0]).det_hypot(dv[1] - dv[0]);
         let mid = |f: &LoopFill| f.surface.eval(uc, vc).unwrap_or(Vec3::ZERO);
         let bump = (mid(&full) - mid(&plain)).dot(plain.normal);
         eprintln!("crown {crown}: {} points took the bump, the middle rose by {bump} of {}", full.crowned, crown * size);

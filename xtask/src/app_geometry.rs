@@ -18,7 +18,7 @@
 //!   sides both read a coordinate, a field named `x`, `y` or `z` (`a.x - b.x`, `u.y * v.z`);
 //! - a transcendental or root on coordinates, by its name: `sqrt`, `cbrt`, `sin`, `cos`, `tan`,
 //!   `sin_cos`, `asin`, `acos`, `atan`, `exp`, `ln`, `powi`, `powf`, as a method or a path call
-//!   (`f64::sqrt`, `det::sin`), when its receiver or an argument reads a coordinate or a vector op;
+//!   (`f64::sqrt`, `det::sin`), or the kernel's `DetMath` method of that name (`t.det_sin()`), when its receiver or an argument reads a coordinate or a vector op;
 //! - solves: `.solve(..)`;
 //! - mesh queries: `.raycast(..)`, `.tangent_chain(..)`, the `.triangles` field and
 //!   `closest_on_triangle(..)`.
@@ -455,9 +455,11 @@ impl<'ast> Visit<'ast> for Finder {
 
     fn visit_expr_method_call(&mut self, e: &'ast syn::ExprMethodCall) {
         let name = e.method.to_string();
+        // `a.det_sin()` (the kernel's `DetMath`) is `a.sin()` with the same bits everywhere.
+        let std_name = name.strip_prefix("det_").unwrap_or(&name);
         if let Some(what) = vector_method(&name, e.args.len()) {
             self.note(what);
-        } else if let Some(what) = ON_COORDINATES.iter().find(|n| **n == name)
+        } else if let Some(what) = ON_COORDINATES.iter().find(|n| **n == std_name)
             && (reads_coordinates(&e.receiver) || e.args.iter().any(reads_coordinates))
         {
             self.note(what);
@@ -666,6 +668,10 @@ mod tests {
             fn layout(r: R) -> f64 { r.x + 4.0 * r.w }
             fn grow(a: &mut P, b: P) { a.x += b.x; }
             fn scalar(a: f64) -> f64 { a.sqrt() * a.cos() }
+            fn det_turn(p: P, t: f64) -> f64 { t.det_cos() * p.x + p.y.det_sin() + (p.x - t).det_powi(2) }
+            fn det_scalar(a: f64) -> f64 { a.sqrt() * a.det_cos() }
+            fn det_angle(u: P) -> f64 { u.y.det_atan2(u.x) }
+            fn det_len(v: P) -> f64 { v.x.det_hypot(v.y) }
             "#,
         )
         .unwrap();
@@ -675,6 +681,12 @@ mod tests {
         assert_eq!(s["grow"], ops(&[("components", 1)]));
         assert!(!s.contains_key("layout"), "one side without a coordinate is layout, not geometry");
         assert!(!s.contains_key("scalar"));
+        assert_eq!(s["det_turn"], ops(&[("components", 2), ("powi", 1), ("sin", 1)]), "DetMath methods count as the std method they replace");
+        assert!(!s.contains_key("det_scalar"), "det_cos of a plain angle is not on coordinates");
+        assert!(
+            !s.contains_key("det_angle") && !s.contains_key("det_len"),
+            "det_atan2 and det_hypot are not graded, as `det::atan2` and `f64::hypot` were not"
+        );
     }
 
     const DIRS: [&str; 4] = ["crates/doc", "crates/kernel", "crates/kernel/services", "crates/ui-egui"];

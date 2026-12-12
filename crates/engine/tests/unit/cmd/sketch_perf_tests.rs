@@ -14,7 +14,7 @@ fn ms(t: Instant) -> f64 {
 /// A sketch of `n` constrained rectangles (4n lines, each dimensioned) plus `n` circles inside
 /// them, built straight into the document.
 fn big(n: usize) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
     let id = s.active_sketch.unwrap();
     let mut doc = (*s.doc).clone();
@@ -114,7 +114,7 @@ fn fill(doc: &mut solidcraft_doc::Document, id: u64, n: usize, x0: f64) {
 fn sketch_drag_frame_perf() {
     let cases: [(usize, usize, usize, usize); 3] = [(50, 10, 200, 2), (200, 20, 500, 2), (200, 20, 500, 50)];
     for (sketches, rects, params, first) in cases {
-        let mut s = Session::default();
+        let mut s = crate::session();
         for i in 0..params {
             s.execute("parameters.add", &json!({"name": format!("p{i}"), "expression": format!("{i} mm")})).unwrap();
         }

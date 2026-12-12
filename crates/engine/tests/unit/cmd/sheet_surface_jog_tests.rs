@@ -61,7 +61,7 @@ fn z_range(s: &mut Session) -> (f64, f64) {
 #[test]
 fn jog_keeps_the_flat_size_and_makes_two_opposite_bends() {
     let ba = FRAC_PI_2 * (2.0 + 0.4 * 2.0);
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     let v0 = volume(&mut s);
     jog(&mut s, json!({"offset": 20})).unwrap();
@@ -89,7 +89,7 @@ fn jog_step_height_is_the_offset_for_every_measure_and_angle() {
     // Outer faces (outside), inner faces (inside) or a face and the same face (faces).
     for angle in [90.0_f64, 45.0] {
         for (measure, offset, shift) in [("outside", 20.0, -2.0), ("inside", 16.0, 2.0), ("faces", 18.0, 0.0)] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             jog_plate(&mut s);
             let q = json!({"offset": offset, "measure": measure, "angle": format!("{angle} deg")});
             jog(&mut s, q).unwrap_or_else(|e| panic!("{measure} {angle}: {e}"));
@@ -101,7 +101,7 @@ fn jog_step_height_is_the_offset_for_every_measure_and_angle() {
         }
     }
     // The three measures describe the same step when their numbers differ by the thickness.
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     jog(&mut s, json!({"offset": 20, "measure": "outside"})).unwrap();
     let (_, outside) = z_range(&mut s);
@@ -115,7 +115,7 @@ fn jog_line_position_moves_the_step_by_half_the_span_and_the_span() {
     let span = 2.0 * ba + 12.0;
     // Where the two bends lie in the flat pattern: from the far end of the second to the line.
     let low_x = |position: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         jog_plate(&mut s);
         jog(&mut s, json!({"offset": 20, "position": position})).unwrap();
         let f = flat(&mut s);
@@ -137,7 +137,7 @@ fn jog_line_position_moves_the_step_by_half_the_span_and_the_span() {
 
 #[test]
 fn jog_flip_steps_down_and_one_undo_removes_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     let before = s.doc.to_json();
     jog(&mut s, json!({"offset": 20, "flip": true})).unwrap();
@@ -150,7 +150,7 @@ fn jog_flip_steps_down_and_one_undo_removes_it() {
 
 #[test]
 fn jog_refuses_what_it_cannot_make_and_leaves_the_design_as_it_was() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     let before = s.doc.to_json();
     // At 90° the wall is H - 2R - T: an outside offset of 8 is H = 6 = 2R + T, no wall at all.
@@ -181,7 +181,7 @@ fn jog_refuses_what_it_cannot_make_and_leaves_the_design_as_it_was() {
 
 #[test]
 fn jog_on_an_unfolded_sheet_asks_to_refold_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     run(&mut s, "sheet.unfold", json!({}));
     let e = jog(&mut s, json!({"offset": 20})).unwrap_err().to_string();
@@ -203,7 +203,7 @@ fn low_bend_x(s: &mut Session) -> f64 {
 #[test]
 fn jog_along_a_sketch_line_keeps_the_larger_side_and_takes_the_rules_radius() {
     let ba = FRAC_PI_2 * (2.0 + 0.4 * 2.0);
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 2, "name": "JogLine"}));
     run(&mut s, "sketch.line", json!({"points": [[50, 0], [50, 60]], "ids": ["jl"]}));
@@ -222,7 +222,7 @@ fn jog_along_a_sketch_line_keeps_the_larger_side_and_takes_the_rules_radius() {
         assert!((b["allowance"].as_f64().unwrap_or(0.0) - ba).abs() < 1e-9, "{f}");
     }
     let by_line = low_bend_x(&mut s);
-    let mut p = Session::default();
+    let mut p = crate::session();
     jog_plate(&mut p);
     jog(&mut p, json!({"offset": 20})).unwrap();
     assert!((by_line - low_bend_x(&mut p)).abs() < 1e-6, "{by_line} {}", low_bend_x(&mut p));
@@ -231,7 +231,7 @@ fn jog_along_a_sketch_line_keeps_the_larger_side_and_takes_the_rules_radius() {
 #[test]
 fn jog_on_a_flanges_wall_steps_its_top_and_keeps_the_flat() {
     let ba = FRAC_PI_2 * (2.0 + 0.4 * 2.0);
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     run(&mut s, "sheet.flange", json!({"edges": [[60, 0, 2]], "height": "30 mm", "angle": "90 deg"}));
     let (v0, f0, b0) = (volume(&mut s), flat(&mut s), bbox(&mut s));
@@ -265,13 +265,13 @@ fn jog_on_a_flanges_wall_steps_its_top_and_keeps_the_flat() {
 
 #[test]
 fn a_design_with_a_jog_saves_and_reopens_as_it_was() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     jog(&mut s, json!({"offset": 20, "position": "middle"})).unwrap();
     let (v, f, b) = (volume(&mut s), flat(&mut s), bbox(&mut s));
     let saved = s.doc.to_json();
     assert!(saved.contains("\"sheet_jog\""), "the feature saves as a jog");
-    let mut t = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
     t.refresh();
     assert!(t.model.results.iter().all(|r| r.error.is_none()), "{:?}", t.model.results);
     assert!(rel(volume(&mut t), v) < 1e-9, "{} {v}", volume(&mut t));
@@ -286,7 +286,7 @@ fn a_design_with_a_jog_saves_and_reopens_as_it_was() {
 /// the jog is refused, with the design as it was.
 #[test]
 fn a_jog_whose_moving_side_is_two_tabs_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sheet.manage_rules", json!({"name": "Jog", "active": true, "thickness": "2 mm", "k_factor": 0.4, "bend_radius": "2 mm"}));
     // A 120 x 60 plate with a 40 x 10 slot in from its x = 0 edge: two prongs there.
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
@@ -298,10 +298,10 @@ fn a_jog_whose_moving_side_is_two_tabs_is_refused() {
     assert!(e.contains("not supported yet: a jog whose first bend splits the sheet into separate tabs"), "{e}");
     assert_eq!(s.doc.to_json(), before);
     // A line that ends inside the plate jogs it all the way across, as one along its full width.
-    let mut short = Session::default();
+    let mut short = crate::session();
     jog_plate(&mut short);
     jog(&mut short, json!({"offset": 20, "points": [[50, 0, 2], [50, 30, 2]]})).unwrap();
-    let mut full = Session::default();
+    let mut full = crate::session();
     jog_plate(&mut full);
     jog(&mut full, json!({"offset": 20})).unwrap();
     assert_eq!(bbox(&mut short), bbox(&mut full));
@@ -315,7 +315,7 @@ fn a_jog_whose_moving_side_is_two_tabs_is_refused() {
 #[test]
 fn a_jog_stores_the_side_that_stays_and_takes_the_other_when_asked() {
     let line = json!([[50, 0, 2], [50, 60, 2]]);
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     run(&mut s, "sheet.jog", json!({"points": line, "offset": 20}));
     let side = match s.doc.features.last().map(|f| &f.kind) {
@@ -330,7 +330,7 @@ fn a_jog_stores_the_side_that_stays_and_takes_the_other_when_asked() {
     let (lo, hi) = x(&mut s);
     assert!((hi - 120.0).abs() < 1e-6 && lo > 1.0, "{lo} {hi}");
     let other = if side == solidcraft_doc::FoldSide::Left { "right" } else { "left" };
-    let mut o = Session::default();
+    let mut o = crate::session();
     jog_plate(&mut o);
     run(&mut o, "sheet.jog", json!({"points": line, "offset": 20, "stays": other}));
     let (lo, hi) = x(&mut o);
@@ -343,10 +343,10 @@ fn a_jog_stores_the_side_that_stays_and_takes_the_other_when_asked() {
 #[test]
 fn a_jog_given_a_side_ignores_its_fixed_point() {
     let line = json!([[50, 0, 2], [50, 60, 2]]);
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     run(&mut s, "sheet.jog", json!({"points": line, "offset": 20, "stays": "left", "fixed": [500, 500, 500]}));
-    let mut o = Session::default();
+    let mut o = crate::session();
     jog_plate(&mut o);
     run(&mut o, "sheet.jog", json!({"points": line, "offset": 20, "stays": "left"}));
     let kind = |s: &Session| s.doc.features.last().map(|f| f.kind.clone());
@@ -360,7 +360,7 @@ fn a_jog_given_a_side_ignores_its_fixed_point() {
 /// jog is made: the jog keeps that side, not the point.
 #[test]
 fn a_jog_refuses_a_fixed_point_off_the_sheet_and_keeps_only_its_side() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     jog_plate(&mut s);
     let before = s.doc.features.len();
     let e = jog(&mut s, json!({"offset": 20, "fixed": [100, 30, 50]})).unwrap_err().to_string();

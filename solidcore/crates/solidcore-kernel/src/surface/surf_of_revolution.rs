@@ -11,6 +11,7 @@ pub mod p1;
 pub mod p2;
 pub mod p3;
 
+pub(crate) use p1::iso_circles_both_ways;
 pub use p1::{
     test_for_iso_circles, DirectrixAtGeneratorParam, IsoCircles, RevolutionIsoCurve,
     SurfOfRevolution,

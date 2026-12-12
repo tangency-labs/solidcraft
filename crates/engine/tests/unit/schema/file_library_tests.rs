@@ -51,7 +51,7 @@ fn a_misspelt_key_is_named_with_the_key_it_meant() {
     );
     assert_eq!(call("file.trash", json!({"path": "Part.sc", "trase": true})), "invalid parameters for `file.trash`: unknown key `trase`");
     // With the check off the extra key is simply not one the handler reads.
-    let mut s = Session::default();
+    let mut s = crate::session();
     let e = s.execute("file.copy", &json!({"path": "Part.txt", "destination": "Copy.sc", "destinaton": 1})).unwrap_err().to_string();
     assert!(e.contains("Keep a supported design extension"), "{e}");
 }

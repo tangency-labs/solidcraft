@@ -87,6 +87,24 @@ impl SolveApp {
         true
     }
 
+    /// Construction plane, axis or point `id` double-clicked in the view: its editor opens, as a
+    /// double-click on its History row does. One of a component other than the active one, or
+    /// another kind of feature, leaves everything as it was. Whether an editor was started.
+    pub(crate) fn edit_construction(&mut self, id: u64) -> bool {
+        use solidcraft_engine::doc::FeatureKind;
+        if self.pending_feature_edit.is_some() {
+            return false;
+        }
+        let Some(f) = self.session.doc.feature(id) else { return false };
+        if f.component != self.session.active_component
+            || !matches!(f.kind, FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. })
+        {
+            return false;
+        }
+        self.edit_feature(id);
+        true
+    }
+
     pub(crate) fn prepare_feature_edit(&mut self, feature: u64, index: usize, marker: Option<usize>) {
         let source = self.session.scratch();
         let mut original = source.scratch();

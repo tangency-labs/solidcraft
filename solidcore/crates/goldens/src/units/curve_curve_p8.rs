@@ -750,15 +750,15 @@ fn shim_id(x: Option<Obj>) -> f64 {
 }
 
 fn rust(op: &OpIn) -> Result<Output, HarnessError> {
-    rust_with_fixes(op, &solidcore::kernel::UpstreamFixes::default())
+    rust_with_fixes(op, solidcore::kernel::UpstreamFixes::default())
 }
 
 fn rust_with_fixes(
     op: &OpIn,
-    fixes: &solidcore::kernel::UpstreamFixes,
+    fixes: solidcore::kernel::UpstreamFixes,
 ) -> Result<Output, HarnessError> {
     let k = Kernel {
-        fixes: *fixes,
+        fixes,
         ..Kernel::default()
     };
     let mut o: Vec<f64> = Vec::new();

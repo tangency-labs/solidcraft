@@ -8,6 +8,7 @@
 //! applies it to the values it had when the drag started: [`ring_order`] says how a turn goes on
 //! top of the angles.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
@@ -160,7 +161,7 @@ pub fn handle_point(name: &str, by: Vec3, turn: f64) -> Option<Vec3> {
             let i = axis(&r[1..])?;
             let (e1, e2) = Triad { center: c, translate: true, rotate: true, frame, axes: [true; 3], rings: [true; 3] }.basis(i);
             let th = turn.to_radians();
-            return Some(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l) + by);
+            return Some(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l) + by);
         }
         a => c + frame[axis(a)?] * (0.75 * l),
     };
@@ -178,7 +179,7 @@ pub(crate) fn ring_grip(proj: &Proj, t: &Triad, ring: usize) -> Option<f64> {
     let (e1, e2) = t.basis(ring);
     (0..72).map(|k| f64::from(k) * 5.0).find(|a| {
         let th = a.to_radians();
-        proj.to_screen(t.center + (e1 * th.cos() + e2 * th.sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
+        proj.to_screen(t.center + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)).is_some_and(|p| hit(&sh, p) == Some(Handle::Ring(ring)))
     })
 }
 
@@ -274,7 +275,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             let (e1, e2) = t.basis(i);
             let pts: Vec<Pos2> = (0..=64)
                 .map(|k| k as f64 / 64.0 * std::f64::consts::TAU)
-                .filter_map(|th| proj.to_screen(c + (e1 * th.cos() + e2 * th.sin()) * (RING * l)))
+                .filter_map(|th| proj.to_screen(c + (e1 * th.det_cos() + e2 * th.det_sin()) * (RING * l)))
                 .collect();
             if pts.len() > 2 {
                 s.rings.push((i, pts));
@@ -327,14 +328,14 @@ fn snap(v: f64, step: f64, free: bool) -> f64 {
 /// Screen-aligned axes in the plane normal to the gizmo's view ray.
 pub(crate) fn view_plane_basis(proj: &Proj, at: Pos2) -> Option<[Vec3; 2]> {
     let (right, _, _) = proj.cam.basis();
-    solidcraft_kernel::services::form_transform::view_plane_basis(proj.ray(at).1, right)
+    solidcraft_kernel::form_maths::view_plane_basis(proj.ray(at).1, right)
 }
 
 fn snap_plane(delta: Vec3, basis: [Vec3; 2], step: f64, free: bool) -> Vec3 {
     if free || step <= 0.0 {
         return delta;
     }
-    solidcraft_kernel::services::form_transform::SnapFrame::plane(basis).and_then(|frame| frame.quantise(delta, step)).unwrap_or(delta)
+    solidcraft_kernel::form_maths::SnapFrame::plane(basis).and_then(|frame| frame.quantise(delta, step)).unwrap_or(delta)
 }
 
 /// Discard a suspended pointer gesture without reporting a final model change.
@@ -520,7 +521,7 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
                 Handle::Ring(i) => {
                     let q = on_plane(proj, from, c, t.frame[i])? - c;
                     let (e1, e2) = t.basis(i);
-                    s.last = solidcraft_kernel::services::forms_view_queries::ring_angle(q, e1, e2);
+                    s.last = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 }
                 _ => s.grab = on_plane(proj, from, c, plane_normal(h))?,
             }
@@ -548,9 +549,7 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
     let change = match st.handle {
         Handle::Axis(i) => {
             let v = match st.head_on {
-                Some((from, dir, scale)) => {
-                    f64::from(solidcraft_kernel::services::forms_view_queries::pixel_component((p - from).into(), dir.into())) * scale
-                }
+                Some((from, dir, scale)) => f64::from(solidcraft_kernel::form_maths::pixel_component((p - from).into(), dir.into())) * scale,
                 None => along(proj, p, st.center, t.frame[i]).map(|v| v - st.t0).unwrap_or(0.0),
             };
             Change::Translate(t.frame[i] * snap(v, step, free))
@@ -558,7 +557,7 @@ fn show_with(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::
         Handle::Ring(i) => {
             if let Some(q) = on_plane(proj, p, st.center, t.frame[i]).map(|q| q - st.center) {
                 let (e1, e2) = t.basis(i);
-                let th = solidcraft_kernel::services::forms_view_queries::ring_angle(q, e1, e2);
+                let th = solidcraft_kernel::form_maths::ring_angle(q, e1, e2);
                 let mut d = th - st.last;
                 while d > std::f64::consts::PI {
                     d -= std::f64::consts::TAU;
@@ -608,7 +607,7 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, hot: bool) {
 
 /// A 3×3 rotation (rows) about a unit axis.
 pub fn rotation(axis: Vec3, angle: f64) -> [[f64; 3]; 3] {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = 1.0 - c;
     let (x, y, z) = (axis.x, axis.y, axis.z);
     [
@@ -671,7 +670,7 @@ pub fn ring_order(angles: [f64; 3], order: [usize; 3], ring: usize) -> Option<[u
 /// The axis and angle of a rotation (angle 0 for none).
 pub fn axis_angle(m: &[[f64; 3]; 3]) -> (Vec3, f64) {
     let tr = m[0][0] + m[1][1] + m[2][2];
-    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+    let angle = ((tr - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos();
     if angle < 1e-12 {
         return (Vec3::Z, 0.0);
     }

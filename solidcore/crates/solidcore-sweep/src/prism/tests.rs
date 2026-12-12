@@ -16,6 +16,7 @@ use super::extrude::{
     extrude_region, level_on_plane, plane_gap, plane_rise, symmetric_offset_intervals,
     symmetric_offset_probe_points,
 };
+use super::extrude::{half_planes_about, HOLDS_AXIS};
 use super::extrude::{plane_raised, slab_sides};
 use super::measure::{equivalent, section};
 use super::placement::LoopPlacement;
@@ -450,11 +451,24 @@ fn hostile_profiles_are_refused_by_kind() {
         },
         holes: vec![],
     };
-    assert_eq!(
-        check_regions([&open].into_iter(), 1e-7, ZONE),
-        Err(ProfileRefusal::Budget)
-    );
+    let Err(ProfileRefusal::OpenLoop(gap)) = check_regions([&open].into_iter(), 1e-7, ZONE) else {
+        panic!("the profile is open at the closing join");
+    };
+    assert_eq!(gap.number(), 1);
+    assert_eq!(gap.after_segment(), 3);
     assert_eq!(check_regions([&plate].into_iter(), 1e-7, ZONE), Ok(()));
+}
+
+#[test]
+fn profile_checks_refuse_an_invalid_closure_tolerance() {
+    let plate = rectangle(p(0.0, 0.0), p(10.0, 10.0));
+    for tol in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, f64::MAX] {
+        assert_eq!(
+            check_regions([&plate].into_iter(), tol, ZONE),
+            Err(ProfileRefusal::ClosureTolerance),
+        );
+    }
+    assert_eq!(check_regions([&plate].into_iter(), 0.0, ZONE), Ok(()));
 }
 
 fn run<'a>(k: &Kernel, c: &'a Curve, interval: Extent1d, forward: bool) -> Run<'a> {
@@ -5179,6 +5193,48 @@ fn a_plane_meets_the_line_along_the_extrusion_at_its_closed_form_level() {
     let square = [rectangle(p(0.0, 0.0), p(1.0, 1.0))];
     assert!(plane_rise(&xy(), &wall, &square).is_err());
     assert!(plane_gap(&xy(), &xy(), &wall, &square).is_err());
+}
+
+#[test]
+fn a_plane_holding_a_turns_axis_gives_a_point_on_each_half() {
+    use crate::geom::vector3d::Vec3;
+    // The plane x = y through the z axis: its halves lie along (1, 1, 0) and (-1, -1, 0), one
+    // unit off the axis, whatever length the axis is given with. The normal is
+    // x × y = (r, -r, 0), and m̂ × â = (r, -r, 0) × (0, 0, 1) = (-r, -r, 0) comes first.
+    let diagonal = Frame {
+        origin: [0.0, 0.0, 5.0],
+        x_axis: [FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0],
+        y_axis: [0.0, 0.0, 1.0],
+    };
+    let at = Vec3::new(0.0, 0.0, 2.0);
+    let [a, b] = half_planes_about(at, Vec3::new(0.0, 0.0, 3.0), &diagonal).unwrap();
+    let r = FRAC_1_SQRT_2;
+    for (got, want) in [(a, Vec3::new(-r, -r, 2.0)), (b, Vec3::new(r, r, 2.0))] {
+        assert!((got - want).length() <= 4.0 * f64::EPSILON, "{got:?}");
+    }
+    // An axis about 1e-8 off the plane, at a slant or beside it, as a solve can leave it, is held;
+    // one about 1e-5 off is not. Off the plane x = y is along its normal (1, -1, 0) / √2: a step
+    // (off, -off, 0) is √2 · off from it.
+    for off in [1e-8, 1e-5] {
+        let held = off < HOLDS_AXIS;
+        let slant = Vec3::new(off, -off, 1.0);
+        assert_eq!(
+            half_planes_about(at, slant, &diagonal).is_ok(),
+            held,
+            "{off}"
+        );
+        let beside = Vec3::new(off, -off, 2.0);
+        assert_eq!(
+            half_planes_about(beside, Vec3::new(0.0, 0.0, 1.0), &diagonal).is_ok(),
+            held,
+            "{off}"
+        );
+    }
+    // Nor an axis or a plane with no direction.
+    assert!(half_planes_about(at, Vec3::new(0.0, 0.0, 0.0), &diagonal).is_err());
+    assert!(half_planes_about(at, Vec3::new(f64::NAN, 0.0, 1.0), &diagonal).is_err());
+    // The xy plane square to the z axis does not hold it.
+    assert!(half_planes_about(at, Vec3::new(0.0, 0.0, 1.0), &xy()).is_err());
 }
 
 #[test]

@@ -12,7 +12,6 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
-use solidcraft_engine::Session;
 use solidcraft_mcp::{Headless, Server};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -114,7 +113,7 @@ impl Scratch {
 
     /// The PNG the MCP `screenshot` tool writes for the same design.
     fn mcp(&self, script: &Path, out: &str, arguments: Value) -> Vec<u8> {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.run_script(&serde_json::from_slice(&std::fs::read(script).unwrap()).unwrap()).unwrap();
         let mut server = Server::new(Box::new(Headless::new(session)));
         let mut arguments = arguments;
@@ -172,7 +171,7 @@ fn a_saved_view_is_its_camera_and_a_standard_view_is_unchanged() {
     assert_same(&saved, &dir.mcp(&script, "mcp-saved.png", json!({"view": "Detail"})), "the MCP saved view");
     // A standard view frames the model from its direction, as before: the home camera turned.
     let top = dir.snapshot(&script, "top.png", &["--view", "top"]);
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
     cam.set_view(solidcraft_viewport::StandardView::Top);
@@ -285,7 +284,7 @@ fn a_snapshot_shows_the_part_where_the_camera_puts_it() {
         }
         assert!(lo[0] <= hi[0], "{cam}: the part is not in the picture");
         // Where the camera puts the corners.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("view.apply", &json!({"camera": cam})).unwrap();
         let c = s.camera.unwrap();
         let vp = c.view_proj(f64::from(SIZE.0) / f64::from(SIZE.1), 1000.0);
@@ -336,7 +335,7 @@ fn a_forced_cpu_snapshot_is_the_cpu_rasterizers_and_says_so() {
     assert_eq!(reply["renderer"], "cpu", "{reply}");
     assert!(reply["warning"].as_str().is_some_and(|w| w.contains("not drawn")), "{reply}");
     assert!(stderr.contains("CPU rasterizer"), "{stderr}");
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
     cam.set_view(solidcraft_viewport::StandardView::Top);
@@ -388,7 +387,7 @@ fn a_transparent_snapshot_clears_the_background_and_keeps_the_model_opaque() {
         assert!(model[3] >= 255 - slack, "{policy}: the model is opaque: {model:?}");
         assert!(model.iter().zip(&plain).all(|(a, b)| a.abs_diff(*b) <= 2), "{policy}: {model:?} against {plain:?}");
     }
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
     s.execute("view.apply", &json!({"camera": side_camera()})).unwrap();
     let cam = s.camera.unwrap();

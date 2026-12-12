@@ -682,10 +682,10 @@ pub(super) fn demote(app: &mut SolveApp, d: &mut ParamsDialog, r: &Row, all: &[R
         return Err(tr!("parameters.redesign.user_demote").to_owned());
     }
     let new = free_dimension(all).ok_or_else(|| tr!("parameters.redesign.invalid_name").to_owned())?;
-    run_as_one(
-        app,
-        &[("parameters.favorite", json!({"name":r.name,"favorite":false})), ("parameters.rename", json!({"name":r.name,"new_name":new}))],
-    )?;
+    app.run_as_one(&[
+        ("parameters.favorite", json!({"name":r.name,"favorite":false})),
+        ("parameters.rename", json!({"name":r.name,"new_name":new})),
+    ])?;
     renamed(app, d, &r.name, &new);
     d.redesign.toast = None;
     d.redesign.view = View::Dimensions;
@@ -793,7 +793,7 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     for (index, favorite) in [(0, true), (1, false)] {
         if bar.actions.get(index).is_some_and(|r| r.clicked()) {
             let steps: Vec<_> = selected.iter().map(|r| ("parameters.favorite", json!({"name":r.name,"favorite":favorite}))).collect();
-            d.error = run_as_one(app, &steps).err();
+            d.error = app.run_as_one(&steps).err();
         }
     }
     if bar.actions.get(2).is_some_and(|r| r.clicked()) {
@@ -802,7 +802,7 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     }
     if bar.actions.get(3).is_some_and(|r| r.clicked()) {
         let steps: Vec<_> = selected.iter().rev().map(|r| ("parameters.delete", json!({"name":r.name}))).collect();
-        d.error = run_as_one(app, &steps).err();
+        d.error = app.run_as_one(&steps).err();
     }
     if bar.clear.clicked() {
         d.redesign.selected.clear();
@@ -826,7 +826,7 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
         d.error = validation.err();
         if d.error.is_none() {
             let steps: Vec<_> = targets.iter().map(|(old, new)| ("parameters.rename", json!({"name":old,"new_name":new}))).collect();
-            d.error = run_as_one(app, &steps).err();
+            d.error = app.run_as_one(&steps).err();
             if d.error.is_none() {
                 for (old, new) in targets {
                     renamed(app, d, &old, &new);

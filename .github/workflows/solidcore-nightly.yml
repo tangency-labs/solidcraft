@@ -1,6 +1,9 @@
 # SolidCore's slow checks, too expensive for every pull request: SolidCore's own nightly
 # (solidcore/.github/workflows/nightly.yml), run from solidcore/, since GitHub does not run a
-# subfolder's workflows.
+# subfolder's workflows, and the goldens' workloads, which pull requests and the merge queue no
+# longer run: every unit's cases with the truth and soundness checks, compared with the night
+# before's run (`results`, solidcore/crates/goldens/README.md), and the goldens crate's own tests
+# (`goldens-tests`). Schedule and Run workflow only.
 name: SolidCore nightly
 
 on:
@@ -20,6 +23,178 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  # Every unit's cases on this commit against the last run's results (this workflow's
+  # `solidcore-results` artifact on the same branch): nothing is committed. A case that breaks,
+  # a result body that turns unsound, a new refusal or a move no PR declared fails the job; any
+  # move at all opens the issue "SolidCore nightly: results moved", or comments on it when it is
+  # open, with the rows and the pull requests merged since the last run that touched solidcore/.
+  # Moves those PRs declared (`Results change: yes`) are expected and listed as such.
+  results:
+    name: SolidCore results against the last night
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      # the last run's artifact, the merged PRs' bodies, the issue
+      actions: read
+      pull-requests: read
+      issues: write
+    defaults:
+      run:
+        working-directory: solidcore
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOLIDCORE_REQUIRE_UPSTREAM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (solidcore/rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Upstream sources (TestFiles)
+        run: |
+          while IFS='=' read -r k v; do
+            case "$k" in
+              UPSTREAM_REPO|UPSTREAM_VERSION|UPSTREAM_COMMIT) export "$k=$v" ;;
+            esac
+          done < scripts/upstream-pin.env
+          git init upstream
+          git -C upstream remote add origin "$UPSTREAM_REPO"
+          git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT" \
+            || git -C upstream fetch origin
+          git -C upstream checkout --detach "$UPSTREAM_COMMIT"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: "solidcore -> bin"
+          key: solidcore-nightly-results
+      - name: Build the goldens binary (goldens profile)
+        run: cargo build --profile goldens -p goldens
+      - name: Fetch the last run's results
+        id: base
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions/workflows/solidcore-nightly.yml/runs"
+          runs=$(gh api "$api?branch=$GITHUB_REF_NAME&status=completed&per_page=20" \
+                   --jq ".workflow_runs[] | select(.id != $GITHUB_RUN_ID) | .id")
+          for id in $runs; do
+            if gh run download "$id" -R "$GITHUB_REPOSITORY" -n solidcore-results -D base 2>/dev/null; then
+              echo "::notice::Comparing with run $id (commit $(jq -r .commit base/meta.json))."
+              echo "found=1" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            rm -rf base
+          done
+          echo "::notice::No earlier run has results on $GITHUB_REF_NAME: this run records them only."
+      - name: Every unit's cases, with soundness
+        id: run
+        env:
+          FOUND: ${{ steps.base.outputs.found }}
+        run: |
+          # A bless into a copy of the last results rewrites only the cases that moved past the
+          # tolerance, so every other line stays the old one byte for byte; into an empty
+          # directory it records every case. A unit with a broken case is refused (its old lines
+          # stay) and fails the run.
+          if [ "$FOUND" = 1 ]; then cp -r base head; else mkdir head; fi
+          rm -f head/meta.json
+          cp crates/goldens/expected/known_failing.json head/
+          python3 -I scripts/ci/results_diff.py --prune-known head
+          start=$(date +%s)
+          set +e
+          bin/goldens/goldens --all --bless --soundness --goldens-dir head --jobs 0 --no-report 2>&1 | tee "$RUNNER_TEMP/goldens.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          jq -n --arg c "$GITHUB_SHA" --arg d "$(git show -s --format=%cI HEAD)" --argjson s "$(( $(date +%s) - start ))" \
+            '{commit: $c, date: $d, seconds: $s}' > head/meta.json
+          echo "rc=$rc" >> "$GITHUB_OUTPUT"
+      - name: Upload tonight's results
+        if: ${{ !cancelled() && steps.run.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: solidcore-results
+          path: solidcore/head/
+          retention-days: 30
+      - name: Compare, and open or update the issue
+        if: ${{ !cancelled() && steps.run.outcome == 'success' }}
+        env:
+          FOUND: ${{ steps.base.outputs.found }}
+          RC: ${{ steps.run.outputs.rc }}
+        run: |
+          title="SolidCore nightly: results moved"
+          [ "$GITHUB_REF_NAME" = main ] || title="$title ($GITHUB_REF_NAME)"
+          : > "$RUNNER_TEMP/issue.md"
+          failed=0
+          if [ "$FOUND" = 1 ]; then
+            # The pull requests merged since the last run's commit that touched solidcore/.
+            base=$(jq -r .commit base/meta.json)
+            since=$(date -u -d "$(jq -r .date base/meta.json) - 1 day" +%Y-%m-%dT%H:%M:%SZ)
+            git fetch -q --no-tags --shallow-since="$since" origin "+$GITHUB_SHA:refs/nightly/head" || true
+            git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --no-tags origin "$base" || true
+            : > "$RUNNER_TEMP/prs.txt"
+            git log --first-parent --format=%s "$base..$GITHUB_SHA" -- . \
+              | sed -nE 's/^Merge (pull request )?#([0-9]+).*/\2/p; t; s/.*\(#([0-9]+)\)$/\1/p' \
+              | sort -un > "$RUNNER_TEMP/prs.txt" || true
+            while read -r n; do
+              gh api "repos/$GITHUB_REPOSITORY/pulls/$n" --jq '{number, title, url: .html_url, body: (.body // "")}'
+            done < "$RUNNER_TEMP/prs.txt" | jq -s . > "$RUNNER_TEMP/prs.json"
+            python3 -I scripts/ci/results_diff.py base head --prs "$RUNNER_TEMP/prs.json" \
+              --issue "$RUNNER_TEMP/issue.md" --summary "$GITHUB_STEP_SUMMARY" || failed=1
+          fi
+          if [ "$RC" != 0 ]; then
+            failed=1
+            { echo "### Cases that broke (the goldens binary exited $RC)"; echo; echo '```'
+              { grep -E 'FAIL|BROKE|panic|error' "$RUNNER_TEMP/goldens.log" || true; } | tail -n 60; echo '```'; echo
+              cat "$RUNNER_TEMP/issue.md"; } > "$RUNNER_TEMP/issue2.md"
+            mv "$RUNNER_TEMP/issue2.md" "$RUNNER_TEMP/issue.md"
+          fi
+          if [ -s "$RUNNER_TEMP/issue.md" ]; then
+            run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            { echo "Nightly run $run_url on $GITHUB_SHA."; echo; cat "$RUNNER_TEMP/issue.md"; } > "$RUNNER_TEMP/post.md"
+            n=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number,title \
+                  --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+            if [ -n "$n" ]; then
+              gh issue comment "$n" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/post.md"
+            else
+              gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$RUNNER_TEMP/post.md"
+            fi
+          fi
+          exit "$failed"
+
+  # The goldens crate's own tests (certificates and row checks that run units), which the pull
+  # request and merge queue test runs exclude.
+  goldens-tests:
+    name: SolidCore goldens crate tests
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: solidcore
+    env:
+      SOLIDCORE_REQUIRE_UPSTREAM: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (solidcore/rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Upstream sources (TestFiles)
+        run: |
+          while IFS='=' read -r k v; do
+            case "$k" in
+              UPSTREAM_REPO|UPSTREAM_VERSION|UPSTREAM_COMMIT) export "$k=$v" ;;
+            esac
+          done < scripts/upstream-pin.env
+          git init upstream
+          git -C upstream remote add origin "$UPSTREAM_REPO"
+          git -C upstream fetch --depth 1 origin "$UPSTREAM_COMMIT" \
+            || git -C upstream fetch origin
+          git -C upstream checkout --detach "$UPSTREAM_COMMIT"
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: "solidcore -> bin"
+          key: solidcore-nightly-goldens-tests
+      - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
+        with:
+          tool: cargo-nextest@0.9.150
+      - name: The goldens crate's tests (goldens profile)
+        run: cargo nextest run -p goldens --cargo-profile goldens --no-fail-fast
+      - name: The goldens crate's doctests
+        run: cargo test -p goldens --profile goldens --doc
+
   slow:
     name: SolidCore slow checks
     runs-on: blacksmith-8vcpu-ubuntu-2404
@@ -78,3 +253,50 @@ jobs:
           cargo test --profile goldens -p goldens --lib -- --ignored --exact
           solidcraft::tests::every_case_reaches_a_verdict_without_a_harness_error
           solidcraft::tests::deferrals_name_a_registered_unit
+
+  # A red night is easy to miss: the slow checks and the goldens crate's tests fail silently,
+  # and the results job only reports moved rows. After a scheduled run, one open issue labelled
+  # `nightly-red` names the jobs that failed (a comment on each later red night), and the first
+  # green night closes it. Runs no tests itself.
+  alert:
+    name: SolidCore nightly alert
+    needs: [results, goldens-tests, slow]
+    if: always() && github.event_name == 'schedule'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the nightly-red issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULTS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+        run: |
+          title="SolidCore nightly is failing"
+          label="nightly-red"
+          failed=$(jq -r 'to_entries[] | select(.value.result == "failure") | .key' <<<"$RESULTS")
+          unfinished=$(jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "failure") | "\(.key) (\(.value.result))"' <<<"$RESULTS")
+          issue=$(gh issue list --state open --label "$label" --limit 100 --json number,title \
+            --jq "[.[] | select(.title == \"$title\")] | first | .number // empty")
+          if [ -n "$failed" ]; then
+            body="The SolidCore nightly on ${SHA:0:9} failed: $RUN_URL
+
+          Failed jobs: $(paste -sd , - <<<"$failed" | sed 's/,/, /g')."
+            if [ -n "$issue" ]; then
+              gh issue comment "$issue" --body "$body"
+            else
+              gh issue create --title "$title" --label "$label" --label ci --body "$body
+
+          This issue is opened and updated by the SolidCore nightly (the alert job in .github/workflows/solidcore-nightly.yml) and closed by the first scheduled run that passes."
+            fi
+          elif [ -z "$unfinished" ]; then
+            if [ -n "$issue" ]; then
+              gh issue close "$issue" --comment "The SolidCore nightly on ${SHA:0:9} passed: $RUN_URL"
+            fi
+            echo "The nightly passed."
+          else
+            echo "Nothing failed, but not every job finished: $unfinished. The issue is left as it is."
+          fi

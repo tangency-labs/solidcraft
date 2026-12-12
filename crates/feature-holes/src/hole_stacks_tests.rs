@@ -1,8 +1,9 @@
 //! Tests for [`super`]: bores read from a record's faces, and the stacks among bodies' bores.
 //! Every expected value is derived by hand from the fixture's geometry.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Shell, Surface};
 
 use super::{Bore, Options, Slot, bores, stacks};
 
@@ -272,7 +273,7 @@ fn a_bitten_wall_is_not_a_bore() {
 fn partial_wall(from: f64, to: f64, swap: bool) -> Brep {
     let (a, b) = if swap { (to, from) } else { (from, to) };
     let side = |angle: f64| {
-        let p = [3.0 * angle.cos(), 3.0 * angle.sin()];
+        let p = [3.0 * angle.det_cos(), 3.0 * angle.det_sin()];
         line_edge([p[0], p[1], 0.0], [p[0], p[1], 2.0])
     };
     let face = Face {
@@ -337,7 +338,7 @@ fn a_slot_names_both_ends() {
 fn split_side_wall(from: f64, to: f64, swap: bool) -> Brep {
     let mut brep = partial_wall(from, to, swap);
     let (a, _) = if swap { (to, from) } else { (from, to) };
-    let p = [3.0 * a.cos(), 3.0 * a.sin()];
+    let p = [3.0 * a.det_cos(), 3.0 * a.det_sin()];
     if let Some(other) = brep.edges.get(1).cloned() {
         brep.edges.push(other);
     }
@@ -674,6 +675,40 @@ fn a_bore_far_along_the_axis_holds_no_slot() {
 }
 
 #[test]
+fn a_slot_under_a_slot_under_a_round_hole_stacks_in_either_body_order() {
+    // Three touching 2 mm plates on one bolt line: a round hole in the top plate (z 4…6) and a
+    // slot in each plate under it (z 2…4 and z 0…2). The bottom slot touches no round hole,
+    // only the slot between, so it is on the bolt whichever slotted plate the call lists
+    // first: three layers and a 6 mm grip.
+    let sl = |z0: f64| Bore {
+        point: Vec3::new(0.0, 0.0, z0),
+        axis: Vec3::new(0.0, 0.0, 1.0),
+        d: 6.0,
+        t: [0.0, 2.0],
+        slot: Some(Slot { length: 12.0, along: Vec3::new(1.0, 0.0, 0.0) }),
+        faces: Vec::new(),
+        rims: Vec::new(),
+    };
+    let round = hole([0.0, 0.0, 4.0], [0.0, 2.0], 6.0);
+    for (first, second) in [(sl(2.0), sl(0.0)), (sl(0.0), sl(2.0))] {
+        let s = stacks(&[std::slice::from_ref(&round), &[first], &[second]], &opts()).unwrap();
+        assert_eq!(s.stacks.len(), 1, "{s:?}");
+        assert_eq!(s.stacks[0].layers.len(), 3, "{s:?}");
+        assert!((s.stacks[0].grip - 6.0).abs() < 1e-9, "{s:?}");
+        assert!(s.lone.is_empty(), "{s:?}");
+    }
+    // 2,000 slotted plates under the round hole, the farthest listed first: each slot reaches
+    // the hole only through all the slots above it.
+    let plates: Vec<Vec<Bore>> =
+        std::iter::once(vec![hole([0.0, 0.0, 4000.0], [0.0, 2.0], 6.0)]).chain((0..2000).map(|k| vec![sl(2.0 * f64::from(k))])).collect();
+    let bodies: Vec<&[Bore]> = plates.iter().map(Vec::as_slice).collect();
+    let s = stacks(&bodies, &opts()).unwrap();
+    assert_eq!((s.stacks.len(), s.lone.len()), (1, 0));
+    assert_eq!(s.stacks[0].layers.len(), 2001);
+    assert!((s.stacks[0].grip - 4002.0).abs() < 1e-9, "{}", s.stacks[0].grip);
+}
+
+#[test]
 fn too_many_nearly_coaxial_holes_refuse() {
     let far: Vec<Bore> = (0..2000).map(|i| hole([0.0, 0.0, f64::from(i)], [0.0, 0.1], 5.0)).collect();
     let near: Vec<Bore> = (0..2000).map(|i| hole([0.1, 0.0, f64::from(i)], [0.0, 0.1], 5.0)).collect();
@@ -684,12 +719,13 @@ fn too_many_nearly_coaxial_holes_refuse() {
 /// (`reference`), on seeded random inputs and on the inputs the indexes must not trust, and the
 /// counts of the comparisons the indexes save.
 mod parity {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_math::prelude::*;
 
     use super::super::{
-        COAXIAL, MAX_CROSSES, NEAR, Wall, pair_walls, probe,
-        reference::{pair_walls_ref, stacks_ref},
+        COAXIAL, MAX_CROSSES, NEAR, Wall, join_reached_slots, pair_walls, probe,
+        reference::{join_reached_slots_ref, pair_walls_ref, stacks_ref},
     };
     use super::{Bore, Options, Slot, stacks};
 
@@ -770,14 +806,14 @@ mod parity {
             let t = [0.0, len];
             let p = site(rng);
             let theta = rng.unit() * std::f64::consts::TAU;
-            let dir = e1 * theta.cos() + e2 * theta.sin();
+            let dir = e1 * theta.det_cos() + e2 * theta.det_sin();
             let (disp, oa) = if slot { (rng.pick(&[3.0, 10.0, 25.0, 25.0]), dir) } else { (rng.pick(&perp), dir) };
             let shift = rng.pick(&shifts);
             let flip = rng.below(4) == 0;
             let bt = if flip { [shift - t[1] - rng.pick(&extent_gap), shift - t[0]] } else { [t[0] - shift, t[1] - shift + rng.pick(&extent_gap)] };
             let baxis = if flip { Vec3::new(-axis.x, -axis.y, -axis.z) } else { axis };
             let angle = rng.pick(&turn);
-            let ob = (oa * -1.0) * angle.cos() + axis.cross(oa) * angle.sin();
+            let ob = (oa * -1.0) * angle.det_cos() + axis.cross(oa) * angle.det_sin();
             out.push(wall(p, axis, r, t, Some(oa), false, std::f64::consts::PI));
             out.push(wall(p + axis * shift + dir * disp, baxis, r + rng.pick(&radius_gap), bt, Some(ob), false, std::f64::consts::PI));
         };
@@ -974,6 +1010,44 @@ mod parity {
             let mut rng = Rng(7);
             same_stacks(&bodies(&mut rng, 3, 40, 40, 0.1, false), &Options { touching: 0.05, axis_tolerance: tol });
         }
+    }
+
+    #[test]
+    fn slots_join_a_line_by_one_sort_as_they_do_pass_by_pass() {
+        // Stretches scattered along a line, short against the gaps or long, so that some
+        // slots chain to a member's stretch through other slots and some reach none; a few
+        // that are not numbers or have no end.
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut chained = 0;
+        for case in 0..2000usize {
+            let (span, long) = (rng.pick(&[5.0, 40.0, 400.0]), rng.pick(&[0.5, 3.0, 30.0]));
+            let touching = rng.pick(&[0.0, 0.05, 1.0]);
+            let stretch = |rng: &mut Rng| {
+                let t0 = (rng.unit() * span * 4.0).round() / 4.0;
+                match rng.below(60) {
+                    0 => (f64::NAN, t0),
+                    1 => (t0, f64::INFINITY),
+                    2 => (f64::NEG_INFINITY, t0),
+                    _ => (t0, t0 + (rng.unit() * long * 4.0).round() / 4.0),
+                }
+            };
+            let stretches: Vec<(f64, f64)> = (0..rng.below(4)).map(|_| stretch(&mut rng)).collect();
+            let taken: Vec<(usize, (f64, f64))> = (0..rng.below(40)).map(|k| (stretches.len() + k, stretch(&mut rng))).collect();
+            let run = |ours: bool| {
+                let mut members: Vec<usize> = (0..stretches.len()).collect();
+                let mut threaded = vec![false; stretches.len() + taken.len()];
+                if ours {
+                    join_reached_slots(&mut members, &mut threaded, &taken, |m| stretches.get(m).copied(), touching);
+                } else {
+                    join_reached_slots_ref(&mut members, &mut threaded, &taken, |m| stretches.get(m).copied(), touching);
+                }
+                (members, threaded)
+            };
+            let (new, old) = (run(true), run(false));
+            assert_eq!(new, old, "case {case}: stretches {stretches:?}, slots {taken:?}, touching {touching}");
+            chained += usize::from(new.0.len() > stretches.len());
+        }
+        assert!(chained > 300, "only {chained} cases joined a slot");
     }
 
     /// `lines` lines of two round holes (one per body) at 1 mm, with `slots` slots each along one

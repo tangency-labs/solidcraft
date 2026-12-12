@@ -12,6 +12,7 @@ use crate::{
     SolveApp,
     browser::{Row, Spec, node_row},
     context_menu::Target,
+    i18n::LocaleNames as _,
     ui_kit::browser::Rows,
 };
 
@@ -24,17 +25,103 @@ pub(crate) fn has_links(app: &SolveApp, sketch: u64) -> bool {
     app.session.doc.sketch(sketch).is_ok_and(|sk| sk.links.iter().any(listed))
 }
 
+/// A link's source in the interface language. The engine's `describe()` stays English (its text
+/// is part of command results and error messages); only this browser/history label is localized.
+fn source_label(app: &SolveApp, src: &LinkSource) -> String {
+    let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let name = |text: &str| locale.given_name(text);
+    match src {
+        LinkSource::Edge { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.edge_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.edge", body = &name(body))
+            }
+        }
+        LinkSource::Face { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.face_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.face", body = &name(body))
+            }
+        }
+        LinkSource::Body { body } => name(body),
+        LinkSource::Vertex { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.vertex_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.vertex", body = &name(body))
+            }
+        }
+        LinkSource::ViewEdge { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.view_edge_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.view_edge", body = &name(body))
+            }
+        }
+        LinkSource::SketchCurve { curve, .. } => tr!(app, "ui.sketch_link_source.sketch_curve", curve = curve),
+        LinkSource::SketchPoint { point, .. } => tr!(app, "ui.sketch_link_source.sketch_point", point = point),
+        LinkSource::Origin => tr!(app, "ui.sketch_link_source.origin").to_string(),
+        // A construction feature, by the name it has now (#28953).
+        LinkSource::ConstructionPoint { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.construction_point", name = &name(&label))
+        }
+        LinkSource::ConstructionAxis { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.axis", name = &name(&label))
+        }
+        LinkSource::ConstructionPlane { feature } => {
+            let label = app.session.doc.feature_label(*feature);
+            tr!(app, "ui.sketch_link_source.plane", name = &name(&label))
+        }
+        LinkSource::Axis { name: n } => tr!(app, "ui.sketch_link_source.axis", name = &name(n)),
+        LinkSource::SketchAxis { name: n } => tr!(app, "ui.sketch_link_source.sketch_axis", name = &name(n)),
+        LinkSource::Plane { name: n } => tr!(app, "ui.sketch_link_source.plane", name = &name(n)),
+        LinkSource::OnSurface { curve, .. } => tr!(app, "ui.sketch_link_source.on_surface", curve = curve),
+        LinkSource::Intersection { a, b } => {
+            let a = source_label(app, a);
+            let b = source_label(app, b);
+            tr!(app, "ui.sketch_link_source.intersection", a = &a, b = &b)
+        }
+        LinkSource::Spun { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.spun_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.spun", body = &name(body))
+            }
+        }
+        LinkSource::Iso { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.iso_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.iso", body = &name(body))
+            }
+        }
+        LinkSource::FaceOffset { body, distance, .. } => {
+            let distance = format!("{distance}");
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.face_offset_named", distance = &distance)
+            } else {
+                tr!(app, "ui.sketch_link_source.face_offset", body = &name(body), distance = &distance)
+            }
+        }
+        LinkSource::Text { text, .. } => {
+            let text: String = text.chars().take(20).collect();
+            tr!(app, "ui.sketch_link_source.text", text = &text)
+        }
+    }
+}
+
 /// What a link's row says: its source (its kind too when it is not a projection, which the
 /// icon already says) and the placement it reads.
 fn label(app: &SolveApp, link: &Link) -> String {
-    let what = link.source.describe();
+    let what = source_label(app, &link.source);
     let mut label = match link.kind {
         LinkKind::Intersect => format!("{}: {what}", solidcraft_ui_text::tr_label("Intersect")),
         LinkKind::Include => format!("{}: {what}", solidcraft_ui_text::tr_label("Include 3D Geometry")),
-        _ => {
-            let mut chars = what.chars();
-            chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default()
-        }
+        _ => what,
     };
     if let Some(p) = &link.placement
         && !p.source.is_empty()
@@ -99,7 +186,10 @@ fn row<'a>(entry: &'a Entry, depth: usize, dim: bool) -> Row<'a> {
         eye: Some(!entry.hidden),
         icon: "project",
         label: &entry.text,
-        name: true,
+        // The label is a composed, already-localized description, not a user-given name.
+        // Row rendering's name path applies bidi::visual again to RTL text; this label has
+        // already been put in display order by the catalog interpolation, so skip it.
+        name: false,
         selected: entry.selected,
         dim: dim || entry.hidden,
         color: entry.lost.then_some(Tokens::get().error),
@@ -171,6 +261,43 @@ mod tests {
         h.frames(6);
         let link = |v: &serde_json::Value| v["links"][0]["link"].as_str().unwrap().to_string();
         (h, sketch, link(&face), link(&edge), a2)
+    }
+
+    #[test]
+    fn source_labels_follow_the_interface_language() {
+        let (mut h, sketch, face, _, _) = harness();
+        let sk = h.app.session.doc.sketch(sketch).unwrap();
+        let face_link = sk.link(&face).unwrap().clone();
+        assert_eq!(label(&h.app, &face_link), "Face of Plate (A:2)");
+        let sketch_curve = solidcraft_engine::sketch::Link {
+            id: "l_c4".into(),
+            source: LinkSource::SketchCurve { sketch: 0, curve: "c4".into() },
+            placement: None,
+            ..face_link.clone()
+        };
+        assert_eq!(label(&h.app, &sketch_curve), "Sketch curve c4");
+
+        // Capitalisation belongs to the translated wording, not to a body name someone typed.
+        let mut lowercase_body = face_link.clone();
+        lowercase_body.placement = None;
+        if let LinkSource::Face { body, .. } = &mut lowercase_body.source {
+            *body = "plate".into();
+        }
+        assert_eq!(label(&h.app, &lowercase_body), "Face of plate");
+
+        let mut default_body = face_link.clone();
+        default_body.placement = None;
+        if let LinkSource::Face { body, .. } = &mut default_body.source {
+            *body = "Body1".into();
+        }
+        assert_eq!(label(&h.app, &default_body), "Face of Body1");
+
+        h.app.preferences.language = "zh".into();
+        let _scope = solidcraft_ui_text::scope("zh");
+        assert_eq!(label(&h.app, &face_link), "Plate 的面 (A:2)");
+        assert_eq!(label(&h.app, &sketch_curve), "草图曲线 c4");
+        assert_eq!(label(&h.app, &lowercase_body), "plate 的面");
+        assert_eq!(label(&h.app, &default_body), "实体1 的面");
     }
 
     #[test]

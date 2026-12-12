@@ -12,7 +12,7 @@ fn map(p: &Path) -> Result<Vec<f32>, Box<dyn Error>> {
     if bytes.len() != 128 * 128 * 4 {
         return Err("wrong map size".into());
     }
-    Ok(bytes.chunks_exact(4).map(|p| f32::from_le_bytes(p.try_into().unwrap())).collect())
+    Ok(bytes.as_chunks::<4>().0.iter().map(|p| f32::from_le_bytes(*p)).collect())
 }
 fn make_receiver(y: f64) -> Result<ProductScene, Box<dyn Error>> {
     let mut scene = Session::default();
@@ -38,6 +38,7 @@ fn render(h: &ImageHost, out: &Path, key: &str, i: u64, s: ProductScene, r: &Ima
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let argv: Vec<_> = std::env::args_os().collect();
     if argv.len() != 3 {
         return Err("usage: receiver FLUX_DIRECTORY NEW_OUTPUT_DIRECTORY".into());

@@ -270,6 +270,21 @@ pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 
     [low, high]
 }
 
+/// The unit direction text set along the line from `a` to `b` on paper runs in, so that it reads
+/// from below or from the right: the line's own direction, or the opposite one when that points
+/// left (beyond [`EPS`]) or straight down. `None` when the ends are not [`EPS`] apart.
+#[must_use]
+pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
+    let along = (b - a).normalized()?;
+    Some(
+        if along.x < -EPS || (along.x.abs() <= EPS && along.y < 0.0) {
+            -along
+        } else {
+            along
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,5 +366,38 @@ mod tests {
         assert_eq!(b.angle_between(a), std::f64::consts::FRAC_PI_2);
         assert_eq!(a.angle_between(Vec2::new(-3.0, 0.0)), std::f64::consts::PI);
         assert_eq!(a.angle_between(Vec2::new(5.0, 0.0)), 0.0);
+    }
+
+    /// Text along a line reads from below or from the right whichever end the line starts at:
+    /// rightwards, upwards, and a (3, 4) slant as (0.6, 0.8); a line of no length has no way.
+    #[test]
+    fn text_along_a_line_reads_from_below_or_from_the_right() {
+        let (o, right, up) = (
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(0.0, 10.0),
+        );
+        assert_eq!(reading_way(o, right), Some(Vec2::new(1.0, 0.0)));
+        assert_eq!(
+            reading_way(right, o),
+            Some(Vec2::new(1.0, 0.0)),
+            "a line drawn leftwards reads left to right"
+        );
+        assert_eq!(reading_way(o, up), Some(Vec2::new(0.0, 1.0)));
+        assert_eq!(
+            reading_way(up, o),
+            Some(Vec2::new(0.0, 1.0)),
+            "a line drawn downwards reads upwards"
+        );
+        let slanted = reading_way(Vec2::new(3.0, 4.0), o);
+        assert!(
+            slanted.is_some_and(|w| (w - Vec2::new(0.6, 0.8)).length() < 1e-12),
+            "{slanted:?}"
+        );
+        assert_eq!(
+            reading_way(Vec2::new(1.0, 1.0), Vec2::new(1.0, 1.0)),
+            None,
+            "no length, no direction"
+        );
     }
 }

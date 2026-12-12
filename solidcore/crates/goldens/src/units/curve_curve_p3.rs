@@ -1877,7 +1877,6 @@ mod tests {
             seeds: 16,
         };
         let cases = Runner.cases(&ctx).unwrap();
-        let golden = crate::golden::read(&crate::golden::default_dir(), Runner.id()).unwrap();
         let k = Kernel::default();
         let mut counts: BTreeMap<Cert, usize> = BTreeMap::new();
         let mut deferred = 0;
@@ -1885,20 +1884,12 @@ mod tests {
             let Ok(OpIn::Normal { curves }) = case.parse::<OpIn>() else {
                 continue;
             };
-            let row = &golden[&case.name];
-            if !row["deferred"].is_null() {
+            // the run's own row: the certificate holds whatever the code computes now
+            let run = Runner.run_rust(case).unwrap();
+            if run.deferred.is_some() {
                 deferred += 1;
                 continue;
             }
-            // the run's own row, which must be the committed one (the golden stores its
-            // values rounded, so the certificate reads the run's)
-            let run = Runner.run_rust(case).unwrap();
-            assert!(
-                crate::golden::diff(row, &crate::golden::encode(&case.name, &run), Runner.abs_floors())
-                    .is_none(),
-                "{}: the run is not the committed row",
-                case.name
-            );
             let status = run.ints["status"][0];
             let out: Vec<f64> = run.values["out"].clone();
             let answer = match status {

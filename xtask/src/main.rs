@@ -2,6 +2,9 @@
 //!
 //! Rust workspace tooling. External tools (`cargo`, and Python 3.11+ for the
 //! original icon collection) are invoked through `std::process::Command`.
+// Build tooling: its maths never reaches a design, so the platform's libm is fine here (the
+// workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 mod app_geometry;
 mod app_icons;
@@ -99,7 +102,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--kernel NAME [--strict]]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--base-results FILE [--versions-only]] [--kernel NAME [--strict]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -130,6 +133,9 @@ commands:
                   kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
                   --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
                   lines are history (only this change's new lines accept a slowdown); with --ladder too
+                  --base-results FILE --versions-only: the result-number check alone, against main's
+                  recorded results.json (pull requests and merge groups): a feature whose bodies
+                  differ from main's with the same inputs and result numbers fails; no time compared
                   --kernel NAME: every case runs with SOLIDCRAFT_KERNEL=NAME (--cli: a build with
                   that kernel, the loopback's or the probe's feature), results in DIR (default
                   target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
@@ -145,11 +151,14 @@ commands:
                   one table: per area and kernel, pass / refused / failed / fell back and the median
                   seconds of the passes, then the cases whose status differs from the reference's;
                   into target/kernel-compare/table.md and table.json
-  perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
-                  the speed and quality gate before pushing, as CI runs it: the rig areas this change
-                  reaches (CI's plan, from the files changed since REF, default upstream/main), and the
-                  ladder, on this tree's CLI and the base's (built in target/perf-base, kept for an
-                  incremental build next time); fails on a case dramatically slower or worse
+  perf [--base REF | --base-commit REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+                  the speed and quality gate before pushing, as the nightly runs it: the rig areas this change
+                  reaches (CI's plan, from the files changed since REF's merge-base with HEAD, default
+                  upstream/main; --base-commit REF: since REF itself, as a nightly finding names it), and the
+                  ladder, on this tree's CLI and the base's (profiling builds, the base's in
+                  target/perf-base, kept for an incremental build next time); fails on a case
+                  dramatically slower or worse. Run it before you push a kernel speed change: CI
+                  compares speed only nightly, on main
   known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
@@ -277,8 +286,9 @@ commands:
                   mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
-                  paths, i18n --check, kernel-cases --coverage, plugin-examples and the
-                  design-format pending check (xtask/src/ci.rs, PATH_GATES). Prints what it runs
+                  paths, i18n --check, kernel-cases --coverage, plugin-examples, the
+                  design-format pending check and the kernel result pending check
+                  (xtask/src/ci.rs, PATH_GATES). Prints what it runs
                   and skips and why; --all runs everything (stops at the first failing step)
 ";
 

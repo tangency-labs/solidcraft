@@ -1590,18 +1590,7 @@ impl FilletCorner {
         let law = if opposite_fsg_type == FilletSurfaceGeneratorType::Linear {
             return Err(miss(CornerPatchMiss::LinearOppositeFillet)); // Not yet handled
         } else {
-            if opposite_rad <= end_rad || opposite_rad <= start_rad {
-                return Err(miss(CornerPatchMiss::OppositeRadiusNotLarger));
-            }
-            FilletLaw::bspline_elliptical(
-                start_rad,
-                end_rad,
-                opposite_rad,
-                angle_span,
-                0.0,
-                0.0,
-                None,
-            )?
+            corner_fillet_law(start_rad, end_rad, opposite_rad, angle_span)?
         };
 
         // the temporary solver's identity: past the solver table
@@ -2182,6 +2171,48 @@ fn new_rail_x_edgeuse_vertex_in(
     Ok(v)
 }
 
+/// Radius law for [`FilletCorner::make_variable_radius_fillet_with`].
+///
+/// Not upstream (#30530): `start_rad`, `end_rad` and `opposite_rad` are computed numerically
+/// from curve/surface drops (`~1e-14` rounding). When both flanking cross-sections share the
+/// same radius `r` within the `1e-8` relative tolerance already used to check each cross
+/// section's circularity, [`FilletLaw::bspline_elliptical`] collapses identically to the
+/// constant radius `r` for every `outer_radius > r`; returning a constant [`FilletLaw::linear`]
+/// whenever `opposite_rad` reaches `r` within `rad_tol` avoids `0 / 0` cancellation and stops
+/// rounding at `opposite_rad == r` from flipping mirror-symmetric corners between variable-radius
+/// and Coons patches. When the flanking radii differ, `opposite_rad` must clear both by `rad_tol`
+/// so both semi-axes of the elliptical law remain non-degenerate.
+fn corner_fillet_law(
+    start_rad: f64,
+    end_rad: f64,
+    opposite_rad: f64,
+    angle_span: f64,
+) -> Result<FilletLaw> {
+    let miss = || patch_miss(OP_VAR_RAD, CornerPatchMiss::OppositeRadiusNotLarger);
+    if !start_rad.is_finite()
+        || !end_rad.is_finite()
+        || !opposite_rad.is_finite()
+        || start_rad <= 0.0
+        || end_rad <= 0.0
+    {
+        return Err(miss());
+    }
+    let max_flank = start_rad.max(end_rad);
+    let rad_tol = max_flank * 1.0e-8;
+    if (start_rad - end_rad).abs() <= rad_tol {
+        if opposite_rad + rad_tol < max_flank {
+            return Err(miss());
+        }
+        let r = 0.5 * (start_rad + end_rad);
+        Ok(FilletLaw::linear(r, r, None))
+    } else {
+        if opposite_rad <= max_flank + rad_tol {
+            return Err(miss());
+        }
+        FilletLaw::bspline_elliptical(start_rad, end_rad, opposite_rad, angle_span, 0.0, 0.0, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2760,5 +2791,49 @@ mod tests {
         let v = VertexId::from_index(0);
         let r = find_concave_edgeuses(&k, &mut b, v, &[eu]);
         assert!(matches!(r, Err(SolidError::InvalidInput { .. })), "{r:?}");
+    }
+
+    /// #30530: when both flanking cross-sections share radius `r` and `opposite_rad` matches `r`
+    /// within floating-point rounding (`±1e-14`), `corner_fillet_law` returns a constant `r`
+    /// linear law regardless of sign of `opposite_rad - r`; when `opposite_rad` is genuinely
+    /// smaller, or when flanking radii differ and `opposite_rad` sits at `max(start, end)`,
+    /// it returns `OppositeRadiusNotLarger`.
+    #[test]
+    fn corner_fillet_law_handles_equal_radii_without_rounding_flip() {
+        use crate::geom::extent1d::Extent1d;
+        let r = 0.9_f64;
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        for opp in [r - 6.66e-16, r, r + 1.99e-14, 1.5] {
+            let mut law = corner_fillet_law(r, r, opp, PI / 2.0).unwrap();
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let v = law.evaluate(t, &ivl, false).unwrap();
+                assert!((v[0] - r).abs() < 1e-12, "opp={opp} t={t}: got {}", v[0]);
+            }
+        }
+        // Genuinely smaller opposite radius is refused.
+        let err = corner_fillet_law(r, r, 0.5, PI / 2.0).unwrap_err();
+        assert_eq!(
+            err.blend_failure(),
+            Some(&BlendFailure::CornerPatchNotMade(
+                CornerPatchMiss::OppositeRadiusNotLarger
+            ))
+        );
+        // Unequal flanking radii with opposite_rad sitting at max(start, end) ± rounding is refused
+        // instead of producing a degenerate zero-axis ellipse.
+        for opp in [0.9 - 1e-14, 0.9, 0.9 + 1e-14] {
+            let err = corner_fillet_law(0.5, 0.9, opp, PI / 2.0).unwrap_err();
+            assert_eq!(
+                err.blend_failure(),
+                Some(&BlendFailure::CornerPatchNotMade(
+                    CornerPatchMiss::OppositeRadiusNotLarger
+                ))
+            );
+        }
+        // Unequal flanking radii with strictly larger opposite radius uses the elliptical blend.
+        let mut law = corner_fillet_law(0.5, 0.9, 1.5, PI / 2.0).unwrap();
+        let v0 = law.evaluate(0.0, &ivl, false).unwrap();
+        let v1 = law.evaluate(1.0, &ivl, false).unwrap();
+        assert!((v0[0] - 0.5).abs() < 1e-6, "start {}", v0[0]);
+        assert!((v1[0] - 0.9).abs() < 1e-6, "end {}", v1[0]);
     }
 }

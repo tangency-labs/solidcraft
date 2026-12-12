@@ -1,5 +1,6 @@
 use super::*;
 use crate::history::BodyHistory;
+use cad_geom::det::DetMath;
 
 /// `p` moved by the column-major affine `matrix`.
 fn moved(matrix: [[f64; 4]; 4], p: [f64; 3]) -> Vec3 {
@@ -236,7 +237,7 @@ fn rounded_bodies() -> Vec<(&'static str, Body)> {
 /// kernel's own move makes. A pattern of 900 rounded cylinders sent each copy through the kernel.
 #[test]
 fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
-    let (c, s) = (0.7f64.cos(), 0.7f64.sin());
+    let (c, s) = (0.7f64.det_cos(), 0.7f64.det_sin());
     let matrices = [
         [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [290., 290., 0., 1.]],
         [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [10., -20., 30., 1.]],
@@ -308,7 +309,7 @@ fn a_rounded_body_moves_exactly_as_the_kernel_moves_it() {
 fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     let source = periodic_cylinder();
     assert!(std::sync::Arc::ptr_eq(&source.shared_record(), &source.shared_record()), "sharing a ready record keeps its allocation");
-    let (c, s) = (0.6f64.cos(), 0.6f64.sin());
+    let (c, s) = (0.6f64.det_cos(), 0.6f64.det_sin());
     let turn = [[c, s, 0.0, 0.0], [-s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -3.0, 2.0, 1.0]];
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
     let eager = |m: &[[f64; 4]; 4]| crate::placement::moved(source.record(), &crate::placement::Rigid::of_matrix(m).unwrap()).unwrap();
@@ -373,6 +374,47 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(again.record.pending(), "meshed from the part's display");
 }
 
+#[test]
+fn a_lazy_placement_moves_the_exact_screw_offset_source() {
+    use solidcore_record::brep::{Surface, sweep::NormalOffset};
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let region =
+        Region2 { outer: Loop2::polygon(&[Vec2::new(10.0, -0.5), Vec2::new(11.0, -0.5), Vec2::new(11.0, 0.5), Vec2::new(10.0, 0.5)]), holes: vec![] };
+    let body = crate::helix::sweep_helix(&plane, &region, Vec3::ZERO, Vec3::Z, 2.0, 0.25).unwrap();
+    let mut record = body.record().clone();
+    let far = Rigid::of_matrix(&[[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [1e12 - 32., 0., 0., 1.]]).unwrap();
+    assert!(crate::placement::within_coordinate_ceiling(&record, &far));
+
+    // Exercise the record-only move with a synthetic source. Its points are farther from the
+    // axis than any other stored coordinate, so they alone can cross the ceiling.
+    let offset = NormalOffset { points: [[50., 0., -2.], [50.5, 0., 1.]], parameters: [2., 4.], distance: -0.05 };
+    let (index, definition) = record
+        .faces
+        .iter_mut()
+        .enumerate()
+        .find_map(|(index, face)| match &mut face.surface {
+            Surface::Sweep { definition } => Some((index, definition)),
+            _ => None,
+        })
+        .unwrap();
+    definition.normal_offset = Some(offset);
+    assert!(!crate::placement::within_coordinate_ceiling(&record, &far));
+
+    let source = Body::from_record_unheld(record).unwrap();
+    let motion = [[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [5., -3., 2., 1.]];
+    let placed = transform_matrix(&source, motion).unwrap();
+    assert!(placed.record.pending(), "the placement must move the record lazily");
+    let Surface::Sweep { definition } = &placed.record().faces[index].surface else {
+        panic!("the placed face lost its sweep definition");
+    };
+    let actual = definition.normal_offset.unwrap();
+    assert_eq!(actual.points.map(Vec3::from), offset.points.map(|point| moved(motion, point)));
+    assert_eq!(actual.parameters, offset.parameters);
+    assert_eq!(actual.distance, offset.distance);
+}
+
 /// A shell of a spline outline: an oval of four cubic Béziers round the origin, 40 × 28,
 /// extruded 10 and hollowed 1 thick, open at its top. Its inner wall is the outer wall's offset,
 /// a face by its definition.
@@ -420,7 +462,7 @@ fn an_offset_face_moves_with_its_definition_proved_when_read() {
     let kinds = blend_kinds(&body);
     assert!(kinds.contains(&"offset"), "{kinds:?}");
     // The issue's motion: 17° about x.
-    let (c, s) = (17f64.to_radians().cos(), 17f64.to_radians().sin());
+    let (c, s) = (17f64.to_radians().det_cos(), 17f64.to_radians().det_sin());
     let turn = [[1., 0., 0., 0.], [0., c, s, 0.], [0., -s, c, 0.], [0., 0., 0., 1.]];
     let placed = transform_matrix(&body, turn).unwrap();
     assert!(placed.record.pending(), "moved without moving its record or proving a bound");
@@ -541,6 +583,80 @@ fn a_reflection_of_other_geometry_is_not_reflected_in_the_record() {
     assert!(crate::placement::reflected(block.record(), &[[0., 1., 0., 0.], [-1., 0., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).is_none());
 }
 
+/// A box scaled or sheared first and then mirrored meshes whole, as the mirror image of the
+/// scaled box (tangency-labs/solidcore#3675). The scale maps each plane's axes with their lengths
+/// (half as long for a scale by 0.5) and keeps every pcurve; the reflection is the record
+/// reflected with its parameters, so each plane keeps its axes' lengths and the angle between
+/// them. Made unit and square again, every pcurve ran off its edge: the issue's steps (a 40 x 20 x
+/// 10 sketch extruded, scaled by 0.5 and mirrored in x = 0) failed to mesh ("its pcurve is
+/// 28.221467295083464 mm off the edge at t = 0"), and the body was left out of the STL. The
+/// mirrors are in x = 0 and y = 0 (as in the issue) and in an oblique plane, whose matrix has
+/// entries that round.
+#[test]
+fn a_scaled_box_mirrored_meshes_as_its_mirror_image() {
+    use solidcore_record::brep::Surface;
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(40., 20., 10.)).unwrap();
+    let axes = |b: &Body| -> Vec<[Vec3; 2]> {
+        b.record()
+            .faces
+            .iter()
+            .map(|f| match f.surface {
+                Surface::Plane { u_axis, v_axis, .. } => [Vec3::from(u_axis), Vec3::from(v_axis)],
+                ref other => panic!("a face of the box is not a plane: {other:?}"),
+            })
+            .collect()
+    };
+    // The image of a direction under a linear `m` (no translation).
+    let image = |m: [[f64; 4]; 4], d: Vec3| moved(m, [d.x, d.y, d.z]);
+    let mirrors = [
+        ("in x = 0", [[-1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]),
+        ("in y = 0", [[1., 0., 0., 0.], [0., -1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]),
+        // I − 2nnᵀ for n = (1, 2, 2) / 3.
+        (
+            "in the plane through 0 square to (1, 2, 2)",
+            [[7. / 9., -4. / 9., -4. / 9., 0.], [-4. / 9., 1. / 9., -8. / 9., 0.], [-4. / 9., -8. / 9., 1. / 9., 0.], [0., 0., 0., 1.]],
+        ),
+    ];
+    // The box is 40 x 20 x 10 (8000 mm³): each map multiplies its volume by the determinant.
+    for (map, matrix, want) in [
+        ("scaled by 0.5", [[0.5, 0., 0., 0.], [0., 0.5, 0., 0.], [0., 0., 0.5, 0.], [0., 0., 0., 1.]], 1000.),
+        ("scaled by 2, 3 and 0.5", [[2., 0., 0., 0.], [0., 3., 0., 0.], [0., 0., 0.5, 0.], [0., 0., 0., 1.]], 24000.),
+        ("sheared x by y", [[1., 0., 0., 0.], [0.5, 1., 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]], 8000.),
+    ] {
+        let scaled = transform_matrix(&source, matrix).unwrap();
+        for (mirror, reflection) in mirrors {
+            let what = format!("{map}, mirrored {mirror}");
+            let mirrored = transform_matrix(&scaled, reflection).unwrap();
+            let part = crate::placement::reflected(scaled.record(), &reflection).unwrap_or_else(|| panic!("{what}: not reflected"));
+            assert_eq!(mirrored.record(), &part.brep, "{what}: not the reflected record");
+            // Faces keep their order: each plane's axes are the images of the scaled plane's.
+            for (f, ([u, v], [su, sv])) in axes(&mirrored).into_iter().zip(axes(&scaled)).enumerate() {
+                let (iu, iv) = (image(reflection, su), image(reflection, sv));
+                assert!(
+                    u.dist(iu) < 1e-12 * su.length() && v.dist(iv) < 1e-12 * sv.length(),
+                    "{what}: face {f} axes {u:?}, {v:?}, expected {iu:?}, {iv:?}"
+                );
+            }
+            let mesh = mirrored.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap_or_else(|e| panic!("{what}: not meshed: {e}"));
+            let volume = mesh.measure().volume;
+            assert!((volume - want).abs() < 1e-6 * want, "{what}: meshed volume {volume}, expected {want}");
+            let m = crate::measure(&mirrored).unwrap();
+            assert_eq!((m.faces, m.edges, m.vertices, m.shells), (6, 12, 8, 1), "{what}");
+            assert!((m.volume - want).abs() < 1e-9 * want, "{what}: volume {}, expected {want}", m.volume);
+            // Every corner is the image of one of the scaled box's corners.
+            for c in &mirrored.record().vertices {
+                let c = Vec3::from(c.point);
+                assert!(
+                    scaled.record().vertices.iter().any(|s| image(reflection, Vec3::from(s.point)).dist(c) < 1e-9),
+                    "{what}: corner {c:?} is not the image of a corner"
+                );
+            }
+            let read_back = Body::from_record(mirrored.record().clone()).unwrap();
+            assert!(matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)), "{what}: {:?}", crate::validity(&read_back).smlib);
+        }
+    }
+}
+
 /// Times mirroring an open sheet of `n` × `n` spline patches by reflecting its record and, alternating,
 /// by SMLib's mirror, with a rotation for scale. Run by hand, without other builds running
 /// (`MIRROR_BENCH_N` lists the sizes):
@@ -579,5 +695,47 @@ fn benchmark_mirror_large_sheet() {
                 }
             }
         }
+    }
+}
+
+/// Regression for #29930: a cylinder of radius 10 and height 30 with a near-full rim fillet
+/// (`r = 9.99999`, leaving a `1e-5` mm offset radius within `inputs.tol = 1e-5`) must build,
+/// keep its exact volume, and still recertify and measure identically after any rigid motion
+/// (translation, quarter turn about Z, quarter turn about X, or a general rotation).
+#[test]
+fn near_full_rim_fillet_measures_after_rotation() {
+    let cyl = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap();
+    let rounded = crate::fillet(&cyl, &[Vec3::new(6.0, 8.0, 30.0)], 9.99999).unwrap();
+    let before = crate::measure(&rounded).unwrap();
+    // Exact Pappus volume: pi * R^2 * (H - r) + pi * ((R - r)^2 * r + (R - r) * pi * r^2 / 2 + 2/3 * r^3)
+    let r = 9.99999_f64;
+    let d = 10.0 - r;
+    let pi = std::f64::consts::PI;
+    let expected_vol = pi * 100.0 * (30.0 - r) + pi * (d * d * r + 0.5 * d * pi * r * r + (2.0 / 3.0) * r * r * r);
+    assert!(
+        (before.volume - expected_vol).abs() < 1e-7,
+        "unmoved volume {:.15} != expected {:.15} (faces={})",
+        before.volume,
+        expected_vol,
+        before.faces
+    );
+
+    let trans = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let rot_z = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let rot_x = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    // Orthonormal general rotation (0.36, 0.48, -0.8) x (-0.8, 0.6, 0.0) = (0.48, 0.64, 0.6).
+    let rot_gen = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
+
+    for (label, matrix) in [("translate", trans), ("rot_z", rot_z), ("rot_x", rot_x), ("rot_gen", rot_gen)] {
+        let moved = transform_matrix(&rounded, matrix).unwrap();
+        let after = crate::measure(&moved).unwrap_or_else(|e| panic!("{label}: measure failed: {e}"));
+        assert_eq!(after.faces, before.faces, "{label}: face count changed");
+        assert!((after.volume - expected_vol).abs() < 1e-7, "{label}: volume {:.15} != expected {:.15}", after.volume, expected_vol);
+        let read_back = Body::from_record(moved.record().clone()).unwrap();
+        assert!(
+            matches!(crate::validity(&read_back).smlib, Some(crate::SmlibCheck::Valid)),
+            "{label}: read_back validity {:?}",
+            crate::validity(&read_back).smlib
+        );
     }
 }

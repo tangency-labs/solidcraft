@@ -7860,9 +7860,9 @@ mod tests {
     #[test]
     fn every_case_meets_the_transform_certificate() {
         use super::super::topology_brep_p5::transform_certificate::{
-            replay_matches_golden, Fired,
+            replay_certified, Fired,
         };
-        let p1 = replay_matches_golden(&Runner);
+        let p1 = replay_certified(&Runner);
         let get = |m: &BTreeMap<String, Fired>, c: &str| {
             *m.get(c).unwrap_or_else(|| panic!("moved row {c} is not a case"))
         };

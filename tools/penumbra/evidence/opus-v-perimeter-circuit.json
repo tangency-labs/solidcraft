@@ -27,6 +27,7 @@
     "whole_scene_check": {
       "admitted": true,
       "error": "None",
+      "run_reference": "validation (private compatibility setup, not the checked-in tiled Final host)",
       "status": "Completed",
       "whole_render_started": true
     }
@@ -72,6 +73,7 @@
     "schema": "opus-v-vehicle-v3"
   },
   "validation": {
+    "admission_configuration": "The checked-in tiled Final host has a 1250000-geometry-triangle ceiling. The recorded 799032 triangles are below that ceiling, but other admission checks can still refuse the scene.",
     "authored_lights": 11,
     "linear_exr_verified": true,
     "png_verified": true,

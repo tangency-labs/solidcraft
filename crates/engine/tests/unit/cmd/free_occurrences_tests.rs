@@ -40,7 +40,7 @@ fn by_name<'a>(reply: &'a Value, name: &str) -> &'a Value {
 /// A grounded base, a part held rigidly, a loose part, a nut lying on the base with no joint and
 /// a nut with a revolute joint to the base.
 fn assembly() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     part(&mut s, "Base", [100.0, 100.0, 10.0], [0.0, 0.0, 0.0]);
     let base = occ(&s, "Base");
     run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
@@ -123,7 +123,7 @@ fn occurrences_narrows_the_list() {
 
 #[test]
 fn a_design_with_nothing_free_lists_nothing() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "inspect.free_occurrences", json!({}));
     assert_eq!(r["occurrences"], json!([]), "{r}");
     assert_eq!(r["summary"], json!({"free": 0, "unseated_fasteners": 0}), "{r}");

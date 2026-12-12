@@ -410,7 +410,8 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
   `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
   `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, Atlas Cloud
-  `https://api.atlascloud.ai/v1`, OpenRouter `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
+  `https://api.atlascloud.ai/v1`, Atlara `https://api.atlara.ai/v1`, OpenRouter
+  `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
   reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a

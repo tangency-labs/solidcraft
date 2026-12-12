@@ -1,5 +1,6 @@
 //! Keyboard-authored intent must survive stage transitions and later model edits.
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -347,7 +348,7 @@ fn a_center_point_arc_takes_three_clicks_without_enter() {
         h.settle();
         h.step(&json!({"start":"sketch.arc.center_point"})).unwrap();
         h.step(&json!({"click":{"world":[0, 0, 0]}})).unwrap();
-        let (s, c) = angle.to_radians().sin_cos();
+        let (s, c) = angle.to_radians().det_sin_cos();
         let start = [radius * c, radius * s];
         h.step(&json!({"move":{"world":[start[0], start[1], 0]}})).unwrap();
         let cursor = h.at(&json!({"world":[start[0], start[1], 0]})).unwrap();
@@ -356,7 +357,7 @@ fn a_center_point_arc_takes_three_clicks_without_enter() {
         assert!(blocking.is_none(), "radius {radius} at {angle} deg: the Radius box {blocking:?} sits under the cursor {cursor:?}");
         h.step(&json!({"click":{"world":[start[0], start[1], 0]}})).unwrap();
         assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 2, "radius {radius} at {angle} deg: the click placed the start point");
-        let (s, c) = (angle + 90.0).to_radians().sin_cos();
+        let (s, c) = (angle + 90.0).to_radians().det_sin_cos();
         h.step(&json!({"move":{"world":[radius * c, radius * s, 0]}})).unwrap();
         h.step(&json!({"click":{"world":[radius * c, radius * s, 0]}})).unwrap();
         let state = h.app.session.world_state().unwrap();

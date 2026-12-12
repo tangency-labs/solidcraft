@@ -30,7 +30,7 @@ fn cut(s: &mut Session, params: Value) -> f64 {
 
 /// An 80 x 50 x 10 plate with a 10 mm round pocket 2 mm deep in its top; `edge` dressed first.
 fn plate(edge: impl FnOnce(&mut Session)) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane":"XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[80,50]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -71,7 +71,7 @@ fn a_round_pocket_made_deeper_beside_a_chamfer_or_a_round() {
 #[test]
 fn a_ring_cut_round_a_counterbored_hole_in_a_chamfered_disc() {
     let ring = |chamfer: bool| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane":"XY"}));
         run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":40}));
         run(&mut s, "sketch.finish", json!({}));

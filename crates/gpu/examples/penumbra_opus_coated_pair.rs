@@ -29,6 +29,7 @@ fn capture(s: &mut Session, p: &Value, o: &Path, k: &str) -> Result<(Vec<u8>, Ve
     Ok((png, exr))
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     use solidcraft_engine::doc::render_resources::HdrId;
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 4 {

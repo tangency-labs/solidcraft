@@ -1,10 +1,11 @@
 //! Issue 1289: the display mesh of a modelled screw thread (helical B-spline flanks).
 
+use crate::services::tess::EvaluateMesh as _;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_tess::TessPlan;
 use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::EvaluateMesh as _;
 
 use std::f64::consts::{PI, TAU};
 
@@ -58,7 +59,7 @@ fn quality(plan: &TessPlan, mesh: &Mesh) -> Quality {
         let n = (b - a).cross(c - a);
         let longest = (b - a).len().max((c - b).len()).max((a - c).len());
         let ang = |p: Vec3, q: Vec3, r: Vec3| {
-            ((q - p).normalized().unwrap_or(Vec3::X)).dot((r - p).normalized().unwrap_or(Vec3::X)).clamp(-1.0, 1.0).acos()
+            ((q - p).normalized().unwrap_or(Vec3::X)).dot((r - p).normalized().unwrap_or(Vec3::X)).clamp(-1.0, 1.0).det_acos()
         };
         let mina = ang(a, b, c).min(ang(b, c, a)).min(ang(c, a, b)).to_degrees();
         if mina < q.min_angle {
@@ -76,13 +77,13 @@ fn quality(plan: &TessPlan, mesh: &Mesh) -> Quality {
     for f in &plan.faces {
         let Some(s) = f.surface.and_then(|i| plan.surfaces.get(i as usize)) else { continue };
         let pos = |k: u32| {
-            f.fixed.get(k as usize).copied().unwrap_or_else(|| solidcraft_geom::tess::from_kernel(s.eval(f.uv[k as usize][0], f.uv[k as usize][1]).0))
+            f.fixed.get(k as usize).copied().unwrap_or_else(|| crate::services::tess::from_kernel(s.eval(f.uv[k as usize][0], f.uv[k as usize][1]).0))
         };
         for t in &f.triangles {
             let mid = (pos(t[0]) + pos(t[1]) + pos(t[2])) * (1.0 / 3.0);
             let mut uv = f.uv[t[0] as usize];
             for _ in 0..8 {
-                let Some((p, su, sv)) = s.derivs(uv[0], uv[1]).map(solidcraft_geom::tess::from_kernel3) else { break };
+                let Some((p, su, sv)) = s.derivs(uv[0], uv[1]).map(crate::services::tess::from_kernel3) else { break };
                 let d = mid - p;
                 let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
                 let det = a * c - b * b;
@@ -93,7 +94,7 @@ fn quality(plan: &TessPlan, mesh: &Mesh) -> Quality {
                 uv = [uv[0] + (c * x - b * y) / det, uv[1] + (a * y - b * x) / det];
             }
             let (on, n) = s.eval(uv[0], uv[1]);
-            let (on, n) = (solidcraft_geom::tess::from_kernel(on), solidcraft_geom::tess::from_kernel(n));
+            let (on, n) = (crate::services::tess::from_kernel(on), crate::services::tess::from_kernel(n));
             let sag = (on - mid).dot(n).abs();
             q.worst_sag = q.worst_sag.max(sag);
         }

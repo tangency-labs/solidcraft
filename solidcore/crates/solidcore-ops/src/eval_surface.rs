@@ -1,7 +1,7 @@
 //! Exact evaluation of a portable surface in its record parameters: solidcore's
 //! [`solidcore::eval::SurfaceEval`] over the record, in the record's vectors.
 
-use solidcore::eval::SurfaceEval;
+use solidcore::eval::{Axes, EvalSurface, SurfaceEval};
 use solidcore_record::{
     brep::{Curve, Surface},
     Vec3,
@@ -12,6 +12,81 @@ pub use solidcore::eval::{Domain, EvalError, Starts, MAX_PARTIAL_ORDER};
 pub use solidcore_convert::Table as Partials;
 
 use solidcore_convert::{record_table, record_triple, record_vec3, vec3};
+
+/// A frame's origin and axes, z = x × y, in the record's vectors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FormFrame {
+    /// The origin.
+    pub origin: Vec3,
+    /// The x axis.
+    pub x: Vec3,
+    /// The y axis.
+    pub y: Vec3,
+    /// The z axis, x × y.
+    pub z: Vec3,
+}
+
+/// The exact form of an [`ExactSurface`], in the record's own parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Form<'a> {
+    /// `origin + u·du + v·dv`.
+    Plane {
+        /// The point at (0, 0).
+        origin: Vec3,
+        /// The step per unit u.
+        du: Vec3,
+        /// The step per unit v.
+        dv: Vec3,
+    },
+    /// Angle u about the frame's z axis, height v along it.
+    Cylinder {
+        /// The frame.
+        frame: FormFrame,
+        /// The radius.
+        radius: f64,
+    },
+    /// As a cylinder, with the radius `radius_at_origin + slope·v`.
+    Cone {
+        /// The frame.
+        frame: FormFrame,
+        /// The radius at v = 0.
+        radius_at_origin: f64,
+        /// The radius's change per unit height.
+        slope: f64,
+    },
+    /// Longitude u about the frame's z axis, latitude v.
+    Sphere {
+        /// The frame.
+        frame: FormFrame,
+        /// The radius.
+        radius: f64,
+    },
+    /// Angle u about the frame's z axis, tube angle v from `tube` at v = 0.
+    Torus {
+        /// The frame.
+        frame: FormFrame,
+        /// The ring's radius.
+        major: f64,
+        /// The tube's radius.
+        minor: f64,
+        /// The tube angle at v = 0.
+        tube: f64,
+    },
+    /// A rational tensor B-spline: control `(i, j)` is `ctrl[j·count[0] + i]`, homogeneous
+    /// `[x·w, y·w, z·w, w]`.
+    Nurbs {
+        /// The degree in u and v.
+        degree: [usize; 2],
+        /// The knots in u and v.
+        knots: [&'a [f64]; 2],
+        /// The control count in u and v.
+        count: [usize; 2],
+        /// The homogeneous controls.
+        ctrl: &'a [[f64; 4]],
+    },
+    /// A profile turned about an axis.
+    Other,
+}
 
 /// A surface evaluator that owns its geometry.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +110,61 @@ impl ExactSurface {
     /// The parameter box and periods.
     pub fn domain(&self) -> Domain {
         self.0.domain()
+    }
+
+    /// The surface's exact form in its record parameters, borrowed from the evaluator.
+    pub fn form(&self) -> Form<'_> {
+        let frame = |a: &Axes| FormFrame {
+            origin: record_vec3(a.o),
+            x: record_vec3(a.x),
+            y: record_vec3(a.y),
+            z: record_vec3(a.z),
+        };
+        match &self.0 {
+            SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => Form::Plane {
+                origin: record_vec3(*origin),
+                du: record_vec3(*du),
+                dv: record_vec3(*dv),
+            },
+            SurfaceEval::Eval(EvalSurface::Nurbs(n), _) => {
+                let [ku, kv] = n.knots();
+                Form::Nurbs {
+                    degree: n.degree(),
+                    knots: [ku, kv],
+                    count: n.count(),
+                    ctrl: n.ctrl(),
+                }
+            }
+            SurfaceEval::Eval(EvalSurface::Revolved { .. }, _) => Form::Other,
+            SurfaceEval::Cylinder { axes, radius } => Form::Cylinder {
+                frame: frame(axes),
+                radius: *radius,
+            },
+            SurfaceEval::Cone {
+                axes,
+                radius_at_origin,
+                slope,
+            } => Form::Cone {
+                frame: frame(axes),
+                radius_at_origin: *radius_at_origin,
+                slope: *slope,
+            },
+            SurfaceEval::Sphere { axes, radius } => Form::Sphere {
+                frame: frame(axes),
+                radius: *radius,
+            },
+            SurfaceEval::Torus {
+                axes,
+                major,
+                minor,
+                tube,
+            } => Form::Torus {
+                frame: frame(axes),
+                major: *major,
+                minor: *minor,
+                tube: *tube,
+            },
+        }
     }
 
     /// Point and first partial derivatives at (u, v).

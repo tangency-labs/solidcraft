@@ -28,6 +28,7 @@ fn right_edge(s: &Session) -> Result<f64> {
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    solidcraft_engine_app::install();
     let mut s = rail();
     run(&mut s, "contact.create", json!({"occurrences":["A","B"]}));
     let study = run(&mut s, "motion.study", json!({"name":"Push","steps":12,"keys":[{"joint":"Rail","points":[[0,10],[12,-5]]}]}));

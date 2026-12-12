@@ -321,13 +321,18 @@ impl Product {
                 .into_iter()
                 .map(|action| {
                     let follow_action = action.id.0 == "follow-opened-tabs";
+                    let label_key = if follow_action && !app.preferences.agent_follow_opened_tabs {
+                        "ui.agent_follow_opened_tabs_off_tip"
+                    } else {
+                        action.label_key.as_str()
+                    };
                     #[cfg(not(target_arch = "wasm32"))]
                     let enabled = action.id.0 != "export-chat" || app.agent_chat.can_export_conversation();
                     #[cfg(target_arch = "wasm32")]
                     let enabled = true;
                     RuntimeAction {
                         id: action.id,
-                        label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
+                        label: solidcraft_ui_text::tr_by_id(label_key).into(),
                         enabled,
                         disabled_reason: (!enabled).then(|| tr!("ui.agent_chat_export_empty").into()),
                         pressed: follow_action.then_some(app.preferences.agent_follow_opened_tabs),
@@ -694,6 +699,13 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
         panel.presentation = panel.product.presentation(app);
     }
     Ok(())
+}
+
+pub(super) fn document_stale(app: &crate::SolveApp) -> bool {
+    app.panel_runtime
+        .as_ref()
+        .and_then(|integration| integration.production.as_ref())
+        .is_some_and(|state| state.0.try_borrow().is_ok_and(|snapshot| snapshot.document.0 != app.session.document_id))
 }
 
 pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult<()> {

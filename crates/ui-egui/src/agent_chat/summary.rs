@@ -6,6 +6,7 @@
 //! tools, a call too large or malformed to read) gives `None`, and the card keeps its title.
 //! The arguments and the result are the agent's: read with `get`, quoted short, never trusted.
 
+use cad_geom::det::DetMath;
 use serde_json::{Map, Value};
 
 use solidcraft_ui_text::{format as trf, tr_command};
@@ -241,7 +242,7 @@ fn volume(mm3: f64, u: Units) -> Option<String> {
         return None;
     }
     let (scale, unit) = crate::prefs::unit_scale(u.units);
-    let (v, unit) = if unit == "mm" { (mm3 / 1000.0, "cm") } else { (mm3 * scale.powi(3), unit) };
+    let (v, unit) = if unit == "mm" { (mm3 / 1000.0, "cm") } else { (mm3 * scale.det_powi(3), unit) };
     let places = match v.abs() {
         a if a >= 100.0 => 0,
         a if a >= 10.0 => 1,

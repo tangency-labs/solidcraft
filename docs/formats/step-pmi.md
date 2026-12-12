@@ -39,3 +39,19 @@ Not written yet, each listed in `not_written`: frames on a dimension other than 
 The export is flat: for a design with components, list the bodies in `bodies`. `face_names` and `stamp` work with `pmi`.
 
 [samples/pmi-block.step](samples/pmi-block.step) is a 40 × 30 × 10 mm block with datums A and B, flatness, perpendicularity, a Ø position Ⓜ and circular runout, as the writer writes it today (a test keeps it current).
+
+## Reading it back
+
+`file.insert_step` with `pmi: true` reads the semantic PMI of a STEP file read by SolidCraft's own reader and adds it as model annotations on the bodies the import made, on a new annotation plane named `STEP PMI`, square to the front view. Each datum and frame box is put beside the point its leader ends at. The reply's `pmi` gives the plane, how many datums and frames came in, and one line in `not_read` for each record that did not, with the reason.
+
+The kernel reads every record in the table above (`solidcraft_kernel::step_read_pmi`). It finds a face by the `ADVANCED_FACE` the imported face came from (every piece of a face the import cut), a `VERTEX_POINT` by the one imported vertex at its point (within that vertex's tolerance), and an `EDGE_CURVE` by the imported edge whose faces came from the file faces it bounds, or, when several edges bound the same two faces (a D-cut shaft's flat), by the one that runs between its ends' vertices. What that does not decide is listed, never guessed. Lengths are read in the file's length unit and angles in its plane angle unit, SI or conversion based.
+
+What comes in:
+
+| STEP records | Model annotation |
+|---|---|
+| `DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the first face or edge of the datum feature (any others are listed in `not_read`) |
+| `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE` and its `DATUM` | a datum with the same letters, on the size's first face |
+| A geometric tolerance | a frame of the same characteristic (`COAXIALITY_TOLERANCE` as concentricity) on the first toleranced face or edge, with its zone value, a Ø zone, Ⓜ or Ⓛ on the zone, and its datum system's datums in order with their Ⓜ or Ⓛ |
+
+Not brought in yet, each listed in `not_read`: dimensions (on the model they are plane dimensions on projected edges, and the file names no plane), spherical zones (SØ), annotations on a vertex or a centre, frames naming a datum that did not come in, and records whose faces or edges did not come in as one item of the imported bodies.

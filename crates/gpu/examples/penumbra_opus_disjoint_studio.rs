@@ -53,6 +53,7 @@ fn material(body: &mut ProductMesh, ior: f64, a: [f64; 3], proxy: bool) -> Resul
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let a: Vec<_> = std::env::args_os().collect();
     if a.len() != 4 {
         return Err("usage: probe recovered-design master-setup output".into());

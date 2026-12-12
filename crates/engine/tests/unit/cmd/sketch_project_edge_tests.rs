@@ -90,7 +90,7 @@ fn edge_named_at(s: &mut Session, mid: [f64; 3]) -> String {
 /// 20.2). The link follows the edge by its name through all of them.
 #[test]
 fn a_projected_edge_stays_that_edge_when_the_body_changes_size() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     project_right_edge(&mut s, 25.0);
     assert_line(&s, 100.0, (0.0, 50.0), "drawn");
@@ -103,7 +103,7 @@ fn a_projected_edge_stays_that_edge_when_the_body_changes_size() {
         assert!(!link(&s).lost, "width {width}");
     }
     // Saved and opened again.
-    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let opened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(stored(&opened).edge_name.as_deref(), Some(name.as_str()));
     assert_line(&opened, 400.0, (0.0, 50.0), "opened");
     // Undo and redo of the change.
@@ -142,7 +142,7 @@ fn assert_lost_edge(s: &Session, name: &str) {
 /// (never the piece nearest the pick); without the slot it is the whole edge again.
 #[test]
 fn a_projected_edge_that_was_split_fails_its_sketch_naming_the_lost_projection() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SlotSketch"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [80, 20], "p1": [120, 30]}));
@@ -164,7 +164,7 @@ fn a_projected_edge_that_was_split_fails_its_sketch_naming_the_lost_projection()
 /// projection. Without the fillet the link has its edge again.
 #[test]
 fn a_projected_edge_that_is_gone_fails_its_sketch_not_replaced() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.fillet", json!({"edges": [[100, 25, 20]], "radius": "4 mm", "name": "Round"}));
     run(&mut s, "timeline.suppress", json!({"feature": "Round", "suppressed": true}));
@@ -187,7 +187,7 @@ fn a_projected_edge_that_is_gone_fails_its_sketch_not_replaced() {
 /// fails, as does the extrude built from it; deleting the lost projection repairs both.
 #[test]
 fn a_sketch_that_lost_its_projected_edge_opens_with_its_curves_and_the_link_marked_lost() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.fillet", json!({"edges": [[100, 25, 20]], "radius": "4 mm", "name": "Round"}));
     run(&mut s, "timeline.suppress", json!({"feature": "Round", "suppressed": true}));
@@ -237,7 +237,7 @@ fn a_sketch_that_lost_its_projected_edge_opens_with_its_curves_and_the_link_mark
 
 #[test]
 fn a_projected_edge_whose_body_was_joined_into_another_is_found_there() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "20 mm", "name": "BossSketch"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [30, 30]}));
@@ -263,7 +263,7 @@ fn a_projected_edge_whose_body_was_joined_into_another_is_found_there() {
 /// next edited: undoing the edit takes the name away again, redoing it brings it back.
 #[test]
 fn an_edge_link_saved_without_a_name_is_found_as_before_and_named_by_the_next_edit() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     project_right_edge(&mut s, 25.0);
     let name = edge_named_at(&mut s, [100.0, 25.0, 20.0]);
@@ -272,7 +272,7 @@ fn an_edge_link_saved_without_a_name_is_found_as_before_and_named_by_the_next_ed
     let removed = links.flatten().filter_map(|l| l.as_object_mut()?.remove("edge_name")).count();
     assert_eq!(removed, 1, "the one projected edge");
     saved["format"] = json!("solidcraft/16");
-    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert_eq!(s.doc.format, solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT), "upgraded on opening");
     assert_eq!(stored(&s).edge_name, None);
     assert_eq!(trouble(&s), "");
@@ -313,7 +313,7 @@ fn line_of(s: &Session, curve: &str) -> (Vec2, Vec2) {
 /// reference that misses every edge changes nothing.
 #[test]
 fn a_line_is_constrained_collinear_with_an_edge_of_a_mirrored_body() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ", "name": "Twin"}));
     let copy = s.model.state().bodies.iter().find(|b| b.name != "Body1").map(|b| b.name.clone()).expect("the mirrored copy");
@@ -342,7 +342,7 @@ fn a_line_is_constrained_collinear_with_an_edge_of_a_mirrored_body() {
         assert!(!link(&s).lost, "width {width}");
         on_edge(&s, -width, &format!("width {width}"));
     }
-    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let opened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(link(&opened).edge_name.as_deref(), Some(name.as_str()));
     on_edge(&opened, -60.0, "opened");
     // A vertex of the copy: the line's end goes onto its corner (-60, 50, 20) and keeps its vertex name.
@@ -365,7 +365,7 @@ fn a_line_is_constrained_collinear_with_an_edge_of_a_mirrored_body() {
 
 #[test]
 fn a_projected_vertex_stays_that_vertex_when_the_body_changes_size() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "20 mm", "name": "Top"}));
     run(&mut s, "sketch.project", json!({"refs": [{"vertex": [100, 50, 20], "body": "Body1"}]}));
@@ -383,7 +383,7 @@ fn a_projected_vertex_stays_that_vertex_when_the_body_changes_size() {
         assert!(!link(&s).lost, "width {width}");
         assert!(pt(&s).dist(Vec2::new(width, 50.0)) < 1e-6, "width {width}: {:?}", pt(&s));
     }
-    let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let opened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(stored(&opened).vertex_name.as_deref(), Some(name.as_str()));
     assert!(pt(&opened).dist(Vec2::new(10.0, 50.0)) < 1e-6);
     run(&mut s, "edit.undo", json!({}));
@@ -394,7 +394,7 @@ fn a_projected_vertex_stays_that_vertex_when_the_body_changes_size() {
 
 #[test]
 fn a_vertex_link_saved_without_a_name_is_found_as_before_and_named_by_the_next_edit() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "20 mm", "name": "Top"}));
     run(&mut s, "sketch.project", json!({"refs": [{"vertex": [100, 50, 20], "body": "Body1"}]}));
@@ -404,7 +404,7 @@ fn a_vertex_link_saved_without_a_name_is_found_as_before_and_named_by_the_next_e
     let links = saved["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.pointer_mut("/sketch/links")?.as_array_mut());
     let removed = links.flatten().filter_map(|l| l.as_object_mut()?.remove("vertex_name")).count();
     assert_eq!(removed, 1, "the one projected vertex");
-    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert_eq!(stored(&s).vertex_name, None);
     assert_eq!(trouble(&s), "");
     set_width(&mut s, 100.2);
@@ -427,7 +427,7 @@ fn a_vertex_link_saved_without_a_name_is_found_as_before_and_named_by_the_next_e
 /// keeps both projected vertices distinct instead of collapsing to a zero-length line.
 #[test]
 fn dependent_sketch_on_extruded_corners_survives_parameter_jump_15324() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "Hoehe", "expression": "7 mm"}));
     // Two distinct vertices at (10, 0, 7) and (10, 1.5, 7): spaced 1.5 mm apart, with an angled
     // wall after (10, 1.5) so the corner is never fused coplanarly. When Hoehe jumps 7 -> 9 mm,
@@ -468,7 +468,7 @@ fn dependent_sketch_on_extruded_corners_survives_parameter_jump_15324() {
 /// gives one circle (its centre and radius), not two arcs.
 #[test]
 fn a_cylinders_end_circle_projects_as_one_circle() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc"}));
     run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": 12}));
     run(&mut s, "sketch.finish", json!({}));
@@ -487,7 +487,7 @@ fn a_cylinders_end_circle_projects_as_one_circle() {
 
 /// The closed-path sweep "Tube" with the sketch "Top" projecting its outer top corner.
 fn tube_with_projected_corner() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "Hoehe", "expression": "6 mm"}));
     // The corners are rounded unevenly: walls that mirror each other would tie when their pieces
     // are numbered by place, and which of them is first then follows the tessellation.
@@ -556,7 +556,7 @@ fn a_dropped_vertex_name_of_a_design_opened_rolled_back_is_stored_as_it_opens() 
         }
     }
     doc.marker = Some(sweep);
-    let mut s = Session::opened_at(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap(), None, None);
+    let mut s = crate::session_opened_at(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap(), None, None);
     let l = s.doc.sketch(top).unwrap().links[0].clone();
     assert!(!l.name_dropped && l.vertex_name.as_deref() == Some(want.as_str()), "stored at open: {l:?}");
     run(&mut s, "timeline.roll_to", json!({"position": "end"}));

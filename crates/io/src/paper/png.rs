@@ -38,7 +38,7 @@ use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pi
 use solidcraft_doc::drawing::{DEFAULT_DPI, MAX_DPI, MIN_DPI};
 
 use super::flatten::flatten;
-use super::{NANOMETRES, PaperColour};
+use super::{Lines, NANOMETRES, PaperColour, line_role};
 use crate::{IoError, Result};
 
 /// The resolutions a sheet PNG may have, in dots per inch: a sheet's.
@@ -96,10 +96,16 @@ pub struct PngReport {
 
 /// The scene as a sheet PNG written to `out`, its pictures' pixels from `pictures`.
 pub fn paper_png(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: impl Write) -> Result<PngReport> {
-    write(scene, options, pictures, out, BAND_BYTES)
+    paper_png_with(scene, options, Lines::default(), pictures, out)
 }
 
-fn write(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: impl Write, band_bytes: usize) -> Result<PngReport> {
+/// [`paper_png`], its lines coloured as `lines` says when the PNG holds colour on white paper (Rgb,
+/// Transparent): a grey or black and white PNG, or one on a coloured paper, is one ink.
+pub fn paper_png_with(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pictures, out: impl Write) -> Result<PngReport> {
+    write(scene, options, lines, pictures, out, BAND_BYTES)
+}
+
+fn write(scene: &Prepared, options: PngOptions, lines: Lines, pictures: &dyn Pictures, out: impl Write, band_bytes: usize) -> Result<PngReport> {
     let PngOptions { dpi, colour } = options;
     if !DPI.contains(&dpi) {
         return Err(IoError::Invalid(format!("a sheet PNG is 25 to 2400 dpi, not {dpi}")));
@@ -113,36 +119,41 @@ fn write(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: im
     let px = dpi / 25.4e6; // pixels a nanometre
     let pixels = [grid.width, grid.height];
     let mut sheet = Sheet { px, height: on.size.y as f64, tolerance: 0.125 / px, points: 0 };
-    let mut shapes = Vec::new();
-    for item in on.groups.iter().flat_map(|g| &g.items) {
-        match item {
-            GridItem::Stroke { width, path, dashes } => {
-                let mut builder = PathBuilder::new();
-                sheet.trace(&mut builder, path)?;
-                let Some(mut line) = builder.finish() else { continue };
-                if let Some(dashes) = dashes {
-                    let Some(dashed) = sheet.dash(&line, dashes)? else { continue };
-                    line = dashed;
+    let ink = if matches!(colour, PngColour::On(_)) { solid(PaperColour::INK) } else { Color::BLACK };
+    let tints = lines.on_white().filter(|_| matches!(colour, PngColour::Rgb | PngColour::Transparent)).map(|all| all.map(solid));
+    // Each shape with the colour it is painted in.
+    let mut shapes: Vec<(Shape, Color)> = Vec::new();
+    for group in &on.groups {
+        for item in &group.items {
+            let made = match item {
+                GridItem::Stroke { width, path, dashes } => {
+                    let mut builder = PathBuilder::new();
+                    sheet.trace(&mut builder, path)?;
+                    let Some(mut line) = builder.finish() else { continue };
+                    if let Some(dashes) = dashes {
+                        let Some(dashed) = sheet.dash(&line, dashes)? else { continue };
+                        line = dashed;
+                    }
+                    let width = (*width as f64 * px) as f32;
+                    let stroke = Stroke {
+                        width: if colour == PngColour::BlackWhite { width.max(1.0) } else { width },
+                        miter_limit: 4.0,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        dash: None,
+                    };
+                    // A line under a pixel wide is drawn as tiny-skia's hairline, its coverage scaled by its
+                    // width: its outline would fall between the rows the rasteriser samples and vanish.
+                    let thin = colour != PngColour::BlackWhite && width < 1.0;
+                    if thin { Some(Shape::Thin(line, stroke)) } else { line.stroke(&stroke, 1.0).map(Shape::Fill) }
                 }
-                let width = (*width as f64 * px) as f32;
-                let stroke = Stroke {
-                    width: if colour == PngColour::BlackWhite { width.max(1.0) } else { width },
-                    miter_limit: 4.0,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    dash: None,
-                };
-                // A line under a pixel wide is drawn as tiny-skia's hairline, its coverage scaled by its
-                // width: its outline would fall between the rows the rasteriser samples and vanish.
-                let thin = colour != PngColour::BlackWhite && width < 1.0;
-                shapes.extend(if thin { Some(Shape::Thin(line, stroke)) } else { line.stroke(&stroke, 1.0).map(Shape::Fill) });
-            }
-            GridItem::Fill { loops } => shapes.extend(sheet.traced(loops)?.map(Shape::EvenOdd)),
-            // Glyphs' contours may overlap, so they fill nonzero, as SVG fills them.
-            GridItem::Text { loops, .. } => shapes.extend(sheet.traced(loops)?.map(Shape::Fill)),
-            GridItem::Picture { picture, clip, visible } => {
-                shapes.extend(grid.window(*visible).map(|window| Shape::Picture(*picture, window, *clip)))
-            }
+                GridItem::Fill { loops } => sheet.traced(loops)?.map(Shape::EvenOdd),
+                // Glyphs' contours may overlap, so they fill nonzero, as SVG fills them.
+                GridItem::Text { loops, .. } => sheet.traced(loops)?.map(Shape::Fill),
+                GridItem::Picture { picture, clip, visible } => grid.window(*visible).map(|window| Shape::Picture(*picture, window, *clip)),
+            };
+            let tint = tints.map_or(ink, |tints| line_role(group.kind, item.into()).colour(ink, tints));
+            shapes.extend(made.map(|shape| (shape, tint)));
         }
     }
     let png_error = |e: png::EncodingError| IoError::Invalid(format!("the sheet PNG: {e}"));
@@ -161,13 +172,12 @@ fn write(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: im
     // A hairline reaches at most a pixel past its line: into the margin rows, never a written one.
     let spans: Vec<(f32, f32)> = shapes
         .iter()
-        .map(|shape| match shape {
+        .map(|(shape, _)| match shape {
             Shape::Fill(path) | Shape::EvenOdd(path) | Shape::Thin(path, _) => (path.bounds().top(), path.bounds().bottom()),
             Shape::Picture(_, window, _) => (window.y0 as f32, window.y1 as f32),
         })
         .collect();
     let mut paint = Paint { anti_alias: colour != PngColour::BlackWhite, ..Paint::default() };
-    paint.set_color(if matches!(colour, PngColour::On(_)) { solid(PaperColour::INK) } else { Color::BLACK });
     let paper = match colour {
         PngColour::Transparent => Color::TRANSPARENT,
         PngColour::On(paper) => solid(paper.rgb()),
@@ -189,8 +199,9 @@ fn write(scene: &Prepared, options: PngOptions, pictures: &dyn Pictures, out: im
         let n = rows.min(pixels[1] - top);
         band.fill(paper);
         let shift = Transform::from_translate(0.0, MARGIN as f32 - top as f32);
-        for (shape, (y0, y1)) in shapes.iter().zip(&spans) {
+        for ((shape, tint), (y0, y1)) in shapes.iter().zip(&spans) {
             if *y1 >= top as f32 - MARGIN as f32 && *y0 <= (top + n + MARGIN) as f32 {
+                paint.set_color(*tint);
                 match shape {
                     Shape::Fill(path) => band.fill_path(path, &paint, FillRule::Winding, shift, None),
                     Shape::EvenOdd(path) => band.fill_path(path, &paint, FillRule::EvenOdd, shift, None),

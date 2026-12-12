@@ -1,5 +1,6 @@
 //! Rotations for the solver: a 3×3 matrix and a unit quaternion.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel_api::Vec3;
@@ -108,7 +109,7 @@ impl Quat {
     pub fn from_axis_angle(axis: Vec3, angle: f64) -> Quat {
         match axis.normalized() {
             Some(a) => {
-                let (s, c) = (angle * 0.5).sin_cos();
+                let (s, c) = (angle * 0.5).det_sin_cos();
                 Quat { w: c, x: a.x * s, y: a.y * s, z: a.z * s }
             }
             None => Quat::IDENTITY,
@@ -119,7 +120,7 @@ impl Quat {
         // sin(θ/2)/θ by its series for small turns: a projection's corrections are far below
         // the length a direction can be normalised from.
         let angle = v.len();
-        let (s, c) = (angle * 0.5).sin_cos();
+        let (s, c) = (angle * 0.5).det_sin_cos();
         let k = if angle < 1e-4 { 0.5 - angle * angle / 48.0 } else { s / angle };
         if !k.is_finite() || !v.is_finite() {
             return Quat::IDENTITY;
@@ -198,6 +199,6 @@ impl Quat {
         if s < 1e-12 {
             return q.vec() * 2.0;
         }
-        q.vec() * (2.0 * s.atan2(q.w) / s)
+        q.vec() * (2.0 * s.det_atan2(q.w) / s)
     }
 }

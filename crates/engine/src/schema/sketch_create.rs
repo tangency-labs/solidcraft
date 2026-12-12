@@ -811,14 +811,16 @@ fn three_tangent_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = slot_center_required)]
 pub struct SlotCenterPointParams {
-    /// The slot's centre, [x, y] in mm.
+    /// The slot's centre, [x, y] in mm. A coordinate typed as an expression over the design's
+    /// parameters fixes the centre where they put it, so the slot follows them.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub center: Option<PointXY>,
-    /// The centre of one end arc, [x, y] in mm; the other end is its mirror image through `center`.
+    #[schemars(with = "CornerPoint")]
+    pub center: Option<CornerPoint>,
+    /// The centre of one end arc, [x, y] in mm, given as `center` is; the other end is its mirror
+    /// image through `center`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "PointXY")]
-    pub end: Option<PointXY>,
+    #[schemars(with = "CornerPoint")]
+    pub end: Option<CornerPoint>,
     /// The slot's width, in mm: a number, or an expression over the design's parameters, which
     /// makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -1370,6 +1372,9 @@ pub struct BlendCurveParams {
     /// g1 (the default), g2, g3 or g4.
     #[serde(default)]
     pub continuity: Option<BlendContinuity>,
+    /// Make the blend curve construction geometry, which is not part of a profile. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -1530,6 +1535,7 @@ fn text_height<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Erro
             return refuse("`height` must be a length in mm, or an expression");
         }
         match v.as_f64() {
+            Some(h) if h >= 1e5 => refuse("`height` must be less than 100000 mm"),
             Some(h) if !(h > 1e-6 && h < 1e5) => refuse("`height` must be positive"),
             _ => Ok(v),
         }
@@ -1587,6 +1593,18 @@ fn word_pattern(words: &[&str]) -> String {
 
 fn text_align_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "pattern": word_pattern(&["left", "center", "centre", "right"])})
+}
+
+/// A text's `vertical_align`: the words the handler takes, either case.
+fn text_vertical_align<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    nullable(d, |v| match v {
+        Value::String(a) if matches!(a.trim().to_ascii_lowercase().as_str(), "baseline" | "top" | "middle" | "center" | "centre" | "bottom") => Ok(a),
+        _ => refuse("`vertical_align` must be baseline, top, middle or bottom"),
+    })
+}
+
+fn text_vertical_align_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "pattern": word_pattern(&["baseline", "top", "middle", "center", "centre", "bottom"])})
 }
 
 /// A text's `letter_spacing`: a number of mm, or an expression.
@@ -1681,6 +1699,11 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_align", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_align_schema")]
     pub align: Option<String>,
+    /// The block of lines against `at`, or the path: baseline (the first line's), top, middle (or
+    /// center, centre) or bottom, either case. Default: baseline. When editing, kept when left out.
+    #[serde(default, deserialize_with = "text_vertical_align", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_vertical_align_schema")]
+    pub vertical_align: Option<String>,
     /// Extra space between letters: a number of mm or an expression. Default: 0. When editing,
     /// kept when left out.
     #[serde(default, deserialize_with = "text_letter_spacing", skip_serializing_if = "Option::is_none")]

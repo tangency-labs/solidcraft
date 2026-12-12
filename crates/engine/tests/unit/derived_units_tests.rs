@@ -5,6 +5,7 @@
 //! number is read in the design's units of the moment, so switching a millimetre design to
 //! inches made such a sphere 25.4 times larger.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -83,7 +84,7 @@ fn inputs(s: &Session, feature: usize) -> Vec<String> {
 
 #[test]
 fn bare_diameters_keep_their_size_when_the_units_change() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.sphere", json!({"diameter": 20, "body_name": "Ball"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 10, "base": [50, 0, 0], "body_name": "Can"}));
     let ball = shape(&mut s, "Ball");
@@ -101,13 +102,13 @@ fn bare_diameters_keep_their_size_when_the_units_change() {
 
 #[test]
 fn bare_diameters_typed_in_an_inch_design_mean_inches() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "solid.sphere", json!({"diameter": 2, "body_name": "Ball"}));
     // The base is a point: its bare numbers are millimetres.
     run(&mut s, "solid.cylinder", json!({"diameter": 1, "height": 2, "base": [100, 0, 0], "body_name": "Can"}));
     let ball = shape(&mut s, "Ball");
-    assert!(rel(ball.volume, 4.0 / 3.0 * PI * 25.4f64.powi(3)) < 1e-3, "{ball:?}");
+    assert!(rel(ball.volume, 4.0 / 3.0 * PI * 25.4f64.det_powi(3)) < 1e-3, "{ball:?}");
     assert!((ball.size(0) - 50.8).abs() < 1e-3, "{ball:?}");
     let can = shape(&mut s, "Can");
     assert!(rel(can.volume, PI * 12.7 * 12.7 * 50.8) < 1e-3, "{can:?}");
@@ -124,7 +125,7 @@ fn extent(s: &Session, body: &str) -> f64 {
 #[test]
 fn coil_pitch_and_revolutions_keep_their_size_when_the_units_change() {
     use std::f64::consts::TAU;
-    let mut s = Session::default();
+    let mut s = crate::session();
     // Height and revolutions give the pitch.
     run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 2, "height": 16, "section_size": 4, "body_name": "A"}));
     // Height and pitch give the revolutions: a height with its unit next to a bare pitch, both
@@ -146,11 +147,11 @@ fn coil_pitch_and_revolutions_keep_their_size_when_the_units_change() {
         assert!(now.iter().zip(&before).all(|(a, b)| rel(*a, *b) < 1e-9), "{u}: {before:?} became {now:?}");
     }
     // In an inch design the same bare numbers are inches.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "solid.coil", json!({"diameter": 2, "revolutions": 2, "height": 0.8, "section_size": 0.2, "body_name": "A"}));
     let a = shape(&mut s, "A");
-    assert!(rel(a.volume, PI * 2.54f64.powi(2) * TAU * 25.4 * 2.0) < 1e-3, "{a:?}");
+    assert!(rel(a.volume, PI * 2.54f64.det_powi(2) * TAU * 25.4 * 2.0) < 1e-3, "{a:?}");
     let before = extent(&s, "A");
     run(&mut s, "document.units", json!({"units": "mm"}));
     assert!(rel(extent(&s, "A"), before) < 1e-9, "{before} became {}", extent(&s, "A"));
@@ -159,7 +160,7 @@ fn coil_pitch_and_revolutions_keep_their_size_when_the_units_change() {
 #[test]
 fn a_box_placed_by_its_centre_reads_its_sizes_in_the_design_units() {
     // An inch design: bare sizes are inches, the centre's bare numbers millimetres.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "document.units", json!({"units": "in"}));
     run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "center": [0, 0, 0], "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "center": ["10 mm", 100, 0], "body_name": "B"}));
@@ -169,7 +170,7 @@ fn a_box_placed_by_its_centre_reads_its_sizes_in_the_design_units() {
     assert!((b.bbox[0] + 15.4).abs() < 1e-6 && (b.bbox[3] - 35.4).abs() < 1e-6 && (b.bbox[1] - 87.3).abs() < 1e-6, "{b:?}");
     keeps_shape_through(&mut s, &["mm", "in"]);
     // A millimetre design: a centre in inches and a bare size in millimetres.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "center": ["0.5 in", 0, 0], "body_name": "C"}));
     let c = shape(&mut s, "C");
     assert!((c.bbox[0] - 12.2).abs() < 1e-6 && (c.bbox[3] - 13.2).abs() < 1e-6, "{c:?}");
@@ -181,7 +182,7 @@ fn a_box_placed_by_its_centre_reads_its_sizes_in_the_design_units() {
 #[test]
 fn a_box_placed_by_its_centre_stays_centred_when_its_size_changes() {
     let near = |a: [f64; 6], b: [f64; 6]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6);
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "center": [0, 0, 0], "name": "Box", "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [50, 0, 0], "name": "Corner", "body_name": "B"}));
     assert!(near(shape(&mut s, "A").bbox, [-10.0, -5.0, -5.0, 10.0, 5.0, 5.0]), "{:?}", shape(&mut s, "A"));
@@ -191,7 +192,7 @@ fn a_box_placed_by_its_centre_stays_centred_when_its_size_changes() {
     assert!(rel(a.volume, 3000.0) < 1e-9, "{a:?}");
     run(&mut s, "timeline.edit", json!({"feature": "Corner", "set": {"length": "30"}}));
     assert!(near(shape(&mut s, "B").bbox, [50.0, 0.0, 0.0, 80.0, 10.0, 10.0]), "{:?}", shape(&mut s, "B"));
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     run(&mut reopened, "timeline.edit", json!({"feature": "Box", "set": {"width": "20", "height": "4"}}));
     assert!(near(shape(&mut reopened, "A").bbox, [-15.0, -10.0, -2.0, 15.0, 10.0, 2.0]), "{:?}", shape(&mut reopened, "A"));
     keeps_shape_through(&mut reopened, &["in", "mm"]);
@@ -200,13 +201,13 @@ fn a_box_placed_by_its_centre_stays_centred_when_its_size_changes() {
 #[test]
 fn press_pull_keeps_its_distance_when_the_units_change() {
     // A face pushed in: the cut's depth is the distance's size.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
     run(&mut s, "solid.press_pull", json!({"face": [20, 15, 20], "distance": -5}));
     assert!(rel(shape(&mut s, "Block").volume, 40.0 * 30.0 * 15.0) < 1e-9);
     keeps_shape_through(&mut s, &["in", "mm"]);
     // A fillet's face: its radius grows by the distance.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
     run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 3, "name": "Round"}));
     let corner = |r: f64| (4.0 - PI) * r * r / 4.0 * 20.0;
@@ -224,12 +225,27 @@ fn press_pull_keeps_its_distance_when_the_units_change() {
     keeps_shape_through(&mut s, &["mm", "in"]);
 }
 
+/// A distance typed with a decimal comma, as a mixed number or after a formula's `=` is a bare
+/// number as much as `-2.5` is: pushed in, the face goes as deep, and the cut keeps that depth
+/// when the units change. It was stored as `-(-2,5)`, which is read in the design's units.
+#[test]
+fn press_pull_keeps_a_distance_typed_with_a_comma_or_as_a_fraction() {
+    for typed in ["-2,5", "-2 1/2", "=-2.5"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.press_pull", json!({"face": [20, 15, 20], "distance": typed}));
+        assert!(rel(shape(&mut s, "Block").volume, 40.0 * 30.0 * 17.5) < 1e-9, "{typed}");
+        assert_eq!(inputs(&s, s.doc.features.len() - 1), ["2.5"], "{typed}");
+        keeps_shape_through(&mut s, &["in", "mm"]);
+    }
+}
+
 /// A diameter that refers to a unit-less parameter is left as typed: the parameter is read in
 /// the design's units, and when they change it keeps the old one written in, so the part keeps
 /// its size as it did before.
 #[test]
 fn a_diameter_from_a_unitless_parameter_is_left_as_typed() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "20", "unit": ""}));
     run(&mut s, "solid.sphere", json!({"diameter": "w", "body_name": "Ball"}));
     assert_eq!(inputs(&s, 0), ["(w) / 2"]);
@@ -241,7 +257,7 @@ fn a_diameter_from_a_unitless_parameter_is_left_as_typed() {
 /// did: the whole expression is read in the design's units.
 #[test]
 fn bare_numbers_beside_a_unitless_expression_stay_bare() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.coil", json!({"diameter": 40, "height": 16, "pitch": "2 * 4", "section_size": 4, "body_name": "A"}));
     assert_eq!(inputs(&s, 0)[2], "(16) / (2 * 4)", "the revolutions");
     assert!(s.model.result(s.doc.features[0].id).is_some_and(|r| r.error.is_none()));

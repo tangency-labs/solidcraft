@@ -1,6 +1,5 @@
 use cad_values::Vec3;
 use serde_json::json;
-use solidcraft_engine::Session;
 
 use super::*;
 use crate::Services;
@@ -25,7 +24,7 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).
 fn plate_and_block() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     for (name, size, corner) in [("Plate", [100, 100, 10], [0, 0, 0]), ("Block", [20, 20, 20], [30, 40, 50])] {
         run("component.activate", json!({"component": "root"}));
@@ -274,7 +273,7 @@ fn a_datum_reference_names_its_part() {
     app.start("assembly.constraint.create");
     let mut d = app.dialog.take().unwrap();
     d.active = 0;
-    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into() });
+    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into(), feature: None });
     d.active = 1;
     // The block now stands on the plate's XY plane (z 0 to 20, through the plate): its top, at z 20,
     // is its own face (its bottom lies on the plate's).
@@ -531,4 +530,103 @@ fn a_remembered_rule_that_does_not_fit_the_picks_leaves_the_usual_rule() {
     pick_again(&mut h.app, [Vec3::new(95.0, 95.0, 10.0), Vec3::new(49.0, 59.0, 50.0)]);
     shown(&mut h.app);
     assert_eq!(form(&mut h.app).rule, Some(Constraint::Flush));
+}
+
+/// Picking a 180° semicircular slot arc (on a blind slot floor, where the floor face normal points
+/// opposite the cylinder end axis) and a round hole in the Constrain dialog offers Concentric and
+/// applies cleanly without falling back to a static Point (#30846).
+#[test]
+fn concentric_between_blind_slot_arc_and_round_hole_succeeds_in_dialog() {
+    let mut s = solidcraft_engine_app::session();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("component.create", json!({"name": "Pegboard"}));
+    run("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 20]}));
+    run("solid.cylinder", json!({"base": [30, 30, 19], "axis": [0, 0, 1], "radius": 4, "height": 7, "operation": "cut"}));
+    run("component.activate", json!({"component": "root"}));
+    run("occurrence.ground", json!({"occurrence": "Pegboard:1", "grounded": true}));
+
+    run("component.create", json!({"name": "Lower"}));
+    run("solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [50, 20, 0]}));
+    run("sketch.create", json!({"plane": {"face": [51, 21, 10]}}));
+    run("sketch.slot.center_to_center", json!({"p0": [80, 40], "p1": [80, 50], "width": 8}));
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"distance": 4, "direction": "negative", "operation": "cut"}));
+    run("component.activate", json!({"component": "root"}));
+
+    let mut app = SolveApp::new(s, Services::default());
+    let round_edge_at = |app: &SolveApp, centre: Vec3| -> Sel {
+        let st = app.session.world_state().unwrap();
+        for b in &st.bodies {
+            let m = b.mesh();
+            for (i, e) in m.edges.iter().enumerate() {
+                if let Some(ec) = solidcraft_engine::kernel::edge_circle(&b.body, i)
+                    && (ec.center.x - centre.x).abs() < 1e-4
+                    && (ec.center.y - centre.y).abs() < 1e-4
+                    && (ec.center.z - centre.z).abs() < 1e-4
+                {
+                    let pt = e.get(e.len() / 2).copied().unwrap_or(ec.start);
+                    return Sel::Edge { body: b.name.clone(), index: i, point: pt };
+                }
+            }
+        }
+        panic!("no circular edge centred at {centre:?}");
+    };
+
+    let slot_arc = round_edge_at(&app, Vec3::new(80.0, 50.0, 6.0));
+    let hole_rim = round_edge_at(&app, Vec3::new(30.0, 30.0, 25.0));
+
+    app.start("assembly.constraint.create");
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.pick(&app.session, slot_arc);
+    d.active = 1;
+    d.pick(&app.session, hole_rim);
+    app.dialog = Some(d);
+    shown(&mut app);
+    assert_eq!(form(&mut app).rule, Some(Constraint::Concentric));
+
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "assembly.constraint.create");
+    assert_eq!(cmds[0].1["type"], json!("concentric"));
+    for (id, p) in cmds {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.doc.assembly.joints.len(), 1);
+    assert_eq!(app.session.doc.assembly.joints[0].constraint, Some(Constraint::Concentric));
+    let lower_occ = occ(&app, "Lower:1");
+    let t = joints::occurrence_world(&app.session.doc, lower_occ);
+    let aligned = solidcraft_engine::doc::apply_point(&t, Vec3::new(80.0, 50.0, 6.0));
+    assert!((aligned.x - 30.0).abs() < 1e-5 && (aligned.y - 30.0).abs() < 1e-5, "{aligned:?}");
+
+    // Straight-edge midpoint offered from a vertical face keeps picked_snap's +Z in Constrain
+    // (face_tied only applies to circle-centre picks).
+    let mut app_mid = plate_and_block();
+    app_mid.start("assembly.constraint.create");
+    let mut d = app_mid.dialog.take().unwrap();
+    let mid_sel = Sel::Vertex { body: "Plate:1".into(), point: Vec3::new(100.0, 20.0, 5.0) };
+    d.inputs[0].items.push(mid_sel.clone());
+    d.inputs[0].from_face.push((
+        mid_sel.clone(),
+        solidcraft_engine::snap::SnapKind::Middle,
+        solidcraft_engine::snap::SnapSource {
+            face: Some(Vec3::new(100.0, 20.0, 5.0)),
+            normal: Some(Vec3::X),
+            edge: Some(Vec3::new(100.0, 20.0, 5.0)),
+        },
+    ));
+    let other_face = face(&app_mid, Vec3::new(10.0, 20.0, 10.0));
+    d.inputs[1].items.push(other_face);
+    let [(s0, snap0), _] = picks(&app_mid, &d.inputs).expect("midpoint pick resolves");
+    assert_eq!(s0, mid_sel);
+    assert!(snap0.z.x.abs() < 1e-6 && snap0.z.y.abs() < 1e-6 && (snap0.z.z - 1.0).abs() < 1e-6, "expected +Z, got {:?}", snap0.z);
+
+    // A pointed cone picked near its apex shows its base rim (matching the engine), never the apex.
+    let mut cone_s = solidcraft_engine_app::session();
+    cone_s.execute("solid.cone", &json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "top_radius": 0, "height": 20})).unwrap();
+    let st = cone_s.model.state();
+    let b = &st.bodies[0];
+    let cone_idx = (0..b.body.face_count()).find(|&f| solidcraft_engine::kernel::cone_face(&b.body, f).is_some()).expect("cone face");
+    let near_tip = Sel::Face { body: b.name.clone(), index: cone_idx, point: Vec3::new(1.0, 0.0, 18.0) };
+    let snap = crate::dialogs_assembly::snap_of(&cone_s, &near_tip).expect("cone snap");
+    assert!(snap.at.z.abs() < 1e-5, "pointed cone snap must lie on base rim z=0, got {:?}", snap.at);
 }

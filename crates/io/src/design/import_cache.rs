@@ -119,14 +119,15 @@ impl ImportCache {
         Self { directory: self.directory.join(name), budget: self.budget }
     }
 
-    /// The key of the model this build evaluated for the design `document` (its JSON as read from
-    /// the file) opened from `file`: what an open that had to rebuild the design keeps, so the next
+    /// The key of the model this build evaluated for the design read from `content`
+    /// ([`crate::DesignFile::content`]: what its file holds and the format this build read it as)
+    /// opened from `file`: what an open that had to rebuild the design keeps, so the next
     /// open of the same design in this build takes it instead of rebuilding again. The file's path
     /// is part of it (a design may read files beside it, a font), as are the cache's format and
     /// the kernel by name ([`native_cache::kept_identity`]): never the build's version, commit or
     /// source, so a later build takes it as it takes a design's own saved model.
-    pub fn design_key(document: &[u8], file: &str) -> String {
-        digest(json!(["opened-design", digest(document), file, native_cache::kept_identity()]).to_string().as_bytes())
+    pub fn design_key(content: &str, file: &str) -> String {
+        digest(json!(["opened-design", content, file, native_cache::kept_identity()]).to_string().as_bytes())
     }
 
     /// The model kept for a design as `key` ([`Self::design_key`], [`Self::write`]), and whether
