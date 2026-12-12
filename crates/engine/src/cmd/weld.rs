@@ -3,8 +3,9 @@
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
-    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
+    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldEditParams, WeldEdited,
+    WeldExecutionClass, WeldExecutionClassParams, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusParams,
+    WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -15,6 +16,7 @@ use solidcraft_doc::weld_symbol_place::Placement;
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
+const STANDARD: TypedContract<WeldDesignStandardParams> = TypedContract::new();
 const EXECUTION_CLASS: TypedContract<WeldExecutionClassParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
@@ -31,6 +33,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.execution_class", "Execution Class", crate::checked!("weld.execution_class", execution_class))
         .icon("weld").contract(&EXECUTION_CLASS).output(output_schema_for::<WeldExecutionClass>)
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given; nothing is derived from it"),
+    CommandSpec::new("weld.standard", "Weld Standard", crate::checked!("weld.standard", standard))
+        .icon("weld").contract(&STANDARD).output(output_schema_for::<WeldDesignStandard>)
+        .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, and a new weld takes it when it names none; clear?: true removes only the design default (existing welds keep their standards, new welds then take the panel's preference); neither: reads it → standard (null when none)"),
     CommandSpec::new("weld.size_up_to", "Size Up To", crate::checked!("weld.size_up_to", size_up_to))
         .icon("weld").noundo().read_only().contract(&SIZE_UP_TO).output(output_schema_for::<WeldSizeMeasured>)
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
@@ -220,6 +225,12 @@ fn settings_from(s: &Session, cmd: &str, p: &Value) -> Result<(WeldSettings, Opt
         };
         raw.insert("size".into(), sizes);
     }
+    // A weld that names no standard takes the design's (W42).
+    if !raw.contains_key("symbol_standard")
+        && let Some(standard) = &s.doc.weld_standard
+    {
+        raw.insert("symbol_standard".into(), Value::String(standard.clone()));
+    }
     if !raw.contains_key("face") && raw.get("weld_type").and_then(Value::as_str).is_some_and(|t| matches!(t, "butt" | "plug")) {
         raw.insert("face".into(), serde_json::json!("flat"));
     }
@@ -271,6 +282,33 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
     let record = s.doc_mut().welds.remove(index);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// The design's weld symbol standard (#24180 W42): set, cleared or read. One standard per design:
+/// setting or changing it rewrites every weld's `symbol_standard` to it, in the same undo step,
+/// because ISO 2553:2019 (4.7.2.1, Table 5) marks the side differently in system A and B, so a
+/// drawing that mixes them misreads. Clearing removes only the design default: existing welds
+/// keep their standards, and new welds fall back to the panel's preference. Setting the standard
+/// it already has, or reading it, changes nothing (no undo step).
+fn standard(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_doc::weld::SYMBOL_STANDARDS;
+    const CMD: &str = "weld.standard";
+    let params: WeldDesignStandardParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let standard = match (params.standard, params.clear.unwrap_or(false)) {
+        (Some(_), true) => return Err(bad(CMD, "give standard or clear, not both")),
+        (Some(name), false) if SYMBOL_STANDARDS.contains(&name.as_str()) => Some(name),
+        (Some(_), false) => return Err(bad(CMD, "standard must be iso2553_2019_a, iso2553_2019_b or aws_a2_4_2020")),
+        (None, true) => None,
+        (None, false) => s.doc.weld_standard.clone(),
+    };
+    if s.doc.weld_standard != standard {
+        if let Some(name) = &standard {
+            for weld in s.doc_mut().welds.iter_mut() {
+                weld.settings.symbol_standard = name.clone();
+            }
+        }
+        s.doc_mut().weld_standard = standard.clone();
+    }
+    serde_json::to_value(WeldDesignStandard { standard, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
