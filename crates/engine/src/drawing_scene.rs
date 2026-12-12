@@ -1423,12 +1423,13 @@ impl Annotation {
 }
 
 /// What a drawing's dimensions read and are set in: its units (the design's, when it follows them),
-/// how it writes a length, its language, its font, and its text direction. A dimension drawn in other
-/// ones is read again.
+/// how it writes a length or decimal, its language, its font, and its text direction. A dimension drawn
+/// in other ones is read again.
 #[derive(Clone, Debug, PartialEq)]
 struct Lettering {
     units: String,
     length_format: solidcraft_doc::drawing::length_format::LengthFormat,
+    number: solidcraft_doc::display_units::NumberFormat,
     language: String,
     font: String,
     text_direction: crate::drawing_dimension_paper::TextDirection,
@@ -1438,9 +1439,11 @@ struct Lettering {
 
 impl Lettering {
     fn of(s: &Session, d: &Drawing) -> Lettering {
+        let units = s.doc.drawing_units(d);
         Lettering {
-            units: s.doc.drawing_units(d).to_string(),
+            units: units.to_string(),
             length_format: d.length_format,
+            number: d.dimension_number_format(units),
             language: d.language.clone(),
             font: d.font.clone(),
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
@@ -2584,14 +2587,7 @@ fn label_place(offset: Option<Vec2>, half: Vec2, boundary: Option<Aabb2>, beside
 /// view's own annotations, drawn here through the view's frame, each on its session in `sessions`, as
 /// the sheet draws them.
 pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, id: u64, placed: &crate::drawing_view::OnSheet) -> Option<Aabb2> {
-    let lettering = Lettering {
-        units: String::new(),
-        length_format: d.length_format,
-        language: d.language.clone(),
-        font: d.font.clone(),
-        text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
-        text_height: d.text_height,
-    };
+    let lettering = Lettering::of(s, d);
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
     let centre = d.view_centre(id).ok()?;
