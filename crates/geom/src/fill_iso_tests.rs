@@ -620,3 +620,53 @@ fn quad_cap_adapter_keeps_source_pieces_intact_on_success_and_refusal() {
     assert!(quad_cap(over.each_ref().map(Vec::as_slice)).is_err());
     assert_eq!(over, saved);
 }
+
+/// A fill is the same wherever the loop is: the tube end G1 (rational arcs) and a square through
+/// a guide point, built about the origin and again a metre and a kilometre away, are the same
+/// surfaces moved. Solved about the world origin, the far tube ends came out 0.005 mm and 7 mm off.
+#[test]
+fn a_fill_far_from_the_origin_is_the_fill_near_it_moved() {
+    let q = std::f64::consts::FRAC_PI_2;
+    let square = [Vec3::new(0.0, 0.0, 2.0), Vec3::new(10.0, 0.0, 2.0), Vec3::new(10.0, 10.0, 2.0), Vec3::new(0.0, 10.0, 2.0)];
+    let fill = |shift: Vec3, guided: bool| -> IsoFill {
+        if guided {
+            let edges: Vec<IsoEdge> = (0..4)
+                .map(|i| IsoEdge {
+                    degree: 1,
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                    points: vec![square[i] + shift, square[(i + 1) % 4] + shift],
+                    weights: None,
+                })
+                .collect();
+            let points = [Vec3::new(5.7, 4.6, 3.0) + shift];
+            iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap()
+        } else {
+            let f = frame(shift + Vec3::Z * 30.0, Vec3::X, Vec3::Y);
+            let edges: Vec<IsoEdge> = (0..4).map(|k| arc(f.clone(), 10.0, [k as f64 * q, (k + 1) as f64 * q], false)).collect();
+            let radial = move |p: Vec3| {
+                let r = p - shift;
+                (Vec3::new(r.x, r.y, 0.0).normalized().unwrap(), Vec3::Z)
+            };
+            iso_fill(&edges, &mut beside_by(&edges, radial), &IsoSpec { tol: 2e-5, ..spec() }).unwrap()
+        }
+    };
+    for guided in [false, true] {
+        let near = fill(Vec3::ZERO, guided);
+        for d in [1e3, 1e6] {
+            let shift = Vec3::new(d, -0.7 * d, 0.3 * d);
+            let far = fill(shift, guided);
+            assert_eq!(far.patches.len(), near.patches.len());
+            let mut worst = 0.0f64;
+            for (a, b) in far.patches.iter().zip(&near.patches) {
+                for i in 0..=8 {
+                    for j in 0..=8 {
+                        let (u, v) = (i as f64 / 8.0, j as f64 / 8.0);
+                        worst = worst.max((a.surface.eval(u, v).unwrap() - shift).dist(b.surface.eval(u, v).unwrap()));
+                    }
+                }
+            }
+            eprintln!("guided {guided}, {d} mm away: the fill is {worst:e} from the near one moved");
+            assert!(worst < 1e-4, "guided {guided}, {d} mm away: {worst}");
+        }
+    }
+}

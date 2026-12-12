@@ -140,7 +140,7 @@ impl ImportHeals {
 /// What one check found.
 #[derive(Clone, Debug)]
 pub(super) enum Outcome {
-    /// It passes (or SMLib refuses the body outright, which the read already said).
+    /// It ran and passes.
     Passes,
     /// It fails, and what SMLib's check found ([`Outcome::why`] words it for the warning): kept
     /// whole so the heal of the part reuses it rather than check the part again.
@@ -172,8 +172,12 @@ pub(super) fn check(job: &Job) -> Outcome {
 /// SMLib's check of `body`, as [`check`] says it.
 fn check_body(body: &Body) -> Outcome {
     match crate::validation::failing_check(body) {
-        Ok(None) => Outcome::Passes,
-        Ok(Some(failure)) => Outcome::NeedsRepair(failure),
+        Ok(crate::validation::Checked::Passed) => Outcome::Passes,
+        Ok(crate::validation::Checked::Failed(failure)) => Outcome::NeedsRepair(failure),
+        // Not a pass: the warning says so, and a healed placement whose check does not run
+        // keeps the part as read ([`heal_item`]). The read never sends a mesh, or a body SMLib
+        // refuses as read, to be checked (it says that itself).
+        Ok(crate::validation::Checked::NotChecked(why)) => Outcome::CouldNotRun(format!("SMLib's check did not run: {why}")),
         Err(_) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Outcome::Stopped,
         Err(e) => Outcome::CouldNotRun(format!("SMLib's check could not run: {e}")),
     }
@@ -822,6 +826,19 @@ impl ImportChecks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An import's check of a part says "not checked" when SMLib's check does not run on it,
+    /// never that it passes.
+    #[test]
+    fn a_part_the_check_does_not_run_on_is_not_reported_as_passing() {
+        use solidcore_record::Vec3;
+        let part = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(check_body(&part), Outcome::Passes));
+        let outcome = crate::validation::with_check_refused(|| check_body(&part));
+        assert!(!matches!(outcome, Outcome::Passes), "{outcome:?}");
+        let why = outcome.why().expect("the import says why");
+        assert_eq!(why, "SMLib's check did not run: not checked: SMLib refuses the body (refused for a test)");
+    }
 
     /// The operations panel reads the stage and how far it is without waiting on the workers,
     /// and its Cancel stops the run: the progress stays until the run ends.
