@@ -4315,8 +4315,10 @@ mod tests {
         assert!(wall.min.y.abs() < 1e-9 && (wall.max.y - 20.0).abs() < 1e-9, "{wall:?}");
         let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((area(&cold, "Wall") - 80.0).abs() < 1e-6 && (area(&cold, "Sheet") - 600.0).abs() < 1e-6);
-        // Without it the wall stays as it was.
+        // Without it the wall stays as it was: undo the edit, then Grow.
         run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "Wall") - 24.0).abs() < 1e-6 && (area(&s, "Sheet") - 400.0).abs() < 1e-6, "{}", area(&s, "Wall"));
         run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "up_to": {"body": "Wall"}}));
         assert!((area(&s, "Sheet") - 600.0).abs() < 1e-6 && (area(&s, "Wall") - 24.0).abs() < 1e-6);
     }

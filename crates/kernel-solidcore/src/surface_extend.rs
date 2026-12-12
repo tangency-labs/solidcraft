@@ -142,8 +142,8 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
     if faces.is_empty() {
         return Ok((out, None));
     }
-    let grown = grown_target(target, &faces, &out, body)?;
-    Ok((out, grown))
+    let grown = grown_target(target, &faces, &out, body, at, opts)?;
+    Ok((out, Some(grown)))
 }
 
 /// [`extend_surface`], and the faces of the target body whose surfaces, extended, cut the
@@ -680,12 +680,15 @@ const GROW_SAMPLES: usize = 7;
 /// the face's surface continued naturally ([`extend_surface`], its neighbours lengthened). On a
 /// plane whose edge the point lies square across from, one round reaches it exactly; on a curved
 /// surface the distance across it is longer than the straight one, and the next round grows on;
-/// a point beyond a corner moves the nearer edge by the distance to the corner, so the face may
-/// grow past what it needs there. The history is over `[target]`, the face the face it was;
-/// `None` where the far end already lies on the target. A solid target, one of several faces, a
-/// face that can't be extended there, and a far end not reached in [`GROW_ROUNDS`] rounds are
-/// refused.
-fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body) -> Result<Option<Body>> {
+/// a point nearest a corner moves an edge through it by the distance to the corner, so the face
+/// may grow past what it needs there. Once every point lies on it, the grown target is checked
+/// whole: `body` extended (at `at`, as `opts` says) up to it as it is must stop on its faces
+/// ([`extend_meeting`] extends none), so a far end that crosses a gap or notch in it between the
+/// points is refused, not left off it (as is one whose points all lie on the target as it was:
+/// `faces` says the extension did not stop on it). The history is over `[target]`, the face the
+/// face it was. A solid target, one of several faces, a face that can't be extended there, a far
+/// end not reached in [`GROW_ROUNDS`] rounds and one that crosses a gap are refused.
+fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
     if !target.is_surface() {
         return Err(KernelError::Invalid(
             "not supported yet: growing a face of a solid body to meet the extension (only a surface body's faces grow; leave the body as it is to stop on its face's surface, extended)"
@@ -724,7 +727,14 @@ fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body) -> Resu
             }
         }
         if past.is_empty() {
-            return Ok(grown);
+            let gap = || cant("part of the extension's far end crosses a gap or notch in it".into());
+            let Some(g) = grown else { return Err(gap()) };
+            let met = ExtendOptions { limit: ExtendLimit::UpToBody(&g), ..*opts };
+            let (_, extended) = extend_meeting(body, at, &met).map_err(|e| cant(e.to_string()))?;
+            if !extended.is_empty() {
+                return Err(gap());
+            }
+            return Ok(g);
         }
         // The edges' middles before any moves: a lengthened neighbour still passes through its
         // old middle.
@@ -764,9 +774,11 @@ fn far_end_points(out: &Body, body: &Body, tol: f64) -> Result<Vec<Vec3>> {
     Ok(points)
 }
 
-/// The boundary edge of `b` nearest `p`, and how far (the kernel's closest point of each edge):
-/// one whose nearest point lies inside it, square across from `p`, before one whose nearest point
-/// is an end (within a billionth of its interval).
+/// The boundary edge of `b` nearest `p`, and how far (the kernel's closest point of each edge),
+/// the nearest first: of edges as near (within a billionth), one whose nearest point lies inside
+/// it, square across from `p`, before one whose nearest point is an end (within a billionth of
+/// its interval). Moved out that far along its surface, an edge square across from `p` reaches
+/// it; one through the corner nearest `p` brings `p` at least onto its side.
 fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
     let form = b.ops_body().ok_or_else(|| failed("grow", "the body has no solidcore form"))?;
     let (ops, order) = &*form;
@@ -781,7 +793,8 @@ fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
         let square = c.parameter > t0.min(t1) + margin && c.parameter < t0.max(t1) - margin;
         let better = match best {
             None => true,
-            Some((_, d, was)) => (square && !was) || (square == was && c.distance < d),
+            Some((_, d, was)) if (c.distance - d).abs() <= 1e-9 * d.max(c.distance) => square && !was,
+            Some((_, d, _)) => c.distance < d,
         };
         if better {
             best = Some((i, c.distance, square));
@@ -1429,8 +1442,8 @@ mod tests {
     /// the extension is met nowhere. A block x 28…34, y 6…14 with a half-round groove (axis along
     /// z through (28, 10), radius 3) facing the edge: the groove's cylinder, extended, would bite
     /// a half disc out of the sheet in front of the block, where there is no body. A stair
-    /// narrower than the edge (x = 15 over y 2…5, x = 18 over y 5…8): the plane x = 15, extended,
-    /// would stop the sheet 3 short of the face x = 18 where the sheet meets it. Tangent and
+    /// narrower than the edge (x = 25 over y 2…5, x = 28 over y 5…8): the plane x = 25, extended,
+    /// would stop the sheet 3 short of the face x = 28 where the sheet meets it. Tangent and
     /// curvature extensions up to a whole body are still not supported.
     #[test]
     fn up_to_a_smaller_body_refused() {
@@ -1454,9 +1467,9 @@ mod tests {
             assert!(e.to_string().contains("don't stop it on those faces"), "{e}");
         }
         let chain = vec![
-            Seg2::Line { a: Vec2::new(15.0, 2.0), b: Vec2::new(15.0, 5.0) },
-            Seg2::Line { a: Vec2::new(15.0, 5.0), b: Vec2::new(18.0, 5.0) },
-            Seg2::Line { a: Vec2::new(18.0, 5.0), b: Vec2::new(18.0, 8.0) },
+            Seg2::Line { a: Vec2::new(25.0, 2.0), b: Vec2::new(25.0, 5.0) },
+            Seg2::Line { a: Vec2::new(25.0, 5.0), b: Vec2::new(28.0, 5.0) },
+            Seg2::Line { a: Vec2::new(28.0, 5.0), b: Vec2::new(28.0, 8.0) },
         ];
         let stair = crate::extrude_sheet(&Plane::XY, &[chain], -2.0, 2.0).unwrap();
         for e in [natural_to(&stair).unwrap_err(), law_to(&stair).unwrap_err()] {
@@ -1520,6 +1533,30 @@ mod tests {
         let across = wall(-5.0, 25.0);
         let (out, grown) = extend_surface_growing_target(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&across), true)).unwrap();
         assert!(rel(area(&out), 600.0) < 1e-9 && grown.is_none(), "{}", area(&out));
+        // A sheet in the plane x = 30 over the polygon `yz` (y, z).
+        let upright = |yz: &[(f64, f64)]| {
+            let plane = Plane { origin: Vec3::new(30.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+            let r = Region2 { outer: Loop2::polygon(&yz.iter().map(|&(y, z)| Vec2::new(y, z)).collect::<Vec<_>>()), holes: vec![] };
+            patch_region(&plane, &r).unwrap()
+        };
+        // A triangle (5, −2), (11, 0), (5, 2) whose apex is nearer the far end's corner (20, 0)
+        // than its base: it grows until the whole far edge x = 30, y 0…20, z = 0 lies on it.
+        let tri = upright(&[(5.0, -2.0), (11.0, 0.0), (5.0, 2.0)]);
+        let (out, grown) = extend_surface_growing_target(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&tri), true)).unwrap();
+        assert!(rel(area(&out), 600.0) < 1e-9, "{}", area(&out));
+        let grown = grown.unwrap();
+        assert_eq!(grown.face_count(), 1);
+        for y in (0..=20).map(f64::from) {
+            assert!(grown.face_at(Vec3::new(30.0, y, 0.0), 1e-7).is_some(), "y = {y}: {:?}", measure(&grown).unwrap().bbox);
+        }
+        // A wall across the whole edge (y −5…25, z −2…2) but for a notch y 13…14 up to z = 1,
+        // between the points along the far edge (y = 2.5 k): stopped on its plane, extended, the
+        // far end crosses the notch, which growing can't close.
+        let notched = upright(&[(-5.0, -2.0), (13.0, -2.0), (13.0, 1.0), (14.0, 1.0), (14.0, -2.0), (25.0, -2.0), (25.0, 2.0), (-5.0, 2.0)]);
+        let to_notched = with(ExtendMode::Natural, ExtendLimit::UpToBody(&notched), true);
+        assert!(rel(area(&extend_surface(&s, &at, &to_notched).unwrap()), 600.0) < 1e-9);
+        let e = extend_surface_growing_target(&s, &at, &to_notched).unwrap_err();
+        assert!(e.to_string().contains("gap or notch"), "{e}");
         let stop = crate::box_solid(Vec3::new(30.0, 5.0, -2.0), Vec3::new(34.0, 11.0, 2.0)).unwrap();
         let e = extend_surface_growing_target(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpToBody(&stop), true)).unwrap_err();
         assert!(e.to_string().contains("solid body"), "{e}");

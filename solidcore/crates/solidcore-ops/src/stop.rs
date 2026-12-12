@@ -55,6 +55,10 @@ const SIDE_SAMPLES: [f64; 7] = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
 /// the binormal into it with that direction.
 const ON_PAST: f64 = 1e-6;
 
+/// [`ON_PAST`] the other way: a piece leads back toward the original surface across a cut edge
+/// where the binormal into it has a part toward the surface below this ([`facing_back`]).
+const BACK_PAST: f64 = -1e-6;
+
 /// What a face or edge stands for through the imprints: for a face, the record faces of the
 /// walls it is a piece of; for an edge, whether it is a body's own edge. An edge carrying none
 /// is new: where a body's face met the walls. `far`: the edge is (a piece of) the far end of an
@@ -322,14 +326,14 @@ pub fn faces_met_first(
             continue;
         };
         let points = cur.edge_points(&rorder, i, MET_POINTS)?;
-        match met.iter_mut().find(|m| m.face == face) {
-            Some(m) => m.points.extend(points),
-            None if met.len() >= MAX_MET_FACES => {
-                return Err(Error::Unsupported(
-                    "the extension meets too many faces of the body first",
-                ));
-            }
-            None => met.push(MetFirst { face, points }),
+        if let Some(m) = met.iter_mut().find(|m| m.face == face) {
+            m.points.extend(points);
+        } else if met.len() >= MAX_MET_FACES {
+            return Err(Error::Unsupported(
+                "the extension meets too many faces of the body first",
+            ));
+        } else {
+            met.push(MetFirst { face, points });
         }
     }
     met.sort_by_key(|m| m.face);
@@ -381,7 +385,7 @@ fn facing_back(cur: &Body, order: &Order, kept: &[usize], feet: &[Feet]) -> Resu
                         else {
                             continue;
                         };
-                        back |= part < -ON_PAST;
+                        back |= part < BACK_PAST;
                     }
                 }
                 if back {
