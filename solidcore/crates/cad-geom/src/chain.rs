@@ -103,9 +103,61 @@ pub fn tangent_chain_order(
     Ok(Some(order))
 }
 
+/// How many stretches the curves with ends `ends` make, curves whose ends meet within `reach`
+/// one stretch (a ring of arcs, or an edge split by a vertex, is one), and the sum of `lengths`,
+/// their lengths: a run of curves in more than one stretch stops at a gap and restarts past it.
+pub fn stretches(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> (usize, f64) {
+    fn root(up: &[usize], mut i: usize) -> usize {
+        while let Some(&next) = up.get(i) {
+            if next == i {
+                break;
+            }
+            i = next;
+        }
+        i
+    }
+    let near = |p: [f64; 3], q: [f64; 3]| {
+        let d = sub(p, q);
+        dot(d, d) <= reach * reach
+    };
+    // each curve's stretch: the lowest curve it is joined to, end to end
+    let mut up: Vec<usize> = (0..ends.len()).collect();
+    for (i, a) in ends.iter().enumerate() {
+        for (j, b) in ends.iter().enumerate().skip(i + 1) {
+            if a.iter().any(|&p| b.iter().any(|&q| near(p, q))) {
+                let (ri, rj) = (root(&up, i), root(&up, j));
+                if let Some(slot) = up.get_mut(ri.max(rj)) {
+                    *slot = ri.min(rj);
+                }
+            }
+        }
+    }
+    let count = (0..ends.len()).filter(|&i| root(&up, i) == i).count();
+    (count, lengths.iter().sum())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two lines meeting end to end are one stretch, a third apart is another, and a ring of
+    /// three arcs' ends (each meeting the next) is one; the lengths add up whatever the count.
+    #[test]
+    fn curves_meeting_end_to_end_are_one_stretch() {
+        let ends = [
+            [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+            [[10.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+            [[30.0, 0.0, 0.0], [40.0, 0.0, 0.0]],
+        ];
+        assert_eq!(stretches(&ends, &[10.0, 10.0, 10.0], 1e-6), (2, 30.0));
+        let ring = [
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]],
+            [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        ];
+        assert_eq!(stretches(&ring, &[1.0, 1.0, 2.0], 1e-6).0, 1);
+        assert_eq!(stretches(&[], &[], 1e-6), (0, 0.0));
+    }
 
     const X: [f64; 3] = [1.0, 0.0, 0.0];
     const Y: [f64; 3] = [0.0, 1.0, 0.0];

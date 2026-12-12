@@ -684,7 +684,7 @@ pub struct MeetRead {
 pub fn stretches(each: &[JointRead], reach: f64) -> (usize, f64) {
     let ends: Vec<[[f64; 3]; 2]> = each.iter().map(|j| j.ends).collect();
     let lengths: Vec<f64> = each.iter().map(|j| j.length).collect();
-    solidcore::blend::weld_bead::stretches(&ends, &lengths, reach)
+    cad_geom::chain::stretches(&ends, &lengths, reach)
 }
 
 /// One joint of a [`Meet`] as [`meet_read`] reads it.
