@@ -366,6 +366,11 @@ struct TrimmedEdge<O> {
     dropped: usize,
     /// (not upstream, #24625) The base vertices of those trim points.
     dropped_vertices: Vec<O>,
+    /// (not upstream, #29694) The edge runs the arc of a closed 3D curve across its seam:
+    /// `interval` is `[a, b + L]` for the arc from `a` on round the seam to `b`, `L` the
+    /// curve's period. It is an interval of the curves only started again inside the other
+    /// arc ([`OffsetGeometryCreation::restarted_curves`]).
+    across_seam: bool,
 }
 
 /// (#22792) An SSI branch of [`OffsetGeometryCreation::mate_edges`] trimmed with periodic
@@ -5058,6 +5063,7 @@ impl OffsetGeometryCreation {
                 uv_curve_other_base,
                 mark,
             )?
+            .filter(|t| !t.across_seam)
             .map(|t| t.interval))
     }
 
@@ -5757,6 +5763,65 @@ impl OffsetGeometryCreation {
         }
     }
 
+    /// (not upstream, #29694) `curves` (an intersection's 3D curve and its two UV curves,
+    /// closed B-splines on one parametrisation) each started again at `start` inside its
+    /// natural interval `[a, b]`: its piece over `[start, b]` joined by its piece over
+    /// `[a, start]`, so that it runs over `[start, start + b - a]` and a parameter `t` of the
+    /// curve below `start` is `t + b - a` of it, at the same point. `None` when a curve is
+    /// not a plain B-spline or its pieces are not end to end (a UV curve closed only round a
+    /// periodic surface), or the joined interval is not that one.
+    ///
+    /// # Errors
+    ///
+    /// Those of the trims.
+    fn restarted_curves<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        curves: [O; 3],
+        start: f64,
+    ) -> Result<Option<[O; 3]>> {
+        let mut restarted = Vec::with_capacity(3);
+        for h in curves {
+            if !matches!(curve_of(brep, h)?.kind(), CurveKind::BSpline(_)) {
+                return Ok(None);
+            }
+            let Some(curve) = b_spline_of(brep, h)? else {
+                return Ok(None);
+            };
+            let ivl = curve.natural_interval();
+            if !(ivl.min() < start && start < ivl.max()) {
+                return Ok(None);
+            }
+            let (mut after, mut before) = (curve.clone(), curve);
+            after.trim(
+                k,
+                &mut Extent1d::from_raw(start, ivl.max()),
+                TrimMode::Silent,
+            )?;
+            before.trim(
+                k,
+                &mut Extent1d::from_raw(ivl.min(), start),
+                TrimMode::Silent,
+            )?;
+            let Ok(joined) = BSplineCurve::create_by_joining(&mut [after, before], None) else {
+                return Ok(None);
+            };
+            let joined_ivl = joined.natural_interval();
+            let same_tol = EFF_ZERO * (1.0 + ivl.max_dimension());
+            if (joined_ivl.min() - start).abs() > same_tol
+                || (joined_ivl.max() - (start + ivl.length())).abs() > same_tol
+            {
+                return Ok(None);
+            }
+            restarted.push(joined);
+        }
+        let mut handles = [curves[0]; 3];
+        for (slot, curve) in handles.iter_mut().zip(restarted) {
+            *slot = store_curve(brep, Curve::from(curve))?;
+        }
+        Ok(Some(handles))
+    }
+
     /// [`Self::trim_extended_edge`] with the order of its trim points: the trim interval,
     /// and whether the edge's offset is inverted (see [`TrimmedEdge`]).
     ///
@@ -5799,6 +5864,7 @@ impl OffsetGeometryCreation {
                 periodic_corner: None,
                 dropped: 0,
                 dropped_vertices: Vec::new(),
+                across_seam: false,
             }));
         }
 
@@ -6806,6 +6872,7 @@ impl OffsetGeometryCreation {
         // parameters at one point, so which of them the search above found is a matter of
         // rounding: without this the edge can take the whole other arc. A closed base edge
         // runs all the way round, so it has no arc to choose.
+        let mut across_seam = false;
         if !brep.edge_is_closed(base_edge)? {
             let nat_ivl = curve_of(brep, curve_3d)?.natural_interval();
             let seam_tol = EFF_ZERO * (1.0 + nat_ivl.max_dimension());
@@ -6842,8 +6909,11 @@ impl OffsetGeometryCreation {
                     } else if distance(hi, seam) <= tol {
                         trim_ivl = Extent1d::from_raw(nat_ivl.min(), trim_ivl.min());
                     } else {
-                        // the arc runs across the seam: no interval of this curve gives it
-                        return Ok(None);
+                        // the arc runs across the seam: no interval of this curve gives it,
+                        // only of the curve started again inside the other arc (#29694)
+                        trim_ivl =
+                            Extent1d::from_raw(trim_ivl.max(), trim_ivl.min() + nat_ivl.length());
+                        across_seam = true;
                     }
                 }
             }
@@ -6864,6 +6934,7 @@ impl OffsetGeometryCreation {
                 periodic_ends,
                 dropped: dropped.iter().filter(|&&d| d).count(),
                 dropped_vertices,
+                across_seam,
             }))
         } else {
             Ok(None)
@@ -8361,7 +8432,7 @@ impl OffsetGeometryCreation {
             periodic_ends,
             dropped_vertices,
             ..
-        }) = trimmed
+        }) = trimmed.filter(|t| !t.across_seam)
         else {
             // TrimExtendedEdge() call did not work: a search that found no cut
             return Err(failed(OP_EXTEND, OffsetFailure::ExtendedEdgeUntrimmed));
@@ -8823,6 +8894,26 @@ impl OffsetGeometryCreation {
             };
 
             // (not upstream) a cut on the curved surface's continuation is no candidate
+            // (#29694) an arc across the seam of the closed curve: the three curves started
+            // again in the middle of the other arc, where its interval is theirs; the arc is
+            // not taken where they cannot be
+            let (my_trim, (c3, uv1, uv2)) = match my_trim {
+                Some(t) if t.across_seam => {
+                    let period = curve_of(brep, c3)?.natural_interval().length();
+                    let start = 0.5 * (t.interval.min() + t.interval.max() - period);
+                    match Self::restarted_curves(k, brep, [c3, uv1, uv2], start)? {
+                        Some([c3, uv1, uv2]) => (
+                            Some(TrimmedEdge {
+                                across_seam: false,
+                                ..t
+                            }),
+                            (c3, uv1, uv2),
+                        ),
+                        None => (None, (c3, uv1, uv2)),
+                    }
+                }
+                t => (t, (c3, uv1, uv2)),
+            };
             let my_trim = match (my_trim, curved_side) {
                 (Some(my_trim), Some((orig_mid, into_curved))) => {
                     let mid_pnt =
@@ -8841,6 +8932,7 @@ impl OffsetGeometryCreation {
                 periodic_corner: my_periodic_corner,
                 dropped: my_dropped,
                 dropped_vertices: my_dropped_vertices,
+                across_seam: _,
             }) = my_trim
             {
                 if !my_periodic_ends.is_empty() {

@@ -127,6 +127,20 @@ pub fn picked_far_side(sk: &Sketch, c: usize, other: usize, at: Vec2) -> bool {
     }
 }
 
+/// [`picked_far_side`] for a dimension that measures along `axis`. Along x or y between two
+/// circles or arcs, the edge measured is the leftmost or rightmost point (the lowest or the
+/// highest), so the click picks it by which side of the centre it lies on along the axis: the
+/// side away from the other circle is the far edge. Where that side cannot be told, and for
+/// an aligned dimension or any other pair, it is [`picked_far_side`].
+pub fn picked_far_side_along(sk: &Sketch, c: usize, other: usize, at: Vec2, axis: LinearAxis) -> bool {
+    let round = |i: usize| matches!(sk.curves.get(i).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    let along = match (axis.dir(), sk.center(c), sk.center(other)) {
+        (Some(dir), Some(centre), Some(o)) if c != other && round(c) && round(other) => cad_geom::sketch::far_side_along(centre, o, at, dir),
+        _ => None,
+    };
+    along.unwrap_or_else(|| picked_far_side(sk, c, other, at))
+}
+
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     use ConstraintKind::*;
@@ -195,12 +209,14 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let edge = centre + u * r;
             DimFrame::Linear { p0: edge, p1: q, dir: unit(q - edge, u) }
         }
-        CircleCircleDistance { a, b, circles, .. } => {
+        CircleCircleDistance { a, b, circles, axis, .. } => {
             // Along the line through the centres, between the edge points that face each other:
             // for nested circles, where the inner one comes nearest the outer one. A far edge is
-            // the edge point that faces away from the other circle.
+            // the edge point that faces away from the other circle. Along x or y, the same edge
+            // points of the circles' reach along it: their leftmost and rightmost points, or
+            // their lowest and highest.
             let ((ca, ra), (cb, rb)) = ((sk.center(a)?, sk.radius(a)?), (sk.center(b)?, sk.radius(b)?));
-            let u = unit(cb - ca, Vec2::X);
+            let u = cad_geom::sketch::apart_along(ca, cb, axis.dir()).1;
             let (p0, p1) = match circles {
                 TwoCircles::Nested if ra >= rb => (cb + u * rb, ca + u * ra),
                 TwoCircles::Nested => (ca - u * ra, cb - u * rb),
@@ -272,15 +288,32 @@ pub fn in_sector(d0: Vec2, sweep: f64, t: Vec2) -> bool {
     t.len() > 1e-12 && t.is_finite() && (t.angle() - d0.angle()).rem_euclid(std::f64::consts::TAU) <= sweep
 }
 
-/// Which way a dimension between two points measures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Which way a dimension between two points, or between two circles or arcs, measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LinearAxis {
     /// The distance between them.
+    #[default]
     Aligned,
     /// Along x.
     Horizontal,
     /// Along y.
     Vertical,
+}
+
+impl LinearAxis {
+    /// Saved only when it is not aligned.
+    pub fn is_aligned(&self) -> bool {
+        *self == LinearAxis::Aligned
+    }
+    /// The axis it measures along: none for the distance between them.
+    pub fn dir(self) -> Option<Vec2> {
+        match self {
+            LinearAxis::Aligned => None,
+            LinearAxis::Horizontal => Some(Vec2::X),
+            LinearAxis::Vertical => Some(Vec2::Y),
+        }
+    }
 }
 
 /// Which way a dimension between `a` and `b` (two points or a line's ends) measures with its text
@@ -300,6 +333,22 @@ pub fn linear_axis(a: Vec2, b: Vec2, text_at: Vec2) -> LinearAxis {
     let Some(end) = cad_geom::sketch::end_passed(a, b, text_at) else { return LinearAxis::Aligned };
     let pull = text_at - end;
     if pull.y.abs() >= pull.x.abs() { LinearAxis::Horizontal } else { LinearAxis::Vertical }
+}
+
+/// Which way a dimension between two circles or arcs measures with its text placed at
+/// `text_at`: [`linear_axis`]'s rule for the two ends of their reach along the line through
+/// their centres, which takes in both centres and the edge points the aligned dimension
+/// `aligned` measures. Across from that reach it is the aligned distance; pulled past an end, up
+/// or down from it the horizontal one, sideways the vertical one.
+pub fn circles_axis(sk: &Sketch, aligned: &ConstraintKind, text_at: Vec2) -> LinearAxis {
+    let ConstraintKind::CircleCircleDistance { a, b, .. } = *aligned else { return LinearAxis::Aligned };
+    let (Some(ca), Some(cb), Some(DimFrame::Linear { p0, p1, dir })) = (sk.center(a), sk.center(b), dim_frame(sk, aligned)) else {
+        return LinearAxis::Aligned;
+    };
+    match cad_geom::sketch::extent_along(&[ca, cb, p0, p1], dir) {
+        Some((back, front)) => linear_axis(back, front, text_at),
+        None => LinearAxis::Aligned,
+    }
 }
 
 /// The stored text position for text centred at `at`.
