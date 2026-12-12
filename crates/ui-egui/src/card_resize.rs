@@ -158,3 +158,117 @@ fn edges(ui: &mut egui::Ui, handle: &str, side: crate::frame::Side, scrollbar: O
     }
     out
 }
+
+/// A drag on a free window's outer edge ([`CardSize::border`]): the sides it moves (`x`: -1 the
+/// left edge, 1 the right, 0 neither; `y` the same for the top and bottom) and how far the pointer
+/// has moved since the press.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Border {
+    None,
+    Drag {
+        x: i8,
+        y: i8,
+        started: bool,
+        moved: egui::Vec2,
+    },
+    /// A double-click on an edge returns that edge's axes to their automatic size.
+    Reset {
+        x: bool,
+        y: bool,
+    },
+}
+
+impl CardSize {
+    /// A free window's eight resize zones (#26058 review): along its outer edge `window`, the
+    /// frame drawn round it, each edge and the corners where two meet, so it resizes in every
+    /// direction. Read inside the window, after its body; they publish `<handle>:resize:<n|s|w|
+    /// e|nw|ne|sw|se>`.
+    pub fn border(&self, ui: &mut egui::Ui, window: egui::Rect) -> Border {
+        border(ui, self.handle, window)
+    }
+
+    /// Keep what the border asked for, as [`CardSize::apply`] keeps an edge's drag: `width` is the
+    /// window's width as given on this frame, `body` the height of what grows with it, and `top_left`
+    /// where the window is. Returns where the window's top-left corner goes when a left or top
+    /// edge is dragged (that edge follows the pointer and the opposite one stays).
+    pub fn apply_border(
+        &self,
+        ctx: &egui::Context,
+        border: Border,
+        width: f32,
+        body: f32,
+        top_left: egui::Pos2,
+        viewport: egui::Rect,
+    ) -> Option<egui::Pos2> {
+        let start_id = egui::Id::unique(self.handle).with("card_border_start");
+        match border {
+            Border::None => {
+                ctx.data_mut(|m| m.remove::<(f32, f32, egui::Pos2)>(start_id));
+                self.apply(ctx, Resize::None, width, Some(body), viewport);
+                None
+            }
+            Border::Reset { x, y } => {
+                self.apply(ctx, Resize::Reset(Axes { width: x, height: y }), width, Some(body), viewport);
+                None
+            }
+            Border::Drag { x, y, started, moved } => {
+                if started {
+                    ctx.data_mut(|m| m.insert_temp(start_id, (width, body, top_left)));
+                }
+                let (w0, h0, at) = ctx.data(|m| m.get_temp::<(f32, f32, egui::Pos2)>(start_id)).unwrap_or((width, body, top_left));
+                let grow = egui::vec2(f32::from(x) * moved.x, f32::from(y) * moved.y);
+                self.apply(ctx, Resize::Drag { axes: Axes { width: x != 0, height: y != 0 }, started, moved: grow }, width, Some(body), viewport);
+                // The size kept may be less than asked (the limits): the moving edge goes as far
+                // as the size went.
+                let (w1, h1) = (self.width(ctx).unwrap_or(w0), self.height(ctx).unwrap_or(h0));
+                (x < 0 || y < 0).then(|| egui::pos2(if x < 0 { at.x - (w1 - w0) } else { at.x }, if y < 0 { at.y - (h1 - h0) } else { at.y }))
+            }
+        }
+    }
+}
+
+fn border(ui: &mut egui::Ui, handle: &str, window: egui::Rect) -> Border {
+    let t = solidcraft_theme::Tokens::get();
+    let (e, c) = (t.space_6, t.space_6 * 2.0);
+    if !window.is_finite() || window.width() < c * 3.0 || window.height() < c * 3.0 {
+        return Border::None;
+    }
+    use egui::CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
+    let w = window;
+    let zones = [
+        ("n", egui::Rect::from_min_max(w.left_top(), egui::pos2(w.right(), w.top() + e)), 0, -1, ResizeVertical),
+        ("s", egui::Rect::from_min_max(egui::pos2(w.left(), w.bottom() - e), w.right_bottom()), 0, 1, ResizeVertical),
+        ("w", egui::Rect::from_min_max(w.left_top(), egui::pos2(w.left() + e, w.bottom())), -1, 0, ResizeHorizontal),
+        ("e", egui::Rect::from_min_max(egui::pos2(w.right() - e, w.top()), w.right_bottom()), 1, 0, ResizeHorizontal),
+        ("nw", egui::Rect::from_min_size(w.left_top(), egui::vec2(c, c)), -1, -1, ResizeNwSe),
+        ("ne", egui::Rect::from_min_size(w.right_top() - egui::vec2(c, 0.0), egui::vec2(c, c)), 1, -1, ResizeNeSw),
+        ("sw", egui::Rect::from_min_size(w.left_bottom() - egui::vec2(0.0, c), egui::vec2(c, c)), -1, 1, ResizeNeSw),
+        ("se", egui::Rect::from_min_size(w.right_bottom() - egui::vec2(c, c), egui::vec2(c, c)), 1, 1, ResizeNwSe),
+    ];
+    let mut out = Border::None;
+    // The window's body clips to inside its frame; the zones lie on the frame.
+    ui.scope(|ui| {
+        ui.set_clip_rect(w);
+        let pointer = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+        // egui's hit test gives a point to the zone registered last: a corner over its edges.
+        for (name, rect, x, y, cursor) in zones {
+            let id = ui.make_persistent_id((handle, "card_border", name));
+            crate::scenario::publish_target(&format!("{handle}:resize:{name}"), rect);
+            let response = ui.interact(rect, id, egui::Sense::click_and_drag()).on_hover_cursor(cursor);
+            if response.dragged() {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if response.double_clicked() {
+                out = Border::Reset { x: x != 0, y: y != 0 };
+            } else if response.dragged()
+                && let (Some(origin), Some(at)) = pointer
+            {
+                let moved = at - origin;
+                if moved.is_finite() {
+                    out = Border::Drag { x, y, started: response.drag_started(), moved };
+                }
+            }
+        }
+    });
+    out
+}

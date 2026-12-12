@@ -94,8 +94,10 @@ pub struct RelationsView {
 }
 
 /// The navigation drag state that lasts from frame to frame in `app.viewport`. The graph keeps
-/// its own and swaps it in while it navigates: left there, a CATIA middle drag on the graph went
-/// on in the model view on the next frame and moved it too.
+/// its own and swaps it in while it navigates: left shared, a CATIA middle drag on the graph went
+/// on in the model view on the next frame and moved it too, and a CATIA zoom on the model view
+/// (its chord's turn sets `orbit_from`) zoomed the graph. Pan, Orbit and Zoom Mode (a key) are
+/// the model view's.
 #[derive(Clone, Copy, Default)]
 struct Drag {
     nav: Option<crate::viewport::NavMode>,
@@ -108,6 +110,16 @@ struct Drag {
     right_drag: bool,
     middle_clicked: bool,
     zoom_shortcut_drag: bool,
+    modifier_nav: Option<(crate::viewport::NavMode, Pos2)>,
+    nav_toggle: Option<crate::viewport::NavMode>,
+    nav_toggle_at: Option<Pos2>,
+    orbit_from: Option<crate::navigation::OrbitFrom>,
+    orbit_pivot: Option<solidcraft_kernel::api::Vec3>,
+    orbit_pivot_at: Option<Pos2>,
+    orbit_mark: Option<solidcraft_kernel::api::Vec3>,
+    orbit_flip: Option<bool>,
+    orbit_roll: Option<bool>,
+    axis_drag: Option<Pos2>,
 }
 
 impl Drag {
@@ -124,6 +136,16 @@ impl Drag {
         std::mem::swap(&mut self.right_drag, &mut v.right_drag);
         std::mem::swap(&mut self.middle_clicked, &mut v.middle_clicked);
         std::mem::swap(&mut self.zoom_shortcut_drag, &mut v.zoom_shortcut_drag);
+        std::mem::swap(&mut self.modifier_nav, &mut v.modifier_nav);
+        std::mem::swap(&mut self.nav_toggle, &mut v.nav_toggle);
+        std::mem::swap(&mut self.nav_toggle_at, &mut v.nav_toggle_at);
+        std::mem::swap(&mut self.orbit_from, &mut v.orbit_from);
+        std::mem::swap(&mut self.orbit_pivot, &mut v.orbit_pivot);
+        std::mem::swap(&mut self.orbit_pivot_at, &mut v.orbit_pivot_at);
+        std::mem::swap(&mut self.orbit_mark, &mut v.orbit_mark);
+        std::mem::swap(&mut self.orbit_flip, &mut v.orbit_flip);
+        std::mem::swap(&mut self.orbit_roll, &mut v.orbit_roll);
+        std::mem::swap(&mut self.axis_drag, &mut v.axis_drag);
     }
 }
 
@@ -620,7 +642,6 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
             continue;
         }
         let is_selected = matches!(n.key, NodeKey::Feature(id) if selected.contains(&id));
-        let centre = n.key == NodeKey::Feature(view.centre);
         let fill = if is_selected { t.selected_bg } else { t.panel };
         let mut ink = if is_selected { t.selected_ink } else { t.text };
         if n.suppressed || n.rolled_back {
@@ -631,8 +652,6 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
         let shown = visibility(app, &n.key).is_none_or(|(_, shown)| shown);
         let edge = if n.failed {
             Stroke::new(1.5, t.error)
-        } else if centre {
-            Stroke::new(2.0, t.accent)
         } else if hover.is_some_and(|h| r.contains(h)) {
             Stroke::new(1.5, t.accent)
         } else {
@@ -716,15 +735,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let t = Tokens::get();
     let width = SIZE.width(ctx).unwrap_or(t.form_card_width * 2.8).max(crate::frame::DIALOG_MIN_W);
     let height = SIZE.height(ctx).unwrap_or_else(|| (ctx.content_rect().height() * 0.55).clamp(220.0, 560.0));
-    let mut resize = crate::card_resize::Resize::None;
+    let mut border = crate::card_resize::Border::None;
+    let mut layer = None;
     let window_id = egui::Id::unique("sc_relations_view");
     let (closed, action) =
         ui_kit::Window::new(window_id, "graph", &title).cards(width / t.form_card_width).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
             canvas(app, ui, &mut view, height);
-            resize = SIZE.edges(ui, crate::frame::Side::Left, None);
+            // Its outer edge resizes it every way, as far as it was drawn on the last frame.
+            if let Some(window) = view.window {
+                border = SIZE.border(ui, window);
+            }
+            layer = Some(ui.layer_id());
         });
-    SIZE.apply(ctx, resize, width, Some(height), ctx.content_rect());
+    let top_left = view.window.map_or(egui::Pos2::ZERO, |w| w.min);
+    // A left or top edge moves the window too: the opposite edge stays where it was.
+    if let Some(at) = SIZE.apply_border(ctx, border, width, height, top_left, ctx.content_rect())
+        && let Some(layer) = layer
+        && let Some(mut state) = egui::containers::AreaState::load(ctx, window_id)
+    {
+        state.set_left_top_pos(at);
+        ctx.memory_mut(|m| m.areas_mut().set_state(layer, state));
+    }
     view.window = ctx.memory(|m| m.area_rect(window_id));
+    if let Some(window) = view.window {
+        solidcraft_ui_registry::publish_rect("relations:window", window);
+    }
     if closed || action != ui_kit::Action::None {
         return;
     }

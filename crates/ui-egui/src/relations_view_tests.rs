@@ -169,19 +169,35 @@ fn the_show_hide_key_acts_on_the_selected_nodes_over_the_graph() {
     assert!(h.app.session.visibility.hidden_bodies.is_empty(), "shown again");
 }
 
-/// The window's edges resize it, as the Parameters card's do: the graph grows with it.
+/// The window's outer edge resizes it every way: the bottom-right corner grows it down and right;
+/// the top-left corner grows it up and left, its bottom-right corner staying put. The graph grows
+/// with it.
 #[test]
-fn the_window_resizes_by_its_corner() {
+fn the_window_resizes_by_its_outer_edge_in_every_direction() {
     let (mut h, plate, _, _) = plate();
     pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
-    h.frames(2);
-    let before = solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
-    let c = solidcraft_ui_registry::handle_at("relations:resize:corner").expect("the corner grip is drawn");
-    h.step(&json!({"drag": [[c.x, c.y], [c.x + 120.0, c.y + 60.0]], "steps": 6})).unwrap();
     h.frames(3);
-    let after = solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
-    assert!(after.width() > before.width() + 100.0, "{before:?} → {after:?}");
-    assert!(after.height() > before.height() + 40.0, "{before:?} → {after:?}");
+    let window = || window_rect_now().expect("the window is drawn");
+    let canvas = || solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
+    let (w0, c0) = (window(), canvas());
+    let se = solidcraft_ui_registry::handle_at("relations:resize:se").expect("the corner zone is drawn");
+    assert!((se.x - w0.right()).abs() < 12.0 && (se.y - w0.bottom()).abs() < 12.0, "on the window's own corner: {se:?} {w0:?}");
+    h.step(&json!({"drag": [[se.x, se.y], [se.x + 100.0, se.y + 50.0]], "steps": 6})).unwrap();
+    h.frames(3);
+    let (w1, c1) = (window(), canvas());
+    assert!(c1.width() > c0.width() + 80.0 && c1.height() > c0.height() + 40.0, "{c0:?} → {c1:?}");
+    assert!((w1.left() - w0.left()).abs() < 1.0 && (w1.top() - w0.top()).abs() < 1.0, "the top-left stays: {w0:?} → {w1:?}");
+
+    let nw = solidcraft_ui_registry::handle_at("relations:resize:nw").unwrap();
+    h.step(&json!({"drag": [[nw.x, nw.y], [nw.x - 60.0, nw.y - 30.0]], "steps": 6})).unwrap();
+    h.frames(3);
+    let w2 = window();
+    assert!(w2.width() > w1.width() + 40.0 && w2.height() > w1.height() + 20.0, "{w1:?} → {w2:?}");
+    assert!((w2.right() - w1.right()).abs() < 2.0 && (w2.bottom() - w1.bottom()).abs() < 2.0, "the bottom-right stays: {w1:?} → {w2:?}");
+}
+
+fn window_rect_now() -> Option<egui::Rect> {
+    solidcraft_ui_registry::rect_of("relations:window")
 }
 
 /// The window follows the design, and says so when its feature is deleted.
@@ -251,4 +267,35 @@ fn catia_pan_and_zoom_over_the_graph_leave_the_model_view() {
     h.frames(3);
     assert!((graph(&h).distance - panned.distance).abs() > 1e-6, "the graph zoomed");
     assert_eq!((h.app.cam.target, h.app.cam.distance), (model.target, model.distance), "the model view did not zoom");
+}
+
+/// The other way round: CATIA's pan and zoom on the model view, beside the window, leave the
+/// graph where it was.
+#[test]
+fn catia_pan_and_zoom_on_the_model_view_leave_the_graph() {
+    let (mut h, plate, _, _) = plate();
+    crate::prefs::choose_nav_preset(&mut h.app.preferences, crate::prefs::nav_preset("catia"));
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.settle();
+    h.frames(30);
+    let graph = |h: &Harness| h.app.relations_view.as_ref().and_then(|v| v.cam).unwrap();
+    let window = window_rect(&h.app).unwrap();
+    let view = h.app.viewport.rect.unwrap();
+    // A point of the model view that nothing covers, away from the window.
+    let at = [0.1, 0.9]
+        .into_iter()
+        .flat_map(|fx| [0.15, 0.5, 0.85].map(|fy| egui::pos2(view.left() + view.width() * fx, view.top() + view.height() * fy)))
+        .find(|p| !window.expand(40.0).contains(*p) && !crate::shell::covered(&h.app, *p))
+        .expect("some of the model view is free");
+    let before = graph(&h);
+    let model = h.app.cam;
+    h.call("ui.drag", json!({"x0": at.x, "y0": at.y, "x1": at.x, "y1": at.y - 50.0, "button": "middle", "steps": 6}));
+    h.frames(3);
+    h.call("ui.drag", json!({"x0": at.x, "y0": at.y, "x1": at.x, "y1": at.y - 50.0, "button": "middle", "chord_tap": "left", "steps": 6}));
+    h.frames(3);
+    h.call("ui.drag", json!({"x0": at.x, "y0": at.y, "x1": at.x, "y1": at.y - 50.0, "button": "middle", "chord_tap": "right", "steps": 6}));
+    h.frames(3);
+    assert!(h.app.cam.target != model.target || h.app.cam.distance != model.distance, "the model view moved");
+    let after = graph(&h);
+    assert_eq!((after.target, after.distance), (before.target, before.distance), "the graph stayed where it was");
 }
