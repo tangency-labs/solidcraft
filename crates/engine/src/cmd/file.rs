@@ -5117,7 +5117,9 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
                             if let Err(e) = copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": false}})) {
                                 return Err(bad(
                                     cmd,
-                                    format!("{name} could not be put back as a cosmetic thread after modelling it warned ({why}): {e}; no file was written"),
+                                    format!(
+                                        "{name} could not be put back as a cosmetic thread after modelling it warned ({why}): {e}; no file was written"
+                                    ),
                                 ));
                             }
                             warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: {why}")));
@@ -7356,9 +7358,9 @@ Shape { geometry Box { size 2 2 2 } }",
         let reply = s.execute("file.export", &json!({"path": path, "model_threads": "all"})).expect("the export is written");
         let _ = std::fs::remove_file(&path);
         assert_eq!(reply["modelled_threads"], json!(1), "only the stud's thread is modelled: {reply}");
-        let warned = reply["warnings"].as_array().is_some_and(|w| {
-            w.iter().any(|m| m.as_str().is_some_and(|m| m.starts_with("Tap stays a cosmetic thread in the file")))
-        });
+        let warned = reply["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|m| m.as_str().is_some_and(|m| m.starts_with("Tap stays a cosmetic thread in the file"))));
         assert!(warned, "the warning names the hole: {reply}");
     }
 
