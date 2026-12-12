@@ -760,6 +760,10 @@ pub(crate) fn add_into_component(
         f.made_component = Some(top);
     }
     let moves: Vec<(usize, u64, Mat)> = plan.bodies.iter().filter_map(|(b, slot, offset)| comps.get(*slot).map(|c| (*b, *c, *offset))).collect();
+    // A mesh body's forecast name may be an earlier body's (the same file inserted again): what
+    // that body has is put back if this one is built under another name.
+    let earlier: Vec<(String, Option<u64>, Option<Mat>)> =
+        names.iter().flatten().map(|n| (n.clone(), s.doc.body_components.get(n).copied(), s.doc.body_offsets.get(n).copied())).collect();
     put_bodies(s, &names, &moves);
     let rigid_group = if plan.places.is_empty() { None } else { Some(add_rigid_group(s, top, made)?) };
     s.active_sketch = None;
@@ -779,9 +783,16 @@ pub(crate) fn add_into_component(
         if built != forecast {
             let mut it = built.into_iter();
             let actual: Vec<Option<String>> = names.iter().map(|n| n.as_ref().and_then(|_| it.next())).collect();
-            for n in forecast {
-                s.doc_mut().body_components.remove(&n);
-                s.doc_mut().body_offsets.remove(&n);
+            let d = s.doc_mut();
+            for (n, component, offset) in earlier {
+                match component {
+                    Some(c) => d.body_components.insert(n.clone(), c),
+                    None => d.body_components.remove(&n),
+                };
+                match offset {
+                    Some(m) => d.body_offsets.insert(n, m),
+                    None => d.body_offsets.remove(&n),
+                };
             }
             put_bodies(s, &actual, &moves);
             s.refresh();
