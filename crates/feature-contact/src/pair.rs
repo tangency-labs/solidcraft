@@ -114,8 +114,10 @@ impl<'a> FlatPair<'a> {
         let all = met.is_empty() || met.along != self.along;
         let (mut most, mut least) = (f64::INFINITY, f64::INFINITY);
         for (_, a, b) in self.pairs().filter(|(layers, ..)| all || met.layers.contains(layers)) {
-            most = most.min(gap(a, b));
-            least = least.min(gap(a.least(), b.least()));
+            let apart = gap(a, b);
+            most = most.min(apart);
+            // (Where no hole passes the least there is is the most: the same distance.)
+            least = least.min(if a.least.is_some() || b.least.is_some() { gap(a.least(), b.least()) } else { apart });
         }
         (least <= most * (1.0 + 1e-12) + 1e-12).then_some(most)
     }

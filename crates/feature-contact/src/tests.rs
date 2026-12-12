@@ -830,19 +830,22 @@ fn a_gap_to_a_part_with_a_hole_across_is_told_where_the_most_and_the_least_agree
 }
 
 /// Faces across z that are not the whole wall of a hole leave the plate unread along z: a hole a slot
-/// opens from the top, half a hole in its end, a rounded edge, a boss out of its side and a pipe through
-/// it (the material inside their walls).
+/// opens from the top, half a hole in its end, the same with a hole drilled into it from the top, a
+/// rounded edge, a boss out of its side and a pipe through it (the material inside their walls). (The
+/// kernel cuts the pierced half hole into two faces of one loop each; one face with the pierced loop
+/// inside would have two loops, neither of which goes round the axis.)
 #[test]
 fn what_is_not_the_whole_wall_of_a_hole_across_is_not_read() {
     let base = || plate(rect(0.0, 0.0, 40.0, 30.0), Vec::new(), 0.0, 10.0);
     assert!(flat_along_z(&cross_drilled()));
     let slotted = less(&cross_drilled(), &plate(rect(19.0, -1.0, 2.0, 32.0), Vec::new(), 5.0, 11.0));
     let half = less(&base(), &across_y(40.0, 5.0, 2.0));
+    let pierced = less(&half, &round(38.8, 15.0, 0.5, 5.0, 11.0));
     let rounded = solidcraft_kernel::fillet(&base(), &[Vec3::new(40.0, 15.0, 10.0)], 1.0).unwrap();
     let boss = joined(&base(), &solidcraft_kernel::cylinder(Vec3::new(20.0, -5.0, 5.0), Vec3::Y, 3.0, 5.0).unwrap());
     let piped = joined(&base(), &solidcraft_kernel::cylinder(Vec3::new(20.0, -5.0, 5.0), Vec3::Y, 3.0, 40.0).unwrap());
     let pipe = less(&piped, &across_y(20.0, 5.0, 2.0));
-    for (name, part) in [("slotted", slotted), ("half", half), ("rounded", rounded), ("boss", boss), ("pipe", pipe)] {
+    for (name, part) in [("slotted", slotted), ("half", half), ("pierced", pierced), ("rounded", rounded), ("boss", boss), ("pipe", pipe)] {
         assert!(!flat_along_z(&part), "{name}");
         // Each is still read along y, where its round faces are walls.
         assert!(outlines(&part).iter().any(|o| parallel(o.plane.normal(), Vec3::Y)), "{name}");
