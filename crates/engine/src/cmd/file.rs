@@ -5023,6 +5023,21 @@ fn export_laid_to(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// The `bodies` an export or a send names (none: every body, or the selection where the command
+/// says so). Each must be a body as the design places it, the names `inspect.measure` lists: one
+/// that is none is refused, naming it, rather than left out of the file without a word.
+fn named_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<String>> {
+    let bodies = string_list(cmd, p, "bodies")?;
+    if !bodies.is_empty() {
+        let world = s.world_state()?;
+        let known: std::collections::HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
+        if let Some(name) = bodies.iter().find(|name| !known.contains(name.as_str())) {
+            return Err(bad(cmd, super::no_body(name, world.bodies.iter().map(|b| b.name.as_str()))));
+        }
+    }
+    Ok(bodies)
+}
+
 /// `file.export`; also what a save's `also_export` writes beside the design ([`super::also_export`]).
 pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export";
@@ -5094,7 +5109,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let lay = lay_on_print_faces(p, cmd, format)?;
     if writer == Some(crate::schema::file::ExportWriter::Cadmpeg) {
         mesh_parts(s, p, cmd, format)?;
-        return export_cadmpeg(s, cmd, path, &string_list(cmd, p, "bodies")?, mesh_quality(p, cmd)?, format, CadmpegChoices::default());
+        return export_cadmpeg(s, cmd, path, &named_bodies(s, cmd, p)?, mesh_quality(p, cmd)?, format, CadmpegChoices::default());
     }
     if format == Format::Urdf {
         if !string_list(cmd, p, "bodies")?.is_empty() {
@@ -5113,7 +5128,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let quality = mesh_quality(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, format)?;
-    let bodies = string_list(cmd, p, "bodies")?;
+    let bodies = named_bodies(s, cmd, p)?;
     if face_solids {
         return export_face_solids(s, path, &bodies, quality, lay);
     }
@@ -5161,7 +5176,7 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_step";
     let path = path_arg(p, cmd)?;
-    let bodies = string_list(cmd, p, "bodies")?;
+    let bodies = named_bodies(s, cmd, p)?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::Step, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {
         None | Some(Value::Null) => false,
@@ -5220,7 +5235,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_stl";
     let path = path_arg(p, cmd)?;
-    let (bodies, quality) = (string_list(cmd, p, "bodies")?, mesh_quality(p, cmd)?);
+    let (bodies, quality) = (named_bodies(s, cmd, p)?, mesh_quality(p, cmd)?);
     let format = match p.get("ascii") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => Format::StlBinary,
         Some(Value::Bool(true)) => Format::StlAscii,
@@ -5279,7 +5294,7 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_3mf";
     let path = path_arg(p, cmd)?;
     let parts = mesh_parts(s, p, cmd, Format::ThreeMf)?;
-    let (bodies, quality) = (string_list(cmd, p, "bodies")?, mesh_quality(p, cmd)?);
+    let (bodies, quality) = (named_bodies(s, cmd, p)?, mesh_quality(p, cmd)?);
     if lay_on_print_faces(p, cmd, Format::ThreeMf)? {
         return export_laid(s, path, Format::ThreeMf, &bodies, &parts, quality);
     }
@@ -5289,7 +5304,7 @@ fn export_3mf(s: &mut Session, p: &Value) -> Result<Value> {
 fn export_obj_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export_obj";
     let path = path_arg(p, cmd)?;
-    export_to(s, cmd, path, Format::Obj, &string_list(cmd, p, "bodies")?, &[], mesh_quality(p, cmd)?, true)
+    export_to(s, cmd, path, Format::Obj, &named_bodies(s, cmd, p)?, &[], mesh_quality(p, cmd)?, true)
 }
 
 fn export_urdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -6008,7 +6023,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
                 cmd,
                 kind: crate::slicers::TargetKind::Slicer,
                 spec,
-                bodies: string_list(cmd, p, "bodies")?,
+                bodies: named_bodies(s, cmd, p)?,
                 parts,
                 format,
                 quality,
@@ -6022,7 +6037,7 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
             },
         );
     }
-    let bodies = string_list(cmd, p, "bodies")?;
+    let bodies = named_bodies(s, cmd, p)?;
     if lay {
         return export_laid_to(s, path, format, &bodies, &parts, quality);
     }
@@ -6062,7 +6077,7 @@ fn send_to_slicer(s: &mut Session, p: &Value) -> Result<Value> {
                 cmd,
                 kind: crate::slicers::TargetKind::Slicer,
                 spec,
-                bodies: string_list(cmd, p, "bodies")?,
+                bodies: named_bodies(s, cmd, p)?,
                 parts: Vec::new(),
                 format,
                 quality: Default::default(),
@@ -6159,7 +6174,7 @@ fn send_to_app(s: &mut Session, p: &Value) -> Result<Value> {
                 cmd,
                 kind: crate::slicers::TargetKind::App,
                 spec,
-                bodies: string_list(cmd, p, "bodies")?,
+                bodies: named_bodies(s, cmd, p)?,
                 parts: Vec::new(),
                 format,
                 quality: Default::default(),
@@ -6974,6 +6989,35 @@ Shape { geometry Box { size 2 2 2 } }",
             assert!(e.contains("`objects` must be body or component"), "{bad}: {e}");
         }
         assert!(!std::path::Path::new(&path("parts.stl")).exists() && !std::path::Path::new(&path("bad.3mf")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name in `bodies` that is no body is refused, naming it, as inspect.interference refuses
+    /// one, and no file is written. It was left out: the file held the other bodies alone, and a
+    /// list of only such names was answered "the design has no bodies".
+    #[test]
+    fn an_export_refuses_a_body_name_that_is_no_body() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-export-unknown-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Lid"})).unwrap();
+        for (command, file) in [
+            ("file.export", "out.stl"),
+            ("file.export", "out.3mf"),
+            ("file.export", "out.obj"),
+            ("file.export", "out.step"),
+            ("file.export", "out.glb"),
+            ("file.save_mesh", "saved.stl"),
+        ] {
+            let path = dir.join(file).to_string_lossy().to_string();
+            for bodies in [json!(["Block", "Lidd"]), json!(["Lidd"])] {
+                let e = s.execute(command, &json!({"path": path, "bodies": bodies})).unwrap_err().to_string();
+                assert!(e.contains("no body `Lidd`; did you mean `Lid`?"), "{command} {file} {bodies}: {e}");
+                assert!(!std::path::Path::new(&path).exists(), "{command} {file} {bodies}: nothing is written");
+            }
+            s.execute(command, &json!({"path": path, "bodies": ["Block", "Lid"]})).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8750,8 +8794,8 @@ Shape { geometry Box { size 2 2 2 } }",
 
     /// A design saved by another build while a 3D sketch's wire solve failed (`report.wires.ok`
     /// not `true`) re-solves that 3D sketch and rebuilds downstream features on open (both in a
-    /// window's background rebuild and in a scripted open), even though sketches carry an empty
-    /// kernel result tag (`results: {}`).
+    /// window's background rebuild and in a scripted open): 0.62.0 saved its sketches with an
+    /// empty tag (`results: {}`), which names no sketch solve, so they are solved again.
     #[test]
     fn a_design_saved_with_a_failing_3d_wire_report_resolves_on_open() {
         use solidcraft_geom::Vec3Geom as _;
@@ -8851,9 +8895,15 @@ Shape { geometry Box { size 2 2 2 } }",
                 }
             }
         }
+        // 0.62.0 saved every sketch with an empty tag: its sketches named no sketch solve.
+        let sketches: Vec<u64> =
+            s.doc.features.iter().filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).map(|f| f.id).collect();
         for feat in saved.records["features"].as_array_mut().unwrap() {
             if feat["id"].as_u64() == Some(route) {
                 feat["warning"] = json!("the 3D sketch constraints conflict (k5)");
+            }
+            if feat["id"].as_u64().is_some_and(|id| sketches.contains(&id)) {
+                feat["results"] = json!({});
             }
         }
         let path = with_stale_model(dir.path(), "failed-3d-wires.sc", &s.doc, &saved);
