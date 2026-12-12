@@ -10015,3 +10015,37 @@ fn bench_offset_leaves_out_corner_tests() {
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// #9015: a sketch command reads a bare number beside a parameter as the rebuild does. In an
+/// inch design with `w` at 0.2 in, `1 - w` is 0.8 in (20.32 mm), not 1 mm less 5.08 mm.
+#[test]
+fn sketch_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
+    let drawn = |setup: &[(&str, Value)], command: &str, params: Value| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        for (id, p) in setup {
+            run(&mut s, id, p.clone());
+        }
+        run(&mut s, command, params);
+        s
+    };
+    let square = [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [90, 90]}))];
+    // Each was refused: "radius must be positive", "`width` must be positive", "`height` ...".
+    drawn(&[], "sketch.circle.center", json!({"center": [0, 0], "radius": "1 - w"}));
+    drawn(&[], "sketch.slot.center_point", json!({"center": [0, 0], "end": [90, 0], "width": "1 - w"}));
+    drawn(&[], "sketch.text", json!({"text": "I", "at": [0, 0], "height": "1 - w"}));
+    drawn(&[], "sketch.rectangle.rounded", json!({"p0": [0, 0], "p1": [90, 90], "radius": "1 - w"}));
+    drawn(&square, "sketch.fillet", json!({"points": ["l1.end"], "radius": "1 - w"}));
+    // The offset went 4.08 mm outward; it is 20.32 mm inward.
+    let s = drawn(&square, "sketch.offset", json!({"curves": ["l1"], "distance": "1 - w", "chain": true}));
+    let id = s.doc.features.last().map(|f| f.id).expect("the sketch");
+    let state = s.model.state();
+    let points = &state.sketch(id).expect("evaluated").sketch.points;
+    assert!(
+        points.iter().any(|p| (p.pos.x - 20.32).abs() < 1e-6 && (p.pos.y - 20.32).abs() < 1e-6),
+        "{:?}",
+        points.iter().map(|p| p.pos).collect::<Vec<_>>()
+    );
+}
