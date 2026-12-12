@@ -9368,6 +9368,143 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(err.to_string().contains("file.save_as"), "{err}");
     }
 
+    /// A linked component whose rebuild differs from a stale saved model must not be frozen
+    /// behind `Remove` + `Saved Model`: doing so would leave the design dirty and prevent future
+    /// `component.update_links` calls from showing edits to the linked part.
+    #[test]
+    fn linked_component_is_not_frozen_by_saved_model_and_keeps_updating() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("plate.sc");
+        let mut part = Session::default();
+        part.execute("solid.box", &json!({"body_name": "Plate", "length": 10, "width": 20, "height": 30})).unwrap();
+        part.execute("file.save_as", &json!({"path": part_path})).unwrap();
+
+        let mut asm = Session::default();
+        asm.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        let rebuilt_vol = volumes(&asm)[0].1;
+
+        let alt_part_path = dir.path().join("plate_alt.sc");
+        let mut alt_part = Session::default();
+        alt_part.execute("solid.box", &json!({"body_name": "Plate", "length": 10, "width": 20, "height": 40})).unwrap();
+        alt_part.execute("file.save_as", &json!({"path": alt_part_path})).unwrap();
+        let mut alt_asm = Session::default();
+        alt_asm.execute("component.insert_design", &json!({"path": alt_part_path})).unwrap();
+
+        let mut stale = asm.model.saved(&asm.doc).unwrap();
+        stale.bodies = alt_asm.model.saved(&alt_asm.doc).unwrap().bodies;
+        bump_result_numbers(&mut stale);
+        let asm_path = with_stale_model(dir.path(), "asm_linked_stale.sc", &asm.doc, &stale);
+
+        // Synchronous open: linked body stays live (no Remove / Saved Model), clean, warns clearly.
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": asm_path, "reuse_import": false})).unwrap();
+        assert!(opened.doc.find_feature("Plate Saved Model").is_none(), "linked body must not be frozen: {reply}");
+        assert!(opened.doc.find_feature("Remove Plate").is_none(), "linked body must not be removed: {reply}");
+        assert!(!opened.is_dirty(), "skipping a linked body must not dirty the design");
+        assert!(opened.undo.is_empty());
+        assert!((volumes(&opened)[0].1 - rebuilt_vol).abs() < 1e-6);
+        let warning = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(warning.contains("Plate") && warning.contains("linked component"), "{warning}");
+
+        // Editing the linked part and running `component.update_links` updates the visible body.
+        let mut updated_part = Session::default();
+        updated_part.execute("solid.box", &json!({"body_name": "Plate", "length": 10, "width": 20, "height": 50})).unwrap();
+        updated_part.execute("file.save_as", &json!({"path": part_path})).unwrap();
+        let expected_vol = volumes(&updated_part)[0].1;
+        opened.execute("component.update_links", &json!({})).unwrap();
+        assert!((volumes(&opened)[0].1 - expected_vol).abs() < 1e-6, "linked body must follow update_links");
+
+        // Windowed settle_recheck: also leaves the linked component unfrozen and clean.
+        let mut win = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        win.execute("doc.open", &json!({"path": asm_path, "reuse_import": false})).unwrap();
+        assert!(win.rechecking());
+        let said = win.settle_recheck(true).join(" ");
+        assert!(win.doc.find_feature("Plate Saved Model").is_none(), "{said}");
+        assert!(!win.is_dirty());
+        assert!(said.contains("Plate") && said.contains("linked component"), "{said}");
+    }
+
+    /// A differing body belonging to a linked component is never frozen behind `Remove` + `Saved Model`
+    /// on open or `settle_recheck`, so `component.update_links` continues updating it while local
+    /// non-linked bodies that differ are still kept as saved.
+    #[test]
+    fn linked_component_is_not_frozen_behind_saved_model_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let part_path = dir.path().join("bracket.scprt");
+        let write_part = |height: f64| {
+            let mut p = Session::default();
+            p.execute("solid.box", &json!({"body_name": "Bracket", "length": 10, "width": 20, "height": height})).unwrap();
+            p.execute("file.save_as", &json!({"path": part_path})).unwrap();
+        };
+        let vol = |s: &Session, name: &str| -> f64 {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("missing body {name}"));
+            solidcraft_kernel::measure(&body.body).unwrap().volume
+        };
+
+        // 1. Saved model built when the linked part was 40 mm tall and the local box was 20 mm tall.
+        write_part(40.0);
+        let mut other = Session::default();
+        other.execute("file.save_as", &json!({"path": dir.path().join("other.scasm")})).unwrap();
+        other.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        other.execute("component.activate", &json!({"component": 0})).unwrap();
+        other.execute("solid.box", &json!({"body_name": "Local", "length": 10, "width": 10, "height": 20, "corner": [50, 0, 0]})).unwrap();
+        let mut saved_mixed = other.model.saved(&other.doc).unwrap();
+        bump_result_numbers(&mut saved_mixed);
+
+        // 2. Current assembly: linked part rebuilt at 30 mm tall, local box rebuilt at 10 mm tall.
+        write_part(30.0);
+        let mut asm = Session::default();
+        asm.execute("file.save_as", &json!({"path": dir.path().join("frame.scasm")})).unwrap();
+        asm.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        asm.execute("component.activate", &json!({"component": 0})).unwrap();
+        asm.execute("solid.box", &json!({"body_name": "Local", "length": 10, "width": 10, "height": 10, "corner": [50, 0, 0]})).unwrap();
+        let mixed_path = with_stale_model(dir.path(), "frame.scasm", &asm.doc, &saved_mixed);
+
+        let mut sync = Session::default();
+        let reply = sync.execute("doc.open", &json!({"path": mixed_path, "reuse_import": false})).unwrap();
+        assert!(sync.doc.find_feature("Local Saved Model").is_some(), "local body still kept as saved: {reply}");
+        assert!(sync.doc.find_feature("Remove Bracket").is_none(), "linked body must not be removed: {reply}");
+        assert!(sync.doc.find_feature("Bracket Saved Model").is_none(), "linked body must not be frozen: {reply}");
+        assert!((vol(&sync, "Local") - 2000.0).abs() < 1e-6);
+        assert!((vol(&sync, "Bracket") - 6000.0).abs() < 1e-6);
+        let warning = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(warning.contains("Bracket") && warning.contains("linked component"), "{warning}");
+
+        write_part(50.0);
+        sync.execute("component.update_links", &json!({})).unwrap();
+        assert!((vol(&sync, "Bracket") - 10_000.0).abs() < 1e-6, "linked component must still follow its file");
+
+        // 3. Windowed `settle_recheck` when only the linked component differs keeps the document clean.
+        write_part(40.0);
+        let mut other_link = Session::default();
+        other_link.execute("file.save_as", &json!({"path": dir.path().join("other_link.scasm")})).unwrap();
+        other_link.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        let mut saved_link = other_link.model.saved(&other_link.doc).unwrap();
+        bump_result_numbers(&mut saved_link);
+
+        write_part(30.0);
+        let mut asm_link = Session::default();
+        asm_link.execute("file.save_as", &json!({"path": dir.path().join("link_only.scasm")})).unwrap();
+        asm_link.execute("component.insert_design", &json!({"path": part_path})).unwrap();
+        let link_path = with_stale_model(dir.path(), "link_only.scasm", &asm_link.doc, &saved_link);
+
+        let mut win = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        win.execute("doc.open", &json!({"path": link_path, "reuse_import": false})).unwrap();
+        assert!((vol(&win, "Bracket") - 8000.0).abs() < 1e-6, "shown as saved before recheck settles");
+        let said = win.settle_recheck(true).join(" ");
+        assert!(said.contains("Bracket") && said.contains("linked component"), "{said}");
+        assert!(win.doc.find_feature("Remove Bracket").is_none());
+        assert!(win.doc.find_feature("Bracket Saved Model").is_none());
+        assert!(!win.is_dirty(), "skipping a linked body must leave the design clean");
+        assert!(win.undo.is_empty(), "no undo step when nothing was frozen");
+        assert!((vol(&win, "Bracket") - 6000.0).abs() < 1e-6);
+
+        write_part(50.0);
+        win.execute("component.update_links", &json!({})).unwrap();
+        assert!((vol(&win, "Bracket") - 10_000.0).abs() < 1e-6, "linked component must update after settle_recheck");
+    }
+
     #[test]
     fn save_uses_only_warm_meshes_and_open_preview_does_not_replace_evaluation() {
         let mut s = Session::default();

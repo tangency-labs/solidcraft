@@ -465,6 +465,16 @@ fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
     doc.features.iter().zip(records).any(|(f, r)| matches!(f.kind, FeatureKind::Import { .. }) && r.get("state").is_none())
 }
 
+/// Whether `body` belongs to a linked component (either produced by a link feature or owned by a
+/// linked component or one of its `LinkTree` subcomponents).
+fn is_linked_body(doc: &Document, body: &ModelBody) -> bool {
+    if doc.links.values().any(|link| link.feature == body.feature) {
+        return true;
+    }
+    let comp = doc.model_body_component(body);
+    doc.links.contains_key(&comp) || doc.link_keeping_component(comp).is_some()
+}
+
 /// Keep the saved model `saved` of the design `s` just opened and rebuilt, where a body of the
 /// rebuild differs from it (see the module notes). Returns what the open says about it: nothing
 /// when every body matches.
@@ -483,14 +493,25 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
             "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
         )
     };
-    // Each body as saved, frozen once.
+    // Each body as saved, frozen once. Linked components stay linked to their source instead of
+    // being masked behind `Remove` + `Saved Model` features that would block future `update_links`.
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
+        if is_linked_body(&before.doc, body) || rebuilt.body(&body.name).is_some_and(|b| is_linked_body(&before.doc, b)) {
+            warnings.push(format!(
+                "{} came out differently when this version of SolidCraft rebuilt the design ({why}), and was not frozen as a Saved Model because it belongs to a linked component: it is shown as rebuilt",
+                body.name
+            ));
+            continue;
+        }
         match freeze(s, body) {
             Ok(frozen) => candidates.push((body, why, still_built, frozen)),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
+    }
+    if candidates.is_empty() {
+        return warnings;
     }
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
