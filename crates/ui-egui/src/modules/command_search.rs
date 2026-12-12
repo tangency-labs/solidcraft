@@ -5,63 +5,15 @@ use crate::ui_intent::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// How well `q` matches `s` (0 = not at all): a prefix beats a word start beats a substring
-/// beats the letters in order with gaps.
+/// How well `q` matches `s` (0 = not at all): delegates to the shared engine search matcher
+/// (exact > prefix > word start > substring > letters in order with gaps, case- and accent-folded).
 pub fn score(q: &str, s: &str) -> u32 {
-    if q.is_empty() {
-        return 1;
-    }
-    let s = s.to_lowercase();
-    if s.starts_with(q) {
-        return 1000 - s.len().min(500) as u32;
-    }
-    if s.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q)) {
-        return 800;
-    }
-    if s.contains(q) {
-        return 600;
-    }
-    // Letters in order: fewer gaps score higher.
-    let mut gaps = 0u32;
-    let mut it = s.chars();
-    let mut last_hit = true;
-    for qc in q.chars() {
-        let mut found = false;
-        for c in it.by_ref() {
-            if c == qc {
-                found = true;
-                break;
-            }
-            if last_hit {
-                gaps += 1;
-            }
-            last_hit = false;
-        }
-        if !found {
-            return 0;
-        }
-        last_hit = true;
-    }
-    300u32.saturating_sub(gaps * 20).max(10)
+    solidcraft_engine::search::matcher::score_text(q, s)
 }
 
 /// Words people look for a command by that its name doesn't hold (file formats, what it is for).
 fn keywords(id: &str) -> &'static str {
-    match id {
-        "file.save_mesh" => "export stl 3mf mesh 3d print printing slicer",
-        "file.export" => "export stl 3mf obj step urdf sdf gazebo mjcf mujoco mesh 3d print",
-        "file.export_step" => "stp cad",
-        "file.export_stl" | "file.export_3mf" => "mesh 3d print printing",
-        "file.export_obj" => "mesh",
-        "file.export_urdf" | "file.export_urdf_options" => "robot ros simulation",
-        "file.export_sdf" => "gazebo model simulation world texture",
-        "file.export_mjcf" => "mujoco robot simulation",
-        "sketch.constraint.tangent" => "g1 tangency continuity smooth",
-        "sketch.constraint.curvature" => "g2 curvature continuity smooth",
-        "sketch.blend_curve" => "g1 g2 g3 g4 continuity tangent curvature bridge",
-        "solid.fillet" => "g1 g2 continuity curvature blend round",
-        _ => "",
-    }
+    solidcraft_engine::search::command_keywords(id)
 }
 
 /// How well `q` matches a command's `keywords`: every word of the query starts a keyword.
@@ -290,10 +242,18 @@ impl CommandSearch {
             .into_iter()
             .filter_map(|row| {
                 let key = design_key(app.session.uid, &row);
-                let (panel, kind) = match &row.target {
-                    DesignTarget::Feature(_) => ("feature-edit", "search.feature"),
-                    DesignTarget::Parameter(_) => ("parameters", "search.parameter"),
+                let panel = match &row.target {
+                    DesignTarget::Feature { .. } => "feature-edit",
+                    DesignTarget::Sketch { .. } => "sketch",
+                    DesignTarget::Parameter(_) => "parameters",
+                    DesignTarget::NamedView(_) => "viewport",
+                    DesignTarget::Construction(_)
+                    | DesignTarget::Body(_)
+                    | DesignTarget::Component { .. }
+                    | DesignTarget::Occurrence { .. }
+                    | DesignTarget::Joint(_) => "browser",
                 };
+                let kind = shortcut_box::design_badge_key(&row.target);
                 let action = Action {
                     label: Text::User(row.label),
                     icon: Some(IconRef(row.icon.into())),
@@ -349,10 +309,47 @@ fn message(key: &str) -> Text {
 }
 
 fn design_key(uid: u64, row: &DesignRow) -> String {
+    let hash_str = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+    let hash_path = |path: &[u64]| {
+        let mut h = Sha256::new();
+        for &p in path {
+            h.update(p.to_le_bytes());
+        }
+        format!("{:x}", h.finalize())
+    };
     match &row.target {
-        DesignTarget::Feature(id) => format!("feature:{uid}:{id}"),
-        DesignTarget::Parameter(name) => format!("parameter:{uid}:{:x}", Sha256::digest(name.as_bytes())),
+        DesignTarget::Feature { id, placement } => match placement {
+            Some((c, p)) => format!("feature:{uid}:{id}:{c}:{}", hash_path(p)),
+            None => format!("feature:{uid}:{id}"),
+        },
+        DesignTarget::Sketch { id, placement } => match placement {
+            Some((c, p)) => format!("sketch:{uid}:{id}:{c}:{}", hash_path(p)),
+            None => format!("sketch:{uid}:{id}"),
+        },
+        DesignTarget::Construction(id) => format!("construction:{uid}:{id}"),
+        DesignTarget::Body(name) => format!("body:{uid}:{}", hash_str(name)),
+        DesignTarget::Component { id, path } => format!("component:{uid}:{id}:{}", hash_path(path)),
+        DesignTarget::Occurrence { component, path } => format!("occurrence:{uid}:{component}:{}", hash_path(path)),
+        DesignTarget::Parameter(name) => format!("parameter:{uid}:{}", hash_str(name)),
+        DesignTarget::Joint(id) => format!("joint:{uid}:{id}"),
+        DesignTarget::NamedView(name) => format!("named-view:{uid}:{}", hash_str(name)),
     }
+}
+
+fn is_design_result_path(path: &str) -> bool {
+    [
+        "search/results/feature:",
+        "search/results/sketch:",
+        "search/results/construction:",
+        "search/results/body:",
+        "search/results/component:",
+        "search/results/occurrence:",
+        "search/results/parameter:",
+        "search/results/joint:",
+        "search/results/named-view:",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
 }
 
 // Include the submitted text in the identity. A receipt for an earlier set of
@@ -439,21 +436,13 @@ impl Module<SolveApp> for CommandSearch {
                     {
                         shortcut_box::run_typed(app, &line);
                     }
-                } else if path.starts_with("search/results/feature:") || path.starts_with("search/results/parameter:") {
+                } else if is_design_result_path(path) {
                     let target = shortcut_box::design_rows(app, &app.sbox.text)
                         .into_iter()
                         .find(|row| path == format!("{}/{}/run", self.results, design_key(app.session.uid, row)));
                     if let Some(row) = target {
                         shortcut_box::close(app);
-                        match row.target {
-                            DesignTarget::Feature(id) => app.edit_feature(id),
-                            DesignTarget::Parameter(name) => {
-                                app.start("parameters.change");
-                                if let Some(dialog) = &mut app.params {
-                                    dialog.filter = name;
-                                }
-                            }
-                        }
+                        shortcut_box::activate_design_target(app, row.target);
                     }
                 } else if let Some(command) = result_command(path) {
                     let info = crate::render_workspace::interactive_command_info(app, command);

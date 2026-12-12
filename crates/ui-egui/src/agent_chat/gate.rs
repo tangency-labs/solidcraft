@@ -224,6 +224,7 @@ fn reads_only(id: &str) -> bool {
                 | "file.slicers"
                 | "file.apps"
                 | "engine.describe"
+                | "engine.search"
                 | "plugin.check"
                 | "plugin.tools"
                 | "doc.info"
