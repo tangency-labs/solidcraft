@@ -295,13 +295,14 @@ type CellCuts = (Vec<(f64, f64, usize)>, Vec<(f64, f64, usize)>);
 /// The partials `P[a][b]`, `a + b <= lk`, of `S − o` over `u x v`, enclosed: for NURBS data
 /// the hull over the pieces the box covers, each taken about `o` ([`partials_over_piece`]
 /// with [`Shift::ControlAbout`]): every control point is taken less `o` before the basis
-/// products are summed, so the sum's rounding is that of the net's distances from `o`,
-/// not from the origin (a sum's rounding grows with the size of its terms), and a rational
-/// face's quotient scales with the size of `S − o`. Taking `o` off after the sum left the
-/// point of #28037's round, 60 mm from the origin, 1.4e-12 wide where this leaves it
-/// 2.8e-13, and the separation near the tangent end ([`Rib::separation_over`]) is of that
-/// size. For a definition its enclosure ([`definition_partials`]) less `o`, which is not
-/// taken about `o`. `None` where a part is not enclosed.
+/// products are summed, so the sum's terms are of the size of the net's distances from
+/// `o`, not from the origin, and its rounding with them (a sum's rounding grows with the
+/// size of its terms; a control point of a weight `w` other than 1 is taken less `o w`,
+/// which is rounded once at the size of `o w`). A rational face's quotient scales with the
+/// size of `S − o`. Near a tangent end the faces stand apart by less than the rounding of
+/// a sum taken as the net lies ([`Rib::separation_over`]). For a definition its enclosure
+/// ([`definition_partials`]) less `o`, which is not taken about `o`. `None` where a part
+/// is not enclosed.
 fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Option<Partials<Ivl>> {
     let (n, past_knots) = match f {
         Face::Nurbs { net, past_knots } => (net, *past_knots),
@@ -682,15 +683,15 @@ impl Rib<'_, '_> {
     /// Krawczyk's test runs on `z = y − c(t)`, `c` the quadratic through the three Newton
     /// roots: `F(t, c(t))` is enclosed by its mean-value form about the middle, which
     /// shrinks with the piece's width squared where a fixed centre's shrinks with it once.
-    /// Its slope is `S_sigma sigma′ + F_y c′` with `c′ = beta + 2 (t − t_m) gamma`, taken as
-    /// `F_y beta + 2 (t − t_m) (F_y gamma)`: each product is summed over the Jacobian's
-    /// columns before the piece's `t − t_m` scales it. Near a tangent end the roots are ill
-    /// conditioned along the Jacobian's least singular direction, and `gamma`, their second
-    /// difference over `h²`, carries their rounding magnified by `1 / h²`; that part lies
-    /// along the direction the columns cancel in, so `F_y gamma` stays small, while a column
-    /// scaled by its own `beta_i + 2 (t − t_m) gamma_i` is as wide as `gamma_i` is large, and
-    /// the three widths add (#28037: `F(t, c(t))` kept a width of 1e-9 to 6e-9 mm on pieces
-    /// 1.5e-5 to 5e-7 wide, which no halving shrank, against the `u` row of `C` of 1.4e5).
+    /// Its slope is `S_sigma sigma′ + F_y c′` (with a standoff, plus `lambda′ n`),
+    /// `c′ = beta + 2 (t − t_m) gamma`, taken as `F_y beta + 2 (t − t_m) (F_y gamma)`: each
+    /// product is summed over the Jacobian's columns before the piece's `t − t_m` scales it.
+    /// Near a tangent end the roots are ill conditioned along the Jacobian's least singular
+    /// direction, and `gamma`, their second difference over `h²`, carries their rounding
+    /// magnified by `1 / h²`. Where that rounding lies along the direction the columns
+    /// cancel in, `F_y gamma` stays small, while columns scaled each by its own
+    /// `beta_i + 2 (t − t_m) gamma_i` are as wide as `gamma_i` is large, and their widths
+    /// add: `F(t, c(t))` then keeps a width that no halving shrinks (#28037).
     /// `None` also where an end's box ([`End::root`]) is not inside the path there: its
     /// errors are then not proved to be the path's.
     fn path_over(&self, a: &End, b: &End, mid: [f64; 3]) -> Result<Option<Path>> {
