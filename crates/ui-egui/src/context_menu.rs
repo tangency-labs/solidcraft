@@ -2810,7 +2810,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let [arc] = ents.as_slice()
         && ss.sketch.curve_index(arc).and_then(|i| ss.sketch.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
     {
-        v.push(cmd(app, "sketch.dimension", "Arc Length Dimension").with(json!({ "entities": [arc], "type": "arc_length" })));
+        // D is Sketch Dimension's key, which gives the radius: this row has no key of its own (#31378).
+        let mut length = cmd(app, "sketch.dimension", "Arc Length Dimension").with(json!({ "entities": [arc], "type": "arc_length" }));
+        length.shortcut.clear();
+        v.push(length);
     }
     if curves.len() == 1
         && points.is_empty()
