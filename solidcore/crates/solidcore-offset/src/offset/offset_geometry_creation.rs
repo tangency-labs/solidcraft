@@ -6709,9 +6709,10 @@ impl OffsetGeometryCreation {
                     // (1.7e-12 on a closed intersection curve 119 380 mm round, a 20 m
                     // cylinder's chamfered rim shelled 2000 mm): `are_same` keeps it, as a
                     // parameter apart, and taken first, its twin no nearer the base vertex,
-                    // it left the edge a sliver of the curve with no tangent.
+                    // it left the edge a sliver of the curve with no tangent. Where the twin is
+                    // the first trim point itself, the solution is the seam's other end already.
                     if !is_twin
-                        && twin.is_some()
+                        && twin.is_some_and(|twin| !are_same(twin, trim_ivl.min()))
                         && first_point.is_some_and(|first| distance(pnt, first) <= same_tol)
                     {
                         continue;
