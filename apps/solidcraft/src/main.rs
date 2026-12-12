@@ -343,7 +343,7 @@ impl eframe::App for App {
         // macOS's own quit (the Dock's Quit, another app's quit event) closes no window: it comes
         // here from the application delegate, which held it back because something was unsaved.
         #[cfg(target_os = "macos")]
-        let asked_to_quit = open_documents::take_quit();
+        let asked_to_quit = open_documents::quit_waiting();
         #[cfg(not(target_os = "macos"))]
         let asked_to_quit = false;
         if (closing || asked_to_quit) && !self.solve.ready_to_quit() {
@@ -353,9 +353,18 @@ impl eframe::App for App {
             if !self.solve.quit_requested {
                 solidcraft_ui_egui::documents::request_quit(&mut self.solve);
             }
+            // With a file picker open or a save being written, macOS's quit waits for it to end.
+            let under_way = solidcraft_ui_egui::documents::quit_under_way(&self.solve);
+            #[cfg(target_os = "macos")]
+            if under_way {
+                open_documents::quit_taken_up();
+            }
+            if asked_to_quit && !under_way {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             // Closed from the taskbar or a window switcher while another app had the focus: the
             // "save changes?" prompt is only seen once the window comes forward.
-            if !self.solve.quit_requested {
+            if !self.solve.quit_requested && (closing || under_way) {
                 self.come_forward.start(std::time::Instant::now());
             }
         }
@@ -413,12 +422,16 @@ impl eframe::App for App {
         self.nav_bridge.tick(&mut self.solve, ctx);
         // After the bridge: it names its own app for Preferences first.
         self.openaxis.tick(&mut self.solve, ctx);
-        // What macOS's own quit finds when it comes between two frames. Once the quit is decided
-        // (Don't Save, a signal), nothing is left to ask about.
         #[cfg(target_os = "macos")]
-        open_documents::set_unsaved(!self.solve.quit_requested && solidcraft_ui_egui::documents::any_unsaved(&self.solve));
+        self.hold_system_quit();
+        #[cfg(target_os = "macos")]
+        let macos_closes = open_documents::answer_quit(self.solve.ready_to_quit(), solidcraft_ui_egui::documents::quit_under_way(&self.solve));
+        #[cfg(not(target_os = "macos"))]
+        let macos_closes = false;
         if self.solve.ready_to_quit() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if !macos_closes {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         } else if self.solve.quit_requested {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
@@ -596,6 +609,9 @@ impl eframe::App for App {
         content_ui(&mut self.solve, ui);
         solidcraft_ui_egui::view_windows::show(&mut self.solve, ui.ctx(), frame.wgpu_render_state());
         self.solve.retain_view_pictures(frame.wgpu_render_state());
+        // Again after the frame's UI, which may have changed a design.
+        #[cfg(target_os = "macos")]
+        self.hold_system_quit();
         // After the frame's UI, so a setting changed in it (Preferences' OK) is written now.
         let now = std::time::Instant::now();
         let (input, later) = ui.input(|i| (i.events.iter().any(changes_settings), i.events.iter().any(settles_settings_later)));
@@ -943,6 +959,18 @@ impl App {
         } else {
             self.recovery.setup = Some(setup);
         }
+    }
+
+    /// What macOS's own quit finds between two frames (`open_documents`): it waits for the window
+    /// while a design is unsaved, and once the quit is decided, while the window still writes the
+    /// remembered views (`ready_to_quit`).
+    #[cfg(target_os = "macos")]
+    fn hold_system_quit(&self) {
+        open_documents::hold_quits(if self.solve.quit_requested {
+            !self.solve.ready_to_quit()
+        } else {
+            solidcraft_ui_egui::documents::any_dirty(&self.solve)
+        });
     }
 
     /// A full-graphics launch that has run [`startup::FULL_GRAPHICS_PROOF`] since "app up"

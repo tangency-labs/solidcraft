@@ -16,9 +16,10 @@
 //!
 //! The delegate also gets `applicationShouldTerminate:`. The Dock's Quit, another app's quit event
 //! and the end of the login session go through `NSApplication terminate:`, not through a window's
-//! close, and without this method AppKit ends the app with no question about unsaved designs. With
-//! something unsaved ([`set_unsaved`]) the handler holds the quit back and the next frame asks, as
-//! for a closed window ([`take_quit`]); otherwise the quit goes ahead at once.
+//! close, and without this method AppKit ends the app with no question about unsaved designs. While
+//! the window has something to finish first ([`hold_quits`]) the handler answers "later" and the next
+//! frame asks, as for a closed window ([`quit_waiting`]); AppKit, and the app that asked, then wait
+//! for [`answer_quit`]. Otherwise the quit goes ahead at once.
 //!
 //! Adding a method to another crate's Objective-C class has no safe API, hence the `unsafe_code`
 //! allowance on [`install`] and [`add_delegate_methods`] (winit overrides `sendEvent:` on
@@ -40,10 +41,12 @@ static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The UI to wake when files arrive (unset until the window exists; the first frame opens them).
 static UI: OnceLock<egui::Context> = OnceLock::new();
 
-/// Whether a design had unsaved changes at the last frame: what a quit has to ask about.
-static UNSAVED: AtomicBool = AtomicBool::new(false);
-/// macOS asked the app to quit and was held back; the window asks about the unsaved designs.
+/// Whether a quit has to wait for the window, as of the last frame.
+static HOLD: AtomicBool = AtomicBool::new(false);
+/// macOS asked the app to quit and was held back; the window has not taken it up yet.
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// AppKit waits to hear whether the app quits ([`answer_quit`]).
+static UNANSWERED: AtomicBool = AtomicBool::new(false);
 
 /// Handle open-document and quit events from now on. Call before the event loop runs.
 #[allow(unsafe_code)]
@@ -84,14 +87,41 @@ pub fn take() -> Vec<String> {
     std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
-/// Say whether a design has unsaved changes, for a quit that comes before the next frame.
-pub fn set_unsaved(unsaved: bool) {
-    UNSAVED.store(unsaved, Ordering::SeqCst);
+/// Say whether a quit that comes before the next frame has to wait for the window.
+pub fn hold_quits(hold: bool) {
+    HOLD.store(hold, Ordering::SeqCst);
 }
 
-/// Whether macOS asked the app to quit since the last call and waits for the window to ask.
-pub fn take_quit() -> bool {
-    QUIT.swap(false, Ordering::SeqCst)
+/// Whether macOS asked the app to quit and the window has not taken it up ([`quit_taken_up`]).
+pub fn quit_waiting() -> bool {
+    QUIT.load(Ordering::SeqCst)
+}
+
+/// The window asks about the unsaved designs now, or is closing: Cancel must not ask again.
+pub fn quit_taken_up() {
+    QUIT.store(false, Ordering::SeqCst);
+}
+
+/// Tell AppKit, if it waits, whether the app quits, once that is known ([`reply_due`]). Returns
+/// whether AppKit now ends the app, so the window need not close.
+pub fn answer_quit(ready: bool, under_way: bool) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let Some(quit) = reply_due(ready, under_way) else { return false };
+    NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(quit);
+    quit
+}
+
+/// The one reply AppKit waits for: yes once the app is `ready` to close, no once the window took
+/// the quit up and it is no longer `under_way` (Cancel, or a save that failed).
+fn reply_due(ready: bool, under_way: bool) -> Option<bool> {
+    let reply = if ready {
+        true
+    } else if !quit_waiting() && !under_way {
+        false
+    } else {
+        return None;
+    };
+    UNANSWERED.swap(false, Ordering::SeqCst).then_some(reply)
 }
 
 /// `application:openURLs:` and `applicationShouldTerminate:` on the application delegate's class.
@@ -126,18 +156,19 @@ fn add_delegate_methods() {
     }
 }
 
-/// AppKit asks this before it ends the app. Cancelled with something unsaved: the window asks
-/// first, and closes the app itself once that is answered. A panic stops here and quits, as
-/// without this method.
+/// AppKit asks this before it ends the app. While quits are held the answer is "later": the window
+/// asks about unsaved designs first, then says whether the app quits ([`answer_quit`]). A panic
+/// stops here and quits, as without this method.
 extern "C-unwind" fn should_terminate(_delegate: &AnyObject, _cmd: Sel, _app: &AnyObject) -> NSApplicationTerminateReply {
     let held = std::panic::catch_unwind(|| {
-        let Some(ctx) = UI.get().filter(|_| UNSAVED.load(Ordering::SeqCst)) else { return false };
+        let Some(ctx) = UI.get().filter(|_| HOLD.load(Ordering::SeqCst)) else { return false };
         QUIT.store(true, Ordering::SeqCst);
-        log::info!("quit asked by macOS: asking about unsaved designs first");
+        UNANSWERED.store(true, Ordering::SeqCst);
+        log::info!("quit asked by macOS: held back until the window has finished");
         bring_forward(ctx);
         true
     });
-    if held.unwrap_or(false) { NSApplicationTerminateReply::TerminateCancel } else { NSApplicationTerminateReply::TerminateNow }
+    if held.unwrap_or(false) { NSApplicationTerminateReply::TerminateLater } else { NSApplicationTerminateReply::TerminateNow }
 }
 
 /// AppKit calls this; a panic stops here instead of unwinding through AppKit's frames.
@@ -190,8 +221,8 @@ mod tests {
     }
 
     /// Finder files wait for the UI and bring its window forward once per file event. A quit from
-    /// macOS is held back only with something unsaved, and then reaches the window once. One test:
-    /// both use the one UI the process has.
+    /// macOS is held back only while quits are held, and then waits until the window takes it up.
+    /// One test: both use the one UI the process has.
     #[test]
     fn opened_files_and_quits_wait_for_the_ui() {
         let web = NSURL::URLWithString(&NSString::from_str("https://example.com/a.solidcraft")).unwrap();
@@ -233,11 +264,21 @@ mod tests {
 
         let quit = || should_terminate(&any, sel!(applicationShouldTerminate:), &any);
         assert!(window_commands(&ctx, || assert_eq!(quit(), NSApplicationTerminateReply::TerminateNow)).is_empty());
-        assert!(!take_quit(), "nothing unsaved: macOS quits the app itself");
-        set_unsaved(true);
-        assert_eq!(window_commands(&ctx, || assert_eq!(quit(), NSApplicationTerminateReply::TerminateCancel)), bring_forward);
-        assert!(take_quit() && !take_quit(), "the window asks once for each quit");
-        set_unsaved(false);
+        assert!(!quit_waiting(), "nothing unsaved: macOS quits the app itself");
+        hold_quits(true);
+        assert_eq!(window_commands(&ctx, || assert_eq!(quit(), NSApplicationTerminateReply::TerminateLater)), bring_forward);
+        assert!(quit_waiting() && reply_due(false, false).is_none(), "the quit waits while a file picker is open");
+        quit_taken_up();
+        assert!(!quit_waiting(), "the window asks once for each quit");
+        assert_eq!(reply_due(false, true), None, "no reply while the question is open");
+        assert_eq!(reply_due(false, false), Some(false), "Cancel: the app stays");
+        assert_eq!(reply_due(false, false), None, "one reply for each quit");
+        assert_eq!(quit(), NSApplicationTerminateReply::TerminateLater);
+        quit_taken_up();
+        assert_eq!(reply_due(false, true), None, "Don't Save: the remembered views are still being written");
+        assert_eq!(reply_due(true, true), Some(true), "Don't Save: the app quits");
+        assert_eq!(reply_due(true, true), None);
+        hold_quits(false);
         assert_eq!(quit(), NSApplicationTerminateReply::TerminateNow);
     }
 }

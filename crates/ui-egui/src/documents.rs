@@ -3810,7 +3810,13 @@ fn quit_step(app: &mut SolveApp) {
     }
 }
 
-/// Is any open design unsaved (the web page asks before it is left)?
+/// Whether a quit is being asked about or already decided. After [`request_quit`], `false` means
+/// that something else is in the way (a file picker, a save being written, a tab's close).
+pub fn quit_under_way(app: &SolveApp) -> bool {
+    app.docs.quitting.is_some() || app.quit_requested
+}
+
+/// Is any open design unsaved (the web page asks before it is left, macOS before it ends the app)?
 pub fn any_dirty(app: &SolveApp) -> bool {
     (0..app.docs.count()).any(|i| dirty(app, i))
 }
@@ -3857,11 +3863,6 @@ fn dirty(app: &SolveApp, i: usize) -> bool {
         return asks(&app.session);
     }
     app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| asks(&s.session))
-}
-
-/// Whether quitting now would ask about a design ([`request_quit`]).
-pub fn any_unsaved(app: &SolveApp) -> bool {
-    (0..app.docs.count()).any(|i| dirty(app, i))
 }
 
 /// A tab's name: the file a saved design was opened or saved as (without its extension), so a
