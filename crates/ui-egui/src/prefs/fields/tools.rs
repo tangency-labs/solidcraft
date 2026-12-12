@@ -65,6 +65,9 @@ macro_rules! tools_preferences {
             joint_rotation_fine: f64 = 0.1, PAGE_TOOLS;
             /// Show world X/Y/Z component dimensions beside the total distance in Measure.
             measure_axis_distances: bool = true, PAGE_TOOLS;
+            /// Measure shows each length in a second unit too ("25.4 mm [1.000 in]"), #22329. Switched by
+            /// Measure's Dual units box, never in Preferences; remembered between uses (#23600).
+            measure_dual_units: bool = false, PAGE_TOOLS;
             /// While Move's triad drags a component drawn as a layer of its own, what is under the pointer
             /// is still picked and highlighted, as before #7273. Off by default: such a drag picks nothing,
             /// so a step neither meshes the dragged bodies where they stand nor looks up the Browser row a

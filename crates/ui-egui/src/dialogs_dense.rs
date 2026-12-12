@@ -2324,6 +2324,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
             let drawn = labels.hovered_axis;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
+            // Dual units is remembered between uses (#23600).
+            app.preferences.measure_dual_units = *dual_units;
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {
                 host.request_repaint();
@@ -2552,27 +2554,28 @@ fn measure_rows(
         // Each item's diameter only: a row's own figures follow.
         for (i, it) in r["items"].as_array().into_iter().flatten().enumerate() {
             let label = tr!("measure.item", number = &(i + 1).to_string());
-            let size = crate::quick_measure::item_lines_with_units(app, it, *dual).into_iter().next().unwrap_or_default();
-            let rows = [crate::tool_form::Report::line(&format!("measure_item_{i}_0"), format!("{label}  {size}"))];
+            let mut size = crate::quick_measure::item_parts_with_units(app, it, *dual).into_iter().next().unwrap_or_default();
+            size.insert(0, (format!("{label}  "), false));
+            let rows = [measure_parts_line(&format!("measure_item_{i}_0"), size)];
             render(host, [Field::content(&format!("measured_item_{i}"), crate::tool_form::Content::Report(&rows))]);
         }
         measure_spacing_rows(app, host, sp, *dual);
         return;
     }
-    let mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure(app, value, 1, *dual)).unwrap_or_default();
+    // Each value in its two parts: the design's unit, and with Dual units the second unit,
+    // drawn weaker than the first (#23600).
+    let mm = |value: &Value| value.as_f64().map(|value| crate::prefs::show_measure_parts(app, value, 1, *dual)).unwrap_or_default();
     let mut rows = Vec::new();
     let mut measurements = Vec::new();
     for (i, item) in r["items"].as_array().into_iter().flatten().enumerate() {
-        for (k, line) in crate::quick_measure::item_lines_with_units(app, item, *dual).into_iter().enumerate() {
+        for (k, mut line) in crate::quick_measure::item_parts_with_units(app, item, *dual).into_iter().enumerate() {
             // Item descriptions include coordinate triples: keep the complete line wrapping
             // above the comparable results, without widening their value/action columns.
-            let text = if k == 0 {
+            if k == 0 {
                 let item = tr!("measure.item", number = &(i + 1).to_string());
-                format!("{item}  {line}")
-            } else {
-                line
-            };
-            measurements.push(crate::tool_form::Report::line(&format!("measure_item_{i}_{k}"), text));
+                line.insert(0, (format!("{item}  "), false));
+            }
+            measurements.push(measure_parts_line(&format!("measure_item_{i}_{k}"), line));
         }
     }
     render(host, [Field::content("measured_items", crate::tool_form::Content::Report(&measurements))]);
@@ -2593,17 +2596,17 @@ fn measure_rows(
             rows.push((
                 "distance".to_owned(),
                 solidcraft_ui_text::tr_label("Distance").to_owned(),
-                crate::prefs::show_measure(app, distance, 1, *dual),
+                crate::prefs::show_measure_parts(app, distance, 1, *dual),
                 None,
                 true,
             ));
         }
         for (label, value) in AXIS_OFFSETS.into_iter().zip(axis_offsets(a, b)) {
-            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure(app, value, 1, *dual), None, true));
+            rows.push((label.to_owned(), label.to_owned(), crate::prefs::show_measure_parts(app, value, 1, *dual), None, true));
         }
     }
     if let Some(angle) = r["angle_deg"].as_f64().filter(|_| r["items"].as_array().is_some_and(|items| items.len() == 2)) {
-        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), format!("{angle:.3}°"), None, true));
+        rows.push(("angle".to_owned(), solidcraft_ui_text::tr_label("Angle").to_owned(), (format!("{angle:.3}°"), None), None, true));
     }
     if rows.is_empty() {
         return;
@@ -2613,7 +2616,8 @@ fn measure_rows(
         .map(|(key, name, value, choice, copy)| solidcraft_ui_intent::form::Readout {
             key: key.clone(),
             name: name.clone(),
-            value: value.clone(),
+            value: value.0.clone(),
+            aside: value.1.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
             report: if choice.is_some() {
@@ -2643,6 +2647,16 @@ fn measure_rows(
         *show = Some(*selection);
     }
     *hovered_axis = hovered.and_then(|i| rows.get(i)).and_then(|row| offset_axis(&row.0));
+}
+
+/// A Measure item line: with Dual units its second units in the weaker ink (#23600);
+/// otherwise the plain report line it always was.
+fn measure_parts_line(id: &str, parts: Vec<(String, bool)>) -> crate::tool_form::Report {
+    if parts.iter().any(|(_, weak)| *weak) {
+        crate::tool_form::Report::Parts(id.to_owned(), parts)
+    } else {
+        crate::tool_form::Report::line(id, parts.into_iter().map(|(text, _)| text).collect::<String>())
+    }
 }
 
 /// The rows of a pair's X, Y and Z offsets, in the Measure tool and in quick measurement.

@@ -615,9 +615,16 @@ pub enum Content<'a> {
 #[derive(Clone, Debug)]
 pub enum Report {
     Line(String, String),
+    /// A line in runs: each in the report ink, or (`true`) in the weaker hint ink.
+    Parts(String, Vec<(String, bool)>),
     Error(String),
     Note(String, String),
-    Section { id: String, label: String, expanded: bool, rows: Vec<Report> },
+    Section {
+        id: String,
+        label: String,
+        expanded: bool,
+        rows: Vec<Report>,
+    },
 }
 
 impl Report {
@@ -631,6 +638,8 @@ pub struct Readout {
     pub key: String,
     pub name: String,
     pub value: String,
+    /// Shown after the value in the weaker hint ink, and copied with it (Measure's second unit).
+    pub aside: Option<String>,
     pub selected: Option<bool>,
     pub copy: bool,
     pub report: String,
