@@ -5214,6 +5214,27 @@ mod tests {
     /// #30695 review: the same sweep with forms of 1e154 and 1e200, where `t1 * t1` and
     /// `k t0 t2` both pass `f64::MAX`, so `F` was `inf - inf` and the estimate NaN. Scaled by a
     /// common power of two, the estimate is about sqrt(1/2) again, as at ordinary sizes.
+    /// #30695 review: forms of 1e250 queried at (1e-100, 1e-100, 0): `F` is finite (about
+    /// 2e300) but the gradient overflows. Read as a zero gradient, the estimate was `|F|`, about
+    /// 2e300; the overflow now makes `first_order` scale and work the quotient again, about
+    /// 7.07e-101.
+    #[test]
+    fn a_sweep_s_distance_retries_when_only_the_gradient_overflows() {
+        let a = 1e250;
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(a, 0.0, 0.0),
+                Vec3::new(-a, -a, 0.0),
+                Vec3::new(0.0, a, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let d = sweep.distance(Vec3::new(1e-100, 1e-100, 0.0));
+        assert!(d.is_finite() && (d / 7.07e-101 - 1.0).abs() < 1e-2, "{d:e}");
+    }
+
     #[test]
     fn a_sweep_s_distance_holds_past_the_largest_double() {
         for a in [1e154, 1e200] {
