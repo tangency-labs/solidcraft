@@ -550,6 +550,9 @@ fn partials_on(
             }),
         ));
     }
+    // the net's piece that holds the part: the caller names the piece its own box's middle is
+    // in, and a box across a knot of the net puts a part of it on the next piece
+    let kk = holding_piece(d, net, kk, s);
     let piece = def_piece_at(k, d, net, kk)?;
     // the feet over s, guessed at its ends from the piece's middle
     let [x0, x1, x2] = piece.ax;
@@ -709,6 +712,44 @@ fn partials_on(
         }
     }
     Ok((out, crossed))
+}
+
+/// The net's piece (by its knot span along s) that holds the part `s` of the definition:
+/// `kk` where the part's middle lies in its span (to the stations' placement tolerance, as
+/// [`on_the_held_pieces`] reads it), else the span of positive length the middle lies in.
+///
+/// The caller names the piece its feet's box's middle is in (`span_at`'s reading). A box
+/// across a knot of the net, cut at the leader's knots ([`leader_parts`]), puts a part on
+/// the next piece, where the feet are on the faces' pieces that piece holds, not `kk`'s.
+/// Seeded from `kk`'s middle station, that part's guesses are `kk`'s series carried across
+/// the knot, and [`on_the_held_pieces`] declines it (its middle is outside `kk`'s span), so
+/// across a face's knot line below `C^2` it was never proved, however far it was halved
+/// (#27669: a round of 2 on a closed-form round of 10, whose net's knot sits where the
+/// round's wall foot crosses the wall's `C^0` line at u = 1; its parts beside the knot,
+/// 5e-9 to 4e-7 wide, were seeded from the piece on the knot's other side, 1.2 to 1.7
+/// away). Any piece's middle is a valid seed (Krawczyk's operator proves what it proves);
+/// the held pieces need the piece that holds the part.
+fn holding_piece(d: &GnDefFace<'_>, net: &Nurbs, kk: usize, s: Ivl) -> usize {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let at = |i: usize| knots.get(i).map(|&x| d.a[0] + d.b[0] * x);
+    let m = s.mid();
+    let holds = |i: usize| match (at(i), at(i + 1)) {
+        (Some(e0), Some(e1)) if e1 != e0 => {
+            let (lo, hi) = (cmin(e0, e1), cmax(e0, e1));
+            let pad = 1.0e-12 * (1.0 + cmax(lo.abs(), hi.abs()));
+            m >= lo - pad && m <= hi + pad
+        }
+        _ => false,
+    };
+    if holds(kk) {
+        return kk;
+    }
+    (0..knots.len().saturating_sub(1))
+        .find(|&i| {
+            matches!((at(i), at(i + 1)), (Some(e0), Some(e1)) if e1 != e0
+                && m >= cmin(e0, e1) && m <= cmax(e0, e1))
+        })
+        .unwrap_or(kk)
 }
 
 /// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
