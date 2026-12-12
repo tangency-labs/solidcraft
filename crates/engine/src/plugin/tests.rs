@@ -6159,45 +6159,45 @@ mod exporters {
             let commands = json!(["sheet.flat_pattern", "sheet.export_dxf", "file.export_step"]);
             assert!(parse_manifest(exporter_manifest(commands).to_string().as_bytes(), "smp").is_ok());
             host.run_command("sheet.flat_pattern", &json!({"summary":true})).unwrap();
-            let (command, params, field) = if bent {
-                ("file.export_step", json!({}), "step")
-            } else {
-                ("sheet.export_dxf", json!({"units":"inches","bend_lines":false}), "dxf")
-            };
-            let reply = host.run_command(command, &params).unwrap();
-            let bytes = reply[field].as_str().unwrap();
-            if bent {
-                assert!(bytes.starts_with("ISO-10303-21;"));
-            } else {
-                assert!(bytes.contains("$INSUNITS"));
-                assert!(!bytes.contains("BEND_UP"));
-                assert!(!bytes.contains("BEND_DOWN"));
+            for (command, params, field) in
+                [("file.export_step", json!({}), "step"), ("sheet.export_dxf", json!({"units":"inches","bend_lines":false}), "dxf")]
+            {
+                let reply = host.run_command(command, &params).unwrap();
+                let bytes = reply[field].as_str().unwrap();
+                if field == "step" {
+                    assert!(bytes.starts_with("ISO-10303-21;"));
+                } else {
+                    assert!(bytes.contains("$INSUNITS"));
+                    assert!(!bytes.contains("BEND_UP"));
+                    assert!(!bytes.contains("BEND_DOWN"));
+                }
+                // Exercise manifest checking, the runtime's read-only catalogue and final output.
+                // This fixture returns the JSON reply verbatim; a real exporter decodes `field`
+                // and returns that string's UTF-8 bytes instead.
+                let (package, version) = API.split_once('@').unwrap();
+                let args = params.to_string();
+                let escaped = args.replace('"', "\\22");
+                let source = include_str!("exporter_fixture.wat")
+                    .replace("__PACKAGE__", package)
+                    .replace("__VERSION__", version)
+                    .replace("document.inspect", command)
+                    .replace("2080", "2300")
+                    .replace("i32.const 2048\n      i32.const 16", &format!("i32.const 2048\n      i32.const {}", command.len()))
+                    .replace("i32.const 2300\n      i32.const 2", &format!("i32.const 2300\n      i32.const {}", args.len()))
+                    .replace("(i32.const 2300) \"{}\"", &format!("(i32.const 2300) \"{escaped}\""));
+                let dir = root.join("plugins/smp");
+                std::fs::write(dir.join("exporter.wasm"), wat::parse_str(source).unwrap()).unwrap();
+                std::fs::write(dir.join("plugin.json"), exporter_manifest(json!([command])).to_string()).unwrap();
+                let output = at(&root, "part.smp");
+                s.execute("file.export", &json!({"path":output,"format":"smp.copy"})).unwrap();
+                let saved: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+                assert_eq!(saved[field], reply[field]);
+                std::fs::remove_file(output).unwrap();
             }
-            // Exercise manifest checking, the runtime's read-only catalogue and final output.
-            // This fixture returns the JSON reply verbatim; a real exporter decodes `field`
-            // and returns that string's UTF-8 bytes instead.
-            let (package, version) = API.split_once('@').unwrap();
-            let args = params.to_string();
-            let escaped = args.replace('"', "\\22");
-            let source = include_str!("exporter_fixture.wat")
-                .replace("__PACKAGE__", package)
-                .replace("__VERSION__", version)
-                .replace("document.inspect", command)
-                .replace("2080", "2300")
-                .replace("i32.const 2048\n      i32.const 16", &format!("i32.const 2048\n      i32.const {}", command.len()))
-                .replace("i32.const 2300\n      i32.const 2", &format!("i32.const 2300\n      i32.const {}", args.len()))
-                .replace("(i32.const 2300) \"{}\"", &format!("(i32.const 2300) \"{escaped}\""));
-            let dir = root.join("plugins/smp");
-            std::fs::write(dir.join("exporter.wasm"), wat::parse_str(source).unwrap()).unwrap();
-            std::fs::write(dir.join("plugin.json"), exporter_manifest(json!([command])).to_string()).unwrap();
-            let output = at(&root, "part.smp");
-            s.execute("file.export", &json!({"path":output,"format":"smp.copy"})).unwrap();
-            let saved: Value = serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
-            assert_eq!(saved[field], reply[field]);
-            std::fs::remove_file(output).unwrap();
             for command in ["sheet.export_dxf", "file.export_step"] {
                 assert!(host.run_command(command, &json!({"path":at(&root,"escape.step")})).is_err());
             }
+            assert!(host.run_command("sheet.export_dxf", &json!({"profile":at(&root,"profile.json")})).is_err());
             assert_eq!(host.transaction.as_ref().unwrap().doc.features.len(), count);
             assert_eq!(host.transaction.as_ref().unwrap().design_token().revision, revision);
             assert_eq!(s.doc.features.len(), count);
