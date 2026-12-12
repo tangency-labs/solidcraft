@@ -660,7 +660,7 @@ mod tests {
 
     fn made(b: &Body) -> Made {
         let m = crate::measure(b).unwrap();
-        assert!(matches!(crate::failing_check(b), Ok(None)), "the shared check fails: {:?}", crate::failing_check(b));
+        assert!(matches!(crate::failing_check(b), Ok(crate::Checked::Passed)), "the shared check fails: {:?}", crate::failing_check(b));
         let mut names: Vec<String> = b.history().map(|h| h.faces.iter().map(|f| format!("{f:?}")).collect()).unwrap_or_default();
         names.sort();
         let mut sources: Vec<String> = b.face_sources().map(|s| s.iter().map(|f| format!("{f:?}")).collect()).unwrap_or_default();
@@ -814,7 +814,7 @@ mod tests {
     fn same_solid(what: &str, volume: f64, build: impl Fn() -> crate::Result<Body>) {
         use crate::occt_exchange::fell_back;
         let grade = |b: &Body| {
-            assert!(matches!(crate::failing_check(b), Ok(None)), "{what}: the shared check fails");
+            assert!(matches!(crate::failing_check(b), Ok(crate::Checked::Passed)), "{what}: the shared check fails");
             let m = crate::measure(b).unwrap();
             (m.volume, m.area, b.record().faces.len(), b.record().edges.len(), m.centroid)
         };
@@ -913,7 +913,7 @@ mod tests {
     fn same_pieces(what: &str, volumes: &[f64], build: impl Fn() -> crate::Result<Vec<Body>>) {
         use crate::occt_exchange::fell_back;
         let grade = |b: &Body| {
-            assert!(matches!(crate::failing_check(b), Ok(None)), "{what}: the shared check fails");
+            assert!(matches!(crate::failing_check(b), Ok(crate::Checked::Passed)), "{what}: the shared check fails");
             let m = crate::measure(b).unwrap();
             (m.volume, m.area, b.record().faces.len(), b.record().edges.len(), m.centroid)
         };

@@ -527,7 +527,7 @@ fn winding(mesh: &TriMesh, triangles: &[usize], q: Vec3) -> Result<f64> {
         let [a, b, c] = triangle(mesh, i)?;
         corners.push([point(mesh, a)?, point(mesh, b)?, point(mesh, c)?]);
     }
-    Ok(solidcore_kernel::mesh_reduce::volume::winding_number(
+    Ok(solidcore_faceted::mesh_reduce::volume::winding_number(
         corners, q,
     ))
 }

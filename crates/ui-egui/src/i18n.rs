@@ -249,6 +249,10 @@ const DELETE_FACE_GREW: &[&str] = &[
     "diagnostic.delete_face_grew_enclosed",
     "diagnostic.delete_face_grew_emptied_one",
     "diagnostic.delete_face_grew_emptied",
+    "diagnostic.delete_face_grew_stranded_one",
+    "diagnostic.delete_face_grew_stranded",
+    "diagnostic.delete_face_grew_lump_one",
+    "diagnostic.delete_face_grew_lump",
 ];
 
 /// The `no longer on it` / `new` clauses of a profile fallback note, in the interface language.
@@ -428,6 +432,7 @@ impl LocaleNames for Locale {
                     solidcraft_engine::doc::ProfileFallbackKind::SidedShared => {
                         tr!(self, "diagnostic.profile_sided_shared", sketch = &sketch, sides = &sides, shared = &shared, total = &total)
                     }
+                    solidcraft_engine::doc::ProfileFallbackKind::Gone => tr!(self, "diagnostic.profile_gone", sketch = &sketch, curves = curves),
                 };
                 out.push_str(note.before);
                 out.push_str(&message);
@@ -1103,7 +1108,7 @@ mod tests {
     fn delete_face_grown_note_is_translated_with_its_count() {
         install();
         use solidcraft_engine::kernel::Growth;
-        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied")];
+        let growths = [(Growth::Enclosed, "enclosed"), (Growth::Emptied, "emptied"), (Growth::Stranded, "stranded"), (Growth::Lump, "lump")];
         for (growth, key) in growths {
             let note = |faces: Vec<usize>| solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth }.notice();
             let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
@@ -1258,6 +1263,31 @@ mod tests {
             "using the profile with the rest of its curves",
         );
         assert_eq!(Locale::for_language("en").diagnostic(single), single);
+    }
+
+    #[test]
+    fn a_left_out_loop_note_translates_keeping_its_curves_and_sketch() {
+        install();
+        let gone = concat!(
+            "no profile of Holes is bounded by exactly `c1`, `c2` any more ",
+            "(each of those curves deleted or made construction); leaving it out of the feature",
+        );
+        assert_eq!(Locale::for_language("en").diagnostic(gone), gone);
+        for language in ["ar", "ca", "de", "es", "eu", "he", "it", "ja", "ko", "lv", "pl", "tr", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(gone);
+            assert_ne!(translated, gone, "{language}");
+            for part in ["`c1`", "`c2`", "Holes"] {
+                assert!(translated.contains(part), "{language} misses {part}: {translated}");
+            }
+        }
+        // Joined after another note, both are translated.
+        let joined = format!(
+            "{}; {gone}",
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves"
+        );
+        let translated = Locale::for_language("zh").diagnostic(&joined);
+        assert!(translated.contains("已不在其上") && translated.contains("`c2`"), "{translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
     }
 
     #[test]

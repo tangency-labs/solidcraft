@@ -12,7 +12,9 @@ pub const TYPES: &[&str] = &["fillet", "butt", "edge", "plug", "spot", "seam", "
 /// pick, only with a backing root ([`BACKING_ROOTS`]). `start` is the face of a part at the end of
 /// the joint a fillet's intermittent lengths start from (T345): one face pick, saved by the weld.
 pub const PICK_KINDS: &[&str] = &["line", "groove", "point", "hole", "ring", "area", "backing", "start"];
-pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "s", "d", "w", "t", "l", "e", "n"];
+/// `h2` is the second half's face height of a fillet, read only when `different_halves` is on;
+/// saved, it builds the halves even with no `face2` ([`WeldSettings::face2`]).
+pub const SIZE_KEYS: &[&str] = &["a", "z", "z1", "z2", "h", "h2", "s", "d", "w", "t", "l", "e", "n"];
 pub const SYMBOL_STANDARDS: &[&str] = &["iso2553_2019_a", "iso2553_2019_b", "aws_a2_4_2020"];
 pub const GROOVES: &[&str] = &["square", "v", "bevel", "u", "j", "y", "hy", "x", "k"];
 /// Flare grooves (T350): a round beside a flat face, and two rounds side by side. The record
@@ -70,7 +72,7 @@ const MAX_NUMBER: u32 = 1_000_000;
 /// Size names belonging to the chosen type.
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
-        "fillet" => &["a", "z", "z1", "z2", "h", "s"],
+        "fillet" => &["a", "z", "z1", "z2", "h", "h2", "s"],
         "butt" => &["h", "s"],
         "edge" => &["w", "h", "c"],
         "seam" => &["w", "l"],
@@ -236,6 +238,13 @@ pub struct WeldSettings {
     pub picks: BTreeMap<String, Vec<WeldPick>>,
     pub size: BTreeMap<String, f64>,
     pub face: String,
+    /// The second half's face (flat, convex or concave) of a fillet weld whose `different_halves`
+    /// is on, its height the size `h2` (W23); none: the first half's. The halves are built only
+    /// for a fillet with `different_halves` on and `face2` or `h2` saved (`h2` none: the first
+    /// half's `h`; neither saved: 0.5 mm each); `different_halves` alone builds the one arc. Left
+    /// out of the file when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face2: Option<String>,
     pub size_by_leg: bool,
     pub blend_toes: bool,
     pub sheet_picked: bool,
@@ -333,6 +342,7 @@ impl Default for WeldSettings {
             picks: BTreeMap::new(),
             size: [("a".into(), 3.)].into_iter().collect(),
             face: "convex".into(),
+            face2: None,
             size_by_leg: false,
             blend_toes: false,
             sheet_picked: false,
@@ -425,7 +435,8 @@ impl WeldSettings {
             size,
             length_mm: spans.map(|s| s.length_mm),
             intermittent: spans.and_then(|s| u16::try_from(s.count).ok().map(|count| Intermittent { count: Some(count), pitch_mm: s.pitch_mm })),
-            contour: Some(match self.face.as_str() {
+            // ISO 2553 gives a weld face one contour: halves of different shapes show none
+            contour: (!self.halves_differ()).then_some(match self.face.as_str() {
                 "flat" => Contour::Flush,
                 "concave" => Contour::Concave,
                 _ => Contour::Convex,
@@ -443,6 +454,11 @@ impl WeldSettings {
         Ok(symbol)
     }
 
+    /// A fillet weld whose two halves have faces of different shapes.
+    pub fn halves_differ(&self) -> bool {
+        self.weld_type == "fillet" && self.different_halves && self.face2.as_ref().is_some_and(|face2| *face2 != self.face)
+    }
+
     /// The source ids its points carry ([`WeldPick::source`]).
     pub fn sources(&self) -> impl Iterator<Item = &PickSource> {
         self.picks.values().flatten().filter_map(|pick| pick.source.as_ref())
@@ -454,6 +470,13 @@ impl WeldSettings {
         }
         if !["flat", "convex", "concave"].contains(&self.face.as_str()) {
             return Err("unknown weld face".into());
+        }
+        if self.face2.as_deref().is_some_and(|face2| !["flat", "convex", "concave"].contains(&face2)) {
+            return Err("unknown weld face".into());
+        }
+        // `different_halves` alone on another type is ignored, so older files open
+        if self.weld_type != "fillet" && (self.face2.is_some() || self.size.contains_key("h2")) {
+            return Err("the second half's face belongs to a fillet weld".into());
         }
         // an edge weld needs no size: its cap spans the stack at its default face
         if (self.size.is_empty() && self.weld_type != "edge")

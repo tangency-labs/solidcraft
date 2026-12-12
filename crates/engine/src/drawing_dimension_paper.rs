@@ -144,8 +144,19 @@ impl Text {
     /// `text` in the drawing's `lettering`, its capitals `cap_mm` high, its lines standing by
     /// `style`'s alignment in a box that starts at 0 along the baseline.
     pub(crate) fn set(text: Option<&str>, cap_mm: f64, lettering: &PaperFonts, style: &TextStyle) -> Text {
+        Text::set_within(text, cap_mm, None, lettering, style)
+    }
+
+    /// [`Text::set`], its lines broken between words to stand at most `wrap_mm` wide when given (a
+    /// word wider than that stands on a line of its own), as a title block's cell breaks them; its
+    /// own line breaks stay either way.
+    pub(crate) fn set_within(text: Option<&str>, cap_mm: f64, wrap_mm: Option<f64>, lettering: &PaperFonts, style: &TextStyle) -> Text {
         let unset = |why, pending| Text { runs: Vec::new(), fonts: Vec::new(), half: Vec2::new(0.0, cap_mm * 0.5), why, pending };
-        match text.map(|text| Outcome::from(lettering.text(text, Vec2::ZERO, cap_mm, 0.0, style))) {
+        let laid = |text: &str| match wrap_mm {
+            None => lettering.text(text, Vec2::ZERO, cap_mm, 0.0, style),
+            Some(width) => lettering.lines(text, cap_mm, Some(width), style).and_then(|lines| lines.set(Vec2::ZERO, 0.0)),
+        };
+        match text.map(|text| Outcome::from(laid(text))) {
             None | Some(Outcome::Set(None)) => unset(None, false),
             Some(Outcome::Pending) => unset(None, true),
             Some(Outcome::Refused(why)) => unset(Some(why), false),
