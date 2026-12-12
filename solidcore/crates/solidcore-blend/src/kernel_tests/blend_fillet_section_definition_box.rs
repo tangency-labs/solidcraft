@@ -110,6 +110,103 @@ fn a_failed_piece_reports_the_same_failure_on_every_read() {
     );
 }
 
+/// The rows of a round's arc enclose its definition. Over boxes of `wr698`'s `circle_root`
+/// (near the start, at the middle and near the end of a first, a middle and a last piece of
+/// its net along s, each over three parts of the arc, and as wide as an eighth of the piece
+/// or a point), the partials [`rows_partials`] gives to total order 2 hold, at a grid of the
+/// box's points, the partials the definition itself evaluates there (its own station solve,
+/// `ProceduralBlend::evaluate_definition`, which reads no row), within the solve's stop.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_rounds_rows_hold_its_definition_over_a_box() {
+    use crate::blend::fillet_section::definition_box::rows::{rows_partials, RowFace};
+    use crate::blend::fillet_section::interval::Ivl;
+    use crate::surface::surface::SurfaceKind;
+    const LK: usize = 2;
+    let (k, def) = wr698_circle_root();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let SurfaceKind::ProceduralBlend(blend) = def.kind() else {
+        panic!("the round is not a procedural blend");
+    };
+    let d = gn_def_face_of(&k, &def).unwrap();
+    let (a, b, swapped) = (d.a, d.b, d.swapped);
+    let mut face = RowFace::new(d);
+    // the net's knots along s and across, as (u, v) or (v, u)
+    let (along, across, p_s, n_s, p_t, n_t) = if swapped {
+        (&net.v, &net.u, net.q, net.nv, net.p, net.nu)
+    } else {
+        (&net.u, &net.v, net.p, net.nu, net.q, net.nv)
+    };
+    let (t0, t1) = (knot(across, p_t as isize), knot(across, n_t as isize));
+    let mut boxes = 0;
+    for ks in [p_s, (p_s + n_s) / 2, n_s - 1] {
+        let (s0, s1) = (knot(along, ks as isize), knot(along, ks as isize + 1));
+        if s1 <= s0 {
+            continue;
+        }
+        for (from, wide) in [
+            (0.0625, 0.125),
+            (0.4375, 0.125),
+            (0.8125, 0.125),
+            (0.5, 0.0),
+        ] {
+            for third in 0..3 {
+                let third = f64::from(third);
+                let (pa, pb) = (s0 + from * (s1 - s0), s0 + (from + wide) * (s1 - s0));
+                let (qa, qb) = if wide == 0.0 {
+                    let q = t0 + (third + 0.5) / 3.0 * (t1 - t0);
+                    (q, q)
+                } else {
+                    (
+                        t0 + (third + 0.25) / 3.0 * (t1 - t0),
+                        t0 + (third + 0.75) / 3.0 * (t1 - t0),
+                    )
+                };
+                let kt = span(across, p_t, n_t, 0.5 * (qa + qb));
+                let ((ku, kv), u, v) = if swapped {
+                    ((kt, ks), Ivl::new(qa, qb), Ivl::new(pa, pb))
+                } else {
+                    ((ks, kt), Ivl::new(pa, pb), Ivl::new(qa, qb))
+                };
+                let over = rows_partials(&k, &mut face, &net, (ku, kv), u, v, LK, true)
+                    .unwrap()
+                    .expect("the rows enclose the box");
+                boxes += 1;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        let p = pa + f64::from(i) / 2.0 * (pb - pa);
+                        let q = qa + f64::from(j) / 2.0 * (qb - qa);
+                        let exact = blend
+                            .evaluate_definition(&k, a[0] + b[0] * p, a[1] + b[1] * q, LK, LK)
+                            .unwrap();
+                        for (ds, row) in exact.iter().enumerate().take(LK + 1) {
+                            for (dt, e) in row.iter().enumerate().take(LK + 1 - ds) {
+                                // d^(ds + dt) / dp^ds dq^dt, from the definition's in (s, t)
+                                let scale = det::powi(b[0], ds as i32) * det::powi(b[1], dt as i32);
+                                let got = if swapped {
+                                    over.at(dt, ds)
+                                } else {
+                                    over.at(ds, dt)
+                                };
+                                let pairs = [(e.x, got.x), (e.y, got.y), (e.z, got.z)];
+                                for (x, r) in pairs {
+                                    let x = x * scale;
+                                    let slack = 1e-8 * (1.0 + x.abs());
+                                    assert!(
+                                        r.lo - slack <= x && x <= r.hi + slack,
+                                        "piece {ks}, box {from} + {wide}, arc part {third}, d^({ds}, {dt}) at ({p}, {q}): {x} not in {r:?}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(boxes >= 24, "only {boxes} boxes read");
+}
+
 /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
 /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
 #[allow(clippy::unwrap_used, clippy::expect_used)]

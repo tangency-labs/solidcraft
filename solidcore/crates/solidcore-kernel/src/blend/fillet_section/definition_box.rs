@@ -873,4 +873,4 @@ fn centred_on(
     Ok(out)
 }
 
-pub(crate) mod rows;
+pub mod rows;
