@@ -366,6 +366,41 @@ fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
     assert!((v - 1_733_713.898_7).abs() < 1e-3, "{v}");
 }
 
+/// #31100: a 100 x 80 rectangle with a circle of radius 10 and a 16-sided polygon on the same
+/// centre whose corners lie a few nanometres off the circle. The circle's inside is split into
+/// the polygon and sixteen circle segments, each a hole of the rectangle's region, so the holes
+/// share edges, and the extrude failed ("SMLib failed (status 1005)"). The pieces inside the
+/// circle are one hole: the plate builds with one round hole, as it does with the corners
+/// exactly on the circle, 5 mm thick: 100 x 80 x 5 - pi 10^2 x 5.
+#[test]
+fn a_hole_drawn_as_a_circle_with_a_polygon_a_hair_off_it_extrudes_as_one_hole() {
+    for radius in [10.0, 10.000003, 9.999997, 10.00001] {
+        let mut s = crate::session();
+        s.set_validation(solidcraft_kernel::Validation::EachStep);
+        let script = json!({"commands": [
+            {"command": "sketch.create", "params": {"plane": "XY"}},
+            {"command": "sketch.rectangle.center", "params": {"center": [0, 0], "corner": [50, 40]}},
+            {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 10}},
+            {"command": "sketch.polygon.inscribed", "params": {"center": [0, 0], "radius": radius, "sides": 16}},
+            {"command": "sketch.finish", "params": {}},
+            {"command": "solid.extrude", "params": {"sketch": 1, "distance": "5", "profiles": [0], "direction": "positive", "operation": "new", "exact_regions": true}},
+        ]});
+        let ran = s.run_script(&script);
+        assert!(ran.is_ok(), "polygon radius {radius}: {ran:?}");
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "polygon radius {radius}: {errors:?}");
+        let v = volume(&s, "Body1");
+        let want = 100.0 * 80.0 * 5.0 - std::f64::consts::PI * 100.0 * 5.0;
+        assert!((v - want).abs() < 1e-6, "polygon radius {radius}: {v} against {want}");
+        let body = s.model.state().body("Body1").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "polygon radius {radius}: {:?}", body.validity());
+        // A plate with one round hole: the box's 6 faces and the hole's wall; its 12 edges, the
+        // hole's two rims and the wall's seam; its 8 corners and a vertex on each rim.
+        let counts = (body.face_count(), body.edge_count(), body.vertex_count());
+        assert_eq!(counts, (7, 15, 10), "polygon radius {radius}: faces, edges, vertices");
+    }
+}
+
 /// #11924: two halves of a circle, split by an arc drawn almost on it, cut together. The
 /// unpicked slivers a micron wide between the circle and the arc made the merged outline fail to
 /// extrude, and would leave walls a micron thick; the extrude takes them along and cuts the

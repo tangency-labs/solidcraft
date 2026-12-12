@@ -5151,6 +5151,36 @@ fn circle_just_inside_hexagon_corners_keeps_the_regions() {
     }
 }
 
+/// A 16-sided polygon whose corners lie a few nanometres off a circle on its centre (#31100): the
+/// circle's inside is the polygon and sixteen circle segments, each a hole of the region around
+/// them. Each side of the polygon bounds the polygon and a segment, so both loops carry it alike
+/// and the holes merge into the circle, as they do with the corners exactly on it.
+#[test]
+fn polygon_corners_a_hair_off_a_circle_share_their_sides_with_the_segments() {
+    for radius in [10.0, 10.000003, 9.999997, 10.00001] {
+        let mut sk = Sketch::new();
+        let box_corners = [v(-25.0, -20.0), v(25.0, -20.0), v(25.0, 20.0), v(-25.0, 20.0)];
+        let box_pts: Vec<usize> = box_corners.iter().map(|c| sk.add_point(*c, None).unwrap()).collect();
+        for i in 0..4 {
+            sk.add_line_pts(box_pts[i], box_pts[(i + 1) % 4], None).unwrap();
+        }
+        sk.add_circle(v(0.0, 0.0), 10.0, None, None).unwrap();
+        let corners: Vec<Vec2> = (0..16).map(|i| Vec2::from_angle(FRAC_PI_2 + PI * f64::from(i) / 8.0) * radius).collect();
+        let pts: Vec<usize> = corners.iter().map(|c| sk.add_point(*c, None).unwrap()).collect();
+        for i in 0..16 {
+            sk.add_line_pts(pts[i], pts[(i + 1) % 16], None).unwrap();
+        }
+        let ps = find_profiles(&sk);
+        let plate = profile_at_point(&ps, v(20.0, 0.0)).unwrap();
+        assert_eq!(ps[plate].region.holes.len(), 17, "radius {radius}: the polygon and sixteen segments");
+        let merged = merge_regions(std::slice::from_ref(&ps[plate].region));
+        assert_eq!(merged.len(), 1, "radius {radius}");
+        assert_eq!(merged[0].holes.len(), 1, "radius {radius}: {:?}", merged[0].holes.iter().map(|h| h.signed_area()).collect::<Vec<_>>());
+        let hole = -merged[0].holes[0].signed_area();
+        assert!((hole - 100.0 * PI).abs() < 1e-9, "radius {radius}: hole area {hole}");
+    }
+}
+
 /// A circle crossing a hexagon's sides a hair from their corners (#20992): a hexagon of apothem
 /// 1 mm and a concentric circle just short of its corners. The sketch has thirteen regions (the
 /// centre, a sliver at each corner and a segment outside each side), and the centre one is found,
