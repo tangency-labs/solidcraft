@@ -416,24 +416,34 @@ pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
                 Err(reason) => skip(o, body_name, reason),
             }
         }
-        let (pairs, unmeshed) = collide_set(&tagged);
+        let (pairs, unchecked_here) = collide_set(&tagged);
         for (a, b, v) in pairs {
             out.push((name(a), name(b), v));
         }
-        for i in unmeshed {
+        for (i, reason) in unchecked_here {
             if let (Some((o, _)), Some(body_name)) = (tagged.get(i), names.get(i)) {
-                skip(*o, body_name, "it could not be tessellated");
+                skip(*o, body_name, reason);
             }
         }
     }
     (out, unchecked)
 }
 
-/// The colliding pairs of one contact set, in pair order, and the bodies (by index into `tagged`)
-/// a pair needed whose tessellation failed, so the pair went unchecked. Each body is tessellated
-/// at most once, the first time a pair needs it, and not at all when its exact box keeps it apart
-/// from every body it is paired with (#29794).
-fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<usize>) {
+/// Why a body was not tessellated, so a pair it is in went unchecked.
+const UNMESHED: &str = "it could not be tessellated";
+/// Why a body was only partly checked: its tessellation gave more sample points or edges than
+/// [`SAMPLE_CAP`], so only the first of them were tested against a body it meets, and no
+/// collision was found among those.
+const PARTLY_CHECKED: &str =
+    "only part of it was checked: its tessellation has more than 200000 sample points or edges, the most the check tests against another body";
+
+/// The colliding pairs of one contact set, in pair order, and the bodies (by index into `tagged`,
+/// with why) that a pair went unchecked or only partly checked for: a pair needed a body whose
+/// tessellation failed, or a body had more sample points than [`SAMPLE_CAP`] and no collision
+/// was found among the ones tested. Each body is tessellated at most once, the first time a pair
+/// needs it, and not at all when its exact box keeps it apart from every body it is paired with
+/// (#29794).
+fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<(usize, &'static str)>) {
     let meshes: Vec<OnceCell<Option<_>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let mesh = |i: usize| {
         meshes[i]
@@ -447,7 +457,12 @@ fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<usize>) {
     let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
     let mut out = Vec::new();
-    let mut unmeshed = Vec::new();
+    let mut unchecked: Vec<(usize, &'static str)> = Vec::new();
+    let mut note = |k: usize, reason: &'static str| {
+        if !unchecked.contains(&(k, reason)) {
+            unchecked.push((k, reason));
+        }
+    };
     for (i, (oa, ba)) in tagged.iter().enumerate() {
         for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
             if oa == ob {
@@ -458,23 +473,30 @@ fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<usize>) {
                 continue;
             }
             match (mesh(i), mesh(j)) {
-                (Some(ma), Some(mb)) => {
-                    if let Some(v) = mesh_overlap(ma, mb, tol) {
-                        out.push((*oa, *ob, v));
+                (Some(ma), Some(mb)) => match mesh_overlap_sampled(ma, mb, tol) {
+                    (Some(v), _) => out.push((*oa, *ob, v)),
+                    // No collision among the points tested, but not every point was: the pair is
+                    // not known to be clear, so the body cut short is named (#29845).
+                    (None, cut) => {
+                        for (k, short) in [(i, cut[0]), (j, cut[1])] {
+                            if short {
+                                note(k, PARTLY_CHECKED);
+                            }
+                        }
                     }
-                }
+                },
                 (ma, mb) => {
                     for (k, m) in [(i, ma), (j, mb)] {
-                        if m.is_none() && !unmeshed.contains(&k) {
-                            unmeshed.push(k);
+                        if m.is_none() {
+                            note(k, UNMESHED);
                         }
                     }
                 }
             }
         }
     }
-    unmeshed.sort_unstable();
-    (out, unmeshed)
+    unchecked.sort_unstable();
+    (out, unchecked)
 }
 
 /// Whether two bodies' exact boxes keep them apart for [`mesh_overlap`]'s box test. A mesh's
@@ -506,20 +528,41 @@ fn boxes_apart(ba: &Aabb3, bb: &Aabb3, tol: f64) -> bool {
 /// Edges are tested for crossing the other's surface too: plates crossing face to face have
 /// no sample point inside (#3323).
 fn mesh_overlap(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> Option<f64> {
+    mesh_overlap_sampled(ma, mb, tol).0
+}
+
+/// [`mesh_overlap`], and for each mesh whether its sample points or edges ran past
+/// [`SAMPLE_CAP`], so that only the first of them were tested against the other.
+fn mesh_overlap_sampled(ma: &solidcraft_geom::Mesh, mb: &solidcraft_geom::Mesh, tol: f64) -> (Option<f64>, [bool; 2]) {
     if boxes_apart(&ma.bounds(), &mb.bounds(), tol) {
-        return None;
+        return (None, [false; 2]);
     }
-    let depth = deepest(ma, mb, tol).max(deepest(mb, ma, tol));
-    (depth > tol).then_some(depth)
+    let ((da, cut_a), (db, cut_b)) = (deepest(ma, mb, tol), deepest(mb, ma, tol));
+    let depth = da.max(db);
+    ((depth > tol).then_some(depth), [cut_a, cut_b])
+}
+
+/// The most sample points, and the most edges, of one mesh [`deepest`] tests against another.
+const SAMPLE_CAP: usize = 200_000;
+
+/// [`SAMPLE_CAP`], or a smaller cap a test set ([`SAMPLE_CAP_FOR_TESTS`]).
+fn sample_cap() -> usize {
+    #[cfg(test)]
+    if let Some(cap) = SAMPLE_CAP_FOR_TESTS.with(Cell::get) {
+        return cap;
+    }
+    SAMPLE_CAP
 }
 
 fn tris(m: &solidcraft_geom::Mesh) -> Vec<[Vec3; 3]> {
     m.triangles.iter().filter_map(|t| m.tri(t)).collect()
 }
 
-/// The deepest any sample point of `a` lies inside `b` (0 if none). `b`'s triangles are indexed
-/// once ([`Surface`]), so each point and edge looks only at the triangles near it.
-fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> f64 {
+/// The deepest any sample point of `a` lies inside `b` (0 if none), and whether `a` had more
+/// sample points or edges than [`SAMPLE_CAP`], so that only the first of them were tested. `b`'s
+/// triangles are indexed once ([`Surface`]), so each point and edge looks only at the triangles
+/// near it.
+fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> (f64, bool) {
     let sb = Surface::new(tris(b));
     let bx = b.bounds();
     let mut pts: Vec<Vec3> = a.positions.clone();
@@ -528,8 +571,10 @@ fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> f6
         pts.extend([(p + q) * 0.5, (q + r) * 0.5, (r + p) * 0.5, (p + q + r) * (1.0 / 3.0)]);
         edges.extend([(p, q), (q, r), (r, p)]);
     }
+    let cap = sample_cap();
+    let cut = pts.len() > cap || edges.len() > cap;
     let mut best = 0.0f64;
-    for p in pts.into_iter().take(200_000) {
+    for p in pts.into_iter().take(cap) {
         if p.x < bx.min.x - tol
             || p.x > bx.max.x + tol
             || p.y < bx.min.y - tol
@@ -544,10 +589,10 @@ fn deepest(a: &solidcraft_geom::Mesh, b: &solidcraft_geom::Mesh, tol: f64) -> f6
             best = d;
         }
     }
-    for (p, q) in edges.into_iter().take(200_000) {
+    for (p, q) in edges.into_iter().take(cap) {
         best = best.max(crossing(p, q, &sb, bx, tol));
     }
-    best
+    (best, cut)
 }
 
 /// Where the edge `p`→`q` of one mesh reaches through the surface `sb` of the other: the
@@ -2371,6 +2416,8 @@ pub fn world_point(s: &Session, occurrence: u64, p: Vec3) -> Vec3 {
 thread_local! {
     /// Bodies tessellated by [`collide_set`] (tests).
     static MESHED: Cell<usize> = const { Cell::new(0) };
+    /// A smaller [`SAMPLE_CAP`] for a test.
+    static SAMPLE_CAP_FOR_TESTS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[cfg(test)]

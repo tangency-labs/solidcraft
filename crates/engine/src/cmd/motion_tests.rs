@@ -731,6 +731,39 @@ fn contact_check_names_the_bodies_it_could_not_check() {
     assert!(r.get("unchecked").is_none(), "{r}");
 }
 
+/// #29845: the check tests at most 200000 sample points (and edges) of a body against another.
+/// A pair whose bodies have more, where no collision turned up among the points tested, is not
+/// known to be clear, so the reply names the body cut short instead of saying nothing. Here the
+/// cap is set to 10 for the test: a block and a sphere in two parts, the sphere's box reaching
+/// 0.5 into the block's (so the pair is tested) but the sphere clear of it (its centre is
+/// (12, 12, 5), 2√2 > 2.5 from the block's nearest edge). With the cap, both are named as partly
+/// checked and no collision is claimed; without it, the pair is checked whole and nothing is
+/// named. Pushed into the block, a collision is still found with the cap.
+#[test]
+fn contact_check_names_a_body_it_only_partly_checked() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Solid", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "component.create", json!({"name": "Ball", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.sphere", json!({"radius": 2.5, "center": [12, 12, 5], "body_name": "Sphere"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Solid:1", "Ball:1"]}));
+    let r = run(&mut s, "contact.check", json!({}));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!(r.get("unchecked").is_none(), "checked whole: {r}");
+    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(Some(10)));
+    let r = run(&mut s, "contact.check", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Ball:1", "translate": [-3, -3, 0]}));
+    let pushed = run(&mut s, "contact.check", json!({}));
+    super::SAMPLE_CAP_FOR_TESTS.with(|c| c.set(None));
+    assert_eq!(r["collisions"].as_array().map(Vec::len), Some(0), "{r}");
+    let unchecked = r["unchecked"].as_array().unwrap_or_else(|| panic!("the bodies cut short are named: {r}"));
+    let named: Vec<(&str, &str)> = unchecked.iter().map(|u| (u["occurrence"].as_str().unwrap_or(""), u["body"].as_str().unwrap_or(""))).collect();
+    assert_eq!(named, [("Solid:1", "Block"), ("Ball:1", "Sphere")], "{r}");
+    assert!(unchecked.iter().all(|u| u["reason"].as_str().is_some_and(|w| w.starts_with("only part of it was checked"))), "{r}");
+    assert_eq!(pushed["collisions"].as_array().map(Vec::len), Some(1), "pushed in, the collision is found with the cap too: {pushed}");
+}
+
 #[test]
 fn contact_uses_preserved_body_placements_after_component_reassignment() {
     let mut s = Session::default();
@@ -2519,7 +2552,7 @@ fn the_overlap_depth_with_an_index_is_the_scan_of_every_triangle() {
         let near = rng.point(centre, 1.5 * scale);
         let b = make(&mut rng, near);
         for tol in [1e-4 * scale.max(1.0), 0.0, 1e-2 * scale] {
-            let (want, got) = (deepest_scanning(&a, &b, tol), super::deepest(&a, &b, tol));
+            let (want, got) = (deepest_scanning(&a, &b, tol), super::deepest(&a, &b, tol).0);
             assert_eq!(got.to_bits(), want.to_bits(), "case {case}, tol {tol}: {got} vs {want}");
             deep += usize::from(want > tol);
         }
@@ -2557,7 +2590,7 @@ fn the_overlap_depth_of_pins_in_each_other_is_the_scan_of_every_triangle() {
             for (mb, sb) in &posts {
                 let tol = 1e-4 * sa.max(*sb).max(1.0);
                 for (x, y) in [(&turned, mb), (mb, &turned)] {
-                    let (want, got) = (deepest_scanning(x, y, tol), super::deepest(x, y, tol));
+                    let (want, got) = (deepest_scanning(x, y, tol), super::deepest(x, y, tol).0);
                     assert_eq!(got.to_bits(), want.to_bits(), "{deg}°: {got} vs {want}");
                     overlapping += usize::from(want > tol);
                 }
