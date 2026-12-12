@@ -1,13 +1,14 @@
 # Embedding protocol
 
 **Status:** draft, open for review. Version 2 of the protocol of `craft-embed`, the crate that
-shows one Craft app live inside another app's window. Nothing here is implemented yet; version 1
-is the prototype described in [Version 1](#version-1-the-prototype).
+shows one Craft app live inside another app's window. Version 1, the prototype, already has parts
+of it ([Version 1](#version-1-the-prototype)); the rest is not implemented yet.
 
 ## What it is for
 
 A FieldCraft user opens SolidCraft inside a FieldCraft panel to change the geometry, and a
-SolidCraft user opens FieldCraft inside a SolidCraft tab to set up a simulation. The app inside
+SolidCraft user opens FieldCraft from SolidCraft's Workspace menu to set up a simulation of the
+design and see its results on it. The app inside
 (the **guest**) is a separate process that runs its own code and draws its own interface. The app
 outside (the **host**) shows the guest's frames in a panel and sends it the mouse and the keyboard.
 
@@ -18,7 +19,11 @@ Three rules shape the protocol:
 2. **The channel is private to the two processes.** The host starts the guest and hands it one end
    of a channel. There is no port, no name to discover and no token.
 3. **Design data does not travel through this protocol.** Geometry and models stay in the apps' own
-   files. Live design updates use SolidCraft's control channel ([control protocol](control-protocol.md)).
+   files: the protocol names a file ([Design](#design)), never its contents. Live design updates use
+   SolidCraft's control channel ([control protocol](control-protocol.md)).
+4. **The host decides what it shows of the guest.** The guest offers its surfaces and tool sets;
+   the host places the ones it wants and keeps its own menu, workspace switcher and way back. The
+   guest never takes the host's controls into its own interface.
 
 The model is Wayland's: the host plays the compositor and the guest plays the client. The
 protocol keeps Wayland's rules (textures as separate objects, a frame is one atomic commit, a
@@ -75,6 +80,10 @@ Wayland: `wl_registry`, one version per interface.
 | `clipboard` | 1 | no | `Copied`, `Paste` |
 | `tool_sets` | 1 | no | `ToolSetsSet`, `ToolSetsChanged` |
 | `fences` | 1 | no | `FenceAdded`, `FenceRemoved`, `ready_at`, `free_at` |
+| `surfaces` | 1 | no | `parts` in `Hello`, `PartPlaced`, `PartRemoved`, `Surface::Part` |
+| `layer3d` | 1 | no | `Camera`, `TextureAdded { format: R32Float }`, `depth` and `camera` in `FrameReady` |
+| `document` | 1 | no | `Save`, `Saved`, `Modified` |
+| `design` | 1 | no | `DesignOpened`, `DesignChanged`, `DesignClosed`, `DesignTaken`, `DesignRefused` |
 
 Each side lists the features it speaks with the highest version of each. The agreed version of a
 feature is the lower of the two. A feature only one side lists is off. When `core` is missing on
@@ -85,7 +94,7 @@ either side, or its versions differ, the host answers `Refused` and closes.
 The guest speaks first.
 
 ```
-guest  Hello { app: String, features: Vec<(String, u32)>, tool_sets: Vec<ToolSet> }
+guest  Hello { app: String, features: Vec<(String, u32)>, tool_sets: Vec<ToolSet>, parts: Vec<Part> }
 host   Welcome { features: Vec<(String, u32)>, adapter: Adapter, size: Size, scale: f32,
                  dark_mode: bool, shown: bool, tool_sets: Vec<String> }
 host   Refused { reason: String }
@@ -101,6 +110,8 @@ host   Refused { reason: String }
   description one line an agent or a person reads to choose). In `Welcome` it is the ids the host
   wants shown; empty means the guest's own default for an embedded run. Both are present only when
   `tool_sets` was agreed.
+- `parts` are the surfaces the guest can draw on their own ([Surfaces](#surfaces)), present only
+  when `surfaces` was agreed.
 
 Wayland: `wl_output`.
 
@@ -115,14 +126,15 @@ Sent when the panel moves to a monitor of another scale or the host's theme chan
 Wayland: `zwp_linux_dmabuf_v1.create_immed` and `wl_buffer`.
 
 ```
-guest  TextureAdded { id: u32, size: Size, handle: Handle }
+guest  TextureAdded { id: u32, size: Size, format: Format, handle: Handle }
 guest  TextureRemoved { id: u32 }
 host   TextureReleased { id: u32, free_at: Option<FencePoint> }
 ```
 
 The guest creates textures and gives each an id of its choosing, unique among its live textures.
-Every texture has the format `Bgra8Unorm` and is used as a render target by the guest and sampled
-by the host. There is no fixed pool: the guest adds textures when it needs them (three is the usual
+Every texture is used as a render target by the guest and sampled by the host. `Format` is
+`Bgra8Unorm` (colour, alpha premultiplied) or, with `layer3d`, `R32Float` (depth,
+[3D layer](#3d-layer)). There is no fixed pool: the guest adds textures when it needs them (three is the usual
 number) and removes them when it is done.
 
 Textures are larger than the panel, and a frame fills the top-left part of its texture
@@ -157,12 +169,13 @@ Wayland: `wl_surface.attach`, `damage_buffer`, `commit` and `frame`.
 
 ```
 guest  FrameReady { surface: Surface, texture: u32, size: Size, changed: Option<Rect>,
-                    size_for: u32, ready_at: Option<FencePoint> }
+                    size_for: u32, ready_at: Option<FencePoint>,
+                    depth: Option<u32>, camera: u32 }
 guest  RequestFrame
 host   DrawNext { time_ms: u32 }
 ```
 
-`Surface` is `Panel` or `Popup(u32)`.
+`Surface` is `Panel`, `Popup(u32)` or, with `surfaces`, `Part(Role)`.
 
 - `FrameReady` is one atomic change: from the host's next drawn frame on, the surface shows this
   texture. `size` is the part of the texture the frame fills, from its top-left corner; it is never
@@ -180,6 +193,8 @@ host   DrawNext { time_ms: u32 }
 - A guest may send `FrameReady` without a `DrawNext` when it must, for example to answer a
   `Resize`, but it does not draw on a timer.
 - `time_ms` is the host's frame time in milliseconds of an arbitrary start, for animation.
+- `depth` and `camera` belong to `Surface::Part(Layer3d)` ([3D layer](#3d-layer)); on every other
+  surface they are `None` and 0.
 
 ## Size and visibility
 
@@ -269,6 +284,125 @@ panel's edge.
 - A click outside every guest surface sends `PopupDismissed` for the open popups. The guest closes
   them and sends `PopupClosed`.
 
+## Surfaces
+
+Feature `surfaces`. Wayland: `wl_subsurface`, whose position the compositor decides.
+
+```
+guest  Hello { …, parts: Vec<Part> }
+host   PartPlaced { role: Role, serial: u32, size: Size, scale: f32 }
+host   PartRemoved { role: Role }
+```
+
+The host decides what of the guest it shows and where. Without this feature the guest is one
+surface, the panel, and draws its whole interface into it. With it, the guest offers parts of its
+interface that it can draw on their own, and the host places the ones it wants in its own window:
+
+| `Role` | What the guest draws into it | Where a host puts it |
+|---|---|---|
+| `Ribbon` | the tools of the tool sets the host shows: the buttons only, with no tab row and no workspace switcher, which are the host's | in the host's ribbon, under the host's tabs |
+| `Layer3d` | its 3D scene only (a mesh, results), on a transparent background, with depth, from the host's camera | over the host's own 3D view |
+
+- `Part` is `{ role: Role, name: String }`, `name` the line a person or an agent reads.
+- `PartPlaced` says the host shows that part, at `size` in physical pixels and `scale` pixels per
+  point. From the guest's next frame on, the part is drawn into its own textures, named by
+  `Surface::Part(role)` in `FrameReady`, and no longer inside the panel. A later `PartPlaced` with a
+  higher `serial` resizes it, answered by a `FrameReady` with that serial in `size_for`.
+- `PartRemoved` takes it back: the guest draws it inside the panel again, and removes its textures.
+- Each part has its own textures, frames, pointer input (`Pointer { surface: Part(role) }`) and
+  popups (anchored in it). The keyboard goes to the guest as a whole, as before.
+- The tool sets the host shows ([Tool sets](#tool-sets)) decide what `Ribbon` holds; the host's
+  ribbon tabs are where the user picks them.
+- `Layer3d` is drawn from the host's camera and composited with the host's depth: it needs
+  `layer3d` agreed besides `surfaces` ([3D layer](#3d-layer)).
+
+A guest draws a part as an egui viewport of its own (`craft_embed::surfaces`), so one egui context
+draws every surface and the app's state stays in one place.
+
+## 3D layer
+
+Feature `layer3d`, with `surfaces`. Wayland has no equivalent: a compositor never mixes depth.
+
+```
+host   Camera { serial: u32, view: [f32; 16], projection: [f32; 16], reversed_z: bool }
+```
+
+The guest's 3D scene drawn over the host's own 3D view, as if both apps drew one scene: a
+simulation's mesh and results on the design they belong to.
+
+- The host sends `Camera` whenever its view moves, before the `DrawNext` of the frame that shows
+  it. `view` and `projection` are column-major 4 × 4 matrices: `view` maps the design's
+  coordinates, in millimetres, to the host's eye space, and `projection` maps eye space to clip
+  space exactly as the host draws (wgpu's 0 to 1 depth). `reversed_z` says the host's near plane is
+  at depth 1. A guest whose model is in other units scales to millimetres itself.
+- The guest draws its scene only (no grid, no background, no interface) from that camera into the
+  `Layer3d` part, at the part's size, which is the host's view's size: colour into a `Bgra8Unorm`
+  texture, alpha premultiplied and 0 where nothing is drawn, and its depth into an `R32Float`
+  texture, in the same depth convention as the host's projection. `FrameReady` names the colour
+  texture in `texture`, the depth texture in `depth`, and in `camera` the serial it was drawn from.
+- The host composites after its own opaque pass: for each pixel, the guest's colour is blended
+  over the host's where the guest's depth is in front of the host's (nearer, by `reversed_z`), and
+  dropped where it is behind. The host's own transparent and overlay drawing (selection, labels)
+  goes on top. A host that cannot read its depth composites without the test, the layer in front.
+- While the camera moves the host composites the newest layer even when its `camera` is older
+  than the view on screen; it is at most a frame behind.
+- The layer takes no pointer input: the host's navigation moves the camera. Probing a value under
+  the pointer is not part of this version.
+
+## Document
+
+Feature `document`. No Wayland equivalent.
+
+```
+host   Save { serial: u32 }
+guest  Saved { serial: u32, outcome: SaveOutcome }
+guest  Modified { modified: bool }
+```
+
+The host owns File › Save. When the user saves in the host, the guest's work is saved too.
+
+- `Save` asks the guest to save its own work as its own File › Save would: to its file, or, when it
+  has none yet, asking for one in its panel (Save As). `Saved` answers with the same serial.
+  `SaveOutcome` is `Saved { path: String }`, `Cancelled` (no file was chosen) or
+  `Failed { reason: String }`. The host says the outcome where it reports its own save.
+- A guest whose panel is hidden still saves: it handles `Save` without drawing. A save that needs a
+  file chosen waits until the panel shows.
+- `Modified` says whether the guest has changes its file does not hold, sent when that changes. The
+  host counts them as unsaved work: its close and quit prompts name the guest's work too.
+- The host never sends `Save` to a guest that did not list `document`; it tells the user that this
+  version of the guest cannot save from it.
+
+## Design
+
+Feature `design`. No Wayland equivalent.
+
+```
+host   DesignOpened { serial: u32, path: String, name: String }
+host   DesignChanged { serial: u32, path: String }
+host   DesignClosed
+guest  DesignTaken { serial: u32 }
+guest  DesignRefused { serial: u32, reason: String }
+```
+
+One design open in both apps: the host's open design is the guest's geometry (SolidCraft's design is
+what FieldCraft meshes and simulates). The file is named, never sent (rule 3).
+
+- `DesignOpened` names the host's design file: the saved file, or, while the design has never been
+  saved or has unsaved changes, a copy the host writes for the guest in a folder of its own
+  (`name` is the design's name, for the guest's interface). The guest opens it as its geometry,
+  the way its own Open would, keeping its model (mesh, loads, steps, results) in its own file that
+  refers to the design.
+- `DesignChanged` names the file again after the design changed: after every host save, and, for a
+  copy, after an edit settles. The guest takes the new geometry and keeps what still applies to it,
+  as it does when the design file it refers to changes on disk.
+- `DesignClosed`: the host's design is gone (closed, or another tab took the host's window). The
+  guest keeps its model and shows that its geometry is not live.
+- The guest answers each with `DesignTaken` or `DesignRefused` and the reason (a design it cannot
+  read). The host shows a refusal.
+- With a design given, the guest's own ways of bringing geometry in (New, Open, Import geometry,
+  Import mesh, Read deck) belong to a tool set, `import`, that the host leaves out of the shown
+  tool sets ([Tool sets](#tool-sets)): the geometry comes from the host.
+
 ## Clipboard
 
 Feature `clipboard`. Wayland: `wl_data_device` (the selection only).
@@ -292,8 +426,9 @@ guest  ToolSetsChanged { enabled: Vec<String> }
 ```
 
 A tool set is a named group of the guest's tools (SolidCraft: Sketch, Model; FieldCraft: Mesh,
-Loads, Results). The host chooses how much of the guest to show; the user can open more from inside
-the guest, which the guest reports.
+Loads, Results, Import). The host chooses how much of the guest to show; the user can open more from
+inside the guest, which the guest reports. With `surfaces`, the host's ribbon tabs are where the
+user picks the sets, and the `Ribbon` part holds their tools.
 
 ## Fences
 
@@ -347,11 +482,19 @@ either ProtocolError { message: String }
 ## Version 1, the prototype
 
 Version 1 is the prototype in `crates/craft-embed` (protocol version 1, one exact-match number),
-with three parts of version 2 already in: frame pacing (`RequestFrame` / `DrawNext`), textures
-larger than the panel with the drawn size in each frame, and textures handed back only after the
-host's GPU has read them. Its ten two-process tests (`tests/paths.rs`) pass on Linux (Vulkan) and
-macOS (Metal); Windows is not compiled yet. Version 2 changes these things from the original
-version 1:
+with these parts of version 2 already in:
+
+- frame pacing (`RequestFrame` / `DrawNext`);
+- textures larger than the panel, with the drawn size in each frame, made exactly the panel's size
+  once it holds still for 300 ms;
+- textures handed back only after the host's GPU has read them;
+- feature lists in `Hello` (`features`, absent from older guests), and feature `document`'s `Save`
+  and `Saved` (not `Modified` yet).
+
+Its fifteen two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled
+yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
+message is sent only to a peer that listed its feature. Version 2 changes these things from the
+original version 1:
 
 | Version 1 | Version 2 | Why |
 |---|---|---|
