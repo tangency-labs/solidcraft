@@ -577,6 +577,14 @@ pub fn holes_under(
     if joints.is_empty() || !sagitta.is_finite() || !spans.iter().flatten().all(|v| v.is_finite()) {
         return Err(Error::Argument);
     }
+    // the spans checked before any answer, so an unusable one is refused on any part
+    let mut along = Vec::with_capacity(spans.len());
+    for &[from, to] in spans {
+        match BeadSpan::new(from, to) {
+            Ok(span) => along.push(span),
+            Err(_) => return Err(Error::Argument),
+        }
+    }
     // parts with no face of more than one loop have no hole: none, without finding the joints
     // (every fillet weld asks this); a face whose loops aren't read counts as one that may have
     let holed = parts.iter().any(|&(body, _)| {
@@ -602,13 +610,6 @@ pub fn holes_under(
             Ok(placed) => placed,
             Err(e) => return Ok(Err(e)),
         };
-        let mut along = Vec::new();
-        for &[from, to] in spans {
-            match BeadSpan::new(from, to) {
-                Ok(span) => along.push(span),
-                Err(_) => return Ok(Err(Error::Argument)),
-            }
-        }
         match solidcore::blend::weld_bead::holes_under(k, &refs, &placed, &sizes, &along) {
             Ok(found) => {
                 let mut told: Vec<HoleUnder> = Vec::new();
