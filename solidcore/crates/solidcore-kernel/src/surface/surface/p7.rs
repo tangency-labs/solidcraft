@@ -3166,30 +3166,29 @@ pub fn pass_sc_convergence_test<S: SurfaceEvaluate + ?Sized>(
     let [pv0, mut pv1] = pv;
 
     // curve surface displacement
-    let mut diff = pnt - pv0;
+    let diff = pnt - pv0;
     let scale = 1.0 + pnt.max_dimension();
 
     if du.dot(diff).abs() > EFF_ZERO * scale
         || dv.dot(diff).abs() > EFF_ZERO * scale
         || pv1.dot(diff).abs() > EFF_ZERO * scale
     {
-        diff = diff.unitize_or_z();
-        if du.length_squared() > EFF_ZERO_SQ {
-            du = du.unitize_or_z();
-            if du.dot(diff).abs() > EFF_ZERO {
-                return Ok(false);
-            }
-        }
-        if dv.length_squared() > EFF_ZERO_SQ {
-            dv = dv.unitize_or_z();
-            if dv.dot(diff).abs() > EFF_ZERO {
-                return Ok(false);
-            }
-        }
-        if pv1.length_squared() > EFF_ZERO_SQ {
-            pv1 = pv1.unitize_or_z();
-            if pv1.dot(diff).abs() > EFF_ZERO {
-                return Ok(false);
+        // A tangent is converged when the displacement is perpendicular to it within
+        // `EFF_ZERO` radians, or when the displacement's length along it is within the
+        // coordinates' own rounding (`EFF_ZERO * scale`, the scaled test above but on the unit
+        // tangent, so the parametrisation's speed does not count). The second holds where the
+        // points are much closer than their size: a circle of radius 10 m 1 mm from a 40 m
+        // sheet has its point 1.2e-12 mm off the axis, an angle of 1.2e-12 radians over a 1 mm
+        // gap, and its exact minimum was refused (#30901).
+        let length = diff.length();
+        let unit_diff = diff.unitize_or_z();
+        for tangent in [&mut du, &mut dv, &mut pv1] {
+            if tangent.length_squared() > EFF_ZERO_SQ {
+                *tangent = tangent.unitize_or_z();
+                let along = tangent.dot(unit_diff).abs();
+                if along > EFF_ZERO && along * length > EFF_ZERO * scale {
+                    return Ok(false);
+                }
             }
         }
     }
