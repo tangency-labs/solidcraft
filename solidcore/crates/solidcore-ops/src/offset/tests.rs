@@ -13447,8 +13447,9 @@ fn crossed_cylinders_cavity(t: f64) -> Body {
 /// bridged"). Up to 1/8 it builds. Each wall shells to a valid solid whose volume is the body's
 /// less the mitred cavity's.
 ///
-/// Up to 1/8 the shell has the body's 17 faces, the insets of the 16 that move, and the piece
-/// of the open plane that floors the cavity over the join cylinder's wall: 34. Past it the
+/// Up to 1/8 (walls 0.05, 0.1 and 0.124, which keep the ordinary offset) the shell has the
+/// body's 17 faces, the insets of the 16 that move, and the piece of the open plane that
+/// floors the cavity over the join cylinder's wall: 34. Past it the
 /// inset of the face y = 0 is in two (the box's front and the join cylinder's end), and the
 /// join cylinder's inset is made on each side of the open plane, so it has one face more:
 /// 36.
@@ -13456,6 +13457,8 @@ fn crossed_cylinders_cavity(t: f64) -> Body {
 fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face() {
     all_fixes();
     for (t, counts) in [
+        (0.05, [34, 88, 58]),
+        (0.1, [34, 88, 58]),
         (0.124, [34, 88, 58]),
         (0.126, [36, 93, 61]),
         (0.2, [36, 93, 61]),
@@ -13473,5 +13476,7 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
             counts,
             "wall {t}: faces, edges, vertices"
         );
+        // one shell: the outer wall and the cavity's meet at the opening
+        assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "wall {t}");
     }
 }
