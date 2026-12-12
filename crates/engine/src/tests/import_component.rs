@@ -522,6 +522,41 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file inserted again, flattened, after the bodies of its earlier nested import were removed:
+/// some of its bodies take the names those bodies had (`Base`), and all go in the new import's
+/// own component, where the file places them. The earlier import's components keep no body:
+/// they used to get the new ones by name, at their own placements and in their own frames.
+#[test]
+fn a_flattened_import_keeps_its_bodies_when_an_earlier_part_had_their_names() {
+    let dir = temp_dir("flatten-again");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let earlier = body_names(&s);
+    run(&mut s, "solid.remove", json!({"bodies": earlier}));
+    assert!(s.model.state().bodies.is_empty());
+    // What the earlier import put in its components is still recorded under the names.
+    let left: Vec<String> = s.doc.body_components.keys().cloned().collect();
+    assert!(left.iter().any(|n| n == "Base"), "{left:?}");
+
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true}));
+    let (top, feature) = (r["component"].as_u64().unwrap(), r["feature"].as_u64().unwrap());
+    let state = s.model.state();
+    let built: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().filter(|b| b.feature == feature).collect();
+    assert_eq!(built.len(), 6, "{r}");
+    assert!(built.iter().any(|b| left.contains(&b.name)), "a body takes an earlier body's name: {:?}", body_names(&s));
+    for b in &built {
+        assert_eq!(s.doc.model_body_component(b), top, "{} is in the import's component", b.name);
+        assert!(s.doc.model_body_offset(b).is_none(), "{} keeps the file's frame", b.name);
+    }
+    let list = components(&mut s);
+    let own = list.iter().find(|c| c["id"] == top).unwrap()["bodies"].as_array().unwrap().len();
+    assert_eq!(own, 6, "{list:?}");
+    // Each body once, where the file puts it.
+    assert_eq!(shown_boxes(&s), file_boxes(&path));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `flatten` with `reader: "cadmpeg"`: the records route's product tree is flattened the same
 /// way, every placement a body of the import's one component where the file places it, named
 /// after its part as with SolidCraft's reader, and it rebuilds to the same bodies.

@@ -800,6 +800,7 @@ pub(crate) fn add_into_component(
             built_names = actual;
         }
     }
+    keep_in_import(s, id, &built_names, &moves);
     // The file's invisible bodies start hidden; they are still in the model, so Show brings
     // them back like any other body.
     hidden_names.retain(|name| s.model.state().bodies.iter().any(|b| &b.name == name));
@@ -1056,6 +1057,34 @@ fn put_bodies(s: &mut Session, names: &[Option<String>], moves: &[(usize, u64, M
             d.body_offsets.insert(name.clone(), *offset);
         }
     }
+}
+
+/// The bodies the import `feature` built and keeps in its own component belong there because
+/// that feature built them, whatever `body_components` and `body_offsets` hold under their
+/// names: such an entry was left by an earlier body of that name that is gone (removed, or its
+/// feature deleted), and put the new body in that body's component and frame (the same part
+/// inserted again went into the earlier copy's component). Those entries are dropped.
+/// `names` are the built bodies' names by file index, `moves` the bodies put in subcomponents.
+fn keep_in_import(s: &mut Session, feature: u64, names: &[Option<String>], moves: &[(usize, u64, Mat)]) {
+    let moved: std::collections::HashSet<&str> = moves.iter().filter_map(|(b, ..)| names.get(*b)?.as_deref()).collect();
+    let left: Vec<String> = s
+        .model
+        .state()
+        .bodies
+        .iter()
+        .filter(|b| b.feature == feature && !b.transferred && !moved.contains(b.name.as_str()))
+        .filter(|b| s.doc.body_components.contains_key(&b.name) || s.doc.body_offsets.contains_key(&b.name))
+        .map(|b| b.name.clone())
+        .collect();
+    if left.is_empty() {
+        return;
+    }
+    let d = s.doc_mut();
+    for name in &left {
+        d.body_components.remove(name);
+        d.body_offsets.remove(name);
+    }
+    s.refresh();
 }
 
 /// One rigid group holding the contents of `component` (an imported assembly's parts) where
