@@ -4721,15 +4721,17 @@ fn relink_sync_names_batches_multi_body_and_preserves_refs_and_warnings() {
     assert!(s.model.result(comb_id).is_some_and(|r| r.error.is_none()), "downstream combine should remain valid");
     let warnings = out["warnings"].as_array().unwrap();
     assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .is_some_and(|w| w.contains("body Gamma is called ClashBody (2) instead of ClashBody") && w.contains("another body is called `ClashBody`"))),
+        warnings.iter().any(|w| w.as_str().is_some_and(
+            |w| w.contains("body Gamma is called ClashBody (2) instead of ClashBody") && w.contains("another body is called `ClashBody`")
+        )),
         "expected live collision warning: {warnings:?}"
     );
     assert!(
-        warnings.iter().any(|w| w
-            .as_str()
-            .is_some_and(|w| w.contains("body Delta is called KeptRemoved (2) instead of KeptRemoved") && w.contains("still used by Remove feature"))),
+        warnings.iter().any(|w| {
+            w.as_str().is_some_and(|w| {
+                w.contains("body Delta is called KeptRemoved (2) instead of KeptRemoved") && w.contains("still used by Remove feature")
+            })
+        }),
         "expected Remove feature collision warning: {warnings:?}"
     );
 
