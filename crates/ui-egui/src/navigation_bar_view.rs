@@ -87,9 +87,7 @@ pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> Ba
     };
     let (caps, own_pick) = (canvas_caps(app), own_pick(app));
     let has_sheet = crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some();
-    let shown = |slot: &Slot| {
-        shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet) && (slot.id != LINE_WIDTH || has_sheet)
-    };
+    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet) && (slot.id != LINE_WIDTH || has_sheet);
     let mut bar = measure(content, &prefs, shown, label_width);
     let Some(_) = app.universal_panel_frame() else {
         return bar;
@@ -277,7 +275,11 @@ fn slot_view(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize,
         icon: if slot.id == ISOLATE && isolating(app) {
             "unisolate"
         } else if slot.id == LINE_WIDTH {
-            if crate::drawing_sheet_page::LineWidthDisplay::is_ideal(&app.preferences.drawing_line_width) { "line_width_ideal" } else { "line_width_paper" }
+            if crate::drawing_sheet_page::LineWidthDisplay::is_ideal(&app.preferences.drawing_line_width) {
+                "line_width_ideal"
+            } else {
+                "line_width_paper"
+            }
         } else {
             slot.current_icon(crate::navigation_slots::value(&app.ui, slot))
         },
@@ -290,11 +292,7 @@ fn slot_view(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize,
             || !(slot.id == "projection" && projection_locked(app)) && !(slot.id == ISOLATE && !isolating(app) && !can_isolate(app)),
         hidden: hidden.is_some(),
         // A strong slot is its icon alone, labels or not (`Catalogue::strong`).
-        show_text: if slot.kind == NavigationKind::Menu {
-            bar.values && value
-        } else {
-            bar.labels && !navigation_bar::strong(slot.id)
-        },
+        show_text: if slot.kind == NavigationKind::Menu { bar.values && value } else { bar.labels && !navigation_bar::strong(slot.id) },
         rect,
         // The View menu's slot, by the name older scenarios use.
         alias: (slot.id == "display").then_some("nav:view"),
@@ -1023,9 +1021,6 @@ mod tests {
         crate::drawing_workspace::enter(&mut h.app, false).unwrap();
         h.frames(3);
         assert!(!crate::drawing_workspace::active(&h.app), "Design is showing");
-        assert!(
-            live_preferences(&h.app).slots.iter().all(|id| id != LINE_WIDTH),
-            "the model bar does not gain the line-width switch"
-        );
+        assert!(live_preferences(&h.app).slots.iter().all(|id| id != LINE_WIDTH), "the model bar does not gain the line-width switch");
     }
 }
