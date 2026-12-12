@@ -2089,6 +2089,53 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
     }
 }
 
+/// A Cut sketched on one body's face goes through every body it meets: Target Bodies starts at
+/// All, not with the body the sketch is on ([T-6296](https://tickets.solidcraft.io/t/6296)). An
+/// Intersect starts at All too. Only a Join starts with that body.
+#[test]
+fn extrude_cut_sketched_on_a_body_face_cuts_every_body_it_meets() {
+    for (operation, expected) in [(2, [808.0, 760.0, 808.0]), (3, [192.0, 240.0, 192.0])] {
+        let mut h = Harness::new();
+        for (name, x) in [("Left", 0), ("Middle", 20), ("Right", 40)] {
+            h.app.run("solid.box", json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":name})).unwrap();
+        }
+        let sketch = h.app.run("sketch.create", json!({"plane":{"face":[25,5,10]},"name":"Across","project_edges":false})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        let plane = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane;
+        let at = |x: f64, y: f64| {
+            use solidcraft_engine::geom::prelude::*;
+            let q = plane.to_local(cad_values::Vec3::new(x, y, 10.0));
+            json!([q.x, q.y])
+        };
+        h.app.run("sketch.rectangle.two_point", json!({"p0": at(2.0, 2.0), "p1": at(48.0, 8.0)})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(4);
+        h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+        h.app.start("solid.extrude");
+        h.frames(4);
+        {
+            let d = h.app.dialog.as_mut().unwrap();
+            let crate::dialogs::Kind::Extrude { operation: op, auto_op, direction, distance, .. } = &mut d.kind else { panic!("extrude") };
+            *op = operation;
+            *auto_op = false;
+            *direction = 1;
+            *distance = "4 mm".into();
+        }
+        h.frames(2);
+        assert_eq!(target_bodies(&h), Some(vec![]), "operation {operation}: All, not only Middle, the body the sketch is on");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        let FeatureKind::Extrude { targets, .. } = &h.app.session.doc.features.last().unwrap().kind else { panic!("extrude") };
+        assert!(targets.is_empty(), "operation {operation}: All stores no targets: {targets:?}");
+        // The 46 x 6 rectangle, 4 mm deep, meets 8 x 6 of Left and Right and 10 x 6 of Middle:
+        // a Cut takes 192, 240 and 192 mm3 out of each 1000 mm3 box, an Intersect keeps them.
+        for (name, want) in ["Left", "Middle", "Right"].into_iter().zip(expected) {
+            assert!((volume(&h, name) - want).abs() < 1e-6, "operation {operation}: {name} is {} mm3, not {want}", volume(&h, name));
+        }
+    }
+}
+
 #[test]
 fn editing_extrude_cut_restores_targets_and_clearing_them_takes_every_body() {
     for participants in [vec![], vec!["Left"]] {
