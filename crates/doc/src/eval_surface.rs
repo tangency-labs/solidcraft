@@ -415,8 +415,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         FeatureKind::SurfaceBlend { from, to, continuity, bulge, align, seam, stitch } => {
-            let a = st.body(&from.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", from.body)))?.body.clone();
-            let b = st.body(&to.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", to.body)))?.body.clone();
+            // Each rim is found where its body is shown, as Trim's cutting body is: the model as
+            // seen from this feature's component (a body is kept in its own frame).
+            let (a, b) = {
+                let tst = crate::eval::state_in_frame(doc, st, f.component)?;
+                let a = tst.body(&from.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", from.body)))?.body.clone();
+                let b = tst.body(&to.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", to.body)))?.body.clone();
+                (a, b)
+            };
             if from.edges.is_empty() || to.edges.is_empty() {
                 return Err(DocError::Invalid("a blend needs a chain of edges at each end".into()));
             }
