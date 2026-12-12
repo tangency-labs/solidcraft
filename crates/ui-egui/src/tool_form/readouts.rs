@@ -1,6 +1,6 @@
 //! Copyable, optionally selectable results in a compact table or wrapping rows.
 use crate::ui_kit;
-use solidcraft_panel_layout::form::Readout;
+use solidcraft_ui_intent::form::Readout;
 
 /// A readout's value as one text, its aside in it: what is copied and what the table shows.
 fn full(entry: &Readout) -> String {

@@ -486,7 +486,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
-        valid &= edit.scale.trim().parse::<Scale>().is_ok();
+        let scale_read = edit.scale.trim().parse::<Scale>().is_ok();
+        valid &= scale_read;
+        // Say why Apply is greyed out, as the bodies checks below do.
+        if !scale_read {
+            ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+        }
         if !flat {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
             let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);

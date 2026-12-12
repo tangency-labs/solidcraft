@@ -902,9 +902,19 @@ fn origin_shown_for(session: &solidcraft_engine::Session, preferences: &crate::p
     }
     match preferences.hide_origin {
         crate::prefs::OriginDisplay::Shown => true,
-        crate::prefs::OriginDisplay::Automatic => session.model.state().bodies.is_empty(),
+        crate::prefs::OriginDisplay::Automatic => automatic_origin_shown(session),
         crate::prefs::OriginDisplay::Hidden => false,
     }
+}
+
+/// The Automatic Origin: shown until the first sketch starts or the design has a body. Cancelling
+/// that sketch removes its feature, which is what shows the Origin again.
+pub(crate) fn automatic_origin_shown(session: &solidcraft_engine::Session) -> bool {
+    use solidcraft_engine::doc::FeatureKind;
+    let reach = session.doc.marker.unwrap_or(usize::MAX);
+    session.model.state().bodies.is_empty()
+        && session.active_sketch.is_none()
+        && !session.doc.features.iter().take(reach).any(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
 }
 
 /// [`view_png`] for a background design tab.
@@ -2354,7 +2364,7 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
 /// The camera as the window draws it: with the view's angle ([`SolveApp::view_fov`]), or in Render
 /// with the Render camera's own.
-fn drawn(app: &SolveApp) -> Camera {
+pub(crate) fn drawn(app: &SolveApp) -> Camera {
     let mut cam = app.cam;
     if !crate::render_workspace::active(app) {
         cam.fov = app.view_fov();
@@ -2990,6 +3000,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn control_selection_filter_describes_and_toggles_an_entity_kind() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"nav:slot:selection_mode"}})).unwrap();
+        let describe = |h: &mut crate::scenario::Harness| {
+            let reply = h.call("ui.describe", json!({}));
+            reply["result"]["modules"].as_array().unwrap().iter().find(|module| module["role"] == "selection_filter").unwrap().clone()
+        };
+        let module = describe(&mut h);
+        assert_eq!(module["visible"], true);
+        let edges = |module: &Value| {
+            module["root"]["kind"]["group"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == "selection_filter/filter:edges")
+                .unwrap()
+                .clone()
+        };
+        let node = edges(&module);
+        assert_eq!(node["kind"]["action"]["availability"], "enabled");
+        assert_eq!(node["kind"]["action"]["checked"], true);
+        let (reply, _) = h.call_queued("ui.intent", json!({"node":node["id"], "instance":module["instance"], "act":"activate", "phase":"commit"}));
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled");
+        assert!(h.app.ui.pick_off.iter().any(|key| key == "edges"));
+        assert_eq!(edges(&describe(&mut h))["kind"]["action"]["checked"], false);
+    }
+
+    #[test]
     fn control_describe_status_visibility_and_translated_action() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
@@ -3029,6 +3069,61 @@ pub(crate) mod tests {
         let status = hidden["result"]["modules"].as_array().unwrap().iter().find(|module| module["id"] == "status").unwrap();
         assert_eq!(status["visible"], false);
         assert_eq!(status["root"]["kind"]["group"]["children"][0]["kind"]["action"]["label"], json!({"user":"in"}));
+    }
+
+    #[test]
+    fn control_notices_activate_and_dismiss_the_described_message() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":4,"width":3,"height":2})).unwrap();
+        h.app.set_status("Box created", false);
+        h.app.status_undo = true;
+        h.frame();
+        let describe = |h: &mut crate::scenario::Harness| {
+            let modules = h.call("ui.describe", json!({}))["result"]["modules"].as_array().unwrap().clone();
+            assert!(modules.iter().any(|m| m["role"] == "viewport_overlay"));
+            modules.into_iter().find(|m| m["role"] == "notices").unwrap()
+        };
+        let status = |module: &Value, text: &str| {
+            module["root"]["kind"]["feed"]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["kind"]["notice"]["text"]["user"] == text)
+                .unwrap()
+                .clone()
+        };
+        let module = describe(&mut h);
+        let first = status(&module, "Box created");
+        assert_eq!(first["hints"]["anchor"], json!({"viewport":"bottom_trailing"}));
+        let actions = first["kind"]["notice"]["actions"].as_array().unwrap();
+        let undo = actions.iter().find(|a| a["kind"]["action"]["action"]["command"]["id"] == "edit.undo").unwrap();
+        let post = |h: &mut crate::scenario::Harness, target: &Value, act: &str| {
+            h.call_queued(
+                "ui.intent",
+                json!({
+                    "node":target,"instance":module["instance"],"act":act,"phase":"commit"
+                }),
+            )
+            .0["result"]["results"][0]["outcome"]
+                .clone()
+        };
+        let before = h.app.session.doc.features.len();
+        assert_eq!(post(&mut h, &undo["id"], "activate"), "handled");
+        assert!(h.app.session.doc.features.len() < before);
+        h.app.set_status("Second message", true);
+        let next = status(&describe(&mut h), "Second message");
+        assert_ne!(first["id"], next["id"]);
+        assert_eq!(post(&mut h, &first["id"], "dismiss"), "unroutable");
+        assert_eq!(next["kind"]["notice"]["severity"], "error");
+        let close = next["kind"]["notice"]["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"]["action"]["action"]["ui"].get("dismiss").is_some())
+            .unwrap();
+        assert_eq!(post(&mut h, &close["id"], "activate"), "handled");
+        assert!(h.app.status.is_none());
     }
 
     #[test]
@@ -5296,6 +5391,7 @@ pub(crate) mod tests {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [10, -15, -10]})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.cam.set_view(solidcraft_viewport::StandardView::Front);
         let dir = std::env::temp_dir().join(format!("solidcraft-render-guides-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

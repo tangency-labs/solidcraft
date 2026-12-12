@@ -32,7 +32,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::services::face_pair::{
     CylinderFace, DraftedPlanes, OutwardPlane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
-    facing_cylinders, facing_planes, inset, material_toward_axis, round_directions,
+    facing_cylinders, facing_planes, inset, material_toward_axis, round_directions, wall_steps,
 };
 pub use solidcraft_kernel::services::mid_joint::WallsMeet;
 use solidcraft_kernel::services::mid_joint::{
@@ -293,10 +293,12 @@ pub struct Analysis {
     pub faces: usize,
     /// The slack the distances were decided with (mm): two thicknesses closer than this are one.
     pub tolerance: f64,
-    /// The smallest distance (mm) between two faces facing each other across material past the
-    /// largest thickness looked for: the thinnest wall the analysis saw but left out. A suggested
-    /// limit stays short of it.
-    pub beyond: Option<f64>,
+    /// The distances (mm) between two faces facing each other across material past the largest
+    /// thickness looked for, thinnest first: the walls the analysis saw but left out. A suggested
+    /// limit stays short of the first one it can tell apart from its cluster. Only those a cluster
+    /// could still take as its own (within 1% and twice the slack of the limit plus the slack) are
+    /// all kept, and the first past them: no cluster can tell a thicker one apart before it.
+    pub beyond: Vec<f64>,
     /// Where a flat wall meets a round one, or two round walls meet (an edge of the body between
     /// their faces), each pair of walls once: the proposed joint, read before any sheet is built
     /// (how their sheets would be joined, or why they are not). A [`JointKind::Circle`] is a
@@ -589,6 +591,24 @@ fn nearer(slot: &mut Option<f64>, gap: f64) {
     *slot = Some(slot.map_or(gap, |x| x.min(gap)));
 }
 
+/// Records a wall `gap` thick past the analysis's limit in `beyond` (sorted, thinnest first).
+/// Every cluster lies within the limit plus the slack, so a wall past `past` (1% and twice the
+/// slack beyond that) is told apart from each of them: of those only the thinnest is kept. Those
+/// up to `past` are all kept, as some clusters can tell them apart and others cannot.
+fn note_beyond(beyond: &mut Vec<f64>, gap: f64, past: f64) {
+    if gap > past {
+        match beyond.last_mut() {
+            Some(last) if *last > past => *last = last.min(gap),
+            _ => beyond.push(gap),
+        }
+        return;
+    }
+    let at = beyond.partition_point(|t| *t < gap);
+    if beyond.get(at) != Some(&gap) {
+        beyond.insert(at, gap);
+    }
+}
+
 /// A planar face as the analysis sees it.
 struct Flat {
     plane: Plane,
@@ -865,6 +885,81 @@ fn round_between(look: &Look, rounds: &Rounds, faces: [usize; 2], chart: &Region
     Ok(None)
 }
 
+/// What lies inside the round wall between faces `faces` (radii `inner` and `outer` about
+/// `cylinder`'s axis), of any surface: a void or another face the sheet would span, as a note for
+/// review; `None` when the wall is clear. Any other face has edges there: an exact point of an
+/// edge strictly between the two radii (more than a margin from each) and well within the wall (the
+/// kernel finds the nearest points of both faces a thickness apart through it, and through it moved
+/// a quarter of the thickness along the axis or round it) is one. The edges of the two faces
+/// and of every face bordering them are the wall's rims and bores, not inside it. An edge or a
+/// point the kernel cannot read leaves the wall unchecked, which is said too.
+fn edge_in_round_wall(look: &Look, faces: [usize; 2], outer_face: usize, cylinder: &CylinderFace, inner: f64, outer: f64) -> Option<String> {
+    let Look { body, q, tol, .. } = *look;
+    let inner_face = if faces[0] == outer_face { faces[1] } else { faces[0] };
+    let margin = (tol * 100.0).min((outer - inner) * 0.25);
+    let shell = Wall::Round { axis_point: cylinder.axis_point, axis: cylinder.axis, inner: inner + margin, outer: outer - margin };
+    let mut near: Vec<usize> = faces.to_vec();
+    for f in faces {
+        for e in face_edges(q, f) {
+            near.extend(q.edge_faces(e));
+        }
+    }
+    let unchecked =
+        |what: String| Some(format!("unchecked: {what} could not be tested for whether it lies inside the round wall of faces {faces:?}"));
+    // The axis must have a direction to step along (the kernel's reading, as `wall_steps` needs).
+    if round_directions(cylinder.axis, [0.0; 3]).is_err() {
+        return unchecked("its axis".to_string());
+    }
+    let nudge = (outer - inner) * 0.25;
+    let reach = outer - inner + tol;
+    // Inside the wall, the nearest points of the two faces lie on one line through the point,
+    // the wall's thickness apart: past the wall's end (beside it) they are its rims, and farther.
+    // The outer face's nearest point when the point is inside; `Err` when the kernel cannot tell.
+    let within = |p: Vec3| -> std::result::Result<Option<Vec3>, ()> {
+        let on_outer = body.point_lies_on_face(outer_face, p, reach).map_err(|_| ())?;
+        let on_inner = body.point_lies_on_face(inner_face, p, reach).map_err(|_| ())?;
+        Ok(on_outer.zip(on_inner).filter(|(o, i)| p.dist(*o) + p.dist(*i) <= outer - inner + tol).map(|(o, _)| o))
+    };
+    for e in 0..q.record().edges.len() {
+        if q.edge_faces(e).into_iter().any(|g| near.contains(&g)) {
+            continue;
+        }
+        let Some([t0, t1]) = q.edge_interval(e) else { return unchecked(format!("edge {e}")) };
+        for k in 0..=8 {
+            let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) else { return unchecked(format!("edge {e}")) };
+            match ms::wall_holds(&shell, &[array(p)], 0.0) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(_) => return unchecked(format!("edge {e}")),
+            }
+            let o = match within(p) {
+                Ok(Some(o)) => o,
+                Ok(None) => continue,
+                Err(()) => return unchecked(format!("edge {e}")),
+            };
+            // Well inside, not on the wall's end or its sides: moved a quarter of the thickness
+            // along the axis or round it (the kernel's directions, across being toward `o`), either
+            // way, the point is still inside.
+            let Ok(steps) = wall_steps(cylinder.axis, array(o - p)) else { return unchecked(format!("edge {e}")) };
+            let mut all = true;
+            for d in steps {
+                match within(p + vec3(d) * nudge) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => all = false,
+                    Err(()) => return unchecked(format!("edge {e}")),
+                }
+            }
+            if all {
+                return Some(format!(
+                    "blocked: an edge of the body runs inside the round wall of faces {faces:?} at ({:.3}, {:.3}, {:.3}): a void or another face lies between them",
+                    p.x, p.y, p.z
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// A chart region's extent: its x range and its y range.
 fn extent(r: &Region2, tol: f64) -> Option<([f64; 2], [f64; 2])> {
     let poly = r.outer.polyline(tol);
@@ -973,6 +1068,8 @@ fn round_pair(
                 notes.push(format!(
                     "blocked: face {g}, round at radius {r:.3} on the same axis, lies between radii {inner:.3} and {outer:.3}: the two faces may be separate walls with a gap between"
                 ));
+            } else if let Some(note) = edge_in_round_wall(look, faces, outer_face, &a.cylinder, inner, outer) {
+                notes.push(note);
             }
             if !aligned && shorter.is_none() {
                 notes.push(format!(
@@ -1090,7 +1187,9 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     // Why a drafted candidate of each face could not be settled, kept apart from `nearest` (which
     // `missed` holds while the scan runs).
     let mut unchecked: Vec<Option<String>> = vec![None; n];
-    let mut beyond: Option<f64> = None;
+    let mut beyond: Vec<f64> = Vec::new();
+    // Past this, a wall is told apart from every cluster (see `thickness_clusters`).
+    let past = (opts.max_thickness + tol) * 1.01 + 1e-6 + 2.0 * tol;
     // Records, for faces `f` and `g`, a face looking back `gap` away that made no pair: tilted
     // `steep` degrees apart, past the largest draft, when that is why. Only a wall some thickness
     // limit could take (`fits`: not one past the largest draft, whatever its thickness) counts
@@ -1107,7 +1206,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             return;
         }
         if fits && gap > opts.max_thickness + tol {
-            nearer(&mut beyond, gap);
+            note_beyond(&mut beyond, gap, past);
         }
         for slot in [f, g] {
             if let Some(near) = nearest.get_mut(slot) {
@@ -2717,6 +2816,32 @@ fn hole_size(h: &Loop2, tol: f64) -> f64 {
     pts.iter().enumerate().flat_map(|(i, p)| pts.iter().skip(i + 1).map(move |q| p.dist(*q))).fold(0.0, f64::max)
 }
 
+/// Whether `build` would fill a hole of a round wall's outer face `outer_face`: one no wider than
+/// its size to fill below, as [`hole_size`] fills a flat hole. A drilled hole's outline is a curve
+/// no chart loop holds, so each loop of the face is measured on its exact edges (the largest
+/// distance between two of their points, never more than the outline's length on the face): when
+/// every loop is wider than the size, so is every hole, and none is filled. Otherwise, or when a
+/// loop cannot be read, true: the build refuses rather than carry a hole it was asked to fill.
+fn round_hole_filled(body: &Body, outer_face: usize, build: &Build) -> bool {
+    let q = Query::new(body.record());
+    let Some(face) = q.record().faces.get(outer_face) else { return true };
+    let below = build.suppress_holes_below;
+    face.loops.iter().any(|l| {
+        let Bounds::Edges { edges } = l else { return true };
+        let mut points: Vec<Vec3> = Vec::new();
+        for u in edges {
+            let e = u.edge as usize;
+            let Some([t0, t1]) = q.edge_interval(e) else { return true };
+            for k in 0..=8 {
+                let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) else { return true };
+                points.push(p);
+            }
+        }
+        // Wider than `below` as soon as two points are farther apart.
+        !points.iter().enumerate().any(|(i, a)| points.iter().skip(i + 1).any(|b| a.dist(*b) > below))
+    })
+}
+
 /// The mid-sheets of `pairs` (a choice among an [`Analysis`]'s pairs), joined: where a solid edge
 /// joins faces of two different pairs and lies along one of the sheets' edges, that edge is moved
 /// onto the line the two halfway planes meet in (the sheet grows at an inside corner, and is
@@ -2837,8 +2962,9 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(
             if !round.whole {
                 continue;
             }
-            // The offset carries every hole of the sheet face: holes cannot be filled over yet.
-            if round.holes > 0 && (!build.carry_holes || build.suppress_holes_below > 0.0) {
+            // The offset carries every hole of the outer face: holes cannot be filled over yet. A
+            // size to fill below that every hole is wider than fills none of them.
+            if round.holes > 0 && (!build.carry_holes || (build.suppress_holes_below > 0.0 && round_hole_filled(body, round.sheet_face, build))) {
                 return Err(bad(format!(
                     "the round wall of faces {:?} has {} holes, and holes in a round wall cannot be filled over yet: build it with holes carried and none suppressed, or leave the pair out",
                     p.faces, round.holes
@@ -3556,7 +3682,7 @@ pub fn thickness_clusters(analysis: &Analysis) -> Vec<Cluster> {
             .iter()
             // A limit leaves a pair out when it lies below the pair's thickest.
             .map(|p| p.thickest)
-            .chain(analysis.beyond)
+            .chain(analysis.beyond.iter().copied())
             .filter(|t| *t > c.thickness * 1.01 + 1e-6 && *t > c.up_to)
             .min_by(f64::total_cmp);
         // The scan takes what lies within the limit plus the slack: the limit takes this cluster
@@ -3588,9 +3714,15 @@ pub fn probe_max_thickness(body: &Body) -> f64 {
 
 /// The limit to use when none is given: probe the body with a generous limit (a fifth of its
 /// size, past which no wall is shell-like at the default aspect) and take the thickest confident
-/// cluster's suggestion. `None` when the probe finds no confident pair.
-pub fn suggested_max_thickness(body: &Body) -> Result<Option<f64>> {
-    let probe = Options { max_thickness: probe_max_thickness(body), ..Options::default() };
+/// cluster's suggestion. The probe takes no wall thinner than `min_thickness`, the minimum the
+/// scan will use, so every cluster is at least that thick and its suggestion lies past it. `None`
+/// when the probe finds no confident pair, or the minimum is past the probe's limit.
+pub fn suggested_max_thickness(body: &Body, min_thickness: f64) -> Result<Option<f64>> {
+    let max_thickness = probe_max_thickness(body);
+    if !(min_thickness.is_finite() && min_thickness < max_thickness) {
+        return Ok(None);
+    }
+    let probe = Options { min_thickness: min_thickness.max(0.0), max_thickness, ..Options::default() };
     let a = analyze(body, &probe)?;
     Ok(thickness_clusters(&a).last().map(|c| c.suggested_limit))
 }
@@ -4440,8 +4572,15 @@ mod tests {
         assert!((c[1].thickness - 4.0).abs() < 1e-9 && (c[1].area - 7400.0).abs() < 1e-6 && c[1].pairs == 4, "{c:?}");
         assert!((c[0].suggested_limit - 3.5).abs() < 1e-9 && (c[1].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
         // The beam is 40 x 60 x 100: a fifth of its size is past 4, so the probe sees both.
-        let max = suggested_max_thickness(&i_beam()).unwrap();
+        let max = suggested_max_thickness(&i_beam(), 0.0).unwrap();
         assert!(max.is_some_and(|m| (m - 6.0).abs() < 1e-9), "{max:?}");
+        // A minimum of 3.5 leaves the web (3) out of the probe: the flanges alone, still 6.
+        let max = suggested_max_thickness(&i_beam(), 3.5).unwrap();
+        assert!(max.is_some_and(|m| (m - 6.0).abs() < 1e-9), "{max:?}");
+        // A minimum of 7 is past the flanges' 6: no wall is that thick, so nothing is suggested,
+        // where a probe from 0 offered 6, a limit below the minimum the scan would refuse.
+        let max = suggested_max_thickness(&i_beam(), 7.0).unwrap();
+        assert_eq!(max, None);
     }
 
     #[test]
@@ -4659,11 +4798,36 @@ mod tests {
         let part = union(&cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]), &cuboid([100.0, 0.0, 0.0], [140.0, 30.0, 2.5]));
         let a = analyze(&part, &opts(2.1)).unwrap();
         assert!(a.pairs.len() == 1 && (a.pairs[0].thickness - 2.0).abs() < 1e-9, "{:?}", a.pairs);
-        assert!(a.beyond.is_some_and(|t| (t - 2.5).abs() < 1e-9), "{:?}", a.beyond);
+        // 2.5 is past 2.1 by more than 1% and twice the slack: the 30 and 40 mm walls (the
+        // plates' sides) lie past it and are not kept.
+        assert!(a.beyond.len() == 1 && (a.beyond[0] - 2.5).abs() < 1e-9, "{:?}", a.beyond);
         let c = thickness_clusters(&a);
         assert!(c.len() == 1 && (c[0].suggested_limit - 2.25).abs() < 1e-9, "{c:?}");
         let again = analyze(&part, &opts(c[0].suggested_limit)).unwrap();
         assert!(again.pairs.len() == 1 && (again.pairs[0].thickness - 2.0).abs() < 1e-9, "{:?}", again.pairs);
+    }
+
+    #[test]
+    fn a_suggested_limit_looks_past_a_wall_no_limit_tells_apart_from_its_cluster() {
+        // Three plates 40 x 30, 2, 2.01 and 2.5 thick, analysed up to 2.005 with a slack of
+        // 0.001: the 2 mm plate is the only pair; 2.01 and 2.5 lie past the limit. 2.01 is within
+        // 1% of 2 (2.02), so no limit parts it from the cluster: the limit stops at the middle to
+        // the next one, (2 + 2.5) / 2 = 2.25, not at 2 x 1.5 = 3, which would take the 2.5 wall.
+        let plates = union(
+            &union(&cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]), &cuboid([100.0, 0.0, 0.0], [140.0, 30.0, 2.01])),
+            &cuboid([200.0, 0.0, 0.0], [240.0, 30.0, 2.5]),
+        );
+        let scan = |max: f64| Options { tolerance: 0.001, ..opts(max) };
+        let a = analyze(&plates, &scan(2.005)).unwrap();
+        assert!(a.pairs.len() == 1 && (a.pairs[0].thickness - 2.0).abs() < 1e-9, "{:?}", a.pairs);
+        // Kept: 2.01 (a cluster up to 2.006 could still take it) and the first wall past
+        // 2.006 x 1.01 + 0.002 = 2.0281, the 2.5.
+        assert!(a.beyond.len() == 2 && (a.beyond[0] - 2.01).abs() < 1e-9 && (a.beyond[1] - 2.5).abs() < 1e-9, "{:?}", a.beyond);
+        let c = thickness_clusters(&a);
+        assert!(c.len() == 1 && (c[0].suggested_limit - 2.25).abs() < 1e-9, "{c:?}");
+        // Scanned with it (walls up to 2.251), the 2.5 plate is still left out.
+        let again = analyze(&plates, &scan(c[0].suggested_limit)).unwrap();
+        assert!(!again.pairs.is_empty() && again.pairs.iter().all(|p| p.thickness < 2.1), "{:?}", again.pairs);
     }
 
     #[test]
@@ -4875,6 +5039,11 @@ mod tests {
         assert!(sheets_with(&part, &round, &Build { carry_holes: false, suppress_holes_below: 0.0 }).is_err(), "{round:?}");
         assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 5.0 }).is_err());
         assert!(sheets_with(&part, &round, &Build::default()).is_ok());
+        // Each hole is about 2 wide on the outer face (the drill's diameter, along the axis and
+        // round it): a size to fill below of 0.01 fills none of them, so the wall is built as
+        // with none asked for; 2.5 would fill them, and is refused.
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 0.01 }).is_ok());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 2.5 }).is_err());
     }
 
     #[test]
@@ -5083,6 +5252,24 @@ mod tests {
         // Accepted anyway, it is not built.
         let s = sheets(&part, &a.pairs).unwrap();
         assert!(!s.iter().any(|x| x.faces == round[0].faces), "{s:?}");
+    }
+
+    #[test]
+    fn a_cavity_closed_inside_a_tubes_wall_needs_a_decision() {
+        // The tube of radii 8 and 10, 50 long, with a closed box-shaped void inside its wall:
+        // x -0.4..0.4, y 8.6..9.4, z 20..30 (its corners lie 8.6 to 9.41 from the axis, all
+        // inside). Neither face's outline or openings change, and its faces are flat, so no
+        // round face lies between the two; its edges do: the pair needs a decision.
+        let void = cuboid([-0.4, 8.6, 20.0], [0.4, 9.4, 30.0]);
+        let part = solidcraft_kernel::boolean(&tube(8.0, 10.0, 0.0, 50.0), &void, BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let round: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round()).collect();
+        assert_eq!(round.len(), 1, "{:?}", a.pairs);
+        assert_eq!(round[0].confidence, Confidence::Review, "{:?}", round[0]);
+        assert!(round[0].notes.iter().any(|n| n.starts_with("blocked")), "{:?}", round[0]);
+        // The same tube without the void is one wall, built without a decision.
+        let clear = analyze(&tube(8.0, 10.0, 0.0, 50.0), &opts(5.0)).unwrap();
+        assert!(clear.pairs.iter().any(|p| p.is_round() && p.confidence == Confidence::High), "{:?}", clear.pairs);
     }
 
     #[test]
@@ -6615,7 +6802,7 @@ mod tests {
         let drafted = face_at(&body, [-200.0, y(-200.0), 20.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == drafted).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::OutOfRange { gap }) if (gap - 5.5).abs() < 0.1), "{reason:?}");
-        assert!(a.beyond.is_some_and(|b| b > 6.0), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|b| *b > 6.0), "{:?}", a.beyond);
         let c = thickness_clusters(&a);
         assert!(c.len() == 1 && (c[0].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
     }
@@ -6632,7 +6819,7 @@ mod tests {
         let pts = [Vec2::new(0.0, 3.0), Vec2::new(40.0, 3.0), Vec2::new(40.0, 4.0 + 40.0 * t), Vec2::new(0.0, 4.0)];
         let upper = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&union(&lower, &upper), &opts(5.0)).unwrap();
-        assert!(a.beyond.is_some_and(|b| b > 6.5), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|b| *b > 6.5), "{:?}", a.beyond);
     }
 
     #[test]
@@ -6658,7 +6845,7 @@ mod tests {
         let drafted = face_at(&part, [-200.0, y(-200.0), 20.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == drafted).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::OutOfRange { .. })), "{reason:?}");
-        assert!(a.beyond.is_some_and(|b| b > 20.0), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|b| *b > 20.0), "{:?}", a.beyond);
     }
 
     #[test]
@@ -6967,7 +7154,7 @@ mod tests {
         // The suggested limit is the plate's, 4 x 1.5 = 6, not halfway to 7.4 (5.7).
         let body = union(&wedge(20.0, 15.0), &cuboid([40.0, 0.0, 0.0], [80.0, 4.0, 40.0]));
         let a = analyze(&body, &opts(5.0)).unwrap();
-        assert!(a.beyond.is_some_and(|t| (t - 20.0).abs() < 1e-9), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|t| (t - 20.0).abs() < 1e-9), "{:?}", a.beyond);
         let c = thickness_clusters(&a);
         assert!(c.len() == 1 && (c[0].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
     }

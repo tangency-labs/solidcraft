@@ -1,0 +1,1 @@
+offset: Delete Face also removes the boss or pocket a pick leaves unable to close as a solid, so a pick it refused now builds (#16449)

@@ -755,6 +755,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Split {
             body,
             plane,
+            keep_name_at: _,
             tool,
             tool_plane: _,
             tool_sheet: _,
