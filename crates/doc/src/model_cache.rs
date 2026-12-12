@@ -2427,8 +2427,7 @@ fn lacks_required_family(r: &Json, required: Option<kernel::result_versions::Fam
         return false;
     }
     let Some(tag) = r.get("results") else { return true };
-    let numbers: Option<Vec<(&str, u64)>> =
-        tag.as_object().and_then(|t| t.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect());
+    let numbers: Option<Vec<(&str, u64)>> = tag.as_object().and_then(|t| t.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect());
     numbers.and_then(kernel::result_versions::from_tag).is_some_and(|used| !used.has(family))
 }
 
