@@ -265,6 +265,54 @@ fn a_saved_direction_is_kept_until_unticked() {
     assert_eq!(sixes(&mut h), 4);
 }
 
+/// Whether two vectors are equal to 1e-9 in each coordinate (a turn by 90° leaves ~1e-16).
+fn near3(a: Vec3, b: Vec3) -> bool {
+    (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9 && (a.z - b.z).abs() < 1e-9
+}
+
+/// A split made in a component that is then turned 90° about Z keeps its saved direction through
+/// an edit: the dialog shows it in world axes ((0.6, 0, 0.8) in the component is (0, 0.6, 0.8) in
+/// the world) and OK on the unchanged dialog stores (0.6, 0, 0.8) again, not (0, −0.6, 0.8). A
+/// direction picked goes the way it did: the Z axis is sent and stored as Z. On the 40 × 30 × 20
+/// box a 3D line across the top at x = 20 (in the component) swept along either direction cuts
+/// the top into two halves of 600 mm² (the 30 × 20 ends are 600 mm² too).
+#[test]
+fn a_saved_direction_survives_an_edit_in_a_turned_component() {
+    let mut h = Harness::new();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"})).unwrap();
+    marks(&mut h, &[("sketch.line3d", json!({"points": [[20, 5, 20], [20, 25, 20]]}))]);
+    h.app
+        .run("solid.split_face", json!({"faces": [[10, 15, 20]], "body": "B", "sketch": "Marks", "direction": [0.6, 0.0, 0.8], "name": "Slanted"}))
+        .unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+    let made = kind(&h, "Slanted");
+    let FeatureKind::SplitFace { direction: Some(saved), .. } = &made else { panic!("{made:?}") };
+    assert_eq!(saved.0, Vec3::new(0.6, 0.0, 0.8));
+    let sixes = |h: &mut Harness| areas(h, "B").into_iter().filter(|a| close(*a, 600.0)).count();
+    assert_eq!(sixes(&mut h), 4, "the ends and the two halves of the top");
+
+    edit(&mut h, "Slanted");
+    let (_, shown, keep) = values(&h);
+    let shown = shown.expect("the saved direction is shown");
+    assert!(keep && near3(shown, Vec3::new(0.0, 0.6, 0.8)), "shown in world axes: {shown:?}");
+    ok(&mut h);
+    let FeatureKind::SplitFace { direction: Some(kept), .. } = kind(&h, "Slanted") else { panic!("{:?}", kind(&h, "Slanted")) };
+    assert!(near3(kept.0, Vec3::new(0.6, 0.0, 0.8)), "OK on the unchanged edit keeps the saved direction: {kept:?}");
+    assert_eq!(sixes(&mut h), 4);
+
+    // A direction picked goes the way it did: the Z axis is sent as picked and stored as Z.
+    edit(&mut h, "Slanted");
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(p["params"]["direction"], json!([0.0, 0.0, 1.0]), "{p}");
+    ok(&mut h);
+    let FeatureKind::SplitFace { direction: Some(picked), .. } = kind(&h, "Slanted") else { panic!("{:?}", kind(&h, "Slanted")) };
+    assert!(near3(picked.0, Vec3::Z), "the picked axis is stored: {picked:?}");
+    assert_eq!(sixes(&mut h), 4);
+}
+
 /// A split saved with every 3D curve of a sketch that has no planar curves (none named, as the
 /// command makes it) comes back with those curves picked, and OK keeps it naming none.
 #[test]

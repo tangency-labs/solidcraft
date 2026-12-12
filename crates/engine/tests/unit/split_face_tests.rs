@@ -569,9 +569,9 @@ fn split_face_by_a_3d_line_on_a_placed_body() {
 /// A flat sketch and the box it splits in a component turned 90° about Z, the split made at the
 /// top level: the sketch is on the component's XZ plane, whose normal is world X once turned, and
 /// world X is given as the direction. The sketch's lines (x = 10 and x = 30 in the component) cut
-/// the box's 40 × 20 front into 200, 400 and 200 mm², as they do with no direction. The sketch and
-/// the direction are read in the body's frame, so the direction is not taken for one along the
-/// sketch's plane.
+/// the box's 40 × 20 front into 200, 400 and 200 mm², as they do with no direction. The front is
+/// picked where it is shown. The sketch and the direction are read in the body's frame, so the
+/// direction is not taken for one along the sketch's plane.
 #[test]
 fn a_flat_sketch_in_a_turned_component_splits_along_a_world_direction() {
     let split = |direction: Option<[f64; 3]>| {
@@ -584,8 +584,9 @@ fn a_flat_sketch_in_a_turned_component_splits_along_a_world_direction() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg"}));
-        // The front (y = 0), picked in the frame the body is stored in, as faces are.
-        let mut p = json!({"faces": [[20, 0, 10]], "body": "B", "sketch": "Cuts"});
+        // The front (y = 0 in the component), picked where it is shown, as faces are: turned 90°
+        // about Z, its point (20, 0, 10) is at (0, 20, 10) in the world.
+        let mut p = json!({"faces": [[0, 20, 10]], "body": "B", "sketch": "Cuts"});
         if let Some(d) = direction {
             p["direction"] = json!(d);
         }

@@ -2286,9 +2286,12 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 }
             }
             let tool_items: Vec<Sel> = if tool_picks.is_empty() { tool_sel(app, plane, tool.as_ref()).into_iter().collect() } else { tool_picks };
-            // A direction along an origin axis is that axis picked; any other stays as saved.
+            // A direction along an origin axis is that axis picked (the split's component's axis,
+            // as the pick is read in an edit); any other stays as saved, held in world axes as a
+            // picked direction is: Edit Feature maps it back into the split's component frame, so
+            // a component turned since keeps its saved direction on OK.
             let axis = direction.and_then(|d| [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)].into_iter().find(|(_, a)| *a == d.0));
-            let saved = direction.map(|d| d.0).filter(|_| axis.is_none());
+            let saved = direction.filter(|_| axis.is_none()).map(|d| solidcraft_engine::doc::apply_vector(frame, d.0));
             let k = Surf::SplitFace { direction: saved, keep_direction: saved.is_some() };
             let along: Vec<Sel> = axis.map(|(name, _)| Sel::Axis { name: name.into(), feature: None }).into_iter().collect();
             let on = body.as_ref().map(|b| b.as_ref());
