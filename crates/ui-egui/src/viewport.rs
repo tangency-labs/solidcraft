@@ -5721,10 +5721,12 @@ fn primary_release_ends_press(ui: &egui::Ui) -> bool {
 
 /// Whether this frame's last Primary press began on the canvas `resp` when Primary is up again
 /// by the frame's end (the press and its release batched in one frame): inside its rect, with
-/// its layer the top one there, so a press on a popup or a panel over it is not the canvas's.
+/// its layer the top one there and no workspace panel, card or dialog covering it
+/// ([`crate::shell::covered`], as every other canvas press is checked), so a press on a popup or
+/// a panel over it is not the canvas's.
 /// egui clears `is_pointer_button_down_on` on the release, so such a gesture would otherwise
 /// count as begun elsewhere and its value drag be refused (#29997 review).
-fn batched_press_on(ui: &egui::Ui, resp: &egui::Response) -> bool {
+fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     let at = ui.input(|i| {
         if i.pointer.primary_down() {
             return None;
@@ -5734,7 +5736,7 @@ fn batched_press_on(ui: &egui::Ui, resp: &egui::Response) -> bool {
             _ => None,
         })
     });
-    at.is_some_and(|p| resp.rect.contains(p) && ui.ctx().layer_id_at(p) == Some(resp.layer_id))
+    at.is_some_and(|p| resp.rect.contains(p) && ui.ctx().layer_id_at(p) == Some(resp.layer_id) && !crate::shell::covered(app, p))
 }
 
 /// Where Primary was first released this frame: the release that ends a press held from an
@@ -12189,7 +12191,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let held_from = remembered_primary_press(
         ui,
         resp.id,
-        resp.is_pointer_button_down_on() || batched_press_on(ui, &resp),
+        resp.is_pointer_button_down_on() || batched_press_on(app, ui, &resp),
         primary_nav.is_some() || mode.is_some(),
     );
     if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
