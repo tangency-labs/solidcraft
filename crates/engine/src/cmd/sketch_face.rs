@@ -319,7 +319,9 @@ fn capture_impl(
                         | "this face has no supported construction certificate; choose a fixed plane instead"
                 ) =>
         {
-            if path.iter().any(|id| s.pending_moves.contains_key(id) && !shown_only(s, *id) && !author_path.contains(id)) {
+            // An exploded view's entry that got this far moves nothing (a zero move): no position
+            // to capture, and Capture Position would not take it.
+            if path.iter().any(|id| s.pending_moves.get(id).is_some_and(|m| s.exploded.get(id) != Some(m)) && !author_path.contains(id)) {
                 return Err(bad(cmd, "capture the source occurrence position before generating a legacy face profile across components"));
             }
             None
@@ -368,10 +370,14 @@ pub(in crate::cmd) fn anchor_mut(mut plane: &mut PlaneRef) -> Option<&mut solidc
     }
 }
 
-/// Occurrence `id` is placed by an exploded view alone: its entry of `pending_moves` is still the
-/// view's ([`Session::uncaptured_moves`]), display only.
+/// Occurrence `id` is shown by an exploded view elsewhere than the design places it: its entry of
+/// `pending_moves` is still the view's ([`Session::uncaptured_moves`]) and differs from the
+/// design's placement. A part the view lists with no move (the middle of an automatic view, a
+/// zero move) stands where the design has it.
 fn shown_only(s: &Session, id: u64) -> bool {
-    s.pending_moves.get(&id).is_some_and(|m| s.exploded.get(&id) == Some(m))
+    s.pending_moves
+        .get(&id)
+        .is_some_and(|m| s.exploded.get(&id) == Some(m) && s.doc.occurrences.iter().find(|o| o.id == id).is_none_or(|o| o.transform != *m))
 }
 
 /// Refuses a face pick when one of the occurrences `ids` is where an exploded view shows it,
@@ -382,9 +388,16 @@ fn refuse_exploded<'a>(s: &Session, ids: impl IntoIterator<Item = &'a u64>, cmd:
         return Ok(());
     };
     let name = s.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
-    let view =
-        crate::cmd::motion::shown_exploded_view(s).map_or_else(|| "an exploded view".to_string(), |v| format!("the exploded view `{}`", v.name));
-    Err(bad(cmd, format!("`{name}` is shown in {view}: show it assembled (explode.show with no view) first")))
+    let view = crate::cmd::motion::exploded_view_placing(s, id)
+        .map_or_else(|| "an exploded view".to_string(), |v| format!("the exploded view `{}`", v.name));
+    // Showing the design assembled drops every move not captured yet, so a move of the user's own
+    // is captured first, as `shown_as_placed` asks.
+    let first = if s.uncaptured_moves().is_empty() {
+        String::new()
+    } else {
+        " Capture Position (component.capture_position) first to keep the moves made since, then".to_string()
+    };
+    Err(bad(cmd, format!("`{name}` is shown in {view}:{first} show it assembled (explode.show with no view) first")))
 }
 
 pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Result<()> {
@@ -396,6 +409,8 @@ pub(in crate::cmd) fn capture_positions(s: &mut Session, plane: &PlaneRef) -> Re
         involved.extend(s.active_occurrence_path.clone().unwrap_or_else(|| s.doc.first_path(s.active_component)));
     }
     // An exploded view's placements are display only: they are never written into the design.
+    // A backstop: a face pick is refused before this (`capture_impl`), but a caller may pass a
+    // plane captured earlier.
     refuse_exploded(s, &involved, "sketch attachment")?;
     let changes: Vec<_> = involved.into_iter().filter_map(|id| s.pending_moves.get(&id).copied().map(|matrix| (id, matrix))).collect();
     for (id, matrix) in &changes {

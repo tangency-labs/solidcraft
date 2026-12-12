@@ -1119,8 +1119,9 @@ fn a_face_pick_with_an_exploded_author_is_refused() {
     assert_eq!(s.doc.occurrences, before, "a face the view leaves alone is taken, nothing captured");
 }
 
-/// Every command that attaches to a picked face goes the same way: an Offset Plane through a
-/// point of B, with B shown apart, is refused (#31065).
+/// An Offset Plane on B's face, with B shown apart, is refused, with a `through` point and with
+/// an offset (#31065). The refusal goes by the base face: a `through` point on B with the base on
+/// a part the view leaves alone is not refused.
 #[test]
 fn an_offset_plane_on_an_exploded_part_is_refused() {
     let mut s = spread_pair();
@@ -1131,6 +1132,55 @@ fn an_offset_plane_on_an_exploded_part_is_refused() {
         "B",
     );
     refused_as_exploded(&mut s, "construct.plane.offset", json!({"base": {"face": [50, 10, 10]}, "offset": 2, "name": "Off"}), "B");
+}
+
+/// The other commands that attach to a picked face, each on B's face with "Spread" shown: each is
+/// refused and leaves the design as it was (#31065).
+#[test]
+fn other_face_picks_on_an_exploded_part_are_refused() {
+    let mut s = spread_pair();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap_or(0);
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [-40, 0, 0], "body_name": "R"}));
+    run(&mut s, "explode.show", json!({"view": "Spread"}));
+    let face = json!({"face": [50, 10, 10]});
+    refused_as_exploded(&mut s, "sketch.redefine", json!({"sketch": sketch, "plane": face}), "B");
+    refused_as_exploded(
+        &mut s,
+        "construct.plane.at_angle",
+        json!({"base": face, "axis": {"origin": [40, 0, 20], "dir": [0, 1, 0]}, "angle": 30, "name": "Turned"}),
+        "B",
+    );
+    refused_as_exploded(&mut s, "solid.mirror", json!({"bodies": ["R"], "plane": face}), "B");
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    refused_as_exploded(&mut s, "solid.extrude", json!({"face": [50, 10, 10], "distance": 5, "operation": "new"}), "B");
+
+    // Frame End Cap on the open end of a member in a component the view moves.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "F", "activate": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [300, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let tube = json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3});
+    run(&mut s, "frame.member", json!({"sketch": "Line", "profile": tube, "body_name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "G", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 100, 0], "body_name": "G1"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "explode.create", json!({"name": "Up", "moves": [{"occurrence": "F", "translate": [0, 0, 100]}]}));
+    run(&mut s, "explode.show", json!({"view": "Up"}));
+    let end = s.model.state().body("Rail").and_then(|b| {
+        (0..b.body.face_count()).find(|i| b.body.planar_face(*i).is_some_and(|pl| pl.normal().x > 0.999 && (pl.origin.x - 300.0).abs() < 1e-6))
+    });
+    let doc = s.doc.to_json();
+    let error = s
+        .execute("frame.end_cap", &json!({"faces": [{"face": [300, 18.5, 100], "body": "Rail", "index": end}], "thickness": 6}))
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(error.contains(&format!("`{}` is shown in the exploded view `Up`", occurrence_name(&s, "F"))), "{error}");
+    assert_eq!(s.doc.to_json(), doc);
 }
 
 /// A move of B's own that is not captured yet is still captured with the attachment, as without
@@ -1144,9 +1194,48 @@ fn a_face_attachment_still_captures_a_parts_own_move() {
     run(&mut s, "sketch.create", json!({"plane": {"face": [40, 15, 10]}}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "explode.show", json!({"view": null}));
-    let min_y = run(&mut s, "inspect.measure", json!({"bodies": ["B1"]}))["bodies"][0]["bbox"]["min"][1].as_f64().unwrap_or(f64::NAN);
-    assert!((min_y - 5.0).abs() < 1e-6, "B's own move is captured: y {min_y}");
+    let min = run(&mut s, "inspect.measure", json!({"bodies": ["B1"]}))["bodies"][0]["bbox"]["min"].clone();
+    let (x, y) = (min[0].as_f64().unwrap_or(f64::NAN), min[1].as_f64().unwrap_or(f64::NAN));
+    assert!((x - 20.0).abs() < 1e-6 && (y - 5.0).abs() < 1e-6, "B's own move is captured, nothing of the view's: x {x}, y {y}");
     assert!(!s.moved_uncaptured());
+}
+
+/// With a move of the user's own not captured yet, the refusal asks for Capture Position first:
+/// showing the design assembled would drop that move (#31065).
+#[test]
+fn the_exploded_refusal_asks_to_capture_a_move_of_ones_own_first() {
+    let mut s = spread_pair();
+    let b = occ(&s, "B");
+    run(&mut s, "occurrence.move", json!({"occurrence": b, "translate": [0, 5, 0], "capture": false}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [-10, 10, 10]}})).err().map(|e| e.to_string()).unwrap_or_default();
+    let want = format!(
+        "`{}` is shown in the exploded view `Spread`: Capture Position (component.capture_position) first to keep the moves made since, then show it assembled (explode.show with no view) first",
+        occurrence_name(&s, "A")
+    );
+    assert!(error.contains(&want), "{error}");
+}
+
+/// A part an exploded view lists with no move stands where the design has it: the middle one of
+/// three parts in a line, which an automatic view leaves in place. A sketch on it is made as
+/// without a view and changes no placement (#31065).
+#[test]
+fn a_sketch_on_a_part_an_exploded_view_leaves_in_place_is_made() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 20), ("C", 40)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0], "body_name": format!("{name}1")}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "explode.create", json!({"name": "Auto"}));
+    run(&mut s, "explode.show", json!({"view": "Auto"}));
+    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6 && min_x(&mut s, "A1") < -1.0, "premise: B stays, A moves out");
+    let before = s.doc.occurrences.clone();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [30, 10, 20]}}))["sketch"].as_u64().unwrap_or(0);
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.doc.occurrences, before, "no placement changes");
+    let z = s.model.state().sketch(sketch).map(|r| r.plane.origin.z).unwrap_or(f64::NAN);
+    assert!((z - 20.0).abs() < 1e-6, "on B's top face: {z}");
 }
 
 /// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves
