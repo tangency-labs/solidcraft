@@ -2653,6 +2653,43 @@ fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
     }
 }
 
+/// Every kind of table drags the one way (#30731): shown where it goes, its marks tessellated once
+/// and moved, and one move on release. Nothing in the drag asks a table's kind, so a new kind gets
+/// the same drag with no code of its own; `added_as` names each kind, and a kind it doesn't name
+/// stops this test from building until it is added here and dragged too.
+#[test]
+fn every_table_kind_drags_as_a_placed_preview_with_its_marks_tessellated_once() {
+    use solidcraft_engine::doc::drawing::table::Kind;
+    fn added_as(kind: &Kind) -> &'static str {
+        match kind {
+            Kind::PartsList(_) => "parts_list",
+            Kind::Revision => "revision",
+        }
+    }
+    let mut h = assembly_sheet();
+    let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["table"].as_str().unwrap()).unwrap();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    for name in ["parts_list", "revision"] {
+        let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": name})).unwrap());
+        settle(&mut h);
+        let d = h.app.session.drawing("drawing.inspect").unwrap();
+        let record = d.tables.iter().find(|t| t.id == table).unwrap();
+        assert_eq!(added_as(&record.kind), name, "the table added is the kind asked for");
+        h.app.session.selection = vec![Sel::Drawing { drawing: d.id, object: table }];
+        let from = screen_of(&mut h, table);
+        let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        let by = egui::vec2(40.0, 30.0);
+        drag_in_frames(&mut h, from, by, 30);
+        assert!(crate::dim_view::preview().is_some(), "{name}: the drag shows where it goes");
+        assert_eq!(h.app.session.doc.to_json(), original, "{name}: nothing has moved before the pointer lets go");
+        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let tessellated = marks.dragged.lock().unwrap().as_ref().is_some_and(|ink| !ink.meshes.is_empty());
+        assert!(tessellated, "{name}: its marks were tessellated once and are moved each frame");
+        release(&mut h, from + by);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{name}: one command, one undo step");
+        assert_ne!(h.app.session.doc.to_json(), original, "{name}: it moved on release");
+    }
+}
 /// Esc during a sheet drag shown as a preview ends it with nothing moved and no undo step, and
 /// letting go after it runs nothing; after a rest that moved it, Esc puts it back.
 #[test]
