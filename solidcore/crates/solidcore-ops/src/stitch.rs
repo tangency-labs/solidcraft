@@ -645,6 +645,8 @@ fn native_edges(b: &Brep, indices: &[usize]) -> Option<Vec<EdgeId>> {
 }
 
 #[cfg(test)]
+// The tests build their sheets and pick split points (an edge's middle); ops itself computes none.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::boolean::{boolean, BooleanOp};
@@ -1201,10 +1203,7 @@ mod tests {
         assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
         assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
         assert_eq!(history.faces.len(), 1);
-        assert_eq!(
-            history.faces[0].origins,
-            vec![crate::history::FaceOrigin::Face(0)]
-        );
+        assert_eq!(history.faces[0].origins, vec![history::FaceOrigin::Face(0)]);
         let mut from: Vec<usize> = history.edges.iter().map(Vec::len).collect();
         from.sort_unstable();
         assert_eq!(from, vec![1, 1, 1, 2], "{:?}", history.edges);
