@@ -2,7 +2,7 @@
 
 # Plugin UI controls
 
-The controls a plugin's `controls` panel may use, plugin UI version 2. Each is drawn by the app's own UI kit, so it looks and works like the app's panels. The design is in [docs/design/plugin-ui.md](../../../docs/design/plugin-ui.md). Every node has `control` and `id`; a prop marked *bindable* may also be `{"bind": "/path"}`, read from the panel's data.
+The controls a plugin's `controls` panel may use, plugin UI version 3. Each is drawn by the app's own UI kit, so it looks and works like the app's panels. The design is in [docs/design/plugin-ui.md](../../../docs/design/plugin-ui.md). Every node has `control` and `id`; a prop marked *bindable* may also be `{"bind": "/path"}`, read from the panel's data.
 
 ## `column`
 
@@ -57,4 +57,16 @@ A number picked on a track, in a labelled row. Sends the value when let go. Sinc
 | `min` | number | `0.0` | The lowest value. |
 | `max` | number | `1.0` | The highest value. |
 | `step` | number | `0.0` | The step between values; 0 for any value. |
+| `on_change` | entry | none | The entry run with the new value, once per change the user makes. |
+
+## `file`
+
+A file's path in a labelled row, with Browse… for the system's file dialog. Sends the path when one is chosen, or typed and confirmed with Enter or by leaving the field. Since version 3.
+
+| Prop | Kind | Default | |
+|---|---|---|---|
+| `label` | text, bindable | required | The row's label, and the file dialog's title. |
+| `value` | text, bindable | `""` | The path shown. |
+| `extensions` | extensions | `""` | What Browse offers: extensions without dots, comma-separated (`stl,obj`). Any file when left out. A typed path of another kind is still sent. |
+| `grant` | `none`, `read` | `"none"` | `read` lets the entry its change runs read the chosen file, and only that file, for that run (capability `folders@0.1`). Nothing is remembered. |
 | `on_change` | entry | none | The entry run with the new value, once per change the user makes. |

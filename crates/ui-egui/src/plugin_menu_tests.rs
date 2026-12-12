@@ -4118,7 +4118,7 @@ mod native {
         let asks = json!({"ok":true,"result":{"forms":[{"plugin":"boxes","entry":"make","params":{"length":7}}],"result":{}}});
         let opened = |h: &crate::scenario::Harness| h.app.plugin_menu.dialogs.iter().find(|d| d.entry == "make").map(|d| d.form_guard.clone());
         // The action is dispatched on this design: its reply opens the form.
-        run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+        run_panel(&mut h.app, "sample.make".into(), json!({}), None).unwrap();
         let request = h.app.control_held.pop_back().unwrap();
         check_dispatch(&mut h.app, &request).unwrap();
         request.reply.send(asks.clone()).unwrap();
@@ -4132,7 +4132,7 @@ mod native {
         h.app.plugin_menu.dialogs.clear();
         // Another design comes to the front before the reply: the form waits for its own design.
         let first = h.app.docs.current_tab();
-        run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+        run_panel(&mut h.app, "sample.make".into(), json!({}), None).unwrap();
         let request = h.app.control_held.pop_back().unwrap();
         check_dispatch(&mut h.app, &request).unwrap();
         crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();

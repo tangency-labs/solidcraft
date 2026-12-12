@@ -287,7 +287,7 @@ struct State<H> {
     user_storage: bool,
     design_tokens: bool,
     folders: BTreeMap<String, Folder>,
-    input_folders: BTreeMap<String, Folder>,
+    input_folders: BTreeMap<String, folder_access::InputFolder>,
     folder_files: BTreeSet<(String, PathBuf)>,
     staged: BTreeMap<(String, PathBuf), PendingWrite>,
     /// Folders `write-file` made inside a grant for a staged file, in the order they were made.
@@ -1273,7 +1273,7 @@ fn execute<H: PluginHost + 'static>(
     event: Option<&craft_plugin::ui::UiEvent>,
     (engine, component, stack): (Engine, Component, usize),
     (commands, groups, design_tokens): (BTreeMap<String, CommandSchema>, BTreeSet<String>, bool),
-    (folders, input_folders): (BTreeMap<String, Folder>, BTreeMap<String, Folder>),
+    (folders, input_folders): (BTreeMap<String, Folder>, BTreeMap<String, folder_access::InputFolder>),
     options: RuntimeOptions,
     granted_capabilities: Vec<String>,
     forms: bool,

@@ -55,7 +55,12 @@ impl ControlsSpec {
     /// `on_<event>` prop. Never a plugin-supplied command id.
     pub fn entry_for(&self, event: &UiEvent) -> Option<&str> {
         let prop = event_prop(event.event)?;
-        find(&self.root, &event.path, 0)?.get(prop)?.as_str()
+        self.node(&event.path)?.get(prop)?.as_str()
+    }
+
+    /// The declared node with this `id`.
+    pub fn node(&self, id: &str) -> Option<&Map<String, Value>> {
+        find(&self.root, id, 0)
     }
 }
 
