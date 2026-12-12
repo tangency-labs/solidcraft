@@ -12095,6 +12095,95 @@ fn a_round_ends_on_a_side_in_its_cylinders_tangent_plane_at_any_size() {
     }
 }
 
+/// #28743: the tangent-end rib of the #28037 rounds is certified down to its tangent end. The
+/// kernel cases `28037-fillet-ledge-tangent-ends` (R3) and `...-r2-5` (R2.5): a cylinder R62.5
+/// stands on a 5 mm base whose straight sides are tangent to it in plan, and the round on the
+/// concave arc where the wall meets the ledge ends on each side plane, where its section is
+/// tangent to it. At each end, `x = ∓sqrt(62.5² − 25²)`, the side touches the wall along the
+/// line through `(x, −25)`, so the rib runs from the wall's rail there, `z = 5 + r`, to the
+/// ledge's rail on the side line, `sqrt((62.5 + r)² − 62.5²)` along it at `z = 5`. The rib of
+/// the built round against each side, four ribs in all, with the round's tolerance 4e-5 and
+/// contact order 2 (a circle's section tangent to a plane): every span, the first one too,
+/// is bounded within the tolerance (`TangentEndRib::bound`), and it is the rib of the
+/// surfaces as they are, not of a standoff. Before, the graded pieces stopped at `t*` and
+/// `[0, t*]` carried no claim (`bound` `None`).
+#[test]
+fn the_tangent_end_rib_of_a_round_on_a_ledge_is_certified_to_its_tangent_end() {
+    use solidcore::blend::fillet_geom::tangent_end_rib::tangent_end_rib;
+    use solidcore::topology::face::p2 as face;
+    const TOL: f64 = 4e-5;
+    rig_fixes();
+    for (case, r) in [
+        ("28037-fillet-ledge-tangent-ends", 3.0),
+        ("28037-fillet-ledge-tangent-ends-r2-5", 2.5),
+    ] {
+        let path = format!(
+            "{}/../solidcore/tests/kernel_cases/fillets/{case}.bodies.json.gz",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let record: Record = serde_json::from_value(records["b7"].clone()).unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = nearest_edge(&b, [0.0, -62.5, 5.0]);
+        blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("R {r}: {e:?}"));
+        let (k, made) = kernel_copy(&b);
+        // the round: the one face neither a plane nor a cylinder
+        let rounds: Vec<_> = made
+            .face_list()
+            .iter()
+            .filter_map(|&f| face::surface(&made, f).unwrap())
+            .filter(|s| !matches!(s.kind(), SurfaceKind::Plane(_) | SurfaceKind::Cone(_)))
+            .collect();
+        assert_eq!(rounds.len(), 1, "R {r}");
+        let round = rounds[0];
+        for sign in [-1.0_f64, 1.0] {
+            // the side at this end: the plane standing between |x| = 39.0 and 57.3
+            let side = made
+                .face_list()
+                .iter()
+                .find(|&&f| {
+                    let bx = face_bounding_box(&k, &made, f, true).unwrap();
+                    let plane = face::surface(&made, f)
+                        .unwrap()
+                        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+                    let beyond = sign * bx.min().x > 30.0 && sign * bx.max().x > 30.0;
+                    plane && bx.max().z - bx.min().z > 1.0 && beyond
+                })
+                .and_then(|&f| face::surface(&made, f).unwrap())
+                .unwrap();
+            let x = sign * (62.5_f64 * 62.5 - 25.0 * 25.0).sqrt();
+            let (ux, uy) = (x / 62.5, -25.0 / 62.5);
+            let along = ((62.5 + r) * (62.5 + r) - 62.5 * 62.5).sqrt();
+            let tangent_end = Vec3::new(x, -25.0, 5.0 + r);
+            let other_end = Vec3::new(x + sign * uy * along, -25.0 - sign * ux * along, 5.0);
+            let rib = tangent_end_rib(
+                &k,
+                round,
+                side,
+                2,
+                tangent_end,
+                other_end,
+                None,
+                false,
+                TOL,
+                0.5 * TOL,
+            )
+            .unwrap_or_else(|e| panic!("R {r} at x = {x}: {e:?}"));
+            let bound = rib.bound;
+            assert!(
+                bound.is_some_and(|d| d <= TOL),
+                "R {r} at x = {x}: {bound:?}"
+            );
+            assert_eq!(rib.standoff, None, "R {r} at x = {x}");
+        }
+    }
+}
+
 /// SolidCraft #19967, case 1: the 13 x 24 x 9 block from x = -1 inside the cylinder of radius
 /// R = 81.25 about the line x = R, y = 4, which alone bounds it towards x = 0 (no face of the
 /// block touches it); the cylinder's edge on the floor (z = 0) chamfered 2, which
@@ -16498,6 +16587,175 @@ fn a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_end
     );
 }
 
+/// #29160: the same round wherever the part is placed. The body of
+/// [`a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_ends_on_it`],
+/// turned about the cylinder's axis and moved, so its walls and vertices differ by rounding
+/// from one placement to the next: the round builds at every one, valid, and takes off the
+/// closed form's 9.515955459281 to 1e-6.
+///
+/// The construction takes a small wedge about the touch point out of the body and puts the
+/// local model's round back in it. With the wedge's near face through the touch point, the
+/// body's edge where that face meets the wall ran through the round's tip, which touches the
+/// wall there tangentially: the boolean that put the piece back found crossings of that edge
+/// with the round a few tolerances above the tip and, at some placements, could not merge
+/// them ("a merged vertex needs tolerance ... which reaches a vertex it does not bound"), so the
+/// round was refused as running into the material. The wedge now starts behind the touch
+/// point, along the wall, and holds the tip.
+#[test]
+fn a_round_under_a_taller_wall_builds_wherever_the_part_is_placed() {
+    all_fixes();
+    let (rc, top, r) = (10.0_f64, 2.0, 1.0_f64);
+    let mut refused = Vec::new();
+    for i in 0..12_u32 {
+        let (body, centre, touch) = if i % 2 == 0 {
+            arm_under_a_taller_cylinder()
+        } else {
+            arm_under_a_wall_turning_at_the_touch_point()
+        };
+        let before = volume(&body);
+        let turn = 0.1 + 0.27 * f64::from(i);
+        let shift = [
+            3.7 * f64::from(i % 5) - 7.1,
+            2.3 * f64::from(i % 7) - 5.3,
+            0.9 * f64::from(i % 3),
+        ];
+        let (c, s) = (turn.cos(), turn.sin());
+        body.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [shift[0], shift[1], shift[2], 1.0],
+        ])
+        .unwrap();
+        let placed = |p: [f64; 3]| {
+            [
+                c * p[0] - s * p[1] + shift[0],
+                s * p[0] + c * p[1] + shift[1],
+                p[2] + shift[2],
+            ]
+        };
+        let from = (touch[1] - centre[1]).atan2(touch[0] - centre[0]);
+        let on_arc = 0.5 * (-PI / 2.0 + from);
+        let arc = edge_at(
+            &body,
+            placed([
+                centre[0] + rc * on_arc.cos(),
+                centre[1] + rc * on_arc.sin(),
+                top,
+            ]),
+        );
+        let chain = tangent_chain(&body, None, &[arc], &[], PI / 360.0).unwrap();
+        assert_eq!(chain.members.len(), 2, "placement {i}: {:?}", chain.members);
+        match blend(
+            &body,
+            Blend::Round,
+            &chain.members,
+            &[r],
+            &[],
+            Corners::Filled,
+        ) {
+            Ok(made) => {
+                assert_eq!(made.dropped, [false, false], "placement {i}");
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "placement {i}: {}", report.text);
+                let removed = before - volume(&body);
+                assert!(
+                    (removed - 9.515_955_459_281).abs() < 1e-6,
+                    "placement {i}: {removed}"
+                );
+            }
+            Err(e) => refused.push((i, e)),
+        }
+    }
+    assert!(refused.is_empty(), "refused at {refused:?}");
+}
+
+/// #29160: the plan behind [`a_round_under_a_taller_wall_builds_wherever_the_part_is_placed`].
+/// The wedge holds the touch point clear of its faces (a face through it met the round's tip
+/// at a grazing angle), and behind the touch point the local model follows the body's own
+/// side: the circle of radius 42 where the wall goes on past the touch point, the arc of
+/// radius 30 where the wall turns there.
+#[test]
+fn a_round_under_a_taller_wall_keeps_its_touch_point_inside_the_wedge() {
+    use solidcore::blend::wall_carried_down::{plan, Prism, Stroke};
+
+    all_fixes();
+    let (rc, top, r) = (10.0_f64, 2.0, 1.0_f64);
+    for (body, centre, touch, behind_radius) in [
+        {
+            let (body, centre, touch) = arm_under_a_taller_cylinder();
+            (body, centre, touch, 42.0)
+        },
+        {
+            let (body, centre, touch) = arm_under_a_wall_turning_at_the_touch_point();
+            (body, centre, touch, 30.0)
+        },
+    ] {
+        let from = (touch[1] - centre[1]).atan2(touch[0] - centre[0]);
+        let on_arc = 0.5 * (-PI / 2.0 + from);
+        let arc = edge_at(
+            &body,
+            [
+                centre[0] + rc * on_arc.cos(),
+                centre[1] + rc * on_arc.sin(),
+                top,
+            ],
+        );
+        let chain = tangent_chain(&body, None, &[arc], &[], PI / 360.0).unwrap();
+        let (k, mut brep) = kernel_copy(&body);
+        let edges: Vec<EdgeId> = chain.members.iter().map(|&i| brep.edge_list()[i]).collect();
+        let made = plan(&k, &mut brep, &edges, r).unwrap().unwrap();
+        let at = Vec3::new(touch[0], touch[1], top);
+        let ends: Vec<_> = made
+            .ends
+            .iter()
+            .filter(|end| (end.touch - at).length() < 1e-6)
+            .collect();
+        assert_eq!(ends.len(), 1, "{:?}", made.ends);
+        let end = ends[0];
+        // the touch point's distance from each side of the wedge's profile, inwards
+        let corners: Vec<Vec3> = end
+            .wedge
+            .profile
+            .iter()
+            .map(|s| match s {
+                Stroke::Line { start, .. } => *start,
+                Stroke::Arc { .. } => panic!("the wedge is a quadrilateral: {s:?}"),
+            })
+            .collect();
+        let turn = (0..corners.len())
+            .map(|i| {
+                let (p, q) = (corners[i], corners[(i + 1) % corners.len()]);
+                (q - p).cross(end.touch - p).dot(made.up)
+            })
+            .sum::<f64>()
+            .signum();
+        let clear = (0..corners.len())
+            .map(|i| {
+                let (p, q) = (corners[i], corners[(i + 1) % corners.len()]);
+                turn * (q - p).cross(end.touch - p).dot(made.up) / (q - p).length()
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            clear > 0.1 * r,
+            "the touch point is {clear} inside the wedge {:?}",
+            end.wedge
+        );
+        // behind the touch point, below the face and above it
+        let behind = |model: &Prism| match &model.profile[0] {
+            Stroke::Arc { radius, .. } => *radius,
+            stroke @ Stroke::Line { .. } => panic!("{stroke:?}"),
+        };
+        for model in [&end.lower, &end.upper] {
+            assert!(
+                (behind(model) - behind_radius).abs() < 1e-9,
+                "{:?} behind the touch point, not radius {behind_radius}",
+                model.profile[0]
+            );
+        }
+    }
+}
+
 /// #29160: the same where the wall misses the touch vertex by the body's tolerance, as on the
 /// reporter's part (3e-6 at (65.923, 237.059), walls drawn in separate sketches). The body of
 /// [`a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_ends_on_it`]
@@ -17180,6 +17438,97 @@ fn arm_under_a_cylinder_proud_by(proud: f64) -> (Body, [f64; 2], [f64; 2]) {
     .unwrap();
     let cylinder = make_cylinder([0.0; 3], r_big + proud, tall).unwrap();
     let body = boolean(arm, cylinder, BooleanOp::Union).unwrap().unwrap();
+    (body, centre, touch)
+}
+
+/// [`arm_under_a_taller_cylinder`] with the taller wall turning at the touch point: its outline
+/// is the circle of radius 42 ahead of the touch point (over the arm) and, behind it, an arc of
+/// radius 30 tangent to that circle there, so the touch point is a vertex of the wall's outline
+/// and the wall is two faces meeting along an upright edge through it, as where a part's walls
+/// are drawn from arcs that meet at the touch point. A line closes the outline 110 degrees on.
+/// The arm's outline follows the wall's behind its touch point, so the arm's top still narrows
+/// to a point there.
+fn arm_under_a_wall_turning_at_the_touch_point() -> (Body, [f64; 2], [f64; 2]) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let (r_big, rc, half, len, top, tall, turned) =
+        (42.0_f64, 10.0_f64, 39.0_f64, 60.0, 2.0, 5.0, 30.0_f64);
+    let ax = ((r_big + rc).powi(2) - (half + rc).powi(2)).sqrt();
+    let centre = [ax, half + rc];
+    let touch = [
+        centre[0] * r_big / (r_big + rc),
+        centre[1] * r_big / (r_big + rc),
+    ];
+    let at = |c: [f64; 2], p: [f64; 2]| (p[1] - c[1]).atan2(p[0] - c[0]);
+    let from = at([0.0; 2], touch);
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    };
+    // counter-clockwise about `c`, radius `radius`, from angle `start` to `end`
+    let anticlockwise = |c: [f64; 2], radius: f64, start: f64, end: f64| Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
+    // clockwise about `c` from angle `from` down to `to`
+    let clockwise = |c: [f64; 2], from: f64, to: f64| Curve::Arc {
+        center: [c[0], c[1], 0.0],
+        axis: [0.0, 0.0, -1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: rc,
+        start: -from,
+        end: -to,
+    };
+    // behind the touch point: the arc of radius 30 on to `behind`, the line to `back` on the
+    // circle, 110 degrees on from the touch point
+    let inner = [
+        touch[0] * (r_big - turned) / r_big,
+        touch[1] * (r_big - turned) / r_big,
+    ];
+    let bend = 80.0_f64.to_radians();
+    let behind = [
+        inner[0] + turned * (from + bend).cos(),
+        inner[1] + turned * (from + bend).sin(),
+    ];
+    let back_at = from + 110.0_f64.to_radians();
+    let back = [r_big * back_at.cos(), r_big * back_at.sin()];
+    let wall = extrude(
+        &[
+            anticlockwise([0.0; 2], r_big, back_at, from + 2.0 * PI),
+            anticlockwise(inner, turned, from, from + bend),
+            line(behind, back),
+        ],
+        [0.0, 0.0, 1.0],
+        tall,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (low_touch, low_centre) = ([touch[0], -touch[1]], [centre[0], -centre[1]]);
+    let arm = extrude(
+        &[
+            clockwise(low_centre, at(low_centre, low_touch), PI / 2.0),
+            line([centre[0], -half], [len, -half]),
+            line([len, -half], [len, half]),
+            line([len, half], [centre[0], half]),
+            clockwise(centre, -PI / 2.0, at(centre, touch)),
+            anticlockwise(inner, turned, from, from + bend),
+            line(behind, back),
+            anticlockwise([0.0; 2], r_big, back_at, at([0.0; 2], low_touch) + 2.0 * PI),
+        ],
+        [0.0, 0.0, 1.0],
+        top,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let body = boolean(arm, wall, BooleanOp::Union).unwrap().unwrap();
     (body, centre, touch)
 }
 
@@ -22329,6 +22678,173 @@ fn mirror_symmetric_web_corner_patches_stay_symmetric() {
             "volume mismatch all_on={all_on} nudged={nudged}: {v} vs {v0}"
         );
     }
+}
+
+/// #31043: rounding a shallow concave (valley) crease must succeed for every radius
+/// above the `RoundTooSmall` limit (`s = r * (sec(a/2) - 1) > 1e-5`), not fail inside
+/// `stitch_fillet_faces` when the triangular end-cap altitude falls inside either
+/// `remove_laminar_slivers` (`s <= zone_tol3d(tol / 2)`) or `split_edges_with_vertices`
+/// (`s <= vertex_tol + edge_tol`).
+#[test]
+fn issue_31043_shallow_valley_crease_round_across_sliver_and_split_band() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+
+    let make_prism = |pts: &[[f64; 2]], corner: [f64; 2], depth: f64| {
+        let n = pts.len();
+        let profile: Vec<Curve> = (0..n)
+            .map(|i| {
+                let (p0, p1) = (pts[i], pts[(i + 1) % n]);
+                Curve::Line {
+                    start: [p0[0], p0[1], 0.0],
+                    end: [p1[0], p1[1], 0.0],
+                }
+            })
+            .collect();
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            depth,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let order = body.own_order();
+        let samples = body.edge_samples(&order, &[0.0, 1.0]).unwrap();
+        let edge = samples
+            .iter()
+            .position(|p| {
+                p.len() == 2
+                    && p.iter()
+                        .all(|q| (q[0] - corner[0]).hypot(q[1] - corner[1]) < 1e-9)
+            })
+            .unwrap();
+        (body, order, edge)
+    };
+
+    let check_round =
+        |label: &str, pts: &[[f64; 2]], corner: [f64; 2], depth: f64, r: f64, a: f64, sign: f64| {
+            let (body, order, edge) = make_prism(pts, corner, depth);
+            let before = body.volume(1e-12).unwrap();
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Round,
+                &[edge],
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{label} r={r} failed: {e:?}"));
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "{label} r={r} invalid: {chk}");
+            let dv = body.volume(1e-12).unwrap() - before;
+            // Exact volume change of a circular fillet of radius r along a crease of
+            // turn angle a and height depth: sign * depth * r^2 * (tan(a/2) - a/2).
+            let expected = sign * depth * r * r * ((a / 2.0).tan() - a / 2.0);
+            assert!(
+                (dv - expected).abs() <= expected.abs() * 1e-3 + 1e-9,
+                "{label} r={r}: dv={dv:+.6e} vs expected={expected:+.6e}",
+            );
+        };
+
+    let a_issue = (2.0_f64 / 9.1).atan() - (2.0_f64 / 9.9).atan();
+    let valley = [
+        [0.0, 10.0],
+        [9.1, 8.0],
+        [19.0, 6.0],
+        [19.0, 0.0],
+        [0.0, 0.0],
+    ];
+    let ridge = [
+        [0.0, 10.0],
+        [9.9, 8.0],
+        [19.0, 6.0],
+        [19.0, 0.0],
+        [0.0, 0.0],
+    ];
+
+    for all_on in [true, false] {
+        if all_on {
+            solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names())
+                .unwrap();
+        } else {
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        let tag = if all_on { "all-fixes" } else { "no-fixes" };
+
+        // Below the geometric sagitta cutoff (s < 1e-5) must still refuse as too small.
+        let (body, order, edge) = make_prism(&valley, [9.1, 8.0], 2.6);
+        let small = blend_ordered(
+            &body,
+            &order,
+            Blend::Round,
+            &[edge],
+            &[0.25],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        assert!(
+            matches!(small, Err(Error::RoundTooSmall { .. })),
+            "{tag} r=0.25: expected RoundTooSmall, got {small:?}",
+        );
+
+        // Issue #31043: every radius above the limit through 3.0 builds cleanly.
+        for r in [0.28, 0.5, 1.0, 2.0, 2.2, 2.3, 3.0] {
+            check_round(
+                &format!("{tag} 0.974deg valley"),
+                &valley,
+                [9.1, 8.0],
+                2.6,
+                r,
+                a_issue,
+                1.0,
+            );
+        }
+
+        // Control: convex ridge of the same 0.974deg turn angle removes the same volume.
+        for r in [0.5, 2.0] {
+            check_round(
+                &format!("{tag} 0.974deg ridge"),
+                &ridge,
+                [9.9, 8.0],
+                2.6,
+                r,
+                a_issue,
+                -1.0,
+            );
+        }
+
+        // General shallow valleys across the full sliver-deletion and edge-split sagitta band.
+        for deg in [0.6_f64, 1.5, 3.0] {
+            let ang = deg.to_radians();
+            let dip = 10.0 * (ang / 2.0).tan();
+            let pts = [
+                [0.0, 10.0],
+                [10.0, 10.0 - dip],
+                [20.0, 10.0],
+                [20.0, 0.0],
+                [0.0, 0.0],
+            ];
+            let reach = 1.0 / (ang / 2.0).cos() - 1.0;
+            for s in [1.05e-5, 2.0e-5, 3.0e-5, 4.0e-5, 6.0e-5] {
+                let r = s / reach;
+                check_round(
+                    &format!("{tag} {deg}deg s={s:.1e}"),
+                    &pts,
+                    [10.0, 10.0 - dip],
+                    5.0,
+                    r,
+                    ang,
+                    1.0,
+                );
+            }
+        }
+    }
+    all_fixes();
 }
 
 /// Exact volume of `box(lx, ly, lz) - sphere(corner, r)` rounded along an edge of length

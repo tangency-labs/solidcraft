@@ -6234,7 +6234,7 @@ impl FaceStitchAccess<FilletObject> for SessionObjects<'_> {
         body: FilletObject,
         tolerance: f64,
     ) -> Result<StitchAttempt> {
-        self.stitch_intermediate(k, body, tolerance, &mut DefaultStitchCallback::new())
+        self.stitch_intermediate(k, body, tolerance, true, &mut DefaultStitchCallback::new())
     }
     fn stitch_body_keeping_fillet_edges(
         &mut self,
@@ -6260,12 +6260,25 @@ impl FaceStitchAccess<FilletObject> for SessionObjects<'_> {
             k,
             body,
             tolerance,
+            true,
             &mut FilletPatchStitchCallback { patch_faces },
         )
     }
 }
 
 impl SessionObjects<'_> {
+    /// Stitch the intermediate body for surface-surface filleting (no corner
+    /// end-caps; keeps laminar sliver removal enabled so sub-tolerance fillet
+    /// faces fail as degenerate).
+    pub(super) fn stitch_surface_body(
+        &mut self,
+        k: &mut Kernel,
+        body: FilletObject,
+        tolerance: f64,
+    ) -> Result<StitchAttempt> {
+        self.stitch_intermediate(k, body, tolerance, false, &mut DefaultStitchCallback::new())
+    }
+
     /// `m_pFilletBrep->StitchFaces(...)` of the intermediate body with `callback`'s
     /// keep/delete choice for the glued pairs.
     fn stitch_intermediate<C: StitchCallback>(
@@ -6273,6 +6286,7 @@ impl SessionObjects<'_> {
         k: &mut Kernel,
         body: FilletObject,
         tolerance: f64,
+        preserve_solid_end_caps: bool,
         callback: &mut C,
     ) -> Result<StitchAttempt> {
         if body != FilletObject::IntermediateBrep {
@@ -6323,16 +6337,87 @@ impl SessionObjects<'_> {
                     &crate::topology::brep::p9::issue_curve_identity,
                 ),
             };
-            StitchAttempt::from_stitch(crate::topology::brep::p4::stitch_faces_with_callback(
-                k,
-                body,
-                tolerance,
-                None,
-                false,
-                Some(identity),
-                Some(&mut edits),
-                callback,
-            ))
+            let mut lockit = crate::topology::brep::p1::LockBrepBox::new(k, body)?;
+            let body = lockit.brep();
+            let mut stitch = crate::heal::stitch::p1::Stitch::new(callback, tolerance, true, true);
+            stitch.query_identity = Some(identity);
+            stitch.edits = Some(&mut edits);
+            stitch.fast_edge_compare = true;
+            stitch.ignore_problems = true;
+            stitch.squeeze_small_edges = true;
+            stitch.making_manifold_solid = true;
+            let res = if preserve_solid_end_caps {
+                // Every face built into the solid-fillet intermediate B-rep
+                // (fillet faces, corner patches, and concave end-caps) is
+                // intentional geometry whose edges are mapped back by
+                // `set_fillet_brep_edge_map`; a shallow concave end-cap can be
+                // thinner than `zone_tol3d(tol / 2)` without being degenerate,
+                // so never drop lamina faces here.
+                stitch.remove_laminar_slivers = false;
+                // Stitch matching endpoints and full edges before splitting
+                // lamina edges against nearby vertices. On a shallow concave
+                // end-cap, the crease corner vertex can lie within vertex+edge
+                // tolerance of the opposite fillet arc; gluing the fillet face
+                // and end-cap along that arc first makes it manifold so the
+                // second pass leaves it intact while still splitting T-junctions
+                // on remaining lamina edges.
+                stitch.split_edges_with_vertices = false;
+                match stitch.do_stitching(
+                    k,
+                    body,
+                    None,
+                    None,
+                    crate::heal::stitch::p2::MinGapRequest::default(),
+                ) {
+                    Ok(first) if first.lamina_edges == 0 => Ok(first),
+                    Ok(first) => {
+                        stitch.split_edges_with_vertices = true;
+                        stitch
+                            .do_stitching(
+                                k,
+                                body,
+                                None,
+                                None,
+                                crate::heal::stitch::p2::MinGapRequest::default(),
+                            )
+                            .map(|second| crate::heal::stitch::p2::Stitching {
+                                stitched_edges: first.stitched_edges + second.stitched_edges,
+                                lamina_edges: second.lamina_edges,
+                                max_vertex_gap: first.max_vertex_gap.max(second.max_vertex_gap),
+                                max_edge_gap: first.max_edge_gap.max(second.max_edge_gap),
+                                min_unstitched_vert_gap: second.min_unstitched_vert_gap,
+                                min_unstitched_edge_gap: second.min_unstitched_edge_gap,
+                            })
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                stitch.remove_laminar_slivers = true;
+                stitch.do_stitching(
+                    k,
+                    body,
+                    None,
+                    None,
+                    crate::heal::stitch::p2::MinGapRequest::default(),
+                )
+            };
+            match res {
+                Ok(done) => Ok(StitchAttempt {
+                    status: None,
+                    stitched: done.stitched_edges,
+                    lamina: done.lamina_edges,
+                    max_vertex_gap: done.max_vertex_gap,
+                    max_edge_gap: done.max_edge_gap,
+                }),
+                Err(error) if error.is_unported_or_cancelled() => Err(error),
+                Err(error) => Ok(StitchAttempt {
+                    status: Some(error),
+                    stitched: 0,
+                    lamina: 0,
+                    max_vertex_gap: 0.0,
+                    max_edge_gap: 0.0,
+                }),
+            }
         })?
     }
 }

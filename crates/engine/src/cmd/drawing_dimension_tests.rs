@@ -64,6 +64,35 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
     (s, id)
 }
 
+#[test]
+fn asme_metric_dimensions_omit_trailing_zeros() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 0.5, "body_name": "Box"}));
+    run(
+        &mut s,
+        "drawing.create",
+        json!({
+            "units": "mm",
+            "projection": "third",
+            "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"}
+        }),
+    );
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}));
+    let width = json!({"overall": {"body": "Box", "direction": "horizontal"}});
+    let height = json!({"overall": {"body": "Box", "direction": "vertical"}});
+    let dimension = run(&mut s, ADD, json!({"view": view["view"], "kind": width}));
+    reads(&dimension, 50.0, "50");
+    reads(&run(&mut s, ADD, json!({"view": view["view"], "kind": height})), 0.5, "0.5");
+    // A fractional override falls back to the profile's decimal presentation in millimetres.
+    let fractional = run(&mut s, ADD, json!({"view": view["view"], "kind": height, "length_format": "fractional_inch", "offset_mm": 20}));
+    assert_eq!(fractional["record"]["length_format"], json!({"fractional_inch": {"denominator": 16}}));
+    reads(&fractional, 0.5, "0.5");
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+    assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "50"), "{group}");
+}
+
 /// The index of the box's edge from `a` to `b`, as `{body, index}` names it.
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
