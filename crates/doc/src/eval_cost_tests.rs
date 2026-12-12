@@ -5507,6 +5507,34 @@ fn plate_with_hole_pattern(count1: usize, count2: usize) -> (f64, f64, Counts) {
     (disc_volume(&model), std::f64::consts::PI, work)
 }
 
+/// Whole-set exact separation must bypass the historical cap, while an
+/// overlapping set retains its original tools and order.
+#[test]
+fn rectangular_cut_tools_batch_beyond_cap_only_when_exactly_apart() {
+    use super::Traced;
+    let _guard = JoinedToolsLimitGuard::set(8);
+    for spacing in [3.0, 0.5] {
+        let tools: Vec<_> = (0..4)
+            .flat_map(|y| (0..6).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let corner = Vec3::new(f64::from(x) * spacing, f64::from(y) * spacing, 0.0);
+                Traced::unnamed(kernel::box_solid(corner, corner + Vec3::new(1.0, 1.0, 1.0)).unwrap())
+            })
+            .collect();
+        let mut result = Vec::new();
+        let work = counted(|| result = super::clear_tools_as_one(tools).unwrap());
+        if spacing > 1.0 {
+            assert_eq!(result.len(), 1);
+            assert_eq!(work.joined_apart, 1);
+            assert_eq!(work.cut_tools, 1);
+        } else {
+            assert_eq!(result.len(), 24);
+            assert_eq!(work.joined_apart, 0);
+            assert_eq!(work.cut_tools, 24);
+        }
+    }
+}
+
 /// 512 identical through holes from a feature pattern of one hole (#261): each copy was cut into
 /// an ever more complex plate, so 128 took 30 s and 512 did not finish in 150 s. At a 6 mm
 /// pitch the 2 mm diameter tools have a 4 mm gap, so all 127 or 511 pattern copies are
@@ -16921,32 +16949,4 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
     doc.features.insert(sketch_at, mirror);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[sketch]), 0);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
-}
-
-/// Whole-set exact separation must bypass the historical cap, while an
-/// overlapping set retains its original tools and order.
-#[test]
-fn rectangular_cut_tools_batch_beyond_cap_only_when_exactly_apart() {
-    use super::Traced;
-    let _guard = JoinedToolsLimitGuard::set(8);
-    for spacing in [3.0, 0.5] {
-        let tools: Vec<_> = (0..4)
-            .flat_map(|y| (0..6).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let corner = Vec3::new(f64::from(x) * spacing, f64::from(y) * spacing, 0.0);
-                Traced::unnamed(kernel::box_solid(corner, corner + Vec3::new(1.0, 1.0, 1.0)).unwrap())
-            })
-            .collect();
-        let mut result = Vec::new();
-        let work = counted(|| result = super::clear_tools_as_one(tools).unwrap());
-        if spacing > 1.0 {
-            assert_eq!(result.len(), 1);
-            assert_eq!(work.joined_apart, 1);
-            assert_eq!(work.cut_tools, 1);
-        } else {
-            assert_eq!(result.len(), 24);
-            assert_eq!(work.joined_apart, 0);
-            assert_eq!(work.cut_tools, 24);
-        }
-    }
 }
