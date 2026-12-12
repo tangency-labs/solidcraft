@@ -3795,7 +3795,8 @@ fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
     let ctx = egui::Context::default();
     let pictures = PictureTextures::default();
     let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
-    let at = OnScreen { centre: Pos2::ZERO, target: Vec2::ZERO, scale: 10.0 };
+    // On the test's screen whole, as the comparison below needs: a mark off it is clipped there.
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
     // The drag has gone 5 mm right: the sheet is shown from 5 mm further left, 50 points on screen.
     let moved = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
     let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
