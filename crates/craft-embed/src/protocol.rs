@@ -8,6 +8,22 @@ use serde::{Deserialize, Serialize};
 /// Bumped on any incompatible change. Host and guest must agree exactly in this prototype.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Feature `document`, version 1: the host's File › Save reaches the guest (`Save` / `Saved`).
+/// A guest lists the features it speaks in `Hello`; the host sends nothing of a feature the guest
+/// did not list (docs/embedding-protocol.md, Features).
+pub const DOCUMENT: (&str, u32) = ("document", 1);
+
+/// How the guest answered `Save`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveOutcome {
+    /// Its work is on disk, at `path`.
+    Saved { path: String },
+    /// Its work had no file yet and the user cancelled choosing one.
+    Cancelled,
+    /// It could not save, for `reason`.
+    Failed { reason: String },
+}
+
 /// Identifies the GPU the host renders on. The guest must open the same one: a texture can only
 /// be shared between two devices on the same physical adapter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,6 +71,10 @@ pub enum GuestToHost {
         protocol: u32,
         app: String,
         tool_sets: Vec<ToolSet>,
+        /// The features beyond the core messages the guest speaks, with their versions. Absent
+        /// from guests older than the field, which speak none.
+        #[serde(default)]
+        features: Vec<(String, u32)>,
     },
     /// The pool of shared textures the guest will draw into. Sent after `Welcome` and after every
     /// `Resize`. `generation` goes up by one each time; frames name the generation they belong to.
@@ -82,6 +102,11 @@ pub enum GuestToHost {
     /// The guest has something new to draw (an animation, input, a change) and asks for one
     /// `DrawNext`. It draws on the host's frames, not on a timer of its own.
     RequestFrame,
+    /// The answer to `Save { serial }` (feature `document`).
+    Saved {
+        serial: u32,
+        outcome: SaveOutcome,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,5 +146,10 @@ pub enum HostToGuest {
     /// since it started the guest, for animation.
     DrawNext {
         time_ms: u32,
+    },
+    /// The user saved in the host: the guest saves its own work too, and answers `Saved` with the
+    /// same `serial` (feature `document`). A guest with no file yet asks for one in its panel.
+    Save {
+        serial: u32,
     },
 }

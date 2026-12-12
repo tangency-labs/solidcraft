@@ -158,6 +158,8 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         finish_result(app, command, &Err(e));
         return false;
     }
+    // The user's own Save saves the simulation of the app running inside too (FieldCraft).
+    crate::embed_workspace::save_too(app);
     // An assembly reading its links for a part edited in place takes them up when the read is
     // done: a save before then would record a design that is about to change as saved.
     if let Some(name) = crate::edit_in_place::refreshing_assembly(app) {

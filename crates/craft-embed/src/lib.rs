@@ -19,6 +19,7 @@
 
 pub mod app;
 pub mod channel;
+pub mod document;
 pub mod eframe_guest;
 pub mod guest;
 pub mod host;

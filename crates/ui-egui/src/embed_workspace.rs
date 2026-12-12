@@ -1,7 +1,15 @@
-//! Another Craft app live inside this window, as its own process (docs/embedding-protocol.md):
-//! FieldCraft, in place of the 3D view. `app.embed.open` starts it, `app.embed.close` closes it;
-//! the engine only checks and echoes them (`cmd/embed.rs`). The app draws into textures it shares
-//! with this window's GPU device, and gets the pointer and keys over the panel it fills.
+//! The FieldCraft workspace: another Craft app live inside this window, as its own process
+//! (docs/embedding-protocol.md). Chosen in the Workspace menu like Design, Drawing and Render, it
+//! starts FieldCraft and shows it in the viewport, below the ribbon, where FieldCraft draws its own
+//! ribbon, browser and views; Design's panels close. Another workspace hides FieldCraft, still
+//! running, so coming back is instant; Close in its ribbon ends it.
+//!
+//! File › Save (and Save As) saves FieldCraft's simulation too, while FieldCraft runs inside, shown
+//! or not: SolidCraft asks it (`Save`, feature `document`) and says how it went in the status line.
+//!
+//! `app.embed.open` and `app.embed.close` do the same for scripts and agents; the engine only
+//! checks and echoes them (`cmd/embed.rs`). FieldCraft draws into textures it shares with this
+//! window's GPU device, and gets the pointer and keys over the area it fills.
 //!
 //! Desktop only: the web has no child processes.
 
@@ -9,23 +17,74 @@ use serde_json::Value;
 
 use crate::SolveApp;
 
+/// The workspace's name in the switcher and the menu: the app's own name, not translated.
+pub const LABEL: &str = "FieldCraft";
+/// Its icon in the switcher and the menu.
+pub const ICON: &str = "display";
+
 #[derive(Default)]
 pub struct State {
     #[cfg(not(target_arch = "wasm32"))]
     desktop: desktop::State,
 }
 
-/// Whether another app fills the central area.
+/// Whether the FieldCraft workspace is the one shown.
 pub fn active(app: &SolveApp) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        app.embed_workspace.desktop.hosted.is_some()
+        let state = &app.embed_workspace.desktop;
+        state.shown && state.hosted.is_some()
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = app;
         false
     }
+}
+
+/// Whether the Workspace menu offers FieldCraft: it is on this computer and the window draws
+/// with the GPU, whose device its textures are opened on.
+pub(crate) fn available(app: &SolveApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::available(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        false
+    }
+}
+
+/// Show the FieldCraft workspace, starting FieldCraft when it is not running.
+pub(crate) fn enter(app: &mut SolveApp) -> Result<(), String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        desktop::enter(app)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = app;
+        Err("FieldCraft opens inside SolidCraft only in the desktop app".to_owned())
+    }
+}
+
+/// Leave the FieldCraft workspace for another; FieldCraft keeps running out of sight.
+pub(crate) fn hide(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        app.embed_workspace.desktop.shown = false;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = app;
+}
+
+/// The user saved: the app running inside saves its own work too.
+pub(crate) fn save_too(app: &mut SolveApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    desktop::save_too(app);
+    #[cfg(target_arch = "wasm32")]
+    let _ = app;
 }
 
 /// The window's GPU device, which the other app's textures are opened on.
@@ -52,22 +111,29 @@ pub(crate) fn command(app: &mut SolveApp, command: &str, v: Value) -> Result<Val
     }
 }
 
-/// Fill `ui` with the other app. Call every frame while [`active`].
+/// Every frame, shown or not: keep the window's context (the other app's messages wake it from
+/// their own thread), and take in what a hidden app sent (it may have stopped).
+pub(crate) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    desktop::frame(app, ctx);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ctx);
+}
+
+/// The workspace's ribbon, beside the switcher: Close.
+pub(crate) fn ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
+    #[cfg(not(target_arch = "wasm32"))]
+    desktop::ribbon(app, ui, rect);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (app, ui, rect);
+}
+
+/// Fill the viewport with the other app, below the ribbon. Call every frame while [`active`].
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     desktop::show(app, ui);
     #[cfg(target_arch = "wasm32")]
     let _ = (app, ui);
-}
-
-/// Keep the window's context, so the other app's messages can wake it from their own thread.
-pub(crate) fn set_context(app: &mut SolveApp, ctx: &egui::Context) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if app.embed_workspace.desktop.ctx.is_none() {
-        app.embed_workspace.desktop.ctx = Some(ctx.clone());
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = (app, ctx);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,6 +142,7 @@ mod desktop {
     use std::process::Command;
 
     use craft_embed::host::{Host, HostConfig, HostEvent};
+    use craft_embed::protocol::SaveOutcome;
     use craft_embed::locate::Known;
     use craft_embed::ui::GuestPanel;
     use serde_json::{Value, json};
@@ -88,6 +155,8 @@ mod desktop {
         pub(super) render_state: Option<egui_wgpu::RenderState>,
         pub(super) ctx: Option<egui::Context>,
         pub(super) hosted: Option<Hosted>,
+        /// Whether the workspace is the one shown (the app runs on, hidden, when it is not).
+        pub(super) shown: bool,
     }
 
     pub(super) struct Hosted {
@@ -104,6 +173,19 @@ mod desktop {
         match which {
             EmbedApp::Fieldcraft => craft_embed::locate::FIELDCRAFT,
         }
+    }
+
+    pub(super) fn available(app: &SolveApp) -> bool {
+        let state = &app.embed_workspace.desktop;
+        state.hosted.is_some() || (state.render_state.is_some() && craft_embed::locate::locate(&known(EmbedApp::Fieldcraft)).is_some())
+    }
+
+    pub(super) fn enter(app: &mut SolveApp) -> Result<(), String> {
+        if app.embed_workspace.desktop.hosted.is_some() {
+            app.embed_workspace.desktop.shown = true;
+            return Ok(());
+        }
+        app.run("app.embed.open", json!({})).map(|_| ())
     }
 
     pub(super) fn command(app: &mut SolveApp, command: &str, mut v: Value) -> Result<Value, String> {
@@ -126,7 +208,7 @@ mod desktop {
         }
     }
 
-    /// Start `known` inside this window, replacing an app already open there.
+    /// Start the app inside this window and show its workspace, replacing an app already open.
     fn open(app: &mut SolveApp, which: EmbedApp, tool_sets: Vec<String>) -> Result<PathBuf, String> {
         let known = known(which);
         let state = &mut app.embed_workspace.desktop;
@@ -148,14 +230,17 @@ mod desktop {
         let host = Host::spawn(Command::new(&program), &render_state.device, &render_state.queue, &render_state.adapter, config, wake)
             .map_err(|e| format!("app.embed.open: could not start {} ({}): {e}", known.label, program.display()))?;
         log::info!("embed: started {} from {}", known.label, program.display());
-        app.embed_workspace.desktop.hosted = Some(Hosted { which, known, tool_sets, host, panel: GuestPanel::default(), stopped: None });
+        let state = &mut app.embed_workspace.desktop;
+        state.hosted = Some(Hosted { which, known, tool_sets, host, panel: GuestPanel::default(), stopped: None });
+        state.shown = true;
         Ok(program)
     }
 
-    /// Close the app open inside this window, if any. Dropping the host asks it to close (it keeps
-    /// its unsaved changes for recovery) and makes sure it has.
+    /// Close the app open inside this window, if any, and show Design again. Dropping the host asks
+    /// the app to close (it keeps its unsaved changes for recovery) and makes sure it has.
     fn close(app: &mut SolveApp) {
         let state = &mut app.embed_workspace.desktop;
+        state.shown = false;
         if let Some(mut hosted) = state.hosted.take() {
             if let Some(render_state) = &state.render_state {
                 hosted.panel.reset(render_state);
@@ -164,9 +249,43 @@ mod desktop {
         }
     }
 
-    pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+    pub(super) fn frame(app: &mut SolveApp, ctx: &egui::Context) {
         let state = &mut app.embed_workspace.desktop;
-        let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
+        if state.ctx.is_none() {
+            state.ctx = Some(ctx.clone());
+        }
+        if !state.shown
+            && let Some(hosted) = &mut state.hosted
+        {
+            let said = take_events(hosted);
+            tell(app, said);
+        }
+    }
+
+    pub(super) fn save_too(app: &mut SolveApp) {
+        let Some(hosted) = &mut app.embed_workspace.desktop.hosted else { return };
+        let label = hosted.known.label;
+        if let Err(e) = hosted.host.save() {
+            log::warn!("embed: {label} was not asked to save: {e}");
+            let reason = e.to_string();
+            let text = tr!(app, "ui.embed_save_failed", app = label, reason = &reason).to_string();
+            app.set_localized_status(text, true);
+        }
+    }
+
+    /// What the app's answers say, for the status line: the text and whether it is an error.
+    type Said = Vec<(String, bool)>;
+
+    /// Put what the app said in the status line.
+    fn tell(app: &mut SolveApp, said: Said) {
+        for (text, error) in said {
+            app.set_localized_status(text, error);
+        }
+    }
+
+    fn take_events(hosted: &mut Hosted) -> Said {
+        let label = hosted.known.label;
+        let mut said = Vec::new();
         for event in hosted.host.poll() {
             match event {
                 HostEvent::Connected { app, .. } => log::info!("embed: {app} is running inside SolidCraft"),
@@ -175,11 +294,48 @@ mod desktop {
                     hosted.stopped = Some(reason);
                 }
                 HostEvent::Warning(message) => log::warn!("embed: {message}"),
+                HostEvent::Saved { outcome, .. } => {
+                    log::info!("embed: {label} answered a save: {outcome:?}");
+                    said.push(match outcome {
+                        SaveOutcome::Saved { path } => (tr!("ui.embed_saved", app = label, path = &path).to_string(), false),
+                        SaveOutcome::Cancelled => (tr!("ui.embed_save_cancelled", app = label).to_string(), true),
+                        SaveOutcome::Failed { reason } => (tr!("ui.embed_save_failed", app = label, reason = &reason).to_string(), true),
+                    });
+                }
                 HostEvent::Frame | HostEvent::ToolSetsChanged(_) => {}
             }
         }
+        said
+    }
+
+    pub(super) fn ribbon(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) {
+        let Some(hosted) = &app.embed_workspace.desktop.hosted else { return };
+        let label = hosted.known.label;
+        let t = solidcraft_theme::Tokens::get();
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("embed-workspace-ribbon").max_rect(rect.shrink2(egui::vec2(t.space_8, 0.0))));
+        let mut close_it = false;
+        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close_it = crate::ui_kit::button(ui, tr!("ui.embed_close", app = label), crate::ui_kit::Button::Small).clicked();
+        });
+        if close_it {
+            run_chosen(app, Some(("app.embed.close", json!({}))));
+        }
+    }
+
+    pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
+        // The ribbon floats over the top of the central area: the app starts below its cards.
+        let area = ui.max_rect();
+        let top = app.shell.cards.iter().map(egui::Rect::bottom).fold(area.top(), f32::max);
+        let rect = egui::Rect::from_min_max(egui::pos2(area.left(), top.min(area.bottom())), area.max);
+        app.viewport.rect = Some(rect);
+        let state = &mut app.embed_workspace.desktop;
+        let (Some(hosted), Some(render_state)) = (&mut state.hosted, &state.render_state) else { return };
+        let said = take_events(hosted);
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("embed-workspace").max_rect(rect));
+        let ui = &mut child;
         let Some(reason) = hosted.stopped.clone() else {
             hosted.panel.show(ui, &mut hosted.host, render_state);
+            tell(app, said);
             return;
         };
         let label = hosted.known.label;
@@ -198,7 +354,12 @@ mod desktop {
                 }
             });
         });
-        // Through the command, so a click and an agent take one path.
+        tell(app, said);
+        run_chosen(app, chosen);
+    }
+
+    /// Run what a button chose, through the command, so a click and an agent take one path.
+    fn run_chosen(app: &mut SolveApp, chosen: Option<(&str, Value)>) {
         if let Some((command, params)) = chosen
             && let Err(error) = app.run(command, params)
         {
