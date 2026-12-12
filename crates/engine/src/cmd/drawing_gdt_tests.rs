@@ -220,6 +220,27 @@ fn the_sheet_draws_each_frame_and_datum_with_its_leader() {
     }
 }
 
+/// A frame on the sheet writes its tolerance in the drawing's units, as the dimensions beside it
+/// do: 0.127 mm on a drawing in inches draws as 0.005, the same strokes as a 0.005 mm frame on a
+/// drawing in millimetres, not as 0.127.
+#[test]
+fn the_sheet_writes_a_frames_tolerance_in_the_drawings_units() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let drawn = |tolerance_mm: f64, units: &str| -> Vec<Item> {
+        let (mut s, view, top, _) = fixture();
+        run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]}));
+        let frame = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": tolerance_mm, "datums": [{"letters": "A"}]});
+        run(&mut s, FRAME_ADD, frame);
+        run(&mut s, "drawing.set", json!({"units": units}));
+        let d = s.drawing("test").unwrap().clone();
+        let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+        let group = built.scene.groups.iter().find(|g| g.kind == ObjectKind::FeatureFrame).expect("the frame is drawn");
+        group.items.clone()
+    };
+    assert_eq!(drawn(0.127, "in"), drawn(0.005, "mm"), "0.127 mm reads 0.005 in inches");
+    assert_ne!(drawn(0.127, "in"), drawn(0.127, "mm"), "not 0.127");
+}
+
 /// The fixture's box and hole, with no drawing: model annotations (RFC 0025) need none.
 fn model_fixture() -> Session {
     let mut s = Session::default();
@@ -1123,5 +1144,36 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     assert!(s.folder_hidden("c0/annotations/welds"));
     for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
+    }
+}
+
+/// A view's feature control frames and datum features turn with it, as its notes and balloons do:
+/// their places, and a face's leader end, are paper offsets from its centre, so a turn of 90 degrees
+/// takes one at (10, 40) to (-40, 10), and turning back takes it home. Left unturned, a frame stood
+/// where it was on the sheet while the edge it points at turned away.
+#[test]
+fn a_turned_views_frames_and_datums_turn_with_it() {
+    let (mut s, view, top, _) = fixture();
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
+    let datum = id(run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]})), "datum");
+    let on_edge = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = id(run(&mut s, FRAME_ADD, on_edge), "frame");
+    let on_face = json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [20, -40], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    let face = id(run(&mut s, FRAME_ADD, on_face), "frame");
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        let end = match &d.feature_frame(face).unwrap().controls {
+            solidcraft_doc::drawing::gdt::Controls::Face { end, .. } => *end,
+            other => panic!("not a face: {other:?}"),
+        };
+        [d.datum_feature(datum).unwrap().at, d.feature_frame(frame).unwrap().at, d.feature_frame(face).unwrap().at, end]
+    };
+    for (rotation, want) in [
+        (90, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (450, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (0, [[0.0, 30.0], [10.0, 40.0], [20.0, -40.0], [6.0, 0.0]]),
+    ] {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
+        assert_eq!(places(&s), want, "{rotation}");
     }
 }

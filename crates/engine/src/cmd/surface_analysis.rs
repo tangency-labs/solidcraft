@@ -375,8 +375,10 @@ fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
         Some(r) if r.is_finite() && r > 1e-6 && r < 1e9 => r,
         Some(_) => return Err(bad(cmd, "`radius` must be positive")),
         None => {
+            // The box each body keeps: a pattern copy's mesh, its source's every triangle moved,
+            // would be made and kept with the copy just to read its box.
             let st = s.model.state();
-            let size = st.bodies.iter().map(|b| b.mesh().bounds().diagonal()).fold(0.0_f64, f64::max);
+            let size = st.bodies.iter().map(|b| b.mesh_bounds().diagonal()).fold(0.0_f64, f64::max);
             if size > 0.0 { size / 10.0 } else { 10.0 }
         }
     };
@@ -1426,15 +1428,15 @@ mod tests {
 
     #[test]
     fn command_state_tracks_persistent_effects_and_transient_analyses() {
-        use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, StateOverlay, command_state, ribbon_pressed};
+        use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, SURFACE_TYPES, StateOverlay, command_state, ribbon_pressed};
         let mut s = Session::default();
         boxed(&mut s, 10.0);
         let overlay = StateOverlay::default();
-        for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS]) {
+        for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS, &SURFACE_TYPES]) {
             let (on, off) = match id {
                 "inspect.section" => (json!({"plane": "XY"}), json!({"clear": true})),
                 "inspect.continuity" => (json!({"edges": [[5, 0, 0]]}), json!({"clear": true})),
-                COMPONENT_COLORS => (json!({"enabled": true}), json!({"enabled": false})),
+                COMPONENT_COLORS | SURFACE_TYPES => (json!({"enabled": true}), json!({"enabled": false})),
                 _ => (json!({}), json!({"clear": true})),
             };
             for (params, active) in [(on, true), (off, false)] {

@@ -1,0 +1,1 @@
+offset: a corner where a plane, a torus and a quadric meet is bounded, and an edge whose extended curve closes into a loop is trimmed to the arc across the loop's seam, so the flat face of a half torus with a notch across its rim moves instead of being refused (#29694)

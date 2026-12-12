@@ -1,0 +1,42 @@
+{
+  "en": {
+    "file_load.print_faces_left_out": "Opened without the print faces of {bodies}: Keep print faces (Preferences > General) is off.",
+    "ui.print_face_set_not_saved": "{body}: print face set for this session. Saves leave it out while Keep print faces (Preferences > General) is off.",
+    "ui.print_faces_not_saved": "Saved without the print faces of {bodies}: Keep print faces (Preferences > General) is off."
+  },
+  "ar": {
+    "file_load.print_faces_left_out": "فُتح التصميم دون أوجه الطباعة لـ {bodies}: خيار الاحتفاظ بأوجه الطباعة (التفضيلات > عام) معطّل.",
+    "ui.print_face_set_not_saved": "{body}: تم تعيين وجه الطباعة لهذه الجلسة. لا يُحفظ مع التصميم ما دام خيار الاحتفاظ بأوجه الطباعة (التفضيلات > عام) معطّلًا.",
+    "ui.print_faces_not_saved": "حُفظ التصميم دون أوجه الطباعة لـ {bodies}: خيار الاحتفاظ بأوجه الطباعة (التفضيلات > عام) معطّل."
+  },
+  "de": {
+    "file_load.print_faces_left_out": "Ohne die Auflageflächen von {bodies} geöffnet: Auflageflächen behalten (Einstellungen > Allgemein) ist aus.",
+    "ui.print_face_set_not_saved": "{body}: Auflagefläche für diese Sitzung gesetzt. Beim Speichern wird sie weggelassen, solange Auflageflächen behalten (Einstellungen > Allgemein) aus ist.",
+    "ui.print_faces_not_saved": "Ohne die Auflageflächen von {bodies} gespeichert: Auflageflächen behalten (Einstellungen > Allgemein) ist aus."
+  },
+  "he": {
+    "file_load.print_faces_left_out": "נפתח בלי פאות ההדפסה של {bodies}: שמירת פאות הדפסה (העדפות > כללי) כבויה.",
+    "ui.print_face_set_not_saved": "{body}: פאת ההדפסה הוגדרה להפעלה זו. שמירה משמיטה אותה כל עוד שמירת פאות הדפסה (העדפות > כללי) כבויה.",
+    "ui.print_faces_not_saved": "נשמר בלי פאות ההדפסה של {bodies}: שמירת פאות הדפסה (העדפות > כללי) כבויה."
+  },
+  "ja": {
+    "file_load.print_faces_left_out": "{bodies} の造形面を除いて開きました。造形面を保持（環境設定 > 一般）がオフです。",
+    "ui.print_face_set_not_saved": "{body}: このセッション用に造形面を設定しました。造形面を保持（環境設定 > 一般）がオフの間、保存には含まれません。",
+    "ui.print_faces_not_saved": "{bodies} の造形面を除いて保存しました。造形面を保持（環境設定 > 一般）がオフです。"
+  },
+  "ko": {
+    "file_load.print_faces_left_out": "{bodies}의 출력 바닥면 없이 열었습니다. 출력 바닥면 유지(환경 설정 > 일반)가 꺼져 있습니다.",
+    "ui.print_face_set_not_saved": "{body}: 이 세션에 대해 출력 바닥면을 설정했습니다. 출력 바닥면 유지(환경 설정 > 일반)가 꺼져 있는 동안 저장에는 포함되지 않습니다.",
+    "ui.print_faces_not_saved": "{bodies}의 출력 바닥면 없이 저장했습니다. 출력 바닥면 유지(환경 설정 > 일반)가 꺼져 있습니다."
+  },
+  "vi": {
+    "file_load.print_faces_left_out": "Đã mở mà không có mặt in của {bodies}: Giữ mặt in (Tùy chọn cài đặt > Cài đặt chung) đang tắt.",
+    "ui.print_face_set_not_saved": "{body}: đã đặt mặt in cho phiên này. Khi lưu, mặt in bị bỏ qua chừng nào Giữ mặt in (Tùy chọn cài đặt > Cài đặt chung) còn tắt.",
+    "ui.print_faces_not_saved": "Đã lưu mà không có mặt in của {bodies}: Giữ mặt in (Tùy chọn cài đặt > Cài đặt chung) đang tắt."
+  },
+  "zh": {
+    "file_load.print_faces_left_out": "已打开，但未包含 {bodies} 的打印底面：保留打印底面（首选项 > 常规）已关闭。",
+    "ui.print_face_set_not_saved": "{body}：已为本次会话设置打印底面。保留打印底面（首选项 > 常规）关闭时，保存不会包含它。",
+    "ui.print_faces_not_saved": "已保存，但未包含 {bodies} 的打印底面：保留打印底面（首选项 > 常规）已关闭。"
+  }
+}

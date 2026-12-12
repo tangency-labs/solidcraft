@@ -246,19 +246,7 @@ pub fn offset_tool(b: &Body, faces: Option<&[Vec3]>, distance: f64, round: Optio
         }
         Some(at) => {
             let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-            let mut chosen: Vec<usize> = Vec::new();
-            for p in at {
-                match healed.nearest_face(*p) {
-                    Some((d, f)) if d <= healed.size() * 1e-3 + 1e-6 => {
-                        if !chosen.contains(&f) {
-                            chosen.push(f);
-                        }
-                    }
-                    _ => return Err(KernelError::Invalid(format!("no face of the tool at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z))),
-                }
-            }
-            let chosen = crate::offset::with_same_surface(&healed, &chosen);
-            let step = crate::offset_backend::offset_faces(&healed, &chosen, distance)?;
+            let (step, chosen) = crate::offset_backend::offset_faces(&healed, at, distance)?;
             if round.is_none() {
                 return Ok(crate::record::after(step, &healed, &crate::record::counts(&[b])));
             }
@@ -305,19 +293,6 @@ pub fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return Err(KernelError::Invalid("offset distance".into()));
     }
     let healed = crate::boolean_record::healed(b)?.with_split_lines(b.splits.clone());
-    let mut chosen: Vec<usize> = Vec::new();
-    let reach = crate::offset_backend::exact_pick_reach(&healed);
-    for p in at {
-        match healed.face_within(*p, reach)? {
-            Some(f) => {
-                if !chosen.contains(&f) {
-                    chosen.push(f);
-                }
-            }
-            _ => return Err(KernelError::Invalid(format!("no face at {p}"))),
-        }
-    }
-    let chosen = crate::offset::with_same_surface(&healed, &chosen);
-    let moved = crate::offset_backend::offset_faces(&healed, &chosen, distance)?;
+    let (moved, _) = crate::offset_backend::offset_faces(&healed, at, distance)?;
     Ok(crate::record::after(moved, &healed, &crate::record::counts(&[b])))
 }

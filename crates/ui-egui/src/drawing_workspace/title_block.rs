@@ -311,7 +311,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     if matches!(action, ui_kit::Action::Ok | ui_kit::Action::Apply) {
-        match crate::params_dialog::run_as_one(app, &draft.steps(&drawing)) {
+        match app.run_as_one(&draft.steps(&drawing)) {
             Ok(()) if action == ui_kit::Action::Ok => return,
             // Apply keeps the window, its fields read again from the drawing as it now is.
             Ok(()) => draft = Draft::read(app, draft.sheet).unwrap_or(draft),

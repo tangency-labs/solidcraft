@@ -1,0 +1,1 @@
+offset: a line swept obliquely inside an offset makes a planar wall, not a surface of extrusion (#31191)

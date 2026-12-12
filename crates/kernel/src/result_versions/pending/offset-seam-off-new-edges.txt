@@ -1,0 +1,1 @@
+offset: Move and Offset Face, whose put-back runs the fillet session's booleans, move a periodic face's seam off a new edge that runs along it, so a put-back the seam test refused now builds (#4280)

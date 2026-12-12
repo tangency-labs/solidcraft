@@ -307,7 +307,9 @@ Tool calls read, write and delete files only inside the server's folders:
   your own folders).
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
-after a startup error. A nonempty scratch folder is kept, so saved files are not deleted.
+after a startup error. On Windows the folder also goes when the server is stopped any other way
+(a client that ends it, a closed terminal), if it is empty then. A nonempty scratch folder is
+kept, so saved files are not deleted.
 
 The working folder the server was started in does not count by itself, so `~/.ssh`, `~/.aws`,
 `~/.bashrc` and other dotfiles are never in reach by default. stderr lists the folders at
@@ -436,6 +438,20 @@ answering `step_mode: true` in its `mcp.options` reply. Off by default.
 ```sh
 solidcraft-cli mcp --step-mode
 ```
+
+`--step-log FILE` (or `SOLIDCRAFT_MCP_STEP_LOG=FILE`) appends one JSON line to `FILE` for every
+step that gets a `delta`, and for a step refused while a delta was asked for: what the step was
+and what it did, ready to train or evaluate a model on. Nothing leaves the machine.
+
+```json
+{"tool": "batch", "index": 3, "command": "solid.hole", "params": {"diameter": 5}, "delta": {"valid": true}}
+```
+
+Each line has `tool` (`execute` or `batch`; `call_command` logs as `execute`), `index` (the step's
+place in a batch), `command`, `params`, then `delta` or, for a refused step, `error`. An `execute`
+with `expect` adds `expect` and its `expectation` (`ok`, `measured`, `expected`, `mismatch`). A
+refused step followed by one that goes through is a failure and its fix. A line that cannot be
+written is dropped; the log never fails a step.
 
 ### Structured results
 
@@ -638,8 +654,9 @@ An entry you changed (extra arguments, another program) is left as you have it. 
 
 SolidCraft also does this by itself: when the app starts it adds the `solidcraft` entry to each
 installed client (and refreshes its path after an update), and says once which clients it
-connected. It never touches an entry you changed. **Settings > Assistant > Make SolidCraft
-available to AI apps on this computer** turns it off, which removes the entries it added. Runs
+connected. It leaves alone an entry whose program or arguments you changed. Unticking
+**Preferences > Assistant > Add SolidCraft to AI apps** turns it off, which removes the entries
+that run `solidcraft-cli mcp`. Runs
 with `--control` or `SOLIDCRAFT_CONTROL_PORT` (automation) leave your clients alone.
 
 To configure a client by hand instead, these are the entries. OpenCode (`opencode.json`):
@@ -787,7 +804,16 @@ body has its `name` and only the figures that moved, each with its new value and
 `error` instead. `problems` lists a body that no longer encloses a volume, a body that can no longer
 be measured and a feature that fails now and did not before (a parameter change can break a later
 feature); `valid` is true when there are none. `warnings` holds the command's own `warning`, `note`
-and `notice`, and the measure's notes on the bodies it touched. Figures are equal within the
+and `notice`, and the measure's notes on the bodies it touched. When the command adds a solid body
+or moves or resizes one in a design of two or more solids, `hint` names the check of those bodies
+against the rest, for example `Box2 was added or moved; pictures cannot show whether parts overlap:
+check fit with inspect.interference {"against":"*","bodies":["Box2"]}` (more than eight bodies: the
+whole design, `inspect.interference {}`). The hint is read off the figures; nothing is intersected
+until the call is made. Each overlap that call finds has an `intent`: `unintended` (a mistake: move,
+resize or combine the bodies) or `intended: ` and why (`combined by <feature>` when a Combine takes
+both bodies, `thread engagement (M6)`, or `declared (<reason>)` after
+`exclude_pairs: [[a, b, "reason"]]`, which declares the overlap intended for the rest of the
+session). Figures are equal within the
 tolerance of `batch`'s `report` (relative 1e-9, absolute 1e-9) and given to six decimals. A command
 that keeps no undo step (a read, a view change) gets no `delta`, and a failed command gets none (it
 leaves the design as it was). A body keeps its measure once worked out, so on a design measured at
@@ -807,7 +833,7 @@ rollback still goes as one request and gets no per-step delta, which `delta_note
 | `body_topology` | `body`, `faces?` (`all`, `cylinders`; default `all`), `face_normal?`: [x,y,z], `edges?`: {min_length?, max_length?} | Edges (index, midpoint, length, ends) and faces (index, name, area, centroid, normal, `point`, and for a cylindrical face its `cylinder`: `origin`, `axis`, `radius`; `surface_type`: `plane`, `cylinder`, `cone`, `sphere`, `torus`, `spline` or `other`, as the kernel recognises the face; for a cone, sphere or torus face its `cone`: `apex`, `axis`, `half_angle_deg`, its `sphere`: `center`, `radius`, or its `torus`: `center`, `axis`, `major`, `minor`). An edge midpoint is the `[x,y,z]` that picks that edge for fillet and chamfer. A face's `point` lies on it and picks it (its centroid may not: that of a face with a hole is in the hole); a face's `name` picks it for the commands that take faces (`face.delete`, `solid.shell`, `solid.draft`, `solid.offset_face`, `solid.split_face`, `solid.replace_face`, and `face` of `sheet.convert`). `faces: "cylinders"` replies `cylinders` instead of `edges` and `faces`: one entry per cylinder, `{radius, origin, axis, extent, names}`, the halves the kernel splits a cylinder into merged (same radius, same axis line; `origin` and `axis` as the first half's `cylinder` gives them), `extent` the `[min, max]` distance along `axis` from `origin` that the body's points on the cylinder span (the faces' `point`s and the ends of the edges lying on it; left out when none were found), and `names` the merged faces' names, any of which picks the face. Enough to check where every hole and boss is, in a few lines instead of the whole topology. `face_normal` returns only planar faces with the given outward direction (instead of `faces`). The edge filter returns only edges in the inclusive length range (mm). Use both filters together, or either alone to omit the other kind of geometry. |
 | `set_parameter` | `name`, `value` or `expression` (number or expression), `unit?`, `comment?` | Create or change a user parameter and recompute. `expression` is another name for `value` (the one `parameters.change` uses): give one of them, or both only when they agree; neither, or two that differ, is an error. Reports `recomputed` (features rebuilt), `restored` (features whose earlier result for the same inputs was reused, e.g. a value set back) and features that now fail. An expression `new_name = expression` renames the parameter as it sets it; in any other tool's expression parameter it adds the user parameter `new_name` and the input uses it (`defined`, `definitions` in the reply). |
 | `check_parameters` | `set: {name: value}` (a number or an expression each, as `set_parameter`'s `value`), `report?` (`measure`, `cylinders`, `errors`; default all three), `bodies?` (a list of body names: only those are measured and their cylinders listed; default all), `summary?` (`measure` as the `measure` tool's `summary: true`; default false) | Try parameter values without keeping them: one `edit.checkpoint`, every value set in one `parameters.change {changes}` (one rebuild; an app without `changes` gets one change per name), the reports read, then `edit.restore_checkpoint`, so the design, its parameters and its undo history are exactly as before. The reply has `values` (each parameter's value with the tried expressions in), `recomputed`, `measure` (volume, bbox, bodies and faces per body, as the `measure` tool reports them), `errors` and `warnings` (the features that fail or warn: `{feature, name, error}`) with `parameter_errors` (the parameters that don't evaluate), `cylinders` (every cylindrical face of every body as `{body, radius, origin, axis, faces, name, area}`; the halves a kernel splits one cylinder into are one entry, `origin` is the axis point closest to the world origin and `axis` points so that its first non-zero component is positive) and `restored: true`. On a large design, `bodies` with the bodies a change touches and `summary: true` keep the reply small. A name the design has no parameter of, a value that is not a number or a string, an expression that does not evaluate, an unknown report item or a `bodies` that is not a list of names is an error, and nothing changes; a body name the design does not have after the change is an error after the design is put back. If the checkpoint cannot be restored the call is an error with `restored: false`, `restore_error` and a note that the tried values are still in the design: set them back before saving. Replaces the loop `set_parameter`, `measure`, `body_topology`, `set_parameter` back, which cost every agent session three to five calls and up to 16 s of rebuilds. Not a `batch` step. |
-| `screenshot` | `view?` (iso, top, front, back, bottom, left, right, home, fit, or a named view saved with `view.save`), `camera?` (`{target, yaw, pitch, distance, fov?}`, as `view.apply`), `path?`, `width?`, `height?`, `source?` (window, model), `grid?`, `axes?` | A PNG image content block. Headless: a render with the viewport's pipelines on a headless GPU device (see `solidcraft-cli gpu`; with no adapter, the CPU rasterizer, without analysis colours), fitted to the model, or from the named view or camera; the reply's `renderer` says which (`gpu`, `gpu-software`, `cpu`, with a `warning` for `cpu`). Bridged: the app window (default) or a model render with the app's camera; a named view or camera moves the app's viewport there first (`execute` `view.apply` does the same without a screenshot). `grid: false` and `axes: false` leave the ground grid (it lies on Z 0 and cuts through a part that straddles it) and the origin's axes out of a model render; axes hidden with `browser.visibility` stay out whatever `axes` says. Bridged, a screenshot that gives `grid` or `axes` is a model render, which follows the app's Grid and Origin switches for what it does not give; `source: "window"` with either is an error. A window that is minimised or on another macOS Space presents no frame: with no `source` the reply is a model render and says so (`fallback`); `source: "window"` is an error saying why, at once. Agents that don't need the app's chrome can ask for `source: "model"`. |
+| `screenshot` | `view?` (iso, top, front, back, bottom, left, right, home, fit, or a named view saved with `view.save`), `camera?` (`{target, yaw, pitch, distance, fov?}`, as `view.apply`), `path?`, `width?`, `height?`, `source?` (window, model), `grid?`, `axes?`, `labels?` | A PNG image content block. Headless: a render with the viewport's pipelines on a headless GPU device (see `solidcraft-cli gpu`; with no adapter, the CPU rasterizer, without analysis colours), fitted to the model, or from the named view or camera; the reply's `renderer` says which (`gpu`, `gpu-software`, `cpu`, with a `warning` for `cpu`). Bridged: the app window (default) or a model render with the app's camera; a named view or camera moves the app's viewport there first (`execute` `view.apply` does the same without a screenshot). `grid: false` and `axes: false` leave the ground grid (it lies on Z 0 and cuts through a part that straddles it) and the origin's axes out of a model render; axes hidden with `browser.visibility` stay out whatever `axes` says. Bridged, a screenshot that gives `grid` or `axes` is a model render, which follows the app's Grid and Origin switches for what it does not give; `source: "window"` with either is an error. A window that is minimised or on another macOS Space presents no frame: with no `source` the reply is a model render and says so (`fallback`); `source: "window"` is an error saying why, at once. Agents that don't need the app's chrome can ask for `source: "model"`. Use `labels: "bodies"` to identify the parts in a model render. This also selects the model source when connected. Giving `source: "window"` with labels is an error. |
 | `compare_picture` | `reference`, `view?`, `camera?`, `bodies?`, `crop_px?`, `crop_fraction?`, `part_fills_crop?`, `fit?` (width, height, both; default width), `rows?` | Compare the model's outline with the part in a reference picture (a PNG or JPEG inside the server's folders, read through the same path rules as `screenshot`). A JPEG's EXIF orientation is applied, so a phone photo is measured as every viewer shows it (#19138). The compare is outline only: holes are not compared — both the picture's and the model's holes are filled. The model's outline is `inspect.silhouette` seen from `view` (default front) or `camera`; the picture's part is found by growing the background in from the border through small colour steps, filling holes and keeping the largest piece, so a backdrop's shading stays background and labels on a board drop out; a part touching the border, a white part on a light grey backdrop, and a part on a transparent background all separate. `crop_px` (`[x, y, w, h]` in pixels) or `crop_fraction` (the same as fractions 0..1) takes one view off a board; with `part_fills_crop: true` the crop box is the part itself and no background search runs, for a crop that tightly frames the part; `fit` names the dimension the one uniform scale comes from, never stretched per axis (`both` scales by width and reports `aspect_mismatch`). Returns an image content block (the overlay PNG: model red, picture blue) and text: `overlap` (0..1) and the model's top, bottom, left and right edges against the picture's in mm at nine stations, positive where the model reaches past the picture, null where a station misses one of the two. As a `batch` step it runs `inspect.compare_picture` without the overlay. |
 | `export` | `path`, `format?` (step, stp, iges, igs, 3mf, 3mf-tagged, stl, stla, obj, glb, usd, usda, usdc, usdz, 3dm, urdf, mjcf, sdf), `bodies?`, `quality?` (standard, fine, finest; default standard), `chord?` (mm, 0.001–1000; instead of quality), `writer?` (STEP and IGES: solidcraft, the default, or cadmpeg), `lay_on_print_faces?` (STL, ASCII STL and 3MF, default false), `mesh_prefix?`, `place_meshes?`, `effort?`, `velocity?`, `hierarchy?`, `mimic?`, `physics?` (OpenUSD, default false), `render_setup?` (OpenUSD, default none), `images?` (URDF and OpenUSD, default false), `purpose?` (OpenUSD: interchange, the default, or distribution), `exact_brep?` (OpenUSD, default from `purpose`) | STEP, IGES, 3MF or mesh export; GLB writes binary glTF in metres with Y up, with each body's colours, metallic, roughness and opacity (alpha blended when not opaque) and the Glass a render setup gives it (glTF transmission, IOR and volume), and each occurrence a named node holding its part's bodies (`hierarchy: false`: every body flat in world coordinates, as 0.40 did); URDF writes the whole assembly with its meshes next to it, or where `mesh_prefix` points with `place_meshes` (`docs/urdf.md`), and MJCF (`format: mjcf`) the same assembly as a MuJoCo model (`docs/mjcf.md`); OpenUSD writes each body's exact shape beside its mesh, the assembly as prims; Rhino (`3dm`, Rhino 8) writes each body where the design shows it, as its exact shape when every face is planar and every edge straight, else as its mesh, with warnings for what the file leaves out. OpenUSD's `physics: true` also writes the joints, grounded parts and each component's mass as physics, for a simulator. `render_setup` names the saved render setup whose image textures a `.usdz` package holds. `images: true` also writes the pictures shown on the model (OpenUSD: in a `.usdz` package only). OpenUSD's `purpose: distribution` writes meshes only, with the pictures shown on the model (`images` then defaults to true and `exact_brep` to false); a given `images` or `exact_brep` overrides the purpose. `writer: cadmpeg` writes STEP and IGES through cadmpeg instead of SolidCraft's own writers. `lay_on_print_faces: true` writes each body that has a print face (`body.print_face`) laid on it, as a slicer export lays it, and the reply's `print_faces` names the bodies laid; other formats refuse it. |
 | `undo`, `redo` | — | Undo / redo one change. |
@@ -818,7 +844,7 @@ rollback still goes as one request and gets no per-step delta, which `delta_note
 | `new_design` | `name?`, `new_tab?` | Start an empty design. With `new_tab: true` in the desktop app it opens in a tab of its own and becomes the active design, and the design that was open stays open; the reply names it (`document_id`). This client's later calls that name no `document` act on that design, even when another client or the person shows another tab, until the client turns to another tab ([several clients](#desktop-app-management)); without `new_tab`, every later call acts on the active design. `execute` `document.list` lists the open designs and which is active, and `execute` `document.activate {document_id}` shows one ([design tabs](control-protocol.md#design-tabs-and-the-active-design)). When `document.list` says `start_page: true`, the File / Start page covers the design: `document.activate` with the active design's id brings it into view before you tell the user it is on screen. |
 | `cancel` | — | Bridged: cancel this server's request that was still running in the app when its call returned (`control.cancel`, see [Cancelling a request](#cancelling-a-request)). Headless: an error, as nothing is ever left running. Not a `batch` step. |
 | `open` | `path`, `new_tab?`, `up?`, `names?`, `geometry?`, and for a KiCad board `thickness?`, `components?`, `copper?`, `silkscreen?`, `holes?`, `color?`, `representation?` | Open a `.sc` design (or a `.solidcraft` one from an earlier release), a STEP file (`.step`/`.stp`) as a new design holding its bodies (an Import base feature), a 3MF/STL file as mesh bodies, or a KiCad board (`.kicad_pcb`, or the project's `.kicad_pro`) with its copper, silkscreen and component models; the KiCad options are `doc.open`'s own, the same as `execute` with `doc.open` takes, and the reply's `warnings` name each component model that could not be read, and why. With `new_tab: true` in the desktop app the file opens in a tab of its own and the design that was open stays open. Unlike `new_design`, its reply does not name the design: `execute` `document.revision` gives the id of the design that is active, `document.list` shows which design is active (a person busy in a dialog or tool at the window gets the new tab behind the active one), and `execute` `document.activate {document_id}` shows it before you edit (and makes it this client's own tab, see [several clients](#desktop-app-management)). |
-| `save` | `path?`, `format?` (container, json), `overwrite?` (default false) | Save the design (to its current file without `path`). A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. |
+| `save` | `path?`, `format?` (container, json), `overwrite?` (default false), `also_export?` (stl, 3mf, step) | Save the design (to its current file without `path`). A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. `also_export` also exports the design beside its file with the same name (`part.sc`: `part.stl`, `part.3mf`, `part.step`), replacing files already there; the reply's `also_exported` lists each and any error, which does not fail the save. Left out, the save follows the design's own choice (Design Properties, or `document.metadata.set` with `also_export`). |
 
 The `export` tool and an `export` step in `batch` take the same mesh options:
 
@@ -910,6 +936,20 @@ volume, mass and body count; check `ok` and `diagnostics` before applying any ca
 Apply the selected values separately with `parameters.change {changes}` if you intend to
 edit the design. Use `describe_command` for the input and output schemas.
 
+### Body labels in screenshots
+
+`screenshot {"view":"iso","labels":"bodies"}` marks visible parts in the PNG with names or
+numbers. The JSON text block contains `labels: "bodies"` and three arrays.
+
+- `labelled` lists each callout's `label`, `body` and `pixel`. The pixel is `[x, y]`, measured
+  from the top left of the PNG, and points to a visible part of the body.
+- `unlabelled` lists visible bodies that could not be labelled at this image size.
+- `hidden` lists bodies shown in the design that have no visible pixels from this camera.
+  Bodies hidden in the design are omitted.
+
+Every entry identifies its `body`. Placed parts also include `occurrence` and `occurrence_name`
+as in `view.pick`. The same option is available in `solidcraft-cli snapshot --labels bodies`.
+
 ### Resources, subscriptions, prompts, and completions
 
 In addition to tools, the MCP server exposes read-only resources, resource templates, subscriptions, workflow prompts, and argument completions:
@@ -974,7 +1014,8 @@ The server advertises `"resources": {"subscribe": true, "listChanged": true}` in
 Errors: an unknown tool or arguments that don't match the tool's schema are JSON-RPC
 `-32602` errors (an unknown argument's error lists the tool's arguments); an engine failure
 (bad command parameters, a feature that fails) is a tool result with `isError: true` and the
-engine's message, which the model can read and correct.
+engine's message, which the model can read and correct. A request whose `id` is not a string or
+an integer (null included, as MCP requires) is refused unrun with `-32600` and a null `id`.
 
 ### Long-running requests
 
@@ -1190,6 +1231,17 @@ engine's reply directly, without an additional design-inspection request.
 
 ## Troubleshooting
 
+- **`solidcraft-cli` is running although SolidCraft is closed.** Usually an AI app started it: each one
+  with a `solidcraft` MCP server runs `solidcraft-cli mcp` itself, so the process can appear as
+  soon as that app starts, and closing SolidCraft doesn't end it. SolidCraft adds that entry to
+  the AI apps it finds ([client configuration](#client-configuration)). To end the process now,
+  for example before an update, quit those AI apps completely. To stop it coming back, untick
+  **Preferences > Assistant > Add SolidCraft to AI apps**, then restart the AI apps. This removes
+  each `solidcraft` entry that runs `solidcraft-cli mcp`, including any other settings in it, such as
+  `env`. An entry with another program or other arguments stays. If the process still starts (the
+  configuration file could not be written, for instance), delete the entry in that app's
+  configuration. A server you started yourself with [`mcp --http`](#streamable-http---http) doesn't
+  depend on an AI app: stop it where you started it.
 - **Check whether you are connected to the live app or headless (`version`).** Call `version {}`:
   it returns `{version, commit, mode}` where `mode` is `"app"` when bridged to the desktop window
   and `"headless"` when running in-process. Remember that `solidcraft-cli mcp` without `--connect`
