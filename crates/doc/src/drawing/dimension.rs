@@ -1125,7 +1125,7 @@ impl Document {
         };
         // Of the corners at each extreme, the pair nearest one depth: a line in the view's plane
         // isn't foreshortened, so its reading can't be switched to a longer true length.
-        let depth = |p: Vec3| p.dot(basis.normal());
+        let depth = |p: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], basis.normal().into(), p.into());
         let (lows, highs) = (named(low), named(high));
         let (a, b) = lows
             .iter()
