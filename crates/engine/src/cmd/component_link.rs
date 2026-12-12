@@ -5109,9 +5109,10 @@ fn apply_evaluated_link(
     // The design's occurrences, read once for the three lookups below: nothing changes them
     // between the first and the last.
     let occurrences = (!same && !old_link_reads()).then(|| OccurrenceComponents::of(&ctx.s.doc));
-    // Joints on faces told apart only by a positional tie number, and where they were, so a
-    // shift this update gives them is said instead of passing unnoticed.
-    let tie_before = if same { Vec::new() } else { snapshot_tie_numbered_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature) };
+    // Joints on linked faces (tie-numbered or hashed), and where they were, so an update that shifts
+    // a tie-numbered face or redirects a linked face onto a tilted/different-radius surface warns
+    // instead of moving the assembly silently.
+    let tie_before = if same { Vec::new() } else { snapshot_linked_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature, true) };
     if !same {
         for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
             ctx.link_warnings[slot].push(format!(
@@ -6090,39 +6091,66 @@ fn numbered_references(s: &Session, index: Option<&OccurrenceComponents>, comp: 
     joints.chain(origins).collect()
 }
 
-/// A joint side on a linked component referencing a positional tie-numbered linked face
-/// (`F<feature>:link:<digest>#<k>`), captured before `component.update_links` replaces the bodies.
+/// Whether `name` references a linked face of Import feature `feature` (`F<feature>:link:...`,
+/// `F<feature>:split:link:...`, or `F<feature>:fold:link:...`).
+fn has_link_face(name: &str, feature: u64) -> bool {
+    let link = format!("F{feature}:link:");
+    let split = format!("F{feature}:split:link:");
+    let fold = format!("F{feature}:fold:link:");
+    name.trim_start_matches(solidcraft_doc::naming::LEGACY_MARK)
+        .split('|')
+        .any(|part| part.starts_with(&link) || part.starts_with(&split) || part.starts_with(&fold))
+}
+
+/// A joint side on a linked component referencing a linked face (`F<feature>:link:<digest>` or
+/// positional tie-numbered `...#<k>`), captured before `component.update_links` replaces the bodies.
 struct TieNumberedJointSide {
     joint_id: u64,
     joint_name: String,
     is_a: bool,
     face_name: String,
+    tie_numbered: bool,
     before: Option<solidcraft_doc::Mat>,
+    before_radius: Option<f64>,
 }
 
 /// Snapshot every joint side on occurrences of `comp` that references a positional tie-numbered
 /// linked face of `feature`, together with its resolved origin frame before the update.
 #[cfg(test)]
 fn snapshot_tie_numbered_joints(s: &Session, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
-    snapshot_tie_numbered_joints_in(s, None, comp, feature)
+    snapshot_linked_joints_in(s, None, comp, feature, false)
 }
 
-/// The snapshot of the joint sides on a tie-numbered face of `feature` before the update, with
-/// the design's occurrences read once already (`index`), or read for each side when there is none.
-fn snapshot_tie_numbered_joints_in(s: &Session, index: Option<&OccurrenceComponents>, comp: u64, feature: u64) -> Vec<TieNumberedJointSide> {
+/// Snapshot joint sides on `feature`'s linked faces before an update: tie-numbered ones, and when
+/// `include_hashed` is true, plain `F<feature>:link:<digest>` faces as well.
+fn snapshot_linked_joints_in(
+    s: &Session,
+    index: Option<&OccurrenceComponents>,
+    comp: u64,
+    feature: u64,
+    include_hashed: bool,
+) -> Vec<TieNumberedJointSide> {
     let st = s.model.state();
-    let tie_face = |o: &solidcraft_doc::joints::JointOrigin| -> Option<String> {
+    let linked_face = |o: &solidcraft_doc::joints::JointOrigin| -> Option<(String, bool)> {
         if !part_within(s, index, o.part(), comp) {
             return None;
         }
-        o.snap.face_names().into_iter().find(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature)).cloned()
+        let names = o.snap.face_names();
+        if let Some(n) = names.iter().find(|n| solidcraft_doc::naming::has_tie_numbered_link_face(n.as_str(), feature)) {
+            return Some(((*n).clone(), true));
+        }
+        if include_hashed && let Some(n) = names.iter().find(|n| has_link_face(n.as_str(), feature)) {
+            return Some(((*n).clone(), false));
+        }
+        None
     };
     let mut out = Vec::new();
     for j in &s.doc.assembly.joints {
         for (is_a, side) in [(true, &j.a), (false, &j.b)] {
-            if let Some(face_name) = tie_face(side) {
+            if let Some((face_name, tie_numbered)) = linked_face(side) {
                 let before = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side).ok();
-                out.push(TieNumberedJointSide { joint_id: j.id, joint_name: j.name.clone(), is_a, face_name, before });
+                let before_radius = solidcraft_doc::joints::round_radius(&s.doc, &st, side);
+                out.push(TieNumberedJointSide { joint_id: j.id, joint_name: j.name.clone(), is_a, face_name, tie_numbered, before, before_radius });
             }
         }
     }
@@ -6144,9 +6172,10 @@ fn tie_numbered_origin_references(s: &Session, index: Option<&OccurrenceComponen
         .collect()
 }
 
-/// Warnings for joints that still resolve through a positional tie-numbered linked face after
-/// `component.update_links` (missing faces are reported as joint errors instead). Reports the
-/// exact shift distance and/or tilt angle whenever the resolved origin moved or tilted.
+/// Warnings for joints that still resolve through a linked face after `component.update_links`:
+/// positional tie-numbered faces always warn (reporting shift/tilt), while hashed `link:<digest>`
+/// faces warn whenever the resolved face tilted or changed round radius (indicating the face
+/// identity may have been reassigned to another surface).
 fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJointSide]) -> Vec<String> {
     let st = s.model.state();
     let mut out = Vec::new();
@@ -6154,6 +6183,34 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
         let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == entry.joint_id) else { continue };
         let side = if entry.is_a { &j.a } else { &j.b };
         let Ok(after) = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side) else { continue };
+        if !entry.tie_numbered {
+            let after_radius = solidcraft_doc::joints::round_radius(&s.doc, &st, side);
+            let radius_changed = match (entry.before_radius, after_radius) {
+                (Some(rb), Some(ra)) if (ra - rb).abs() > 1e-3 => Some((rb, ra)),
+                _ => None,
+            };
+            let (dist, deg) = entry.before.as_ref().map_or((0.0, 0.0), |before| frame_deviation(before, &after));
+            let tilted = deg > 1.0;
+            if radius_changed.is_some() || tilted {
+                let mut details = Vec::new();
+                if let Some((rb, ra)) = radius_changed {
+                    details.push(format!("round radius changed from {rb:.2} mm to {ra:.2} mm"));
+                }
+                if tilted {
+                    details.push(format!("orientation tilted by {deg:.1}°"));
+                }
+                if dist > 1e-3 {
+                    details.push(format!("origin shifted by {dist:.2} mm"));
+                }
+                out.push(format!(
+                    "joint {} refers to linked face `{}` of {cname} whose {} in this update: check it, and pick its face again",
+                    entry.joint_name,
+                    entry.face_name,
+                    details.join(", ")
+                ));
+            }
+            continue;
+        }
         let moved = entry.before.and_then(|before| {
             let (dx, dy, dz) = (after[3][0] - before[3][0], after[3][1] - before[3][1], after[3][2] - before[3][2]);
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();

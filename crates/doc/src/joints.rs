@@ -1804,15 +1804,6 @@ fn component_of(doc: &Document, occ: u64) -> Result<u64> {
     doc.occurrences.iter().find(|o| o.id == occ).map(|o| o.component).ok_or_else(|| DocError::Unknown(format!("occurrence {occ}")))
 }
 
-/// A snap's pick point moved onto its named face of `component` (an error when the face is gone:
-/// a joint must not quietly attach elsewhere).
-fn named_pick(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: Option<&str>) -> Result<Vec3> {
-    match face {
-        Some(n) => face::named_face(doc, st, component, pick, n).map(|f| f.point),
-        None => Ok(pick),
-    }
-}
-
 /// The centre (the middle of its outline, `face::outline_centre`) and outward normal of the
 /// planar face nearest `pick` (component coordinates; a body moved in from another component
 /// placed by its offset, as a named face is).
@@ -2261,17 +2252,17 @@ fn inside_transform(doc: &Document, occurrence: u64, inside: &[u64], designed: b
 }
 
 /// A circle-centre snap's cylinder and the end it takes (component coordinates): through its
-/// named face when it names a cylinder, else the cylindrical face at its pick and the end nearer
-/// it, as older builds found them. Any other snap is refused.
+/// named face when it names one (refusing if that face is missing or no longer round instead of
+/// falling back to a nearby cylinder), else the cylindrical face at its pick and the end nearer it
+/// for unnamed legacy picks. Any other snap is refused.
 fn round_of(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<face::Round> {
     let Snap::CircleCenter { pick, face, end, .. } = &o.snap else { return Err(DocError::Invalid("pick a round face".into())) };
     let comp = component_of(doc, o.part())?;
-    if let Some(n) = face.as_deref()
-        && let Some(r) = face::named_round(doc, st, comp, *pick, n, end.as_deref())?
-    {
-        return Ok(r);
+    if let Some(n) = face.as_deref() {
+        return face::named_round(doc, st, comp, *pick, n, end.as_deref())?
+            .ok_or_else(|| DocError::Invalid(format!("joint origin: face `{n}` is no longer round (edit the joint to pick again)")));
     }
-    let pick = named_pick(doc, st, comp, *pick, face.as_deref())?;
+    let pick = *pick;
     // A body moved in from another component: looked at in its own coordinates, its cylinder
     // placed by its offset (as a named face is).
     let cyl = component_bodies(doc, st, comp)
@@ -2301,6 +2292,11 @@ fn round_of(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<face::Ro
 /// The cylindrical face of a circle-centre snap (component coordinates).
 fn circle_at(doc: &Document, st: &ModelState, o: &JointOrigin) -> Result<solidcraft_kernel::CylinderFace> {
     round_of(doc, st, o).map(|r| r.cylinder)
+}
+
+/// Radius of a round (`CircleCenter`) joint origin in mm, if it resolves to a cylinder or cone.
+pub fn round_radius(doc: &Document, st: &ModelState, o: &JointOrigin) -> Option<f64> {
+    matches!(o.snap, Snap::CircleCenter { .. }).then(|| round_of(doc, st, o).ok().map(|r| r.cylinder.radius)).flatten()
 }
 
 /// Where a joint origin picked on the placement `path` (occurrence ids from the root) goes: the

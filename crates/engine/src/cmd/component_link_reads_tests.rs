@@ -1168,3 +1168,84 @@ fn the_next_command_pins_dropped_link_names_and_leaves_other_sketches_alone() {
     assert!(links.iter().all(|l| !l.name_dropped && (l.vertex_name.is_some() || l.edge_name.is_some())));
     assert_eq!(&s.doc.sketch(plain).unwrap().clone(), &plain_before);
 }
+
+/// Guardrails against silent linked-face retargeting on joints:
+/// 1. When a `CircleCenter` joint's named linked face resolves to a non-round face (e.g. a planar
+///    face after face identities shift), `round_of` refuses with `"no longer round"` instead of
+///    falling back to `cylinder_face_at` and silently grabbing a neighbouring cylinder.
+/// 2. When `component.update_links` updates a linked part and a hashed `link:<digest>` joint face
+///    resolves with a different round radius or tilted orientation, `update_links` emits a warning
+///    instead of silently moving the mated occurrence.
+#[test]
+fn linked_face_reassigned_to_non_round_or_different_round_face_does_not_silently_retarget() {
+    let dir = scratch("linkedface-guard");
+    let part_path = dir.join("plate.solidcraft");
+
+    let mut part = Session::default();
+    run(&mut part, "parameters.add", json!({"name": "D", "expression": "3 mm"}));
+    run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut part, "solid.cylinder", json!({"diameter": "D", "height": 20, "base": [10, 20, -5], "operation": "cut", "name": "Hole1"}));
+    run(&mut part, "file.save", json!({"path": &part_path}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": &part_path, "name": "Plate"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Plate:1", "grounded": true}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 3, "height": 10, "base": [0, 60, 0], "operation": "new", "body_name": "PinBody"}));
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["PinBody"], "component": "Pin"}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({
+            "type": "rigid",
+            "name": "PinInHole",
+            "flip": true,
+            "a": {"occurrence": "Plate:1", "circle": [11.5, 20, 10], "z": [0, 0, 1]},
+            "b": {"occurrence": "Pin:1", "circle": [1.5, 60, 0], "z": [0, 0, -1]}
+        }),
+    );
+    let feature = s.doc.links.values().next().unwrap().feature;
+    let carried_hole_name = {
+        let st = s.model.state();
+        let b = st.bodies.iter().find(|b| b.feature == feature).unwrap();
+        let face_idx = b.body.face_at_point(cad_values::Vec3::new(11.5, 20.0, 5.0)).unwrap().unwrap();
+        s.doc.feature(feature).unwrap().link_faces[0][face_idx].clone()
+    };
+    assert!(!carried_hole_name.is_empty());
+
+    // 1. Update with changed diameter (3 mm -> 5 mm): same hashed link face, but radius changed ->
+    // `component.update_links` must emit a clear warning naming the joint and radius change.
+    run(&mut part, "parameters.change", json!({"name": "D", "expression": "5 mm"}));
+    run(&mut part, "file.save", json!({"path": &part_path}));
+    let update = run(&mut s, "component.update_links", json!({}));
+    let warnings = update["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" | ");
+    assert!(
+        warnings.contains("PinInHole") && warnings.contains("round radius changed"),
+        "expected radius-change warning for hashed linked face, got: {update}"
+    );
+
+    // 2. Replace Hole1 with a nearby Hole2 whose wall passes through the original pick [11.5, 20, 10],
+    //    and simulate the old link face name being reassigned to the top planar face (non-round).
+    //    `round_of` must refuse ("no longer round") instead of falling back onto Hole2.
+    run(&mut part, "timeline.delete", json!({"feature": "Hole1"}));
+    run(&mut part, "solid.cylinder", json!({"diameter": 9, "height": 20, "base": [16, 20, -5], "operation": "cut", "name": "Hole2"}));
+    run(&mut part, "file.save", json!({"path": &part_path}));
+    run(&mut s, "component.update_links", json!({}));
+
+    let top_face_idx = {
+        let st = s.model.state();
+        let b = st.bodies.iter().find(|b| b.feature == feature).unwrap();
+        b.body.face_at_point(cad_values::Vec3::new(30.0, 20.0, 10.0)).unwrap().unwrap()
+    };
+    s.doc_mut().feature_mut(feature).unwrap().link_faces[0][top_face_idx] = carried_hole_name;
+    s.refresh();
+
+    let solved = run(&mut s, "joint.list", json!({}));
+    let errors = solved["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "expected refusal on non-round linked face: {solved}");
+    assert_eq!(errors[0]["name"], "PinInHole", "{solved}");
+    assert!(errors[0]["why"].as_str().unwrap().contains("no longer round"), "expected 'no longer round' refusal, got: {solved}");
+    assert!(solved["joints"][0]["frame_a"].is_null(), "joint must not silently resolve onto Hole2: {solved}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
