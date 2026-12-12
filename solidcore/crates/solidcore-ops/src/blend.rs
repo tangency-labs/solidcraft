@@ -1804,6 +1804,16 @@ const OVERFLOW_GOES_FIRST: bool = true;
 /// [`crate::provenance::FIRST_ID`]) and above the kernel's.
 const PICKED_ID: u64 = ids::USER_1 - 1;
 
+/// The attribute id of [`InputEdge`]: ops' own, below `ids::USER_1` (`-1..=-7` are used).
+const INPUT_EDGE_ID: u64 = ids::USER_1 - 8;
+
+/// An edge of the Roll-over's input that was not asked, put on before its first pass and
+/// handed on through every split and copy ([`roll_over`]).
+#[derive(Debug, Clone, PartialEq)]
+struct InputEdge;
+
+impl AttributeHandlers for InputEdge {}
+
 /// Which asked edge an edge stands for, put on the asked edges before an overflowing blend
 /// goes first and handed on through every split and copy, so afterwards the edges carrying it
 /// are what the overflow left of that edge (none: it removed the edge whole).
@@ -2543,6 +2553,19 @@ fn roll_over(
         )?;
         fresh.refresh_cached_topology();
     }
+    // the input's own edges, marked through the first pass's splits: the second pass's chain
+    // grows into edges the first pass made (B1's end arcs), into one of these only as a run-on
+    // of a chain edge's curve across a seam's vertex ([`concave_chain`]). Which
+    // faces the first pass gives new ids depends on the body's orientation: at a notch (#23148)
+    // the seam lies on such a face as often as not, and it continues B1's end arc G1 on E.
+    for e in fresh.edge_list().to_vec() {
+        if !again.contains(&e) {
+            fresh.add_attribute(
+                EntityRef::Edge(e),
+                Attribute::application(INPUT_EDGE_ID, Behavior::Copy, InputEdge),
+            )?;
+        }
+    }
     let first = match pass_or_refuse(
         k,
         &mut fresh,
@@ -2559,6 +2582,21 @@ fn roll_over(
         Ok(made) => made.faces,
         Err(e) => return Ok(Err(e)),
     };
+    let mut input = Vec::new();
+    for e in fresh.edge_list().to_vec() {
+        let marks: Vec<AttributeHandle> = fresh
+            .entity_attributes(EntityRef::Edge(e))
+            .into_iter()
+            .filter(|(_, a)| a.attribute_id() == INPUT_EDGE_ID)
+            .map(|(h, _)| h)
+            .collect();
+        if !marks.is_empty() {
+            input.push(e);
+        }
+        for h in marks {
+            fresh.remove_attribute(EntityRef::Edge(e), h)?;
+        }
+    }
     let (mut remnants, mut size_of, mut remnant_turns) = (Vec::new(), Vec::new(), Vec::new());
     for i in rest {
         let mut left = false;
@@ -2584,7 +2622,7 @@ fn roll_over(
         }
     }
     if !remnants.is_empty() {
-        let chain = concave_chain(k, &mut fresh, &remnants, &first)?;
+        let chain = concave_chain(k, &mut fresh, &remnants, &first, &input)?;
         // the chain's V, where it meets the cliff: none, and it is not the ledge's. The cusp's
         // (#22151) has no cliff: its ball rolls off the common face onto B1's surface and down
         // to the tangent seam, a plain pass of the chain, handed the first pass's faces. The

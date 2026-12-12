@@ -6955,10 +6955,10 @@ fn a_ledge_twin_whose_roll_over_does_not_build_keeps_its_refusal() {
 /// B2 (the side and the block's top, concave), the seam of the slope and the block's front
 /// (sharp and concave, 225 degrees) and the front's edge with the top (sharp and convex): the
 /// notch, the third Roll-over.
-fn sloped_rib() -> Body {
+fn sloped_rib(sx: f64) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
-    let block = make_box([-20.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
-    let at = |x: f64, z: f64| [x, -1.0, z];
+    let block = make_box([-10.0 * sx - 10.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+    let at = |x: f64, z: f64| [sx * x, -1.0, z];
     let corners = [at(0.0, 0.0), at(6.0, 6.0), at(-15.0, 6.0), at(-15.0, 0.0)];
     let profile: Vec<Curve> = (0..4)
         .map(|i| Curve::Line {
@@ -7005,23 +7005,33 @@ fn a_sloped_rib_rounds_its_notch_as_a_roll_over() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     rig_fixes();
     let r = 0.3;
-    let b = sloped_rib();
-    assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
-    let b1 = nearest_edge(&b, [3.0, 1.0, 3.0]);
-    let b2 = nearest_edge(&b, [-5.0, 1.0, 0.0]);
-    blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let (fill_hi, fill_lo) = (0.003113903742, 0.008045231);
     let area = (1.0 - PI / 4.0) * r * r;
     let x0 = r - 2.0_f64.sqrt() * r;
     let want = 2216.0 - 6.0 * 2.0_f64.sqrt() * area + (15.0 + x0) * area + fill_hi + fill_lo;
-    let v = b.volume(1e-12).unwrap();
-    assert!((v - want).abs() < 1e-6, "{v} {want}");
-    let top = make_box([-0.5, 1.0, 0.0], [1.5, 1.0, 1.0]).unwrap();
-    let corner = boolean(b, top, BooleanOp::Intersect).unwrap().unwrap();
-    let want = (0.5 + x0) * area + fill_hi;
-    let v = corner.volume(1e-12).unwrap();
-    assert!((v - want).abs() < 2e-7, "{v} {want}");
+    // the rib's mirror images in x and in y and its half turn about z (the body is its own
+    // mirror in y: the picks at y = -1 are the y mirror's) build alike, to the same volume:
+    // which faces the first pass gives new ids depends on the orientation (#23148)
+    let mut first = None;
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let b = sloped_rib(sx);
+        assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
+        let b1 = nearest_edge(&b, [3.0 * sx, sy, 3.0]);
+        let b2 = nearest_edge(&b, [-5.0 * sx, sy, 0.0]);
+        blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - want).abs() < 1e-6, "{sx} {sy}: {v} {want}");
+        let v0 = *first.get_or_insert(v);
+        assert!((v - v0).abs() < 1e-9, "{sx} {sy}: {v} {v0}");
+        let lo = if sx > 0.0 { -0.5 } else { -1.0 };
+        let y = if sy > 0.0 { 1.0 } else { -2.0 };
+        let top = make_box([lo, y, 0.0], [1.5, 1.0, 1.0]).unwrap();
+        let corner = boolean(b, top, BooleanOp::Intersect).unwrap().unwrap();
+        let want = (0.5 + x0) * area + fill_hi;
+        let v = corner.volume(1e-12).unwrap();
+        assert!((v - want).abs() < 2e-7, "{sx} {sy}: {v} {want}");
+    }
 }
 
 /// A wall on a plate's notch (#23148): the plate (0, 0), (15, 0), (15, 4), (27.5, 14),
@@ -7037,43 +7047,46 @@ fn a_wall_on_a_plates_notch_rounds_its_two_edges_end_to_end() {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     rig_fixes();
     let r = 0.5;
-    let corners = [
-        [0.0, 0.0],
-        [15.0, 0.0],
-        [15.0, 4.0],
-        [27.5, 14.0],
-        [0.0, 14.0],
-    ];
-    let profile: Vec<Curve> = (0..5)
-        .map(|i| {
-            let (a, b) = (corners[i], corners[(i + 1) % 5]);
-            Curve::Line {
-                start: [a[0], a[1], 0.0],
-                end: [b[0], b[1], 0.0],
-            }
-        })
-        .collect();
-    let plate = extrude(
-        &profile,
-        [0.0, 0.0, 1.0],
-        4.0,
-        0.0,
-        DraftCorner::default(),
-        true,
-    )
-    .unwrap();
-    let wall = make_box([0.0, 0.0, 0.0], [15.0, 4.0, 21.5]).unwrap();
-    let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
-    assert!(rel(b.volume(1e-12).unwrap(), 2140.0) < 1e-12);
-    let up = nearest_edge(&b, [15.0, 4.0, 12.75]);
-    let down = nearest_edge(&b, [15.0, 4.0, 2.0]);
-    blend(&b, Blend::Round, &[up, down], &[r], &[], Corners::Filled).unwrap();
-    assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let alpha = det::acos(-10.0 / 12.5_f64.hypot(10.0));
     let fill = r * r * (1.0 / det::tan(alpha / 2.0) - (PI - alpha) / 2.0);
     let want = 2140.0 - 17.5 * (1.0 - PI / 4.0) * r * r + 4.0 * fill;
-    let v = b.volume(1e-12).unwrap();
-    assert!(rel(v, want) < 1e-11, "{v} {want}");
+    // its mirror images in x and in y and its half turn about z build alike (#23148)
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        let corners = [
+            [0.0, 0.0],
+            [15.0, 0.0],
+            [15.0, 4.0],
+            [27.5, 14.0],
+            [0.0, 14.0],
+        ];
+        let profile: Vec<Curve> = (0..5)
+            .map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 5]);
+                Curve::Line {
+                    start: [sx * a[0], sy * a[1], 0.0],
+                    end: [sx * b[0], sy * b[1], 0.0],
+                }
+            })
+            .collect();
+        let plate = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            4.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let wall = make_box([7.5 * sx - 7.5, 2.0 * sy - 2.0, 0.0], [15.0, 4.0, 21.5]).unwrap();
+        let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+        assert!(rel(b.volume(1e-12).unwrap(), 2140.0) < 1e-12);
+        let up = nearest_edge(&b, [15.0 * sx, 4.0 * sy, 12.75]);
+        let down = nearest_edge(&b, [15.0 * sx, 4.0 * sy, 2.0]);
+        blend(&b, Blend::Round, &[up, down], &[r], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let v = b.volume(1e-12).unwrap();
+        assert!(rel(v, want) < 1e-11, "{sx} {sy}: {v} {want}");
+    }
 }
 
 /// The four-edge twin's seam runs from its corner V = 0 to B = (0, 10, 0), where the imprint

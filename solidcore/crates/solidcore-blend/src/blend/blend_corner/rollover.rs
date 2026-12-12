@@ -411,7 +411,11 @@ fn plane_normal(b: &Brep, f: FaceId) -> Result<Option<Vec3>> {
 /// it made): `remnants` (what is left of B2's edges) and, walked on from each end of the
 /// chain they form, every concave edge of a face in `first` that continues the chain G1 at
 /// its end (within the kernel's angular tolerance): B1's end arc on E, along which B2 rolls
-/// over B1. The walk takes each edge once, so it ends within the body's edge count.
+/// over B1. An edge of `input` (one the first pass did not make) is taken only as a piece of a
+/// chain edge's own curve past a seam's vertex (a run-on, #2864): at a notch (#23148) the seam,
+/// concave and on F1, continues B1's end arc G1 on E, and F1 is in `first` wherever the first
+/// pass gave it a new id, which depends only on the body's orientation.
+/// The walk takes each edge once, so it ends within the body's edge count.
 ///
 /// # Errors
 /// Those of the topology walks, the convexity and the tangency tests.
@@ -420,6 +424,7 @@ pub fn concave_chain(
     b: &mut Brep,
     remnants: &[EdgeId],
     first: &[FaceId],
+    input: &[EdgeId],
 ) -> Result<Vec<EdgeId>> {
     let tol_deg = k.tolerances.ang_tol_deg;
     let mut chain: Vec<EdgeId> = remnants.to_vec();
@@ -433,6 +438,20 @@ pub fn concave_chain(
                 };
                 for next in crate::topology::vertex::edges(b, end, None)? {
                     if chain.contains(&next) {
+                        continue;
+                    }
+                    // an edge of the input joins only as a piece of a chain edge's own curve
+                    // past a seam's vertex (which the session blends with it, #2864)
+                    if input.contains(&next)
+                        && !crate::blend::fillet_executive::session::runs_on_across_seams(
+                            k,
+                            b,
+                            &[at],
+                            tol_deg,
+                        )?
+                        .iter()
+                        .any(|r| r.edge == next)
+                    {
                         continue;
                     }
                     let on_first = edge::faces(b, next, None)?
