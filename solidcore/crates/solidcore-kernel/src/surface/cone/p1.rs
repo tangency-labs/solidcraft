@@ -139,6 +139,7 @@ use crate::error::{
     ignore_status, ignored, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified::next_up;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::line_closest_point;
@@ -812,8 +813,9 @@ impl Cone {
     /// TopRadius, StartAngle, EndAngle, Height, bSwapUV, bInsideOut,
     /// bMakeNurbGenCurve)`), without NURB. The semi-angle is
     /// `atan2(top - bot, height)` in degrees (`0` when the radii agree within
-    /// `SM_EFF_ZERO`); the generator line runs from `origin + bot_radius X` over the
-    /// heights `[0, height]`.
+    /// `SM_EFF_ZERO`), stepped up by a few ulps where a top radius of zero would
+    /// otherwise come out below zero (tangency-labs/solidcore#3689); the generator line
+    /// runs from `origin + bot_radius X` over the heights `[0, height]`.
     #[must_use]
     pub fn new_bounded(
         origin: Point3,
@@ -849,6 +851,24 @@ impl Cone {
         let radius_diff = top_radius - bot_radius;
         if radius_diff.abs() > EFF_ZERO {
             cone.semi_angle_deg = det::atan2(radius_diff, height) * 180.0 / PI;
+            // Not upstream (tangency-labs/solidcore#3689): the radius at the top is
+            // `bot + tan(semi-angle) height` (`Self::radius`), the semi-angle kept in
+            // degrees, so it carries the angle's rounding times `height / cos^2`. A top on
+            // the axis of a nearly flat cone came out below zero (-6.9e-12 for a radius of
+            // 100 falling over 0.1), past the cone check's `-EFF_ZERO` (`Bad Cone Radius`).
+            // The semi-angle is stepped up to the next doubles, each widening the top,
+            // until the radius there is not negative: the nearest representable angle
+            // whose cone does not pass its apex. The bottom radius is `bot` exactly, and a
+            // top radius above zero has nothing to step for. A few steps cover the
+            // rounding of `atan2`, the degrees and `tan`; past them the angle is kept.
+            if top_radius >= 0.0 {
+                for _ in 0..16 {
+                    if cone.radius(height) >= 0.0 {
+                        break;
+                    }
+                    cone.semi_angle_deg = next_up(cone.semi_angle_deg);
+                }
+            }
         }
 
         // The parameterization of the generator is the height from the origin.
