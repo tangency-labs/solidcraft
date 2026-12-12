@@ -24,7 +24,7 @@
 //! - `ui.click {x, y, button?, shift?}`, `ui.move {x, y}`: real
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?}`:
+//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, labels?}`:
 //!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
 //!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
 //!   which), in the window's theme, with the section the viewport shows (no window needed); the
@@ -2217,10 +2217,8 @@ fn ui_help(app: &mut SolveApp, ctx: &egui::Context, q: params::Help) -> Outcome 
     )
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?}`: a headless render of the view.
+/// `ui.render`: a model render of the active view.
 fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
     let shown = window_guides(app);
@@ -2233,19 +2231,35 @@ fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
         Ok(scene) => scene,
         Err(e) => return err(e),
     };
-    let png = match solidcraft_engine::capture::png(&scene, &app.cam, w, h) {
-        Ok(png) => png,
+    render_model(&app.session, &app.cam, scene, q)
+}
+
+fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
+    use solidcraft_engine::capture;
+    let w = q.width.clamp(16.0, 8192.0) as u32;
+    let h = q.height.clamp(16.0, 8192.0) as u32;
+    let captured = match q.labels {
+        Some(params::RenderLabels::Bodies) => {
+            capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))
+        }
+        None => capture::png(&scene, cam, w, h).map(|png| (png, None)),
+    };
+    let (png, labels) = match captured {
+        Ok(captured) => captured,
         Err(e) => return err(format!("render failed: {e}")),
     };
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
-    let (renderer, warning) = (png.renderer, solidcraft_engine::capture::warning(png.renderer));
-    match q.path {
-        Some(path) => match vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
-            Ok(()) => ok(json!({"path": path, "bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-            Err(e) => err(e),
-        },
-        None => ok(json!({"bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
+    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
+    if let Some(path) = q.path {
+        if let Err(e) = vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
+            return err(e);
+        }
+        reply["path"] = json!(path);
     }
+    if let Some(labels) = labels {
+        labels.write_to(&mut reply);
+    }
+    ok(reply)
 }
 
 /// `app.quit {force?}`: quit, asking about unsaved designs unless forced.
@@ -2616,8 +2630,6 @@ fn dispatch_background(
 }
 
 fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: &BackgroundContext<'_>, q: params::Render) -> Outcome {
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
@@ -2629,18 +2641,7 @@ fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: 
         Ok(scene) => scene,
         Err(e) => return err(e),
     };
-    let png = match solidcraft_engine::capture::png(&scene, cam, w, h) {
-        Ok(png) => png,
-        Err(e) => return err(format!("render failed: {e}")),
-    };
-    let (renderer, warning) = (png.renderer, solidcraft_engine::capture::warning(png.renderer));
-    match q.path {
-        Some(path) => match vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
-            Ok(()) => ok(json!({"path": path, "bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-            Err(e) => err(e),
-        },
-        None => ok(json!({"bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-    }
+    render_model(session, cam, scene, q)
 }
 
 fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg: &BackgroundContext<'_>, q: params::View) -> Outcome {
