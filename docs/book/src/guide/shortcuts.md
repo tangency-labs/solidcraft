@@ -171,6 +171,8 @@ T, O, I, P, X and D). Each profile adds:
 | Onshape | Shift+O, Shift+U, Shift+J, Shift+M, Shift+L, Shift+Q | Concentric, Curvature, Fix/Unfix, MidPoint, Perpendicular, Symmetry (in a sketch) | |
 | Onshape | Shift+F | Fillet (in a sketch) | |
 | SolidWorks | F | Fit | Fillet loses F |
+| SolidWorks | Ctrl+B, Ctrl+Q | Compute All | Print Face loses Ctrl+B |
+| SolidWorks | F9 | Browser Tree (show or hide) | |
 
 Ctrl+1 to Ctrl+7 and Ctrl+8 already match SolidWorks' standard views and Normal To in every
 profile but Blender. A number typed into a size box while drawing stays a number. Inventor's command aliases of two or more letters (such as CH for Chamfer) aren't
