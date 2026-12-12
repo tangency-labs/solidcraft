@@ -467,13 +467,21 @@ pub(crate) fn working_features(s: &Session) -> BTreeSet<u64> {
     s.model.results.iter().filter(|r| !r.skipped && r.error.is_none()).map(|r| r.id).collect()
 }
 
+pub(crate) fn failing_feature_ids(s: &Session) -> BTreeSet<u64> {
+    s.model.results.iter().filter(|r| !r.skipped && r.error.is_some()).map(|r| r.id).collect()
+}
+
 pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec<FailingFeature> {
+    failing_features(s, |id| worked.contains(&id))
+}
+
+pub(crate) fn failing_features(s: &Session, include: impl Fn(u64) -> bool) -> Vec<FailingFeature> {
     s.model
         .results
         .iter()
         .filter_map(|r| {
             let error = r.error.as_ref()?;
-            worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
+            (!r.skipped && include(r.id)).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
         .collect()
 }

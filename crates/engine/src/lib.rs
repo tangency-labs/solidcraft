@@ -5237,6 +5237,18 @@ impl Session {
             }
             _ => None,
         };
+        // History moves can reactivate skipped features. Include their errors and omit any
+        // feature that was already failing.
+        let failing_before = match spec.id {
+            "edit.undo" | "edit.redo" if self.history_part().is_none() => Some(cmd::failing_feature_ids(self)),
+            "timeline.rollback"
+            | "timeline.roll_to"
+            | "timeline.roll_to_start"
+            | "timeline.roll_to_end"
+            | "timeline.step_back"
+            | "timeline.step_forward" => Some(cmd::failing_feature_ids(self)),
+            _ => None,
+        };
         // Before anything changes: a refusal leaves the session exactly as it was.
         let form_before = (spec.id.starts_with("form.")
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
@@ -5567,11 +5579,15 @@ impl Session {
                     self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
                 }
-                if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
-                    let failing = cmd::newly_failing_features(self, &worked);
-                    if !failing.is_empty() {
-                        v["failing"] = serde_json::json!(failing);
-                    }
+                let failing = if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
+                    cmd::newly_failing_features(self, &worked)
+                } else if let Some(failed) = failing_before {
+                    cmd::failing_features(self, |id| !failed.contains(&id))
+                } else {
+                    Vec::new()
+                };
+                if !failing.is_empty() {
+                    v["failing"] = serde_json::json!(failing);
                 }
                 Ok(v)
             }

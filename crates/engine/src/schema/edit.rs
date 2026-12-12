@@ -117,6 +117,9 @@ pub struct UndoResult {
     /// `edit.redo` puts them all back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone_steps: Option<usize>,
+    /// Features that are failing now but were not failing before this command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -136,6 +139,9 @@ pub struct RedoResult {
     /// message's changes, grouped when the message ended or the tab changed; Move/Copy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redone_steps: Option<usize>,
+    /// Features that are failing now but were not failing before this command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -671,6 +677,9 @@ pub struct TimelineMarkerResult {
     pub marker: usize,
     /// How many features the timeline holds.
     pub features: usize,
+    /// Features that are failing now but were not failing before this command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2110,6 +2119,69 @@ mod tests {
             let again = s.execute(command, &params).unwrap();
             assert!(s.model.result(cut_id).unwrap().error.is_some());
             assert!(again.get("failing").is_none(), "{command}: {again}");
+        }
+    }
+
+    fn pocket_fillet() -> Session {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.box", json!({"length": 40, "width": 30, "height": 10, "center": [0, 0, 5], "body_name": "Plate"})),
+            (
+                "solid.box",
+                json!({"name": "Pocket", "length": 20, "width": 20, "height": 10, "corner": [-10, -10, 3], "operation": "cut", "targets": ["Plate"]}),
+            ),
+            ("solid.fillet", json!({"name": "Floor Fillet", "edges": [[0, -10, 3], [0, 10, 3], [-10, 0, 3], [10, 0, 3]], "radius": 2})),
+        ] {
+            s.execute(command, &params).unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn history_replies_report_newly_failing_features_on_undo_and_redo() {
+        let mut s = pocket_fillet();
+        let suppressed = s.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": true})).unwrap();
+        let failing = &suppressed["failing"];
+        assert_eq!(failing[0]["feature"], "Floor Fillet");
+        assert!(failing[0]["error"].as_str().unwrap().contains("Pocket"));
+
+        let repaired = s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(repaired, json!({"undone": "Suppress Feature"}));
+        let broken = s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(broken["redone"], "Suppress Feature");
+        assert_eq!(&broken["failing"], failing);
+        matches(output_schema_for::<RedoResult>(), "edit.redo", &broken);
+
+        s.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": false})).unwrap();
+        let broken = s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(broken["undone"], "Suppress Feature");
+        assert_eq!(&broken["failing"], failing);
+        matches(output_schema_for::<UndoResult>(), "edit.undo", &broken);
+    }
+
+    #[test]
+    fn history_replies_report_newly_failing_features_on_rolling_forward() {
+        for (command, params) in [
+            ("timeline.rollback", json!({"position": "end"})),
+            ("timeline.roll_to", json!({"position": "end"})),
+            ("timeline.roll_to_end", json!({})),
+            ("timeline.step_forward", json!({})),
+        ] {
+            let mut s = pocket_fillet();
+            s.execute("timeline.rollback", &json!({"position": 2})).unwrap();
+            let suppressed = s.execute("timeline.suppress", &json!({"feature": "Pocket", "suppressed": true})).unwrap();
+            assert!(suppressed.get("failing").is_none(), "{suppressed}");
+
+            let broken = s.execute(command, &params).unwrap();
+            assert_eq!(
+                broken["failing"],
+                json!([{"feature": "Floor Fillet", "error": "nothing to blend: `Pocket` is suppressed"}]),
+                "{command}: {broken}"
+            );
+            matches(output_schema_for::<TimelineMarkerResult>(), command, &broken);
+
+            let unchanged = s.execute(command, &params).unwrap();
+            assert_eq!(unchanged, json!({"features": 3, "marker": 3}), "{command}");
         }
     }
 
