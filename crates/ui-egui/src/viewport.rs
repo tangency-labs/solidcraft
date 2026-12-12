@@ -12521,8 +12521,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !dim_edit
             && !canvas_took
             && !annotation_took
-            // a dimension value the double-click picked (its editor opens): no text under it
+            // a dimension value the double-click picked (its editor opens), or a click that
+            // accepted or refused a dimension's typed value: no text under it
             && !reference_pick
+            && !dim_accept
             && app.tool.is_none()
             && app.dialog.is_none()
             && let Some(entity) = if pen_select || handle_took {
