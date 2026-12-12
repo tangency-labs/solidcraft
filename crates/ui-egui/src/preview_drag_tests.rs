@@ -397,3 +397,12 @@ fn a_folding_loft_preview_left_behind_stops_inside_its_check() {
     assert!(error.contains("cancelled"), "the loft ends cancelled: {error}");
     assert!(stopped < std::time::Duration::from_secs(2), "the check ran on for {stopped:?} after the cancel");
 }
+
+/// #31181: a Cell Grid value typed over another drops that one's preview, so its key is a stream
+/// key, and each value is its own setup.
+#[test]
+fn a_typed_over_cell_grid_value_is_not_waited_for() {
+    let grid = |irregularity| vec![("solid.cell_grid".into(), json!({"size":"6 mm","irregularity":irregularity}))];
+    assert!(stream_key(&grid("1"), 7, colors()).is_some());
+    assert_ne!(stream_key(&grid("1"), 7, colors()), stream_key(&grid("2"), 7, colors()));
+}
