@@ -2910,3 +2910,39 @@ fn a_planes_offset_or_origin_beside_a_parameter_is_in_the_designs_unit() {
         assert!((low - 20.32).abs() < 1e-6, "{plane}: the sketch's block starts at z {low}");
     }
 }
+
+/// #31221: `plane-offset-beside-parameter-0.62.0.sc`, saved by 0.62.0: an inch design with `w` at
+/// 0.2 in, a plane Shelf on XY offset by `1 - w`, and a 10 mm square sketched on XY offset by
+/// `1 - w`, extruded 1 in as Block. 0.62.0 read the bare 1 in millimetres: Shelf and Block's
+/// bottom at z -4.08 mm. A window shows that model at once and rebuilds the design beside itself.
+/// The rebuild must not keep that build's Shelf and sketch (their kernel results are numbered as
+/// this build's): it builds them at the inch reading (20.32 mm), so Block came out differently,
+/// the saved Block is kept and the open says so; Undo shows the rebuilt one. A script's open,
+/// which rebuilds first, says the same.
+#[test]
+fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/plane-offset-beside-parameter-0.62.0.sc");
+    let low = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Block"]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let shown = low(&mut s);
+    assert!((shown + 4.08).abs() < 1e-6, "shown as saved at once: bottom at z {shown}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Block") && said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["Shelf", "Sketch1", "Extrude1", "Remove Block", "Block Saved Model"], "{said}");
+    let z = plane(&s, "Shelf").origin.z;
+    assert!((z - 20.32).abs() < 1e-9, "Shelf is rebuilt at the inch reading: z {z}");
+    let kept = low(&mut s);
+    assert!((kept + 4.08).abs() < 1e-6, "Block as saved: bottom at z {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.features.len(), 3);
+    let rebuilt = low(&mut s);
+    assert!((rebuilt - 20.32).abs() < 1e-6, "Block as rebuilt: bottom at z {rebuilt}");
+
+    let mut scripted = crate::session();
+    let reply = run(&mut scripted, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(reply["warnings"].to_string().contains("came out differently"), "{reply}");
+    assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
+}

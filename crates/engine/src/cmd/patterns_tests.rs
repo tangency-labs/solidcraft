@@ -141,6 +141,19 @@ fn a_mirror_meets_its_body_when_the_copy_touches_or_overlaps_it() {
     assert_eq!(s.model.state().bodies.len(), 1, "nothing is made");
 }
 
+/// #31221: the Mirror dialog's Join or New Body guess reads the plane as the Mirror builds it. In
+/// an inch design with `w` at 0.2 in, a plane at z `1 - w` is at 20.32 mm, through a block 25 mm
+/// tall: the copy meets it. Read in millimetres it was at -4.08 mm, below the block, apart.
+#[test]
+fn a_mirror_meets_its_body_about_a_plane_beside_a_parameter_in_the_designs_unit() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+    run(&mut s, "solid.box", json!({"length": "10 mm", "width": "10 mm", "height": "25 mm", "body_name": "Block"}));
+    let plane = json!({"origin": [0, 0, "1 - w"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    assert_eq!(s.mirror_meets(&json!({"bodies": ["Block"], "plane": plane})).unwrap(), Some(true));
+}
+
 /// The read-only Mirror operation choice must understand the same exact face
 /// picks as the command itself, without committing an attachment or adding a copy.
 #[test]
