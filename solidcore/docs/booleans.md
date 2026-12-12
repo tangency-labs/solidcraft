@@ -832,7 +832,17 @@ other side is the face itself. Such a run, proved within the intersection tolera
 (`are_coincident_maybe`, `intersect/curve_class/p7.rs`), and its end is where it leaves the seam,
 known to its tolerance, not a crossing of the seam (`runs_along_seam`,
 `proto_topology/p3.rs`): a drill whose wall passed within the tolerance of a cut ball's rim
-vertex on the seam was left open there (tangency-labs/solidcore#3339).
+vertex on the seam was left open there (tangency-labs/solidcore#3339). A seam is not met,
+whatever the curve's stated tolerance, where the other face's surface provably misses it (clear
+by the rounding of copies alone) and the trim that is imprinted is proved inside the chart with
+its ends clear: every end of the seam that bounds material lies outside that surface by the
+tolerant rule, the curve's own ends lie farther than the contact tolerance from the seam, and
+the curve's UV curve on the face lies strictly between the two bounds of the coordinate the seam
+lies along, proved on its control hulls to their rounding (`seam_unmet`,
+`intersect/curve_class/p9.rs`). The surface missing the seam is not enough on its own: the curve
+approximates the intersection and its trim is checked only at samples (§7), so a trim may reach
+the seam where the intersection does not. A curve with no UV curve (a closed-form one) and a seam
+that is a line (no end proof) keep the tolerant rule.
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is
 known along an edge only to tolerance / sin θ, so one proto vertex (one point, "One point or two")

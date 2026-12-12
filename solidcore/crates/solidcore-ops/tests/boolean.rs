@@ -1323,6 +1323,55 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
     }
 }
 
+/// The holes of [`a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts`] with the y
+/// hole a micron narrower or wider than the z hole and its axis 1e-7 off the z hole's on either
+/// side: the z hole's seam passes the y hole's wall within the tolerance, the surfaces nearly
+/// tangent there. Each cut is one valid solid of the block less both holes plus what they share,
+/// 16/3 · 0.9³ to within 8 · 0.9² · 1e-6.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn a_hole_whose_axis_misses_a_nearly_equal_crossing_hole_by_a_hair_cuts() {
+    all_fixes();
+    let r = 0.9;
+    for along_y_r in [r - 1e-6, r + 1e-6] {
+        for d in [1e-7, -1e-7] {
+            let what = format!("radius {along_y_r} d {d}");
+            let want = 25.0 * 20.9 * 4.5 - PI * (r * r * 4.5 + along_y_r * along_y_r * 20.9)
+                + 16.0 / 3.0 * r * r * r;
+            let block = make_box([0.0, -10.45, 0.0], [25.0, 20.9, 4.5]).unwrap();
+            let along_z = solidcore_ops::make_cylinder([12.5, 0.0, -1.0], r, 6.5).unwrap();
+            let first = boolean(block, along_z, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let rim = [Curve::Arc {
+                center: [12.5 + d, -11.45, 2.25],
+                axis: [0.0, 1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: along_y_r,
+                start: 0.0,
+                end: TAU,
+            }];
+            let along_y = extrude(
+                &rim,
+                [0.0, 1.0, 0.0],
+                22.9,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            let cut = boolean(first, along_y, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"))
+                .unwrap();
+            let report = cut.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {}", report.text);
+            assert_eq!(cut.solid_count().unwrap(), 1, "{what}");
+            let v = volume(&cut);
+            assert!((v - want).abs() < 1e-5, "{what}: {v}, closed form {want}");
+        }
+    }
+}
+
 /// The area two circles of radius `r` whose centres are `d` apart have in common.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn lens_area(r: f64, d: f64) -> f64 {
@@ -8768,8 +8817,10 @@ fn notch_in_a_torus_s_equator(ring: f64, tube: f64, r: f64) -> f64 {
 /// the equator's plane, its axis through the outer equator at the arc length 0.07 + `d` from
 /// the seam, on either side of it; both through their records, as SolidCraft hands them on.
 /// The notch's wall lies 2.4 sin((0.07 + d) / 2.4) − 0.07 = d − 9.93e-6 from the seam
-/// meridian's plane: it crosses the seam for d = 1e-6 and 5e-6, and passes it without meeting
-/// it 7.14e-8 away for d = 1e-5, 1.01e-5 for 2e-5 and 4.0e-5 for 5e-5. At d = 1e-5 the
+/// meridian's plane (d is an arc length on the equator, not that gap): it crosses the seam for
+/// d = 1e-6 and 5e-6, and passes it without meeting it 7.14e-8 away for d = 1e-5, 1.07e-6 for
+/// 1.1e-5 and 4.07e-6 for 1.4e-5 (both within the tolerance), 1.01e-5 for 2e-5 and 4.0e-5 for
+/// 5e-5. At d = 1e-5 the
 /// torus's intersection with the wall runs beside the seam, 7.14e-8 from it at its nearest
 /// (0.035 under the equator), and reaches the equator 7.5e-6 from the seam's end there.
 ///
@@ -8824,7 +8875,7 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
         )
         .unwrap()
     };
-    for d in [1e-6, 5e-6, 1e-5, 2e-5, 5e-5] {
+    for d in [1e-6, 5e-6, 1e-5, 1.1e-5, 1.4e-5, 2e-5, 5e-5] {
         for side in [1.0, -1.0] {
             let (sin, cos) = det::sin_cos((r + d) / rim);
             let (x, y) = (rim * cos, rim * sin);
@@ -8844,6 +8895,230 @@ fn a_notch_whose_wall_passes_a_torus_s_seam_within_the_tolerance_is_cut() {
                 (v - want).abs() <= 1e-8 * want,
                 "d {d} side {side}: {v} vs {want}"
             );
+        }
+    }
+}
+
+/// A half torus of major radius 30 and minor radius 8, flat at z = 0, as SolidCraft revolves
+/// it: its seam meridian in the xz plane on +x.
+fn large_half_torus() -> Body {
+    let (ring, tube) = (30.0, 8.0);
+    let profile = [
+        Curve::Arc {
+            center: [ring, 0.0, 0.0],
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: tube,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [ring - tube, 0.0, 0.0],
+            end: [ring + tube, 0.0, 0.0],
+        },
+    ];
+    revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap()
+}
+
+/// A round notch of radius 0.95 from z = -1 to 5, its axis along z through (x, y), as
+/// SolidCraft extrudes its sketch circle.
+fn rim_notch(x: f64, y: f64) -> Body {
+    let circle = [Curve::Arc {
+        center: [x, y, -1.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 0.95,
+        start: 0.0,
+        end: TAU,
+    }];
+    extrude(
+        &circle,
+        [0.0, 0.0, 1.0],
+        6.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// `body` turned by `angle` about the z axis.
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn turned(body: Body, angle: f64) -> Body {
+    let (s, c) = det::sin_cos(angle);
+    body.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    body
+}
+
+/// `a` less `b`, one valid solid: its face count and volume.
+fn cut_counted(a: Body, b: Body, what: &str) -> (usize, f64) {
+    let cut = boolean(a, b, BooleanOp::Subtract);
+    assert!(cut.is_ok(), "{what}: {:?}", cut.as_ref().err());
+    let cut = cut.unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {}", report.text);
+    assert_eq!(cut.solid_count().unwrap(), 1, "{what}");
+    (cut.counts().unwrap()[0], volume(&cut))
+}
+
+/// The axis of a round tool of radius 0.95 on the half torus's rim (radius 38, in z = 0) whose
+/// surface stops `gap` short of the seam meridian's plane y = 0.
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn on_the_rim(gap: f64) -> (f64, f64) {
+    let (rim, y) = (38.0, 0.95 + gap);
+    ((rim * rim - y * y).sqrt(), y)
+}
+
+/// (x, y) turned 40 degrees about z: clear of the half torus's seam.
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn turned_clear((x, y): (f64, f64)) -> (f64, f64) {
+    let (sin, cos) = det::sin_cos(40f64.to_radians());
+    (x * cos - y * sin, x * sin + y * cos)
+}
+
+/// tangency-labs/solidcraft#26776: the half torus and a notch on its outer rim whose wall stops
+/// `gap` short of the seam meridian's plane, on either side of it. The torus is symmetric about
+/// the plane the notch is turned about, so the same notch turned 40 degrees clear of the seam is
+/// the control: the same faces and volume. The notch is taller than the tube under its whole
+/// footprint, so it takes the integral over rho from 37.05 to 38 of
+/// sqrt(64 − (rho − 30)²) · rho · 2 acos((rho² + 38² − 0.95²) / (2 · 38 rho)) out of the half
+/// torus's π² · 30 · 8²: V = 18946.3420862505 (the kernel case
+/// `booleans/26776-notch-beside-half-torus-seam`), in three faces.
+#[test]
+fn a_notch_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
+    all_fixes();
+    let (x, y) = turned_clear(on_the_rim(1e-5));
+    let (faces, want) = cut_counted(
+        round_tripped(&large_half_torus()),
+        round_tripped(&rim_notch(x, y)),
+        "control",
+    );
+    assert_eq!(faces, 3);
+    assert!((want - 18_946.342_086_250_5).abs() <= 1e-9 * want, "{want}");
+    for gap in [1e-7, 1.013_5e-6, 4e-6, 1e-5] {
+        for side in [1.0, -1.0] {
+            let (x, y) = on_the_rim(gap);
+            let what = format!("gap {gap} side {side}");
+            let (f, v) = cut_counted(
+                round_tripped(&large_half_torus()),
+                round_tripped(&rim_notch(x, side * y)),
+                &what,
+            );
+            assert_eq!(f, faces, "{what}");
+            assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
+        }
+    }
+}
+
+/// The notch of [`a_notch_beside_a_half_torus_s_seam_is_cut_as_clear_of_it`] with the torus and
+/// the notch both turned 0.3 rad about z before the cut: the seam meridian then lies on no
+/// coordinate plane, and the cut is the unturned one's.
+#[test]
+fn a_notch_beside_a_turned_half_torus_s_seam_is_cut_as_clear_of_it() {
+    all_fixes();
+    let (x, y) = turned_clear(on_the_rim(1e-5));
+    let (faces, want) = cut_counted(
+        round_tripped(&large_half_torus()),
+        round_tripped(&rim_notch(x, y)),
+        "control",
+    );
+    for gap in [1e-7, 1e-6] {
+        for side in [1.0, -1.0] {
+            let (x, y) = on_the_rim(gap);
+            let what = format!("gap {gap} side {side}");
+            let (f, v) = cut_counted(
+                round_tripped(&turned(large_half_torus(), 0.3)),
+                round_tripped(&turned(rim_notch(x, side * y), 0.3)),
+                &what,
+            );
+            assert_eq!(f, faces, "{what}");
+            assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
+        }
+    }
+}
+
+/// A ball of radius 0.95 centred on the half torus's rim whose surface stops `gap` short of the
+/// seam meridian's plane, on either side of it: cut as the same ball turned 40 degrees clear of
+/// the seam (the same faces and volume). The ball meets the torus in a traced curve.
+#[test]
+fn a_ball_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
+    all_fixes();
+    let ball = |(x, y): (f64, f64)| round_tripped(&make_sphere([x, y, 0.0], 0.95).unwrap());
+    let (faces, want) = cut_counted(
+        round_tripped(&large_half_torus()),
+        ball(turned_clear(on_the_rim(1e-5))),
+        "control",
+    );
+    for gap in [1e-7, 1e-6] {
+        for side in [1.0, -1.0] {
+            let (x, y) = on_the_rim(gap);
+            let what = format!("gap {gap} side {side}");
+            let (f, v) = cut_counted(
+                round_tripped(&large_half_torus()),
+                ball((x, side * y)),
+                &what,
+            );
+            assert_eq!(f, faces, "{what}");
+            assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
+        }
+    }
+}
+
+/// A ball of radius 10 revolved about z (its seam meridian in the xz plane on +x) less a box
+/// whose face lies in the plane `gap` beside the seam meridian's plane, on either side of it,
+/// the seam on the side kept: one valid solid of the closed-form volume
+/// 2/3 π 10³ + π (10² gap − gap³ / 3), as the same box turned 40 degrees about z cuts it. The face
+/// meets the sphere in a circle, which has no UV curve, so the seam keeps the tolerant rule;
+/// dropping its contact on the surface proof alone left the face with partially coincident edges.
+/// The poles lie `gap` from the face as well, so the face count is not compared with the turned
+/// box's.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
+fn a_box_face_beside_a_sphere_s_seam_meridian_cuts_as_one_clear_of_it() {
+    all_fixes();
+    let ball = || {
+        let profile = [
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, -1.0, 0.0],
+                reference: [0.0, 0.0, -1.0],
+                radius: 10.0,
+                start: 0.0,
+                end: PI,
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 10.0],
+                end: [0.0, 0.0, -10.0],
+            },
+        ];
+        round_tripped(&revolve(&profile, [0.0; 3], [0.0, 0.0, -1.0], TAU, true).unwrap())
+    };
+    let slab = |gap: f64, side: f64| {
+        let low = if side > 0.0 { gap } else { -11.0 };
+        make_box([-11.0, low, -11.0], [22.0, 11.0 - gap, 22.0]).unwrap()
+    };
+    for gap in [1e-7, 1e-6] {
+        for side in [1.0, -1.0] {
+            let what = format!("gap {gap} side {side}");
+            let want = 2.0 / 3.0 * PI * 1e3 + PI * (1e2 * gap - gap * gap * gap / 3.0);
+            let control = format!("control, {what}");
+            let (_, turned_v) = cut_counted(
+                ball(),
+                round_tripped(&turned(slab(gap, side), 40f64.to_radians())),
+                &control,
+            );
+            assert!(
+                (turned_v - want).abs() <= 1e-8 * want,
+                "{control}: {turned_v} vs {want}"
+            );
+            let (_, v) = cut_counted(ball(), round_tripped(&slab(gap, side)), &what);
+            assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
         }
     }
 }

@@ -4932,6 +4932,34 @@ fn extruding_two_regions_split_across_a_fit_spline_between_fit_points() {
     assert!((vol_join - (base_vol + sum_vol)).abs() < 1e-4, "join volume {vol_join} vs {}", base_vol + sum_vol);
 }
 
+/// #26776: a half torus (centre circle Ø60, tube Ø16, cut flat at z = 0) and a Ø1.9 notch on its
+/// outer rim whose wall stops 0.000001 short of the seam plane y = 0. 0.53.0 cut it; from 0.54.0
+/// SMLib's check refused the result ("Face crosses Seam", test 29). The torus is symmetric about
+/// z, so the notch takes the same volume as the one turned 40° clear of the seam: 18946.3420863.
+#[test]
+fn a_notch_beside_a_half_torus_s_seam_within_tolerance_is_cut() {
+    let half_torus_notched = |x: f64, y: f64| {
+        let script = json!({"commands": [
+            {"command": "solid.torus", "params": {"center": [0.0, 0.0, 0.0], "major": 30.0, "minor": 8.0, "operation": "new", "body_name": "Part"}},
+            {"command": "solid.box", "params": {"length": 78.0, "width": 78.0, "height": 9.0, "corner": [-39.0, -39.0, -9.0], "operation": "cut", "targets": ["Part"]}},
+            {"command": "solid.cylinder", "params": {"radius": 0.95, "height": 4.0, "base": [x, y, 0.0], "axis": "Z", "operation": "cut", "targets": ["Part"]}}
+        ]});
+        let mut s = Session::default();
+        s.run_script(&script).unwrap_or_else(|e| panic!("notch at ({x}, {y}): {e}"));
+        s
+    };
+    let (x, y) = (37.98812311860557, 0.9500010135074068);
+    let (sin, cos) = 40f64.to_radians().det_sin_cos();
+    let turned = volume(&half_torus_notched(x * cos - y * sin, x * sin + y * cos), "Part");
+    assert!((turned - 18_946.342_086_3).abs() < 1e-6, "{turned}");
+    let s = half_torus_notched(x, y);
+    let state = s.model.state();
+    let body = &state.body("Part").unwrap().body;
+    assert!(body.validity().is_empty() && body.shell_count() == 1, "{:?}", body.validity());
+    let got = volume(&s, "Part");
+    assert!((got - turned).abs() < 1e-6, "{got} vs {turned}");
+}
+
 /// #22139: the lower plate meets the upper one at z = 0, with its first sketch corner
 /// shifted by 2e-5 mm in both directions. The original public sketch/extrude path must
 /// join them, including the first extrusion's rebuilt operand, as one closed body.
