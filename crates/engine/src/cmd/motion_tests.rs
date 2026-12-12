@@ -1357,6 +1357,31 @@ fn an_align_not_captured_onto_a_views_placement_is_ones_own() {
     assert!((design_x(&s) - 10.0).abs() < 1e-6 && (min_x(&mut s, "B1") - 30.0).abs() < 1e-6, "B where the align put it: {}", min_x(&mut s, "B1"));
 }
 
+/// With the view showing B at x 30, an align not captured that leaves B where it is keeps the
+/// placement the view's: Capture Position then leaves B at x 20 once assembled (#31065).
+#[test]
+fn an_align_not_captured_that_leaves_a_shown_part_in_place_keeps_the_views_placement() {
+    let mut s = spread_pair();
+    let b = occ(&s, "B");
+    run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [40, 0, 0], "to": [40, 0, 0], "capture": false}));
+    assert!((min_x(&mut s, "B1") - 30.0).abs() < 1e-6, "premise: B stays where the view shows it: {}", min_x(&mut s, "B1"));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6, "the view's placement is not captured: {}", min_x(&mut s, "B1"));
+}
+
+/// With the view showing B at x 30, a captured align that leaves B where it is writes nothing of
+/// the view's into the design: B is at x 20 once assembled (#31065).
+#[test]
+fn a_captured_align_that_leaves_a_shown_part_in_place_keeps_the_design() {
+    let mut s = spread_pair();
+    let b = occ(&s, "B");
+    run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [40, 0, 0], "to": [40, 0, 0], "capture": true}));
+    assert!((min_x(&mut s, "B1") - 30.0).abs() < 1e-6, "the view still shows B at x 30: {}", min_x(&mut s, "B1"));
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-6, "the view's placement is not captured: {}", min_x(&mut s, "B1"));
+}
+
 /// With A active and shown apart, a sketch on a face of B (which the view leaves alone) with
 /// `activate_part` is made in B: A is not where the sketch is made, so it is not refused, and
 /// nothing is captured (#31065).

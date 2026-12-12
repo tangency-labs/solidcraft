@@ -243,6 +243,10 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
     if capture {
+        // An align that moves nothing captures the user's own pending moves only: a shown exploded
+        // view's placement stays the view's.
+        let updates: Vec<_> =
+            updates.into_iter().filter(|(id, _, _)| world_move != IDENTITY || !crate::cmd::sketch::face::view_entry(s, *id)).collect();
         if world_move != IDENTITY || updates.iter().any(|(id, _, _)| s.pending_moves.contains_key(id)) {
             for (id, next, _) in updates {
                 s.clear_pending_move(id);
@@ -253,7 +257,9 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-    } else {
+    } else if world_move != IDENTITY {
+        // Only an align that moves something is a move of the user's own: one that moves nothing
+        // leaves the pending moves alone, so a shown exploded view's placement stays the view's.
         for (id, next, local_delta) in updates {
             let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(IDENTITY);
             let prior_uncaptured = s.uncaptured_moves().get(&id).copied();

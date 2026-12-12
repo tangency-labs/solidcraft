@@ -372,7 +372,7 @@ pub(in crate::cmd) fn anchor_mut(mut plane: &mut PlaneRef) -> Option<&mut solidc
 
 /// Occurrence `id`'s entry of `pending_moves` is an exploded view's placement, not a move of the
 /// user's own: still the one `explode.show` put there ([`Session::uncaptured_moves`]).
-fn view_entry(s: &Session, id: u64) -> bool {
+pub(crate) fn view_entry(s: &Session, id: u64) -> bool {
     s.pending_moves.get(&id).is_some_and(|m| s.exploded.get(&id) == Some(m))
 }
 
