@@ -448,3 +448,34 @@ fn cut_into_shelled_spline_extrusion_void() {
     assert_eq!(state.bodies.len(), 1);
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
 }
+
+/// Refs #18574: the step between touching pads must survive a closed shell.
+#[test]
+fn closed_shell_keeps_touching_pads_of_different_heights_solid() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "corner": [-30, -20, 0], "body_name": "Part"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4.8, "width": 4.8, "height": 4.8, "corner": [-2.4, -2.4, 25], "operation": "join", "targets": ["Part"]}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4.8, "width": 4.8, "height": 5.8, "corner": [-2.4, 2.4, 25], "operation": "join", "targets": ["Part"]}),
+    );
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 3, "body": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    // A closed shell has the outer boundary and a separate inner cavity boundary.
+    assert_eq!(body.shell_count(), 2);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    // Both pads are narrower than twice the wall, so they remain solid. Only
+    // the block contributes a cavity: (60-6) × (40-6) × (25-6).
+    let want = 60.0 * 40.0 * 25.0 + 4.8 * 4.8 * (4.8 + 5.8) - 54.0 * 34.0 * 19.0;
+    let got = volume(&s);
+    assert!((got - want).abs() < 1e-6, "volume {got}, expected {want}");
+}
