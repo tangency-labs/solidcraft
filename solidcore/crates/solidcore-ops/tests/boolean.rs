@@ -9763,6 +9763,110 @@ fn a_crown_whose_peak_touches_a_paddles_flat_top_intersects_it() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// A cylinder (radius 7.5 about the line x = 27.5, y = 2.5, from z = 15 to 40) and a torus
+/// (radii 7.5 and 2.5 about the line x = 27.5, y = 0, at z = 25) whose tube's circle starts
+/// at its outer point, so the seam of the torus's face is its outer equator (#30928). The
+/// cylinder touches the torus from inside at both equators, at (27.5, 10, 25) and
+/// (27.5, -5, 25), where the intersection crosses itself as an X: each branch leaves at
+/// atan √((1/7.5 - 1/10) / (1/2.5)) = 16.1° to the equator. The trace passed the outer
+/// point as one smooth curve, 2.9° off the equator there and past the side of the torus's
+/// domain. The piece leaving the point was not turned onto its branch (its control point
+/// would have moved by 6.0e-6, past the tolerance 5e-6, though its curve by 2.7e-6 only),
+/// so the split there was put back; the boolean took the arc leaving there for one on the
+/// other side of the seam and left it out, and join, cut and intersect failed (a loop left
+/// open, a radial sector search). With the tube starting at its top they passed. Turned,
+/// the piece arriving there had a near kink in its curve on the torus, whose last span was
+/// not the 3D curve's, and the results failed the model check.
+///
+/// Each slice z of the common is the annulus of the torus (radii 7.5 ∓ w,
+/// w = √(2.5² - (z - 25)²)) inside the cylinder's disc, the difference of two lenses of
+/// circles 2.5 apart; its volume is their integral over z, by Simpson's rule in
+/// z = 25 + 2.5 sin θ over each half of θ ∈ [-π/2, π/2], where the lenses are smooth (the
+/// circles touch at θ = 0). The torus is 2π² · 7.5 · 2.5², the cylinder π · 7.5² · 25; the
+/// union and the torus less the cylinder follow. The trimming curves lie within twice the
+/// trace's tolerance 5e-6 of the intersection, so each volume is within the torus's area,
+/// 4π² · 7.5 · 2.5, times 1e-5 of its closed form.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops computing geometry
+fn a_cylinder_touching_both_equators_of_a_torus_seamed_at_one_meets_it() {
+    all_fixes();
+    let (big, small, radius, gap) = (7.5_f64, 2.5_f64, 7.5_f64, 2.5_f64);
+    // the area of the lens of two circles of radii a and b, d apart
+    let lens = |a: f64, b: f64, d: f64| -> f64 {
+        if d >= a + b {
+            return 0.0;
+        }
+        if d <= (a - b).abs() {
+            return PI * a.min(b) * a.min(b);
+        }
+        let ca = ((d * d + a * a - b * b) / (2.0 * d * a)).clamp(-1.0, 1.0);
+        let cb = ((d * d + b * b - a * a) / (2.0 * d * b)).clamp(-1.0, 1.0);
+        let k = ((-d + a + b) * (d + a - b) * (d - a + b) * (d + a + b)).max(0.0);
+        a * a * det::acos(ca) + b * b * det::acos(cb) - 0.5 * k.sqrt()
+    };
+    // the slice's area times dz/dθ at z = 25 + 2.5 sin θ (w = 2.5 cos θ)
+    let slice = |t: f64| {
+        let w = small * t.cos();
+        (lens(big + w, radius, gap) - lens(big - w, radius, gap)) * small * t.cos()
+    };
+    let simpson = |a: f64, b: f64, n: usize| {
+        let h = (b - a) / n as f64;
+        let inner: f64 = (1..n)
+            .map(|i| slice(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 })
+            .sum();
+        h / 3.0 * (slice(a) + inner + slice(b))
+    };
+    let common = simpson(-0.5 * PI, 0.0, 20_000) + simpson(0.0, 0.5 * PI, 20_000);
+    let torus_volume = 2.0 * PI * PI * big * small * small;
+    let cylinder_volume = PI * radius * radius * 25.0;
+    let slack = 4.0 * PI * PI * big * small * 1e-5;
+    let cylinder = || {
+        let circle = [Curve::Arc {
+            center: [27.5, gap, 15.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        extrude(
+            &circle,
+            [0.0, 0.0, 1.0],
+            25.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+    let torus = || {
+        let tube = [Curve::Arc {
+            center: [27.5 + big, 0.0, 25.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: small,
+            start: 0.0,
+            end: TAU,
+        }];
+        revolve(&tube, [27.5, 0.0, 25.0], [0.0, 0.0, 1.0], TAU, true).unwrap()
+    };
+    for (op, want) in [
+        (BooleanOp::Union, torus_volume + cylinder_volume - common),
+        (BooleanOp::Subtract, torus_volume - common),
+        (BooleanOp::Intersect, common),
+    ] {
+        let r = boolean(torus(), cylinder(), op).unwrap().unwrap();
+        let report = r.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: {}", report.text);
+        assert_eq!(r.solid_count().unwrap(), 1, "{op:?}");
+        let v = r.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= slack,
+            "{op:?}: volume {v}, closed form {want}"
+        );
+    }
+}
+
 /// #24628: a ring joined on a disc of its outside radius, overlapping the disc's top by a
 /// hair, is one body. The two seams lie along each other over the overlap; at 0.001 to
 /// 0.01 the ends of that shared piece of seam became one proto vertex, the rim circles were
