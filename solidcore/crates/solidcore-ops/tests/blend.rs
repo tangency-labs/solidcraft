@@ -7947,6 +7947,121 @@ fn a_round_along_a_whole_circle_builds_alike_on_both_ends_of_a_mirrored_ring() {
     }
 }
 
+/// tangency-labs/solidcraft#30375: a 50 x 36 x 10 block with a 32 x 20 pocket 4 deep whose walls
+/// have 1 degree of draft, and an R4 boss centred on the top of the pocket's +x wall, 4.5 high,
+/// so half of it stands in the pocket: a part mirror symmetric about y = 0. The pocket's floor
+/// loop is rounded r 1 first; then one of the two upright edges where the boss meets the drafted
+/// wall, at y = +4 or at y = -4, is rounded alone. Each upright edge ends at the top of the boss's
+/// floor round, where its round's rail on the boss dips onto that floor round (the section square
+/// to the drafted edge leans by the draft), a piece off its face that the corner there cuts off.
+/// The edge at y = +4 runs down to that end and the one at y = -4 runs up from it, so the piece is
+/// the last of one rail and the first of the other: the first was taken as a rollover over the
+/// edge where the rail comes back onto its face, which failed ("Unable to Process Rollover") and
+/// was refused as larger than the faces. Both build now, adding material (a concave corner), and
+/// the two are mirror images: equal volumes, within the tolerance the faces are built to.
+#[test]
+fn a_boss_to_drafted_wall_round_after_the_floor_round_builds_alike_on_both_sides() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    rig_fixes();
+    let (depth, boss_r, t) = (4.0_f64, 4.0_f64, det::tan(1.0_f64.to_radians()));
+    let rect = |hx: f64, hy: f64, z: f64| -> Vec<Curve> {
+        let p = [[-hx, -hy], [hx, -hy], [hx, hy], [-hx, hy]];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: [p[i][0], p[i][1], z],
+                end: [p[(i + 1) % 4][0], p[(i + 1) % 4][1], z],
+            })
+            .collect()
+    };
+    let block = make_box([-25.0, -18.0, 0.0], [50.0, 36.0, 10.0]).unwrap();
+    let pocket = extrude(
+        &rect(16.0, 10.0, 10.0),
+        [0.0, 0.0, -1.0],
+        depth,
+        1.0_f64.to_radians(),
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let boss = extrude(
+        &[Curve::Arc {
+            center: [16.0, 0.0, 5.5],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: boss_r,
+            start: 0.0,
+            end: 2.0 * PI,
+        }],
+        [0.0, 0.0, 1.0],
+        4.5,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let cut = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let base = boolean(cut, boss, BooleanOp::Union).unwrap().unwrap();
+    // the floor loop: the pocket's floor is z = 6, its walls drawn in by depth t
+    let (fx, fy, floor_z) = (16.0 - depth * t, 10.0 - depth * t, 10.0 - depth);
+    let floor: Vec<usize> = [
+        [-fx, 0.0, floor_z],
+        [0.0, -fy, floor_z],
+        [0.0, fy, floor_z],
+        [16.0 - boss_r, 0.0, floor_z],
+        [fx, -(fy + boss_r) / 2.0, floor_z],
+        [fx, (fy + boss_r) / 2.0, floor_z],
+    ]
+    .iter()
+    .map(|&p| edge_at(&base, p))
+    .collect();
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &base,
+        Blend::Round,
+        &floor,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    base.check_solid().unwrap();
+    let floored = volume(&base);
+    // the upright edge where the boss meets the wall, at mid height above the floor round
+    let z = (10.0 + floor_z + 1.0) / 2.0;
+    let x = 16.0 - (10.0 - z) * t;
+    let y = (boss_r * boss_r - (x - 16.0) * (x - 16.0)).sqrt();
+    for r in [0.3, 0.6] {
+        let added = |side: f64| {
+            let b = base.copy().unwrap();
+            let e = edge_at(&b, [x, side * y, z]);
+            blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, options)
+                .unwrap_or_else(|e| panic!("r {r}, y {}: {e:?}", side * y));
+            b.check_solid().unwrap();
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "r {r}, y {}",
+                side * y
+            );
+            volume(&b) - floored
+        };
+        let (plus, minus) = (added(1.0), added(-1.0));
+        assert!(plus > 0.0, "r {r}: {plus}");
+        // each round's face lies within the body's largest edge tolerance (under 1e-4 here) of
+        // its exact surface, and is no larger than a quarter turn of radius r along the boss's
+        // whole height: the mirror images' volumes differ by at most twice that much
+        let bound = 2.0 * 1e-4 * (PI / 2.0 * r * 4.5);
+        assert!((plus - minus).abs() < bound, "r {r}: {plus} {minus}");
+    }
+}
+
 /// tangency-labs/solidcore#3441: a block 100 x 60 x 80 whose upright edge at x = y = 0 is
 /// chamfered 30, cut by a hole of radius 12 square to the chamfer face (axis (1, 1, 0) through
 /// (6, -16, 50)). The hole's rim crosses the chamfer's edge with the side face y = 0 at
@@ -8689,6 +8804,331 @@ fn a_round_runs_over_knot_lines_where_a_loft_face_s_normal_turns() {
     assert_eq!(made.dropped, vec![false]);
     let removed = before - volume(&b);
     assert!((removed - 127.1).abs() < 1.0, "removed {removed}");
+}
+
+/// The ruled loft from the rhombus with half-diagonals (`a0`, `b0`) along x and y at z = 0 to
+/// the one with (`a1`, `b1`) at z = `h`, and the round of its crease in the plane y = 0 on
+/// the x > 0 side. The side face in x, y >= 0 is the bilinear patch
+/// `S(u, v) = (a (1 - u), b u, h v)` with `a = a0 + (a1 - a0) v` and `b = b0 + (b1 - b0) v`;
+/// its neighbour across the crease (u = 0) is its mirror image in y = 0. The two are planes
+/// when `a1 / a0 = b1 / b0` and twisted otherwise.
+#[derive(Clone, Copy)]
+struct RhombusLoft {
+    a0: f64,
+    b0: f64,
+    a1: f64,
+    b1: f64,
+    h: f64,
+}
+
+/// A station of [`RhombusLoft`]'s round: the rail's `u`, the ball's centre and its derivative
+/// along the height parameter, and the face's unit normal at the contact and its derivative.
+struct CreaseStation {
+    u: f64,
+    centre: [f64; 3],
+    centre_dv: [f64; 3],
+    normal: [f64; 3],
+    normal_dv: [f64; 3],
+}
+
+impl RhombusLoft {
+    fn body(self) -> Body {
+        let section = |a: f64, b: f64, z: f64| -> Vec<Curve> {
+            let p = [[a, 0.0, z], [0.0, b, z], [-a, 0.0, z], [0.0, -b, z]];
+            (0..4)
+                .map(|i| Curve::Line {
+                    start: p[i],
+                    end: p[(i + 1) % 4],
+                })
+                .collect()
+        };
+        let sections = [
+            section(self.a0, self.b0, 0.0),
+            section(self.a1, self.b1, self.h),
+        ];
+        solidcore_ops::sweep::loft(&sections, 1, true).unwrap()
+    }
+
+    /// The half-diagonals at the height parameter `v`.
+    fn half(self, v: f64) -> (f64, f64) {
+        (
+            self.a0 + (self.a1 - self.a0) * v,
+            self.b0 + (self.b1 - self.b0) * v,
+        )
+    }
+
+    /// The face's outward normal `S_u x S_v` at (u, v), its length, and the unit normal's
+    /// derivatives along u and v.
+    fn normal(self, u: f64, v: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let (da, db, h) = (self.a1 - self.a0, self.b1 - self.b0, self.h);
+        let (a, b) = self.half(v);
+        let big = [b * h, a * h, -a * db * u - b * da * (1.0 - u)];
+        let length = (big[0] * big[0] + big[1] * big[1] + big[2] * big[2]).sqrt();
+        let n = big.map(|c| c / length);
+        // the derivative of a unit vector: the part of the derivative square to it
+        let unit_d = |d: [f64; 3]| {
+            let along = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
+            [0, 1, 2].map(|i| (d[i] - n[i] * along) / length)
+        };
+        (
+            n,
+            unit_d([0.0, 0.0, b * da - a * db]),
+            unit_d([db * h, da * h, -da * db]),
+        )
+    }
+
+    /// The round's station at the height parameter `v`. The ball of radius `r` on both faces
+    /// has its centre `m = S - r n` in the mirror plane: the rail's u is the root of
+    /// `b u - r n_y = 0`, by Newton's method from the flat estimate `r / b`.
+    fn station(self, r: f64, v: f64) -> CreaseStation {
+        let (da, db, h) = (self.a1 - self.a0, self.b1 - self.b0, self.h);
+        let (a, b) = self.half(v);
+        let mut u = r / b;
+        for _ in 0..60 {
+            let (n, n_du, _) = self.normal(u, v);
+            let step = (b * u - r * n[1]) / (b - r * n_du[1]);
+            u -= step;
+            if step.abs() < 1e-15 {
+                break;
+            }
+        }
+        let (n, n_du, n_dv) = self.normal(u, v);
+        // the rail's u along v, from the root's equation
+        let u_dv = -(db * u - r * n_dv[1]) / (b - r * n_du[1]);
+        let point = [a * (1.0 - u), b * u, h * v];
+        let point_dv = [-a * u_dv + da * (1.0 - u), b * u_dv + db * u, h];
+        let normal_dv = [0, 1, 2].map(|i| n_du[i] * u_dv + n_dv[i]);
+        CreaseStation {
+            u,
+            centre: [0, 1, 2].map(|i| point[i] - r * n[i]),
+            centre_dv: [0, 1, 2].map(|i| point_dv[i] - r * normal_dv[i]),
+            normal: n,
+            normal_dv,
+        }
+    }
+
+    /// The round's surface at the station `v` and the fraction `sigma` of its half angle:
+    /// the canal surface `X = m + r d`, `d = cos(phi) e + sin(phi) y`, `phi = sigma phi0`,
+    /// where `sin(phi0) = n_y` and `e` is the unit vector of `(n_x, 0, n_z)` (the contacts
+    /// are at `phi = +-phi0`; `m'` is square to both contact normals, so to `e` and y).
+    /// Returns `X`'s height and `x d_x r J phi0`, the flux of `F = (x, 0, 0)` through the
+    /// surface per unit of v and sigma: `X_v x X_phi = r J d` with
+    /// `J = |m'| + r cos(phi) (e' . m' / |m'|)`.
+    fn canal(self, r: f64, v: f64, sigma: f64) -> (f64, f64) {
+        let s = self.station(r, v);
+        let (n, dn, m, dm) = (s.normal, s.normal_dv, s.centre, s.centre_dv);
+        let c = n[0].hypot(n[2]);
+        let phi0 = n[1].asin();
+        let e = [n[0] / c, n[2] / c];
+        let along = e[0] * dn[0] + e[1] * dn[2];
+        let e_dv = [(dn[0] - e[0] * along) / c, (dn[2] - e[1] * along) / c];
+        let speed = dm[0].hypot(dm[2]);
+        let phi = sigma * phi0;
+        let d_x = phi.cos() * e[0];
+        let x = m[0] + r * d_x;
+        let z = m[2] + r * phi.cos() * e[1];
+        let jacobian = speed + r * phi.cos() * (e_dv[0] * dm[0] + e_dv[1] * dm[2]) / speed;
+        (z, x * d_x * r * jacobian * phi0)
+    }
+
+    /// What the round of radius `r` removes: the region between the two faces' strips from
+    /// the crease to the rails, the canal surface and the planes z = 0 and z = h. By the
+    /// divergence theorem with `F = (x, 0, 0)` (no flux through the two planes), it is the
+    /// flux out through the two strips, `2 h int a b (u_r - u_r^2 / 2) dv` over v in
+    /// [0, 1] (`x N_x = a (1 - u) b h` over u up to the rail), less the flux through the
+    /// canal surface between the planes: twice the integral of [`Self::canal`]'s second
+    /// value over sigma in [0, 1] and v between the roots of `X_z = 0` and `X_z = h` (the
+    /// bilinear patch runs on past v in [0, 1], and the canal surface with it). Each
+    /// integral by a 40-point Gauss-Legendre rule (80 points give the same 12 digits).
+    fn round_removes(self, r: f64) -> f64 {
+        let strips = 2.0
+            * self.h
+            * gauss(
+                &|v| {
+                    let (a, b) = self.half(v);
+                    let u = self.station(r, v).u;
+                    a * b * (u - 0.5 * u * u)
+                },
+                0.0,
+                1.0,
+                40,
+                1,
+            );
+        // where the canal surface's line at `sigma` crosses the height z, from `v`
+        let crossing = |sigma: f64, z: f64, mut v: f64| {
+            for _ in 0..80 {
+                let slope =
+                    (self.canal(r, v + 1e-6, sigma).0 - self.canal(r, v - 1e-6, sigma).0) / 2e-6;
+                let step = (self.canal(r, v, sigma).0 - z) / slope;
+                v -= step;
+                if step.abs() < 1e-15 {
+                    break;
+                }
+            }
+            v
+        };
+        let canal = gauss(
+            &|sigma| {
+                let (v0, v1) = (crossing(sigma, 0.0, 0.0), crossing(sigma, self.h, 1.0));
+                gauss(&|v| self.canal(r, v, sigma).1, v0, v1, 40, 1)
+            },
+            0.0,
+            1.0,
+            40,
+            1,
+        );
+        strips - 2.0 * canal
+    }
+}
+
+/// #30537: a round on the crease between two twisted faces of a ruled loft. The loft runs
+/// from the rhombus with half-diagonals (40, 20) at z = 0 to the square with (10, 10) at
+/// z = 30, so its side faces are bilinear patches, not planes, and the crease in y = 0 runs
+/// from (40, 0, 0) to (10, 0, 30). Continued past the square the two faces of the crease
+/// become tangent to each other on the line x = 0, z = 40, where their rulings converge.
+/// The round's trace ran on past the edge's end over the faces' continuations (it does, to
+/// reach the faces that end the round), came to that line, where the round's two contacts
+/// become one point and the offsets' intersection branches, and went on along the other
+/// branch: the surface then had a point section between its ends, off one rail by 3.8e-5,
+/// which the skin refused. The round failed at every radius (the surface was not made).
+/// Upside down (the square at z = 0) the line lies before the edge's start, on the
+/// extension back from it.
+///
+/// Expected: the round builds at 0.1, 0.75 and 3 as one face on a valid body, (7, 15, 10)
+/// after (6, 12, 8). What it removes is [`RhombusLoft::round_removes`] (0.126857, 7.196185
+/// and 118.542085 of 24 000; the same upside down, by symmetry), within the round's
+/// tolerance of 4e-5 over its face, whose section is less than half a circle and which is
+/// as long as the crease, sqrt(1800): `4e-5 pi r sqrt(1800)`, 5.3e-4, 4.0e-3 and 1.6e-2. The
+/// integration is checked on the loft to the rhombus (10, 5), whose faces are planes with
+/// the normals (1, +-2, 1) / sqrt(6), an angle theta = acos(-1 / 3) apart: its round
+/// removes the prism `r^2 (tan(theta / 2) - theta / 2) sqrt(1800)`, cut by two parallel
+/// planes. The round is tangent to both faces along its rails: sampled at 101 points, each
+/// rail lies within 4e-5 of its face (measured along the face's normal from the face's
+/// point with the same x and z), the round's surface passes within 4e-5 of it, and the
+/// round's normal there is the face's within `2 * 4e-5 / r` (a rail the tolerance off the
+/// exact contact along the face turns the canal surface's normal by `4e-5 / r`).
+#[test]
+fn a_round_on_the_crease_between_two_twisted_loft_faces_ends_its_trace_where_it_closes_up() {
+    use solidcore_ops::face_surface::FaceSurface;
+    use solidcore_ops::query::Query;
+    const TOL: f64 = 4e-5;
+    all_fixes();
+
+    let planar = RhombusLoft {
+        a0: 40.0,
+        b0: 20.0,
+        a1: 10.0,
+        b1: 5.0,
+        h: 30.0,
+    };
+    let theta = (-1.0_f64 / 3.0).acos();
+    let prism = 0.75 * 0.75 * ((0.5 * theta).tan() - 0.5 * theta) * 1800.0_f64.sqrt();
+    assert!(
+        (planar.round_removes(0.75) - prism).abs() < 1e-9,
+        "{} {prism}",
+        planar.round_removes(0.75)
+    );
+
+    let twisted = RhombusLoft {
+        a0: 40.0,
+        b0: 20.0,
+        a1: 10.0,
+        b1: 10.0,
+        h: 30.0,
+    };
+    let upside_down = RhombusLoft {
+        a0: 10.0,
+        b0: 10.0,
+        a1: 40.0,
+        b1: 20.0,
+        h: 30.0,
+    };
+    let rows = [
+        ("twisted", twisted, 0.1),
+        ("twisted", twisted, 0.75),
+        ("twisted", twisted, 3.0),
+        ("upside down", upside_down, 0.1),
+        ("upside down", upside_down, 0.75),
+        ("upside down", upside_down, 3.0),
+    ];
+    for (name, loft, r) in rows {
+        let b = loft.body();
+        let before = b.volume(1e-10).unwrap();
+        assert!(rel(before, 24_000.0) < 1e-12, "{name} r {r}: {before}");
+        let (a_mid, _) = loft.half(0.5);
+        let crease = edge_at(&b, [a_mid, 0.0, 0.5 * loft.h]);
+        let made = blend(&b, Blend::Round, &[crease], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name} r {r}: {e:?}"));
+        assert_eq!(made.dropped, vec![false], "{name} r {r}");
+        assert_eq!(made.made.len(), 1, "{name} r {r}: {:?}", made.made);
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name} r {r}: {}", report.text);
+        assert_eq!(b.counts().unwrap(), [7, 15, 10], "{name} r {r}");
+
+        let removed = before - b.volume(1e-10).unwrap();
+        let want = loft.round_removes(r);
+        let allowed = TOL * PI * r * 1800.0_f64.sqrt();
+        assert!(
+            (removed - want).abs() < allowed,
+            "{name} r {r}: removed {removed:.9}, {want:.9} within {allowed:.1e}"
+        );
+
+        let (record, _) = b.to_record().unwrap();
+        let query = Query::new(&record);
+        let round = FaceSurface::of(&record, made.made[0]).unwrap();
+        let middle = round.domain().map(|d| 0.5 * (d[0] + d[1]));
+        let mut rails = 0;
+        for e in 0..record.edges.len() {
+            if !query.edge_faces(e).contains(&made.made[0]) {
+                continue;
+            }
+            let [t0, t1] = query.edge_interval(e).unwrap();
+            let height = |t: f64| query.edge_at(e, t).unwrap().0.z;
+            if (height(t1) - height(t0)).abs() < 0.5 * loft.h {
+                // one of the round's two arcs on the end planes
+                continue;
+            }
+            rails += 1;
+            for i in 0..=100 {
+                let (p, _) = query
+                    .edge_at(e, t0 + (t1 - t0) * f64::from(i) / 100.0)
+                    .unwrap();
+                // the face's point with the rail point's x and z, and its normal there (the
+                // face in y < 0 is the mirror image)
+                let v = p.z / loft.h;
+                let (a, half_b) = loft.half(v);
+                let u = 1.0 - p.x / a;
+                let (n, _, _) = loft.normal(u, v);
+                let off_face = (p.y.abs() - half_b * u) * n[1];
+                assert!(
+                    off_face.abs() < TOL,
+                    "{name} r {r}: the rail (edge {e}) is {off_face:e} off its face at {p:?}"
+                );
+                let on_round = round.closest_point([p.x, p.y, p.z], middle).unwrap();
+                assert!(
+                    on_round.distance < TOL,
+                    "{name} r {r}: the round is {:e} off its rail (edge {e}) at {p:?}",
+                    on_round.distance
+                );
+                let face_normal = [n[0], n[1] * p.y.signum(), n[2]];
+                let m = round.normal(on_round.uv).unwrap();
+                let cross = [
+                    m[1] * face_normal[2] - m[2] * face_normal[1],
+                    m[2] * face_normal[0] - m[0] * face_normal[2],
+                    m[0] * face_normal[1] - m[1] * face_normal[0],
+                ];
+                let dot = m[0] * face_normal[0] + m[1] * face_normal[1] + m[2] * face_normal[2];
+                let kink = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+                    .sqrt()
+                    .atan2(dot.abs());
+                assert!(
+                    kink < 2.0 * TOL / r,
+                    "{name} r {r}: the round meets its face at {kink:e} rad on edge {e} at {p:?}"
+                );
+            }
+        }
+        assert_eq!(rails, 2, "{name} r {r}");
+    }
 }
 
 /// A slot of width 9, its arc centres 20 apart along y, in the plane z = `z` with its centre
@@ -14853,6 +15293,51 @@ fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
     }
 }
 
+/// #30374: [`pocket_with_boss`]'s floor rounded r 0.4, 0.5 and 0.55, below the 0.70 mm piece
+/// that the boss's seam at 35.13 degrees cuts off its floor edge. The piece is longer than
+/// the round, but it lies in the corner the round makes with the side wall's: the ball
+/// touching the floor, the boss and the side wall at y = 4 has its centre at 6 + r from the
+/// boss's axis and 4 - r from the wall, so it touches the boss at
+/// atan2(4 - r, sqrt((6 + r)^2 - (4 - r)^2)) = 34.23, 32.58 and 31.78 degrees from the
+/// pocket's axis, short of the seam, and the corner's round runs on past the seam into the
+/// piece that the piece's own round does not reach. It was refused (too large, with no place
+/// or size; at 0.55 a size of 0.5046 that 0.5 did not build either). Where the floor edges
+/// meet at the corner at 48.19 degrees (the boss's tangent there, 41.81 degrees from the
+/// pocket's axis, against the wall), the ball against both walls reaches cot(24.09 degrees)
+/// = 2.236 r along each, past the piece (0.6996) from r 0.313. The round now joins the boss's
+/// two faces as #23833's test does, and each radius rounds the body as its mirror image does,
+/// with the same counts and the same added volume within the bound of that test (four times the
+/// body's tolerance times [`POCKET_WITH_BOSS_AREA`]).
+#[test]
+fn a_pocket_floor_round_whose_corner_runs_past_a_boss_s_seam_builds_like_its_mirror_image() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSS_AREA;
+    for r in [0.4, 0.5, 0.55] {
+        let mut added = Vec::new();
+        // (the boss's wall, the floor loop's edges)
+        for (wall, n) in [(-15.0, 5), (15.0, 4)] {
+            let case = format!("r {r}, the boss on x = {wall}, its seam at 35.13 degrees");
+            let (b, picks) = pocket_with_boss(wall, 35.13);
+            assert_eq!(picks.len(), n, "{case}: the floor loop's edges");
+            let before = b.volume(1e-10).unwrap();
+            blend(&b, Blend::Round, &picks, &vec![r; n], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: the floor does not round: {e:?}"));
+            assert!(b.is_manifold_solid().unwrap(), "{case}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            // 4 rounds, as with the seam in the wall (#23833's test)
+            assert_eq!(b.counts().unwrap(), [15, 32, 20], "{case}: after");
+            added.push(b.volume(1e-10).unwrap() - before);
+        }
+        assert!(
+            (added[0] - added[1]).abs() <= bound,
+            "r {r}: the seam side added {}, the mirror image {}",
+            added[0],
+            added[1]
+        );
+    }
+}
+
 /// #23833's plate with its floor loop chamfered 1 along the walls and 0.5 along the floor
 /// (`chamfer_sides`, the first distance along each edge's wall, the face whose outward normal
 /// points least up; for the boss's two pieces, the two faces its seam splits). With the seam at
@@ -20768,6 +21253,60 @@ fn corner_rounds_far_from_origin_pass_pole_check_and_build() {
     }
 }
 
+/// SolidCraft #28718: a frustum (radius 9.7 to 9.7 + 2 tan 30°, 2 high, half-angle 30°) cut by
+/// a plane 0.3 in from its side turned `e` off the generator, the cut's edge rounded 0.5. Near
+/// the generator the offsets' section is an ellipse or hyperbola whose centre runs off to
+/// thousands of times the spine's size (`B pn / L`), and its segments, built about that
+/// centre, carried rounding the exact check of the spine refused: e = 1e-10, ±1e-7, 1e-5 and
+/// 1e-4 failed, where e = 0 (a parabola), 3e-4 and ±1e-3 built. Now every e builds a valid
+/// body, and the volume the round removes is smooth in e: within 2e-11 of the quadratic
+/// through what main built at e = -1e-3, 0 and 1e-3 (2.919221423e-4, 2.900958351e-4 and
+/// 2.882961231e-4), whose curvature term is 1.3e-8 at 1e-3 and whose next would be far below.
+#[test]
+fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let (s30, c30) = det::sin_cos(PI / 6.0);
+    let t30 = s30 / c30;
+    let a = 9.7;
+    let p0x = a - 0.3 / c30;
+    // what main removed at e = 0, its slope and curvature from e = ±1e-3
+    let (r0, slope, curve) = (
+        2.900_958_351_119_698e-4,
+        -1.813_009_589_568_537e-3,
+        1.329_760_834_778_426e-2,
+    );
+    for e in [
+        0.0, 1e-10, 1e-7, -1e-7, 1e-5, 1e-4, -1e-4, 3e-4, 1e-3, -1e-3,
+    ] {
+        let cone = make_cone([0.0; 3], a, a + 2.0 * t30, 2.0).unwrap();
+        let cutter = make_box([p0x, -15.0, -15.0], [30.0, 30.0, 30.0]).unwrap();
+        let map = rotation([p0x, 0.0, 0.0], [0.0, 1.0, 0.0], PI / 6.0 + e).unwrap();
+        cutter.transform(&map).unwrap();
+        let body = boolean(cone, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        // the cut's edge at height 1: x = p0x + z tan 30°, on the cone's radius a + z tan 30°
+        let (z, r) = (1.0, a + t30);
+        let x = p0x + z * t30;
+        let edge = nearest_edge(&body, [x, ((r - x) * (r + x)).sqrt(), z]);
+        let before = volume(&body);
+        blend(&body, Blend::Round, &[edge], &[0.5], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("e {e:e}: {err}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "e {e:e}: {report}");
+        let removed = before - volume(&body);
+        let expected = r0 + slope * e + curve * e * e;
+        assert!(
+            (removed - expected).abs() < 2e-11,
+            "e {e:e}: removed {removed:e} against {expected:e}"
+        );
+        let (record, _) = body.to_record().unwrap();
+        let (read, _) =
+            Body::from_record(&record, true).unwrap_or_else(|err| panic!("e {e:e}: {err}"));
+        assert!(read.check(CheckLevel::All).unwrap().is_valid(), "e {e:e}");
+    }
+}
+
 /// Regression for #30042: rounding the 8-edge top loop of a 60x40x25 block whose 4 vertical
 /// corners are already rounded to the same radius must build far from the origin just as at
 /// the origin (both solid at `r = 5` and shelled to wall 5 with bottom removed at `r = 4`),
@@ -20896,6 +21435,118 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
             matches!(err, Error::TooLarge { .. }),
             "{label}: expected TooLarge at 229m, got {err:?}"
         );
+    }
+}
+
+/// A plate 60 x 40 x 20 (x -30..30, y -20..20, z 0..20) with a channel 10 wide (y -5..5) cut
+/// in from above, from x -20 to its end wall x 20: its floor z 3 turns up into the end wall
+/// through a quarter-circle cove of radius `cove` (centre x 20 - `cove`, z 3 + `cove`), so on
+/// each side wall the floor's edge runs on tangentially into the cove's edge. The channel's
+/// profile is drawn on the wall y -5 and swept to y 5.
+fn cove_channel(cove: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let plate = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let at = |x: f64, z: f64| [x, -5.0, z];
+    let x0 = 20.0 - cove;
+    let profile = [
+        Curve::Line {
+            start: at(20.0, 21.0),
+            end: at(-20.0, 21.0),
+        },
+        Curve::Line {
+            start: at(-20.0, 21.0),
+            end: at(-20.0, 3.0),
+        },
+        Curve::Line {
+            start: at(-20.0, 3.0),
+            end: at(x0, 3.0),
+        },
+        Curve::Arc {
+            center: at(x0, 3.0 + cove),
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: cove,
+            start: -PI / 2.0,
+            end: 0.0,
+        },
+        Curve::Line {
+            start: at(20.0, 3.0 + cove),
+            end: at(20.0, 21.0),
+        },
+    ];
+    let channel = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(plate, channel, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// #30373: the channel of [`cove_channel`] (cove 2.5) and its mirror image in y = 0, the same
+/// solid, with both upright edges where the end wall meets the side walls rounded r, then one
+/// floor edge rounded r alone (the round ends where its edge runs on into the cove). Each of
+/// the four floor rounds (either side of either body) is the same round reflected, so they
+/// build alike: one closed valid solid each, of one volume. Before the fix the mirror's y -5
+/// floor round (the image of the channel's y 5 one) was refused as larger than its faces
+/// (`NoRoom`): its side wall's rail, judged first
+/// (the rails' order follows the edge's direction), crossed the cove's cylinder continued at
+/// two points equally far from the edge's end (x = 17.5 -+ sqrt(r (5 - r)), z = 3 + r), and
+/// rounding picked the one past the cove's short edge, though its floor rail's side, the
+/// tangent seam into the cove, rules that end out of the end-face judgment.
+///
+/// The floor round runs the whole floor edge (x -20 to 17.5) square to it, so it adds at least
+/// its constant section, (1 - pi / 4) r^2, over 37.5.
+#[test]
+fn a_floor_round_running_on_into_a_cove_builds_alike_on_both_sides_of_a_mirrored_channel() {
+    use solidcore_ops::affine::reflection;
+    all_fixes();
+    let mirror = reflection([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    for r in [2.0, 2.25] {
+        let mut volumes = Vec::new();
+        for mirrored in [false, true] {
+            for side in [5.0, -5.0] {
+                let body = cove_channel(2.5);
+                if mirrored {
+                    body.transform(&mirror).unwrap();
+                }
+                for y in [5.0, -5.0] {
+                    let e = edge_at(&body, [20.0, y, 12.75]);
+                    blend(&body, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+                }
+                let before = volume(&body);
+                let floor = edge_at(&body, [-1.25, side, 3.0]);
+                let made = blend(&body, Blend::Round, &[floor], &[r], &[], Corners::Filled);
+                assert!(
+                    made.is_ok(),
+                    "r {r}, mirrored {mirrored}, side {side}: {made:?}"
+                );
+                assert_eq!(
+                    body.solid_count().unwrap(),
+                    1,
+                    "r {r}, mirrored {mirrored}, side {side}"
+                );
+                assert!(
+                    body.check(CheckLevel::All).unwrap().is_valid(),
+                    "r {r}, mirrored {mirrored}, side {side}"
+                );
+                let added = volume(&body) - before;
+                let section = (1.0 - PI / 4.0) * r * r;
+                assert!(
+                    added > section * 37.5,
+                    "r {r}, mirrored {mirrored}, side {side}: added {added}"
+                );
+                volumes.push(volume(&body));
+            }
+        }
+        for v in &volumes {
+            assert!(rel(*v, volumes[0]) < 1e-9, "r {r}: {volumes:?}");
+        }
     }
 }
 

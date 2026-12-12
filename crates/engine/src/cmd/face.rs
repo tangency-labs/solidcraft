@@ -97,6 +97,23 @@ pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
 }
 
+/// The body and outward normal of the mesh body's facet at the world point `p` of `st`; `None`
+/// when the face there belongs to a B-rep body, or is not near `p`.
+pub(crate) fn mesh_facet(st: &solidcraft_doc::ModelState, p: Vec3) -> Option<(String, Vec3)> {
+    let (m, f, d, name) = face_at_state(st, p, None).ok().flatten()?;
+    if !near_face(&m, d) || !st.body(&name)?.body.is_mesh() {
+        return None;
+    }
+    let normal = m
+        .triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == f)
+        .filter_map(|(t, _)| m.tri(t))
+        .find_map(|[a, b, c]| (b - a).cross(c - a).normalized());
+    normal.map(|n| (name, n))
+}
+
 /// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)? A face
 /// is planar when its exact surface is a plane; a mesh body's facet when its triangles all face
 /// one way.
