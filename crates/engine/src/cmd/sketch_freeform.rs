@@ -495,9 +495,8 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let ends = curve.kind.ends();
     let construction = curve.construction;
-    // Each kept interval is one curve: a spline's spans join into one spline, and an ellipse's
-    // quarters (conics) into one rational spline. An interval inside one quarter of an ellipse
-    // stays the conic it is.
+    // Each kept interval is one curve: spline spans join into one spline, while
+    // ellipse intervals keep their shared shape drivers as elliptical arcs.
     let spline = matches!(curve.kind, CurveKind::Spline { .. });
     let ellipse = match curve.kind {
         CurveKind::Ellipse { c, m, r } | CurveKind::EllipticalArc { c, m, r, .. } => Some((c, m, r)),
@@ -554,15 +553,6 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
             }
         }
     }
-    if ellipse.is_some() {
-        let first = made.first().copied().ok_or_else(|| bad(cmd, "empty ellipse interval"))?;
-        for constraint in &mut sk.constraints {
-            constraint.kind.remap(&Some, &|c| Some(if c == ci { first } else { c }));
-        }
-        for &other in made.iter().skip(1) {
-            sk.add_constraint(ConstraintKind::Equal { a: first, b: other }, None)?;
-        }
-    }
     // The original spline goes away. A cut can now use the held point as its endpoint.
     // Keep the IDs of other point-on-curve constraints by moving them to their new pieces.
     let mut held: std::collections::BTreeMap<_, _> = boundary_points(sk, ci).collect();
@@ -595,6 +585,16 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
             }
         }
         held.retain(|p, _| !belongs.contains(p));
+    }
+    // Route held points to their surviving intervals before remapping shape drivers.
+    if ellipse.is_some() {
+        let first = made.first().copied().ok_or_else(|| bad(cmd, "empty ellipse interval"))?;
+        for constraint in &mut sk.constraints {
+            constraint.kind.remap(&Some, &|c| Some(if c == ci { first } else { c }));
+        }
+        for &other in made.iter().skip(1) {
+            sk.add_constraint(ConstraintKind::Equal { a: first, b: other }, None)?;
+        }
     }
     let ids: Vec<String> = made.iter().filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())).collect();
     // The removed piece, for previews (`sketch.trim.path`).

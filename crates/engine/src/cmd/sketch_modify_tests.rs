@@ -10091,3 +10091,27 @@ fn trimmed_dimensioned_ellipse_profile_and_round_trip() {
     let expected = area * 5.0;
     assert!((actual - expected).abs() <= expected * 1e-9, "{actual} != {expected}");
 }
+
+#[test]
+fn broken_ellipse_routes_attachments_to_their_surviving_arc() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor": [0, 10]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [0, -20]], "ids": ["tail"]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "tail.start", "b": "e1"}));
+    run(&mut s, "sketch.break", json!({"curve": "e1", "points": [[15, 0], [-15, 0]]}));
+    let sk = sketch(&s);
+    let tail = sk.curve_index("tail").unwrap();
+    let point = sk.curves[tail].kind.ends().unwrap().0;
+    let arc = sk.constraints.iter().find_map(|constraint| match constraint.kind {
+        ConstraintKind::PointOnCurve { p, c } if p == point => Some(c),
+        _ => None,
+    })
+    .expect("the attachment survives the break");
+    let CurveKind::EllipticalArc { a, b, .. } = sk.curves[arc].kind else {
+        panic!("attachment must reference an elliptical arc");
+    };
+    // The lower CCW half runs from the negative to the positive major extremum.
+    assert!(sk.point(a).unwrap().x < -14.999999);
+    assert!(sk.point(b).unwrap().x > 14.999999);
+}
