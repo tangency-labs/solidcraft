@@ -2107,7 +2107,7 @@ fn strict_keeps_the_shell_and_draft_errors() {
         ("solid.shell", json!({"faces": null, "thickness": 1})),
         ("solid.shell", json!({"faces": 5, "thickness": 1})),
         ("solid.shell", json!({"faces": [true], "thickness": 1})),
-        ("solid.shell", json!({"faces": vec![[0, 0, 0]; 1001], "thickness": 1})),
+        ("solid.shell", json!({"faces": vec![[0, 0, 0]; crate::schema::MAX_FACE_PICKS + 1], "thickness": 1})),
         ("solid.draft", json!({"angle": 3, "neutral": "XY"})),
         ("solid.draft", json!({"faces": [], "angle": 3, "neutral": "XY"})),
         ("solid.draft", json!({"faces": [[1, 2]], "angle": 3, "neutral": "XY"})),
@@ -2126,6 +2126,25 @@ fn strict_keeps_the_shell_and_draft_errors() {
         let off = cube(ParamCheck::Off).execute(id, &p).err().map(|e| e.to_string());
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(cube(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()), off, "{id} {p}");
+    }
+}
+
+/// #28161: a finely faceted body has thousands of small faces in the region the user opens, and
+/// the report sent 2306 picks. Shell takes them: here 2306 different points on the cube's top
+/// face, with the check off and in strict. A list over the limit is refused with the number sent.
+#[test]
+fn shell_takes_the_2306_picked_faces_of_the_report() {
+    let picks: Vec<Value> = (0..2306).map(|i| json!([1.0 + f64::from(i % 50) * 0.36, 1.0 + f64::from(i / 50) * 0.36, 20])).collect();
+    assert!(picks.len() > 1000);
+    let p = json!({"faces": picks, "thickness": 2});
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        cube(level).execute("solid.shell", &p).unwrap_or_else(|e| panic!("{level:?}: {e}"));
+    }
+    let sent = crate::schema::MAX_FACE_PICKS + 1;
+    let too_many = json!({"faces": vec![[10, 10, 20]; sent], "thickness": 2});
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let error = cube(level).execute("solid.shell", &too_many).err().map(|e| e.to_string());
+        assert_eq!(error.as_deref(), Some("invalid parameters for `solid.shell`: select 1…20000 faces, not 20001"), "{level:?}");
     }
 }
 

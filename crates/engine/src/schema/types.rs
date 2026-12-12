@@ -1536,14 +1536,34 @@ impl JsonSchema for EdgeRef {
     }
 }
 
-/// A list of 1 to 1000 picks, with the handler's messages for the list itself. Like the handler,
+/// The most faces one command takes in a `faces` list (#28161). A finely faceted body, such as a
+/// converted mesh, has thousands of small faces in one region, so the limit is far above what a
+/// user picks. It stays a limit because input is hostile.
+pub const MAX_FACE_PICKS: usize = 20_000;
+
+/// The refusal for a `faces` list of `sent` items, when it is empty or longer than
+/// [`MAX_FACE_PICKS`]. The handler (`features::face_points`) and [`FaceRefs`] both give it.
+pub fn face_count_message(sent: usize) -> String {
+    format!("select 1…{MAX_FACE_PICKS} faces, not {sent}")
+}
+
+/// The refusal for an `edges` list that is empty or longer than [`MAX_EDGE_PICKS`].
+fn edge_count_message(_sent: usize) -> String {
+    "select 1…1000 edges".into()
+}
+
+/// The most edges one command takes in an `edges` list.
+const MAX_EDGE_PICKS: usize = 1000;
+
+/// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
+/// the message for a list of the wrong length from the number of items sent. Like the handler,
 /// it refuses `null`: an optional field of this type takes `present`.
 ///
 /// The handler looks each pick up in the design before reading the next, so a call with a pick
 /// that finds nothing and a later malformed one fails today on the first and in strict on the
 /// second.
 macro_rules! pick_list {
-    ($(#[$doc:meta])* $name:ident, $item:ty, $not_list:literal, $count:literal, $description:literal) => {
+    ($(#[$doc:meta])* $name:ident, $item:ty, $not_list:literal, $max:expr, $count:expr, $description:literal) => {
         $(#[$doc])*
         #[derive(Clone, Debug, PartialEq)]
         pub struct $name(pub Vec<$item>);
@@ -1552,8 +1572,8 @@ macro_rules! pick_list {
             fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
                 let v = Value::deserialize(d)?;
                 let items = v.as_array().ok_or_else(|| D::Error::custom(whole($not_list)))?;
-                if items.is_empty() || items.len() > 1000 {
-                    return Err(D::Error::custom(whole($count)));
+                if items.is_empty() || items.len() > $max {
+                    return Err(D::Error::custom(whole($count(items.len()))));
                 }
                 items.iter().map(|item| <$item>::deserialize(item).map_err(D::Error::custom)).collect::<Result<_, _>>().map($name)
             }
@@ -1565,7 +1585,7 @@ macro_rules! pick_list {
             }
             fn json_schema(generator: &mut SchemaGenerator) -> Schema {
                 let item = generator.subschema_for::<$item>();
-                json_schema!({"description": $description, "type": "array", "items": item, "minItems": 1, "maxItems": 1000})
+                json_schema!({"description": $description, "type": "array", "items": item, "minItems": 1, "maxItems": $max})
             }
         }
     };
@@ -1578,15 +1598,17 @@ pick_list!(
     FaceRefs,
     FaceRef,
     "`faces` must be a list of points or face names",
-    "select 1…1000 faces",
-    "The faces, 1 to 1000."
+    MAX_FACE_PICKS,
+    face_count_message,
+    "The faces, 1 to 20000."
 );
 pick_list!(
     /// The `edges` of `solid.fillet` and `solid.chamfer`, as `features::edge_points` reads them.
     EdgeRefs,
     EdgeRef,
     "`edges` must be a list",
-    "select 1…1000 edges",
+    MAX_EDGE_PICKS,
+    edge_count_message,
     "The edges, 1 to 1000."
 );
 

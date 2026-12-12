@@ -2159,7 +2159,7 @@ impl JsonSchema for ShellFaces {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The faces to open, 1 to 1000 points or face names; or an empty list for a closed hollow body, its void sealed inside.",
+            "description": "The faces to open, 1 to 20000 points or face names; or an empty list for a closed hollow body, its void sealed inside.",
             "anyOf": [{"type": "array", "maxItems": 0}, generator.subschema_for::<FaceRefs>()]
         })
     }

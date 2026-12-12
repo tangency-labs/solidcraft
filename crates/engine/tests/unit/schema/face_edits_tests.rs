@@ -47,7 +47,7 @@ fn schemas_and_the_key_check_agree() {
 /// helper's sketch, which has no body; the distances need the cube's face.
 #[test]
 fn strict_keeps_todays_errors() {
-    let many = vec![[0, 0, 0]; 1001];
+    let many = vec![[0, 0, 0]; crate::schema::MAX_FACE_PICKS + 1];
     assert_strict_keeps_todays_errors(&[
         ("face.delete", json!({})),
         ("face.delete", json!({"faces": null})),
