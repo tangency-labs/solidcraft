@@ -1459,3 +1459,16 @@ fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
         assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
     }
 }
+
+/// A face pick no face holds was picked off every face: the refusal says so, with the point,
+/// instead of "the selected planar face no longer exists", which blamed a face that was never
+/// there. The middle of a top face with a hole through it is in the hole.
+#[test]
+fn a_face_pick_off_every_face_says_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"}));
+    run(&mut s, "solid.cylinder", json!({"base": [5, 5, 0], "axis": [0, 0, 1], "height": 10, "radius": 2, "operation": "cut"}));
+    let error = s.execute("sketch.create", &json!({"plane": {"face": [5, 5, 10]}})).unwrap_err().to_string();
+    assert!(error.contains("no face of a body is at [5, 5, 10]; pick a point on a flat face"), "{error}");
+    assert!(!error.contains("no longer exists"), "{error}");
+}
