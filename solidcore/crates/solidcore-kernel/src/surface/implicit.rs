@@ -214,12 +214,23 @@ pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
 ///
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
 pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
-    // A control point or weight that is not a number lies on no section: checked on the whole
-    // net first, since an axis the section does not read is set aside patch by patch below
-    // (#30695 review).
-    if form
-        .gw_nurb()
-        .is_some_and(|nurb| net_size(nurb, Vec3::ZERO).is_none())
+    // A control point that is not a number, a weight that is not positive (no point where the
+    // homogeneous denominator vanishes), or a section origin that is not a number lies on no
+    // section: checked on the stored values first, since an axis the section does not read is
+    // set aside patch by patch below, and without a size bound, so a long finite extent the
+    // section ignores is still left to the residual (#30695 review).
+    let origin = match *c {
+        ConicSection::Sweep { origin, .. } | ConicSection::Turn { origin, .. } => origin,
+    };
+    let refused = |c: &crate::nurbs::math::CPoint| {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        !(c.x.is_finite() && c.y.is_finite() && z.is_finite() && w.is_finite() && w > 0.0)
+    };
+    if !(origin.x.is_finite() && origin.y.is_finite() && origin.z.is_finite())
+        || form
+            .gw_nurb()
+            .is_some_and(|nurb| nurb.rows().flatten().any(refused))
     {
         return Ok(false);
     }
@@ -780,17 +791,20 @@ fn moved<'a>(
     for c in points {
         // (stored weighted when rational: H, homogeneous either way)
         let wi = if c.w == NOW { 1.0 } else { c.w };
-        let hm = c.x.abs().max(c.y.abs()).max(c.z.abs());
+        // a net in the XY plane stores no Z: it is 0, as for the net's other readers
+        // (#30695 review)
+        let cz = if c.z == NOZ { 0.0 } else { c.z };
+        let hm = c.x.abs().max(c.y.abs()).max(cz.abs());
         absolute = absolute.max(hm + om * wi.abs());
         for (a, (h, o)) in
             absolutes
                 .iter_mut()
-                .zip([(c.x, origin.x), (c.y, origin.y), (c.z, origin.z)])
+                .zip([(c.x, origin.x), (c.y, origin.y), (cz, origin.z)])
         {
             *a = a.max(h.abs() + o.abs() * wi.abs());
         }
         // X W = H - O W
-        let xw = Vec3::new(c.x, c.y, c.z) - origin * wi;
+        let xw = Vec3::new(c.x, c.y, cz) - origin * wi;
         x[0].push(xw.x);
         x[1].push(xw.y);
         x[2].push(xw.z);
@@ -4986,6 +5000,16 @@ mod tests {
             assert!(
                 !lies_on_conic(&net, &sweep([3.0 + 1e-6, 0.0], w)).unwrap(),
                 "shift {shift:?}: foot 1e-6 off"
+            );
+            // #30695 review: the forms do not read Z, but an origin that is not a number
+            // refuses before Z is set aside
+            let mut nan_origin = sweep(f0, w);
+            if let ConicSection::Sweep { origin, .. } = &mut nan_origin {
+                origin.z = f64::NAN;
+            }
+            assert!(
+                !lies_on_conic(&net, &nan_origin).unwrap(),
+                "shift {shift:?}: NaN origin"
             );
         }
     }
