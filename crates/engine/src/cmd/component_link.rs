@@ -7139,7 +7139,7 @@ fn relink_placement(
     // A pattern or mirror of this placement can stop working: the reply names each feature that does.
     let failing_before: std::collections::BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
     let warned_before: std::collections::BTreeSet<u64> = s.model.results.iter().filter(|r| r.warning.is_some()).map(|r| r.id).collect();
-    let old_mesh_feature = link_mesh_feature(s, comp, &link).map(|(id, _)| id);
+    let old_mesh_feature = link_mesh_feature(s, comp, link).map(|(id, _)| id);
     let old_solid_bodies = linked_body_entries(s, link.feature);
     let old_mesh_bodies = old_mesh_feature.map(|id| linked_body_entries(s, id)).unwrap_or_default();
     let made = insert_design(s, &insert)?;
@@ -7151,7 +7151,7 @@ fn relink_placement(
     let feature = new_link.feature;
     let new_mesh_feature = link_mesh_feature(s, linked, &new_link).map(|(id, _)| id);
     let geometry_changed = match (s.doc.feature(link.feature), s.doc.feature(feature)) {
-        (Some(was), Some(now)) => !same_import_source(&was.kind, &now.kind) || link_meshes(s, comp, &link) != link_meshes(s, linked, &new_link),
+        (Some(was), Some(now)) => !same_import_source(&was.kind, &now.kind) || link_meshes(s, comp, link) != link_meshes(s, linked, &new_link),
         _ => true,
     };
     warnings.extend(made["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)));
