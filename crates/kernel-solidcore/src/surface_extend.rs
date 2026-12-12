@@ -11,7 +11,12 @@
 //! The face is extended where it is its surface's whole parameter box and the edge is a whole
 //! side of it: the box grows past that side, the sides next to it continue along the surface's
 //! parameter lines, and the face stays one face on the extended surface. Edges picked on two
-//! sides grow the box on both, meeting at the box's corner.
+//! sides grow the box on both, meeting at the box's corner. A face trimmed within its surface
+//! (the edge not a whole side of its box: a trimmed edge) grows its trim instead: the edge moved
+//! out across the surface by the distance, the edges next to it carried along their tangents to
+//! meet it, the surface continued past its box (as the mode says) only where the moved edge
+//! needs it, and the face stays one face (solidcore-ops' Extend, solidcore's
+//! `extend_trim_on_surface`; a plane's trim grows within its plane the same way).
 //!
 //! A body of several faces grows face by face, each extended alone as above and the faces sewn
 //! back together. A side that lengthens is shared with the face next to it: that face grows too,
@@ -26,9 +31,10 @@
 //! ([`crate::untrim`]). A plane's straight edges pushed out with their neighbours lengthened
 //! keep the exact planar extension ([`crate::surfaces::extend`]).
 //!
-//! Refused rather than built: edges between two faces, edges of holes, and (not supported yet)
-//! an edge that is not a whole side of its surface's box (a trimmed edge, whose extension is no
-//! curve SMLib holds exactly).
+//! Refused rather than built: edges between two faces, edges of holes, and a trimmed edge whose
+//! trim cannot grow, with solidcore's reason (an edge next to it carried along its tangent never
+//! meets the moved edge; the moved edge folds over itself, the distance past its radius of
+//! curvature across the surface; the surface cannot be continued where the moved edge runs).
 //!
 //! A fourth mode, law, builds the extension from the picked edges themselves, not from the
 //! surface's box, so a trimmed edge extends too: a ruled strip leaving the edge at a constant
@@ -435,13 +441,23 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
     let mut sheet = sb.tagged(0).map_err(|e| failed("tag", e))?;
     for p in at {
         sheet = sheet.extend_sheet([p.x, p.y, p.z], reach, distance, how).map_err(|e| match e {
-            solidcraft_smlib::Error::Unsupported => KernelError::Invalid(
-                "not supported yet: extending an edge that is not a whole side of its surface's parameter box (a trimmed edge)".into(),
-            ),
+            solidcraft_smlib::Error::Unsupported => KernelError::Invalid("not supported yet: extending this edge".into()),
+            // solidcore-ops' reason for a sheet it cannot extend yet (a trimmed edge whose trim
+            // cannot grow, a sheet no route takes), kept rather than dropped
+            solidcraft_smlib::Error::Unported(why) => KernelError::Invalid(format!("not supported yet: extending this edge: {why}")),
             solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
                 "the surface cannot be extended exactly {distance} mm there: the extension would run past a pole of its surface, wrap round it, or not reach that length"
             )),
             solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid(format!("no edge at {p}")),
+            solidcraft_smlib::Error::NoEffect => KernelError::Invalid(format!(
+                "the extension distance {distance} mm is too short to move the edge: within the body's tolerance or below what the surface's side can carry"
+            )),
+            // the kernel's refusal of this edge at this distance, in its words (the edge's
+            // offset folds over itself or leaves the surface, the surface is singular there)
+            solidcraft_smlib::Error::Rejected { reason, .. } => KernelError::Invalid(format!("the edge at {p} cannot be extended {distance} mm: {reason}")),
+            solidcraft_smlib::Error::Argument => {
+                KernelError::Invalid(format!("the edge at {p} cannot be extended: it is not an edge of its face's outer boundary"))
+            }
             e => failed("extend", e),
         })?;
     }
@@ -461,13 +477,87 @@ fn one_face(body: &Body, at: &[Vec3], distance: f64, mode: ExtendMode) -> Result
     Ok(out.with_checked_history(history, &crate::record::counts(&[body])))
 }
 
+/// Whether `e` refuses an extension for running too far: the picked edge's offset folds over
+/// itself (past its radius of curvature on the surface), leaves the surface, or the grown trim
+/// runs past the surface's continuation or across the face's own outline. A shorter extension
+/// does not.
+fn too_long(e: &KernelError) -> bool {
+    matches!(e, KernelError::Invalid(m) if m.contains("folds over itself")
+        || m.contains("leaves the surface")
+        || m.contains("runs past the surface's continuation")
+        || m.contains("crosses the face's own outline"))
+}
+
+/// The up-to search over `attempt` ([`solidcore_ops::ruled_strip::up_to_target`]), an extension
+/// too long ([`too_long`]) shortened. While it lengthens one again the search takes any failure
+/// as a fold (one so near its fold it cannot be built); any other failure met there is kept
+/// ([`kept_refusal`]) and said where no length cuts at the target, rather than told as a fold.
+fn searched<T>(reach: f64, mut attempt: impl FnMut(f64) -> Result<Option<T>>) -> Result<Reach<T>> {
+    let mut refused = None;
+    let found = solidcore_ops::ruled_strip::up_to_target(
+        reach,
+        |length| {
+            attempt(length).inspect_err(|e| {
+                if !too_long(e) {
+                    refused = kept_refusal(refused.take(), e);
+                }
+            })
+        },
+        too_long,
+    )?;
+    match (found, refused) {
+        (Reach::Cut(cut), _) => Ok(Reach::Cut(cut)),
+        (_, Some(e)) => Err(e),
+        (found, None) => Ok(found),
+    }
+}
+
 /// The faces extended past the target and trimmed back where the target meets them, keeping the
-/// pieces the faces themselves lie in.
+/// pieces the faces themselves lie in. The extension is built [`REACH`] body sizes long; where
+/// that is too long ([`too_long`]: a trimmed edge of a curved face whose offset folds past its
+/// radius of curvature, or leaves the surface), a shorter one is built
+/// ([`solidcore_ops::ruled_strip::up_to_target`] picks the lengths, as a law extension's): only
+/// a target the extension reaches before it is too long is accepted, the target cutting it all
+/// along (no point of its far edge kept). Where the first length builds, the result is that
+/// length's cut, as it always was.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
-    let (long, faces) = continued(body, at, picked, body.size().max(1e-6) * REACH, mode)?;
-    let inside = faces.iter().map(|f| crate::surface_untrim::face_point(body, *f)).collect::<Result<Vec<_>>>()?;
-    let cut = crate::trim_keep(&long, tool, TrimKeep::Regions(&inside))?;
-    Ok(crate::record::after(cut, &long, &crate::record::counts(&[body])))
+    let reach = body.size().max(1e-6) * REACH;
+    // the cut's first refusal (the target misses the extension), said where no length reaches it
+    let mut missed = None;
+    // a length was too long: from then on a cut that keeps part of the far edge has not reached
+    // the target, and a longer length is tried
+    let mut shortened = false;
+    let attempt = |length: f64| -> Result<Option<Body>> {
+        let (long, faces) = match continued(body, at, picked, length, mode) {
+            Ok(made) => made,
+            Err(e) => {
+                shortened |= too_long(&e);
+                return Err(e);
+            }
+        };
+        let inside = faces.iter().map(|f| crate::surface_untrim::face_point(body, *f)).collect::<Result<Vec<_>>>()?;
+        let cut = match crate::trim_keep(&long, tool, TrimKeep::Regions(&inside)) {
+            Ok(cut) => cut,
+            Err(e @ KernelError::Invalid(_)) => {
+                missed.get_or_insert(e);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        if shortened && keeps_far_edge(body, &long, &cut, far_tolerance(body.size(), length))? {
+            return Ok(None);
+        }
+        Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body]))))
+    };
+    match searched(reach, attempt)? {
+        Reach::Cut(cut) => Ok(cut),
+        Reach::Missed => {
+            Err(missed.unwrap_or_else(|| KernelError::Invalid("the extension never reaches the face it extends up to (all along the edges)".into())))
+        }
+        Reach::Folded => {
+            Err(KernelError::Invalid("the extension folds over itself or leaves its surface before it reaches the face it extends up to".into()))
+        }
+    }
 }
 
 /// How far past its edges (picked at `at`) `body` extends to reach past all of `target`: its own
@@ -485,12 +575,42 @@ fn reach_of(body: &Body, at: &[Vec3], target: &Body) -> Result<f64> {
 }
 
 /// The faces extended past the target body and cut where they first run into it, keeping the
-/// pieces the surface's own faces lie in.
+/// pieces the surface's own faces lie in. Where the extension long enough to pass the whole
+/// body ([`reach_of`]) is too long ([`too_long`]), a shorter one is built, as [`up_to`] does:
+/// only a body the extension reaches before it is too long is accepted (the stop says where part
+/// of it never meets the body).
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<Body> {
-    let (long, _) = continued(body, at, picked, reach_of(body, at, target)?, mode)?;
     let inside = (0..body.face_count()).map(|f| crate::surface_untrim::face_point(body, f)).collect::<Result<Vec<_>>>()?;
-    let cut = crate::surface_trim::stop_extension(&long, body, &inside, target)?;
-    Ok(crate::record::after(cut, &long, &crate::record::counts(&[body])))
+    let missed_by = |e: &KernelError| matches!(e, KernelError::Invalid(m) if m.contains("never meets the body"));
+    let mut missed = None;
+    let mut shortened = false;
+    let attempt = |length: f64| -> Result<Option<Body>> {
+        let (long, _) = match continued(body, at, picked, length, mode) {
+            Ok(made) => made,
+            Err(e) => {
+                shortened |= too_long(&e);
+                return Err(e);
+            }
+        };
+        match crate::surface_trim::stop_extension(&long, body, &inside, target) {
+            Ok(cut) => Ok(Some(crate::record::after(cut, &long, &crate::record::counts(&[body])))),
+            // before any length was too long, the stop's refusal is the answer, as it was
+            Err(e) if shortened && missed_by(&e) => {
+                missed.get_or_insert(e);
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match searched(reach_of(body, at, target)?, attempt)? {
+        Reach::Cut(cut) => Ok(cut),
+        Reach::Missed => {
+            Err(missed.unwrap_or_else(|| KernelError::Invalid("part of the extension never meets the body it would extend up to".into())))
+        }
+        Reach::Folded => {
+            Err(KernelError::Invalid("the extension folds over itself or leaves its surface before it reaches the body it extends up to".into()))
+        }
+    }
 }
 
 /// The faces of the picked edges back on their surfaces' bounds: each untrimmed in place, its
@@ -710,6 +830,35 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    /// A trim grown 10 or more crosses its face's own outline; a target 3 out is cut by any
+    /// shorter one. The up-to search shortens past the crossing as past a fold: from 100 it is
+    /// halved to 6.25 (100 / 2^4), which reaches the target.
+    #[test]
+    fn an_up_to_search_shortens_past_a_trim_crossing_its_outline() {
+        let crossing = || KernelError::Invalid("the grown trim crosses the face's own outline".into());
+        let got = searched(100.0, |l| if l >= 10.0 { Err(crossing()) } else { Ok((l >= 3.0).then_some(l)) });
+        assert_eq!(got, Ok(Reach::Cut(6.25)));
+    }
+
+    /// An extension folds from 10 on and a target 8 out is missed short of that; between 5
+    /// (the first that does not fold) and 10 every length fails for another reason (the target
+    /// cuts the surface). Lengthening again, the search takes those failures as folds; their
+    /// reason is said, not a fold.
+    #[test]
+    fn an_up_to_search_says_a_failure_met_lengthening_again() {
+        let other = KernelError::Invalid("the body it extends up to cuts the surface itself".into());
+        let got = searched(20.0, |l| {
+            if l >= 10.0 {
+                Err(KernelError::Invalid("the offset folds over itself".into()))
+            } else if l > 5.0 {
+                Err(other.clone())
+            } else {
+                Ok(None::<f64>)
+            }
+        });
+        assert_eq!(got, Err(other));
+    }
 
     fn rel(a: f64, b: f64) -> f64 {
         (a - b).abs() / b.abs().max(1e-9)
@@ -1093,7 +1242,15 @@ mod tests {
     /// strip (radius 10) cut by the slanted plane z = 15 − y/2 and offset 2 outward. The offset is
     /// the cylinder of radius 12 under the edge C(φ) = (12 cos φ, 12 sin φ, 15 − 5 sin φ),
     /// 0 ≤ φ ≤ π/2, area ∫ 12 (15 − 5 sin φ) dφ = 90π − 60. The edge is no side of the surface's
-    /// box: the other modes refuse it. The law extension at 0°, 3 long, is the ruled surface
+    /// box: the other modes grow its trim across the cylinder (#30989). Unrolled (s = 12φ) the
+    /// edge is z = 15 − 5 sin(s/12), s from 0 to 6π, and moved 3 it is its parallel curve 3
+    /// above: at φ = 0 (slope −5/12, normal (5, 12)/13) it ends at s = 15/13 and is carried on
+    /// along its tangent to the side s = 0, at z = 15 + 36/13 + 25/52 = 18.25; at φ = π/2 (slope
+    /// 0) it meets the side itself, at z = 13. Area: 90π − 60 under the edge, plus the band
+    /// 3L − (9/2) atan(5/12) (L the edge's length, the band turning atan(5/12) toward its far
+    /// side), less what lies before the end normal at φ = 0 (15 · 15/13 + (6/5)(15/13)²), plus
+    /// the carried end's trapezoid under it: 281.7702. The surface is left nowhere, so every mode
+    /// gives it. The law extension at 0°, 3 long, is the ruled surface
     /// C(φ) + v D(φ), 0 ≤ v ≤ 3, D the unit direction tangent to the cylinder, square to the edge
     /// and away from the face; its area ∫∫ |C' × D + v D' × D| dv dφ is integrated here from those
     /// formulas (the far edge is the kernel's fair curve through the rulings' ends, so 1e-3).
@@ -1107,9 +1264,20 @@ mod tests {
         assert!(rel(area(&off), base) < 1e-3, "{} vs {base}", area(&off)); // (measured on meshes)
         let on_edge = |phi: f64| Vec3::new(12.0 * phi.det_cos(), 12.0 * phi.det_sin(), 15.0 - 5.0 * phi.det_sin());
         let at = [on_edge(FRAC_PI_4)];
+        let n = 4000;
+        let length = (0..n)
+            .map(|i| FRAC_PI_2 * (i as f64 + 0.5) / n as f64)
+            .map(|phi| 12.0 * (1.0 + (5.0 / 12.0 * phi.det_cos()).det_powi(2)).sqrt())
+            .sum::<f64>()
+            * (FRAC_PI_2 / n as f64);
+        let s0: f64 = 15.0 / 13.0;
+        let corner: f64 = 15.0 + 36.0 / 13.0 + 5.0 / 12.0 * s0;
+        assert!((corner - 18.25).abs() < 1e-12);
+        let grown = base + 3.0 * length - 4.5 * (5.0f64 / 12.0).det_atan() - (15.0 * s0 + 1.2 * s0 * s0) + s0 * (corner + 15.0 + 36.0 / 13.0) / 2.0;
         for mode in [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature] {
-            let e = extend_surface(&off, &at, &with(mode, ExtendLimit::Distance(3.0), true)).unwrap_err();
-            assert!(e.to_string().contains("trimmed"), "{mode:?}: {e}");
+            let out = extend_surface(&off, &at, &with(mode, ExtendLimit::Distance(3.0), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{mode:?}");
+            assert!(rel(area(&out), grown) < 1e-3, "{mode:?}: {} vs {grown}", area(&out)); // (measured on meshes)
         }
         let out = extend_surface(&off, &at, &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
         // The strip by its formulas.
