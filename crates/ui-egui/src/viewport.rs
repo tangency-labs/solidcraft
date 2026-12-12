@@ -12106,6 +12106,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
+        let mut canvas_took = false;
         if resp.clicked()
             && !menu_click
             && !left_chord
@@ -12117,7 +12118,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
         {
-            if crate::browser_canvas::click(app, &proj, p, key_add, key_toggle) {
+            canvas_took = crate::browser_canvas::click(app, &proj, p, key_add, key_toggle);
+            if canvas_took {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
             } else if app.tool.is_none() && crate::model_gdt::click(app, &proj, p) {
@@ -12277,10 +12279,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A mouse double-click takes the text it clicked, which in Add mode may join an earlier
         // selection. A pen double-tap keeps its own dispatch: it has just selected the whole sketch
         // under it, and opens a text only when that selection is the text alone, as before.
+        // A click a canvas pick took (Trace Region, Calibrate or Straighten Canvas) opens no text.
         if resp.double_clicked()
             && hover_glyph.is_none()
             && !held
             && !dim_edit
+            && !canvas_took
             && app.tool.is_none()
             && app.dialog.is_none()
             && let Some(entity) = if pen_select {
