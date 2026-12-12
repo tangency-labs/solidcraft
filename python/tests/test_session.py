@@ -60,6 +60,19 @@ def test_mistakes_fail_where_they_were_written(d):
         d.call("solid.no_such_command")
 
 
+def test_connect_passes_the_allowed_folders_on(monkeypatch):
+    seen = []
+    monkeypatch.setattr(sc._session, "Client", lambda args, cli=None: seen.append(args))
+    monkeypatch.setattr(sc._session, "Session", lambda client, report=False: None)
+    sc.connect("127.0.0.1:1", allow_paths=["/a", "/b"], extra_args=["--compact"])
+    assert seen == [["--connect", "127.0.0.1:1", "--allow-path", "/a", "--allow-path", "/b", "--compact"]]
+
+
+def test_describe_gives_a_commands_schemas(d):
+    about = d.describe("solid.hole")
+    assert about["id"] == "solid.hole" and "input" in about, about
+
+
 def test_changes_are_relative_to_the_mark(d):
     d.cmd.solid.box(length=10, width=10, height=10, body_name="A")
     d.mark()

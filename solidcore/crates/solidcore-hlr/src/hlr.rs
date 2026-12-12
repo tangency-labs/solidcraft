@@ -197,6 +197,9 @@ pub struct Prepared {
     offset: Vec3,
     lo: Vec3,
     hi: Vec3,
+    /// Every edge is used twice by the faces (a seam twice by its one face) and there is one:
+    /// the faces bound a solid, so a ray that runs inside it leaves it again through them.
+    closed: bool,
     /// What preparing found.
     pub report: PrepareReport,
 }
@@ -634,6 +637,7 @@ fn prepare_until(
     if stop_at_freeform && !report.freeform_faces.is_empty() {
         return Ok(None);
     }
+    let closed = !users.is_empty() && users.iter().all(|u| u.len() == 2);
     let shapes = surfaces.into_iter().zip(groups);
     for (fi, (f, ((surface, analytic), group))) in b.faces.iter().zip(shapes).enumerate() {
         if cancel() {
@@ -691,6 +695,7 @@ fn prepare_until(
         offset,
         lo,
         hi,
+        closed,
         report,
     }))
 }
@@ -4220,13 +4225,104 @@ fn classify_point_counted(
             _ => (0..ctx.scene.len()).any(check),
         }
     };
-    if hidden {
+    // A point the rays left uncertain is still hidden where its ray runs inside its own body.
+    if hidden || (uncertain && runs_inside_its_body(ctx, placement, world, toward, tests)) {
         Visibility::Hidden
     } else if uncertain {
         Visibility::Uncertain
     } else {
         Visibility::Visible
     }
+}
+
+/// Whether the ray toward the viewer from `world`, a point on placement `placement`'s body,
+/// certainly runs inside that body for a while: a point of it a short way along is inside the
+/// body, by the parity of the body's faces a ray from there crosses (#31049). The body's faces
+/// then bound a solid ([`Prepared::closed`]) the ray has to leave again before the viewer, so
+/// the point is hidden whatever an occluder's edge leaves undecided further along (a back edge
+/// whose ray leaves the body exactly through a front edge). It is used only where the visibility
+/// rays left the point uncertain, and says no wherever anything is unsure: a body that is not
+/// closed, a face within a bound of its surface or one that is not a plane, quadric or torus
+/// (whose crossings are all found in closed form), or, in each of three directions tried, a
+/// crossing that grazes, lies near a face's boundary or cannot be placed in or out of its face.
+/// The first direction with none of those answers.
+fn runs_inside_its_body(
+    ctx: &Ctx,
+    placement: usize,
+    world: Vec3,
+    toward: Vec3,
+    tests: &mut usize,
+) -> bool {
+    let Some(q) = ctx.scene.get(placement) else {
+        return false;
+    };
+    let Some(def) = ctx.defs.get(q.body) else {
+        return false;
+    };
+    // Parity needs every crossing: only a plane, quadric or torus is crossed in closed form,
+    // with all its roots. A spline face's grid solve may find one of two crossings in a cell,
+    // and one missed flips the answer, so a body with one is left uncertain.
+    let exact = |f: &FaceData| match f.analytic {
+        Analytic::Other => false,
+        Analytic::Plane => matches!(f.surface, S3::Plane { .. }),
+        _ => true,
+    };
+    if !def.closed || def.faces.iter().any(|f| f.bound > 0. || !exact(f)) {
+        return false;
+    }
+    // A short way along the ray: far past the hits the visibility rays leave out as the point's
+    // own (`eps_own`), and small beside the body.
+    let size = (def.hi - def.lo).len();
+    let step = (1e3 * ctx.eps_own).min(1e-3 * size).max(10. * ctx.eps_own);
+    let inside = q.local(world + toward * step);
+    // Directions no face of a modelled body is likely to run along.
+    let directions = [
+        Vec3::new(0.537_7, 0.329_1, 0.776_1),
+        Vec3::new(-0.612_3, 0.701_9, -0.363_8),
+        Vec3::new(0.243_6, -0.857_2, 0.453_9),
+    ];
+    let mut hits: Vec<Hit> = Vec::new();
+    // The first direction whose every crossing is clear answers; one that is not is left.
+    let parity = directions.iter().find_map(|d| {
+        let d = d.normalized()?;
+        let mut crossings = 0usize;
+        // Each face's box grown by the step, so a face the point lies on or beside is not cut
+        // off by its box's side through the point.
+        let pad = Vec3::new(step, step, step);
+        for f in &def.faces {
+            let Some([l0, l1]) = slab(inside, d, f.lo - pad, f.hi + pad) else {
+                continue;
+            };
+            // From a step behind the point (`slab` starts at it): a surface it lies on, or
+            // within rounding of, is crossed near it on one side or the other, and is seen.
+            let range = [l0.min(-step), l1];
+            if !(range[1] >= range[0]) {
+                continue;
+            }
+            *tests += 1;
+            hits.clear();
+            f.surface.ray_as(&f.analytic, inside, d, range, &mut hits);
+            for h in &hits {
+                // Nearer than half the step, the point may be on either side of the surface.
+                if h.grazing || h.lam.abs() <= 0.5 * step {
+                    return None;
+                }
+                if h.lam < 0. {
+                    continue;
+                }
+                let p = f.surface.point(h.uv);
+                let tol = 2. * f.trim.chord_error + 1e-7 * (f.hi - f.lo).len();
+                if f.trim.near(p, tol) {
+                    return None;
+                }
+                if f.trim.contains(h.uv)? {
+                    crossings += 1;
+                }
+            }
+        }
+        Some(crossings % 2 == 1)
+    });
+    parity == Some(true)
 }
 
 /// Phase timing where a clock exists.

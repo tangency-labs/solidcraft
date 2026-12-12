@@ -356,6 +356,14 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
    passes through a start point on a boundary it runs along, so the point put the curve's UV image
    on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
+   For two cylinder surfaces, the marcher first uses start points whose surface positions agree
+   to rounding and whose tangent grazes at least two domain sides and crosses another
+   (`prioritize_grazing_cylinder_starts`, `p5.rs`). The sides can belong to different domains.
+   Marching from a known boundary point follows the initialization described in [11, §5.8.2.3].
+   At the rim of a round groove, the intersection grazes the groove and the cutter cap. The
+   gap to the cap closes in fourth order. Starting at the rim keeps the known endpoint.
+   Approaching it from the other end can leave the trace short of the rim, so a later trace
+   from the rim finds its first step on an already traced piece and stops.
 5. **Interior start points.** `find_interior_curves` (`adv_surface_intersector.rs`) takes one
    candidate per intersecting leaf pair from the global solve and traces it when the normals are at
    least 5 degrees apart at the guess and 2 degrees at the solution, and the point is not on a curve
@@ -423,6 +431,27 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   It inverts the point on each surface separately, within the trace's domains, and tests the span as usual
   (`step_on_tangent_rim_arch`, `p3.rs`). This keeps a shallow crossing from
   turning onto the rim and overlapping the rim edge.
+- **At a torus-cylinder tacnode.** When a perpendicular-axis cylinder of radius `r_c ≠ r_t`
+  meets a ring torus's flat top or bottom circle at a single internal tangency `P*` (axes `R`
+  apart, extreme generator tangent to the flat circle with both bodies on the same side of the
+  common tangent plane), both surfaces have zero normal curvature along the cylinder axis, so
+  two smooth crossing branches meet tangentially at `P*`. Near `P*`, the surface gap between
+  the branches drops well below the approximation tolerance while the branches are still
+  separated, causing a generic local solve to drift across branches or stall short of `P*`.
+  In local coordinates centred at `P*` with `z = s²`, `step_on_torus_cylinder_tacnode` (`p3.rs`)
+  checks the bracket `[0, s_max]` for the branch equation `(a_t + a_c)(2R + a_t - a_c) = x²`
+  (locally increasing in `s` near `s = 0`), solves for `s` with safeguarded Newton-bisection,
+  computes the exact 3D tangent all the way to `x = 0` (`P*`), inverts onto each surface
+  separately, and ends the half-branch cleanly once `P*` is reached (`terminal_contact`).
+- **Grazing a domain boundary.** When a curve approaches a domain edge at a higher-order
+  tangency (for example, a plane cutting a torus along a boundary tangent to its top circle,
+  approaching the edge quartically), `Extent2d::clip_line` can clip the step to zero as soon as
+  the current point enters `are_same` of the edge while its UV derivative still has a tiny
+  outward component. When `clip_line` returns zero only because the UV derivative is within
+  `EFF_ZERO_SQRT` of parallel to that side and the predicted endpoint still lies inside the
+  domain's boundary slack, `tangent_boundary_step` (`p3.rs`) runs `refine_point` with boundary
+  testing disabled (leaving `refine_point`'s domain clamping and the subsequent
+  `check_in_domains` check on the refined endpoint in place).
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.

@@ -1535,6 +1535,57 @@ fn spine_on_offsets(
     Ok(true)
 }
 
+/// For tests (#28718): [`spine_on_offsets`]'s answer and how much of its rounding the spine
+/// uses, the largest residual coefficient over its tolerance (> 1 fails). The share repeats
+/// the check's arithmetic line for line; the answer is the check's own, and the copy's
+/// pass/fail is asserted equal to it on every spine it measures.
+#[cfg(test)]
+pub(crate) fn spine_offsets_rounding(
+    spine: &BSplineCurve,
+    offsets: &[QuadricEquation; 2],
+    constants: [f64; 2],
+) -> Result<(bool, f64)> {
+    let on = spine_on_offsets(spine, offsets, constants)?;
+    let mut within = true;
+    let mut used = 0.0_f64;
+    let (segs, o) = curve_segments(spine)?;
+    let oa = [o.x, o.y, o.z];
+    let dot3 = |x: &[f64; 3], y: &[f64; 3]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>();
+    for (&(a, b, c), c_terms) in offsets.iter().zip(constants) {
+        let ao = a.map(|row| dot3(&row, &oa));
+        let b1 = [b[0] + ao[0], b[1] + ao[1], b[2] + ao[2]];
+        let c1 = c + dot3(&oa, &ao) + 2.0 * dot3(&b, &oa);
+        let amax = a.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let bmax = b.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        let omax = oa.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+        for (y, v) in &segs {
+            let p = v.p;
+            let vv = v.mul(v);
+            let mut f = vv.combine(c1, &vv, 0.0);
+            for (yi, (bi, arow)) in y.iter().zip(b1.iter().zip(a.iter())) {
+                f = f.combine(1.0, &yi.mul(v), 2.0 * bi);
+                for (yj, aij) in y.iter().zip(arow) {
+                    f = f.combine(1.0, &yi.mul(yj), *aij);
+                }
+            }
+            let ys = y.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max);
+            let vs = v.max_abs();
+            let ya = ys + omax * vs;
+            let scale = amax * ya * ya + 2.0 * bmax * ya * vs + c.abs().max(c_terms) * vs * vs;
+            let tol = gamma(8 * (p + 1) + 16) * scale;
+            within &= f.c.iter().all(|x| x.abs() <= tol);
+            for x in &f.c {
+                used = used.max(x.abs() / tol);
+            }
+        }
+    }
+    assert_eq!(
+        within, on,
+        "the measuring copy disagrees with spine_on_offsets"
+    );
+    Ok((on, used))
+}
+
 /// Whether the rational curve `curve` lies on both quadrics `q` (each `X.A.X + 2 b.X + c = 0`),
 /// to the rounding of checking it: an exact class's proof for a conic, on its plane and its
 /// sphere or elliptic cylinder ([`crate::curve::from_parameters`]).

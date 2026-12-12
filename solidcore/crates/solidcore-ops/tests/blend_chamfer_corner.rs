@@ -943,13 +943,8 @@ fn unequal_chamfers_at_a_vertex_beside_a_cylinder_build() {
 
 /// A notch in a 28 x 28 x 12 block between a flat wall (`y = 0`) and a hollow cone wall (about
 /// the z line through (18, 0), radius 18 at the top face, half-angle 15 degrees, so
-/// `tan = 2 - sqrt 3`). The concave edge between the walls is chamfered 1, then the cone's top
-/// edge, convex, also 1. At the corner they share, a surface is extended whose length saturates
-/// short of the distance asked: its net grew past 30 GB. The second chamfer is a valid solid
-/// with less volume, or it is refused and the body is as it was.
-#[test]
-fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
-    all_fixes();
+/// `tan = 2 - sqrt 3`), the concave edge between the walls chamfered 1.
+fn cone_notch() -> Body {
     let tan = 2.0 - 3.0_f64.sqrt();
     let b = built(|k| {
         let block = create_box(k, Point3::new(-14.0, -14.0, -12.0), 28.0, 28.0, 12.0)?;
@@ -959,20 +954,53 @@ fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
         let notch = boolean_intersection(k, cone, half)?;
         boolean_difference(k, block, notch)
     });
-    let one = |p: [f64; 3]| {
-        let e = edge_at(&b, p);
-        blend(&b, Blend::Chamfer, &[e], &[1.0], &[], Corners::Filled)
-    };
-    one([-5.0 * tan, 0.0, -5.0]).unwrap();
+    let concave = edge_at(&b, [-5.0 * tan, 0.0, -5.0]);
+    let sizes = [1.0];
+    blend(&b, Blend::Chamfer, &[concave], &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// [`cone_notch`], then the cone's top edge, convex, also chamfered 1. At the corner they share,
+/// the concave chamfer's face is extended past its edge; its straight rows' weights grow so fast
+/// that their length saturates, and the net grew past 30 GB. The second chamfer is a valid
+/// solid with less volume, or it is refused and the body is as it was.
+#[test]
+fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
+    all_fixes();
+    let b = cone_notch();
     let before = b.volume(1e-8).unwrap();
     // on the circle of radius 18 in the top face, at y = 6
-    let second = one([18.0 - 288.0_f64.sqrt(), 6.0, 0.0]);
+    let e = edge_at(&b, [18.0 - 288.0_f64.sqrt(), 6.0, 0.0]);
+    let second = blend(&b, Blend::Chamfer, &[e], &[1.0], &[], Corners::Filled);
     let after = b.volume(1e-8).unwrap();
     match second {
         Ok(_) => assert!(after < before, "{after} vs {before}"),
         Err(e) => assert!((after - before).abs() < 1e-6, "{e}: {after} vs {before}"),
     }
     b.check_solid().unwrap();
+}
+
+/// [`cone_notch`], then the flat wall's top edge chamfered `d`: it ends on the concave chamfer's
+/// face, continued along its straight rows. The prism it takes has the section `d^2 / 2` and
+/// runs from that face to the block's side at `x = 14`. The edge starts where the concave
+/// chamfer leaves it, 1 to 1.1 from the notch's corner at `x = 0` (the chamfer's width on the
+/// flat wall, measured square to the edge, which leans 15 degrees: at most `1 / cos 15` and the
+/// cone's bend), and the face leaves the edge at less than 45 degrees on either hand, so the
+/// prism's mean length is within `d` of the edge's, 12.9 to 13. One face is added.
+#[test]
+fn a_flat_wall_s_top_chamfer_ends_on_the_concave_chamfer_beside_a_cone() {
+    all_fixes();
+    for d in [0.1, 0.25, 0.5, 1.0] {
+        let b = cone_notch();
+        let (before, faces) = (b.volume(1e-10).unwrap(), b.counts().unwrap()[0]);
+        let e = edge_at(&b, [6.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e}"));
+        let length = (before - b.volume(1e-10).unwrap()) / (0.5 * d * d);
+        assert!((12.9 - d..=13.0 + d).contains(&length), "{d}: {length}");
+        assert_eq!(b.counts().unwrap()[0], faces + 1, "{d}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+    }
 }
 
 /// The pyramid of base 20 about (0, 0, 10): three of its four apex edges chamfered 1.5. The
