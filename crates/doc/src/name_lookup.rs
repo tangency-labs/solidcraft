@@ -2171,6 +2171,36 @@ pub fn hole_entry_face(st: &ModelState, name: &str, p: Vec3, axis: Vec3) -> Opti
     entered.next().is_none().then_some(hit)
 }
 
+/// For an extrude's To or From face saved under a name that several bodies' faces carry exactly
+/// at the saved point `p`: the first of them, when every one is flat and all lie on one plane.
+/// The halves of a split both keep the cut face's name (#31138). An extrude's end stands only
+/// for where its face lies, and that is the same plane on either half. `None` without a finite
+/// point, when fewer than two faces hold the point, or when one of them is curved or on another
+/// plane.
+pub fn coplanar_level_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let held: Option<Vec<_>> = st
+        .bodies
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| !b.body.is_mesh())
+        .flat_map(|(bi, b)| {
+            let names = naming::names(b);
+            (0..names.faces.len())
+                .filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly))
+                .filter_map(|f| on_face(b, f, p))
+                .map(|(face, point)| (FaceHit { body: bi, face, point, verified: names.verified(face), on_point: true }, b.body.planar_face(face)))
+                .collect::<Vec<_>>()
+        })
+        .map(|(hit, plane)| plane.map(|plane| (hit, plane)))
+        .collect();
+    let held = held?;
+    let (first, plane) = held.first()?;
+    (held.len() > 1 && held.iter().all(|(_, other)| solidcraft_kernel::planar::same_plane(plane, other))).then_some(*first)
+}
+
 /// For a surface-level reference saved under a numbered piece (`stem#k`, `stem#[…]#k`: only its
 /// number told it from pieces nothing else told apart): the one face of that stem the saved point
 /// `p` lies on. An edit can leave the face whole again, or split it otherwise, so the number ranks

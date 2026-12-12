@@ -2844,3 +2844,35 @@ fn a_pattern_count_can_be_edited_after_the_design_is_reopened() {
     assert_removed(before, volume_of(&mut o, "b"), SECTOR_6_13_FOUR);
     let _ = std::fs::remove_file(&path);
 }
+
+/// Both halves of a split keep the cut face under one name, so a To pick on it is on two bodies.
+/// The two faces lie on one plane, so the extrude ends there whichever half it reads: a circle
+/// of radius 3 sketched 15 mm away builds a 15 mm cylinder (#31138). It was refused, saying the
+/// face "no longer exists as it was picked", though it was picked a moment before.
+#[test]
+fn extrude_to_the_cut_face_of_a_split_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1", "offset": -5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [17, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "to": [10, 17, 5], "operation": "new", "body_name": "Pin"}));
+    let volume = volume_of(&mut s, "Pin");
+    let expected = PI * 9.0 * 15.0;
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
+
+/// A hole drilled To the cut face of a split ends there too: 3 mm across from x = 27 to x = 10,
+/// so it removes at least the 17 mm cylinder, plus at most its drill point (#31138).
+#[test]
+fn a_hole_to_the_cut_face_of_a_split_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let before = volume_of(&mut s, "Body1") + volume_of(&mut s, "Body1 (1)");
+    run(&mut s, "solid.hole", json!({"position": [27, 17.5, 5.5], "direction": [-1, 0, 0], "diameter": 3, "to": [10, 17.5, 5.5]}));
+    let removed = before - volume_of(&mut s, "Body1") - volume_of(&mut s, "Body1 (1)");
+    let cylinder = PI * 1.5 * 1.5 * 17.0;
+    assert!(removed > cylinder * 0.999 && removed < cylinder * 1.05, "removed {removed}, the 17 mm cylinder is {cylinder}");
+}
