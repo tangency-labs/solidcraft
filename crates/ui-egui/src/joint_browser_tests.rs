@@ -1741,3 +1741,31 @@ fn the_rings_delete_is_on_for_a_joint_picked_in_the_browser() {
     h.frames(3);
     assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
 }
+
+/// A note selected, then a joint picked in the browser: Delete takes the joint, and the note stays.
+#[test]
+fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let note = h.app.run("note.add", json!({"anchor": [0, 0, 10], "text": "Keep me"})).unwrap()["note"].as_u64().unwrap();
+    h.frames(3);
+    crate::model_notes::select(&mut h.app, Some(note));
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "row:Hinge"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.notes.len(), 1, "the note stays");
+    assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge), "the joint goes");
+    // In a workspace with no model view, nothing has let the note go before the key.
+    let glue = id(&h, "Glue");
+    crate::model_notes::select(&mut h.app, Some(note));
+    h.app.tree.picked_joints = vec![glue];
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!(h.app.session.doc.notes.len(), 1, "the note still stays");
+    // A History folder picked earlier goes when a note is selected: Delete takes the note.
+    h.app.tree.picked_timeline_groups = vec![1];
+    crate::model_notes::select(&mut h.app, Some(note));
+    assert!(h.app.tree.picked_timeline_groups.is_empty());
+}

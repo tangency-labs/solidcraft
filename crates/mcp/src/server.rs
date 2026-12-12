@@ -975,8 +975,16 @@ impl Server {
     /// `SOLIDCRAFT_MCP_COMPACT=1` turn on compact output, docs/mcp.md). The app's Preferences can
     /// turn an option on too ([`Server::options`]).
     pub fn with_options(mut self, options: Options) -> Self {
-        self.inner.tools().options = options;
+        let agent = self.inner.tools();
+        agent.options = options;
+        // Until something is listed, a call shapes its reply by these: one answered on the side
+        // channel never asks for a definition first (#30774).
+        agent.listed = options;
         self
+    }
+    #[cfg(test)]
+    pub(crate) fn listed_options(&mut self) -> Options {
+        self.inner.tools().listed
     }
     /// Log each step that gets a `delta` to `log` (`--step-log`, `crate::step_log`).
     pub fn with_step_log(mut self, log: Option<crate::StepLog>) -> Self {

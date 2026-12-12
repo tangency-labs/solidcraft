@@ -307,7 +307,9 @@ Tool calls read, write and delete files only inside the server's folders:
   your own folders).
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
-after a startup error. A nonempty scratch folder is kept, so saved files are not deleted.
+after a startup error. On Windows the folder also goes when the server is stopped any other way
+(a client that ends it, a closed terminal), if it is empty then. A nonempty scratch folder is
+kept, so saved files are not deleted.
 
 The working folder the server was started in does not count by itself, so `~/.ssh`, `~/.aws`,
 `~/.bashrc` and other dotfiles are never in reach by default. stderr lists the folders at
@@ -802,7 +804,16 @@ body has its `name` and only the figures that moved, each with its new value and
 `error` instead. `problems` lists a body that no longer encloses a volume, a body that can no longer
 be measured and a feature that fails now and did not before (a parameter change can break a later
 feature); `valid` is true when there are none. `warnings` holds the command's own `warning`, `note`
-and `notice`, and the measure's notes on the bodies it touched. Figures are equal within the
+and `notice`, and the measure's notes on the bodies it touched. When the command adds a solid body
+or moves or resizes one in a design of two or more solids, `hint` names the check of those bodies
+against the rest, for example `Box2 was added or moved; pictures cannot show whether parts overlap:
+check fit with inspect.interference {"against":"*","bodies":["Box2"]}` (more than eight bodies: the
+whole design, `inspect.interference {}`). The hint is read off the figures; nothing is intersected
+until the call is made. Each overlap that call finds has an `intent`: `unintended` (a mistake: move,
+resize or combine the bodies) or `intended: ` and why (`combined by <feature>` when a Combine takes
+both bodies, `thread engagement (M6)`, or `declared (<reason>)` after
+`exclude_pairs: [[a, b, "reason"]]`, which declares the overlap intended for the rest of the
+session). Figures are equal within the
 tolerance of `batch`'s `report` (relative 1e-9, absolute 1e-9) and given to six decimals. A command
 that keeps no undo step (a read, a view change) gets no `delta`, and a failed command gets none (it
 leaves the design as it was). A body keeps its measure once worked out, so on a design measured at
@@ -833,7 +844,7 @@ rollback still goes as one request and gets no per-step delta, which `delta_note
 | `new_design` | `name?`, `new_tab?` | Start an empty design. With `new_tab: true` in the desktop app it opens in a tab of its own and becomes the active design, and the design that was open stays open; the reply names it (`document_id`). This client's later calls that name no `document` act on that design, even when another client or the person shows another tab, until the client turns to another tab ([several clients](#desktop-app-management)); without `new_tab`, every later call acts on the active design. `execute` `document.list` lists the open designs and which is active, and `execute` `document.activate {document_id}` shows one ([design tabs](control-protocol.md#design-tabs-and-the-active-design)). When `document.list` says `start_page: true`, the File / Start page covers the design: `document.activate` with the active design's id brings it into view before you tell the user it is on screen. |
 | `cancel` | — | Bridged: cancel this server's request that was still running in the app when its call returned (`control.cancel`, see [Cancelling a request](#cancelling-a-request)). Headless: an error, as nothing is ever left running. Not a `batch` step. |
 | `open` | `path`, `new_tab?`, `up?`, `names?`, `geometry?`, and for a KiCad board `thickness?`, `components?`, `copper?`, `silkscreen?`, `holes?`, `color?`, `representation?` | Open a `.sc` design (or a `.solidcraft` one from an earlier release), a STEP file (`.step`/`.stp`) as a new design holding its bodies (an Import base feature), a 3MF/STL file as mesh bodies, or a KiCad board (`.kicad_pcb`, or the project's `.kicad_pro`) with its copper, silkscreen and component models; the KiCad options are `doc.open`'s own, the same as `execute` with `doc.open` takes, and the reply's `warnings` name each component model that could not be read, and why. With `new_tab: true` in the desktop app the file opens in a tab of its own and the design that was open stays open. Unlike `new_design`, its reply does not name the design: `execute` `document.revision` gives the id of the design that is active, `document.list` shows which design is active (a person busy in a dialog or tool at the window gets the new tab behind the active one), and `execute` `document.activate {document_id}` shows it before you edit (and makes it this client's own tab, see [several clients](#desktop-app-management)). |
-| `save` | `path?`, `format?` (container, json), `overwrite?` (default false) | Save the design (to its current file without `path`). A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. |
+| `save` | `path?`, `format?` (container, json), `overwrite?` (default false), `also_export?` (stl, 3mf, step) | Save the design (to its current file without `path`). A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. `also_export` also exports the design beside its file with the same name (`part.sc`: `part.stl`, `part.3mf`, `part.step`), replacing files already there; the reply's `also_exported` lists each and any error, which does not fail the save. Left out, the save follows the design's own choice (Design Properties, or `document.metadata.set` with `also_export`). |
 
 The `export` tool and an `export` step in `batch` take the same mesh options:
 
