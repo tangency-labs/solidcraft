@@ -1740,6 +1740,8 @@ pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
     {
         view_open(app, kind, None, true);
     }
+    // A part, assembly or drawing file starts where its kind does.
+    crate::file_kind_start::opened(app, path);
     // New Drawing File waits for this design to make its drawing.
     crate::new_linked::after_open(app);
 }

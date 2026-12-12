@@ -483,6 +483,11 @@ file as a `.sc`, byte for byte: any of them may hold bodies, components, links t
 `.scprt` or `.scasm` files, and drawings, and renaming one to another loses nothing. **Save As**
 offers all three; it starts on the type of the file open.
 
+Each kind opens at its own starting point, and so do **New Part** and **New Assembly**: a `.scasm`
+opens in Assemble mode, a `.scprt` in modelling on the Model tab, each with the Browser in front,
+and a `.scdwg` on its drawing's sheet. A `.sc` opens as it always has. The starting point locks
+nothing: **Finish** leaves Assemble mode as usual, and every command works in every kind of file.
+
 A `.scdwg` drawing file keeps one drawing beside the part or assembly it draws, and names that file
 relative to its own folder. Opening it (File > Open, a double-click, dragging it in, `solidcraft
 bracket.scdwg` or `doc.open`) opens the design it draws, in the tab that already has it open if there
