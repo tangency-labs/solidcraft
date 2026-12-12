@@ -180,6 +180,10 @@ fn the_window_resizes_by_its_outer_edge_in_every_direction() {
     let window = || window_rect_now().expect("the window is drawn");
     let canvas = || solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
     let node = || solidcraft_ui_registry::rect_of(&format!("relations:node:{round}")).unwrap();
+    // Away from the corner it opens in, so it has room to grow every way.
+    let header = solidcraft_ui_registry::handle_at("relations:resize:header").unwrap();
+    h.step(&json!({"drag": [[header.x, header.y], [header.x - 300.0, header.y - 200.0]], "steps": 6})).unwrap();
+    h.frames(3);
     let (w0, c0, n0) = (window(), canvas(), node());
     let se = solidcraft_ui_registry::handle_at("relations:resize:se").expect("the corner zone is drawn");
     assert!((se.x - w0.right()).abs() < 12.0 && (se.y - w0.bottom()).abs() < 12.0, "on the window's own corner: {se:?} {w0:?}");
@@ -201,8 +205,31 @@ fn the_window_resizes_by_its_outer_edge_in_every_direction() {
     assert!((n2.size() - n0.size()).length() < 0.5 && (n2.center() - n0.center()).length() < 2.0, "the graph stays as it was: {n0:?} → {n2:?}");
 }
 
+/// The window first opens in the bottom-right corner of the model view's free part: clear of the
+/// Browser on the left, the ribbon above and the History below, and small enough to fit there.
+#[test]
+fn the_window_first_opens_bottom_right_clear_of_the_panels() {
+    let (mut h, plate, _, _) = plate();
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.frames(3);
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.frames(3);
+    let w = window_rect_now().expect("the window is drawn");
+    let free = free_area(&h.app, &h.ctx);
+    let gap = Tokens::get().space_12;
+    assert!(free.expand(1.0).contains_rect(w), "inside the free part of the view: {w:?} in {free:?}");
+    assert!(
+        (w.right() - (free.right() - gap)).abs() < 2.0 && (w.bottom() - (free.bottom() - gap)).abs() < 2.0,
+        "in its bottom-right corner: {w:?} in {free:?}"
+    );
+    let browser = h.app.shell.browser.expect("the Browser is shown");
+    assert!(w.left() >= browser.right(), "clear of the Browser: {w:?} {browser:?}");
+    let history = h.app.shell.history.expect("the History is shown");
+    assert!(w.bottom() <= history.top(), "clear of the History: {w:?} {history:?}");
+}
+
 /// When the app's window shrinks and pushes the graph's window smaller, the graph keeps its
-/// centre: every node is still drawn whole inside it.
+/// centre, and is fitted again when it no longer fits: every node is still drawn whole inside it.
 #[test]
 fn a_smaller_app_window_keeps_the_graph_in_view() {
     let (mut h, plate, round, bore) = plate();
@@ -210,15 +237,17 @@ fn a_smaller_app_window_keeps_the_graph_in_view() {
     h.frames(3);
     pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
     h.frames(3);
+    // A node is published as far as the graph shows it: whole, it has a node's shape.
     let node = |id: u64| solidcraft_ui_registry::rect_of(&format!("relations:node:{id}")).unwrap();
-    let before: Vec<egui::Rect> = [plate, round, bore].iter().map(|&id| node(id)).collect();
-    h.call("ui.resize", json!({"width": 900, "height": 600}));
-    h.frames(4);
-    let canvas = solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
-    for (&id, was) in [plate, round, bore].iter().zip(&before) {
-        let now = node(id);
-        assert!((now.size() - was.size()).length() < 0.5, "node {id} is drawn whole: {was:?} → {now:?} in {canvas:?}");
-        assert!(canvas.contains_rect(now), "node {id} is inside the graph: {now:?} in {canvas:?}");
+    for (width, height) in [(900, 600), (640, 480)] {
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.frames(4);
+        let canvas = solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
+        for id in [plate, round, bore] {
+            let now = node(id);
+            assert!((now.width() / now.height() - NODE.x / NODE.y).abs() < 0.05, "{width}×{height}: node {id} is drawn whole: {now:?} in {canvas:?}");
+            assert!(canvas.contains_rect(now), "{width}×{height}: node {id} is inside the graph: {now:?} in {canvas:?}");
+        }
     }
 }
 

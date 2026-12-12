@@ -93,6 +93,9 @@ pub struct RelationsView {
     canvas: Option<Rect>,
     /// The user was dragging the window's edge on the last frame.
     resizing: bool,
+    /// Frames left in which the window is put in the free bottom-right corner: it is opening for
+    /// the first time, and its size settles over its first frames.
+    placing: u8,
     /// The graph's own drag under way (which button pans or zooms, a CATIA chord), kept apart
     /// from the model view's.
     drag: Drag,
@@ -168,6 +171,7 @@ impl RelationsView {
             window: None,
             canvas: None,
             resizing: false,
+            placing: 0,
             drag: Drag::default(),
         }
     }
@@ -555,6 +559,14 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
                 [cam.target.x as f32, cam.target.y as f32]
             };
             cam = camera(rect, centre, v.scale);
+            // Made smaller by the app's window, not the user: a graph that no longer fits is
+            // fitted again rather than cut off at the sides.
+            if !view.resizing {
+                let v = View::of(&cam, rect);
+                if g.nodes.iter().any(|n| !rect.contains_rect(v.node(n))) {
+                    cam = fitted(rect, &g);
+                }
+            }
         }
     }
     let mut box_free = true;
@@ -743,6 +755,24 @@ pub(crate) fn window_rect(app: &SolveApp) -> Option<Rect> {
     app.relations_view.as_ref().and_then(|v| v.window)
 }
 
+/// The part of the model view that no ribbon, Browser, History or status bar covers: the window
+/// first opens in its bottom-right corner (#26058 review), and keeps where the user puts it after.
+fn free_area(app: &SolveApp, ctx: &egui::Context) -> Rect {
+    let viewport = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
+    let content = crate::shell::workspace_content(app, crate::shell::content_rect(app, viewport));
+    let mut free = crate::shell::bottom_readout_rect(app, crate::shell::panel_bounds(app, content));
+    let middle = free.center();
+    for left in crate::shell::left_panels(app).into_iter().chain(app.shell.browser.filter(|_| app.ui.show_browser)) {
+        if left.center().x < middle.x {
+            free.min.x = free.min.x.max(left.right());
+        }
+    }
+    if let Some(history) = app.shell.history.filter(|h| h.center().y > middle.y && h.width() > h.height()) {
+        free.max.y = free.max.y.min(history.top());
+    }
+    if free.is_positive() { free } else { content }
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut view) = app.relations_view.take() else { return };
@@ -759,15 +789,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Some(f) => tr!(app, "ui.relations_title", name = &crate::i18n::tr_name(&f.name)).to_string(),
         None => tr!(app, "cmd.timeline.relations").to_string(),
     };
-    // The size the user dragged the window to, else 2.8 cards wide and about half the screen high.
+    // The size the user dragged the window to, else 2.8 cards wide and about half the screen
+    // high, as far as the free part of the model view has room.
     let t = Tokens::get();
-    let width = SIZE.width(ctx).unwrap_or(t.form_card_width * 2.8).max(crate::frame::DIALOG_MIN_W);
-    let height = SIZE.height(ctx).unwrap_or_else(|| (ctx.content_rect().height() * 0.55).clamp(220.0, 560.0));
+    let (free, gap) = (free_area(app, ctx), t.space_12);
+    // The window's header, footer and margins round the graph, as drawn on the last frame.
+    let chrome = match (view.window, view.canvas) {
+        (Some(w), Some(c)) if w.height() > c.height() => w.height() - c.height(),
+        _ => ui_kit::header_height() + t.form_footer_height + t.space_24 * 2.0,
+    };
+    let width = SIZE.width(ctx).unwrap_or_else(|| (t.form_card_width * 2.8).min(free.width() - 2.0 * gap)).max(crate::frame::DIALOG_MIN_W);
+    let height = SIZE
+        .height(ctx)
+        .unwrap_or_else(|| (ctx.content_rect().height() * 0.55).clamp(220.0, 560.0).min(free.height() - 2.0 * gap - chrome).max(120.0));
     let mut border = crate::card_resize::Border::None;
     let mut layer = None;
     let window_id = egui::Id::unique("sc_relations_view");
-    let (closed, action) =
-        ui_kit::Window::new(window_id, "graph", &title).cards(width / t.form_card_width).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
+    // The first time it opens, it goes in the free bottom-right corner; after that it opens where
+    // the user left it (egui keeps its place).
+    if egui::containers::AreaState::load(ctx, window_id).is_none() {
+        view.placing = 3;
+    }
+    let corner = free.right_bottom() - vec2(gap, gap);
+    let (closed, action) = ui_kit::Window::new(window_id, "graph", &title)
+        .placed(egui::Align2::RIGHT_BOTTOM, corner)
+        .cards(width / t.form_card_width)
+        .actions("", tr!("ui.close"), None)
+        .show(ctx, true, |ui| {
             canvas(app, ui, &mut view, height);
             // Its outer edge resizes it every way, as far as it was drawn on the last frame; its
             // header, left of the close button, moves it and takes back the automatic size.
@@ -787,6 +835,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     {
         state.set_left_top_pos(at);
         ctx.memory_mut(|m| m.areas_mut().set_state(layer, state));
+    }
+    // Its first frames' sizes differ (the graph is laid out once it is drawn): it keeps its
+    // bottom-right corner in the corner meanwhile.
+    if view.placing > 0
+        && let Some(layer) = layer
+        && let Some(drawn) = ctx.memory(|m| m.area_rect(window_id))
+        && let Some(mut state) = egui::containers::AreaState::load(ctx, window_id)
+    {
+        view.placing -= 1;
+        state.set_left_top_pos(corner - drawn.size());
+        ctx.memory_mut(|m| m.areas_mut().set_state(layer, state));
+        ctx.request_repaint();
     }
     view.window = ctx.memory(|m| m.area_rect(window_id));
     if let Some(window) = view.window {
