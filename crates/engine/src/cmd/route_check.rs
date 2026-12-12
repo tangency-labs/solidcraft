@@ -160,6 +160,14 @@ struct Clearance {
     deadline: Option<web_time::Instant>,
 }
 
+/// A wall the cable leans on, anchored to a part: the plane or the rounded surface, in the
+/// part's own frame, the centreline's own clearance already counted (a plane offset by the
+/// cable's radius, a cylinder's radius grown by it).
+enum WallAnchor {
+    Plane { path: Vec<u64>, point: Vec3, normal: Vec3 },
+    Cylinder { path: Vec<u64>, origin: Vec3, axis: Vec3, radius: f64 },
+}
+
 pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.check";
     let params: RouteCheckParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
@@ -283,17 +291,14 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             });
             let (path, local) = super::traced_point(s, &call, cmd)?;
             let Some(normal) = given.normal else {
-                return Err(bad(cmd, "a `wall` needs its plane's `normal`"));
+                return Err(bad(cmd, "a `wall` needs its `normal`"));
             };
             let normal = Vec3::new(normal[0], normal[1], normal[2]);
             let unit = solidcraft_feature_route::shape::unit_direction(normal)
                 .ok_or_else(|| bad(cmd, "a `wall`'s `normal` must be [x, y, z] of some length"))?;
             let od = explicit_od.or(saved.and_then(|route| route.od));
             let Some(od) = radius(od, cmd, "`od`")? else {
-                return Err(bad(
-                    cmd,
-                    "a `wall` is where the cable's surface rests: give `od`, so the solve holds the centreline a radius above the plane",
-                ));
+                return Err(bad(cmd, "a `wall` is where the cable's surface rests: give `od`, so the solve holds the centreline a radius off it"));
             };
             // The normal is read where the point is, as the anchors' directions are: into the
             // part's own frame, out again at each pose.
@@ -301,12 +306,21 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             placed.clear_pending_moves();
             let inverse = solidcraft_doc::mat_inverse(&super::path_world(&placed, &path, cmd)?)
                 .ok_or_else(|| bad(cmd, "the wall's occurrence placement is not invertible"))?;
-            let local_normal = super::routes::turned(&inverse, unit);
-            // The wall's plane is where the cable's surface rests: the centreline's solve is
-            // held a radius above it — the offset in the part's own frame, along the normal
-            // there, not the world's: a part turned carries its wall with it.
-            let local = local + local_normal * (od / 2.0);
-            Some((path, local, local_normal))
+            let local_unit = super::routes::turned(&inverse, unit);
+            match given.radius {
+                // A plane: the surface the cable rests on, the centreline's solve held a
+                // radius above it — the offset in the part's own frame, along the normal
+                // there, not the world's: a part turned carries its wall with it.
+                None => Some(WallAnchor::Plane { path, point: local + local_unit * (od / 2.0), normal: local_unit }),
+                // A rounded wall: the cylinder's radius grown by the cable's own, the surface
+                // the cable rests on.
+                Some(round) => {
+                    if !round.is_finite() || !(0.0..=1e6).contains(&round) {
+                        return Err(bad(cmd, "a rounded `wall`'s `radius` must be a mm above 0"));
+                    }
+                    Some(WallAnchor::Cylinder { path, origin: local, axis: local_unit, radius: round + od / 2.0 })
+                }
+            }
         }
         None => None,
     };
@@ -413,11 +427,21 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             Some(route) => route.anchors.iter().map(|a| world_point(&t, &a.occurrence, a.point, cmd)).collect::<Result<Vec<_>>>()?,
             None => anchored.iter().map(|(path, local)| world_point(&t, path, *local, cmd)).collect::<Result<Vec<_>>>()?,
         };
-        if let Some((path, local, local_normal)) = &wall_anchor {
-            let m = super::path_world(&t, path, cmd)?;
-            let point = solidcraft_doc::apply_point(&m, *local);
-            let normal = super::routes::turned(&m, *local_normal);
-            wall_poses.push(Some(Wall { point, normal }));
+        match &wall_anchor {
+            Some(WallAnchor::Plane { path, point, normal }) => {
+                let m = super::path_world(&t, path, cmd)?;
+                wall_poses.push(Some(Wall::Plane { point: solidcraft_doc::apply_point(&m, *point), normal: super::routes::turned(&m, *normal) }));
+            }
+            Some(WallAnchor::Cylinder { path, origin, axis, radius }) => {
+                let m = super::path_world(&t, path, cmd)?;
+                let axis = super::routes::turned(&m, *axis);
+                wall_poses.push(Some(Wall::Cylinder {
+                    origin: solidcraft_doc::apply_point(&m, *origin),
+                    axis: solidcraft_feature_route::shape::unit_direction(axis).unwrap_or(Vec3::new(0.0, 0.0, 1.0)),
+                    radius: *radius,
+                }));
+            }
+            None => {}
         }
         if let Some(clearance) = &clearance
             && clearance_stop.is_none()
@@ -616,7 +640,10 @@ fn shapes(
                 samples.push(RouteShapeSample::Solved { sample, tightest_mm: bend.map(|b| b.radius_mm) });
                 if let Some(wall_samples) = &mut wall_samples {
                     wall_samples.push(match touch {
-                        Some(touch) => RouteWallSample::Contact { sample, at: world(touch.at) },
+                        Some(touch) => {
+                            let bend = solved.bends().into_iter().find(|b| b.span == touch.span && b.node == touch.node).map(|b| b.radius_mm);
+                            RouteWallSample::Contact { sample, at: world(touch.at), bend_mm: bend }
+                        }
                         None => RouteWallSample::Free { sample },
                     });
                 }

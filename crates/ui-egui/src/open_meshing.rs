@@ -15,7 +15,6 @@
 //!
 //! Display only: commands, picking of what is drawn and exports read the session's world as ever.
 
-use crate::ui_kit::{Container, Surface};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -188,29 +187,22 @@ pub(crate) fn progress(app: &SolveApp) -> Option<(usize, usize)> {
 
 /// A small "Loading parts n/N" note at the foot of the viewport while bodies are being meshed:
 /// a part not drawn yet can't be picked yet either, and this says why.
-pub(crate) fn show(app: &SolveApp, ctx: &egui::Context) {
-    // The operations panel shows it instead.
+pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    if progress(app).is_none() {
+        app.notice_frame.dismissed_meshing = None;
+        return;
+    }
     if app.preferences.operations_panel {
         return;
     }
-    let (Some((done, total)), Some(view)) = (progress(app), app.viewport.rect) else { return };
-    let t = solidcraft_theme::Tokens::get();
-    let at = egui::pos2(view.left() + 12.0, view.bottom() - 12.0);
-    Container::new(ctx, Surface::Toast)
-        .area(egui::Id::unique("open_meshing"))
-        .order(egui::Order::Foreground)
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .fixed_pos(at)
-        .interactable(false)
-        .show(ctx, |ui| {
-            let frame = Container::popup_frame(ui.style()).fill(t.panel);
-            Container::show_backing(ui, frame, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(egui::RichText::new(format!("Loading parts {done}/{total}")).color(t.text));
-                });
-            });
-        });
+    let Some(view) = app.viewport.rect else { return };
+    app.record_viewport_module(ctx, "notices");
+    if let Some(module) = app.ui_runtime.placement(app, "notices", None)
+        && let crate::ui_intent::NodeKind::Feed { entries } = &module.root.kind
+        && let Some(node) = entries.iter().find(|n| crate::ui_kit::present::notices::source(&n.id) == "meshing")
+    {
+        crate::ui_kit::present::notices::loading_parts(ctx, view, node);
+    }
 }
 
 /// Whether bodies are still being meshed after an open.

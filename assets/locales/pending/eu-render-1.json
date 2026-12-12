@@ -13,7 +13,7 @@
     "insert_design.select_configuration": "Hautatu konfigurazio bat",
     "sdf_export.gravity": "Grabitatea loturetan",
     "sdf_export.gravity_help": "Lehenespenez aktibatuta, SDFormat-en bezala: piezak erori eta grabitatearen pean kokatzen dira. Kendu marka Gazebo-k lotura bakoitza bere junturek eusten duten tokian utz dezan.",
-    "feature_name.Cable": "Kablea",
+    "feature_name.Cable": "Kablea{number}",
     "cmd.route_body": "Kable-gorputza",
     "help.drawing.view.break": "Hautatu bista bat zeharkatzen duten bi ebaketa-lerro paralelo laburtzeko. Hautatu beste bikote bat beste eten bat gehitzeko. Ezarri angelua, laburtze-norabidea eta paperaren tartea aukeretan. «Amaitu»k tresnatik irtetzen du.",
     "render.adaptive.pilot_progress": "Pilotu moldagarriak · {current}/{target} pasaldi",

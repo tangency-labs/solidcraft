@@ -3900,3 +3900,16 @@ fn shift_click_on_the_second_of_two_tubes_from_one_point_takes_out_that_tube() {
     h.frames(3);
     assert_eq!(path(h.app.dialog.as_ref().unwrap()), &items[..2], "the first tube stays");
 }
+
+/// A trim coped to a member's real shape (`{"body": ..}`) is not the butt joint a picked member makes:
+/// Edit Feature keeps it as stored.
+#[test]
+fn editing_a_trim_coped_to_a_members_body_keeps_the_cope() {
+    let mut app = post_and_rail();
+    let id = app.run("frame.trim", json!({"members": ["Rail"], "to": {"body": "Post"}})).unwrap()["feature"].as_u64().unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+}

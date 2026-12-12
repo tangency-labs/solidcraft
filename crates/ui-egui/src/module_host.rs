@@ -21,6 +21,9 @@ pub(super) struct DesktopState {
     frame: u64,
     /// Frame number and document session that produced the snapshot.
     painted: Option<(u64, u64)>,
+    notices_painted: Option<(u64, u64)>,
+    notices_home: bool,
+    overlay_painted: Option<(u64, u64)>,
     search_painted: Option<(u64, u64)>,
     search: Option<Described>,
     closed_search_revision: Option<u64>,
@@ -149,7 +152,9 @@ impl SolveApp {
         let mut rt = std::mem::take(&mut self.ui_runtime);
         let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
         self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
+        self.notice_frame.ctx = Some(ctx.clone());
         let mut report = rt.dispatch_placement(self, &module, &mut host);
+        self.notice_frame.ctx = None;
         self.ui_runtime = rt;
         self.module_presentation = host.state;
         self.module_presentation.agent.applied(self.module_presentation.frame, &mut report);
@@ -162,6 +167,18 @@ impl SolveApp {
 
     pub(crate) fn ribbon_opener(&self, node: &crate::ui_intent::NodeId) -> Option<egui::Rect> {
         self.module_presentation.catalog_opener.as_ref().filter(|(id, _)| id == node).map(|(_, rect)| *rect)
+    }
+
+    pub(crate) fn record_viewport_module(&mut self, ctx: &egui::Context, id: &str) {
+        let stamp = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        match id {
+            "notices" => {
+                self.module_presentation.notices_painted = stamp;
+                self.module_presentation.notices_home = self.home.open;
+            }
+            "viewport_overlay" => self.module_presentation.overlay_painted = stamp,
+            _ => {}
+        }
     }
 
     pub(crate) fn describe_modules(&self, ctx: &egui::Context, query: Describe) -> Result<Value, String> {
@@ -177,12 +194,21 @@ impl SolveApp {
         let cached = |id: &ModuleId| painted(state.painted) && self.ui_runtime.visible.contains(id) && self.module_wanted(id.as_str());
         // The search editor paints at its ribbon anchor, after the module host lays out the status bar.
         let search_shown = |id: &ModuleId| id.as_str() == "search" && !self.home.open && painted(state.search_painted);
+        let viewport_shown = |id: &ModuleId| match id.as_str() {
+            "viewport_overlay" => !self.home.open && painted(state.overlay_painted),
+            "notices" => self.home.open == state.notices_home && painted(state.notices_painted),
+            _ => false,
+        };
         let search = state.search.iter().filter(|m| selected(&m.module) && search_shown(&m.module));
         let other = self.ui_runtime.describe_matching(self, |id| {
-            selected(id) && !cached(id) && !(search_shown(id) && state.search.is_some()) && (query.all || query.module.is_some() || search_shown(id))
+            selected(id)
+                && !cached(id)
+                && !(search_shown(id) && state.search.is_some())
+                && (query.all || query.module.is_some() || search_shown(id) || viewport_shown(id))
         });
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
-        let modules = visible.chain(search).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, search_shown(&m.module))));
+        let modules =
+            visible.chain(search).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, search_shown(&m.module) || viewport_shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
     }
 
@@ -282,6 +308,7 @@ impl SolveApp {
     /// Apply queued intents now, without painting (see `ui.intent` in control.rs).
     pub(crate) fn apply_module_intents(&mut self, ctx: &egui::Context) {
         self.run_module_frame(ctx, None);
+        ctx.request_repaint();
     }
 
     pub(crate) fn present_modules(&mut self, ui: &mut egui::Ui) {
@@ -305,7 +332,9 @@ impl SolveApp {
             state.painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
         }
         let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
+        self.notice_frame.ctx = Some(ctx.clone());
         let mut report = rt.frame(self, &mut host);
+        self.notice_frame.ctx = None;
         self.ui_runtime = rt;
         if painting {
             self.shell.status_bar = host.status_rect;

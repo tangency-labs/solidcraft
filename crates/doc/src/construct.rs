@@ -1224,14 +1224,15 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
 /// Where a To / From Object reference ([`crate::ObjectRef`]) is now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjectAt {
-    /// A construction point or the origin.
+    /// A construction point, a sketch point or the origin.
     Point(Vec3),
     /// An origin or construction plane.
     Plane(Plane),
 }
 
-/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane later in the timeline is
-/// refused: it would be read as it is defined, and moving it would not rebuild the extrude.
+/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane or a sketch later in the
+/// timeline is refused: it would be read as it is defined, and moving it would not rebuild the
+/// extrude.
 pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     use crate::walk::Walk;
     let mut later = None;
@@ -1253,6 +1254,19 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
+        // A point of a sketch (#29553), where the sketch stands now: an evaluated sketch already
+        // stands where its part puts it, as the profiles do, so the end follows the point and
+        // its part.
+        g @ GeoRef::SketchPoint { sketch, .. } => {
+            // Gone, or not drawn yet where the timeline stands: refused, as a later plane is.
+            if ctx.st.sketch(*sketch).is_none() {
+                return Err(match ctx.doc.feature(*sketch) {
+                    Some(f) => bad(format!("`{}` must come before the feature that uses it in the timeline", f.name)),
+                    None => bad("the sketch of the picked point is no longer in the design: pick the point again"),
+                });
+            }
+            Ok(ObjectAt::Point(point(ctx, g)?))
+        }
         // A construction point of another component, where that component puts it, as for a plane.
         g @ GeoRef::ConstructPoint { feature } => {
             let p = point(ctx, g)?;
@@ -1268,12 +1282,18 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
         }
         GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
-        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
+        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane, a construction point or a sketch point")),
     }
 }
 
-/// [`object_at`] of `r` in the model `st`, for a feature in `component`.
+/// [`object_at`] of `r` in the model `st` as evaluated (each sketch in its own component's
+/// frame), for a feature in `component`. A sketch point is moved into `component`'s frame first,
+/// as the evaluator reads it (#29553).
 pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, r: &crate::ObjectRef) -> Result<ObjectAt> {
+    if matches!(r.0, GeoRef::SketchPoint { .. }) {
+        let st = &*crate::state_in_frame(doc, st, component)?;
+        return object_at(&Ctx { doc, vals, st, depth: 0, component }, r);
+    }
     object_at(&Ctx { doc, vals, st, depth: 0, component }, r)
 }
 

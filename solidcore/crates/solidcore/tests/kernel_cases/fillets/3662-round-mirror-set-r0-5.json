@@ -1,0 +1,167 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b95": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b95"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b97"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b97"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b98"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b98"
+      ],
+      "op": "blend_dropping",
+      "outputs": [
+        "b99"
+      ],
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 198
+            },
+            {
+              "at": [],
+              "index": 11
+            },
+            {
+              "at": [],
+              "index": 201
+            },
+            {
+              "at": [],
+              "index": 202
+            },
+            {
+              "at": [],
+              "index": 200
+            },
+            {
+              "at": [],
+              "index": 2
+            },
+            {
+              "at": [],
+              "index": 5
+            },
+            {
+              "at": [],
+              "index": 204
+            },
+            {
+              "at": [],
+              "index": 8
+            },
+            {
+              "at": [],
+              "index": 139
+            },
+            {
+              "at": [],
+              "index": 137
+            },
+            {
+              "at": [],
+              "index": 136
+            },
+            {
+              "at": [],
+              "index": 138
+            },
+            {
+              "at": [],
+              "index": 134
+            },
+            {
+              "at": [],
+              "index": 135
+            },
+            {
+              "at": [],
+              "index": 141
+            },
+            {
+              "at": [],
+              "index": 140
+            },
+            {
+              "at": [],
+              "index": 132
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ],
+        "turn": "mitre_first"
+      }
+    }
+  ],
+  "case": "3662-round-mirror-set-r0-5",
+  "expected": {
+    "body_count": 1,
+    "method": "The rounds are the mirror image (about x = 0) of a set the same part already builds, so the part takes them and stays one body, and that body is a valid B-rep that reads back: the kernel's check passes after the record is read again. Face, edge and vertex counts and the volume are not given: the part is not symmetric beyond the two round sets, so neither follows from the mirror image, and no closed form gives them.",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcore#3662"
+    ],
+    "valid_after_reimport": true,
+    "what": "one body: the round set builds"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "3662-round-mirror-set-r0-5.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b99"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcore#3662"
+  ],
+  "what": "solidcore#3662: a plate's eighteen edges rounded r0.5 at once, the mirror image (about x = 0) of a set of rounds already on the part, which builds. This set was refused: a blend past its faces would take off part of the body beyond its sheet. The overflow trim keeps an off-face run of a rail only where its midpoint is in material; on this side that point lies in the plane of an end face, the first classification ray runs along that face to an edge of it, and the edge's sectors were read for a ray they cannot judge."
+}

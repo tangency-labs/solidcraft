@@ -915,3 +915,49 @@ fn slots_and_polygons_follow_points_typed_as_expressions() {
     let error = s.execute("sketch.slot.center_to_center", &json!({"p0":["-nope/4",0],"p1":[10,0],"width":4})).unwrap_err().to_string();
     assert!(error.contains("nope"), "{error}");
 }
+
+/// A point the typed points hold, not typed itself, is not joined to a point it is first drawn
+/// on: a two-point circle's centre, a circumscribed polygon's second centre and a centre-point
+/// slot's far cap, each drawn on the origin, follow the parameter off it.
+#[test]
+fn points_held_by_typed_points_are_not_joined_to_where_they_start() {
+    let mut failures = Vec::new();
+    for (command, params, want) in [
+        // the centre, midway between the ends, starts on the origin with L = 10
+        ("sketch.circle.two_point", json!({"p0":["L - 30 mm",0],"p1":["L + 10 mm",0]}), vec![-10.0]),
+        // the support circle and the circle through the corners, concentric at L - 10
+        ("sketch.polygon.circumscribed", json!({"center":["L - 10 mm",0],"radius":10,"sides":6}), vec![-10.0]),
+        // the far cap mirrors the end through the centre: at L - 10
+        ("sketch.slot.center_point", json!({"center":["L",0],"end":["L + 10 mm",0],"width":4}), vec![-10.0, 10.0]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"L","expression":"10 mm"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, command, params);
+        let errors = run(&mut s, "parameters.change", json!({"name":"L","expression":"15 mm"}))["errors"].clone();
+        if errors != json!([]) {
+            failures.push(format!("{command}: {errors}"));
+            continue;
+        }
+        // the centres of every circle and arc the shape drew, each on the x axis
+        let sk = sketch(&s);
+        let mut got: Vec<f64> = sk
+            .curves
+            .iter()
+            .filter_map(|c| match c.kind {
+                solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Arc { c, .. } => sk.point(c),
+                _ => None,
+            })
+            .map(|p| if p.y.abs() < 1e-6 { p.x } else { f64::NAN })
+            .collect();
+        got.sort_by(f64::total_cmp);
+        got.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        let want: Vec<f64> = want.iter().map(|x| x + 15.0).collect();
+        if got.len() != want.len() || got.iter().zip(&want).any(|(g, w)| !((g - w).abs() < 1e-6)) {
+            failures.push(format!("{command}: centres {got:?}, want {want:?}"));
+            continue;
+        }
+        clean_solve(&s);
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

@@ -536,6 +536,37 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     assert_untouched(&c, 8000.0, [6, 12, 8]);
 }
 
+/// Draft and Offset Faces of a face given by its index give the body its point pick gives: the
+/// +x side leaned in 5° at the top, the top moved up 3 (8000 + 20 × 20 × 3). An index past the
+/// last face is an argument error.
+#[test]
+fn face_index_drafts_and_offsets_match_point_picks() {
+    use crate::PointClass::{Inside, Outside};
+    let c = cube(20.0);
+    let deg = std::f64::consts::PI / 180.0;
+    let up = [0.0, 0.0, 1.0];
+    let inside = c.face_points().unwrap();
+    let far = |axis: usize| inside.iter().position(|p| (p[axis] - 20.0).abs() < 1e-9).expect("a face at 20");
+    let (side, top) = (far(0), far(2));
+
+    let by_pt = c.draft(&[[20.0, 10.0, 10.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap();
+    let by_idx = c.draft_faces(&[side], [0.0; 3], up, up, 5.0 * deg).unwrap();
+    assert_close(volume(&by_idx), volume(&by_pt), 1e-9, "draft_faces");
+    assert_eq!(by_idx.counts().unwrap(), by_pt.counts().unwrap());
+    assert_eq!(by_idx.classify_point([19.5, 10.0, 19.5]).unwrap(), Outside);
+    assert_eq!(by_idx.classify_point([0.5, 10.0, 19.5]).unwrap(), Inside);
+
+    let by_pt = c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 3.0).unwrap();
+    let by_idx = c.offset_faces_by_index(&[top], 3.0).unwrap();
+    assert_close(volume(&by_pt), 9200.0, 1e-9, "offset_faces");
+    assert_close(volume(&by_idx), 9200.0, 1e-9, "offset_faces_by_index");
+    assert_eq!(by_idx.classify_point([10.0, 10.0, 22.5]).unwrap(), Inside);
+
+    assert_eq!(c.draft_faces(&[6], [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
+    assert_eq!(c.offset_faces_by_index(&[6], 3.0).unwrap_err(), Error::Argument);
+    assert_untouched(&c, 8000.0, [6, 12, 8]);
+}
+
 /// The corner of r5 rounds at (60, 40, 20) on a 60 x 40 x 20 box, set back 8 and left open: the
 /// box's six faces and the three rounds (9 faces, 27 edges, 19 vertices), a sheet SMLib's check
 /// passes, and one hole of nine edges, chained end to start, each bounding a different face than

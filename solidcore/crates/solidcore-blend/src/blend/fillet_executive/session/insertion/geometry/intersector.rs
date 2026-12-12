@@ -241,6 +241,7 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
         gap: f64,
         tol: f64,
         check: bool,
+        _neighbour_tol: f64,
     ) -> Result<()> {
         use crate::geom::tol::{update_object_tolerance, TopologyToUpdate};
         let (role, entity) =
@@ -251,6 +252,13 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             EntityRef::Face(f) => TopologyToUpdate::Face(f),
             _ => return Err(invalid("not actual tolerance topology")),
         };
+        // The insertion's gap is the blend's own construction error: its δ (the fillet
+        // surface's approximation to the exact rolling-ball surface, and the closure
+        // residual of a closed loop) is not carried by the edge's or the face's tolerance,
+        // so their sum is not a certificate for it. Keep upstream's unbounded growth until
+        // the blend carries its δ (validity §8); the merge and the curve drop read the same
+        // decision from `MergeIntervalBrep::growth_is_bounded`, which this adapter answers
+        // false.
         update_object_tolerance(k, self.body_mut(role), Some(target), gap, tol, check)
     }
     fn vertex_is_shell_vertex(&self, object: FilletObject) -> Result<bool> {

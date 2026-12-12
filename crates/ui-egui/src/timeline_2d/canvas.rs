@@ -1150,7 +1150,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             keep_other_selection = true;
             state.toggle_selection(fid);
         } else if !modifiers.any() && crate::browser::pick_sketch_into_dialog(app, fid) {
-            // Extrude, Revolve or Emboss took every profile of the sketch (#6106).
+            // The open form took every profile of the sketch (#6106, #7381).
         } else {
             // A plain click selects the feature alone, as in the 1D timeline.
             app.tree.picked_joints.clear();

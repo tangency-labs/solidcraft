@@ -12,7 +12,7 @@ use solidcraft_theme::Tokens;
 /// every row without scrolling the fields.
 fn shaft() -> Harness {
     let mut h = Harness::new();
-    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
     h.app.home.open = false;
     h.app.run("solid.cylinder", json!({"radius":4,"height":10})).unwrap();
     h.app.session.selection = vec![thread_face(&h.app, "Body1")];
@@ -1299,6 +1299,18 @@ fn an_offset_typed_in_an_inch_design_is_inches() {
     h.frames(2);
     type_in(&mut h, "Offset", "0.1");
     assert_eq!(params(&h)["offset"], "0.1 in");
+}
+
+/// #4087 (review): a clearance is a length like the offset, so a bare number in an inch design is
+/// inches (sent with its unit), not millimetres.
+#[test]
+fn a_clearance_typed_in_an_inch_design_is_inches() {
+    let mut h = shaft();
+    h.app.run("document.units", json!({ "units": "in" })).unwrap();
+    h.frames(2);
+    click(&mut h, &["dialog:Modeled"]);
+    type_in(&mut h, "ui.thread_clearance", "0.01");
+    assert_eq!(params(&h)["clearance"], "0.01 in");
 }
 
 /// A tapped hole's Series row offers the thread catalogue's Unified series beside UNC and UNF:

@@ -648,28 +648,13 @@ pub fn act(app: &mut SolveApp, action: NoticeAction) {
     }
 }
 
-/// The notice as one of the shared toasts in `free`; its rect when shown.
+/// Place just the usage notice, including on the start page.
 pub fn notice_toast(app: &mut SolveApp, ui: &egui::Ui, free: egui::Rect) -> Option<egui::Rect> {
     if !notice_pending(app) {
         return None;
     }
-    use crate::ui_kit::toast::Action;
-    const ACTIONS: [NoticeAction; 2] = [NoticeAction::Settings, NoticeAction::Ok];
-    let labels = [tr!(app, "usage.settings").to_string(), tr!(app, "usage.ok").to_string()];
-    let actions = [(labels[0].as_str(), Action::Secondary), (labels[1].as_str(), Action::Primary)];
-    // No countdown: it stays until OK, or until sharing is turned off.
-    let extras = crate::ui_kit::toast::Extras { close: Some("toast:usage_stats:close"), ..Default::default() };
-    let text = tr!(app, "usage.notice").to_string();
-    let toast = crate::viewport::paint_toast_ext(ui, free, text, crate::ui_kit::toast::Lead::Dot(false), &actions, extras)?;
-    crate::scenario::publish_rect("toast:usage_stats", toast.rect);
-    for (index, button) in toast.buttons.iter().enumerate() {
-        crate::scenario::publish_rect(&format!("toast:usage_stats:button:{index}"), *button);
-    }
-    let action = if toast.closed { Some(NoticeAction::Close) } else { toast.clicked.and_then(|i| ACTIONS.get(i).copied()) };
-    if let Some(action) = action {
-        act(app, action);
-    }
-    Some(toast.rect)
+    app.record_viewport_module(ui.ctx(), "notices");
+    crate::notice_host::paint(app, ui, free, Some("usage_stats")).into_iter().next()
 }
 
 /// Whether the notice shows: at every start until the person chooses OK, or turns sharing off
