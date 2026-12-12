@@ -280,6 +280,30 @@ impl FacesBody {
         }
         out
     }
+
+    /// `err`, the refusal of a feature on the picks, said for a pick on coincident faces of
+    /// several bodies. Two bodies that hold a face under one name (the halves of a split both
+    /// keep the cut face) leave the pick unable to say which to use, and the feature then lost
+    /// "the reference ... as it was picked"; it names the bodies and `body` instead. Only when
+    /// the reference that was lost is the tied pick's own face: another pick's lost reference
+    /// keeps its message, as the tied bodies are not what failed.
+    pub fn explain(&self, s: &Session, err: crate::EngineError) -> crate::EngineError {
+        let Some((pt, tied)) = &self.tie else { return err };
+        let text = err.to_string();
+        let Some((_, lost)) = solidcraft_doc::reselect_parts(&text) else { return err };
+        let st = s.model.state();
+        let holds = |name: &str| lost == name || lost.strip_prefix(name).is_some_and(|rest| rest.starts_with('#') || rest.starts_with('['));
+        let tied_face_lost =
+            tied.iter().any(|b| st.body(b).and_then(|b| solidcraft_doc::naming::face_name_at_body(b, *pt)).is_some_and(|name| holds(&name)));
+        if !tied_face_lost {
+            return err;
+        }
+        let at = [pt.x, pt.y, pt.z].map(short_number).join(", ");
+        crate::EngineError::Other(format!(
+            "the face at [{at}] is on {} at once and they hold a face of the same name there (the halves of a split, for one), so the pick cannot say which to use: name one with `body`",
+            and_list(tied)
+        ))
+    }
 }
 
 /// A coordinate for a message: at most three decimals, without trailing zeros.
