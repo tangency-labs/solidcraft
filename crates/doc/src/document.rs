@@ -7885,8 +7885,8 @@ impl Document {
             // an assignment (or a copy's inherited one) under its own name has that; a placed copy
             // of a component's body, named for its placement, has its definition body's, as the
             // look above does.
-            let key = if self.resolved_body_material(&b.name).is_some() { b.name.as_str() } else { b.definition_name() };
-            let material = self.body_material(key);
+            let key = if self.resolved_body_material_with(&b.name, &creators).is_some() { b.name.as_str() } else { b.definition_name() };
+            let material = self.body_material_with(key, &creators);
             let material = (material != DEFAULT_MATERIAL)
                 .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
                 .flatten();
@@ -8178,7 +8178,13 @@ impl Document {
     /// usable density, else [`DEFAULT_MATERIAL`]. The assignment as stored (`materials`) is
     /// left as it is.
     pub fn body_material(&self, body: &str) -> String {
-        self.resolved_body_material(body)
+        self.body_material_with(body, &BodyCreators::search(self))
+    }
+
+    /// [`Self::body_material`], with the features that created `body` and its seeds found through
+    /// `creators` (see [`Self::resolved_body_material_with`]).
+    pub(crate) fn body_material_with<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> String {
+        self.resolved_body_material_with(body, creators)
             .and_then(|m| self.material_name(m))
             .filter(|m| self.material_density(m).is_some())
             .unwrap_or_else(|| DEFAULT_MATERIAL.into())
