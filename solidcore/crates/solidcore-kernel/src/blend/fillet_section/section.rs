@@ -17,9 +17,9 @@
 //! the solver's stations by t is the stable `sort_by` with `<`'s order (they differ only
 //! for equal t). A certificate halves at most [`GN_HALVINGS_PER_SPAN`] spans per first
 //! span plus [`GN_HALVING_BUDGET`] and is refused past it (the fork stops only past 4096
-//! stations). A traced round's rails, uv curves and seeds hold a station's knot twice where
-//! they are C1 there ([`c1_at`], #30754), the net's rows the same curves to rounding; the
-//! fork's `sm_HermiteKnots` holds every inner one three times, as the net still does.
+//! stations). A traced round's rails and uv curves hold a station's knot twice where they are
+//! C1 there ([`c1_at`], #30754), the net's rows the same curves to rounding; the fork's
+//! `sm_HermiteKnots` holds every inner one three times, as the net and the seeds still do.
 
 use super::certificate::{
     arc_rows, gn_certify_span_reusing, law_series, CertifiedLevel, GnLaw, GnVarying, NurbsCurve,
@@ -2096,26 +2096,33 @@ impl GnSectionFsg {
             own_spans.push(net_form.span(a, ra, b, &rb_own));
         }
 
-        // the feet's uv curves (`uv_rows`): the definition's seeds (4a10ed8); the rails and uv
-        // curves become them with `replace_rails`, all on the net's knots
+        // the feet's uv curves (`uv_rows`): the definition's seeds (4a10ed8), on the net's
+        // knots; the rails and uv curves become them with `replace_rails`, on the held ones
         let mut seeds: Vec<BSplineCurve> = Vec::new();
         for (f, (rail, uv)) in [rail1, rail2].into_iter().zip(uvs).enumerate() {
-            let uv_cps = without_double(uv_rows.get(f).map_or(&[][..], Vec::as_slice), 1, &double);
+            let uv_full = uv_rows.get(f).map_or(&[][..], Vec::as_slice);
+            let uv_cps = without_double(uv_full, 1, &double);
             let dim = uv.dim;
-            let uv_data = CanonicalData {
+            let seed_data = CanonicalData {
                 dim,
                 degree: 3,
-                control_points: &uv_cps,
+                control_points: uv_full,
                 form: BSplineCurveForm::Unspecified,
-                knot_multiplicities: &held_mult,
-                knots: &held_knots,
+                knot_multiplicities: &u_mult,
+                knots: &u_knots,
                 knot_type: KnotType::Unspecified,
                 weights: None,
                 trim: None,
             };
+            let uv_data = CanonicalData {
+                control_points: &uv_cps,
+                knot_multiplicities: &held_mult,
+                knots: &held_knots,
+                ..seed_data
+            };
             // (apUV[f]->Copy, then SetCanonical on the copy)
             let mut seed = uv.clone();
-            seed.set_canonical(&uv_data)?;
+            seed.set_canonical(&seed_data)?;
             seeds.push(seed);
             if replace_rails {
                 let rail_cps: Vec<Point3> = (0..lnu).map(|i| jet(f, 0, i)).collect();

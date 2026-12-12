@@ -264,19 +264,20 @@ bound and adds the motion's rounding where the round now lies (six operations pe
 coordinate, on its coordinates there). Where plain
 intervals over-estimate, the remedy is a tighter enclosure [3, 4, 31], never a sampled check.
 
-The net holds each inner station's knot three times. Its rails, their uv curves and the seeds hold it
-twice where they take one s-derivative either side of the station to their rounding (the points either
-side and the station's lie on one line in the ratio of the spans, within 16 u of the sum of their sizes,
-`blend::fillet_section::form::c1_at`): there the station's point is the one a third knot would insert,
-and they leave it out. The feet follow the leader's position, which is C1, so a station keeps three
-only where a foot crosses a support's knot line, at the leader's corners, or where the two sides differ
-by more than that rounding (2 of 235 inner stations on the rim of a cap on two lofted fit-point splines,
-rounded with radius 2: 709 control points on each rail, 476 now). A rail is then the net's boundary row
-to rounding, not bit for bit, and its gap is the net's bound plus its proved distance from that row
-(`ProceduralBlend::rail_distance`), so what it leaves out is measured, not assumed. The net and its
-certificate keep every station's row: a net holding them twice left a corner of three rounds on a cone
-and a swept handle with a body that fails the pointer check
-(`symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end`), the rails alone do not.
+The net holds each inner station's knot three times. Its rails and their uv curves, the edges stored
+on the body, hold it twice where they take one s-derivative either side of the station to their
+rounding (the points either side and the station's lie on one line in the ratio of the spans, within
+16 u of the sum of their sizes, `blend::fillet_section::form::c1_at`): there the station's point is
+the one a third knot would insert, and they leave it out. The feet follow the leader's position, which
+is C1, so a station keeps three only where a foot crosses a support's knot line, at the leader's
+corners, or where the two sides differ by more than that rounding (2 of 235 inner stations on the rim
+of a cap on two lofted fit-point splines, rounded with radius 2: 709 control points on each rail, 476
+now). A rail is then the net's boundary row to rounding, not bit for bit, and its gap is the net's
+bound plus its proved distance from that row (`ProceduralBlend::rail_distance`), so what it leaves out
+is measured, not assumed. The net, its certificate and the seeds the definition starts its solves from
+keep every station's row, so the definition's points do not move. A net holding the knots twice left a
+corner of three rounds on a cone and a swept handle with a body that fails the pointer check
+(`symmetric_3x2_mixed_corners_on_cone_handle_pick_nearest_extended_end`); the rails alone do not.
 
 ![A rail's control points A, the station's and B on one line, in the ratio of the spans h1 and h2: the station's knot is held twice and its point left out, put back by inserting the knot.](generic-blend/held-station.svg)
 
