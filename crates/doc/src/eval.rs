@@ -239,6 +239,23 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
     error
 }
 
+/// A Delete Face refusal or failure with the faces the pick took on its own (`took`, the rest of a
+/// picked face's surface) named: nobody picked them, so without their names a plane beside the pick
+/// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
+/// too large, say) stay as they are.
+fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel::KernelError {
+    let list = took.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
+    let note = match took {
+        [] => return error,
+        [_] => format!(" (the pick also takes face {list}, which joins it on the same surface)"),
+        _ => format!(" (the pick also takes faces {list}, which join it on the same surface)"),
+    };
+    match error {
+        kernel::KernelError::Invalid(why) => kernel::KernelError::Invalid(why + &note),
+        e => e.failed_and(&note),
+    }
+}
+
 #[cfg(all(test, feature = "solidcore"))]
 mod grazing_cut_face_tests {
     use super::*;
@@ -27571,6 +27588,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
+pub use more::align_motion;
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
@@ -31637,17 +31655,19 @@ fn eval_feature_kind(
                 }
             }
             let all = kernel::with_same_surface(&mb.body, &picked);
+            let took: Vec<usize> = all.iter().copied().filter(|fi| !picked.contains(fi)).collect();
+            let named = |e| name_faces_taken_along(e, &took);
             st.grown_pick.remove(&f.id);
             let left = match (*heal, *grow) {
                 (true, true) => {
-                    let grown = kernel::delete_faces_grown(&mb.body, &all)?;
+                    let grown = kernel::delete_faces_grown(&mb.body, &all).map_err(named)?;
                     if let Some(growth) = grown.growth.filter(|_| !grown.added.is_empty()) {
                         st.grown_pick.insert(f.id, GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
                     }
                     grown.body
                 }
-                (true, false) => kernel::delete_faces(&mb.body, &all)?,
-                (false, _) => kernel::remove_faces(&mb.body, &all)?,
+                (true, false) => kernel::delete_faces(&mb.body, &all).map_err(named)?,
+                (false, _) => kernel::remove_faces(&mb.body, &all).map_err(named)?,
             };
             let nb = Traced::step(left, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {

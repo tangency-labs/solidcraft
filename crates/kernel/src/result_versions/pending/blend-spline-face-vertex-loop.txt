@@ -1,1 +1,0 @@
-blend: a fillet whose result has a vertex loop on a spline face keeps that face a spline instead of being refused (#30299)
