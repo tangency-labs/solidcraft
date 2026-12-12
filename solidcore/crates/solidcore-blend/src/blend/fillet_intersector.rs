@@ -1639,6 +1639,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                     angle_found_rad: None,
                     clipped: false,
                     boundary_hit: false,
+                    terminal_contact: false,
                 });
             }
             return Err(SolidError::invalid_input(
@@ -1814,6 +1815,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             angle_found_rad: None,
             clipped: false,
             boundary_hit: false,
+            terminal_contact: false,
         };
 
         // Bottom line, SM_IP_CROSSING is the only case that can have a next point.
