@@ -8,7 +8,7 @@
 //! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled in;
 //! [`which`], the kernel that runs each operation; and the families whose dispatch moved up
 //! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
-//! [`step_brep_with_forms`]), [`form_maths`], [`forms_view`], [`hatch`], [`morph`], [`nets`],
+//! [`step_brep_with_forms`]), [`form_maths`], [`forms_view`], [`hatch`], [`midsurface`], [`morph`], [`nets`],
 //! [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`], [`runtime`],
 //! [`sections`], [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the
 //! extrusions and revolutions, [`extrude`], [`revolve`] and their kinds; the [`boolean`]; the
@@ -159,6 +159,8 @@ pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 /// Meshes fitted as solids and repaired, by the kernel that runs the call.
 pub mod mesh_fit;
+/// The midsurface feature's geometry, answered by the kernel that runs the call.
+pub mod midsurface;
 /// A morph's checks, answered by the kernel that runs the call.
 pub mod morph;
 #[cfg(feature = "solidcore")]
