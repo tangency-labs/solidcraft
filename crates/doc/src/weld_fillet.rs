@@ -342,8 +342,8 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
                 }
                 let edges: Vec<usize> = shared.iter().map(|&(e, _)| e).collect();
                 pieces.push((joint, edge_pieces(weld.part, &edges)?));
-                for (edge, g) in shared {
-                    runs.push(Run { edge, faces: Some([f, g]), size });
+                for (edge, faces) in shared {
+                    runs.push(Run { edge, faces: Some(faces), size });
                     joints.push(joint);
                 }
             }
@@ -494,24 +494,30 @@ fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<JointRead>)], notices: &
     Ok(())
 }
 
-/// The joint between faces `f` and `g` of one body `part`: the edges `f` shares with `g`, and with
-/// each other face beside `f` flush with `g` (one plane, facing the same way:
-/// [`Body::faces_flush_with`], #24180 W19). A notch or slot that splits `g` in two leaves the
-/// joint's stretch past it on another face, as two parts' joint runs on past it. Each edge with
-/// its face on `g`'s side.
-fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, usize)>> {
-    let mut found: Vec<(usize, usize)> = shared_edges(part, f, g).into_iter().map(|e| (e, g)).collect();
-    let beside: Vec<usize> = part
-        .edge_faces_and_points()
-        .iter()
-        .filter(|(faces, _)| faces.contains(&(f as u32)))
-        .flat_map(|(faces, _)| faces.iter().map(|&h| h as usize))
-        .filter(|&h| h != f && h != g)
-        .collect::<std::collections::BTreeSet<usize>>()
-        .into_iter()
-        .collect();
-    for h in part.faces_flush_with(g, &beside)? {
-        found.extend(shared_edges(part, f, h).into_iter().map(|e| (e, h)));
+/// The joint between faces `f` and `g` of one body `part`: the edges `f` shares with `g`, with
+/// each other face beside `f` flush with `g`, and with each other face beside `g` flush with `f`
+/// (one plane, facing the same way: [`Body::faces_flush_with`], #24180 W19). A notch or slot that
+/// splits either picked face in two leaves the joint's stretch past it on another face, as two
+/// parts' joint runs on past it, whichever face was picked first. Each edge with its two faces,
+/// `f`'s side first.
+fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, [usize; 2])>> {
+    let edges = part.edge_faces_and_points();
+    let beside = |a: usize| -> Vec<usize> {
+        edges
+            .iter()
+            .filter(|(faces, _)| faces.contains(&(a as u32)))
+            .flat_map(|(faces, _)| faces.iter().map(|&h| h as usize))
+            .filter(|&h| h != f && h != g)
+            .collect::<std::collections::BTreeSet<usize>>()
+            .into_iter()
+            .collect()
+    };
+    let mut found: Vec<(usize, [usize; 2])> = shared_edges(part, f, g).into_iter().map(|e| (e, [f, g])).collect();
+    for h in part.faces_flush_with(g, &beside(f))? {
+        found.extend(shared_edges(part, f, h).into_iter().map(|e| (e, [f, h])));
+    }
+    for h in part.faces_flush_with(f, &beside(g))? {
+        found.extend(shared_edges(part, h, g).into_iter().map(|e| (e, [h, g])));
     }
     Ok(found)
 }
@@ -820,8 +826,8 @@ fn among(weld: &FilletWeld, size: Size, face: BeadFace) -> Result<Fillet> {
                     }
                     let edges: Vec<usize> = shared.iter().map(|&(e, _)| e).collect();
                     pieces.push((joint, edge_pieces(parts[a], &edges)?));
-                    for (edge, g) in shared {
-                        placed.push((Placed::Run { part: a, run: Run { edge, faces: Some([f, g]), size } }, joint, None));
+                    for (edge, faces) in shared {
+                        placed.push((Placed::Run { part: a, run: Run { edge, faces: Some(faces), size } }, joint, None));
                     }
                     continue;
                 }
@@ -1290,8 +1296,9 @@ mod tests {
 
     /// A notch on one welded body (#24180 W19): a web on a base, welded into one body, with a notch
     /// cut from the base's edge to under the web's foot (y from 45 to 55) that splits the base's top
-    /// beside the web into two faces. Picking the web's side and one of them takes the joint past
-    /// the notch too, as on two parts: the triangle of legs 6 along 45 and 45, in two stretches.
+    /// beside the web into two faces. Picking the web's side and one of them, in either order, takes
+    /// the joint past the notch too, as on two parts: the triangle of legs 6 along 45 and 45, in two
+    /// stretches.
     #[test]
     fn a_fillet_weld_on_one_body_runs_on_past_a_notch() {
         let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
@@ -1299,20 +1306,17 @@ mod tests {
         let one = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
         let notch = box_solid(Vec3::new(-1.0, 45.0, -1.0), Vec3::new(47.0, 55.0, 11.0)).unwrap();
         let one = solidcraft_kernel::boolean(&one, &notch, BoolOp::Cut).unwrap().unwrap();
-        let got = fillet_weld(&weld(
-            &one,
-            vec![FilletPick::Faces([[45.0, 20.0, 30.0], [30.0, 20.0, 10.0]])],
-            FilletSize::Legs([6.0, 6.0]),
-            FilletFace::Flat,
-        ))
-        .unwrap();
-        let v = got.body.volume_at(1e-9).unwrap();
-        assert!((v - 18.0 * 90.0).abs() <= 1e-2, "{v}");
-        assert!(
-            matches!(got.notices.as_slice(), [FilletNotice::StopsAtGap { joint: 1, stretches: 2, length }] if (length - 90.0).abs() <= 1e-3),
-            "{:?}",
-            got.notices
-        );
+        // Either face picked first: the web's side, or the base's top beside it.
+        for faces in [[[45.0, 20.0, 30.0], [30.0, 20.0, 10.0]], [[30.0, 20.0, 10.0], [45.0, 20.0, 30.0]]] {
+            let got = fillet_weld(&weld(&one, vec![FilletPick::Faces(faces)], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat)).unwrap();
+            let v = got.body.volume_at(1e-9).unwrap();
+            assert!((v - 18.0 * 90.0).abs() <= 1e-2, "{faces:?}: {v}");
+            assert!(
+                matches!(got.notices.as_slice(), [FilletNotice::StopsAtGap { joint: 1, stretches: 2, length }] if (length - 90.0).abs() <= 1e-3),
+                "{faces:?}: {:?}",
+                got.notices
+            );
+        }
     }
 
     /// A fillet weld round a rod standing on a plate, two separate parts (T289): the rod's side and
