@@ -2101,6 +2101,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert_eq!(issue.detail, format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {summary}"));
     assert!(imp.warnings.contains(&issue.detail), "{:?}", imp.warnings);
     assert!(summary.starts_with(&format!("{} failed test", check.failures)), "{summary}");
+    assert!(summary.contains(" on edge"), "the summary names the edges: {summary}");
     // Each test the check failed is named once, with how many times it failed.
     for line in check.text.lines().filter(|l| l.contains("Test #")) {
         let name = &line[..line.find(" (").unwrap()];
@@ -2308,7 +2309,7 @@ fn heal_run(body: &Body, placements: &[M4], workers: usize) -> (Vec<ImportIssue>
 fn failed_as_read() -> crate::CheckFailure {
     crate::CheckFailure {
         failures: 1,
-        tests: vec![crate::validation::FailedTest { name: "as read".into(), number: None, owners: Vec::new(), times: 1 }],
+        tests: vec![crate::validation::FailedTest { name: "as read".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }],
     }
 }
 
@@ -3268,6 +3269,10 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
         ("'U3','=>[0:1:1:9]'", "'J2',''", [Some("U3"), Some("J2")]),
         // Neither says anything: no name.
         ("'1','=>[0:1:1:2]'", "'2','=>[0:1:1:3]'", [None, None]),
+        // Generated usage IDs give way to the product name. An explicit placement name wins.
+        ("'NAUO1',' '", "'NAUO2','NAUO7'", [None, Some("NAUO7")]),
+        // Only a nonempty run of digits after NAUO is a generated serial.
+        ("'NAUO',''", "'NAUO2A',''", [Some("NAUO"), Some("NAUO2A")]),
     ] {
         let text = with(first, second);
         let imp = step_import(&text).unwrap();
@@ -5541,6 +5546,21 @@ fn a_swept_tube_wall_with_its_seam_on_the_knots_start_reads_whole() {
         .collect();
     assert_eq!(ranges, vec![(Some((0.0, 1.0)), 1.0)]);
     assert_periodic_trim_domains_and_seams(&imp.bodies[0].body);
+    let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check}");
+}
+
+/// The seam vertex of a piece split off a closed spline wall across its knots' start (#22638).
+#[test]
+fn a_seam_vertex_on_a_fitted_edge_across_a_closed_spline_start_stays_on_its_piece() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/tube_fitted_edge_seam_vertex.step")).unwrap();
+    assert!(!imp.warnings.iter().any(|w| w.contains("not completed") || w.contains("left out")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 7);
+    // The section's area by Green's theorem over its eight Bézier arcs, times the height 6.
+    assert!(rel(m.volume, 301.594_211_655_780_95) < 1e-6, "volume {}", m.volume);
     let check = imp.bodies[0].body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
 }
@@ -10908,6 +10928,35 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     assert_eq!(recovered.warnings, want_warnings);
 }
 
+/// A program about to end keeps an import without measuring its bodies: the entry comes back the
+/// same, and the bodies are measured when asked for.
+#[test]
+fn an_import_kept_as_the_program_ends_leaves_its_bodies_to_be_measured_later() {
+    struct Ended;
+    impl crate::watch::Watch for Ended {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let blocks: Vec<crate::Body> =
+        (0..6).map(|i| box_solid(Vec3::new(30.0 * f64::from(i), 0.0, 0.0), Vec3::new(20.0, 10.0, 5.0 + f64::from(i))).unwrap()).collect();
+    let text = step_export(&blocks.iter().collect::<Vec<_>>(), "ending").unwrap();
+    let want = step_import(&text).unwrap();
+    want.report.checks.wait();
+
+    let back = super::store::decode(&super::store::encode_until(&want, Arc::new(Ended)).unwrap()).unwrap();
+    assert_eq!(import_fingerprint(&back), import_fingerprint(&want));
+    assert!(back.bodies.iter().all(|b| !b.body.has_cached_mass()), "no body is measured as the program ends");
+    for (b, w) in back.bodies.iter().zip(&want.bodies) {
+        let (b, w) = (crate::measure_mass(&b.body).unwrap(), crate::measure_mass(&w.body).unwrap());
+        assert_eq!((b.volume.to_bits(), b.area.to_bits()), (w.volume.to_bits(), w.area.to_bits()));
+    }
+    // With time left, they are measured first.
+    let measured = super::store::decode(&super::store::encode(&want).unwrap()).unwrap();
+    assert!(measured.bodies.iter().all(|b| b.body.has_cached_mass()));
+}
+
 /// A unit cube whose product definition carries a part number, description, revision and
 /// properties (`drawing_number`, `material`).
 fn product_with_metadata() -> String {
@@ -11267,6 +11316,172 @@ mod kept_decode_on_threads {
             assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
         }
     }
+}
+
+/// Exact circular rims on a rational periodic wall exercise seam splitting with
+/// the circle's quarter-arc parameter, independently of the wall's parameter.
+fn rational_seam_end_tube_file() -> String {
+    let mut w = Entities::default();
+    let (r0, r1, h) = (4.0, 1.0, 14.0);
+    let angle = -1e-6_f64;
+    let section = |w: &mut Entities, r: f64, z: f64, a: f64| {
+        let half = [-r, 0.0, z];
+        let seam = [r * a.det_cos(), r * a.det_sin(), z];
+        let (vh, vs) = (w.vertex(half), w.vertex(seam));
+        let axis = w.axis([0.0, 0.0, z], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0]);
+        let circle = w.add(format!("CIRCLE('',#{axis},{r:?})"));
+        let upper = w.add(format!("EDGE_CURVE('',#{vh},#{vs},#{circle},.T.)"));
+        let lower = w.add(format!("EDGE_CURVE('',#{vs},#{vh},#{circle},.T.)"));
+        (vh, vs, half, seam, upper, lower)
+    };
+    let (bh, bs, bp, bq, bu, bl) = section(&mut w, r0, 0.0, 0.0);
+    let (th, ts, tp, tq, tu, tl) = section(&mut w, r1, h, angle);
+    let line = |w: &mut Entities, a: P3, b: P3, va: usize, vb: usize| {
+        let points = [a, b];
+        let ids = points
+            .iter()
+            .map(|p| format!("#{}", w.add(format!("CARTESIAN_POINT('',({:?},{:?},{:?}))", p[0], p[1], p[2]))))
+            .collect::<Vec<_>>()
+            .join(",");
+        let c = w.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,({ids}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)"));
+        w.add(format!("EDGE_CURVE('',#{va},#{vb},#{c},.T.)"))
+    };
+    let half = line(&mut w, bp, tp, bh, th);
+    let seam = line(&mut w, bq, tq, bs, ts);
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let circle = [(1., 0., 1.), (1., 1., q), (0., 1., 1.), (-1., 1., q), (-1., 0., 1.), (-1., -1., q), (0., -1., 1.), (1., -1., q), (1., 0., 1.)];
+    let mut rows = Vec::new();
+    let mut weights = Vec::new();
+    for (x, y, weight) in circle {
+        let a = w.add(format!("CARTESIAN_POINT('',({:?},{:?},0.))", r0 * x, r0 * y));
+        let b = w.add(format!("CARTESIAN_POINT('',({:?},{:?},{h:?}))", r1 * x, r1 * y));
+        rows.push(format!("(#{a},#{b})"));
+        weights.push(format!("({weight:?},{weight:?})"));
+    }
+    let surface = w.add(format!("(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,1,({}),.UNSPECIFIED.,.T.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",rows.join(","),weights.join(",")));
+    let lo = w.face(&[(bl, true), (half, true), (tl, false), (seam, false)], surface);
+    let hi = w.face(&[(bu, true), (seam, true), (tu, false), (half, false)], surface);
+    let ba = w.axis([0., 0., 0.], [0., 0., -1.], [1., 0., 0.]);
+    let bs = w.add(format!("PLANE('',#{ba})"));
+    let bottom = w.face(&[(bu, false), (bl, false)], bs);
+    let ta = w.axis([0., 0., h], [0., 0., 1.], [1., 0., 0.]);
+    let ts = w.add(format!("PLANE('',#{ta})"));
+    let top = w.face(&[(tl, true), (tu, true)], ts);
+    w.solid(&[lo, hi, bottom, top])
+}
+
+#[test]
+fn circular_seam_end_cuts_cover_the_edges_parameter_interval() {
+    let imported = step_import(&rational_seam_end_tube_file()).unwrap();
+    assert_eq!(imported.bodies.len(), 1, "{:?}", imported.warnings);
+    let body = &imported.bodies[0];
+    assert!(body.closed && body.refused.is_none(), "{:?}", imported.warnings);
+    assert!(rel(measure(&body.body).unwrap().volume, 98.0 * std::f64::consts::PI) < 1e-6);
+    assert_face_domains_hold_their_trims(&body.body);
+    // A fitted trim may start a few ULPs after its edge's interval. Move a rim
+    // trim a small distance across the wall seam, so completion must cut its end.
+    // The quarter-circle map has speed below 2r, hence this UV displacement moves
+    // the rim by less than one fiftieth of its existing tolerance (r <= 4).
+    use solidcore_record::brep::{Curve2, Loop};
+    let mut record = body.body.record().clone();
+    // Recognition crops the cone's NURBS form to each half-face. Restore the
+    // full circle from this fixture, retaining each face's trimmed domain.
+    let q = std::f64::consts::FRAC_1_SQRT_2;
+    let circle = [(1., 0., 1.), (1., -1., q), (0., -1., 1.), (-1., -1., q), (-1., 0., 1.), (-1., 1., q), (0., 1., 1.), (1., 1., q), (1., 0., 1.)];
+    let full = solidcore_record::brep::Surface::RationalSpline {
+        u_knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.],
+        v_knots: vec![-14., -14., 0., 0.],
+        homogeneous: circle.into_iter().map(|(x, y, w)| vec![[x * w, y * w, 14. * w, w], [4. * x * w, 4. * y * w, 0., w]]).collect(),
+    };
+    for face in &mut record.faces {
+        if matches!(face.surface, solidcore_record::brep::Surface::Cone { .. }) {
+            face.nurbs = Some(full.clone());
+        }
+    }
+
+    let target = record
+        .faces
+        .iter()
+        .enumerate()
+        .find_map(|(fi, face)| {
+            if face.nurbs.is_none() && !matches!(face.surface, solidcore_record::brep::Surface::RationalSpline { .. }) {
+                return None;
+            }
+            let domain = solidcore_ops::eval_surface::ExactSurface::new(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap().domain();
+            let dir = domain.period.iter().position(Option::is_some)?;
+            let seam = domain.range[dir].unwrap().1;
+            face.loops.iter().enumerate().find_map(|(li, l)| {
+                let Loop::Edges { edges } = l else { return None };
+                edges.iter().enumerate().find_map(|(ui, u)| {
+                    let points = match &u.pcurve {
+                        Curve2::Spline { points, .. } => points.clone(),
+                        Curve2::RationalSpline { homogeneous, .. } => homogeneous.iter().map(|p| [p[0] / p[2], p[1] / p[2]]).collect(),
+                    };
+                    let (a, b) = (points.first()?, points.last()?);
+                    ((a[1 - dir] - b[1 - dir]).abs() < 1e-12 && (a[dir].max(b[dir]) - seam).abs() < 1e-12 && (a[dir] - b[dir]).abs() > 0.1)
+                        .then_some((fi, li, ui, u.edge, dir))
+                })
+            })
+        })
+        .expect("a circular rim ends at the periodic seam");
+    let (fi, li, ui, ei, dir) = target;
+    // Translate the edge and all its pcurves' parameters together, preserving
+    // their geometry, so the endpoint at issue is the ordinary double 2.
+    let edge = &mut record.edges[ei as usize];
+    let shift = 2.0 - edge.interval[0];
+    let curve = edge.nurbs.as_mut().expect("the circle's rational parameter form");
+    let knots = match curve {
+        solidcore_record::brep::Curve::Spline { knots, .. } | solidcore_record::brep::Curve::RationalSpline { knots, .. } => knots,
+        _ => panic!("a circular NURBS form"),
+    };
+    for k in knots {
+        *k += shift;
+    }
+    edge.interval.iter_mut().for_each(|t| *t += shift);
+    // The reported STEP's edge tolerance, defining this synthetic tolerant input.
+    edge.tolerance = 0.005;
+    for v in edge.vertices {
+        record.vertices[v as usize].tolerance = 0.005;
+    }
+    let delta = edge.tolerance / 400.0;
+    for face in &mut record.faces {
+        for l in &mut face.loops {
+            let Loop::Edges { edges } = l else { continue };
+            for u in edges.iter_mut().filter(|u| u.edge == ei) {
+                let knots = match &mut u.pcurve {
+                    Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. } => knots,
+                };
+                for k in knots {
+                    *k += shift;
+                }
+            }
+        }
+    }
+    let Loop::Edges { edges } = &mut record.faces[fi].loops[li] else { panic!("rim loop") };
+    let knots = match &mut edges[ui].pcurve {
+        Curve2::Spline { knots, points } => {
+            for p in points {
+                p[dir] += delta;
+            }
+            knots
+        }
+        Curve2::RationalSpline { knots, homogeneous } => {
+            for p in homogeneous {
+                p[dir] += delta * p[2];
+            }
+            knots
+        }
+    };
+    let first = knots[0];
+    for k in knots.iter_mut().take_while(|k| **k == first) {
+        *k = f64::from_bits(2.0_f64.to_bits() + 4);
+    }
+    let (completed, note) = solidcore_ops::pcurve::complete_periodic_seams_noted(&record).unwrap();
+    assert!(note.is_none(), "{note:?}");
+    let (record, _) = completed.expect("the crossing trim is completed");
+    let rebuilt = Body::from_record(record).unwrap();
+    assert!(rel(measure(&rebuilt).unwrap().volume, 98.0 * std::f64::consts::PI) < 1e-6);
+    assert_face_domains_hold_their_trims(&rebuilt);
 }
 
 /// A ruled face of a near-circular elliptic cylinder (radii 1 and 0.99, height 0.5), its

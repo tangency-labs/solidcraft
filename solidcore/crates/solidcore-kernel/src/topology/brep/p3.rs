@@ -3225,6 +3225,29 @@ pub fn delete_face_with_body_identity(
     })
 }
 
+/// Deletes `f` without removing its edges/vertices or re-nesting regions while already inside an
+/// edit (`with_caller_identities` already active).
+pub(crate) fn delete_face_preserving_edges_in_edit(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+) -> Result<Vec<EntityRef>> {
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )
+}
+
 /// [`delete_face`] once the identities are checked and seeded ([`with_caller_identities`]).
 #[allow(clippy::too_many_lines)]
 fn delete_face_in(
@@ -4945,11 +4968,13 @@ pub(crate) fn collapse_certified_two_edge_faces_among(
 
 /// Collapses any two-edge sliver face that fails `SmFace` test 33 ("Face has Coincident
 /// Edges") and whose two edges share the same two distinct vertices and are certified
-/// coincident within the larger of their tolerances ([`Curve::proved_together`]). The
+/// coincident within the sum of their tolerances, the bound test 33 judges them by
+/// ([`tol::constructed_gap_bound`], [`Curve::proved_together`]). The
 /// tighter-tolerance edge is kept so the more accurate boundary curve and its UV trim
 /// curves stay undisturbed; the looser edge's face uses move onto it, receive fresh UV
 /// trim curves on their surviving face, and let [`update_tolerances_after_boolean`] grow
-/// the kept edge's tolerance only if that surviving face requires it. Each collapse runs
+/// the kept edge's tolerance only if that surviving face requires it, and only for a gap
+/// within the sum the pair was proved within. Each collapse runs
 /// inside a B-rep snapshot and is kept only if solid closure (`p2::is_manifold_solid`)
 /// and full Level-2 validation (`check_brep`, including pointers) do not regress.
 ///
@@ -4995,8 +5020,11 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
         if !(t1.is_finite() && t2.is_finite()) {
             continue;
         }
-        let (keep, gone, tol) = if t1 <= t2 { (e1, e2, t2) } else { (e2, e1, t1) };
-        if tol <= 0.0 {
+        let (keep, gone) = if t1 <= t2 { (e1, e2) } else { (e2, e1) };
+        // test 33 calls the pair coincident within the sum of their tolerances, so the
+        // proof uses the same bound (validity §8)
+        let bound = tol::constructed_gap_bound(k, t1, t2);
+        if !(bound.is_finite() && bound > 0.0) {
             continue;
         }
         let (Some(rest_keep), Some(rest_gone)) = (
@@ -5023,7 +5051,7 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
             continue;
         };
         let (i_keep, i_gone) = (b.edge(keep)?.interval, b.edge(gone)?.interval);
-        let proved = match c_keep.proved_together(k, &i_keep, c_gone, &i_gone, tol, &[]) {
+        let proved = match c_keep.proved_together(k, &i_keep, c_gone, &i_gone, bound, &[]) {
             Ok(v) => v,
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Err(_) => false,
@@ -5066,6 +5094,11 @@ pub fn collapse_proved_coincident_two_edge_faces(k: &mut Kernel, b: &mut Brep) -
                 return Ok(false);
             }
             crate::topology::brep::validation::update_tolerances_after_boolean(k, b)?;
+            // the kept edge stands for both, so the gap the update measured to the faces it
+            // took over must lie within the bound proved; the update writes twice that gap
+            if tol::gap_past_bound(b.edge(keep)?.tolerance / 2.0, bound) {
+                return Ok(false);
+            }
             if let Some((before_ptrs, ref before_counts)) = before {
                 if let Some((after_ptrs, after_counts)) = sliver_check_state(k, b)? {
                     if (before_ptrs && !after_ptrs)
@@ -6443,9 +6476,12 @@ fn turn_to_nurbs_in(
         let approx_tol = 0.5 * edge_tol;
         let mut bsc: Option<Curve> = None;
 
-        // Copy pCurve if it's a kind of SmBSplineCurve
-        if let Some(base) = curve_bspline_base(curve) {
-            bsc = Some(Curve::from(base.clone()));
+        // Copy pCurve if it's a kind of SmBSplineCurve. The copy constructor's
+        // GetOrCreateGwNurbPointer makes a missing NURB first: a line or conic whose
+        // NURB was never built would otherwise give a B-spline without one, which the
+        // scaling transform then refuses (status 1001).
+        if let Some(base) = crate::curve::from_parameters::b_spline_part(k, curve)? {
+            bsc = Some(Curve::from(base.into_owned()));
         }
 
         // LiftCurve is pCurve is an SmCrvOnSurf (status ignored)
