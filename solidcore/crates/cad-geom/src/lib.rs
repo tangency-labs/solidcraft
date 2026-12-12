@@ -22,6 +22,7 @@ pub mod cylinder;
 pub mod det;
 pub mod drawing_break;
 pub mod eigen;
+pub mod ellipse_distance;
 pub mod exact;
 pub mod forms;
 pub mod frame;
