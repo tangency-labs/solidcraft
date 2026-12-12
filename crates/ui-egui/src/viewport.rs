@@ -12330,7 +12330,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
         let mut canvas_took = false;
-        // A sketch constraint's or group's glyph the click picked: it is the target, not a text under it.
+        // A sketch constraint's or group's glyph, or a 3D sketch point's handle, the click picked:
+        // it is the target, not a text under it.
         let mut annotation_took = false;
         if resp.clicked()
             && !menu_click
@@ -12416,10 +12417,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
-                annotation_took = annotation.is_some() || group_glyph.is_some();
-                if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
+                let over_handle = crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p);
+                // a 3D sketch point's handle the click took: no text under it opens either
+                let took_3d = !over_handle && crate::sketch3d::click(app, &proj, p);
+                annotation_took = annotation.is_some() || group_glyph.is_some() || took_3d;
+                if over_handle {
                     // A text's resize or rotation handle, or a plane's: it stays selected.
-                } else if !crate::sketch3d::click(app, &proj, p) {
+                } else if !took_3d {
                     match annotation {
                         Some(sel) => select(app, Some(sel), add || pen_select, allow_toggle || pen_select),
                         // A group's glyph selects its members, as its Browser row does.
