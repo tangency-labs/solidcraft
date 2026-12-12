@@ -11731,6 +11731,50 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
     }
 }
 
+/// #30470: an L of a 136.2 x 180.2 x 4 plate and a 4 x 180.2 x 40 tab along its x = 0 side,
+/// the plate's outer top and bottom edges, its two upright corner edges and the tab's outer
+/// bottom edge rounded at half the plate's thickness, builds. The tab's bottom round meets the
+/// plate's two bottom rounds at corners whose third edge stays sharp, which kept the plate's full
+/// round (#23551) from being read. Each convex 90 degree edge of length l takes
+/// (1 - pi/4) r^2 l, l 1101.4 in all; a corner of three rounds gives back (2 - 7 pi/12) r^3 (the
+/// box's 16 - 14 pi/3 over its 8 corners), a corner of two rounds and a sharp edge gives back
+/// what both rounds take there, r^3 times the integral of (1 - sqrt(1 - w^2))^2 over [0, 1],
+/// (5/3 - pi/2) r^3. The plate's top rounds end flat on the tab. So the volume is
+/// V0 - (1 - pi/4) 1101.4 r^2 + (4 (2 - 7 pi/12) + 2 (5/3 - pi/2)) r^3, while the upright
+/// edges are at least 2 r long: 126066.401 at r 2. Just under, r 1.99 builds as before.
+#[test]
+fn an_l_plate_s_outer_edges_at_half_its_thickness_beside_a_sharp_corner_are_a_full_round() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let picks = [
+        [-4.0, 90.1, 0.0],
+        [66.1, 0.0, 0.0],
+        [68.1, 0.0, 4.0],
+        [136.2, 90.1, 0.0],
+        [136.2, 90.1, 4.0],
+        [136.2, 0.0, 2.0],
+        [66.1, 180.2, 0.0],
+        [68.1, 180.2, 4.0],
+        [136.2, 180.2, 2.0],
+    ];
+    let v0 = 136.2 * 180.2 * 4.0 + 4.0 * 180.2 * 40.0;
+    let length = 2.0 * (140.2 + 136.2 + 4.0) + 3.0 * 180.2;
+    let corners = 4.0 * (2.0 - 7.0 * PI / 12.0) + 2.0 * (5.0 / 3.0 - PI / 2.0);
+    for r in [2.0, 1.99] {
+        let plate = make_box([0.0; 3], [136.2, 180.2, 4.0]).unwrap();
+        let tab = make_box([-4.0, 0.0, 0.0], [4.0, 180.2, 40.0]).unwrap();
+        let b = boolean(plate, tab, BooleanOp::Union).unwrap().unwrap();
+        let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let want = v0 - (1.0 - PI / 4.0) * length * r * r + corners * r * r * r;
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "r {r}: volume {got} vs {want}");
+    }
+}
+
 /// The half capsule's outline from pole to pole (the line x = 5 and its two quarter arcs) is
 /// one chain that ends at the spheres' poles, where it runs on into the arcs left sharp. A
 /// chamfer or a round of it failed ("Fillet Surface Computation Failure", status 1001): the
@@ -14515,6 +14559,77 @@ fn tight_corner_filleted_parts_shell_in_both_directions() {
         "TightCorner inward/outward deviation mismatch: {delta_concave_out} vs {}",
         0.5 * delta_convex_in
     );
+}
+
+/// A 70 x 50 x 30 box with its four upright edges rounded curvature-continuous (G2, 11) and
+/// shelled inward 1, 2 and 3, open at the top, is the wall each time (solidcore#3589: at 2 the
+/// shell gave the inner offset block, 83057, with no error). The two sides of each round's
+/// section were extended one after the other for the offset, and the second side's bound grew
+/// from the first's, not from the round's own, so the offset's box was 1.4e10 wide and the
+/// region test's ray, fired from past it, found no edge to aim at and left the offset solid
+/// inside out.
+///
+/// The wall is closed form in the inward distance d below the rounds' least radius of
+/// curvature: the faces but the top, area A, swept inward d, less half of d² per unit of mean
+/// curvature on the rounds (each turns a quarter over the height 30: 30 pi in all), less the
+/// d by d overlap along the bottom face's rim (its perimeter P, square edges), plus the d³ pi
+/// that overlap counts twice where the rim follows the rounds (a quarter turn each):
+/// `W = d A - 30 pi d² - P d² + pi d³`.
+#[test]
+fn a_box_with_curvature_continuous_upright_edges_shells_to_its_wall() {
+    all_fixes();
+    let make = || {
+        let part = make_box([0.0; 3], [70.0, 50.0, 30.0]).unwrap();
+        let uprights: Vec<usize> = [
+            [70.0, 0.0, 15.0],
+            [70.0, 50.0, 15.0],
+            [0.0, 50.0, 15.0],
+            [0.0, 0.0, 15.0],
+        ]
+        .iter()
+        .map(|&p| edge_at(&part, p))
+        .collect();
+        blend(
+            &part,
+            Blend::Curvature,
+            &uprights,
+            &[11.0],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        part
+    };
+    let part = make();
+    let (_, order) = part.to_record().unwrap();
+    let top = part
+        .face_at(&order, [35.0, 25.0, 30.0], 1e-6)
+        .unwrap()
+        .unwrap();
+    let open_area = part.area(1e-12).unwrap() - part.face_area(&order, top, 1e-12).unwrap();
+    let rim: f64 = (0..order.edges.len())
+        .filter(|&e| part.edge_middle(&order, e).unwrap()[2].abs() < 1e-9)
+        .map(|e| part.edge_length(&order, e, 1e-12).unwrap())
+        .sum();
+    for d in [1.0_f64, 2.0, 3.0] {
+        let part = make();
+        let (_, order) = part.to_record().unwrap();
+        let top = part
+            .face_at(&order, [35.0, 25.0, 30.0], 1e-6)
+            .unwrap()
+            .unwrap();
+        solidcore_ops::shell(&part, &order, &[top], -d)
+            .unwrap_or_else(|e| panic!("wall {d}: shell failed: {e}"));
+        part.check_solid().unwrap();
+        let report = part.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {d}: {report}");
+        let wall = part.volume(1e-10).unwrap();
+        let expected = d * open_area - 30.0 * PI * d * d - rim * d * d + PI * d * d * d;
+        assert!(
+            rel(wall, expected) < 1e-7,
+            "wall {d}: volume {wall}, the closed form {expected}"
+        );
+    }
 }
 
 /// #17346 (`TestFillet01` at `R = 4` and `R = 5`) and convex rounded box (`R = 5`): verifies
@@ -21871,6 +21986,102 @@ fn rounding_all_outer_edges_of_hollow_block_far_from_origin_keeps_cavity() {
     }
 }
 
+/// #30526: four upright edges of a 13 x 13.5 shaft (z in -33..-4) fused between two x-axis
+/// cylinders (R 7.5 about z = 0 and R 7 about z = -36, both 15 long) end on narrow flat strips
+/// (0.406 and 0.425 wide) beside overhanging cylinders. For chamfer distances past those strips,
+/// each chamfer ends where it meets the flat strip or the cylinder underside, whichever comes
+/// first; it must not run through the overhanging cylinders.
+#[test]
+fn chamfer_upright_edges_ending_on_narrow_strip_beside_cross_cylinders() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    let rod = |z: f64, r: f64, l: f64| -> Body {
+        let b = make_cylinder([0.0, 0.0, -l / 2.0], r, l).unwrap();
+        b.transform(&[
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, z, 1.0],
+        ])
+        .unwrap();
+        b
+    };
+
+    let expected_removed = |d: f64| -> f64 {
+        let n = 200_000usize;
+        let h = |y: f64| {
+            (-4.0_f64).min(-(56.25 - y * y).sqrt()) - (-33.0_f64).max(-36.0 + (49.0 - y * y).sqrt())
+        };
+        let dy = d / n as f64;
+        4.0 * (0..n)
+            .map(|i| {
+                let y = 6.75 - d + (i as f64 + 0.5) * dy;
+                (d - (6.75 - y)) * h(y) * dy
+            })
+            .sum::<f64>()
+    };
+
+    for all_on in [false, true] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        let shaft = make_box([-6.5, -6.75, -33.0], [13.0, 13.5, 29.0]).unwrap();
+        let part = boolean(rod(0.0, 7.5, 15.0), shaft, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let part = boolean(part, rod(-36.0, 7.0, 15.0), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&part);
+        let order = part.own_order();
+        let samples = part
+            .edge_samples(&order, &[0.0, 0.25, 0.5, 0.75, 1.0])
+            .unwrap();
+        let upright: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                !s.is_empty()
+                    && s.iter()
+                        .all(|p| (p[0] - s[0][0]).abs() < 1e-9 && (p[1] - s[0][1]).abs() < 1e-9)
+            })
+            .collect();
+        assert_eq!(upright.len(), 4);
+
+        for d in [0.4, 0.45, 0.5, 0.7, 1.0, 1.1, 1.2] {
+            let body = part.copy().unwrap();
+            let order = body.own_order();
+            blend_ordered(
+                &body,
+                &order,
+                Blend::Chamfer,
+                &upright,
+                &[d],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("all_on={all_on} d={d}: unexpected error {e:?}"));
+            assert!(
+                body.check(CheckLevel::All).unwrap().is_valid(),
+                "all_on={all_on} d={d}: invalid body"
+            );
+            assert_eq!(
+                body.counts().unwrap()[0],
+                18,
+                "all_on={all_on} d={d}: expected 18 faces"
+            );
+            let removed = before - volume(&body);
+            let want = expected_removed(d);
+            assert!(
+                (removed - want).abs() < 1e-4,
+                "all_on={all_on} d={d}: removed {removed:.6} vs closed-form {want:.6}"
+            );
+        }
+    }
+}
+
 /// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg
 /// wedge) onto cylindrical rounds (~31.8 deg narrowest wedge) must keep the requested setback
 /// across the whole rim instead of shrinking the flat-top arcs to the narrowest round wedge's
@@ -22117,5 +22328,145 @@ fn mirror_symmetric_web_corner_patches_stay_symmetric() {
             (v - v0).abs() < 1e-4,
             "volume mismatch all_on={all_on} nudged={nudged}: {v} vs {v0}"
         );
+    }
+}
+
+/// Exact volume of `box(lx, ly, lz) - sphere(corner, r)` rounded along an edge of length
+/// `edge_len` meeting `corner` with the same radius `r`.
+///
+/// Outside the fillet spandrel, the remaining part of the octant sphere lies over
+/// `{ (y, z) >= 0 : y^2 + z^2 <= r^2, (y - r)^2 + (z - r)^2 <= r^2 }`. In polar coordinates
+/// `(rho, theta)` with `s(theta) = cos(theta) + sin(theta)`, the inner radius is
+/// `rho_min(theta) = r * (s - sqrt(s^2 - 1))`, and integrating `sqrt(r^2 - rho^2) * rho`
+/// from `rho_min` to `r` yields `(r^3 / 3) * (1 - (rho_min / r)^2)^(3/2)`.
+fn box_minus_corner_sphere_equal_round_volume(
+    lx: f64,
+    ly: f64,
+    lz: f64,
+    edge_len: f64,
+    r: f64,
+) -> f64 {
+    let steps = 64usize;
+    let h = std::f64::consts::FRAC_PI_2 / (steps as f64);
+    let integrand = |theta: f64| {
+        let s = det::cos(theta) + det::sin(theta);
+        let rho_over_r = s - (s * s - 1.0).max(0.0).sqrt();
+        let u = (1.0 - rho_over_r * rho_over_r).max(0.0);
+        u * u.sqrt()
+    };
+    let mut sum = integrand(0.0) + integrand(std::f64::consts::FRAC_PI_2);
+    for i in 1..steps {
+        let weight = if i % 2 == 0 { 2.0 } else { 4.0 };
+        sum += weight * integrand((i as f64) * h);
+    }
+    let sphere_outside_fillet = (r * r * r / 3.0) * (h / 3.0) * sum;
+    let full_fillet = edge_len * (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    lx * ly * lz - full_fillet - sphere_outside_fillet
+}
+
+#[test]
+fn issue_31120_equal_radius_fillet_on_corner_sphere_cut() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::session;
+    use solidcore_ops::{make_sphere, pick};
+
+    struct ResetFixes;
+    impl Drop for ResetFixes {
+        fn drop(&mut self) {
+            let _ = session::set_thread_fixes([]);
+        }
+    }
+    let _reset = ResetFixes;
+
+    let r_sphere = 2.5_f64;
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes([]).unwrap();
+        }
+
+        let cases = [
+            // North-pole meeting along the X-edge and Y-edge (#31120 repro).
+            (
+                "north-pole X-edge",
+                [0.0, 0.0, 0.0],
+                [50.0, 50.0, 22.5],
+                [50.0, 0.0, 0.0],
+                [25.0, 0.0, 0.0],
+                50.0,
+                &[2.4_f64, 2.5, 2.6][..],
+            ),
+            (
+                "north-pole Y-edge",
+                [0.0, 0.0, 0.0],
+                [50.0, 50.0, 22.5],
+                [50.0, 0.0, 0.0],
+                [50.0, 26.25, 0.0],
+                50.0,
+                &[2.4_f64, 2.5, 2.6][..],
+            ),
+            // Equator meeting along the Z-edge.
+            (
+                "equator Z-edge",
+                [0.0, 0.0, 0.0],
+                [50.0, 50.0, 22.5],
+                [50.0, 0.0, 0.0],
+                [50.0, 0.0, 12.5],
+                22.5,
+                &[2.5_f64][..],
+            ),
+            // South-pole meeting along the X-edge.
+            (
+                "south-pole X-edge",
+                [0.0, 0.0, -22.5],
+                [50.0, 50.0, 22.5],
+                [50.0, 0.0, 0.0],
+                [25.0, 0.0, 0.0],
+                50.0,
+                &[2.5_f64][..],
+            ),
+        ];
+
+        for (label, origin, extents, center, pick_pt, edge_len, radii) in cases {
+            let mut prev_vol: Option<f64> = None;
+            for &r in radii {
+                let bx = make_box(origin, extents).unwrap();
+                let sp = make_sphere(center, r_sphere).unwrap();
+                let body = boolean(bx, sp, BooleanOp::Subtract)
+                    .unwrap()
+                    .expect("corner sphere cut");
+                let edges = pick::edges(&body, &[pick_pt], 1e-3)
+                    .unwrap()
+                    .expect("edge pick");
+                assert_eq!(edges.len(), 1, "{label} r={r} all_on={all_on}");
+                blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap_or_else(
+                    |e| panic!("{label} r={r} all_on={all_on}: round refused: {e:?}"),
+                );
+                let check = body.check(CheckLevel::All).unwrap();
+                assert!(
+                    check.is_valid(),
+                    "{label} r={r} all_on={all_on}: invalid rounded body: {}",
+                    check.text
+                );
+                let vol = body.volume(1e-9).unwrap();
+                if let Some(prev) = prev_vol {
+                    assert!(
+                        vol < prev,
+                        "{label} r={r} all_on={all_on}: volume should decrease with radius ({vol} vs {prev})"
+                    );
+                }
+                prev_vol = Some(vol);
+                if (r - r_sphere).abs() < 1e-12 {
+                    let expected = box_minus_corner_sphere_equal_round_volume(
+                        extents[0], extents[1], extents[2], edge_len, r,
+                    );
+                    assert!(
+                        (vol - expected).abs() < 1e-2,
+                        "{label} r={r} all_on={all_on}: volume {vol:.6} != expected {expected:.6}"
+                    );
+                }
+            }
+        }
     }
 }

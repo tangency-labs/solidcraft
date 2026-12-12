@@ -1335,7 +1335,7 @@ fn a_part_read_finer_than_its_file_states_keeps_its_vertices_within_their_tolera
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 9);
     assert!(imp.warnings.iter().any(|w| w.ends_with("read at 1.739e-5 mm")), "{:?}", imp.warnings);
-    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), None, "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
 }
 
@@ -1356,7 +1356,7 @@ fn a_strip_between_two_circles_a_micrometre_apart_reads_finer_and_passes_the_che
     let body = &imp.bodies[0];
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 6);
-    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), None, "{:?}", imp.warnings);
+    assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
     let (r, h) = (17.65, 10.0);
     assert!(rel(measure(&body.body).unwrap().volume, 2.0 * PI * r * r * h) < 1e-6);
@@ -1364,7 +1364,7 @@ fn a_strip_between_two_circles_a_micrometre_apart_reads_finer_and_passes_the_che
     // the strip between them.
     let cut = cylinder(Vec3::new(-r, 0.0, 5.0), Vec3::Z, 1.5, 10.0).unwrap();
     let holed = boolean(&body.body, &cut, BoolOp::Cut).unwrap().unwrap();
-    assert_eq!(crate::validation::failing_check(&holed).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&holed).unwrap(), crate::validation::Checked::Passed);
     // Each half takes the overlap of the hole's disc with its cylinder's disc (radius r, centres
     // `d` apart: r below, r + 1e-3 above) over a height of 5.
     let overlap = |d: f64| {
@@ -2077,7 +2077,7 @@ fn a_spline_face_whose_control_net_steps_back_within_the_tolerance_imports_check
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
     let body = &imp.bodies[0].body;
     assert!(imp.bodies[0].closed);
-    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
+    assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
     let m = measure(body).unwrap();
     assert!(rel(m.volume, 1000.0 / 6.0) < 1e-6, "volume {}", m.volume);
 }
@@ -2201,8 +2201,12 @@ fn a_placement_that_scales_a_part_is_checked_as_placed() {
         assert_eq!((b.face_count(), b.edge_count(), b.vertex_count()), (6, 13, 9), "the block's topology");
     }
     assert!((z_extent(part) - 10.0).abs() < 1e-9 && (z_extent(stretched) - 1000.0).abs() < 1e-6, "the second instance is the stretched one");
-    assert_eq!(crate::validation::failing_check(part).unwrap(), None, "the part as the file defines it passes the check");
-    let failure = crate::validation::failing_check(stretched).unwrap().expect("stretched, it fails the check");
+    assert_eq!(
+        crate::validation::failing_check(part).unwrap(),
+        crate::validation::Checked::Passed,
+        "the part as the file defines it passes the check"
+    );
+    let failure = crate::validation::failing_check(stretched).unwrap().into_failure().expect("stretched, it fails the check");
     let checked = |w: &[String]| -> Vec<String> {
         let mut c: Vec<String> = w.iter().filter(|w| w.contains("SMLib's check")).cloned().collect();
         c.sort();
@@ -2216,13 +2220,13 @@ fn a_placement_that_scales_a_part_is_checked_as_placed() {
     let fails = lifted_bezier_block(2e-3);
     let rigid = step_import(&with_scaled_instance(&fails, (1.0, 1.0, 1.0))).unwrap();
     assert_eq!(rigid.bodies.len(), 2, "{:?}", rigid.warnings);
-    let own = crate::validation::failing_check(&rigid.bodies[0].body).unwrap().expect("the lifted block fails the check");
-    assert_eq!(crate::validation::failing_check(&rigid.bodies[1].body).unwrap().as_ref(), Some(&own), "moved, it fails the same tests");
+    let own = crate::validation::failing_check(&rigid.bodies[0].body).unwrap().into_failure().expect("the lifted block fails the check");
+    assert_eq!(crate::validation::failing_check(&rigid.bodies[1].body).unwrap().failure(), Some(&own), "moved, it fails the same tests");
     assert_eq!(checked(&rigid.warnings), [format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own} (×2)")]);
     let scaled = step_import(&with_scaled_instance(&fails, (10.0, 10.0, 10.0))).unwrap();
     assert_eq!(scaled.bodies.len(), 2, "{:?}", scaled.warnings);
     assert!((z_extent(&scaled.bodies[1].body) - 100.0).abs() < 1e-9);
-    let large = crate::validation::failing_check(&scaled.bodies[1].body).unwrap().expect("scaled, it still fails");
+    let large = crate::validation::failing_check(&scaled.bodies[1].body).unwrap().into_failure().expect("scaled, it still fails");
     let mut want = vec![format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {own}"), format!("{label}{large}")];
     want.sort();
     assert_eq!(checked(&scaled.warnings), want);
@@ -3632,7 +3636,7 @@ fn torus_capped_cylinder(torus: &str, major: f64, minor: f64, tip: Tip) -> Strin
 fn assert_closed_measures(text: &str, volume: f64, area: f64, warnings: &[&str], fails_check: bool) {
     let imp = step_import(text).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
-    let check = crate::validation::failing_check(&imp.bodies[0].body).unwrap();
+    let check = crate::validation::failing_check(&imp.bodies[0].body).unwrap().into_failure();
     assert_eq!(check.is_some(), fails_check, "{check:?}");
     let mut warnings: Vec<String> = warnings.iter().map(|w| (*w).to_string()).collect();
     if let Some(check) = check {
@@ -7343,12 +7347,12 @@ fn a_hair_step_file_imports_clean_and_a_real_gap_still_needs_repair() {
         let clean = step_import(&hair_step_step_file(3e-4, gap, accuracy)).unwrap();
         assert_eq!(clean.bodies.len(), 1);
         assert!(!needs(&clean) && !healed(&clean), "{gap} {accuracy}: {:?}", clean.warnings);
-        assert_eq!(crate::validation::failing_check(&clean.bodies[0].body).unwrap(), None, "{gap} {accuracy}");
+        assert_eq!(crate::validation::failing_check(&clean.bodies[0].body).unwrap(), crate::validation::Checked::Passed, "{gap} {accuracy}");
     }
     for (gap, accuracy) in [(2.6e-4, 1e-3), (4e-4, 1e-3), (4e-4, 5e-4), (6e-4, 1e-3)] {
         let imp = step_import(&hair_step_step_file(3e-4, gap, accuracy)).unwrap();
         assert!(needs(&imp) && !healed(&imp), "{gap} {accuracy}: {:?}", imp.warnings);
-        assert!(crate::validation::failing_check(&imp.bodies[0].body).unwrap().is_some());
+        assert!(crate::validation::failing_check(&imp.bodies[0].body).unwrap().failure().is_some());
     }
 }
 
@@ -7382,7 +7386,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     use super::parallel::{Healed, Part, heal};
     let body = hair_step_body(3e-4, 1e-3);
     let source = body.record().clone();
-    assert!(crate::validation::failing_check(&body).unwrap().is_some());
+    assert!(crate::validation::failing_check(&body).unwrap().failure().is_some());
     let faces = body.face_count();
     assert_eq!(faces, 8);
     let origin: Vec<u64> = (100..100 + faces as u64).collect();
@@ -7394,7 +7398,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
     // each face says which face of the part as read it was, as its file face does
     assert_eq!(face_source.iter().map(|&f| origin[f]).collect::<Vec<_>>(), part.face_origin);
     assert!(!face_source.contains(&2), "the riser is gone");
-    assert_eq!(crate::validation::failing_check(&part.body).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&part.body).unwrap(), crate::validation::Checked::Passed);
     // the riser (the record's third face, file face 102) is the one face gone
     let mut kept = part.face_origin.clone();
     kept.sort_unstable();
@@ -7425,7 +7429,7 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
 
     // a part whose check passes is left as it is, with no note
     let clean = hair_step_body(3e-3, 1e-3);
-    assert_eq!(crate::validation::failing_check(&clean).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&clean).unwrap(), crate::validation::Checked::Passed);
     let part = Part { body: clean, closed: true, file_faces: 8, face_origin: origin.clone(), refused: None, split_edges: 0 };
     assert!(matches!(heal(&part, 7, None), Healed::NotKept));
 }
@@ -7435,14 +7439,14 @@ fn an_imported_part_whose_check_fails_is_healed_where_it_is_read() {
 #[test]
 fn repair_heals_a_hair_step_that_fails_the_check() {
     let body = hair_step_body(3e-4, 1e-3);
-    assert!(crate::validation::failing_check(&body).unwrap().is_some());
+    assert!(crate::validation::failing_check(&body).unwrap().failure().is_some());
     let (out, report) = crate::repair(&body, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }).unwrap();
     let healed = report.healed.as_ref().expect("the heal ran");
     assert_eq!((healed.squeezed_edges, healed.collapsed_faces), (2, 1), "{healed:?}");
     assert_eq!(healed.failed, [7, 0]);
     assert!(report.changed());
     assert_eq!(out.face_count(), 7);
-    assert_eq!(crate::validation::failing_check(&out).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&out).unwrap(), crate::validation::Checked::Passed);
     let (v0, v1) = (measure(&body).unwrap().volume, measure(&out).unwrap().volume);
     assert!((v1 - v0).abs() <= 601.0 * healed.largest_bound, "{v0} {v1}");
 }
@@ -7459,7 +7463,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
     let alone = step_import(&block).unwrap();
     assert_eq!(alone.bodies.len(), 1);
     let read = alone.bodies[0].body.record().clone();
-    assert_eq!(crate::validation::failing_check(&alone.bodies[0].body).unwrap(), None);
+    assert_eq!(crate::validation::failing_check(&alone.bodies[0].body).unwrap(), crate::validation::Checked::Passed);
     let z_extent = |b: &Body| {
         let m = measure(b).unwrap();
         m.bbox.max.z - m.bbox.min.z
@@ -7476,8 +7480,8 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
         assert!(imp.warnings.iter().all(|w| !w.contains("healed")), "{:?}", imp.warnings);
         assert_eq!(rigid.record(), &read, "the rigid instance is the part as read");
         assert_eq!((rigid.face_count(), rigid.edge_count(), rigid.vertex_count()), (6, 13, 9));
-        assert_eq!(crate::validation::failing_check(rigid).unwrap(), None);
-        let failure = crate::validation::failing_check(stretched).unwrap().expect("stretched, it fails the check");
+        assert_eq!(crate::validation::failing_check(rigid).unwrap(), crate::validation::Checked::Passed);
+        let failure = crate::validation::failing_check(stretched).unwrap().into_failure().expect("stretched, it fails the check");
         let checked: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("SMLib's check")).collect();
         assert_eq!(checked, [&format!("{label}{failure}")]);
     }
@@ -7492,7 +7496,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
         let (issues, heals) = heal_run(&part, &[stretch], workers);
         assert!(heals.is_none(), "the part's own check passes: nothing healed");
         let stretched = parallel::placed(&part, &stretch).unwrap();
-        let failure = crate::validation::failing_check(&stretched).unwrap().expect("the stretched body fails as placed");
+        let failure = crate::validation::failing_check(&stretched).unwrap().into_failure().expect("the stretched body fails as placed");
         let details: Vec<&str> = issues.iter().map(|i| i.detail.as_str()).collect();
         assert_eq!(
             details,
@@ -7510,7 +7514,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
     // `the_instance_a_part_is_read_at_never_decides_its_heal` is the case where the two differ.
     let hair = hair_step_body(3e-4, 1e-3);
     let stretched = crate::ops::transform_matrix(&hair, stretch).unwrap().without_history();
-    assert!(crate::validation::failing_check(&stretched).unwrap().is_some(), "stretched, the hair step fails as placed too");
+    assert!(crate::validation::failing_check(&stretched).unwrap().failure().is_some(), "stretched, the hair step fails as placed too");
     let (issues, heals) = heal_run(&hair, &[stretch], 2);
     let heals = heals.expect("healed");
     let healed = &heals.body(0).expect("the instance is healed").body;
@@ -7522,7 +7526,7 @@ fn a_scaled_instance_that_fails_as_placed_heals_nothing() {
         "{issues:?}"
     );
     // the healed hair step passes as placed at the stretch: the Repaired note is the one issue
-    assert!(recheck.is_none(), "the healed part passes as placed: {recheck:?}");
+    assert!(recheck.passed(), "the healed part passes as placed: {recheck:?}");
     assert_eq!(issues.len(), 1, "{issues:?}");
 }
 
@@ -7534,7 +7538,7 @@ fn a_stopped_heal_changes_nothing() {
     use super::parallel::{Healed, Part, heal};
     let hair = hair_step_body(3e-4, 1e-3);
     let source = hair.record().clone();
-    assert!(crate::validation::failing_check(&hair).unwrap().is_some());
+    assert!(crate::validation::failing_check(&hair).unwrap().failure().is_some());
     let stop = solidcraft_smlib::stop::Stop::new();
     stop.stop();
     assert_eq!(stop.within(|| crate::heal_tolerance_defects(&hair)).err(), Some(KernelError::Heal(crate::HealFailure::Stopped)));
@@ -7630,10 +7634,10 @@ fn the_heal_of_an_imported_part_reuses_the_imports_check_of_it() {
         return;
     }
     let part = hair_step_with_a_lifted_corner();
-    let own = crate::validation::failing_check(&part).unwrap().expect("the part fails the check");
+    let own = crate::validation::failing_check(&part).unwrap().into_failure().expect("the part fails the check");
     let kinds = |c: &crate::CheckFailure| c.tests.iter().map(|t| t.name.clone()).collect::<std::collections::BTreeSet<_>>();
     // what the hair step alone fails, which the heal removes (`repair_heals_a_hair_step_that_fails_the_check`)
-    let hair = crate::validation::failing_check(&hair_step_body(3e-4, 1e-3)).unwrap().expect("the hair step fails");
+    let hair = crate::validation::failing_check(&hair_step_body(3e-4, 1e-3)).unwrap().into_failure().expect("the hair step fails");
     let gaps: std::collections::BTreeSet<String> = kinds(&own).difference(&kinds(&hair)).cloned().collect();
     assert!(!gaps.is_empty() && gaps.iter().all(|k| k.contains("Gap")), "the lifted corner fails gap tests: {own}");
 
@@ -7674,13 +7678,13 @@ fn a_translated_part_is_healed_on_its_own_check_and_checked_again() {
     let to = translation([10.0, -20.0, 30.0]);
     let hair = hair_step_body(3e-4, 1e-3);
     let placed = |b: &Body| crate::ops::transform_matrix(b, to).unwrap().without_history();
-    assert!(crate::validation::failing_check(&placed(&hair)).unwrap().is_some(), "translated, it fails too");
+    assert!(crate::validation::failing_check(&placed(&hair)).unwrap().failure().is_some(), "translated, it fails too");
     for m in [to, IDENTITY] {
         let (issues, heals) = heal_run(&hair, &[m], 2);
         let heals = heals.expect("healed");
         let healed = &heals.body(0).expect("its one instance").body;
         assert_eq!(healed.face_count(), 7);
-        assert_eq!(crate::validation::failing_check(healed).unwrap(), None, "the healed part as placed passes");
+        assert_eq!(crate::validation::failing_check(healed).unwrap(), crate::validation::Checked::Passed, "the healed part as placed passes");
         assert_eq!(issues.len(), 1, "only the heal is noted: the check again passes: {issues:?}");
         assert!(issues[0].kind == IssueKind::Repaired && issues[0].detail.starts_with("solid 'Hair': healed SMLib's check failures"), "{issues:?}");
     }
@@ -7694,7 +7698,7 @@ fn a_translated_part_is_healed_on_its_own_check_and_checked_again() {
 #[test]
 fn the_instance_a_part_is_read_at_never_decides_its_heal() {
     let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 100.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
-    let verdict = |b: &Body| crate::validation::failing_check(b).unwrap().map(|f| f.failures);
+    let verdict = |b: &Body| crate::validation::failing_check(b).unwrap().into_failure().map(|f| f.failures);
     let placed = |b: &Body, m: M4| crate::ops::transform_matrix(b, m).unwrap().without_history();
     // (riser, far translation): the part passes and fails placed, then fails and passes placed.
     for (step, far) in [(5e-4, [0.0, 0.0, 1000.0]), (4.999999999e-4, [0.0, 1e4, 1e4])] {
@@ -7956,7 +7960,7 @@ fn with_the_heal_preference_off_a_failing_part_stays_as_read() {
 #[test]
 fn repair_without_heal_first_is_the_repair_before_the_heal() {
     let hair = hair_step_body(3e-4, 1e-3);
-    let failure = crate::validation::failing_check(&hair).unwrap().expect("the hair step fails the check");
+    let failure = crate::validation::failing_check(&hair).unwrap().into_failure().expect("the hair step fails the check");
     let off = crate::repair(&hair, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: false });
     assert_eq!(off.err(), Some(KernelError::Repair(crate::RepairRefusal::CheckFails(failure))));
     let (out, report) = crate::repair(&hair, &crate::RepairOptions { gap: 0.01, patch_holes: false, heal_first: true }).unwrap();
@@ -9357,7 +9361,7 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
         assert!(imp.bodies[0].closed, "shift {shift}");
         assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "shift {shift}: {:?}", imp.warnings);
         let body = &imp.bodies[0].body;
-        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "shift {shift}");
+        assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "shift {shift}");
         let m = measure(body).unwrap();
         assert!(rel(m.volume, 12.0 * std::f64::consts::PI) < 1e-6, "shift {shift}: volume {}", m.volume);
     }
@@ -10917,7 +10921,7 @@ fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
         let m = measure(body).unwrap();
         assert_eq!(m.faces, 8, "{what}: {:?}", imp.warnings);
         assert!((m.volume - 150.0).abs() < 1e-9, "{what}: {}", m.volume);
-        assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None, "{what}");
+        assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{what}");
         for (origin, normal, expected) in &splits {
             let parts =
                 crate::split_by_plane(body, &Plane::from_normal(*origin, *normal).unwrap()).unwrap_or_else(|e| panic!("{what} at {origin:?}: {e}"));
@@ -10932,7 +10936,7 @@ fn a_face_between_two_coincident_edges_imports_as_the_plain_block_and_splits() {
     let wide = step_import(STEPPED_BLOCK_WIDE_LENS).unwrap();
     let body = &wide.bodies[0].body;
     assert_eq!(body.face_count(), 9, "{:?}", wide.warnings);
-    assert_eq!(crate::validation::failing_check(body).unwrap().map(|c| c.to_string()), None);
+    assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed);
 }
 
 /// An import store held in memory, counting its reads and hits ([`super::store`]).

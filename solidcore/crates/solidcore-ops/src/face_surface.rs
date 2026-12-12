@@ -484,6 +484,29 @@ pub fn analytic_on_written_form(
     }
 }
 
+/// The cone of `placement`, `base_radius` and signed `semi_angle_deg` (degrees), a reader's own
+/// numbers for a face it wrote as a cone, on `form`, that face's NURBS as written: the kernel's
+/// `AnalyticSupport::build`, which proves that `form` lies on the cone and evaluates as it at its
+/// own parameters, and takes `form` as its NURB. For a form too narrow to give the cone back by
+/// recognition (#29944: a band 0.008 mm wide 14 m from the axis).
+///
+/// # Errors
+/// The kernel's, as [`analytic_on_written_form`]'s.
+pub fn cone_on_written_form(
+    k: &Kernel,
+    form: solidcore::nurbs::b_spline_surface::BSplineSurface,
+    placement: solidcore::geom::axis2_placement::Axis2Placement,
+    base_radius: f64,
+    semi_angle_deg: f64,
+) -> solidcore::Result<solidcore::surface::surface::Surface> {
+    solidcore::surface::implicit::AnalyticSupport::Cone {
+        placement,
+        base_radius,
+        semi_angle_deg,
+    }
+    .build(k, form)
+}
+
 use solidcore::query::walls_square::Wall;
 
 /// How a loft end on the planar face `face` of `body` (record `record`, numbered by `order`)
