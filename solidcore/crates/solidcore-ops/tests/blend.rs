@@ -19251,7 +19251,9 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                 // rail and its row hold the net's C1 stations twice (#30754); the certified
                 // Hausdorff cuts both into Bezier pieces, a knot inserted at each, and counts
                 // gamma_(12 (h + 1)) 2 S on each curve's coordinates for h insertions, S the
-                // largest coordinate, twice each in its bound: 8 gamma_(12 (h + 1)) S more
+                // largest coordinate in their own frame (moved by the rail's first control
+                // point, so up to the rim's width), twice each in its bound:
+                // 8 gamma_(12 (h + 1)) S more
                 let e = eu1::edge(b, eu)?.unwrap();
                 let Some(solidcore::curve::curve::CurveKind::BSpline(curve)) = b
                     .edge(e)?
@@ -19263,8 +19265,12 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                 };
                 let (_, mults) = curve.knots(None)?;
                 let held = mults.iter().filter(|&&m| m == 2).count();
-                let size = curve.control_points()?.iter().fold(0.0_f64, |m, p| {
-                    m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+                let cps = curve.control_points()?;
+                let first = cps[0];
+                let size = cps.iter().fold(0.0_f64, |m, p| {
+                    m.max((p.x - first.x).abs())
+                        .max((p.y - first.y).abs())
+                        .max((p.z - first.z).abs())
                 });
                 let inserted = 8.0 * solidcore::nurbs::math::gamma(12 * (held + 1)) * size;
                 assert!(
