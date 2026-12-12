@@ -605,7 +605,7 @@ fn skin_with_scratch(
     }
 
     // Not upstream (tangency-labs/solidcore#3676): a wall between two sections' segments on one
-    // line encloses nothing, so the caps' edges on that line meet without it
+    // line encloses nothing, so the faces' edges on that line meet without it
     if cap_ends {
         drop_walls_on_a_line(a, brep, side_faces, trace)?;
     }
@@ -619,23 +619,28 @@ fn skin_with_scratch(
 /// to be that line (as a flat wall's net may stand off its plane, `skin_flat_walls`).
 const ON_A_LINE_SHARE: f64 = 0.01;
 
-/// A bound on the relative rounding of a control point's distance from a line, as computed in
-/// [`net_on_a_line`] (a division by the weight, a difference, a cross product with a unit
-/// vector made by a division, and a length: under 16 units in the last place of the
-/// coordinates' size).
+/// A bound on the rounding of a control point's distance from a line, as computed in
+/// [`net_on_a_line`], relative to the size of the two points it is made from: the division by
+/// the weight (one unit in the last place of each coordinate), the difference of two points
+/// (one more), the unit vector along the line (a length and a division, about three), the cross
+/// product with it (two) and its length (two) stay under ten units in the last place of
+/// `|p| + |first|`; sixteen leaves room. It grows with the distance from the origin, so far out
+/// a wall on a line is no longer proved on it and stays (the skin as before).
 const ROUNDING: f64 = 16.0 * f64::EPSILON;
 
 /// Not upstream (tangency-labs/solidcore#3676): deletes each of a capped skin's walls that lies on
 /// one line, from `side_faces` and the trace too, before the stitch.
 ///
 /// Two sections whose segments lie on one line (a loft from a face to a section that shares one
-/// of its edges) are joined there by a wall with no width: its normal is nowhere defined, so the
-/// solid fails its check and every boolean on it. The caps' edges on that line are the wall's
-/// ends, so without the wall they lie on each other, and the stitch glues them (splitting the
-/// longer at the shorter's vertex). A B-spline with positive weights lies in the hull of its
-/// control net, and the hull lies within `d` of a line when every control point does, so a net
-/// within a hundredth of the tolerance of one line proves the wall on it. A skin whose walls all
-/// lie on lines is left as it was.
+/// of its edges) are joined there by a wall with no width: on the line its normal is nowhere
+/// defined, so the solid fails its check and every boolean on it. The wall's ends lie on the
+/// line, and so do the edges of the faces it met there (the caps', or a neighbouring wall's
+/// rulings), so without the wall those edges lie on each other, and the stitch glues them,
+/// splitting each edge where another one ends on it. A B-spline with positive weights lies in the
+/// hull of its control net, and the hull lies within `d` of a line when every control point
+/// does, so a net within a hundredth of the tolerance of one line proves the wall within that of
+/// it: thinner than the tolerance, a sliver the stitch's own sliver test misses (its quick check
+/// steps into the wall's UV rectangle). A skin whose walls all lie on lines is left as it was.
 fn drop_walls_on_a_line(
     a: &mut impl PrimitiveCreationAccess,
     brep: BrepId,

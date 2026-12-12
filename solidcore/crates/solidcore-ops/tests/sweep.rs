@@ -2772,7 +2772,12 @@ fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
         let joined = boolean(block, b, BooleanOp::Union)
             .unwrap_or_else(|e| panic!("{case}, joined: {e}"))
             .unwrap_or_else(|| panic!("{case}, joined: nothing"));
-        well_made(&joined, &format!("{case}, joined"), [6, 12, 8], (10.0 - x0) * 60.0);
+        well_made(
+            &joined,
+            &format!("{case}, joined"),
+            [6, 12, 8],
+            (10.0 - x0) * 60.0,
+        );
     }
     let top = polygon(&[
         [0.0, 0.0, 10.0],
