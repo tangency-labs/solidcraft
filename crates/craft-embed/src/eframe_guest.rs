@@ -27,6 +27,12 @@ pub struct Options {
     /// The app saves when the user saves in the host (feature `document`): it takes the requests
     /// with [`crate::document::take_save_request`] and answers each.
     pub document: bool,
+    /// The parts of its interface the app can draw on their own for the host to place (feature
+    /// `surfaces`), each drawn with [`crate::surfaces::show`].
+    pub parts: Vec<crate::protocol::Part>,
+    /// The app runs the host's commands (feature `commands`): it takes the requests with
+    /// [`crate::commands::take_runs`] and answers each.
+    pub commands: bool,
 }
 
 /// The app a window would run, made from the creation context.
@@ -36,11 +42,21 @@ pub type Creator<'a> =
 /// Connect to the host that started this process and run the app in its panel until the host
 /// closes it or the app closes itself.
 pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: Creator<'_>) -> Result<()> {
-    let features: &[(&str, u32)] = if options.document { &[crate::protocol::DOCUMENT] } else { &[] };
+    let mut features = Vec::new();
+    if options.document {
+        features.push(crate::protocol::DOCUMENT);
+    }
+    if !options.parts.is_empty() {
+        features.push(crate::protocol::SURFACES);
+    }
+    if options.commands {
+        features.push(crate::protocol::COMMANDS);
+    }
     let default_device = |_: &wgpu::Adapter| wgpu::DeviceDescriptor { label: Some("craft-embed guest"), ..Default::default() };
+    let parts = options.parts.clone();
     let mut guest = match &options.device {
-        Some(device) => Guest::connect_with(app_name, tool_sets, features, device.as_ref())?,
-        None => Guest::connect_with(app_name, tool_sets, features, &default_device)?,
+        Some(device) => Guest::connect_with(app_name, tool_sets, &features, parts, device.as_ref())?,
+        None => Guest::connect_with(app_name, tool_sets, &features, parts, &default_device)?,
     };
     let mut offscreen = OffscreenUi::with_options(&guest, options.renderer);
     offscreen.ctx.set_embed_viewports(true);
@@ -51,10 +67,16 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
     let mut app = creator(&creation).map_err(|e| Error(format!("the app could not start: {e}")))?;
     let mut frame = eframe::Frame::_new_kittest();
     frame.wgpu_render_state = Some(render_state);
+    // The host's first choice of tool sets, from its `Welcome`.
+    crate::tool_sets::give(&offscreen.ctx, guest.requested_tool_sets.clone());
 
     let result = pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
         let close = step.closing;
         crate::document::give(&offscreen.ctx, step.saves);
+        crate::commands::give(&offscreen.ctx, step.runs);
+        if let Some(enabled) = step.tool_sets {
+            crate::tool_sets::give(&offscreen.ctx, enabled);
+        }
         let clear = app.clear_color(&offscreen.ctx.global_style().visuals);
         let output = offscreen.frame_with(guest, index, clear, |ctx, mut input| {
             if close {
@@ -68,6 +90,9 @@ pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: C
         })?;
         for (serial, outcome) in crate::document::answers(&offscreen.ctx) {
             guest.saved(serial, outcome)?;
+        }
+        for (serial, result) in crate::commands::answers(&offscreen.ctx) {
+            guest.ran(serial, result)?;
         }
         if let Some(text) = &output.copied {
             log::debug!("the app copied {} bytes (not passed to the host yet)", text.len());
@@ -86,6 +111,8 @@ pub(crate) struct Step {
     pub tool_sets: Option<Vec<String>>,
     /// The saves the host asked for (feature `document`), by serial.
     pub saves: Vec<u32>,
+    /// The commands the host asked the app to run (feature `commands`).
+    pub runs: Vec<crate::commands::RunRequest>,
 }
 
 /// What one drawn frame asked for.
@@ -114,6 +141,7 @@ pub(crate) fn pace(
 ) -> Result<()> {
     let mut tool_sets = None;
     let mut saves = Vec::new();
+    let mut runs = Vec::new();
     let mut changed = true;
     let mut may_draw = true;
     let mut requested = false;
@@ -140,10 +168,12 @@ pub(crate) fn pace(
             match event {
                 GuestEvent::Close => closing = true,
                 GuestEvent::Resized => changed = true,
-                GuestEvent::Input { events, focused } => {
-                    offscreen.push_input(events, focused);
+                GuestEvent::Input { events, focused, surface } => {
+                    offscreen.push_input_on(surface, events, focused);
                     changed = true;
                 }
+                // A part now drawn on its own, or back inside the panel: both need a new frame.
+                GuestEvent::PartPlaced(_) | GuestEvent::PartRemoved(_) => changed = true,
                 GuestEvent::ToolSets(enabled) => {
                     tool_sets = Some(enabled);
                     changed = true;
@@ -156,20 +186,26 @@ pub(crate) fn pace(
                     saves.push(serial);
                     changed = true;
                 }
+                GuestEvent::Run { serial, command, params } => {
+                    runs.push(crate::commands::RunRequest { serial, command, params });
+                    changed = true;
+                }
             }
         }
         if closing {
-            draw(guest, offscreen, None, Step { closing: true, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves) })?;
+            let step = Step { closing: true, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs) };
+            draw(guest, offscreen, None, step)?;
             if !guest.host_gone() {
                 guest.goodbye();
             }
             return Ok(());
         }
-        // A save is due even while the panel is hidden, when no `DrawNext` comes: a pass that draws
-        // nothing hands it to the app. (A save that needs a file chosen in the panel waits until
-        // the panel shows.)
-        if !saves.is_empty() && !(changed && may_draw && guest.acquire().is_some()) {
-            let pass = draw(guest, offscreen, None, Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves) })?;
+        // A save or a command is due even while the panel is hidden, when no `DrawNext` comes: a
+        // pass that draws nothing hands it to the app. (A save that needs a file chosen in the
+        // panel waits until the panel shows.)
+        if (!saves.is_empty() || !runs.is_empty()) && !(changed && may_draw && guest.acquire().is_some()) {
+            let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs) };
+            let pass = draw(guest, offscreen, None, step)?;
             if pass.close {
                 guest.goodbye();
                 return Ok(());
@@ -193,7 +229,8 @@ pub(crate) fn pace(
         let Some(index) = guest.acquire() else { continue };
 
         let started = Instant::now();
-        let pass = draw(guest, offscreen, Some(index), Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves) })?;
+        let step = Step { closing: false, tool_sets: tool_sets.take(), saves: std::mem::take(&mut saves), runs: std::mem::take(&mut runs) };
+        let pass = draw(guest, offscreen, Some(index), step)?;
         frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
         if pass.close {
             guest.goodbye();
