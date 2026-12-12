@@ -1681,8 +1681,19 @@ const SHOWN_PAST_MOST: usize = 4096;
 /// with it, is past `over`: the ends of [`SHOWN_PAST_PIECES`] equal pieces of the range, then
 /// of [`SHOWN_PAST_SPAN_PIECES`] equal pieces of each knot span of the trim and of the curve.
 /// Every bound of the gap over the range is then past `over` too. A parameter whose gap is not
-/// enclosed shows nothing.
-fn gap_shown_past(sides: &Sides<'_>, s: &NetSurface, slack: f64, over: f64) -> bool {
+/// enclosed, or whose evaluation fails, shows nothing. The kernel's cancel token is polled
+/// before each parameter.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn gap_shown_past(
+    k: &Kernel,
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    slack: f64,
+    over: f64,
+) -> Result<bool> {
     let [lo, hi] = sides.range;
     let mut ts: Vec<f64> = (0..=SHOWN_PAST_PIECES)
         .map(|j| {
@@ -1725,12 +1736,18 @@ fn gap_shown_past(sides: &Sides<'_>, s: &NetSurface, slack: f64, over: f64) -> b
         };
         Ok(norm_lower(minus(c0, s.partials(&w, 0, 0)?.0.at(0, 0))))
     };
-    ts.into_iter().any(|t| {
-        at_least(t)
-            .ok()
-            .flatten()
-            .is_some_and(|g| (Ivl::from(g) + Ivl::from(slack)).lo > over)
-    })
+    for t in ts {
+        k.check_cancelled(OP)?;
+        let g = match at_least(t) {
+            Ok(g) => g,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        if g.is_some_and(|g| (Ivl::from(g) + Ivl::from(slack)).lo > over) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// How far the curve `cn` jumps at its knot `y` ([`jumps`]), rounded up: from its points
@@ -8107,7 +8124,7 @@ fn bound_trim_pair(
             trim_jumps: trim_jumps.clone(),
             range,
         };
-        if gap_shown_past(&sides, net, c_slack, over) {
+        if gap_shown_past(k, &sides, net, c_slack, over)? {
             return finish(memo_key, TrimBoundOutcome::ExceedsOver);
         }
     }
@@ -14851,6 +14868,60 @@ mod tests {
         assert_eq!(pieces[1], 0, "pieces before {}", pieces[0]);
         assert!(pieces[0] > 0);
     }
+
+    /// [`gap_shown_past`] polls the kernel's cancel token before each parameter it looks at, and
+    /// a cancellation there is the kernel's cancelled status, not a gap that shows nothing: a
+    /// line lifted `lift` to `2 lift` off its trim's image, looked at end to end against a far
+    /// tolerance, is cancelled from any of its polls. Against half `lift` it is past at its first
+    /// parameter.
+    #[test]
+    fn a_cancel_while_looking_for_a_gap_past_the_tolerance_cancels_it() {
+        use crate::kernel::CancelToken;
+        let t = Top::new();
+        let lift = 1.0 / 4096.0;
+        let (a, b) = ([0.2, 0.3], [0.7, 0.6]);
+        let knots = vec![0.0, 0.0, 1.0, 1.0];
+        let trim = Top::curve(&[t.uv(a), t.uv(b)], 1, knots.clone(), true);
+        let curve = Top::curve(&[t.point(a, lift), t.point(b, 2.0 * lift)], 1, knots, false);
+        let net = NetSurface::of(&t.k, &t.surface, &[]).unwrap().unwrap();
+        let (cn, _) = exact_curve_data(&curve, false).unwrap().unwrap();
+        let (wn, _) = exact_curve_data(&trim, true).unwrap().unwrap();
+        let range = [0.0, 1.0];
+        let psi = identity_psi(range);
+        let sides = Sides {
+            curve: &cn,
+            trim: &wn,
+            psi: &psi,
+            curve_kinks: vec![],
+            trim_kinks: vec![],
+            curve_jumps: vec![],
+            trim_jumps: vec![],
+            range,
+        };
+        let shown = |token: CancelToken, over: f64| {
+            let mut k = Kernel::default();
+            k.set_cancel_token(token);
+            gap_shown_past(&k, &sides, &net, 0.0, over)
+        };
+        let counting = CancelToken::after_polls(u64::MAX);
+        assert!(!shown(counting.clone(), 1.0).unwrap());
+        let polls = counting.polls().unwrap();
+        assert!(
+            polls > u64::try_from(SHOWN_PAST_PIECES).unwrap(),
+            "{polls} polls"
+        );
+        for n in 1..=polls {
+            let r = shown(CancelToken::after_polls(n), 1.0);
+            assert!(
+                matches!(&r, Err(e) if e.is_cancelled()),
+                "cancelled from poll {n} of {polls}: {r:?}"
+            );
+        }
+        let counting = CancelToken::after_polls(u64::MAX);
+        assert!(shown(counting.clone(), 0.5 * lift).unwrap());
+        assert_eq!(counting.polls(), Some(1));
+    }
+
     /// A ruled triangle with one side collapsed to one point: between the curves `a` and `b`,
     /// cubic along them and linear across, both starting at that point (the patch a loft
     /// between two curves that meet at one end gives, as Surface › Boundary builds it, at the

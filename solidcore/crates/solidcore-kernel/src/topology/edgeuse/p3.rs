@@ -2951,26 +2951,53 @@ fn same_parameter_gap_at(
 /// the edge's two ends ([`same_parameter_gap_at`]) or at one of the parameters
 /// [`sampled_trim_gap`] samples ([`sampled_gap_at`]), stopping at the first. A sample, no proof:
 /// it only says which of two proofs to try first (`keep_trim_covered` in `topology::face::p2`).
-/// False where the trim is not sampled.
-pub(crate) fn trim_seen_past(k: &Kernel, b: &Brep, eu: EdgeuseId, trim: &Curve, tol: f64) -> bool {
-    let Ok(Some((e, surface))) = trim_pair_surface(b, eu) else {
-        return false;
+/// False where the trim is not sampled. The kernel's cancel token is polled before each sample,
+/// as [`sampled_trim_gap`] polls it.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses (any other error only leaves a point unseen).
+pub(crate) fn trim_seen_past(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    tol: f64,
+) -> Result<bool> {
+    // (what a step gives, an error other than unported or cancelled being nothing seen)
+    fn seen<T>(r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(err) if err.is_unported_or_cancelled() => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+    let Some(Some((e, surface))) = seen(trim_pair_surface(b, eu))? else {
+        return Ok(false);
     };
-    let Ok(rec) = b.edge(e) else {
-        return false;
+    let Some(rec) = seen(b.edge(e))? else {
+        return Ok(false);
     };
     let Some(curve) = rec.curve.as_ref() else {
-        return false;
+        return Ok(false);
     };
     let ivl = &rec.interval;
-    let past = |seen: Result<f64>| seen.is_ok_and(|d| d.is_finite() && d > tol);
-    [ivl.min(), ivl.max()]
-        .into_iter()
-        .any(|t| past(same_parameter_gap_at(k, &surface, curve, trim, t)))
-        || trim_gap_parameters(k, curve, trim, ivl).is_ok_and(|ts| {
-            ts.into_iter()
-                .any(|t| past(sampled_gap_at(k, &surface, curve, trim, ivl, t)))
-        })
+    let past = |d: Option<f64>| d.is_some_and(|d| d.is_finite() && d > tol);
+    for t in [ivl.min(), ivl.max()] {
+        if past(seen(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
+            return Ok(true);
+        }
+    }
+    let Some(ts) = seen(trim_gap_parameters(k, curve, trim, ivl))? else {
+        return Ok(false);
+    };
+    for t in ts {
+        k.check_cancelled(OP)?;
+        if past(seen(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The parameters of `ivl` [`sampled_trim_gap`] samples at, in order: the ends of
