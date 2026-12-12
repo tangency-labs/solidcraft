@@ -708,6 +708,9 @@ fn a_selected_arc_offers_an_arc_length_dimension() {
     select(&mut app, &ids[0]);
     let item = find(&context_menu::items(&app, &Target::Viewport), "Arc Length Dimension");
     assert!(item.enabled);
+    // #31378: D is Sketch Dimension's key, which makes a radius, so the row shows no key
+    assert!(item.shortcut.is_empty(), "{:?}", item.shortcut);
+    assert!(!find(&context_menu::items(&app, &Target::Viewport), "Sketch Dimension").shortcut.is_empty());
     context_menu::run_item(&mut app, &item, pos2(0.0, 0.0));
     let st = app.session.model.state();
     let ss = st.sketch(app.session.active_sketch.unwrap()).unwrap();
