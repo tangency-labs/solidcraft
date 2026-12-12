@@ -379,12 +379,31 @@ fn face_slot(b: &solidcraft_doc::ModelBody, m: &Mesh, shape: &Shape, pts: &[Vec3
         }
     }
     let surfaces: Vec<(solidcraft_kernel::FaceSurface, Vec<Vec3>)> =
-        verts.into_iter().enumerate().filter_map(|(i, v)| Some((solidcraft_kernel::face_surface(&b.body, i)?, v))).collect();
+        verts.into_iter().enumerate().filter_map(|(i, v)| Some((face_surface_of(b, i)?, v))).collect();
     super::measure_shape::slot_from_faces(shape, pts, &surfaces)
+}
+
+/// The surface face `index` of `b` lies on.
+pub(crate) fn face_surface_of(b: &solidcraft_doc::ModelBody, index: usize) -> Option<solidcraft_kernel::FaceSurface> {
+    #[cfg(test)]
+    SURFACES_READ.with(|n| n.set(n.get() + 1));
+    solidcraft_kernel::face_surface(&b.body, index)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many faces' surfaces this thread read ([`face_surface_of`]).
+    static SURFACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
+    describe_as(s, st, sel, true)
+}
+
+/// [`describe`], with an edge's length, a face's area, perimeter and the slot it ends only when
+/// `measure`: finding the slot reads the surface of every face of the body.
+fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure: bool) -> Option<Item> {
     match sel {
         Sel::Plane { name, feature } => {
             let (point, normal) = plane_named(s, name, *feature)?;
@@ -458,7 +477,11 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 Some(_) => (Shape::Line { a, b: z }, false),
                 None => edge_round(b, &m, index, false).unwrap_or((Shape::Other, false)),
             };
-            let length = if straight.is_some() { polyline_len(pts) } else { body_edge_len(b, index, pts, Some((shape, exact)), edge_tolerance(&m)) };
+            let length = match straight {
+                Some(_) => polyline_len(pts),
+                None if measure => body_edge_len(b, index, pts, Some((shape, exact)), edge_tolerance(&m)),
+                None => 0.0,
+            };
             let mut json = json!({"type": "edge", "length_mm": length});
             add_round(&mut json, &shape);
             let exact = Some(Exact::Edges { body: body.clone(), edges: vec![index] });
@@ -473,7 +496,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             // A face is measured on the surface it lies on and the exact edges around it, not
             // on the triangles of the display mesh, which run inside every curve: a curved
             // face's and a round hole's alike.
-            let area = super::measure_exact::patch_area(&b.body, &m, &patch).unwrap_or(on_mesh);
+            let area = if measure { super::measure_exact::patch_area(&b.body, &m, &patch).unwrap_or(on_mesh) } else { on_mesh };
             let normals: Vec<UnitVec3> = tris.iter().filter_map(|[a, b, c]| (*b - *a).cross(*c - *a).unit()).collect();
             let planar = normals.first().copied().filter(|n0| normals.iter().all(|n| n.dot(*n0) > 1.0 - 1e-6));
             let mut json = json!({"type": "face", "area_mm2": area, "planar": planar.is_some()});
@@ -483,7 +506,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 let pts = m.edges.get(edge).map_or(&[][..], Vec::as_slice);
                 body_edge_len(b, edge, pts, edge_round_within(b, &m, edge, false, tol), tol)
             };
-            if let Some(perimeter) = super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len) {
+            if let Some(perimeter) = super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len).filter(|_| measure) {
                 json["perimeter_mm"] = json!(perimeter.total);
                 if let Some((outer, inner)) = perimeter.outer_inner {
                     json["outer_perimeter_mm"] = json!(outer);
@@ -491,7 +514,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 }
             }
             let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
-            let surface = solidcraft_kernel::face_surface(&b.body, *index);
+            let surface = face_surface_of(b, *index);
             let shape = match surface {
                 Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
                     super::measure_shape::cylinder(origin, axis, radius, &verts).unwrap_or(Shape::Other)
@@ -505,7 +528,7 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             };
             add_round(&mut json, &shape);
             super::measure_shape::add_curved(&mut json, surface);
-            let slot = if matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
+            let slot = if measure && matches!(shape, Shape::Round { .. }) && !shape.full() { face_slot(b, &m, &shape, &verts) } else { None };
             if let Some(sl) = &slot {
                 json["slot"] = sl.json();
             }
@@ -569,8 +592,27 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
 }
 
 /// A picked item's exact shape with its points (an edge's polyline) and triangles (a face's),
-/// as Measure sees it: what [`crate::snap`] takes an item's centres, middle and ends from.
+/// as Measure sees it: what [`crate::snap`] takes an item's centres, middle and ends from. A
+/// hover asks for it, so nothing is measured on the item (#30787).
 pub(crate) fn shape_of(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>, Vec<[Vec3; 3]>)> {
+    let world = s.world_state().ok()?;
+    let item = describe_as(s, &world, sel, false)?;
+    Some(match item.geo {
+        Geo::Points(p) => (item.shape, p, Vec::new()),
+        Geo::Tris(t) => (item.shape, Vec::new(), t),
+    })
+}
+
+/// How many faces' surfaces this thread has read.
+#[cfg(test)]
+pub(crate) fn surfaces_read() -> usize {
+    SURFACES_READ.with(std::cell::Cell::get)
+}
+
+/// A picked item's shape, points and triangles as a measurement of it finds them: what
+/// [`shape_of`] must give with nothing measured.
+#[cfg(test)]
+pub(crate) fn measured_shape(s: &Session, sel: &Sel) -> Option<(Shape, Vec<Vec3>, Vec<[Vec3; 3]>)> {
     let world = s.world_state().ok()?;
     let item = describe(s, &world, sel)?;
     Some(match item.geo {

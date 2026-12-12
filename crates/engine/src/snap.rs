@@ -249,7 +249,7 @@ fn face_points(s: &Session, sel: &Sel) -> Vec<Found> {
     let verts: Vec<Vec3> = tris.iter().flat_map(|t| t.iter().copied()).collect();
     let on = SnapSource { face: Some(*point), ..SnapSource::default() };
     let tagged = |points: Vec<(Vec3, SnapKind)>| -> Vec<Found> { points.into_iter().map(|(at, kind)| (at, kind, on.clone())).collect() };
-    match solidcraft_kernel::face_surface(&b.body, *index) {
+    match crate::cmd::face_surface_of(b, *index) {
         Some(solidcraft_kernel::FaceSurface::Sphere { center, .. } | solidcraft_kernel::FaceSurface::Torus { center, .. }) => {
             return tagged(vec![(center, SnapKind::Centre)]);
         }
