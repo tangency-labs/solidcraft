@@ -286,7 +286,7 @@ fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody, i: usize) -> b
             fields.push(
                 Field::reference_card(&draft.key, &draft.summary, "surface_boundary", true, children)
                     .with_card_hover(&mut draft.hovered)
-                    .with_card_delete(solidcraft_panel_layout::form::CardDelete {
+                    .with_card_delete(solidcraft_ui_intent::form::CardDelete {
                         tooltip: solidcraft_ui_text::tr_label("Remove"),
                         target: &draft.delete_target,
                         clicked: &mut draft.removed,

@@ -8,7 +8,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::scenario::Harness;
 
 fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-    h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
 fn screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {
@@ -59,6 +59,54 @@ fn press_and_move(h: &mut Harness, a: egui::Pos2, b: egui::Pos2, modifiers: egui
 fn release(h: &mut Harness, b: egui::Pos2) {
     h.app.synthetic.push(egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     play(h);
+}
+
+/// Right after a drag, one click on the ribbon's Finish leaves Assemble mode, with the part where
+/// it was dragged.
+#[test]
+fn one_finish_click_after_a_drag_leaves_assemble_mode() {
+    let (mut h, _, free) = two_parts();
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(h.app.session.assembling());
+    crate::test_support::click(&mut h, "button:assemble.finish");
+    assert!(!h.app.session.assembling(), "one click finishes the mode");
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+}
+
+/// Assemble mode opens its own tab, as a sketch opens SKETCH: the assembly tools, with Finish and
+/// Cancel pinned at the ribbon's right end in the Exit group, as Finish Sketch is. Finish and
+/// Cancel each go back to the tab the mode was started from; the ASSEMBLE tab keeps only Start.
+#[test]
+fn assemble_mode_opens_its_own_tab_with_finish_at_the_right_like_a_sketch() {
+    let tab = crate::workspace::ASSEMBLE_MODE_TAB;
+    let (mut h, _, _) = two_parts();
+    for exit in ["assemble.finish", "assemble.cancel"] {
+        h.app.run("assemble.finish", json!({})).ok();
+        h.settle();
+        assert!(!crate::workspace::visible_tabs(&h.app).contains(&tab), "no mode tab outside the mode");
+        crate::test_support::click(&mut h, "tab:ASSEMBLE");
+        h.settle();
+        assert!(crate::scenario::rect_of("button:assemble.finish").is_none(), "the ASSEMBLE tab keeps only Start");
+        crate::test_support::click(&mut h, "button:assemble.begin");
+        h.settle();
+        assert!(h.app.session.assembling());
+        assert_eq!(h.app.ui.tab, tab, "the mode opens its own tab");
+        assert!(crate::toolbar::contextual_tab(&h.app, tab), "styled as SKETCH is");
+        assert!(crate::toolbar::exit_panel(tab, "FINISH ASSEMBLE"), "the Exit group, as FINISH SKETCH");
+        for id in ["joint.create", "joint.rigid_group", "occurrence.ground", "explode.create"] {
+            assert!(crate::scenario::rect_of(&format!("button:{id}")).is_some(), "{id} on the mode tab");
+        }
+        let finish = crate::scenario::rect_of("button:assemble.finish").expect("Finish shown");
+        let cancel = crate::scenario::rect_of("button:assemble.cancel").expect("Cancel shown");
+        let joint = crate::scenario::rect_of("button:joint.create").expect("Joint shown");
+        assert!(finish.left() > joint.right() && cancel.left() > joint.right(), "Finish and Cancel at the right end");
+        crate::test_support::click(&mut h, &format!("button:{exit}"));
+        h.settle();
+        assert!(!h.app.session.assembling(), "{exit} leaves the mode");
+        assert_eq!(h.app.ui.tab, "ASSEMBLE", "{exit} goes back to the tab the mode was started from");
+    }
 }
 
 /// Dragged by its top face, a free part follows the pointer in the plane facing the view, in one
@@ -136,18 +184,17 @@ fn outside_assemble_mode_a_drag_on_a_free_part_moves_nothing() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
-/// A drag on the grounded part, from empty space, or with Shift, Ctrl or Alt held on a free part
-/// draws a selection box and moves nothing.
+/// A drag from empty space, with Alt held there, or with Shift or Ctrl held on a free part, draws
+/// a selection box and moves nothing. (Alt held on a free part turns it: `occurrence_rotate`.)
 #[test]
-fn grounded_parts_empty_space_and_modifier_drags_draw_a_selection_box() {
+fn empty_space_and_modifier_drags_draw_a_selection_box() {
     let (mut h, base, free) = two_parts();
     let cases = [
-        (Vec3::new(0.0, 0.0, 10.0), egui::Modifiers::NONE),
         (Vec3::new(-40.0, 40.0, 0.0), egui::Modifiers::NONE),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::SHIFT),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::CTRL),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers { command: true, mac_cmd: true, ..Default::default() }),
-        (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::ALT),
+        (Vec3::new(-40.0, 40.0, 0.0), egui::Modifiers::ALT),
     ];
     for (at, modifiers) in cases {
         let undo = h.app.session.undo.len();
@@ -180,10 +227,89 @@ fn escape_cancels_a_drag() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
-/// With the design active, a drag on a part inside an assembly moves that assembly's placement;
-/// with the assembly active, the part inside it.
+/// The status line's text, empty when there is none.
+fn status(h: &Harness) -> String {
+    h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
+}
+
+/// A drag on the grounded part moves nothing, draws no selection box, and the status line says the
+/// part is grounded.
 #[test]
-fn the_active_placement_decides_which_occurrence_moves() {
+fn a_drag_on_a_grounded_part_says_why_it_stays() {
+    let (mut h, base, free) = two_parts();
+    let undo = h.app.session.undo.len();
+    // Off the origin, whose axes a press on the base's centre picks first.
+    let a = screen(&mut h, Vec3::new(3.0, -3.0, 10.0));
+    let b = a + egui::vec2(60.0, 40.0);
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "no drag and no selection box");
+    assert!(status(&h).contains("grounded"), "{:?}", status(&h));
+    release(&mut h, b);
+    assert!(!h.app.viewport.refused_press, "the release ends the refused press");
+    assert!(origin(&h, &[base]).dist(Vec3::ZERO) < 1e-9 && origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9);
+    assert_eq!(h.app.session.undo.len(), undo);
+    // The next drag from empty space draws a box again.
+    let a = screen(&mut h, Vec3::new(-40.0, 40.0, 0.0));
+    press_and_move(&mut h, a, a + egui::vec2(60.0, 40.0), Default::default());
+    assert!(h.app.viewport.boxsel.is_some(), "a selection box from empty space");
+    release(&mut h, a + egui::vec2(60.0, 40.0));
+}
+
+/// A body that is in no component has no placement to move: the drag says so and draws no box.
+#[test]
+fn a_drag_on_a_plain_body_says_it_needs_a_component() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 0]}));
+    run(&mut h, "assemble.begin", json!({}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.frames(3);
+    let doc = h.app.session.doc.clone();
+    let a = screen(&mut h, Vec3::new(3.0, -3.0, 10.0));
+    let b = a + egui::vec2(60.0, 40.0);
+    press_and_move(&mut h, a, b, Default::default());
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "no drag and no selection box");
+    assert!(status(&h).contains("component"), "{:?}", status(&h));
+    release(&mut h, b);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "the design is unchanged");
+}
+
+/// New Component nests each new component under the active one, so the second part of a design
+/// made the default way sits inside the first, grounded one, and is active. In Assemble mode a
+/// drag on it moves it inside the grounded part, with it or the design active, and a drag on the
+/// grounded part moves nothing.
+#[test]
+fn in_assemble_mode_a_part_inside_a_grounded_part_moves_whatever_is_active() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let base = run(&mut h, "component.create", json!({"name": "Base"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, 0]}));
+    let block = run(&mut h, "component.create", json!({"name": "Block"}))["occurrence"].as_u64().expect("occurrence");
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    assert!(h.app.session.occurrence_placement(&[base, block]).is_ok(), "Block is placed inside Base");
+    assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == base && o.grounded), "the first part is grounded");
+    run(&mut h, "assemble.begin", json!({}));
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 200.0;
+    h.frames(3);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 25.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[base, block]).dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "Block active: {:?}", origin(&h, &[base, block]));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    h.frames(2);
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 25.0, 10.0)), screen(&mut h, Vec3::new(35.0, 25.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[base, block]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "design active: {:?}", origin(&h, &[base, block]));
+    assert!(origin(&h, &[base]).dist(Vec3::ZERO) < 1e-9, "the grounded part stays");
+}
+
+/// In Assemble mode a drag on a part inside a free assembly moves the whole assembly, whichever
+/// component is active: the outermost placement that is not grounded.
+#[test]
+fn in_assemble_mode_the_outermost_free_placement_moves() {
     let (mut h, _, free) = two_parts();
     let asm = h.app.session.doc.occurrences.iter().find(|o| o.id == free).map_or(0, |o| o.component);
     run(&mut h, "component.activate", json!({"component": asm}));
@@ -201,8 +327,8 @@ fn the_active_placement_decides_which_occurrence_moves() {
     let (a, b) = (screen(&mut h, Vec3::new(42.0, 22.0, 4.0)), screen(&mut h, Vec3::new(52.0, 22.0, 4.0)));
     press_and_move(&mut h, a, b, Default::default());
     release(&mut h, b);
-    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 20.0, 0.0)) < 0.5, "the active assembly stays: {:?}", origin(&h, &[free]));
-    assert!(origin(&h, &[free, leaf]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "its part moves: {:?}", origin(&h, &[free, leaf]));
+    assert!(origin(&h, &[free]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "the active assembly moves too: {:?}", origin(&h, &[free]));
+    assert!(origin(&h, &[free, leaf]).dist(Vec3::new(10.0, 20.0, 0.0)) < 0.5, "with its part: {:?}", origin(&h, &[free, leaf]));
 }
 
 #[test]
@@ -290,9 +416,9 @@ fn a_drag_moves_the_selected_copy_where_a_grounded_copy_is_in_front() {
 }
 
 /// With nothing selected, or with the grounded copy in front selected, a drag over the two copies
-/// draws a selection box and moves nothing.
+/// grabs the grounded copy: it moves nothing and draws no selection box.
 #[test]
-fn with_nothing_or_the_grounded_copy_selected_a_drag_on_the_copies_draws_a_selection_box() {
+fn with_nothing_or_the_grounded_copy_selected_a_drag_on_the_copies_moves_nothing() {
     let (mut h, front, behind, _) = two_copies();
     for selection in [vec![], vec![Sel::Occurrence { path: vec![front] }]] {
         run(&mut h, "select.set", json!({"items": selection.clone()}));
@@ -300,7 +426,8 @@ fn with_nothing_or_the_grounded_copy_selected_a_drag_on_the_copies_draws_a_selec
         let a = screen(&mut h, GRAB);
         let b = a + egui::vec2(60.0, 40.0);
         press_and_move(&mut h, a, b, Default::default());
-        assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(), "{selection:?}: a selection box");
+        assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "{selection:?}: no drag and no box");
+        assert!(status(&h).contains("grounded"), "{selection:?}: {:?}", status(&h));
         release(&mut h, b);
         assert!(origin(&h, &[front]).dist(Vec3::ZERO) < 1e-9 && origin(&h, &[behind]).dist(Vec3::ZERO) < 1e-9, "{selection:?}");
         assert_eq!(h.app.session.undo.len(), undo, "{selection:?}");
@@ -322,7 +449,7 @@ fn with_a_copy_selected_a_drag_on_another_free_part_moves_that_part() {
 
 /// With the free cube selected under a grounded lid, a drag over the lid moves the cube; with a
 /// construction plane between the lid's top and the cube, the plane stops the drag reaching the
-/// cube, as a plane in front of a part stops a drag on it.
+/// cube, as a plane in front of a part stops a drag on it, and the press takes the grounded lid.
 #[test]
 fn a_selected_part_is_not_grabbed_through_a_plane_in_front_of_it() {
     let (mut h, _, cube) = two_parts();
@@ -349,7 +476,9 @@ fn a_selected_part_is_not_grabbed_through_a_plane_in_front_of_it() {
     let face = hits.iter().position(|hit| matches!(hit, crate::viewport::Hit::Face { body, .. } if cube_bodies.contains(body)));
     assert!(plane.is_some_and(|p| face.is_some_and(|f| p < f)), "the plane lies in front of the cube: {hits:?}");
     press_and_move(&mut h, a, b, Default::default());
-    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_some(), "the plane in front stops the drag");
+    // The press grabs the grounded lid in front of the plane instead: it stays, and says why.
+    assert!(h.app.viewport.occurrence_drag.is_none() && h.app.viewport.boxsel.is_none(), "the plane in front stops the drag");
+    assert!(status(&h).contains("Lid") && status(&h).contains("grounded"), "{:?}", status(&h));
     release(&mut h, b);
     assert!(origin(&h, &[cube]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[cube]));
 }
@@ -491,7 +620,7 @@ fn the_snap_bar_turns_snapping_off() {
     let (mut h, _, free) = two_parts();
     run(&mut h, "assemble.begin", json!({}));
     h.frames(3);
-    let kinds = ["centres", "middles", "corners", "axes"];
+    let kinds = ["centres", "middles", "corners", "axes", "faces"];
     for kind in kinds {
         let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:assemble_snap_{kind}")).expect("the snap bar shows in Assemble mode");
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
@@ -502,4 +631,115 @@ fn the_snap_bar_turns_snapping_off() {
     run(&mut h, "assemble.finish", json!({}));
     h.frames(3);
     assert!(crate::scenario::handle_at("sketch_palette:toggle:assemble_snap_centres").is_none(), "the bar leaves with the mode");
+}
+
+/// A grounded base (-5..5, -5..5, 0..10) and a free 10 mm cube over a corner of it, its bottom
+/// 2 mm above the base's top (0..10, 0..10, 12..22), seen from the front, in Assemble mode with
+/// only the face snap on: (harness, free occurrence).
+fn cube_over_base() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut occurrences = Vec::new();
+    for (name, corner) in [("Base", [-5, -5, 0]), ("Free", [0, 0, 12])] {
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        occurrences.push(run(&mut h, "component.create", json!({"name": name}))["occurrence"].as_u64().expect("occurrence"));
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    }
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    run(&mut h, "assemble.begin", json!({}));
+    h.app.viewport.assemble_snap = crate::assemble_snap::Kinds { centres: false, middles: false, corners: false, axes: false, faces: true };
+    h.call("ui.view", json!({"view": "front"}));
+    h.app.cam.distance = 200.0;
+    h.frames(3);
+    (h, occurrences[1])
+}
+
+/// While a part is dragged it is drawn see-through, so the faces behind it show, and the rest stay
+/// solid. Brought down to half a millimetre over the base's top face, which it faces and overlaps,
+/// its bottom face lands flush on it, exactly, and both faces are lit; the sideways part of the drag
+/// is kept. With Faces off in the snap bar the same drop stops where the pointer let go.
+#[test]
+fn a_dragged_part_is_see_through_and_lands_flush_on_a_face_it_faces() {
+    for faces in [true, false] {
+        let (mut h, free) = cube_over_base();
+        h.app.viewport.assemble_snap.faces = faces;
+        let (a, b) = (screen(&mut h, Vec3::new(7.0, 0.0, 17.0)), screen(&mut h, Vec3::new(8.0, 0.0, 15.5)));
+        press_and_move(&mut h, a, b, Default::default());
+        let st = h.app.session.model.state();
+        let ghosted: Vec<bool> = st.bodies.iter().map(|body| crate::viewport::assemble_ghosted(&h.app, body)).collect();
+        assert_eq!(ghosted.iter().filter(|g| **g).count(), 1, "only the dragged part is see-through: {ghosted:?}");
+        let flush = h.app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.clone());
+        assert_eq!(flush.is_some(), faces, "both faces are lit while flush: {flush:?}");
+        release(&mut h, b);
+        let st = h.app.session.model.state();
+        assert!(st.bodies.iter().all(|body| !crate::viewport::assemble_ghosted(&h.app, body)), "solid again once let go");
+        let moved = origin(&h, &[free]);
+        assert!((moved.x - 1.0).abs() < 0.3, "the sideways move is kept: {moved:?}");
+        if faces {
+            assert!((moved.z + 2.0).abs() < 1e-9, "flush on the base's top: {moved:?}");
+        } else {
+            assert!((moved.z + 1.5).abs() < 0.3 && (moved.z + 2.0).abs() > 1e-3, "where it was let go: {moved:?}");
+        }
+    }
+}
+
+/// Align on the Assemble Mode tab opens the Align dialog for components, starting at From: a face
+/// of the part to move, then a face of another part, and the part is the one holding the first
+/// face. It turns and moves so the first face lies flush on the second, facing it (the free cube's
+/// top face down on the base's top, so it stands on the base), in one undo step; Flip puts them
+/// back to back, in one plane (the cube slides beside the base without turning). A second face on
+/// the part that moves is refused.
+#[test]
+fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
+    // Off the faces' centres and edges, so the clicks take the faces, not a snap point.
+    let (from, to) = (Vec3::new(23.0, 4.0, 10.0), Vec3::new(1.0, -2.0, 10.0));
+    for flip in [false, true] {
+        let (mut h, _, free) = two_parts();
+        // Align sends a part across the To face's plane only along its normal, and Flip puts it
+        // back to back, which is where the cube already stands: lift it, so Align has a move to
+        // record (a move that changes nothing is no undo step).
+        if flip {
+            run(&mut h, "occurrence.move", json!({"occurrence": free, "translate": [0, 0, 5]}));
+            h.frames(2);
+        }
+        let undo = h.app.session.undo.len();
+        crate::test_support::click(&mut h, "button:occurrence.align");
+        let d = h.app.dialog.as_mut().expect("Align opens");
+        assert!(matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. }), "the components Align");
+        assert_eq!(d.active, 1, "it starts at From");
+        if let crate::dialogs::Kind::Align { flip: on, .. } = &mut d.kind {
+            *on = flip;
+        }
+        for p in [from, to] {
+            let at = screen(&mut h, p);
+            h.call("ui.click", json!({"x": at.x, "y": at.y}));
+            h.frames(2);
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).expect("OK");
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "OK closes it: {:?}", h.app.status);
+        let w = h.app.session.occurrence_placement(&[free]).expect("placement").world;
+        let corner = solidcraft_engine::doc::apply_point(&w, Vec3::new(20.0, 0.0, 0.0));
+        // Where on the faces the clicks land is the view's (a snap point near the pointer may take
+        // them); the faces' planes meet exactly.
+        let moved = solidcraft_engine::doc::apply_point(&w, from);
+        assert!((moved.z - 10.0).abs() < 1e-6, "the top face lies in the base's top plane: {moved:?}");
+        let want = if flip { 0.0 } else { 20.0 };
+        assert!((corner.z - want).abs() < 1e-6, "flip {flip}: a bottom corner at z {want}: {corner:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+        assert!(h.app.session.assembling(), "still in Assemble mode");
+    }
+    let (mut h, _, free) = two_parts();
+    crate::test_support::click(&mut h, "button:occurrence.align");
+    for p in [from, Vec3::new(27.0, 6.0, 10.0)] {
+        let at = screen(&mut h, p);
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+    }
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).ok();
+    h.frames(2);
+    assert!(
+        h.app.session.occurrence_placement(&[free]).expect("placement").world == solidcraft_engine::doc::IDENTITY,
+        "both faces on the part that moves: refused"
+    );
 }

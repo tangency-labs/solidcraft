@@ -34,6 +34,7 @@
 //! Tolerances are relative to the loci's own size plus the rounding of the coordinates they
 //! are computed from, so a construction far from the origin behaves like the same one near it.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_geom::prelude::*;
 
@@ -277,7 +278,7 @@ pub(crate) fn meet(l1: &Locus, l2: &Locus) -> Meet {
     // squares of lengths up to `s`: touching when within the band of its size and of the
     // rounding of the positions.
     let chord = |mid: Vec2, h2: f64, n: Vec2, s: f64| {
-        let band = (TANGENT * s).powi(2) + 2.0 * s * noise;
+        let band = (TANGENT * s).det_powi(2) + 2.0 * s * noise;
         if !(h2 >= -band) {
             Meet::Empty
         } else if h2 <= band {
@@ -436,7 +437,7 @@ pub(crate) fn place(items: &[Item], p_before: Option<Vec2>) -> Option<Fix> {
 
 /// Turn `d` by `by` radians.
 fn turned(d: Vec2, by: f64) -> Vec2 {
-    let (s, c) = by.sin_cos();
+    let (s, c) = by.det_sin_cos();
     Vec2::new(d.x * c - d.y * s, d.x * s + d.y * c)
 }
 
@@ -688,9 +689,9 @@ fn agreed(m: usize, direct: &[(usize, f64)], equal: &[(usize, usize)]) -> Vec<Op
 /// A line's level: horizontal (`Some(true)`) or vertical (`Some(false)`) when `angle` is a
 /// multiple of a quarter turn.
 fn level_at(angle: f64) -> Option<bool> {
-    if angle.sin().abs() < 1e-12 {
+    if angle.det_sin().abs() < 1e-12 {
         Some(true)
-    } else if angle.cos().abs() < 1e-12 {
+    } else if angle.det_cos().abs() < 1e-12 {
         Some(false)
     } else {
         None
@@ -945,9 +946,15 @@ pub(crate) fn read_leaving_out(
                 }
             }
             // The centre lies radius ± the gap from the line, on its side in the reference.
-            LineCircleDistance { l, c, value, inside } if line(l).is_some() => {
+            LineCircleDistance { l, c, value, inside, far } if line(l).is_some() => {
                 if let (Some(rd), Some(r)) = (round(c), r_of(c))
-                    && let Some(d) = dim(if inside { r - value } else { r + value })
+                    && let Some(d) = dim(if far {
+                        value - r
+                    } else if inside {
+                        r - value
+                    } else {
+                        r + value
+                    })
                 {
                     ties.push(Tie::Offset { p: rd.c, l, len: Len::Value(d) });
                 }
@@ -961,12 +968,18 @@ pub(crate) fn read_leaving_out(
                 }
             }
             // The centres lie the radii and the gap apart, as the circles lie.
-            CircleCircleDistance { a, b, value, circles } => {
+            // Along x or y, the centres are that far apart along it.
+            CircleCircleDistance { a, b, value, circles, axis } => {
                 if let (Some(ra), Some(rb)) = (round(a), round(b))
                     && let (Some(r_a), Some(r_b)) = (r_of(a), r_of(b))
                     && let Some(d) = dim(circles.centres_apart(value, r_a, r_b))
                 {
-                    rel(ra.c, rb.c, Rel::Dist(d));
+                    let r = match axis {
+                        crate::dims::LinearAxis::Aligned => Rel::Dist(d),
+                        crate::dims::LinearAxis::Horizontal => Rel::OffsetX(d),
+                        crate::dims::LinearAxis::Vertical => Rel::OffsetY(d),
+                    };
+                    rel(ra.c, rb.c, r);
                 }
             }
             Tangent { a, b } => {

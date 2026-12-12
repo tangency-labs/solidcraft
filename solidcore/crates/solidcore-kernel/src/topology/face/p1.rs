@@ -3129,6 +3129,20 @@ fn complete_face_seams_edit(
             }
         }
         for &face in &faces {
+            // Closing the loop's UV gaps places vertices within this, not the old face's (#22638).
+            let mut trims_box: Option<Extent2d> = None;
+            for eu in super::p4::upward_edgeuses(b, face, false, None)? {
+                let trim = get_or_create_uv_trim_curve(k, b, eu)?;
+                let bx = Extent2d::from_extent3d(&uv_curve_box(k, &trim)?);
+                trims_box = Some(trims_box.map_or(bx, |d| d.union(&bx)));
+            }
+            if let Some(bx) = trims_box {
+                let surface_domain = surface_deref(b, face)?.natural_uv_domain_with_nurb(k)?;
+                // A trims' box that misses the surface's domain leaves the face as it was.
+                if !bx.are_disjoint(&surface_domain, 0.0) {
+                    fp2::set_uv_domain(b, face, &bx.intersect(&surface_domain)?)?;
+                }
+            }
             let domain =
                 calculate_uv_domain_from_uv_trim_curves(k, b, face, true, false, false)?.domain;
             fp2::set_uv_domain(b, face, &domain)?;
@@ -3266,7 +3280,10 @@ fn end_trim_on_seam(k: &Kernel, b: &mut Brep, face: FaceId, eu: EdgeuseId) -> Re
         let mut cut = trim.copy(k)?;
         let mut piece = Extent1d::from_min_max(lo, hi);
         cut.trim(k, &mut piece, TrimMode::Notify)?;
-        cut.edit_parameterization(k, &whole)?;
+        // The edge owns the shared parameter interval. The lifted trim's natural
+        // interval may differ by rounding, so restoring that interval would leave
+        // the proof unable to cover an endpoint of the edge.
+        cut.edit_parameterization_exactly(k, &b.edge(e)?.interval)?;
         if on_edge_within(k, b, face, eu, &cut, tolerance)? {
             (keep_min, keep_max) = (lo, hi);
             kept = Some(cut);

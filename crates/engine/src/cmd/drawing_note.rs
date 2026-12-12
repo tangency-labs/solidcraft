@@ -55,7 +55,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "anchor: {sheet: id or name}, {view: id}, {edge: {view, edge}} or {corner: {view, corner}} (an edge or a corner as drawing.dimension.add \
              takes it; its leader ends there); at: [x, y] on paper in mm, from the sheet's lower-left corner or the view's centre; content: text, \
-             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or\
+             or [{text} or {field: {source: component|drawing|sheet|revision, key, format?}}]; cap_mm?: 0.5..100, its text height; wrap_mm?: 1..5000, the width on paper its lines wrap to, broken between words (a word wider than it stands alone; its own line breaks stay; default: none, each line as long as its text); align?: left (default: the text starts at `at`), centre (the text is centred on `at`) or right (the text ends at `at`), each line of several standing the same way; at_edge?: middle (default) or picked, where an edge anchor's leader ends: on the edge's middle, or at its `point`, kept as a part of the edge's length; branches?: [{edge} or\
              {corner}], more leaders of a note on a view, 16 leaders in all, its anchor's included → what drawing.note.inspect answers \
              for it. Saved by name, never the point picked; an edge or a corner on a part its view doesn't \
              draw is refused. One undo step; no model is evaluated.",
@@ -74,7 +74,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
+            "note: its id; set: {at?: [x, y], content?, cap_mm?: a height, or null for the drawing's, wrap_mm?: a width, or null for lines as long as their text, align?: left, centre or right, branches?: {remove?: [numbers from 0 \
              as the list is now, each once], add?: [{edge} or {corner}], after those that stay}} → {note, changed: [fields]}. What it \
              belongs to stays: to point at something else, add a new one. One undo step, none when nothing changes; no model is evaluated.",
         ),
@@ -116,7 +116,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let anchor = anchor(s, &record, request.anchor, request.at_edge, ADD)?;
     let branches = request.branches.iter().map(|pick| branch(s, pick, ADD)).collect::<Result<Vec<_>>>()?;
     let align = Some(request.align.unwrap_or(HAlign::Left));
-    let mut note = Note { id: 0, anchor, at: request.at, content: request.content.0, cap_mm: request.cap_mm, align, branches, hardware: None };
+    let mut note = Note {
+        id: 0,
+        anchor,
+        at: request.at,
+        content: request.content.0,
+        cap_mm: request.cap_mm,
+        wrap_mm: request.wrap_mm,
+        align,
+        branches,
+        hardware: None,
+        format: false,
+    };
     check_on_view(s, &record, &note.anchor, note.references(), ADD)?;
     note.id = record.allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     check_intersection_leaders(s, &record, &note, ADD)?;
@@ -190,7 +201,8 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DeleteParams = crate::schema::read(DELETE, p)?;
     let id = request.note.0;
     s.edit_drawing(DELETE, |d| {
-        d.notes.by_id(id).ok_or_else(|| bad(DELETE, format!("the drawing has no note {}", ids::encode(id))))?;
+        let note = d.notes.by_id(id).ok_or_else(|| bad(DELETE, format!("the drawing has no note {}", ids::encode(id))))?;
+        refuse_format(note, DELETE)?;
         d.remove_objects(&OnSheet { notes: vec![id], ..Default::default() });
         Ok(())
     })?;
@@ -204,6 +216,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = s.edit_drawing(EDIT, |d| {
         let at = d.notes.index_of(id).ok_or_else(|| bad(EDIT, format!("the drawing has no note {}", ids::encode(id))))?;
         let Some(note) = d.notes.get_mut(at).map(Arc::make_mut) else { return Ok(Vec::new()) };
+        refuse_format(note, EDIT)?;
         let mut changed = Vec::new();
         if let Some(place) = request.set.at.filter(|place| *place != note.at) {
             note.at = place;
@@ -217,6 +230,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             note.cap_mm = cap;
             changed.push("cap_mm".to_string());
         }
+        if let Some(width) = request.set.wrap_mm.filter(|width| *width != note.wrap_mm) {
+            note.wrap_mm = width;
+            changed.push("wrap_mm".to_string());
+        }
         if let Some(align) = request.set.align.filter(|align| note.align != Some(*align)) {
             note.align = Some(align);
             changed.push("align".to_string());
@@ -229,6 +246,20 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let reply = EditResult { note: ids::encode(id), changed, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Refuses `note` when it is part of its sheet's format (#3875): only a template changes that.
+pub(super) fn refuse_format(note: &Note, cmd: &str) -> Result<()> {
+    if note.format {
+        return Err(bad(
+            cmd,
+            format!(
+                "note {} is part of its sheet's format, so it can't be changed or deleted: apply another template to change it",
+                ids::encode(note.id)
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// `pick` as a branch, saved by name as an anchor's edge or corner is.

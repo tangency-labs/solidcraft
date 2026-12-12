@@ -672,6 +672,7 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::Services;
+    use cad_geom::det::DetMath;
 
     fn app() -> SolveApp {
         let mut s = solidcraft_engine_app::session();
@@ -684,7 +685,8 @@ mod tests {
 
     #[test]
     fn picks_are_the_places_in_the_parameters() {
-        let a = app();
+        let mut a = app();
+        a.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         // Points and lists of points, not directions or colours.
         let p = json!({"edges": [[20, 0, 20], [40, 15, 20]], "position": [5, 5, 20], "translate": [1, 2, 3], "color": [255, 0, 0], "radius": 2});
         let w = picks(&a, "solid.fillet", &p);
@@ -713,7 +715,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let t = i as f64 / n as f64 * std::f64::consts::TAU;
-                [20.0 + 12.0 * t.cos(), 15.0 + 12.0 * t.sin()]
+                [20.0 + 12.0 * t.det_cos(), 15.0 + 12.0 * t.det_sin()]
             })
             .collect()
     }
