@@ -1288,7 +1288,11 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             let pt = crate::params::vec3(v).or_else(|| v.get("point").and_then(crate::params::vec3)).ok_or_else(wrong)?;
             let body = match v.get("body").and_then(Value::as_str).or_else(|| str_(p, "body")) {
                 Some(n) => st.body(n).filter(|b| face_at(b, pt)).map(|b| b.name.clone()),
-                None => body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt),
+                // A pick on the placed model names the body under it: read in that body's frame,
+                // the point can also lie on a body in another frame (#419).
+                None => super::features::picked_bodies(s, pt)
+                    .and_then(|under| under.into_iter().find(|n| st.body(n).is_some_and(|b| face_at(b, pt))))
+                    .or_else(|| body_at(&st.bodies, reach.get_or_insert_with(|| pick_reach(&st.bodies)), pt)),
             };
             // A clear at the point a look is stored at takes that look away, face or no face: a
             // rebuild can leave the point on none, and its look could not be removed (#29206).
