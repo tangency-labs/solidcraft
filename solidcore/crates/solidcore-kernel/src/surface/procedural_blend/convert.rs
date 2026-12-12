@@ -1029,6 +1029,43 @@ pub fn definition_surface(
     definition: &FaceDefinition,
     net: &Surface,
 ) -> Result<std::result::Result<Surface, f64>> {
+    definition_surface_proved(k, definition, net, Remembered::Taken)
+}
+
+/// Not the fork (#23148): [`definition_surface`] with a procedural blend's or an exact round's
+/// proof run now, never taken from the kernel's certificates: what a reader on another kernel
+/// proves. The writer keeps the proof of the definition it writes as finished
+/// ([`face_definition`]), and an exact round's proof made from the record classifies its
+/// supports again, so a check that the record reads back elsewhere runs it here. An offset's
+/// proof is on the numbers themselves, as kept.
+///
+/// # Errors
+///
+/// Those of [`definition_surface`].
+pub fn definition_surface_afresh(
+    k: &Kernel,
+    definition: &FaceDefinition,
+    net: &Surface,
+) -> Result<std::result::Result<Surface, f64>> {
+    definition_surface_proved(k, definition, net, Remembered::Ignored)
+}
+
+/// Whether [`definition_surface_proved`] takes a proof the kernel's certificates keep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Remembered {
+    /// Taken where kept, kept where made.
+    Taken,
+    /// Proved now.
+    Ignored,
+}
+
+/// [`definition_surface`], its proofs taken from the kernel's certificates or run now.
+fn definition_surface_proved(
+    k: &Kernel,
+    definition: &FaceDefinition,
+    net: &Surface,
+    remembered: Remembered,
+) -> Result<std::result::Result<Surface, f64>> {
     let Some(form) = as_b_spline(k, net)? else {
         return Err(SolidError::invalid_input(
             OP_ADOPT,
@@ -1055,7 +1092,11 @@ pub fn definition_surface(
             if k.uncertified() {
                 pb.mark_uncertified();
             }
-            certified(recertify_remembered(k, &pb, &record), d.bound)?.map(|()| Surface::from(pb))
+            let proof = match remembered {
+                Remembered::Taken => recertify_remembered(k, &pb, &record),
+                Remembered::Ignored => pb.recertify(k),
+            };
+            certified(proof, d.bound)?.map(|()| Surface::from(pb))
         }
         FaceDefinition::ExactRound(d) => {
             let rec = ExactRoundRecord {
@@ -1077,10 +1118,15 @@ pub fn definition_surface(
                 // "Certify geometry" off takes a record's exact round as it is stated (§4.7); it
                 // was proved where it was built (`ExactRound::recertify`)
                 Some(_) if k.uncertified() => Ok(()),
-                Some(blend) => certified(
-                    proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k)),
-                    0.0,
-                )?,
+                Some(blend) => {
+                    let proof = match remembered {
+                        Remembered::Taken => {
+                            proved_remembered(k, PROOF_EXACT, &rec, || blend.recertify(k))
+                        }
+                        Remembered::Ignored => blend.recertify(k),
+                    };
+                    certified(proof, 0.0)?
+                }
                 None => Ok(()),
             };
             proved.map(|()| made)
