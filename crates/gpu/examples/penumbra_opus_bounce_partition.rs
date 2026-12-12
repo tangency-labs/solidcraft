@@ -100,6 +100,7 @@ fn synthetic_guard(host: &solidcraft_render::job::ImageHost, count: usize, repea
     refusal(&mut s, &input, if repeated { "thirty-two body bindings" } else { "32 MiB/device binding limit" })
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     use solidcraft_engine::doc::{apply_point, apply_vector, render_resources::HdrId};
     use solidcraft_kernel_api::Vec3;
     let a: Vec<_> = std::env::args_os().collect();

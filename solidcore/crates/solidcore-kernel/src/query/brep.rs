@@ -123,7 +123,7 @@ use crate::intersect::api_intersectors::{
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::topology_solver::p1::TopologySolver;
 use crate::intersect::topology_solver::p2::TopologySolveOptions;
-use crate::kernel::{Kernel, WorkCounters};
+use crate::kernel::{Counted, Kernel};
 use crate::math::{Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::knots::Side;
@@ -294,14 +294,18 @@ fn take_ahead<T>(ahead: &mut Option<Vec<Option<T>>>, i: usize) -> Option<T> {
 }
 
 /// `work` for each of `items` that `may_need` picks, worked out beside each other
-/// ([`crate::beside::work_beside`]), laid out by item (`None` for the others): `None` for
-/// fewer than [`AHEAD_FROM`] such items, or where nothing is worked out beside each other.
+/// ([`crate::beside::work_beside`]), laid out by item (`None` for the others): `None`, before
+/// any item is picked, where the helper [`declines`](crate::beside::declines); for fewer
+/// than [`AHEAD_FROM`] such items; or where nothing is worked out beside each other.
 fn ahead_for<I: Copy + Sync, T: Send>(
     k: &Kernel,
     items: &[I],
     may_need: impl Fn(I) -> bool,
     work: impl Fn(&Kernel, I) -> Option<T> + Sync,
 ) -> Option<Vec<Option<T>>> {
+    if crate::beside::declines(k) {
+        return None;
+    }
     let picked: Vec<usize> = (0..items.len())
         .filter(|&i| items.get(i).is_some_and(|&item| may_need(item)))
         .collect();
@@ -322,10 +326,10 @@ fn ahead_for<I: Copy + Sync, T: Send>(
 
 /// [`calculate_tight_bounding_box`]'s edge pass worked out ahead, beside each other
 /// ([`ahead_for`]): for each of `edges` with a curve other than a line, whose loose box is
-/// not inside `vertex_box` (the box of the B-rep's vertices), its tight box with the work it
-/// counted. The pass then takes an edge's tight box from here where it would work it out
-/// itself (its loose box not inside the box so far, which holds `vertex_box`): the same query
-/// on the same B-rep, which it only reads, so the same box. An edge whose box fails, or is
+/// not inside `vertex_box` (the box of the B-rep's vertices) or the boxes worked out ahead
+/// so far ([`GrownBox`]), its tight box with the work it counted. The pass then takes an
+/// edge's tight box from here where it would work it out itself (its loose box not inside
+/// the box so far): the same query on the same B-rep, which it only reads, so the same box. An edge whose box fails, or is
 /// not worked out here, is left to the pass, which works it out (and fails there) as before.
 #[allow(clippy::type_complexity)] // each edge's box, as `qe::calculate_tight_bounding_box`'s
 fn edges_ahead(
@@ -333,34 +337,64 @@ fn edges_ahead(
     b: &Brep,
     edges: &[crate::topology::EdgeId],
     vertex_box: &Extent3d,
-) -> Option<Vec<Option<(Option<Extent3d>, WorkCounters)>>> {
+) -> Option<Vec<Option<(Option<Extent3d>, Counted)>>> {
     let curved = |e: crate::topology::EdgeId| {
         b.edge(e)
             .ok()
             .and_then(|edge| edge.curve.as_ref())
             .is_some_and(|c| !matches!(c.kind(), crate::curve::curve::p2::CurveKind::Line(_)))
     };
+    let grown = GrownBox::new(*vertex_box);
     ahead_for(k, edges, curved, |wk, e| {
         let loose = qe::calculate_bounding_box(wk, b, e, NORMAL_BOX, false)
             .ok()?
             .normal
             .unwrap_or_default();
-        if loose.is_contained_by(vertex_box, 0.0) {
+        if grown.holds(&loose) {
             return None;
         }
         // (the loose box is the pass's own work: only the tight box's is counted here)
         wk.work_counters.reset();
         let tight = qe::calculate_tight_bounding_box(wk, b, e).ok()?;
+        if let Some(tight) = &tight {
+            grown.add(tight);
+        }
         Some((tight, taken_counts(wk)))
     })
 }
 
+/// The box the workers of [`edges_ahead`] and [`faces_ahead`] have seen grow: the pass's box
+/// as it starts, with every box they have worked out since. An item whose loose box lies in
+/// it is passed over: the pass will most likely find it inside its own box by then, and if
+/// not, it works the item out itself. So it decides only how much is worked out ahead, never
+/// an answer, and the order the workers take items in changes no result.
+struct GrownBox(std::sync::Mutex<Extent3d>);
+
+impl GrownBox {
+    fn new(start: Extent3d) -> Self {
+        Self(std::sync::Mutex::new(start))
+    }
+
+    fn holds(&self, b: &Extent3d) -> bool {
+        let grown = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        b.is_contained_by(&grown, 0.0)
+    }
+
+    fn add(&self, b: &Extent3d) {
+        let mut grown = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *grown = grown.union(b);
+    }
+}
+
 /// The counts `k` holds, taken from it (its counters left empty).
-fn taken_counts(k: &Kernel) -> WorkCounters {
-    let counted = WorkCounters::default();
-    counted.add_all_of(&k.work_counters);
-    k.work_counters.reset();
-    counted
+fn taken_counts(k: &Kernel) -> Counted {
+    k.work_counters.take_counted()
 }
 
 /// What [`faces_ahead`] reads besides the B-rep: the face pass's inputs as it starts.
@@ -379,9 +413,9 @@ struct FaceAheadInputs<'a> {
 #[derive(Default)]
 struct FaceAhead {
     /// [`qf3::adds_nothing_to_brep_box`]'s answer.
-    adds_nothing: Option<(bool, WorkCounters)>,
+    adds_nothing: Option<(bool, Counted)>,
     /// [`qf3::calculate_tight_bounding_box_into`]'s box, where the face adds something.
-    tight: Option<(Extent3d, WorkCounters)>,
+    tight: Option<(Extent3d, Counted)>,
 }
 
 /// [`calculate_tight_bounding_box`]'s face pass, its costly part worked out ahead, beside
@@ -397,9 +431,9 @@ struct FaceAhead {
 /// ([`crate::query::face::p2::point_classify_prepared`]).
 ///
 /// Faces the pass passes over without solving are not worked out: one in the memo, one whose
-/// loose box is inside the box of the vertices and edges (the box only grows), and cone and
-/// sphere faces, which the pass bounds by their own points; nor analytic planes, which it
-/// bounds at little cost. A face whose work fails, or is not worked out here, is left to the
+/// loose box is inside the box of the vertices and edges, or of the faces worked out ahead
+/// so far ([`GrownBox`]), and cone and sphere faces, which the pass bounds by their own
+/// points; nor analytic planes, which it bounds at little cost. A face whose work fails, or is not worked out here, is left to the
 /// pass, which works it out (and fails there) as before.
 fn faces_ahead(
     k: &Kernel,
@@ -419,6 +453,7 @@ fn faces_ahead(
                 )
             })
     };
+    let grown = GrownBox::new(*inputs.brep_bbox);
     ahead_for(k, faces, curved, |wk, f| {
         let digest = inputs
             .memo_salt
@@ -434,7 +469,7 @@ fn faces_ahead(
         }
         let mut face_bbox =
             qf1::calculate_bounding_box_with_edges(wk, b, f, inputs.edge_boxes).ok()?;
-        if face_bbox.is_contained_by(inputs.brep_bbox, 0.0) {
+        if grown.holds(&face_bbox) {
             return None;
         }
         // (the work above is the pass's own: only the answers' work is counted)
@@ -453,6 +488,7 @@ fn faces_ahead(
             )
             .is_ok()
         {
+            grown.add(&face_bbox);
             ahead.tight = Some((face_bbox, taken_counts(wk)));
         }
         Some(ahead)
@@ -518,7 +554,7 @@ pub fn calculate_tight_bounding_box<'a>(
         // (an edge without curve leaves the loose box)
         let tight = match take_ahead(&mut ahead, i) {
             Some((tight, counted)) => {
-                k.work_counters.add_all_of(&counted);
+                k.work_counters.add_counted(&counted);
                 tight
             }
             None => qe::calculate_tight_bounding_box(k, b, e)?,
@@ -631,7 +667,7 @@ pub fn calculate_tight_bounding_box<'a>(
         // and edges, which the box has already.
         let adds_nothing = match face_ahead.adds_nothing {
             Some((adds_nothing, counted)) => {
-                k.work_counters.add_all_of(&counted);
+                k.work_counters.add_counted(&counted);
                 adds_nothing
             }
             None => qf3::adds_nothing_to_brep_box(k, lb.get(), f, coords_checked)?,
@@ -641,7 +677,7 @@ pub fn calculate_tight_bounding_box<'a>(
         }
         match face_ahead.tight {
             Some((tight, counted)) => {
-                k.work_counters.add_all_of(&counted);
+                k.work_counters.add_counted(&counted);
                 face_bbox = tight;
             }
             None => qf3::calculate_tight_bounding_box_into(k, &mut lb, f, &mut face_bbox)?,
@@ -1010,11 +1046,20 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
     // how far from a face a point either solve gives can lie: the larger of their tolerances
     let solve_reach = tolerance.max(CURVE_TOLERANCE);
+    let far_end = ray.origin + ray.direction * far;
     for &f in &faces {
         if ray_clear_of_face(k, b, f, ray, solve_reach)? {
             continue;
         }
-        if let Some(found) = solved(intersect_curve_face_within(k, &segment, b, f, tolerance))? {
+        // each solve passed over where the segment is clear of a cylinder by its tolerance
+        let within = !segment_clear_of_cylinder(b, f, ray.origin, far_end, tolerance)?;
+        let plain = !segment_clear_of_cylinder(b, f, ray.origin, far_end, CURVE_TOLERANCE)?;
+        let found = if within {
+            solved(intersect_curve_face_within(k, &segment, b, f, tolerance))?
+        } else {
+            None
+        };
+        if let Some(found) = found {
             for curve in &found.curves {
                 let interval = curve.natural_interval();
                 let p = curve.evaluate_point(k, interval.min())?;
@@ -1031,8 +1076,10 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
-        if let Some(found) = solved(intersect_curve_face(k, &segment, b, f))? {
-            points.extend(found.points);
+        if plain {
+            if let Some(found) = solved(intersect_curve_face(k, &segment, b, f))? {
+                points.extend(found.points);
+            }
         }
     }
     if points.is_empty() && ends.is_empty() {
@@ -1130,6 +1177,30 @@ fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> R
     Ok(face_box.is_some_and(|face_box| {
         !face_box.has_negative_volume() && !face_box.meets_ray(ray.origin, ray.direction, reach)
     }))
+}
+
+/// Whether the segment from `a` to `end` passes clear of the cylinder face `f` lies on: farther
+/// than `reach` from the whole cylinder ([`crate::surface::cone::Cone::segment_misses_by`]). No
+/// point of the segment is then within `reach` of the face, so a solve of it within `reach`
+/// would find neither a point nor a stretch (as for [`ray_clear_of_face`]). A ray along the axis of a bore (a hole's, square to the face it is drilled in),
+/// which a box does not rule out once the bore is not square to the world's axes and which
+/// the solves are slow to settle beside the bore's wall, is answered without them. `false` for
+/// a face on any other surface: only ever a saving.
+///
+/// # Errors
+///
+/// A cancellation.
+fn segment_clear_of_cylinder(
+    b: &Brep,
+    f: FaceId,
+    a: Point3,
+    end: Point3,
+    reach: f64,
+) -> Result<bool> {
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(false);
+    };
+    Ok(matches!(surface.kind(), SurfaceKind::Cone(c) if c.segment_misses_by(a, end, reach)))
 }
 
 /// The distance of a hit from `along`, a solved point's distance along the ray: at least 0 (a
@@ -1323,7 +1394,8 @@ impl<'a> BrepQuery<'a> {
     }
 
     /// Mutable ray solve used by region nesting after stitching. Keeps lazy trim
-    /// preparation in the original solve order.
+    /// preparation in the original solve order. A distance limit only clips the ray;
+    /// inside it the query still returns the nearest geometric hit.
     pub(crate) fn ray_fire_live(
         &self,
         k: &Kernel,
@@ -1331,6 +1403,7 @@ impl<'a> BrepQuery<'a> {
         start: Point3,
         direction: Vec3,
         tolerance: f64,
+        limit: Option<f64>,
     ) -> Result<crate::topology::brep::p2::RayFireResult> {
         let identity = self.effective_identity();
         let cache = self.cache(k, b)?;
@@ -1342,7 +1415,7 @@ impl<'a> BrepQuery<'a> {
             start,
             direction,
             tolerance,
-            None,
+            limit,
             |b, point, options| {
                 solve_mutable_brep_point_kept(
                     k,
@@ -2434,7 +2507,7 @@ mod tests {
         let start = Point3::new(-30.0, 30.001, 50.0);
         let direction = Vec3::new(1.0, -1.0, 0.0).unitize().unwrap();
         let hit = query
-            .ray_fire_live(&k, &mut b, start, direction, 1e-6)
+            .ray_fire_live(&k, &mut b, start, direction, 1e-6, None)
             .unwrap();
         assert_eq!(hit.region, outside, "the ray starts outside the cube");
         assert_eq!(
@@ -3398,6 +3471,44 @@ mod tests {
                 .unwrap();
         assert_eq!(near_and_met(&k, &mut cylinder, 3.0, 10.0), (1, 2));
         assert_eq!(near_and_met(&k, &mut cylinder, 12.0, 10.0), (0, 0));
+    }
+
+    /// A segment along the axis of the radius-5 cylinder about z from 0 to 20 is clear of its
+    /// side by 0.001 well inside it (at 3 from the axis) and just outside it (5.002), where the
+    /// side's box does not rule it out, but not on the side (5) nor within 0.001 of it
+    /// (4.9995); one across it at 3 from the axis, both its ends outside, is not clear, and one
+    /// across at 6 is. Where it is clear the ray meets nothing on the side.
+    #[test]
+    fn a_segment_along_a_cylinders_axis_is_clear_of_its_side_off_the_wall() {
+        let mut k = Kernel::default();
+        let mut cylinder =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let side = bp1::faces(&cylinder, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    face::p2::surface(&cylinder, f).unwrap().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        let clear = |a: Point3, b: Point3| {
+            segment_clear_of_cylinder(&cylinder, side, a, b, CURVE_TOLERANCE).unwrap()
+        };
+        let along = |r: f64| clear(Point3::new(r, 0.0, -10.0), Point3::new(r, 0.0, 30.0));
+        assert_eq!(
+            [3.0, 4.9995, 5.0, 5.002].map(along),
+            [true, false, false, true]
+        );
+        let across = |y: f64| clear(Point3::new(-20.0, y, 10.0), Point3::new(20.0, y, 10.0));
+        assert_eq!([3.0, 6.0].map(across), [false, true]);
+        for r in [3.0, 5.002] {
+            let ray = Ray::new(Point3::new(r, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+            let hits = face_hits(&k, &mut cylinder, ray).unwrap();
+            assert!(hits.iter().all(|h| h.face != side), "{r}: {hits:?}");
+        }
     }
 
     /// A ray's direction is made unit whatever its finite length: (1e200, 0, 0), whose squared

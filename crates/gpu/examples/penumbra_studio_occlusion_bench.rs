@@ -47,6 +47,7 @@ fn options(n: u32, seed: u32) -> Result<JobOptions, serde_json::Error> {
        "lighting":{"environment":[0,0,0]}}))
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
         return Err("usage: native-panels NEW_OUTPUT all|quick".into());

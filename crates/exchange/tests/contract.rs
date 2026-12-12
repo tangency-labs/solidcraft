@@ -1,6 +1,8 @@
 //! The snapshot contract: shapes, materials, parameters, determinism, the tagged 3MF, JSON and
 //! hostile input.
 
+use cad_geom::det::DetMath;
+
 mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -63,7 +65,7 @@ fn a_hole_is_a_cylinder_face_with_its_axis_and_radius() {
         assert!((origin[0] - 10.0).abs() < 1e-9 && (origin[1] - 10.0).abs() < 1e-9, "{origin:?}");
         for v in f.triangles.iter().flatten() {
             let p = at(b, *v);
-            assert!(((p[0] - 10.0).hypot(p[1] - 10.0) - 3.0).abs() < 1e-6);
+            assert!(((p[0] - 10.0).det_hypot(p[1] - 10.0) - 3.0).abs() < 1e-6);
         }
     }
     assert!(cylinders > 0);
@@ -114,7 +116,7 @@ fn a_torus_and_a_cone_are_their_analytic_surfaces() {
     assert_eq!((cones.len(), planes, b.faces.len()), (1, 2, 3), "{:?}", b.faces.iter().map(|f| &f.surface).collect::<Vec<_>>());
     let Surface::Cone { apex: Point(apex), half_angle: Radians(half), .. } = cones[0].surface else { unreachable!() };
     // The side narrows 5 mm over 10: its apex is 20 mm up the axis.
-    assert!(dist(apex, [0.0, 0.0, 20.0]) < 1e-6 && (half - 0.5f64.atan()).abs() < 1e-9, "{apex:?} {half}");
+    assert!(dist(apex, [0.0, 0.0, 20.0]) < 1e-6 && (half - 0.5f64.det_atan()).abs() < 1e-9, "{apex:?} {half}");
 }
 
 #[test]
@@ -184,6 +186,70 @@ fn materials_carry_density_and_card_properties() {
     let one = open(&bytes(&doc)).unwrap().snapshot(&Options::default().with_bodies(vec![BodyName::from("Body1")])).unwrap();
     assert_eq!(one.bodies.len(), 1);
     assert_eq!(one.materials.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Steel"]);
+
+    // Pattern copies without their own doc.materials entry inherit their seed's material in exchange snapshots.
+    let mut pat_doc = Document::new("pattern-material");
+    let box_id = pat_doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::ZERO),
+                length: "10".into(),
+                width: "10".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+    pat_doc.feature_mut(box_id).unwrap().body_names = vec!["Seed".into()];
+    let pat_id = pat_doc
+        .add_feature(
+            FeatureKind::Pattern {
+                features: Vec::new(),
+                pattern: solidcraft_doc::PatternKind::Rectangular {
+                    dir1: solidcraft_doc::Dir(Vec3::X),
+                    count1: "3".into(),
+                    spacing1: "25".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    extent1: None,
+                    extent2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
+                    alignment: Default::default(),
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: vec![solidcraft_doc::BodyName("Seed".into())],
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+                blend_copies_together: false,
+                body_name_template: None,
+                body_name_start: None,
+            },
+            None,
+        )
+        .unwrap();
+    pat_doc.feature_mut(pat_id).unwrap().body_names = vec!["Seed (2)".into(), "Seed (3)".into()];
+    pat_doc.materials.insert("Seed".into(), "Copper".into());
+    let pat_snap = snap(&pat_doc);
+    let pat_by_name: BTreeMap<&str, Option<&str>> =
+        pat_snap.bodies.iter().map(|b| (b.name.as_str(), b.material.as_ref().map(|m| m.as_str()))).collect();
+    assert_eq!(pat_by_name, BTreeMap::from([("Seed", Some("Copper")), ("Seed (2)", Some("Copper")), ("Seed (3)", Some("Copper"))]));
 }
 
 #[test]

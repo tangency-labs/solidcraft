@@ -3,6 +3,7 @@
 //! chain of edges ([`tangent_chain`], [`chains_among`]), the edge a blended edge runs on into
 //! ([`continuation`]), a round too small to change the part or to build ([`round_too_small`]),
 //! a variable round of a closed edge whose law ends at another radius ([`law_ends_apart`])
+//! or has a corner where the edge closes ([`law_corner_where_it_closes`])
 //! and a chamfer's or weld bead's setback below the body's resolution
 //! ([`setback_below_resolution`]).
 //!
@@ -13,10 +14,10 @@
 
 use crate::blend::blend_corner::end::continuing_edges;
 use crate::blend::fillet_executive::p1::{is_radius_supported, SUPPORTED_TOLERANCES};
-use crate::blend::fillet_standard_solver::p1::FilletLaw;
+use crate::blend::fillet_standard_solver::p1::{FilletLaw, FilletLawKind};
 use crate::error::blend::BlendFailure;
 use crate::math::det;
-use crate::math::{rad_to_deg, EFF_ZERO_SQRT, PI};
+use crate::math::{rad_to_deg, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, VertexId};
@@ -354,6 +355,75 @@ pub fn law_ends_apart(
         start_radius,
         end_radius,
         tolerance,
+    }))
+}
+
+/// [`BlendRefusal::LawCornerWhereItCloses`] for a variable round of `e` by `law`, or `None`
+/// where `e` is not closed, the law is not a B-spline law (a linear law has one slope
+/// throughout), or its slopes at the edge's two ends are one (#24765).
+///
+/// A closed edge's start and end are one vertex, and the round has one ball there. Each end
+/// of the round is that ball's touch circle, tilted along the edge by the law's slope there
+/// (the envelope's `<p - c, c'> = -r r'`): where the slopes differ, the two ends are two
+/// circles of the ball, as at a corner of the law inside an edge, where the round is built as
+/// two pieces meeting on the ball (`blend::law_corners`). A round closing on itself is joined
+/// at its vertex in one section (the closed Join), so it has no such corner: where the two
+/// circles nearly coincide the join still builds, and where they do not the round can fail
+/// later, at the law's corners or its trim. So this refuses nothing by itself: it tells that
+/// the law has the corner (`solidcore_ops`' variable round gives it, with the failure as its
+/// cause, in place of a failure with no reason of its own).
+///
+/// The slopes are taken along the edge's length: the law's derivative at the edge map's two
+/// ends (from inside it), times the map's scale, over the edge curve's speed at each end (a
+/// closed curve's speed may differ at its two ends). They differ as
+/// [`FilletLaw::corner_parameters`] tells a corner inside the edge: by more than `EFF_ZERO`
+/// of one plus their sizes, the same test, so a law smooth where the edge closes (a law
+/// rising and falling back with zero slope at both ends) never has this corner, and one that
+/// turns there has it as a turn inside the edge is taken for a corner.
+///
+/// # Errors
+/// Those of [`edge::is_closed`], of the edge's curve and of the evaluations.
+pub fn law_corner_where_it_closes(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    law: &FilletLaw,
+) -> Result<Option<BlendRefusal>> {
+    if !edge::is_closed(b, e)? {
+        return Ok(None);
+    }
+    let FilletLawKind::BSpline { law_curve, .. } = &law.kind else {
+        return Ok(None);
+    };
+    let interval = b.edge(e)?.interval;
+    let map = law.edge_map;
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None); // an edge without a curve: the preparation refuses it
+    };
+    if !(interval.length() > 0.0 && map.length() > 0.0) {
+        return Ok(None); // the law's own evaluation refuses it
+    }
+    let scale = map.length() / interval.length();
+    // the law's slope along the edge's length at edge parameter `t`, law parameter `at`,
+    // from inside the edge
+    let slope = |t: f64, at: f64, from_left: bool| -> Result<f64> {
+        let law_d = law_curve.evaluate(at, 1, from_left, false)?;
+        let edge_d = curve.evaluate(k, t, 1, from_left, false)?;
+        let (Some(law_d), Some(edge_d)) = (law_d.get(1), edge_d.get(1)) else {
+            return Ok(f64::NAN);
+        };
+        Ok(law_d.x * scale / edge_d.length())
+    };
+    let start_slope = slope(interval.min(), map.min(), false)?;
+    let end_slope = slope(interval.max(), map.max(), true)?;
+    // (a NaN, from an edge with no speed at an end, is no corner shown: the trace's own
+    // refusals take that edge)
+    let turns =
+        (start_slope - end_slope).abs() > EFF_ZERO * (1.0 + start_slope.abs() + end_slope.abs());
+    Ok(turns.then_some(BlendRefusal::LawCornerWhereItCloses {
+        edge: e,
+        start_slope,
+        end_slope,
     }))
 }
 

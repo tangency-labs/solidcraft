@@ -108,7 +108,7 @@ pub fn fold_wall_bound(radius: f64) -> f64 {
     }
     // the step in micrometres: 10 from 0.1 mm up, else a tenth of the radius's leading digit
     let um = radius * 1000.0;
-    let step = if radius >= 0.1 { 10.0 } else { 10f64.powf(um.log10().floor() - 1.0) };
+    let step = if radius >= 0.1 { 10.0 } else { cad_geom::det::powf(10.0, cad_geom::det::log10(um).floor() - 1.0) };
     (um / step).ceil() * step / 1000.0
 }
 

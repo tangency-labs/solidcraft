@@ -17,6 +17,7 @@
 //! their sample points, so the comparison stays near linear in the number of faces. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
 
+use cad_geom::det::DetMath;
 use solidcraft_doc::{BodyName, Document, FeatureKind, ModelBody, ModelState, SavedModel};
 use solidcraft_geom::Vec3Geom as _;
 
@@ -126,7 +127,7 @@ impl<'a> Target<'a> {
         }
         // About one sample a cell over the samples' box.
         let extent = (0..3).map(|k| hi[k] - lo[k]).filter(|d| d.is_finite()).fold(0.0_f64, f64::max);
-        let cell = (extent / (points.len().max(1) as f64).cbrt()).max(1e-3);
+        let cell = (extent / (points.len().max(1) as f64).det_cbrt()).max(1e-3);
         let mut grid: std::collections::HashMap<[i64; 3], Vec<(usize, [f64; 3])>> = std::collections::HashMap::new();
         for (m, p) in points {
             grid.entry(key(p, cell)).or_default().push((m, p));
@@ -338,7 +339,7 @@ fn face_edges(body: &solidcraft_kernel::Body) -> Vec<Vec<usize>> {
 }
 
 fn dist(p: [f64; 3], q: [f64; 3]) -> f64 {
-    ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+    ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2) + (p[2] - q[2]).det_powi(2)).sqrt()
 }
 
 /// The largest of `body`'s vertex tolerances, and never under [`BASE_TOL`].
@@ -388,7 +389,7 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Opt
         from.iter().find_map(|(p, tp)| {
             let start = sorted.partition_point(|q| q.0[0] < p[0] - reach - tp - BASE_TOL);
             let found = sorted.iter().skip(start).take_while(|q| q.0[0] <= p[0] + reach + tp + BASE_TOL).any(|(q, tq)| {
-                let d = ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt();
+                let d = ((p[0] - q[0]).det_powi(2) + (p[1] - q[1]).det_powi(2) + (p[2] - q[2]).det_powi(2)).sqrt();
                 d <= BASE_TOL.max(*tp).max(*tq) + BASE_TOL
             });
             (!found).then_some(*p)
@@ -474,6 +475,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     if changes.is_empty() {
         return Vec::new();
     }
+    let clean = !s.document_differs();
     let before = Snapshot::of(s, LABEL);
     let mut warnings = Vec::new();
     let not_kept = |name: &str, why: &str, how: &str| {
@@ -561,6 +563,10 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     }
     s.set_doc(doc);
     s.refresh();
+    if s.read_only && clean {
+        s.saved = s.doc.clone();
+        s.forget_dirty_answer();
+    }
     s.undo.push(before);
     s.trim_undo_history();
     for k in kept {
@@ -902,6 +908,7 @@ impl Session {
         // ([`crate::Snapshot::evaluated`]) under this build's fingerprints: taking one would bring
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
+        let clean = !self.document_differs();
         if let Some((mut doc, mut model, said)) = kept {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
@@ -917,6 +924,10 @@ impl Session {
             model.evaluate_shared(&self.doc);
             self.model = model;
             self.refresh();
+            if self.read_only && clean {
+                self.saved = self.doc.clone();
+                self.forget_dirty_answer();
+            }
             if changed {
                 self.undo.push(before);
                 self.trim_undo_history();
@@ -929,6 +940,10 @@ impl Session {
         rebuilt.evaluate_shared(&self.doc);
         self.model = rebuilt;
         self.refresh();
+        if self.read_only && clean {
+            self.saved = self.doc.clone();
+            self.forget_dirty_answer();
+        }
         differs
             .into_iter()
             .map(|(body, feature, why)| {

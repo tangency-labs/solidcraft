@@ -3,6 +3,7 @@
 //! moves with its parts (see `weld_motion_tests.rs` for the check). Each weld's settings are
 //! saved and read back as a [`WeldRecord`] first, so what builds is what a file holds.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::TAU;
 
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
@@ -11,6 +12,7 @@ use solidcraft_kernel::{Body, BoolOp};
 use super::{WeldBuildRefusal, WeldNotice, build_weld};
 use crate::weld::{WeldPick, WeldRecord, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
+use crate::weld_spot::SpotNotice;
 
 /// A face pick: the face `index` of part `body`, picked at `p`.
 fn face(body: &str, index: usize, p: [f64; 3]) -> WeldPick {
@@ -182,6 +184,36 @@ fn a_flare_v_groove_weld_builds_from_its_record() {
     same_moved(&here, &build(true, None).0, "flare-V");
     let (_, notices) = build(false, Some(0.5));
     assert!(matches!(notices.as_slice(), [WeldNotice::Groove(n)] if n.text.contains("1.00 mm apart") && !n.warning), "{notices:?}");
+}
+
+/// T348: the fillet round an M10 stud standing on a plate, throat 3, builds from its record with
+/// the parts laid out at (650, -550) as it does at the origin: flat, the volume Pappus gives;
+/// convex (the Weld panel's default), the bead at the origin moved. Away from the origin it was
+/// refused: "the blend could not be certified within its tolerance in the work allowed".
+#[test]
+fn a_fillet_round_a_stud_away_from_the_origin_builds_from_its_record() {
+    let build = |[cx, cy]: [f64; 2], contour: &str| -> f64 {
+        let plate = block([cx - 50.0, cy - 50.0, 0.0], [cx + 50.0, cy + 50.0, 10.0]);
+        let stud = solidcraft_kernel::cylinder([cx, cy, 10.0].into(), [0.0, 0.0, 1.0].into(), 5.0, 40.0).unwrap();
+        let (side, top) = ([cx + 5.0, cy, 30.0], [cx - 20.0, cy - 30.0, 10.0]);
+        let on_side = stud.face_at_point(side.into()).unwrap().unwrap();
+        let line = vec![face("stud", on_side, side), face("plate", face_at(&plate, UP, top), top)];
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| s.face = contour.into());
+        let beads = built(&s, &[("stud", &stud), ("plate", &plate)]);
+        assert_eq!(beads.len(), 1, "one bead at ({cx}, {cy})");
+        beads.iter().map(|b| b.volume_at(1e-9).unwrap()).sum()
+    };
+    // flat: the legs' triangle swept round the stud's axis (Pappus), legs a √2; the section faces
+    // are fitted to the weld's fit tolerance (2e-5 of it here, measured), so held to 1e-4
+    let l = 3.0 * std::f64::consts::SQRT_2;
+    let want = l * l / 2.0 * TAU * (5.0 + l / 3.0);
+    for at in [[0.0, 0.0], [650.0, -550.0]] {
+        let got = build(at, "flat");
+        assert!((got - want).abs() <= 1e-4 * want, "flat at {at:?}: {got}, Pappus {want}");
+    }
+    // convex (the panel's default): the bead at the origin, moved
+    let (here, there) = (build([0.0, 0.0], "convex"), build([650.0, -550.0], "convex"));
+    assert!((there - here).abs() <= 1e-4 * here, "convex: at the origin {here}, at (650, -550) {there}");
 }
 
 #[test]
@@ -501,6 +533,106 @@ fn a_projection_weld_builds_from_its_record() {
     same_moved(&build(false), &build(true), "projection");
 }
 
+/// W24 wiring: a resistance spot, a projection weld and a resistance seam picked on the upper sheet's
+/// top, with the lower sheet named by its underside, on sheets 0.5 apart (the upper from 2 to 3)
+/// build from their records instead of being refused, and tell the gap: the lower sheet, the one
+/// after the picked sheet along the weld's line, lies 0.5 from it (#24180: beyond the zone
+/// tolerance the weld builds with a notice).
+#[test]
+fn resistance_welds_on_sheets_apart_build_and_tell_the_gap() {
+    let (lower, upper) = (sheet(0.0, 1.5), sheet(2.0, 1.0));
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let top = face_at(&upper, UP, [0.0, 0.0, 3.0]);
+    let area = vec![face("lower", face_at(&lower, UP, [0.0; 3]), [0.0; 3])];
+    for (weld_type, process, size, kind, points) in [
+        ("spot", None, ("d", 5.0), "point", vec![[2.0, 3.0, 3.0], [-8.0, -6.0, 3.0]]),
+        ("spot", Some("23"), ("d", 4.0), "point", vec![[-10.0, 0.0, 3.0], [10.0, 0.0, 3.0]]),
+        ("seam", None, ("w", 5.0), "line", vec![[-10.0, 0.0, 3.0], [0.0, 0.0, 3.0], [5.0, 5.0, 3.0]]),
+    ] {
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let s = saved(weld_type, &[size], vec![(kind, picks), ("area", area.clone())], |s| s.process = process.map(Into::into));
+        let got = build_weld(&s, &parts).unwrap_or_else(|e| panic!("{weld_type} {process:?}: {e}"));
+        assert!(!got.bodies.is_empty());
+        let gaps: Vec<f64> = got
+            .notices
+            .iter()
+            .filter_map(|n| match n {
+                WeldNotice::FitUp { part, notice: SpotNotice::Gap { gap, .. }, .. } if part == "lower" => Some(*gap),
+                // the seam's path turns a corner, told as before
+                WeldNotice::Seam(_) => None,
+                n => panic!("{weld_type} {process:?}: {n:?}"),
+            })
+            .collect();
+        // one per spot or projection, one for the seam
+        let want = if weld_type == "seam" { 1 } else { points.len() };
+        assert_eq!(gaps.len(), want, "{weld_type} {process:?}: {:?}", got.notices);
+        assert!(gaps.iter().all(|g| (g - 0.5).abs() < 1e-9), "{gaps:?}");
+    }
+}
+
+/// W24 wiring review: a spot and a projection weld from one click on the upper sheet's top, no sheet
+/// below named, over a bracket 3.5 below the flush pair (found by the spot's line too): the bracket
+/// lies apart from the stack, so it is not one of it. Each builds on the two sheets as without
+/// the bracket, a ball look included (a ball takes two sheets), and tells nothing.
+#[test]
+fn a_part_found_apart_under_a_one_click_spot_is_not_of_its_stack() {
+    let [lower, upper] = sheets(false);
+    let bracket = block([-20.0, -20.0, -6.0], [20.0, 20.0, -5.0]);
+    let top = face_at(&upper, UP, [0.0, 0.0, 2.5]);
+    for (process, look, size) in [(None, "marks_ball", 5.0), (None, "marks", 5.0), (Some("23"), "marks", 4.0)] {
+        let points = [[2.0, 3.0, 2.5], [-8.0, -6.0, 2.5]];
+        let picks = points.iter().map(|&p| face("upper", top, p)).collect();
+        let s = saved("spot", &[("d", size)], vec![("point", picks)], |s| {
+            s.process = process.map(Into::into);
+            s.spot_look = look.into();
+        });
+        let with =
+            build_weld(&s, &[("lower", &lower), ("upper", &upper), ("bracket", &bracket)]).unwrap_or_else(|e| panic!("{process:?} {look}: {e}"));
+        assert!(with.notices.is_empty(), "{process:?} {look}: {:?}", with.notices);
+        let without = built(&s, &[("lower", &lower), ("upper", &upper)]);
+        assert_eq!(with.bodies.len(), without.len(), "{process:?} {look}");
+        for (a, b) in with.bodies.iter().zip(&without) {
+            let (va, vb) = (a.volume_at(1e-9).unwrap(), b.volume_at(1e-9).unwrap());
+            assert!((va - vb).abs() <= 1e-6 * vb, "{process:?} {look}: {va} against {vb}");
+        }
+    }
+}
+
+/// W24 wiring review: a spot under an upper sheet tilted 5° about y through the spot (touching
+/// it there), picked on the lower sheet's underside, is built exactly on the faces (the curved
+/// site's bodies, the pin cut by the tilted face) and tells both of the upper sheet's faces
+/// tilted by 5°.
+#[test]
+fn a_spot_under_a_tilted_sheet_touching_it_is_exact_and_tells_the_tilt() {
+    let lower = sheet(0.0, 1.5);
+    let tilted = solidcraft_kernel::transform_matrix(
+        &sheet(1.5, 1.0),
+        solidcraft_kernel::affine::rotation([0.0, 0.0, 1.5], [0.0, 1.0, 0.0], 5f64.to_radians()).unwrap(),
+    )
+    .unwrap();
+    let under = face_at(&lower, [0.0, 0.0, -1.0], [0.0; 3]);
+    let s =
+        saved("spot", &[("d", 5.0)], vec![("point", vec![face("lower", under, [0.0; 3])]), ("area", vec![face("upper", 0, [0.0, 0.0, 1.5])])], |s| {
+            s.spot_look = "marks_pin".into()
+        });
+    let got = build_weld(&s, &[("lower", &lower), ("upper", &tilted)]).unwrap();
+    assert_eq!(got.notices.len(), 2, "{:?}", got.notices);
+    for n in &got.notices {
+        let WeldNotice::FitUp { part, notice: SpotNotice::Tilted { angle, .. }, .. } = n else {
+            panic!("{n:?}");
+        };
+        assert!(part == "upper" && (angle - 5f64.to_radians()).abs() < 1e-9, "{n:?}");
+    }
+    let site = crate::weld_spot::spot_site_curved(&[&lower, &tilted], 0, under, [0.0; 3], 5.0).unwrap();
+    let style = crate::weld_spot::SpotLook::MarksThinPin.style().within(5.0, site.room);
+    let want = crate::weld_spot::spot_weld_on(&[&lower, &tilted], &site, 5.0, style).unwrap();
+    assert_eq!(got.bodies.len(), want.len());
+    for (a, b) in got.bodies.iter().zip(&want) {
+        let (va, vb) = (a.volume_at(1e-9).unwrap(), b.body.volume_at(1e-9).unwrap());
+        assert!((va - vb).abs() <= 1e-6 * vb, "{va} against {vb}");
+    }
+}
+
 #[test]
 fn a_fusion_spot_builds_from_its_record() {
     let build = |there| on_sheets("spot", Some("521"), &[("d", 3.0)], "point", &[[2.0, 3.0, 2.5]], there);
@@ -554,7 +686,7 @@ fn a_resistance_seam_on_curved_sheets_builds_from_its_record() {
         profiles::revolve_curves(&p, [0.0; 3], UP, 1.0, true, None).unwrap()
     };
     let (lower, upper) = (shell(50.0, 51.5), shell(51.5, 52.5));
-    let on = |r: f64, z: f64| [r * 0.5f64.cos(), r * 0.5f64.sin(), z];
+    let on = |r: f64, z: f64| [r * 0.5f64.det_cos(), r * 0.5f64.det_sin(), z];
     let hit = |b: &Body, p: [f64; 3]| {
         let out = on(1.0, 0.0);
         b.face_hits_by_ray([p[0] + 5.0 * out[0], p[1] + 5.0 * out[1], p[2]], out.map(|v| -v)).unwrap()[0].face
@@ -646,8 +778,8 @@ fn an_edge_weld_takes_its_face_size_ends_and_sides_from_its_record() {
     // a circular segment 6 wide and h high, 30 long
     let segment = |h: f64| {
         let r = (9.0 + h * h) / (2.0 * h);
-        let th = 2.0 * (3.0 / r).asin();
-        r * r / 2.0 * (th - th.sin()) * 30.0
+        let th = 2.0 * (3.0 / r).det_asin();
+        r * r / 2.0 * (th - th.det_sin()) * 30.0
     };
     let convex = built(&saved("edge", &[("w", 6.0), ("h", 1.0)], vec![("area", area())], |s| s.face = "convex".into()), &parts);
     assert_eq!(convex.len(), 1);

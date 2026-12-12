@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
 use solidcraft_doc::drawing::fold::Axonometry;
-use solidcraft_doc::drawing::view::{Beside, Diagonal, QuarterTurn, ViewPlace};
+use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, QuarterTurn, ViewPlace};
 use solidcraft_doc::drawing_view::{HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, Shows, TangentEdges, ViewDirection, ViewSettings};
 use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale};
@@ -668,6 +668,19 @@ pub struct ViewSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "AxonometryParam")]
     pub axonometry: Option<AxonometryParam>,
+    /// A detail view's region on its parent's plane, in model millimetres (give this or `boundary_mm`).
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "DetailBoundaryParam")]
+    pub boundary: Option<DetailBoundaryParam>,
+    /// A detail view's region as drawn round its parent on the sheet, in paper millimetres (give this
+    /// or `boundary`).
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "DetailBoundaryParam")]
+    pub boundary_mm: Option<DetailBoundaryParam>,
+    /// Whether a detail view draws its region's outline round itself, thin.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub border: Option<bool>,
 }
 
 /// The parts of a view's label `drawing.view.edit` changes, each only when given (#13044).
@@ -897,6 +910,12 @@ pub struct InspectResult {
     /// A pictorial view's axonometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub axonometry: Option<AxonometryParam>,
+    /// A detail view's region on its parent's plane, in model millimetres.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<DetailBoundaryResult>,
+    /// Whether a detail view draws its region's outline round itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub border: Option<bool>,
     /// Which way it looks, as resolved through its parents.
     pub direction: ViewResult,
     pub place: PlaceParam,
@@ -1095,8 +1114,9 @@ pub struct BaseParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (the sheet's
-    /// centre when not given).
+    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (when not given,
+    /// the sheet's centre; with its scale fitted, the middle of the room above, below or beside the
+    /// title block when that holds it at a larger preset).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub position_mm: Option<Point2>,
@@ -1231,8 +1251,9 @@ pub struct FlatParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ScaleParam")]
     pub scale: Option<ScaleParam>,
-    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (the sheet's
-    /// centre when not given).
+    /// Where its centre goes, in paper millimetres from the sheet's lower-left corner (when not given,
+    /// the sheet's centre; with its scale fitted, the middle of the room above, below or beside the
+    /// title block when that holds it at a larger preset).
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub position_mm: Option<Point2>,
@@ -1377,6 +1398,23 @@ pub struct DetailParams {
 pub enum DetailBoundaryParam {
     Circle { centre: Point2, radius: f64 },
     Rectangle { min: Point2, max: Point2 },
+}
+
+/// A detail's region as `drawing.view.inspect` reports it, in the form `boundary` takes.
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailBoundaryResult {
+    Circle { centre: [f64; 2], radius: f64 },
+    Rectangle { min: [f64; 2], max: [f64; 2] },
+}
+
+impl From<DetailBoundary> for DetailBoundaryResult {
+    fn from(b: DetailBoundary) -> Self {
+        match b {
+            DetailBoundary::Circle { centre, radius } => DetailBoundaryResult::Circle { centre, radius },
+            DetailBoundary::Rectangle { min, max } => DetailBoundaryResult::Rectangle { min, max },
+        }
+    }
 }
 
 /// What `drawing.view.section` takes: its parent, the cutting line drawn across the parent, and
@@ -1765,9 +1803,26 @@ pub(super) fn paper_scene_schema<S: JsonSchema>(generator: &mut SchemaGenerator,
         "required": ["min", "max"],
         "additionalProperties": false
     });
+    // A picture's own clip, as `solidcraft_geom::paper::Clip` is written: a rectangle or a circle.
+    let circle = json!({
+        "type": "object",
+        "properties": {"center": point, "radius": {"type": "number", "exclusiveMinimum": 0}},
+        "required": ["center", "radius"],
+        "additionalProperties": false
+    });
+    let clip = json!({"anyOf": [
+        {"type": "object", "properties": {"rect": rect}, "required": ["rect"], "additionalProperties": false},
+        {"type": "object", "properties": {"circle": circle}, "required": ["circle"], "additionalProperties": false}
+    ]});
     let picture = json!({
         "type": "object",
-        "properties": {"kind": {"const": "picture"}, "source": {"type": "integer", "minimum": 0}, "rect": rect, "opacity": {"type": "number"}},
+        "properties": {
+            "kind": {"const": "picture"},
+            "source": {"type": "integer", "minimum": 0},
+            "rect": rect,
+            "opacity": {"type": "number"},
+            "clip": clip
+        },
         "required": ["kind", "source", "rect", "opacity"],
         "additionalProperties": false
     });

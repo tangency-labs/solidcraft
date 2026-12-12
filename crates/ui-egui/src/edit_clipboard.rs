@@ -529,7 +529,8 @@ fn sketch_point(app: &SolveApp, at: Option<Pos2>) -> Option<[f64; 2]> {
         return None;
     }
     let proj = crate::viewport::projection(app, rect);
-    let (p, _) = crate::viewport::sketch_point_at(app, &proj, at)?;
+    // Paste goes where the cursor is, not to a point-cloud sample's projection (#14352).
+    let (p, _) = crate::sketch_tools::without_cloud_snap(|| crate::viewport::sketch_point_at(app, &proj, at))?;
     Some([p.x, p.y])
 }
 

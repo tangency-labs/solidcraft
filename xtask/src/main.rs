@@ -2,6 +2,9 @@
 //!
 //! Rust workspace tooling. External tools (`cargo`, and Python 3.11+ for the
 //! original icon collection) are invoked through `std::process::Command`.
+// Build tooling: its maths never reaches a design, so the platform's libm is fine here (the
+// workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 mod app_geometry;
 mod app_icons;
@@ -148,9 +151,10 @@ commands:
                   one table: per area and kernel, pass / refused / failed / fell back and the median
                   seconds of the passes, then the cases whose status differs from the reference's;
                   into target/kernel-compare/table.md and table.json
-  perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+  perf [--base REF | --base-commit REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
                   the speed and quality gate before pushing, as the nightly runs it: the rig areas this change
-                  reaches (CI's plan, from the files changed since REF, default upstream/main), and the
+                  reaches (CI's plan, from the files changed since REF's merge-base with HEAD, default
+                  upstream/main; --base-commit REF: since REF itself, as a nightly finding names it), and the
                   ladder, on this tree's CLI and the base's (profiling builds, the base's in
                   target/perf-base, kept for an incremental build next time); fails on a case
                   dramatically slower or worse. Run it before you push a kernel speed change: CI
@@ -282,8 +286,9 @@ commands:
                   mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
-                  paths, i18n --check, kernel-cases --coverage, plugin-examples and the
-                  design-format pending check (xtask/src/ci.rs, PATH_GATES). Prints what it runs
+                  paths, i18n --check, kernel-cases --coverage, plugin-examples, the
+                  design-format pending check and the kernel result pending check
+                  (xtask/src/ci.rs, PATH_GATES). Prints what it runs
                   and skips and why; --all runs everything (stops at the first failing step)
 ";
 

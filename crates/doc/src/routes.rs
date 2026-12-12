@@ -103,6 +103,51 @@ pub struct CableRoute {
     /// no shape is solved for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lengths: Option<Vec<f64>>,
+    /// The installation the user accepted (`route.accept`): the cable's solved shape where the
+    /// parts were placed when it was accepted (`format/v86/route-accepted-shape.rs`), kept
+    /// so a later solve follows the cable the user installed instead of starting cold — a fold
+    /// with two mirror shapes comes up on whichever side the solver lands. `None`: none was
+    /// accepted, or the route was edited past it (its anchors or lengths changed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<AcceptedInstallation>,
+}
+
+/// The installation a route's user accepted, as it stood where it was accepted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedInstallation {
+    /// Each span's centreline, in world mm at the accepted pose: its length and its points,
+    /// one a segment end.
+    pub spans: Vec<AcceptedSpan>,
+    /// Each anchor's world point at the accepted pose, in route order: the record of where the
+    /// parts were placed when the user accepted the installation.
+    pub anchors: Vec<Vec3>,
+    /// Each anchor's world direction there, where it had one: the record of how the cable left
+    /// and arrived.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directions: Vec<Option<Vec3>>,
+}
+
+/// One span of an accepted installation's centreline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AcceptedSpan {
+    /// The span's length, in mm.
+    pub length_mm: f64,
+    /// The span's points, one a segment end, in world mm at the accepted pose.
+    pub points: Vec<Vec3>,
+}
+
+impl AcceptedInstallation {
+    /// The saved installation as the shape solver's seed: its centrelines stood up as a shape.
+    /// `None` where a saved span's points do not make a centreline (two points a segment apart
+    /// coincide): the caller solves cold and says so.
+    pub fn seed(&self) -> Option<solidcraft_feature_route::shape::Shape> {
+        let spans = self
+            .spans
+            .iter()
+            .map(|span| solidcraft_feature_route::shape::SpanShape::from_points(span.length_mm, span.points.clone()))
+            .collect::<Option<Vec<_>>>()?;
+        Some(solidcraft_feature_route::shape::Shape { spans, energy: 0.0, iterations: 0, taut: false })
+    }
 }
 
 impl Document {

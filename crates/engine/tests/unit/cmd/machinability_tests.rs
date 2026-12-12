@@ -40,7 +40,7 @@ fn round_corners(s: &mut Session, (x, y): (f64, f64), (dx, dy): (f64, f64), z: f
 
 #[test]
 fn a_pocket_with_square_corners_has_four_sharp_internal_corners() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 40.0, 30.0, 10.0);
     pocket(&mut s, (10.0, 8.0), (20.0, 14.0), 4.0);
     let r = run(&mut s, "inspect.machinability", json!({}));
@@ -66,7 +66,7 @@ fn a_pocket_with_square_corners_has_four_sharp_internal_corners() {
 
 #[test]
 fn more_setups_add_no_corner_to_a_pocket() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 40.0, 30.0, 10.0);
     pocket(&mut s, (10.0, 8.0), (20.0, 14.0), 4.0);
     // The floor's edges run along X and Y, setups of a 3+2 machine, but +Z reaches both faces of
@@ -82,7 +82,7 @@ fn more_setups_add_no_corner_to_a_pocket() {
 
 #[test]
 fn a_face_a_ray_cannot_test_stops_extra_setups_clearing_corners() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 80.0, 30.0, 10.0);
     pocket(&mut s, (10.0, 8.0), (20.0, 14.0), 4.0);
     // A boss with its top rim rounded: a torus face, which a shadow ray cannot be tested against.
@@ -98,7 +98,7 @@ fn a_face_a_ray_cannot_test_stops_extra_setups_clearing_corners() {
 
 #[test]
 fn a_surface_body_is_left_out_unless_named() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-10, -5, -10], "body_name": "Box"}));
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "D"}));
     run(&mut s, "sketch.line", json!({"points": [[-5, -5], [10, 10]], "ids": ["d"]}));
@@ -110,7 +110,7 @@ fn a_surface_body_is_left_out_unless_named() {
 
 #[test]
 fn a_pocket_with_r5_corners_is_machinable() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 40.0, 30.0, 20.0);
     pocket(&mut s, (10.0, 8.0), (20.0, 14.0), 5.0);
     round_corners(&mut s, (10.0, 8.0), (20.0, 14.0), 12.0, 5.0);
@@ -132,7 +132,7 @@ fn a_pocket_with_r5_corners_is_machinable() {
 
 #[test]
 fn a_deep_pocket_with_r1_corners_is_small_and_slender() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 40.0, 30.0, 30.0);
     pocket(&mut s, (10.0, 8.0), (20.0, 14.0), 10.0);
     round_corners(&mut s, (10.0, 8.0), (20.0, 14.0), 20.0, 1.0);
@@ -157,7 +157,7 @@ fn grooved(s: &mut Session) {
 
 #[test]
 fn a_side_groove_is_an_undercut_until_a_lateral_setup_reaches_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     grooved(&mut s);
     let from_above = run(&mut s, "inspect.machinability", json!({}));
     // The roof faces down, and the groove's floor and back wall lie in its shade: three faces.
@@ -197,7 +197,7 @@ fn two_pockets(s: &mut Session) {
 
 #[test]
 fn the_radius_that_forces_the_smallest_cutter_is_an_orphan() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     two_pockets(&mut s);
     let r = run(&mut s, "inspect.machinability", json!({"tool_diameters_mm": [10, 4, 6]}));
     let radii = r["internal_radii"].as_array().cloned().unwrap_or_default();
@@ -219,7 +219,7 @@ fn the_radius_that_forces_the_smallest_cutter_is_an_orphan() {
 
 #[test]
 fn a_cutter_set_without_a_small_one_leaves_the_small_radius_unmatched() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     two_pockets(&mut s);
     let r = run(&mut s, "inspect.machinability", json!({"tool_diameters_mm": [6, 10]}));
     // 2 x 2.2 = 4.4 mm: no cutter of the shop fits.
@@ -237,7 +237,7 @@ fn a_cutter_set_without_a_small_one_leaves_the_small_radius_unmatched() {
 
 #[test]
 fn a_plate_thinner_than_the_limit_has_a_thin_wall() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 30.0, 20.0, 1.0);
     let r = run(&mut s, "inspect.machinability", json!({}));
     assert_eq!(found(&r, "thin_wall"), 1, "{r}");
@@ -251,7 +251,7 @@ fn a_plate_thinner_than_the_limit_has_a_thin_wall() {
 
 #[test]
 fn bodies_are_named_or_taken_visible_and_a_bad_call_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 40.0, 30.0, 10.0);
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "operation": "new", "body_name": "Block"}));
     let all = run(&mut s, "inspect.machinability", json!({}));
@@ -280,13 +280,13 @@ fn bodies_are_named_or_taken_visible_and_a_bad_call_is_refused() {
 
 #[test]
 fn no_body_to_check_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     assert!(s.execute("inspect.machinability", &json!({})).is_err());
 }
 
 #[test]
 fn a_groove_narrower_than_every_shop_cutter_is_a_narrow_gap() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // Exact #25862 fixture: a 4 mm groove across a 200 x 100 x 12 plate.
     plate(&mut s, 200.0, 100.0, 12.0);
     run(&mut s, "solid.box", json!({"length": 202, "width": 4, "height": 7, "corner": [-1, 48, 6], "operation": "cut"}));
@@ -325,7 +325,7 @@ fn a_groove_narrower_than_every_shop_cutter_is_a_narrow_gap() {
 
 #[test]
 fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     // Base plate with two parallel grooves (4 mm and 8 mm) separated by a 6 mm solid rib,
     // plus two bosses standing 3 mm apart on top.
     plate(&mut s, 100.0, 60.0, 12.0);
@@ -348,7 +348,7 @@ fn narrow_gaps_cover_boss_channels_and_ignore_rib_separated_grooves() {
 
     // An untested blend surface whose enclosing box cannot rule out a candidate gap segment is
     // never treated as clear air: no unproven gap is reported and narrow_gaps_checked is false.
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s, 120.0, 60.0, 12.0);
     run(&mut s, "solid.box", json!({"length": 122, "width": 4, "height": 7, "corner": [-1, 10, 6], "operation": "cut"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 8, "base": [90, 45, 12], "operation": "join"}));

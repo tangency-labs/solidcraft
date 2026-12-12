@@ -30,10 +30,11 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
-use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Curve2, Edge, Face, Frame, Loop, Shell, Surface};
 use solidcraft_math::prelude::*;
 
 pub use crate::hole_stacks_data::{Layer, Lone, Slot, Stack, Stacks};
@@ -596,7 +597,7 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
     }
     let angle = |p: Vec3| {
         let d = p - point;
-        d.dot(y).atan2(d.dot(x))
+        d.dot(y).det_atan2(d.dot(x))
     };
     // Every side's angle, a side split into collinear pieces counted once: a partial wall has
     // exactly two sides, and any other count is not one this reads.
@@ -782,7 +783,7 @@ fn through_cones(walls: &mut [Wall], cones: &[Cone]) {
             let (lo, hi) = (m0.min(m1), m0.max(m1));
             let radius_at = |t: f64| {
                 let s = (w.point + w.axis * t - c.point).dot(c.axis);
-                c.radius_at_origin + s * c.half_angle.tan()
+                c.radius_at_origin + s * c.half_angle.det_tan()
             };
             let rim = NEAR.max(w.radius * 2e-3);
             // A countersink or chamfer opens out: the cone's far end is no narrower than its
@@ -889,29 +890,11 @@ pub fn stacks(bodies: &[&[Bore]], o: &Options) -> Result<Stacks> {
             return Err(too_many());
         }
         let reachable = slot_feet.as_ref().and_then(|g| g.near_line(p, axis)).unwrap_or_else(|| slots.clone());
-        for s in reachable {
-            if let Some(sl) = bore(s)
-                && line_takes_slot(sl, axis, p, o.axis_tolerance)
-            {
-                // The slot joins the line only where a round bore could actually run
-                // with it: a bore far along the axis never reaches the slot's stretch,
-                // and a slot held by such a bore would lose the slots it should stack
-                // with.
-                let st = extent(sl, p, axis);
-                let reach = members.iter().any(|&m| {
-                    bore(m).is_some_and(|b| {
-                        let (m0, m1) = extent(b, p, axis);
-                        m0 <= st.1 + o.touching && st.0 <= m1 + o.touching
-                    })
-                });
-                if reach {
-                    members.push(s);
-                    if let Some(x) = threaded.get_mut(s) {
-                        *x = true;
-                    }
-                }
-            }
-        }
+        let taken: Vec<(usize, (f64, f64))> = reachable
+            .into_iter()
+            .filter_map(|s| bore(s).filter(|sl| line_takes_slot(sl, axis, p, o.axis_tolerance)).map(|sl| (s, extent(sl, p, axis))))
+            .collect();
+        join_reached_slots(&mut members, &mut threaded, &taken, |m| bore(m).map(|b| extent(b, p, axis)), o.touching);
         lines.push(Line { point: p, axis, members });
     }
     // Slots that no round hole runs through, on one centre line: the axis through the middle
@@ -1246,6 +1229,63 @@ fn canonical(a: Vec3) -> Vec3 {
         a.z
     };
     if big > 0.0 { -a } else { a }
+}
+
+/// Adds to a line's `members` the slots of `taken` (the slots its axis runs through, each with
+/// its stretch along the line) that a round bore could actually run with, and marks them
+/// `threaded`: a slot whose stretch sits within `touching` of a member's (`stretch_of`), or of a
+/// slot that joins. A bore far along the axis never reaches a slot's stretch, and a slot held by
+/// such a bore would lose the slots it should stack with. A slot under a slot under a round hole
+/// joins through the slot between, whichever of the two the call lists first: the members'
+/// stretches and the slots' are cut into runs that sit within `touching`, the way a line's
+/// pieces are cut into stacks, and a slot joins when its run holds a member. That is one sort,
+/// so a long chain of slots costs no more a slot than a short one. The slots join in the order
+/// they were given.
+fn join_reached_slots(
+    members: &mut Vec<usize>,
+    threaded: &mut [bool],
+    taken: &[(usize, (f64, f64))],
+    stretch_of: impl Fn(usize) -> Option<(f64, f64)>,
+    touching: f64,
+) {
+    // Each stretch with the slot it is (its place in `taken`), or none for a member's. A
+    // stretch that is not a number is within `touching` of nothing.
+    let mut pieces: Vec<(f64, f64, Option<usize>)> = members.iter().filter_map(|&m| stretch_of(m)).map(|(t0, t1)| (t0, t1, None)).collect();
+    pieces.extend(taken.iter().enumerate().map(|(k, &(_, (t0, t1)))| (t0, t1, Some(k))));
+    pieces.retain(|p| !p.0.is_nan() && !p.1.is_nan());
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut joined = vec![false; taken.len()];
+    // A run's slots join when a member's stretch was in it.
+    let mut close = |run: &mut Vec<usize>, held: bool| {
+        for k in run.drain(..) {
+            if let Some(j) = joined.get_mut(k) {
+                *j = held;
+            }
+        }
+    };
+    let mut run: Vec<usize> = Vec::new();
+    let mut held = false;
+    let mut reach = f64::NEG_INFINITY;
+    for (t0, t1, slot) in pieces {
+        if t0 <= reach + touching {
+            reach = reach.max(t1);
+        } else {
+            close(&mut run, held);
+            held = false;
+            reach = t1;
+        }
+        match slot {
+            Some(k) => run.push(k),
+            None => held = true,
+        }
+    }
+    close(&mut run, held);
+    for (&(s, _), _) in taken.iter().zip(&joined).filter(|&(_, &j)| j) {
+        members.push(s);
+        if let Some(x) = threaded.get_mut(s) {
+            *x = true;
+        }
+    }
 }
 
 /// The refusal for too many comparisons.

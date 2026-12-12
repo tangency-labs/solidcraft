@@ -273,7 +273,7 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
         )
         .unwrap();
     document.features.iter_mut().find(|f| f.id == feature).unwrap().component = component;
-    let mut session = Session::new(document);
+    let mut session = solidcraft_engine_app::session_new(document);
     let source = session.model.state().bodies[0].name.clone();
     assert!((session.doc.model_body_opacity(&session.model.state().bodies[0]) - 0.4).abs() < 1e-6);
     session.execute("occurrence.copy", &json!({"component":component,"translate":[30,0,0]})).unwrap();
@@ -817,7 +817,7 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.language = "en".into();
     h.frames(3);
-    let command = solidcraft_engine::find_command("inspect.colored_components").unwrap();
+    let command = solidcraft_engine_app::find_command("inspect.colored_components").unwrap();
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
     h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();
@@ -1037,7 +1037,8 @@ fn vertex_markers_follow_the_edges_display_mode() {
 /// #18508: a ball cut through by a slot with walls at x = ±7 and its roof at z = 4.5 is marked at
 /// the roof's four corners alone, two on each wall: not where the ball's seam ends on the +7
 /// wall's rim, which is one edge to the user though the record holds it in two pieces, nor where
-/// the roof's rims run on through a vertex of their own.
+/// the roof's rims run on through a vertex of their own. The ball's pole, where its seam ends,
+/// is a vertex too.
 #[test]
 fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let mut app = SolveApp::new(Session::default(), Services::default());
@@ -1051,7 +1052,8 @@ fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
     let (records, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
     let xs: Vec<f32> =
         records.iter().filter(|r| r[..12] == r[12..24] && r[31] & 0x80 != 0).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
-    assert_eq!(xs.len(), 4, "{xs:?}");
+    assert_eq!(xs.len(), 5, "{xs:?}");
+    assert_eq!(xs.iter().filter(|m| m.abs() < 1e-4).count(), 1, "the pole: {xs:?}");
     for x in [7.0f32, -7.0] {
         assert_eq!(xs.iter().filter(|m| (**m - x).abs() < 1e-4).count(), 2, "x = {x}: {xs:?}");
     }
@@ -1108,6 +1110,22 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
     crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
+}
+
+/// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader
+/// picks a world axis for the grooves per pixel, and they jump along curves of the sphere.
+#[test]
+fn a_satin_sphere_is_brushed_about_an_axis() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.sphere", json!({"center": [0, 0, 0], "diameter": 40, "body_name": "Ball"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ball"], "appearance": "Steel - Satin PBR"})).unwrap();
+    let scene = build_scene(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Ball").unwrap().face(0);
+    let m = scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
+    assert!(m.pbr, "the sphere has the satin finish: {m:?}");
+    let [centre, _] = m.turn.expect("a brushed sphere has a turn axis");
+    assert!(centre.iter().all(|c| c.abs() < 1e-3), "about the sphere's centre: {centre:?}");
+    assert!(m.sphere, "the shader runs its grooves as latitudes, not a cylinder's or a flat face's rule");
 }
 
 /// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),
@@ -1724,6 +1742,37 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     }
 }
 
+/// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
+/// size mid-orbit would otherwise change the scene key, and the whole model scene would be built
+/// again on every frame of the orbit.
+#[test]
+fn a_moving_camera_keeps_the_thin_edge_mask_until_it_rests() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    app.cam.distance = 75.0;
+    let world = crate::open_meshing::shown_world(&app);
+    let (far, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "far off, the stroke is too thin for edges");
+    // The camera comes close while it moves (as the refinement notes each frame's camera).
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    let (moving, masked) = super::thin_edges(&app, &world);
+    assert_eq!(moving, far, "the mask, and with it the scene key, stays while the camera moves");
+    assert!(masked.contains("Ink"));
+    // It has stood still long enough: the mask follows the view.
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    let (rested, masked) = super::thin_edges(&app, &world);
+    assert_ne!(rested, far, "the rested view has its own mask");
+    assert!(!masked.contains("Ink"), "up close the stroke has its edges");
+}
+
 /// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
 /// The same stroke still draws lines up close and in explicit wireframe.
 #[test]
@@ -1793,4 +1842,46 @@ fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
     let renamed = crate::open_meshing::shown_world(&app);
     assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
     assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+}
+
+/// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
+/// state colour (#28149); over an uncoloured or a hidden part nothing changes.
+#[test]
+fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colour() {
+    let original_dark = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let tokens = solidcraft_theme::Tokens::get();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let halo = super::c4(tokens.sketch_halo);
+        let ink = super::c4(tokens.sketch_fixed);
+        // (halo lines, lines in the finished-sketch colour) of a sketch on the top face.
+        let drawn = |colour: Option<[u8; 3]>, hidden: bool| {
+            let mut app = SolveApp::new(Session::default(), Services::default());
+            app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            if let Some(c) = colour {
+                app.run("appearance.assign", json!({"bodies":["Body1"],"color":c})).unwrap();
+            }
+            if hidden {
+                app.run("browser.visibility", json!({"items":["Body1"],"visible":false})).unwrap();
+                assert!(!super::body_shown(&app, "Body1"));
+            }
+            app.run("sketch.create", json!({"plane":{"face":[20,15,20]}})).unwrap();
+            app.run("sketch.line", json!({"points":[[-4,0],[4,0]]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
+            let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+            (count(halo), count(ink))
+        };
+        let on_ink = [ink[0], ink[1], ink[2]];
+        let (halos, cores) = drawn(Some(on_ink), false);
+        assert!(halos > 0 && cores > 0, "dark {dark}: a curve over its own colour gets a halo and keeps its colour ({halos}, {cores})");
+        let far = if dark { [10, 10, 10] } else { [250, 250, 250] };
+        assert_eq!(drawn(Some(far), false).0, 0, "dark {dark}: a curve that reads gets none");
+        assert_eq!(drawn(None, false).0, 0, "dark {dark}: an uncoloured host changes nothing");
+        assert_eq!(drawn(Some(on_ink), true).0, 0, "dark {dark}: a hidden host changes nothing");
+    }
+    solidcraft_theme::set_dark(original_dark);
 }

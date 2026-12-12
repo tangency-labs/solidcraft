@@ -1008,6 +1008,77 @@ fn path_flange_replies_match_the_output_schema() {
     assert!(conforms(schema, schema, &r), "{r}");
 }
 
+/// The keys of `v`, at any depth, that the schema node `node` of `root` does not describe (by
+/// their path), following `$ref`, `anyOf`, `properties` and `items`.
+fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<String>) {
+    if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
+        return undescribed(root, &root["$defs"][name], v, path, out);
+    }
+    if let Some(branches) = node.get("anyOf").and_then(Value::as_array) {
+        // The branch that describes the most of `v`.
+        let mut best: Option<Vec<String>> = None;
+        for b in branches {
+            let mut missing = Vec::new();
+            undescribed(root, b, v, path, &mut missing);
+            if best.as_ref().is_none_or(|m| missing.len() < m.len()) {
+                best = Some(missing);
+            }
+        }
+        out.extend(best.unwrap_or_default());
+        return;
+    }
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o {
+                match node.get("properties").and_then(|p| p.get(k)) {
+                    Some(p) => undescribed(root, p, x, &format!("{path}.{k}"), out),
+                    None => out.push(format!("{path}.{k}")),
+                }
+            }
+        }
+        Value::Array(a) => {
+            if let Some(items) = node.get("items") {
+                a.iter().for_each(|x| undescribed(root, items, x, &format!("{path}[]"), out));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every key of a flat pattern's reply is in its output schema: the rolls of a rolled sheet
+/// and the panel of a bore into a rim included.
+#[test]
+fn a_flat_pattern_reply_has_no_key_its_schema_leaves_out() {
+    let schema = output_schema_for::<FlatPatternResult>();
+    let schema = schema.as_value();
+    // A 90° roll between two flat panels: a contour flange along a line, an arc and a line.
+    let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut rolled = Session::default();
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "R", "thickness": 2, "k_factor": 0.5, "bend_radius": 2, "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Arc"})),
+        ("sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]})),
+        ("sketch.arc.three_point", json!({"start": [30, 0], "end": [40, -10], "through": [30.0 + h, -10.0 + h], "id": "a1"})),
+        ("sketch.line", json!({"points": [[40, -10], [40, -30]], "ids": ["l2"]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Arc", "curves": ["l1", "a1", "l2"], "distance": 50, "rule": "R"})),
+    ] {
+        quiet(&mut rolled, id, p);
+    }
+    for (what, mut s) in [("rolled", rolled), ("worked", worked_sheet())] {
+        let f = quiet(&mut s, "sheet.flat_pattern", json!({}));
+        if what == "rolled" {
+            assert_eq!(f["roll_table"].as_array().map(Vec::len), Some(1), "{f}");
+        } else {
+            assert_eq!(f["bores"].as_array().map(Vec::len), Some(1), "{f}");
+        }
+        let mut missing = Vec::new();
+        undescribed(schema, schema, &f, "$", &mut missing);
+        assert_eq!(missing, Vec::<String>::new(), "{what}: {f}");
+        assert!(conforms(schema, schema, &f), "{what}: {f} doesn't match {schema}");
+    }
+}
+
 /// The 100 × 60 sheet with a flange up its edge at y = 0, a 6 mm hole at (30, 30), a 1 mm deep
 /// pocket from below, a perforation field and a 1.5 mm bore into its rim at x = 100; in Warn.
 fn worked_sheet() -> Session {

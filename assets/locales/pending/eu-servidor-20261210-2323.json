@@ -1,0 +1,24 @@
+{
+  "eu": {
+    "cmd.form.prototype.make_symmetric": "Bihurtu forma simetriko",
+    "forms.symmetry.current": "Unekoa",
+    "forms.symmetry.detach_match": "Askatu parekatzea tresna hau erabili aurretik.",
+    "forms.symmetry.face_picked": "{body} gorputzaren {face} aurpegia",
+    "forms.symmetry.face_required": "Hautatu aurpegi lau bat bistan.",
+    "forms.symmetry.help": "Puntuak kaiolaren antolaeraren arabera parekatzen dira. Mantendutako aldea beste aldera islatzen da, beren buruarekin parekatutako puntuak planora eramaten dira, eta simetria aktibo geratzen da ondorengo edizioetarako. Alde positiboa planoaren normalak seinalatzen duena da: +X, +Y edo +Z formaren plano propioetan.",
+    "forms.symmetry.keep": "Mantendu",
+    "forms.symmetry.keep_average": "Bien batez bestekoa",
+    "forms.symmetry.keep_negative": "Alde negatiboa",
+    "forms.symmetry.keep_positive": "Alde positiboa",
+    "forms.symmetry.make_symmetric": "Bihurtu simetriko",
+    "forms.symmetry.make_symmetric_button": "Bihurtu simetriko…",
+    "forms.symmetry.mirror_plane": "Ispilu-planoa",
+    "forms.symmetry.named_plane": "Plano izenduna",
+    "forms.symmetry.other_plane": "Beste plano bat",
+    "forms.symmetry.pick_face": "Hautatu aurpegia",
+    "forms.symmetry.picked_face": "Aurpegi laua",
+    "forms.symmetry.picking_face": "Utzi hautatzeari",
+    "forms.symmetry.unrefined_required": "Tresna honek findu gabeko forma batean funtzionatzen du; erabili findu aurretik.",
+    "ui.offset_plane_use_fixed_plane_explained": "«Erabili plano finkoa» aukerak plano berria aurpegi honen oraingo planotik desplazatzen du. Ez die aurpegiaren geroko aldaketei jarraituko."
+  }
+}

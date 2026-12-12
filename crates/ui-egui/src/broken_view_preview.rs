@@ -1,5 +1,6 @@
 //! W36's runnable interaction harness, backed by the real read-only engine command.
 //! Temporary sample geometry only: this is not a Drawing workspace or a file format.
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use solidcraft_engine::Session;
@@ -67,7 +68,7 @@ fn fixture() -> Vec<[[f64; 2]; 2]> {
         for i in 0..64 {
             let a = std::f64::consts::TAU * f64::from(i) / 64.0;
             let b = std::f64::consts::TAU * f64::from(i + 1) / 64.0;
-            lines.push([[x + 10.0 * a.cos(), 35.0 + 10.0 * a.sin()], [x + 10.0 * b.cos(), 35.0 + 10.0 * b.sin()]]);
+            lines.push([[x + 10.0 * a.det_cos(), 35.0 + 10.0 * a.det_sin()], [x + 10.0 * b.det_cos(), 35.0 + 10.0 * b.det_sin()]]);
         }
     }
     lines
@@ -185,7 +186,7 @@ impl BreakPreview {
             return;
         }
         let angle = self.angle.to_radians();
-        let coordinate = model.dot(Vec2::new(-angle.sin(), angle.cos()));
+        let coordinate = model.dot(Vec2::new(-angle.det_sin(), angle.det_cos()));
         if let Some(first) = self.pending {
             let mut next = self.bands.clone();
             next.push(BreakBand { start: first, end: coordinate, gap_mm: self.gap });

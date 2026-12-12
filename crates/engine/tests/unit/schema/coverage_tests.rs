@@ -167,6 +167,66 @@ fn a_command_that_promises_created_describes_it() {
     );
 }
 
+/// `Session::with_created` puts `created` in the reply of every `sketch.*` command that works in a
+/// sketch, whether or not its parameter text says so: `sketch.constraint.horizontal` gives the new
+/// constraint's id there, and `sketch.create` the sketch's first ids. So the output schema every
+/// `sketch.*` command publishes (`engine.describe`) describes `created`, and the replies match it.
+#[test]
+fn every_sketch_command_publishes_the_created_its_reply_carries() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    let describe = |s: &mut crate::Session, id: &str| {
+        s.execute("engine.describe", &json!({"command": id})).unwrap_or_else(|e| panic!("{id}: {e}"))["output"].clone()
+    };
+    let mut missing = Vec::new();
+    for c in command_specs() {
+        if c.id.starts_with("sketch.") && c.output.is_some() && !describes_property(&describe(&mut s, c.id), "created", 0) {
+            missing.push(c.id);
+        }
+    }
+    assert!(missing.is_empty(), "{} sketch command(s) publish an output schema without `created`: {}", missing.len(), missing.join(", "));
+
+    let created = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"));
+    let line = s.execute("sketch.line", &json!({"points": [[0, 0], [10, 1]]})).unwrap_or_else(|e| panic!("{e}"));
+    let id = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    let level = s.execute("sketch.constraint.horizontal", &json!({"line": id})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(level["created"]["constraints"].as_array().map(Vec::len), Some(1), "{level}");
+    for (cmd, reply) in [("sketch.create", &created), ("sketch.constraint.horizontal", &level)] {
+        let schema = describe(&mut s, cmd);
+        assert!(reply["created"].is_object(), "{cmd}: {reply}");
+        assert!(crate::schema::tests::conforms(&schema, &schema["properties"]["created"], &reply["created"]), "{cmd}: {reply}");
+    }
+}
+
+/// A sketch tool whose contract takes `sketch` works on the sketch it names with no sketch open
+/// (`CommandSpec::allowed_for`), while `engine.commands` lists it as not enabled. Its parameter
+/// text is all a program over the control channel reads, so it names `sketch` as a parameter
+/// (`sketch_target_doc!()` in crates/engine/src/cmd/mod.rs).
+#[test]
+fn a_sketch_tool_that_takes_sketch_documents_it() {
+    // `sketch` as a parameter: `sketch?:` or `sketch:`, not part of a longer word or an id.
+    let names_param = |doc: &str| {
+        doc.match_indices("sketch").any(|(i, _)| {
+            let before = doc[..i].chars().next_back();
+            let after = doc[i + "sketch".len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '`')) && matches!(after, Some('?' | ':'))
+        })
+    };
+    let in_sketch = crate::cmd::in_sketch as crate::cmd::Enabled;
+    let mut missing = Vec::new();
+    for c in command_specs() {
+        let takes_sketch = c.contract.is_some_and(|k| k.allowed_keys().contains("sketch"));
+        if takes_sketch && std::ptr::fn_addr_eq(c.enabled, in_sketch) && !names_param(c.params) {
+            missing.push(c.id);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} sketch tool(s) take `sketch` but their parameter text does not name it (add `sketch_target_doc!()`): {}",
+        missing.len(),
+        missing.join(", ")
+    );
+}
+
 /// Whether a schema describes the property `key` at any depth: a reply type that flattens or nests
 /// another result type describes it there.
 fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {

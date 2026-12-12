@@ -9,6 +9,7 @@
 //! less its holes'. The display mesh's polygon for a round hole runs inside the circle, so
 //! the mesh's holes are too small and the face reads too big.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -130,7 +131,7 @@ fn edge_sweep(body: &Body, edge: usize, forward: bool, frame: &PlaneFrame, tol: 
         }
         // The arc runs counter-clockwise about its axis from its start to its end.
         let (a, b, turn) = if forward { (c.start, c.end, along.signum()) } else { (c.end, c.start, -along.signum()) };
-        let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.sin());
+        let segment = 0.5 * c.radius * c.radius * (c.angle - c.angle.det_sin());
         return Some(triangle(a, b) + turn * segment);
     }
     let e = body.edge_exact(edge)?;

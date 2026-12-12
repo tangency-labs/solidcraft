@@ -7,6 +7,7 @@
 //! `Session::preview_world` (shipped in #4455); these tests pin the placement of the cut tool
 //! the preview draws.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
@@ -23,7 +24,7 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 /// in the geometry), then its occurrence moved by [10, 20, 0] and left uncaptured: the
 /// occurrence transform is what the viewport draws.
 fn ear(mirror: bool) -> (Session, u64, u64) {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let created = run(&mut s, "component.create", json!({"name": "Ear", "grounded": false}));
     let (component, occurrence) = (created["component"].as_u64().unwrap(), created["occurrence"].as_u64().unwrap());
     run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "EarBlock"}));
@@ -93,7 +94,7 @@ fn assert_tool_at(built: &crate::preview::Built, colors: crate::preview::Colors,
     for k in 0..3 {
         assert!((mid[k] - want[k]).abs() < 0.1, "tool centre {mid:?}, want {want:?} (the local-frame bug drew it centred near {buggy:?})");
     }
-    let off = ((mid[0] - buggy[0]).powi(2) + (mid[1] - buggy[1]).powi(2) + (mid[2] - buggy[2]).powi(2)).sqrt();
+    let off = ((mid[0] - buggy[0]).det_powi(2) + (mid[1] - buggy[1]).det_powi(2) + (mid[2] - buggy[2]).det_powi(2)).sqrt();
     assert!(off > 15.0, "the tool sits at the component-local place the bug drew it ({buggy:?}, off by {off})");
     let want_span = [22.0, 6.0, 5.0];
     for k in 0..3 {
@@ -153,7 +154,7 @@ fn extrude_cut_preview_on_a_face_sketch_in_a_mirrored_component_sits_at_the_sket
 /// reaches them instead of showing nothing.
 #[test]
 fn pattern_of_components_preview_shows_the_placed_copies() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     run(&mut s, "component.create", json!({"name": "Peg"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "PegBody"}));
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -174,7 +175,7 @@ fn pattern_of_components_preview_shows_the_placed_copies() {
 /// same part and for a new opposite-hand part, not beside the original or not at all.
 #[test]
 fn mirror_of_components_preview_shows_the_copy_across_the_plane() {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     run(&mut s, "component.create", json!({"name": "Peg"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "PegBody"}));
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -185,4 +186,169 @@ fn mirror_of_components_preview_shows_the_copy_across_the_plane() {
         // The original spans 20..30 in x; its mirror across YZ spans -30..-20.
         assert!((built.bounds.min.x + 30.0).abs() < 1e-6, "{how}: {:?}", built.bounds);
     }
+}
+
+/// #29475: a 20 × 18 × 200 mm rail in a component turned 90° about Y, so it stands upright in
+/// its own frame (z 0 … 200) and lies along X in the world (x 0 … 200), as an imported part with
+/// its own placement does. The component is left active, as when picking one of its faces.
+fn turned_rail() -> Session {
+    let mut s = solidcraft_engine_app::session();
+    let created = run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
+    let (component, occurrence) = (created["component"].as_u64().unwrap(), created["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 18, "height": 200, "corner": [-10, -9, 0], "body_name": "Rail"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "axis": [0, 1, 0], "angle": "90 deg", "origin": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": component, "occurrence": occurrence}));
+    s
+}
+
+/// The world bounds of every triangle a preview draws.
+fn drawn_bounds(built: &crate::preview::Built) -> (Vec3, Vec3) {
+    let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+    for record in built.scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0 {
+        for k in 0..3 {
+            let v = f64::from(f32::from_le_bytes(record[k * 4..k * 4 + 4].try_into().unwrap()));
+            lo[k] = lo[k].min(v);
+            hi[k] = hi[k].max(v);
+        }
+    }
+    (Vec3::new(lo[0], lo[1], lo[2]), Vec3::new(hi[0], hi[1], hi[2]))
+}
+
+fn assert_drawn_within(built: &crate::preview::Built, lo: [f64; 3], hi: [f64; 3], what: &str) {
+    let (dlo, dhi) = drawn_bounds(built);
+    for (k, (got, want)) in [dlo.x, dlo.y, dlo.z].into_iter().zip(lo).chain([dhi.x, dhi.y, dhi.z].into_iter().zip(hi)).enumerate() {
+        assert!(
+            (got - want).abs() < 0.01,
+            "{what}: drawn from {dlo:?} to {dhi:?}, want {lo:?} to {hi:?} (bound {k}); the component's own frame stands the rail at z 0 … 200"
+        );
+    }
+}
+
+/// #29475: once the window's check has evaluated a Join, the preview shows the joined body
+/// (`compute_whole`, lit as the view lights its target). It must be drawn where the view shows
+/// the rail and where Done puts it, extended 10 mm along X, not upright in the component's frame
+/// (z 0 … 210) as it was. Both ways the dialog starts a Join: from the end face, and from a sketch
+/// on it.
+#[test]
+fn joined_preview_in_a_turned_component_is_drawn_where_the_view_shows_it() {
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    for from_sketch in [false, true] {
+        let mut s = turned_rail();
+        let extrude = if from_sketch {
+            let sketch =
+                run(&mut s, "sketch.create", json!({"plane": {"face": [200.0, 0.0, 0.0]}, "project_edges": true}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            json!({"sketch": sketch, "profiles": "all", "operation": "join", "distance": 10})
+        } else {
+            json!({"face": [200.0, 0.0, 0.0], "operation": "join", "distance": 10})
+        };
+        let commands = vec![("solid.extrude".to_string(), extrude.clone())];
+        let built = crate::preview::compute_whole(&s, &commands, colors, &["Rail".to_string()]).unwrap();
+        assert_eq!(built.error, None);
+        assert_drawn_within(&built, [0.0, -9.0, -10.0], [210.0, 9.0, 10.0], "the joined preview");
+        // Done puts it there too.
+        run(&mut s, "solid.extrude", extrude);
+        let bbox = &s.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"];
+        assert!((bbox["max"][0].as_f64().unwrap() - 210.0).abs() < 1e-6, "{bbox}");
+    }
+}
+
+/// #29475: a fillet's preview is the whole result too (`compute` draws it with `compute_whole`):
+/// a 2 mm round on a long edge of the turned rail is drawn along X, where the view shows it.
+#[test]
+fn whole_preview_of_a_fillet_in_a_turned_component_is_drawn_where_the_view_shows_it() {
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let s = turned_rail();
+    let commands = vec![("solid.fillet".to_string(), json!({"edges": [[100.0, 9.0, 10.0]], "radius": 2}))];
+    let built = crate::preview::compute(&s, &commands, colors).unwrap();
+    assert_eq!(built.error, None);
+    assert_drawn_within(&built, [0.0, -9.0, -10.0], [200.0, 9.0, 10.0], "the fillet preview");
+}
+
+/// Reviews of #29480: the whole preview draws world meshes, so a placed Combine's tool move,
+/// given in the tool's own frame (`combine_tool_move`), goes from the tool as the view shows it
+/// to where the cut is. In the turned rail's component (90° about Y), a quarter turn about the
+/// tool's own Z must take each point of the shown mesh to where the moved tool lies (the move as
+/// given turns it about the world's Z, which does not commute with the placement). With the
+/// rail's occurrence moved 100 mm along X and not captured, the tool is shown moved but the cut
+/// is evaluated at the design's placement, so the ghost must land there, not 100 mm off.
+#[test]
+fn a_placed_tools_ghost_goes_from_the_tool_as_shown_to_where_the_cut_is() {
+    use solidcraft_engine::doc::apply_point;
+    let mut s = turned_rail();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [500, 0, 0], "body_name": "Plate"}));
+    let st = s.model.state();
+    // a quarter turn about the rail's own z axis, and 5 mm along its own x
+    let m = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 0.0, 0.0, 1.0]];
+    let own = [Vec3::new(10.0, 9.0, 200.0), Vec3::new(-10.0, -9.0, 0.0), Vec3::new(3.0, -2.0, 50.0)];
+    let check = |s: &Session, what: &str| {
+        let shown = s.placed_document();
+        let frames = crate::preview::Frames { shown: &shown, evaluated: &s.doc, st: &st };
+        let tool_shown = crate::preview::world_frame(&shown, &st, "Rail").expect("the rail is placed");
+        let tool_doc = crate::preview::world_frame(&s.doc, &st, "Rail").expect("the rail is placed");
+        let ghost = frames.placed_move("Plate", "Rail", m).expect("a ghost move");
+        for p in own {
+            let want = apply_point(&tool_doc, apply_point(&m, p));
+            let got = apply_point(&ghost, apply_point(&tool_shown, p));
+            assert!((got - want).len() < 1e-9, "{what}, {p:?}: moved to {got:?}, want {want:?}");
+        }
+    };
+    check(&s, "placed");
+    let occurrence = s.doc.occurrences[0].id;
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "capture": false, "translate": [100, 0, 0]}));
+    assert!(!s.pending_moves.is_empty(), "the move is not captured");
+    check(&s, "moved and not captured");
+    // without occurrences the world is the model: the move is as given
+    let mut plain = solidcraft_engine_app::session();
+    run(&mut plain, "solid.box", json!({"length": 20, "width": 18, "height": 200, "body_name": "Rail"}));
+    let st = plain.model.state();
+    let frames = crate::preview::Frames { shown: &plain.doc, evaluated: &plain.doc, st: &st };
+    assert_eq!(frames.placed_move("Rail", "Rail", m), Some(m));
+}
+
+/// Review of #29480: with occurrences the world state the preview draws holds the bodies placed,
+/// not what a feature reports of its result, so the radius a fillet reduced to fit (and with it
+/// its tapers and Delete Face's grown faces, read the same way) must come from the feature's own
+/// result, as the command's reply reads it. A design whose component sits where it was made is
+/// previewed whole (one moved away takes the assembly's world preview), so the rail stays in
+/// place here: a fillet of radius 12 on its four long edges, 20 × 18 in section, fits at 9 at
+/// most, and the preview says what it used.
+#[test]
+fn a_fillet_reduced_in_a_component_reports_the_radius_it_used() {
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let mut s = solidcraft_engine_app::session();
+    run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 18, "height": 200, "corner": [-10, -9, 0], "body_name": "Rail"}));
+    assert!(!s.doc.occurrences.is_empty() && !solidcraft_engine::frames::placed(&s), "the rail's occurrence is where it was made");
+    let edges = json!([[10.0, 9.0, 100.0], [-10.0, 9.0, 100.0], [10.0, -9.0, 100.0], [-10.0, -9.0, 100.0]]);
+    let commands = vec![("solid.fillet".to_string(), json!({"edges": edges, "radius": 12, "fit": "reduce"}))];
+    let built = crate::preview::compute(&s, &commands, colors).unwrap();
+    assert_eq!(built.error, None);
+    let (lo, hi) = built.applied.expect("the preview reports the radius the fillet used");
+    assert!(lo > 0.0 && hi <= 9.0 + 1e-9, "applied {lo} … {hi}");
+}
+
+/// A preview compares every body of the design and reads the box around them all, and makes no
+/// mesh of a placed part for it: a moved copy of the part's every triangle, one for each
+/// placement, which a large assembly's first preview made and kept.
+#[test]
+fn a_preview_makes_no_mesh_of_the_placed_parts_it_leaves_alone() {
+    let mut s = solidcraft_engine_app::session();
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}))["component"].clone();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    for i in 1..4 {
+        run(&mut s, "occurrence.copy", json!({"component": pin, "translate": [30 * i, 0, 0]}));
+    }
+    let world = s.world_state().unwrap();
+    let placed: Vec<_> = world.bodies.iter().filter(|b| b.placed_definition().is_some() && b.cached_mesh().is_none()).collect();
+    assert!(!placed.is_empty(), "the copies are drawn from the pin's own triangles");
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::dark());
+    let commands = vec![("solid.box".to_string(), json!({"length": 5, "width": 5, "height": 5, "corner": [0, 100, 0]}))];
+    let built = crate::preview::compute(&s, &commands, colors).unwrap();
+    assert!(built.replaced.is_empty() && !built.scene.tris.is_empty(), "the new box alone is drawn: {:?}", built.replaced);
+    assert!(built.bounds.min.dist(Vec3::ZERO) < 1e-6 && built.bounds.max.dist(Vec3::new(100.0, 105.0, 10.0)) < 1e-6, "{:?}", built.bounds);
+    assert!(placed.iter().all(|b| b.cached_mesh().is_none()), "no moved copy is made");
 }

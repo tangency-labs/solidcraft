@@ -42,6 +42,7 @@ fn fill(raw: &[[V3; 3]], occurrence: u32, ids: Option<&[f32]>, bond: Option<&sup
                 dielectric_f0: 0.,
                 passive_stage: false,
                 multiple_scattering: false,
+                caustic_receiver_front: false,
                 brush: [ids.map_or(0., |p| p[i]), 0., 0., 0.],
                 vertices: t,
                 color: [0.; 4],
@@ -168,6 +169,7 @@ pub fn probe_bonded_native_hits(glass: &[[V3; 3]], carrier: &[[V3; 3]], cancel: 
         finite_slab: false,
         authored_large: false,
         extended_placement: true,
+        tiled_placement: false,
     };
     let c = solidcraft_viewport::Camera { fov: 0.6, ..Default::default() };
     let request = ImageRequest {

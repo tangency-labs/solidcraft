@@ -2,6 +2,7 @@
 //! The image file travels inside the design, as a part of the container of its own, so it
 //! reopens without the original. The design holds its bytes, never text.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -121,7 +122,7 @@ impl Canvas {
     /// top-left of the image.
     pub fn corners(&self) -> [Vec2; 4] {
         let (hw, hh) = (self.width / 2.0, self.height() / 2.0);
-        let (s, c) = self.angle.sin_cos();
+        let (s, c) = self.angle.det_sin_cos();
         let rot = |x: f64, y: f64| self.center + Vec2::new(x * c - y * s, x * s + y * c);
         let f = if self.flip { -1.0 } else { 1.0 };
         [rot(-hw * f, -hh), rot(hw * f, -hh), rot(hw * f, hh), rot(-hw * f, hh)]

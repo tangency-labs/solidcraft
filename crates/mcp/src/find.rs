@@ -254,7 +254,7 @@ mod tests {
     use super::*;
 
     fn specs() -> Vec<&'static CommandSpec> {
-        solidcraft_engine::command_specs()
+        solidcraft_engine_app::command_specs()
     }
 
     fn find(a: Value) -> Value {
@@ -308,10 +308,11 @@ mod tests {
         assert_eq!(m["types"]["LengthExpr"], "num | str", "{m}");
         assert!(m["types"]["Operation"].as_str().unwrap().starts_with("new|join|cut|intersect"), "{m}");
         // Far smaller than the full description.
-        let full = serde_json::to_string(&solidcraft_engine::find_command("solid.box").unwrap().contract.unwrap().input_schema().to_value()).unwrap();
+        let full =
+            serde_json::to_string(&solidcraft_engine_app::find_command("solid.box").unwrap().contract.unwrap().input_schema().to_value()).unwrap();
         assert!(m.to_string().len() * 3 < full.len(), "{} vs {}", m.to_string().len(), full.len());
         // The notes are cut unless asked for in full.
-        let fillet = solidcraft_engine::find_command("solid.fillet").unwrap();
+        let fillet = solidcraft_engine_app::find_command("solid.fillet").unwrap();
         assert!(fillet.params.chars().count() > DOC_CHARS);
         let short = find(json!({"query": "solid.fillet", "limit": 1}));
         assert_eq!(short["matches"][0]["doc"].as_str().unwrap().chars().count(), DOC_CHARS);
@@ -351,6 +352,7 @@ mod tests {
 
     #[test]
     fn refusal_names_the_field() {
+        solidcraft_engine_app::install();
         let why = refusal("solid.box", &json!({"lenght": 10, "width": 20, "height": 30})).unwrap();
         assert!(why.starts_with("invalid parameters for `solid.box`:") && why.contains("lenght"), "{why}");
         assert!(refusal("solid.box", &json!({"length": 10, "width": 20, "height": 30})).is_none());

@@ -70,6 +70,12 @@ window gets: in safe mode, with the software renderer chosen, with OpenGL chosen
 when `WGPU_BACKEND` names the API (that API is used as it is). `SOLIDCRAFT_GPU_PROBE=off` skips
 it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
 
+The test has 6 seconds. Some drivers, often a laptop's discrete GPU waking up, are slower than that
+to start but work: the log then says the driver "did not finish its start-up test in 6 s". Give it
+longer with `SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS`, in milliseconds from 500 to 60000 (on Windows,
+`setx SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS 20000`, then start SolidCraft again), and press **Try again**
+so the kept result is tested again.
+
 ## A design won't open or hangs while opening
 
 - **A design that stopped the app while it was being reopened is skipped once.** If SolidCraft
@@ -87,6 +93,26 @@ it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
 - **Unsaved designs** are in the `recovery` folder, not next to the file.
 - **Report it.** GitHub doesn't accept `.sc` (or `.solidcraft`) attachments, so zip the file
   (`design.sc.zip`) and attach it to an issue, with the crash report if there is one.
+
+## After an update, a large design rebuilds its features
+
+A saved design usually holds the finished model next to its history, so it opens without
+rebuilding. Another version of SolidCraft has to rebuild the features in that history
+(fillets, joins and so on). Each feature takes its own time, which can add up to minutes in
+a design with hundreds of bodies.
+
+- **Open it in the app and save it once.** The file then holds this version's model, and the
+  next open in the same version can use it. A very large model may not fit in the file; the
+  design is then saved without it, and may have to be rebuilt again.
+- **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
+  other version saved and rebuilds it in the background once the app is idle. If a body comes
+  out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
+  When it can't work from the saved model, it shows it view only until the rebuild is done.
+  If there is no saved model it can read, you have to wait for the rebuild.
+- **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
+  before you use it in a script.
+- **A signed design** doesn't open from a saved model: SolidCraft rebuilds it from its history.
 
 ## Reset the settings
 
@@ -135,10 +161,30 @@ Things to try:
 - In a virtual machine, turn on 3D acceleration. Over Remote Desktop, try it on the machine itself.
 - Run `solidcraft --crash-log` to list recent crash reports, and attach the newest one to an
   issue.
-- On an Intel Mac (Intel Iris graphics, macOS 12), "Parent device is lost" at start comes from
-  the Metal compiler refusing wgpu's indirect-call validation shader. SolidCraft leaves that
-  validation off on Intel Macs. To change it, set `WGPU_VALIDATION_INDIRECT_CALL=1` (on) or `0`
-  (off) before starting; a value you set is always kept.
+- On an Intel Mac, "Parent device is lost" at start can come from the Metal compiler failing on
+  wgpu's indirect-call validation shader (reported with Intel Iris graphics on macOS 12, and Intel
+  HD Graphics 5000 on macOS 11). SolidCraft 0.51 turned that validation off on Intel Macs by itself;
+  0.52.0 and later don't, so turn it off yourself by starting SolidCraft from Terminal:
+
+  ```sh
+  WGPU_VALIDATION_INDIRECT_CALL=0 SOLIDCRAFT_GPU_PROBE=always /Applications/SolidCraft.app/Contents/MacOS/SolidCraft
+  ```
+
+  `SOLIDCRAFT_GPU_PROBE=always` tests the graphics driver again instead of using a failed result
+  kept from an earlier launch. Opening SolidCraft from Finder or the Dock doesn't pass these
+  settings on, so use the command each time. If SolidCraft is installed somewhere else, such as
+  `~/Applications`, change the path in the command to match.
+
+## "There was no valid format for the surface at all" on a 10-bit Linux display
+
+Some Linux displays set to 10-bit colour offer Vulkan only one surface format,
+`A2R10G10B10_UNORM_PACK32`. wgpu 30, the graphics library SolidCraft uses, knows the other
+10-bit order (`A2B10G10R10`) but not this one, so it finds no format to draw in and SolidCraft
+can't open its window.
+
+This has not been tested yet. Setting the display to 8-bit colour may let SolidCraft start; try
+it at your own risk. To check which formats your display offers, run `vulkaninfo` and look for the
+`SurfaceFormat` entries.
 
 ## The desktop stutters or freezes while SolidCraft builds bodies
 

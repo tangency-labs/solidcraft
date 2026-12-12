@@ -1,0 +1,107 @@
+{
+ "area": "shell",
+ "bodies": {
+  "b32": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b32"
+   ],
+   "op": "copy",
+   "outputs": [
+    "b33"
+   ],
+   "params": {}
+  },
+  {
+   "inputs": [
+    "b33"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b34"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b34"
+   ],
+   "op": "shell",
+   "outputs": [
+    "b35"
+   ],
+   "params": {
+    "open_faces": {
+     "kind": "face",
+     "picked": []
+    },
+    "thickness": -0.005
+   }
+  }
+ ],
+ "case": "24961-shell-finished-form-tiny-box",
+ "expected": {
+  "body_count": 1,
+  "faces": 12,
+  "shells": 2,
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#24961"
+  ],
+  "tolerance": {
+   "rel": 1e-05
+  },
+  "volume_mm3": 0.000433519,
+  "what": "the Form Box 0.2 x 0.2 x 0.2 with one face a side, fitted at 0.02 mm for an offset (six bicubic patches), shelled 0.005 mm inwards with no face opened",
+  "method": "Steiner's formula as in 24961-shell-finished-form-box-08, on the six input patches (least radius of curvature 0.035): A = 0.0919760736, M = 1.0753901243, so V(0.005) = 4.33519e-4. Counts as there. The edge's curve lifted from the first face leaves the second one's surface before the edge begins: that piece of it is not the edge's trim"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "outcome": {
+  "ran": true,
+  "raw_counts": {
+   "edges": 24,
+   "faces": 12,
+   "vertices": 16
+  }
+ },
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b35"
+  }
+ ],
+ "rig": {
+  "error": null,
+  "known_failing": null,
+  "measured": {
+   "area_mm2": 0.1735122877890036,
+   "body_count": 1,
+   "edges": 24,
+   "faces": 12,
+   "vertices": 16,
+   "volume_mm3": 0.0004335164434374644
+  },
+  "refused_with": null,
+  "status": "pass"
+ },
+ "sources": [
+  "tangency-labs/solidcraft#24961"
+ ],
+ "traced_ops": [
+  "copy",
+  "tagged",
+  "shell"
+ ],
+ "ungraded": [],
+ "what": "the Form Box 0.2 x 0.2 x 0.2 with one face a side, fitted at 0.02 mm for an offset (six bicubic patches), shelled 0.005 mm inwards with no face opened",
+ "why_not": [],
+ "records": "24961-shell-finished-form-tiny-box.bodies.json.gz"
+}

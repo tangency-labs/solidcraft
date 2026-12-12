@@ -201,6 +201,33 @@ pub fn gallery_columns(labels: bool, cells: usize) -> usize {
 /// Rows of the small-icon ribbon's galleries under labelled buttons, filled column by column.
 pub const SMALL_ICON_ROWS: usize = 3;
 
+/// How far (points) the pointer must move from where a ribbon button was pressed before the press
+/// drags the button. A press released on its button nearer than this runs it however long it was
+/// held: egui takes a press held a moment, or moved a few points, for a drag and reports no click,
+/// which lost slow or slightly moving clicks.
+pub const REORDER_START: f32 = 10.0;
+
+/// Whether the press on `resp` ran it: egui's click, or a press egui took for a drag that was
+/// released on it before it moved [`REORDER_START`]. Call it every frame the button is drawn: it
+/// keeps how far each press has moved.
+pub fn pressed(resp: &egui::Response) -> bool {
+    let key = resp.id.with("ribbon_press_travel");
+    if resp.dragged() {
+        let travel = resp.total_drag_delta().map_or(0.0, egui::Vec2::length);
+        let far = resp.ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0).max(travel);
+        resp.ctx.data_mut(|d| d.insert_temp(key, far));
+    }
+    if resp.clicked() {
+        return true;
+    }
+    if resp.drag_stopped() {
+        let far = resp.ctx.data_mut(|d| d.remove_temp::<f32>(key)).unwrap_or(f32::INFINITY);
+        let over = resp.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.interact_rect.contains(p));
+        return far < REORDER_START && over;
+    }
+    false
+}
+
 /// The width of a gallery of `cells` cells. The standard ribbon's has two rows of at least three
 /// with labels (one row of at least six without); `small_icons` galleries are three rows high
 /// (one without labels) and only as wide as their cells.
@@ -817,7 +844,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             if !b.app_paints {
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && b.enabled, b.name));
             }
-            if resp.clicked() && b.enabled {
+            if pressed(&resp) && b.enabled {
                 out.actions.push(Action::Run { id: b.run.to_string(), rect: whole, place: Place::Button });
             }
             let mut drawn_button = Drawn { group: gi, index: bi, cell: false, whole, rect: br, response: resp, split: None, deferred: None };
@@ -912,7 +939,7 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
                 if resp.secondary_clicked() {
                     out.actions.push(Action::Menu { id: c.id.to_string(), at: resp.interact_pointer_pos().unwrap_or(cell.left_bottom()) });
                 }
-                if resp.clicked() && c.enabled {
+                if pressed(&resp) && c.enabled {
                     out.actions.push(Action::Run { id: c.id.to_string(), rect: cell, place: Place::Cell });
                 }
                 drag_onto(&painter, &resp, c.id, None, gi, &mut out.actions);
@@ -1273,11 +1300,14 @@ pub fn dragging(ctx: &egui::Context) -> bool {
     egui::DragAndDrop::has_payload_of_type::<DragPayload>(ctx)
 }
 
-/// A row button's or cell's part in dragging: it starts a drag, shows where a command dragged
-/// over a button (`marker`: its rect) goes, and takes one dropped on it.
+/// A row button's or cell's part in dragging: once its press has moved [`REORDER_START`] it starts
+/// a drag, shows where a command dragged over a button (`marker`: its rect) goes, and takes one
+/// dropped on it.
 fn drag_onto(painter: &egui::Painter, resp: &egui::Response, id: &str, marker: Option<Rect>, group: usize, actions: &mut Vec<Action>) {
-    if resp.drag_started() {
-        resp.dnd_set_drag_payload(DragPayload { id: id.to_string(), from_menu: false });
+    if resp.dragged() && !dragging(&resp.ctx) && resp.total_drag_delta().is_some_and(|d| d.length() >= REORDER_START) {
+        // Not `dnd_set_drag_payload`, which only takes it on the frame egui starts the drag: this
+        // one starts later, once the press has moved far enough.
+        egui::DragAndDrop::set_payload(&resp.ctx, DragPayload { id: id.to_string(), from_menu: false });
     }
     if let Some(at) = marker
         && let Some(dragged) = resp.dnd_hover_payload::<DragPayload>()

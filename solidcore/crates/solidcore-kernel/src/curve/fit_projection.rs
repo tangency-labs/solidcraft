@@ -688,8 +688,8 @@ pub fn bezier_scalar_range(
 }
 
 /// Reverse explicit spline metadata by reflecting the knot domain about zero (the neutral
-/// `cad-nurbs`', moved there unchanged).
-pub use cad_nurbs::reversed_metadata;
+/// `solidcore-nurbs`', moved there unchanged).
+pub use solidcore_nurbs::reversed_metadata;
 
 /// Maximum number of active control points per planar B-spline span (`MAX_DEGREE + 1`).
 pub const MAX_BSPLINE_COLS: usize = MAX_DEGREE + 1;

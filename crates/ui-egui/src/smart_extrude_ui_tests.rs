@@ -238,41 +238,6 @@ fn pulling_a_face_up_extrudes_it() {
     assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
 }
 
-/// In Creative Mode the release applies the pull: no window is left waiting for OK.
-#[test]
-fn in_creative_mode_the_release_applies_the_pull() {
-    let mut h = Harness::new();
-    h.app.preferences.creative_mode = true;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
-    h.frames(6);
-    h.settle();
-    assert!(h.app.dialog.is_none(), "the release applied the extrude");
-    let (lo, hi) = bounds_z(&h);
-    assert!(lo.abs() < 1e-6 && hi > 10.5, "the box grew upward: z {lo}..{hi}");
-}
-
-/// In Creative Mode the pull applies where the pointer was let go: pulled from the top face at
-/// z = 10 to z = 20, the box ends at 20, the release frame's movement included.
-#[test]
-fn in_creative_mode_the_pull_applies_where_it_was_let_go() {
-    let mut h = Harness::new();
-    h.app.preferences.creative_mode = true;
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
-    h.step(&json!({"drag":[{"world":[10,10,10]},{"world":[10,10,20]}]})).unwrap();
-    h.frames(6);
-    h.settle();
-    assert!(h.app.dialog.is_none(), "the release applied the extrude");
-    let (_, hi) = bounds_z(&h);
-    assert!((hi - 20.0).abs() < 0.5, "the top is where the pointer was let go: z {hi}");
-}
-
 /// A pull that goes on over a floating panel (the Bill of Materials) keeps following the pointer
 /// and ends where the same pull ends with no panel (#25872).
 #[test]
@@ -297,7 +262,11 @@ fn a_pull_keeps_following_the_pointer_over_a_floating_panel() {
         .filter(|r| r.min.x > a.x && r.min.y < a.y - 120.0)
         .min_by(|p, q| p.min.x.total_cmp(&q.min.x))
         .expect("the Bill of Materials floats up and right of the face");
-    let b = egui::pos2(panel.center().x, panel.min.y + 60.0);
+    // Test change: aimed 200 px above the face, kept 20 to 60 px into the panel, not always 60 px
+    // into it. The panels below the view navigator put the panel's top at y 289 instead of 165, so
+    // the old aim gave only a 90 px pull that ended at 12 mm with and without the panel. A panel
+    // as high as before keeps the old aim.
+    let b = egui::pos2(panel.center().x, (a.y - 200.0).clamp(panel.min.y + 20.0, panel.min.y + 60.0));
     let mut tops = Vec::new();
     for open in [true, false] {
         let (mut h, a) = setup(open);

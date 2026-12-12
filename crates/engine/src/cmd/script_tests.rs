@@ -567,6 +567,44 @@ fn add_resolves_legacy_seed_and_plane_names() {
     assert_eq!(kind["plane"], json!({"type": "construction", "feature": 0}), "{kind}");
 }
 
+/// A script recorded before the point stored with a To construction point stopped naming a face
+/// (#8527) holds a name for that point before the From face's. Replay takes the point's name out,
+/// as opening a saved design does, so the From face keeps its own name; a step this build records
+/// replays unchanged.
+#[test]
+fn add_takes_out_the_names_an_older_script_gave_reference_points() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let plate =
+        run(&mut s, "solid.box", json!({"corner": [60, 60, 0], "length": 10, "width": 10, "height": 5, "body_name": "Plate"}))["feature"].clone();
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "offset": 50, "name": "PX"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 50, "name": "PY"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 25, "name": "PZ"}));
+    run(&mut s, "construct.point.three_planes", json!({"a": "PX", "b": "PY", "c": "PZ", "name": "End"}));
+    let p = json!({"sketch": "Base", "from": [65, 65, 5], "to": {"construct_point": "End"}, "body_name": "Post", "name": "Post"});
+    run(&mut s, "solid.extrude", p);
+    let names = s.doc.find_feature("Post").unwrap().face_names.clone();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].starts_with(&format!("F{plate}:")), "{names:?}");
+    let recorded = script(&mut s);
+    for (old, kept) in [(json!(["F2:x0", names[0]]), &names), (json!(names), &names)] {
+        let mut script = recorded.clone();
+        let step = script["commands"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["command"] == "timeline.add" && c["params"]["feature"]["name"] == "Post")
+            .unwrap();
+        step["params"]["feature"]["face_names"] = old;
+        let t = replay(&script);
+        let post = t.doc.find_feature("Post").unwrap();
+        assert_eq!(&post.face_names, kept);
+        assert!(t.model.result(post.id).is_some_and(|r| r.error.is_none()));
+    }
+}
+
 #[test]
 fn a_3d_sketch_with_dimensions_and_constraints_replays() {
     // #10608: a 3D path whose run is dimensioned by parameter `run`, the rise held along Z.
@@ -920,6 +958,62 @@ fn a_linked_design_names_its_file_by_its_place() {
     let t = replay(&r["script"]);
     assert_eq!(t.doc.links.values().next().unwrap().path, named);
     assert_eq!(std::fs::read(&named).unwrap(), std::fs::read(&source).unwrap(), "the replay reads the file the design named");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30666: a design linked twice, each in another configuration row, replays with both rows,
+/// though its two components share a name.
+#[test]
+fn a_design_linked_twice_replays_each_links_configuration() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-link-rows-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("wheel.sc");
+    let mut u = Session::default();
+    run(&mut u, "parameters.add", json!({"name": "diameter", "expression": "40 mm"}));
+    run(&mut u, "solid.cylinder", json!({"diameter": "diameter", "height": 10, "operation": "new", "body_name": "Wheel"}));
+    run(&mut u, "config.configure", json!({"params": ["diameter"]}));
+    run(&mut u, "config.row", json!({"name": "Default", "rename": "Small"}));
+    run(&mut u, "config.row", json!({"name": "Large", "values": {"param:diameter": "60 mm"}}));
+    run(&mut u, "file.save", json!({"path": source.to_string_lossy()}));
+
+    let mut s = Session::default();
+    let path = source.to_string_lossy();
+    run(&mut s, "component.insert_design", json!({"path": path, "configuration": "Large"}));
+    run(&mut s, "component.insert_design", json!({"path": path, "configuration": "Small", "translate": [100, 0, 0]}));
+    let rows = |s: &Session| s.doc.links.values().map(|l| l.configuration).collect::<Vec<_>>();
+
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let t = replay(&r["script"]);
+    assert_eq!(rows(&t), rows(&s));
+    let steps = r["script"].to_string();
+    assert!(steps.contains("configuration_identity"), "{steps}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link left with more parameters than one command takes still replays with all of them.
+#[test]
+fn a_link_with_more_than_64_parameters_replays_them_all() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-link-params-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("block.sc");
+    let mut u = Session::default();
+    for i in 0..70 {
+        run(&mut u, "parameters.add", json!({"name": format!("p{i}"), "expression": "10 mm"}));
+    }
+    run(&mut u, "solid.box", json!({"length": "p0", "width": "p69", "height": 10}));
+    run(&mut u, "file.save", json!({"path": source.to_string_lossy()}));
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": source.to_string_lossy()}))["component"].as_u64().unwrap();
+    for range in [0..64, 64..70] {
+        let values: serde_json::Map<String, Value> = range.map(|i| (format!("p{i}"), Value::from("20 mm"))).collect();
+        run(&mut s, "component.set_link_parameters", json!({"component": comp, "parameters": values, "merge": true}));
+    }
+    let t = replay(&script(&mut s));
+    let values = |s: &Session| s.doc.links.values().map(|l| l.parameters.clone()).collect::<Vec<_>>();
+    assert_eq!(values(&t), values(&s));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

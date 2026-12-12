@@ -560,9 +560,12 @@ fn anchor_point(app: &SolveApp, pick: &Sel) -> Option<Vec3> {
     match pick {
         Sel::Vertex { point, .. } => Some(*point),
         Sel::SketchPoint { id } => crate::canvas::sketch_point_at(app, &world, id),
-        Sel::ConstructionPoint { name } => {
-            // The session's world already has a component's construction where it is placed.
-            let solidcraft_engine::doc::construct::ConstructGeom::Point(p) = world.construct.iter().find(|c| c.name == *name)?.geom else {
+        Sel::ConstructionPoint { name, feature } => {
+            // The session's world already has a component's construction where it is placed. The
+            // picked point by its id when the pick carries one: another can share its name (#28984).
+            let solidcraft_engine::doc::construct::ConstructGeom::Point(p) =
+                world.construct.iter().find(|c| feature.map_or(c.name == *name, |id| c.feature == id))?.geom
+            else {
                 return None;
             };
             Some(p)

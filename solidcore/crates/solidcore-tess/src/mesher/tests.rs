@@ -511,6 +511,32 @@ fn cylinder_with_displaced_boundary(offset: f64) -> brep::Brep {
 }
 
 #[test]
+fn solid_mesh_cancels_only_a_same_face_exact_retrace() {
+    let mut b = cylinder_with_displaced_boundary(0.0);
+    let mut edge = b.edges[0].clone();
+    let id = u32::try_from(b.edges.len()).unwrap();
+    edge.uses.push(brep::EdgeUseRef { face: 0, r#loop: 0, position: 1, upper: true });
+    b.edges.push(edge);
+    let Loop::Edges { edges } = &mut b.faces[0].loops[0] else { panic!("edge loop") };
+    let pcurve = edges[0].pcurve.clone();
+    edges.insert(0, brep::OrientedEdge { edge: id, forward: true, pcurve: pcurve.clone() });
+    edges.insert(1, brep::OrientedEdge { edge: id, forward: false, pcurve: pcurve.clone() });
+    assert_eq!(retraced_sides(&b, 0, match &b.faces[0].loops[0] {
+        Loop::Edges { edges } => edges,
+        Loop::Vertex { .. } => panic!("edge loop"),
+    }), [0, 1]);
+
+    let Loop::Edges { edges } = &mut b.faces[0].loops[0] else { panic!("edge loop") };
+    edges[1].pcurve = edges[3].pcurve.clone();
+    let uses = edges.clone();
+    assert!(retraced_sides(&b, 0, &uses).is_empty(), "a seam keeps its different charts");
+    let mut uses = uses;
+    uses[1].pcurve = pcurve;
+    b.edges[id as usize].uses[1].face = 1;
+    assert!(retraced_sides(&b, 0, &uses).is_empty(), "a shared edge keeps its neighbour");
+}
+
+#[test]
 fn sag_refinement_keeps_displaced_cylinder_rims_and_reports_their_gap() {
     let chord = 0.01;
     let area = 4.0 * 2.0 * 6.0;
@@ -1290,3 +1316,46 @@ fn dense_trimmed_periodic_bspline_face_plans_at_display_tolerance() {
     }
 }
 
+
+/// A layout that takes its lines from the boundary's nodes reads no division of the face: a
+/// quarter of a cylinder wall (radius 3, its axis along u) meshed on a grid lined up with its
+/// rims' nodes, on one lined up both ways, and as a blend of four sides, is divided along its
+/// axis alone (three lines, so no grid is too large), never round its turn; a flat face along
+/// neither.
+#[test]
+fn a_face_is_divided_only_along_the_directions_its_layout_reads() {
+    let cylinder = || EvalSurface::Revolved {
+        profile: solidcore::eval::plan::EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[3.0, 0.0, 0.0, 1.0], [3.0, 0.0, 4.0, 1.0]] },
+        origin: Vec3::ZERO,
+        axis: Vec3::Z,
+        transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]],
+        swap: false,
+    };
+    let plane = || EvalSurface::Plane { origin: Vec3::ZERO, du: Vec3::X, dv: Vec3::Y };
+    let q = std::f64::consts::FRAC_PI_2;
+    let case = |s: EvalSurface, corners: [[f64; 2]; 4], segments: [u32; 2]| {
+        let face = poles::Face::new(s, 1e-6);
+        // Each side in as many segments as the one across from it.
+        let mut uv = Vec::new();
+        for ((a, b), n) in corners.iter().zip(corners.iter().cycle().skip(1)).zip(segments.iter().cycle()) {
+            for k in 0..*n {
+                let f = f64::from(k) / f64::from(*n);
+                uv.push([a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1])]);
+            }
+        }
+        let pts = uv.iter().map(|&[u, v]| face.derivs(u, v).expect("evaluates").0).collect();
+        let rules = size::Rules::new(0.01, 40.0, None);
+        let size = size::face_size(&face, &uv::domain(&face), &rules);
+        let before = face.evaluated();
+        let (_, stats) = plan_or_fill(0, "quarter", &face, &[seam::Loop { uv, pts }], &rules, size, 0.0, None, Purpose::Display).expect("plans");
+        assert!(stats.lenient.is_empty() && stats.over_tolerance.is_empty(), "{stats:?}");
+        println!("divided {:?}, {} evaluations", face.divided(), face.evaluated() - before);
+        (face.divided(), stats.structured, stats.planar)
+    };
+    let square = [[0.0, 0.0], [1.0, 0.0], [1.0, q], [0.0, q]];
+    let mitred = [[0.0, 0.0], [1.0, 0.3], [1.0, q], [0.0, 1.2]];
+    assert_eq!(case(cylinder(), square, [1, 12]), ([1, 0], 1, 0), "lined up with its rims");
+    assert_eq!(case(cylinder(), square, [4, 12]), ([1, 0], 1, 0), "lined up both ways");
+    assert_eq!(case(cylinder(), mitred, [4, 12]), ([1, 0], 1, 0), "four corners");
+    assert_eq!(case(plane(), [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], [1, 1]), ([0, 0], 0, 1), "flat");
+}

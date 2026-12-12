@@ -72,7 +72,7 @@ pub(super) fn author(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = super::super::features::add_feature(
         s,
         &json!({"name":name}),
-        FeatureKind::Stitch { bodies, tolerance: "0".into(), form_seam: Some(Box::new(seam)) },
+        FeatureKind::Stitch { bodies, tolerance: "0".into(), allow_open: false, form_seam: Some(Box::new(seam)) },
     )?;
     check_downstream(s, &before_doc, &before_model)?;
     Ok(reply)

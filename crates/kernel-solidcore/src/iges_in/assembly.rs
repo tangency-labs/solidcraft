@@ -275,6 +275,21 @@ pub(super) fn entity_name(f: &Iges, seq: usize) -> Option<&str> {
         308 => count(3)?.checked_add(4)?,
         402 => count(1)?.checked_add(2)?,
         408 => 6,
+        // A surface sewn into a body of its own names it (#30372). A B-spline surface: K1, K2,
+        // M1, M2 and five flags, its two knot vectors, then a weight and three coordinates for
+        // each control point, then its four parameter limits.
+        128 => {
+            let (k1, k2) = (count(1)?, count(2)?);
+            let knots = k1.checked_add(count(3)?)?.checked_add(k2)?.checked_add(count(4)?)?.checked_add(4)?;
+            let points = k1.checked_add(1)?.checked_mul(k2.checked_add(1)?)?.checked_mul(4)?;
+            knots.checked_add(points)?.checked_add(14)?
+        }
+        // A bounded surface: its type, surface and N boundaries.
+        143 => count(3)?.checked_add(4)?,
+        // A trimmed surface: its surface, N1, N2 inner boundaries and its outer one.
+        144 => count(3)?.checked_add(5)?,
+        // A shell: N faces, each with its orientation flag.
+        514 => count(1)?.checked_mul(2)?.checked_add(2)?,
         _ => p.len(),
     };
     let property = (|| {

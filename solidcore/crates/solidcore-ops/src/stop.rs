@@ -29,11 +29,11 @@ use solidcore::{EntityRef, Point3, Vec3};
 use solidcore_record::brep::Brep as Record;
 
 use crate::body::Body;
-use crate::boolean::imprint;
+use crate::boolean::{boolean, imprint, intersect_copies, union_all, BooleanOp};
 use crate::measure::{box_max_distance_to_point, points_meet};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::provenance::{self, Provenance, FIRST_ID};
+use crate::provenance::{self, Carrier, Provenance, FIRST_ID};
 use crate::session::with_body;
 use crate::trim::remove_faces;
 use crate::{Error, Result};
@@ -646,11 +646,329 @@ fn runs_on_past(
     })?
 }
 
+/// How far a face's outward normal may be off the extrude's direction, or square to it, and
+/// still count as square or along (radians): a prism's cap is a plane whose normal the kernel
+/// gives to rounding.
+const CAP_ANGLE: f64 = 1e-7;
+
+/// The least normal angle a face may have and still face back along the extrude (a start cap).
+const START_CAP_ANGLE: f64 = std::f64::consts::PI - CAP_ANGLE;
+
+/// The largest normal angle a face may have and still turn the extrude back, not let it past.
+const BLOCKING_ANGLE: f64 = std::f64::consts::FRAC_PI_2 + CAP_ANGLE;
+
+/// What a face of a To Next prism ([`extrude_to_next`]) stands for through the booleans: the
+/// record faces of the prism it is a piece of, whether one of them is the start or the far cap,
+/// and the faces of the bodies in its way (`(body, record face)`) it is a piece of.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Origin {
+    prism: BTreeSet<usize>,
+    start: bool,
+    far: bool,
+    body: BTreeSet<(usize, usize)>,
+}
+
+impl Origin {
+    fn joined(&self, other: &Origin) -> Origin {
+        Origin {
+            prism: self.prism.union(&other.prism).copied().collect(),
+            start: self.start || other.start,
+            far: self.far || other.far,
+            body: self.body.union(&other.body).copied().collect(),
+        }
+    }
+
+    fn join(&self, with: Option<&Origin>) -> Origin {
+        with.map_or_else(|| self.clone(), |w| self.joined(w))
+    }
+}
+
+/// As [`Piece`]: every piece, result and survivor takes the origins of both.
+impl Provenance for Origin {
+    const ID: u64 = FIRST_ID + 21;
+    fn split(&self, child: Option<&Self>) -> Option<Self> {
+        Some(self.join(child))
+    }
+    fn merge(&self, result: Option<&Self>) -> Option<Self> {
+        Some(self.join(result))
+    }
+    fn coincident(&self, onto: Option<&Self>) -> Option<Self> {
+        Some(self.join(onto))
+    }
+}
+
+/// What a face of an extrude To Next ([`Next`]) is a piece of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextFace {
+    /// Record face `.0` of the prism: a wall or the start cap.
+    Prism(usize),
+    /// Record face `face` of body `body` (its position in the bodies given): where the
+    /// extrude ends.
+    Body {
+        /// The body's position in the bodies given.
+        body: usize,
+        /// Its record face.
+        face: usize,
+    },
+}
+
+/// The solid an extrude To Next keeps ([`extrude_to_next`]).
+#[derive(Clone, Debug)]
+pub struct Next {
+    /// The kept solid.
+    pub record: Record,
+    /// For each face of `record`, what it is a piece of.
+    pub from: Vec<NextFace>,
+    /// The bodies (positions in the bodies given) the ends lie on, least first.
+    pub hit: Vec<usize>,
+    /// The profile starts inside the bodies' material and runs on to where it leaves it.
+    pub inside: bool,
+}
+
+/// What [`extrude_to_next`] found.
+#[derive(Clone, Debug)]
+pub enum ToNext {
+    /// Every part of the profile ends at the first face it meets.
+    Stopped(Next),
+    /// Part of the profile meets no body: `near` is a point of the prism's far cap on that part.
+    Missed {
+        /// A point on the far cap of the part that meets nothing.
+        near: [f64; 3],
+    },
+    /// Part of the profile runs on past the side of a body in its way: the kept solid would
+    /// hold material above (or beyond) record face `face` of body `body`, which faces away
+    /// from the start somewhere. Refused, never kept.
+    RunsOnPast {
+        /// The body's position in the bodies given.
+        body: usize,
+        /// Its record face.
+        face: usize,
+    },
+    /// Whether record face `face` of body `body` faces the start everywhere is not proved.
+    Unproved {
+        /// The body's position in the bodies given.
+        body: usize,
+        /// Its record face.
+        face: usize,
+    },
+    /// Part of the profile starts inside a body and part outside.
+    Mixed,
+}
+
+/// A solid extrude To Next: the straight prism `prism` (record order `order`, run along
+/// `along` from its start cap past every body) cut where each part of it first meets the
+/// material of `bodies` (solids, each with its record order). Each line of the prism along
+/// `along` keeps what lies before the first face of a body it crosses; where the profile starts
+/// inside the bodies' material it keeps what lies before the face it leaves by instead.
+///
+/// The prism's caps are told by the kernel's proved normal angle with `along`: the start cap
+/// faces against it, the far cap with it. The bodies are united, the prism less them (the
+/// profile in air) and the prism within them (the profile inside) are the kernel's booleans,
+/// and of each the lumps holding a piece of the start cap are kept. Every face of a kept lump
+/// that is a piece of a body must face away from the start all over (the kernel's proved
+/// interval of its outward normal's angle with `along` within a right angle): then the only
+/// faces facing back are the start cap's, so each line along `along` runs through the lump in
+/// one stretch from the start to the first face it meets. A lump that fails that is refused
+/// ([`ToNext::RunsOnPast`], [`ToNext::Unproved`]), never kept; one holding a piece of the far
+/// cap met no body ([`ToNext::Missed`]).
+///
+/// The prism and the bodies are unchanged.
+///
+/// # Errors
+/// - [`Error::Argument`]: no body, more than [`MAX_BODIES`], or an `along` of no length or not
+///   finite;
+/// - [`Error::Internal`]: a face that comes from neither the prism nor a body, or no piece of
+///   the start cap in either boolean;
+/// - the kernel's errors (those of [`union_all`], [`boolean`] and [`intersect_copies`] too).
+pub fn extrude_to_next(
+    prism: &Body,
+    order: &Order,
+    bodies: &[(&Body, &Order)],
+    along: [f64; 3],
+) -> Result<ToNext> {
+    if bodies.is_empty() || bodies.len() > MAX_BODIES || !along.iter().all(|x| x.is_finite()) {
+        return Err(Error::Argument);
+    }
+    unit_direction(Vec3::new(along[0], along[1], along[2])).map_err(|_| Error::Argument)?;
+    provenance::take::<Origin>()?;
+    let (cur, mapped) = prism.copy_with_order(order)?;
+    let mut tags = Vec::with_capacity(mapped.faces.len());
+    for i in 0..mapped.faces.len() {
+        let angle = prism.face_normal_angle_interval(order, i, along)?;
+        tags.push((
+            Carrier::Face(i),
+            Origin {
+                prism: BTreeSet::from([i]),
+                start: angle.is_some_and(|[lo, _]| lo >= START_CAP_ANGLE),
+                far: angle.is_some_and(|[_, hi]| hi <= CAP_ANGLE),
+                ..Origin::default()
+            },
+        ));
+    }
+    cur.attach(&mapped, tags)?;
+    let mut tools = Vec::with_capacity(bodies.len());
+    for (j, (body, border)) in bodies.iter().enumerate() {
+        let (tool, tmapped) = body.copy_with_order(border)?;
+        let tags = (0..tmapped.faces.len())
+            .map(|fi| {
+                let origin = Origin {
+                    body: BTreeSet::from([(j, fi)]),
+                    ..Origin::default()
+                };
+                (Carrier::Face(fi), origin)
+            })
+            .collect();
+        tool.attach(&tmapped, tags)?;
+        tools.push(tool);
+    }
+    let material = union_all(tools)?;
+    let air = boolean(cur.copy()?, material.copy()?, BooleanOp::Subtract)?;
+    let inside = intersect_copies(&cur, &material)?;
+    let air = air.map(starting).transpose()?.flatten();
+    let inside = inside.map(starting).transpose()?.flatten();
+    let (kept, is_inside) =
+        match (air, inside) {
+            (Some(_), Some(_)) => return Ok(ToNext::Mixed),
+            (Some(k), None) => (k, false),
+            (None, Some(k)) => (k, true),
+            (None, None) => return Err(Error::Internal(
+                "extrude_to_next: no piece of the prism's start cap is left in air or in material"
+                    .into(),
+            )),
+        };
+    let Kept {
+        body,
+        record,
+        rorder,
+        origins,
+        regions,
+        faces,
+    } = kept;
+    // A part that runs on to the far cap met nothing: told first, as the plainest reason.
+    for &f in &faces {
+        if origins.get(f).is_some_and(|o| o.far && !o.start) {
+            let edge = record
+                .edges
+                .iter()
+                .position(|e| e.uses.iter().any(|u| u.face as usize == f))
+                .ok_or_else(|| Error::Internal("extrude_to_next: a far cap with no edge".into()))?;
+            return Ok(ToNext::Missed {
+                near: body.edge_middle(&rorder, edge)?,
+            });
+        }
+    }
+    let mut hit = BTreeSet::new();
+    for &f in &faces {
+        let origin = origins.get(f).ok_or_else(|| {
+            Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            )
+        })?;
+        if origin.start || (!origin.prism.is_empty() && origin.body.is_empty()) {
+            continue;
+        }
+        let Some(&(b, bf)) = origin.body.first() else {
+            return Err(Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            ));
+        };
+        match body.face_normal_angle_interval(&rorder, f, along)? {
+            None => return Ok(ToNext::Unproved { body: b, face: bf }),
+            Some([_, hi]) if hi > BLOCKING_ANGLE => {
+                return Ok(ToNext::RunsOnPast { body: b, face: bf });
+            }
+            Some(_) => {}
+        }
+        // A body face a prism wall lies on bounds the side, not the end.
+        if origin.prism.is_empty() {
+            hit.extend(origin.body.iter().map(|(b, _)| *b));
+        }
+    }
+    let part = record
+        .part(&regions)
+        .map_err(|e| Error::Internal(format!("extrude_to_next: the kept lumps: {e}")))?;
+    let from = part
+        .faces
+        .iter()
+        .map(|&f| {
+            let o = origins.get(f as usize)?;
+            match (o.prism.first(), o.body.first()) {
+                (Some(&p), _) => Some(NextFace::Prism(p)),
+                (None, Some(&(body, face))) => Some(NextFace::Body { body, face }),
+                (None, None) => None,
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            Error::Internal(
+                "extrude_to_next: a face comes from neither the prism nor a body".into(),
+            )
+        })?;
+    Ok(ToNext::Stopped(Next {
+        record: part.brep,
+        from,
+        hit: hit.into_iter().collect(),
+        inside: is_inside,
+    }))
+}
+
+/// The lumps of a boolean's result that hold a piece of a To Next prism's start cap
+/// ([`starting`]), with what each face of the result stands for.
+struct Kept {
+    body: Body,
+    record: Record,
+    rorder: Order,
+    /// Per record face of `body`.
+    origins: Vec<Origin>,
+    /// The material regions of `record` kept.
+    regions: Vec<usize>,
+    /// The record faces of the kept regions.
+    faces: Vec<usize>,
+}
+
+/// The lumps of `body` (a To Next prism less the bodies, or within them) that hold a piece of
+/// the start cap; `None` when none does.
+fn starting(body: Body) -> Result<Option<Kept>> {
+    let (record, rorder) = body.to_record()?;
+    let origins = body
+        .carried::<Origin>(&rorder)?
+        .faces
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect::<Vec<_>>();
+    let mut regions = Vec::new();
+    let mut faces = Vec::new();
+    for r in record.material_regions() {
+        let part = record
+            .part(&[r])
+            .map_err(|e| Error::Internal(format!("extrude_to_next: a lump: {e}")))?;
+        let starts = part
+            .faces
+            .iter()
+            .any(|&f| origins.get(f as usize).is_some_and(|o| o.start));
+        if starts {
+            regions.push(r);
+            faces.extend(part.faces.iter().map(|&f| f as usize));
+        }
+    }
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Kept {
+        body,
+        record,
+        rorder,
+        origins,
+        regions,
+        faces,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sweep::{extrude, Curve, DraftCorner};
-    use crate::{make_box, session};
+    use crate::{make_box, make_cone, make_cylinder, session};
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -1035,5 +1353,125 @@ mod tests {
                 Error::Argument
             );
         }
+    }
+
+    /// What [`extrude_to_next`] kept, or the test fails with what it found.
+    fn next_of(prism: &Body, bodies: &[&Body], along: [f64; 3]) -> ToNext {
+        let (_, order) = prism.to_record().unwrap();
+        let orders: Vec<Order> = bodies.iter().map(|b| b.to_record().unwrap().1).collect();
+        let with: Vec<(&Body, &Order)> = bodies.iter().copied().zip(orders.iter()).collect();
+        extrude_to_next(prism, &order, &with, along).unwrap()
+    }
+
+    /// The kept solid's volume, its hit bodies and whether it started inside.
+    #[track_caller]
+    fn kept(t: ToNext) -> (f64, Vec<usize>, bool) {
+        let ToNext::Stopped(n) = t else {
+            panic!("not stopped: {t:?}");
+        };
+        let (b, _) = Body::from_record(&n.record, true).unwrap();
+        assert_eq!(n.from.len(), n.record.faces.len());
+        (b.volume(1e-9).unwrap(), n.hit, n.inside)
+    }
+
+    /// A 10 x 10 column from z = 0 run up To Next ends on the first face it meets: the volumes
+    /// are its section times the height up to that face.
+    #[test]
+    fn a_prism_to_next_ends_at_the_first_face_in_its_way() {
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+        let up = [0.0, 0.0, 1.0];
+        let column = make_box([0.0; 3], [10.0, 10.0, 50.0]).unwrap();
+        // A slab across it at z = 20 to 22: 10 x 10 x 20, the end on the slab.
+        let slab = make_box([-1.0, -1.0, 20.0], [12.0, 12.0, 2.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&column, &[&slab], up));
+        assert!(close(v, 2000.0) && hit == [0] && !inside, "{v} {hit:?}");
+        // A nearer slab at z = 8 ends it there, whichever comes first.
+        let low = make_box([-1.0, -1.0, 8.0], [12.0, 12.0, 1.0]).unwrap();
+        let (v, hit, _) = kept(next_of(&column, &[&slab, &low], up));
+        assert!(close(v, 800.0) && hit == [1], "{v} {hit:?}");
+        let (v, hit, _) = kept(next_of(&column, &[&low, &slab], up));
+        assert!(close(v, 800.0) && hit == [0], "{v} {hit:?}");
+        // Run down from z = 30 over a block stepped from a top at 20 (x < 5) to one at 10:
+        // 5 x 10 x 10 + 5 x 10 x 20.
+        let down = [0.0, 0.0, -1.0];
+        let column = make_box([0.0, 0.0, -20.0], [10.0, 10.0, 50.0]).unwrap();
+        let step = union_all(vec![
+            make_box([-1.0, -1.0, 0.0], [12.0, 12.0, 10.0]).unwrap(),
+            make_box([-1.0, -1.0, 0.0], [6.0, 12.0, 20.0]).unwrap(),
+        ])
+        .unwrap();
+        let (v, hit, _) = kept(next_of(&column, &[&step], down));
+        assert!(close(v, 1500.0) && hit == [0], "{v} {hit:?}");
+        // A round column of radius 7 down from z = 30 onto a frustum, radius 10 at z = 0 to 5
+        // at z = 10 (its side at z = 2 (10 - r)): 20 x 25 pi = 500 pi over the top disc and
+        // 2 pi r (10 + 2 r) dr from 5 to 7 = 1592 pi / 3 over the ring, 3092 pi / 3 in all.
+        let round = make_cylinder([0.0, 0.0, -20.0], 7.0, 50.0).unwrap();
+        let cone = make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap();
+        let (v, hit, _) = kept(next_of(&round, &[&cone], down));
+        assert!(
+            close(v, 3092.0 * std::f64::consts::PI / 3.0) && hit == [0],
+            "{v}"
+        );
+        // The prism and the bodies are unchanged.
+        assert_eq!(slab.counts().unwrap()[0], 6);
+    }
+
+    /// A profile that starts inside a body runs on to the face it leaves by; one that starts
+    /// partly inside, or that meets no body somewhere, or that runs on past a body's side, is
+    /// refused.
+    #[test]
+    fn a_prism_to_next_from_inside_and_its_refusals() {
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b.abs().max(1.0);
+        let up = [0.0, 0.0, 1.0];
+        let column = make_box([0.0; 3], [10.0, 10.0, 50.0]).unwrap();
+        // Inside a block from z = -5 to 15: kept up to 15, 10 x 10 x 15.
+        let block = make_box([-1.0, -1.0, -5.0], [12.0, 12.0, 20.0]).unwrap();
+        let (v, _, inside) = kept(next_of(&column, &[&block], up));
+        assert!(close(v, 1500.0) && inside, "{v}");
+        // Started on the block's bottom face, z = 0 to 15: the same.
+        let flush = make_box([-1.0, -1.0, 0.0], [12.0, 12.0, 15.0]).unwrap();
+        let (v, _, inside) = kept(next_of(&column, &[&flush], up));
+        assert!(close(v, 1500.0) && inside, "{v}");
+        // Inside a block under half of it only (x < 5): refused as mixed.
+        let half_in = make_box([-1.0, -1.0, -5.0], [6.0, 12.0, 20.0]).unwrap();
+        assert!(matches!(next_of(&column, &[&half_in], up), ToNext::Mixed));
+        // A slab over half of it only: the other half runs on to the far cap at z = 50.
+        let half = make_box([-1.0, -1.0, 20.0], [6.0, 12.0, 2.0]).unwrap();
+        match next_of(&column, &[&half], up) {
+            ToNext::Missed { near } => assert!(close(near[2], 50.0), "{near:?}"),
+            t => panic!("{t:?}"),
+        }
+        // That slab under a whole one at z = 30: the half beside the slab runs on past its
+        // side, over its top face (which faces away from the start). Refused, naming that face.
+        let lid = make_box([-1.0, -1.0, 30.0], [12.0, 12.0, 2.0]).unwrap();
+        let (record, order) = half.to_record().unwrap();
+        match next_of(&column, &[&half, &lid], up) {
+            ToNext::RunsOnPast { body, face } => {
+                assert_eq!(body, 0);
+                let angle = half
+                    .face_normal_angle_interval(&order, face, up)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    angle[0] < std::f64::consts::FRAC_PI_2,
+                    "{angle:?} {}",
+                    record.faces.len()
+                );
+            }
+            t => panic!("{t:?}"),
+        }
+        // No body, or a direction of no length: an argument error.
+        let (_, order) = column.to_record().unwrap();
+        assert_eq!(
+            extrude_to_next(&column, &order, &[], up).unwrap_err(),
+            Error::Argument
+        );
+        let (_, border) = block.to_record().unwrap();
+        assert_eq!(
+            extrude_to_next(&column, &order, &[(&block, &border)], [0.0; 3]).unwrap_err(),
+            Error::Argument
+        );
     }
 }

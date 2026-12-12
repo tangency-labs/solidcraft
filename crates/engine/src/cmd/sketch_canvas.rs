@@ -1,5 +1,6 @@
 //! Canvases (reference images on planes) and decals (images on planar faces).
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::PlaneRef;
@@ -388,10 +389,10 @@ fn straighten(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the points must differ"));
     }
     let line = b - a;
-    let turn = straighten_turn(line.y.atan2(line.x), target.to_radians());
+    let turn = straighten_turn(line.y.det_atan2(line.x), target.to_radians());
     let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
     // The whole image turns about `a`: its angle and its centre.
-    let (sn, cs) = turn.sin_cos();
+    let (sn, cs) = turn.det_sin_cos();
     let r = c.center - a;
     c.center = a + Vec2::new(r.x * cs - r.y * sn, r.x * sn + r.y * cs);
     c.angle = wrap_angle(c.angle + turn);
@@ -566,7 +567,7 @@ fn fill_outline(s: &Session, sketch: u64, [bl, br, tl]: [Vec2; 3]) -> Option<(St
 }
 
 fn dist(a: Vec2, b: Vec2) -> f64 {
-    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+    ((a.x - b.x).det_powi(2) + (a.y - b.y).det_powi(2)).sqrt()
 }
 
 #[cfg(test)]
@@ -677,6 +678,7 @@ mod outline_tests;
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
     use solidcraft_geom::PlaneGeom as _;
@@ -846,6 +848,80 @@ mod tests {
         }
         s.execute("timeline.suppress", &json!({"feature": "Block", "suppressed": false})).unwrap();
         check(&s, 14.0);
+    }
+
+    /// #28794: a canvas or decal on a face of a box, or on a cylinder's cap, stays there when the
+    /// body changes beside it. Pulling a neighbouring face out, or joining a block flush with the
+    /// cap, merges the face with the new one beside it, and a draft or an offset of a neighbour
+    /// rebuilds the body: the face is then no longer marked as the primitive's own, and is found
+    /// by its name, where the image was put.
+    #[test]
+    fn canvases_on_a_primitive_face_stay_when_the_body_changes_beside_it() {
+        let corners = |s: &Session, after: &str| -> Vec<[Vec3; 4]> {
+            let (vals, _) = s.doc.param_values();
+            let state = s.model.state();
+            let of = |canvas: &solidcraft_doc::canvas::Canvas| {
+                let plane = s.doc.canvas_plane(&vals, canvas, &state).unwrap_or_else(|e| panic!("after {after}: {}: {e}", canvas.name));
+                canvas.world_corners(&plane)
+            };
+            s.doc.canvases.iter().map(of).collect()
+        };
+        let block = ("solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        let rod = ("solid.cylinder", json!({"radius": 10, "height": 10}));
+        for (made, at, edit, params, faces) in [
+            (&block, [20, 15, 10], "solid.press_pull", json!({"face": [20, 0, 5], "distance": 5}), 6),
+            (&block, [20, 15, 10], "solid.draft", json!({"faces": [[20, 0, 5]], "neutral": "XY", "angle": 5}), 6),
+            (&block, [20, 15, 10], "solid.offset_face", json!({"faces": [[20, 0, 5]], "distance": 5}), 6),
+            (&rod, [0, 0, 10], "solid.box", json!({"length": 15, "width": 10, "height": 10, "corner": [5, -5, 0], "operation": "join"}), 7),
+        ] {
+            let mut s = Session::default();
+            for (command, with) in [
+                (made.0, made.1.clone()),
+                ("canvas.insert", json!({"path": png(40, 20), "plane": {"face": at}, "name": "Face", "width": 8})),
+                ("canvas.decal", json!({"path": png(40, 20), "face": at, "name": "Decal", "width": 8})),
+            ] {
+                s.execute(command, &with).unwrap_or_else(|e| panic!("{command}: {e}"));
+            }
+            let before = corners(&s, made.0);
+            assert_eq!(before.len(), 2);
+            s.execute(edit, &params).unwrap_or_else(|e| panic!("{edit}: {e}"));
+            // One body, its face under the images one face still.
+            assert_eq!(s.model.state().bodies.iter().map(|b| b.body.face_count()).collect::<Vec<_>>(), [faces], "{edit}");
+            let check = |s: &Session| {
+                for (was, now) in before.iter().zip(corners(s, edit)) {
+                    for (a, b) in was.iter().zip(now) {
+                        let moved = [a.x - b.x, a.y - b.y, a.z - b.z];
+                        assert!(moved.iter().all(|d| d.abs() < 1e-9), "{edit}: the image moved from {a:?} to {b:?}");
+                    }
+                }
+            };
+            check(&s);
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+        }
+    }
+
+    /// An image found again by its face's name (#28794) fares as one on a face that still has its
+    /// mark when its body is made a component: the attachment's owner changed, and both are lost.
+    #[test]
+    fn an_image_found_by_its_face_name_fares_as_a_marked_one_when_its_body_is_made_a_component() {
+        let after = |edit: Option<(&str, serde_json::Value)>| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+            s.execute("canvas.insert", &json!({"path": png(40, 20), "plane": {"face": [20, 15, 10]}, "name": "Face", "width": 8})).unwrap();
+            if let Some((command, params)) = edit {
+                s.execute(command, &params).unwrap();
+            }
+            let plane = |s: &Session| {
+                let (vals, _) = s.doc.param_values();
+                s.doc.canvas_plane(&vals, &s.doc.canvases[0], &s.model.state()).map(|_| ()).map_err(|e| e.to_string())
+            };
+            assert_eq!(plane(&s), Ok(()));
+            s.execute("component.from_bodies", &json!({"bodies": ["Body1"]})).unwrap();
+            plane(&s)
+        };
+        let marked = after(None);
+        let by_name = after(Some(("solid.offset_face", json!({"faces": [[20, 0, 5]], "distance": 5}))));
+        assert_eq!(by_name.is_ok(), marked.is_ok(), "marked: {marked:?}, found by name: {by_name:?}");
     }
 
     /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
@@ -1167,7 +1243,7 @@ mod tests {
             s.execute("canvas.insert", &json!({"path": png(400, 200), "width": 80, "center": [10, 5], "angle": 12, "flip": flip})).unwrap();
             let before = s.doc.canvases[0].clone();
             let a = Vec2::new(a[0], a[1]);
-            let b = a + Vec2::new(dir.cos(), dir.sin()) * 25.0;
+            let b = a + Vec2::new(dir.det_cos(), dir.det_sin()) * 25.0;
             let (ia, ib) = (on_image(&before, a), on_image(&before, b));
             let mut p = json!({"canvas": "Canvas1", "a": [a.x, a.y], "b": [b.x, b.y]});
             if let Some(t) = target {
@@ -1187,7 +1263,7 @@ mod tests {
             assert!((na.dist(nb) - 25.0).abs() < 1e-9, "{case}");
             let want = target.unwrap_or(0.0_f64).to_radians();
             // Parallel to the asked direction (either way along it).
-            assert!((line.x * want.sin() - line.y * want.cos()).abs() < 1e-9, "{case}: {line:?}");
+            assert!((line.x * want.det_sin() - line.y * want.det_cos()).abs() < 1e-9, "{case}: {line:?}");
         }
     }
 

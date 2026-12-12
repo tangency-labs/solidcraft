@@ -25,7 +25,11 @@
 //! stays on one nappe, one circle about the axis bounds the outward normals more tightly.
 //! These bounds also cover full rings whose boxes reach the axis. On a cylinder the ball may
 //! give a loose bound or reach the axis. The exact surface net over the proved UV box can
-//! tighten the bound or supply one where the ball could not.
+//! tighten the bound or supply one where the ball could not. Where neither the ball nor a
+//! one-nappe box gives a bound in the face's own sense on a cylinder or cone (a whole turn, a
+//! side that runs to its apex), every outward normal of a face on one nappe makes one angle
+//! with the axis, which bounds the angle from any direction (`axial_interval`); the net or
+//! either-sense bound still narrows it.
 //!
 //! **Nets** (a B-spline surface; an extrusion of a B-spline generator, through its own net,
 //! the generator's net translated by the extrusion vector times the extrusion range's ends,
@@ -46,11 +50,11 @@
 //! definition's), an extrusion of another generator, a net whose normal vanishes on the box
 //! (a pole, a collapsed side: no cone holds a zero normal) or is not held in a cone below a
 //! quarter turn by the last split, a face whose box is needed but not proved (no loop, a trim
-//! without a certified box, a periodic trim past the seam), a closed-form cone a quarter turn or wider
-//! with no tighter net bound (for example, a large spherical cap), a ball patch whose net
-//! is not certified on its sphere, no candidate point with a normal, a faceuse of another face
-//! or of unknown orientation, a direction of no length, or a construction the kernel refuses
-//! on the way (a refusal is not an error here).
+//! without a certified box, a periodic trim past the seam), a closed-form cone a quarter turn
+//! or wider with no tighter net bound or axial bound (for example, a large spherical cap), a
+//! ball patch whose net is not certified on its sphere, no candidate point with a normal, a
+//! faceuse of another face or of unknown orientation, a direction of no length, or a
+//! construction the kernel refuses on the way (a refusal is not an error here).
 //!
 //! What it gives: where the interval's upper end is below a quarter turn, the projection of
 //! the face along the direction is a local diffeomorphism (near each point, the lines along
@@ -140,8 +144,13 @@ fn interval(
             } else {
                 ConeNormalCircle::of(c)
             };
+            // where neither the ball nor a one-nappe box proves an oriented bound (a whole turn
+            // of a cylinder, a side that runs to its apex), the axial bound of the face's nappe
             let oriented =
-                native_failure(closed_form_interval(k, b, f, fu, surface, d, circle))?.flatten();
+                match native_failure(closed_form_interval(k, b, f, fu, surface, d, circle))? {
+                    Some(Some(bound)) => Some(bound),
+                    _ => native_failure(axial_interval(k, b, f, fu, surface, d))?.flatten(),
+                };
             let other = if c.semi_angle_deg() == 0.0 {
                 native_failure(net_interval(k, b, f, fu, surface, d))?
                     .flatten()
@@ -164,6 +173,101 @@ fn intersect_intervals(first: Option<[f64; 2]>, second: Option<[f64; 2]>) -> Opt
         }
         (first, second) => first.or(second),
     }
+}
+
+/// [`interval`] of a face on one nappe of a cone or on a cylinder, whatever part of a turn
+/// it covers: every normal line of a right circular cone `r = r0 + h tan(a)` makes the same
+/// angle with its axis, `atan2(1, -tan(a) sign(r))` (`pi / 2` on a cylinder), so the
+/// outward normals of a face whose proved box keeps one sign of `r` all lie on one circle
+/// of directions at that angle `beta`, or at `pi - beta`, from the axis, the outward normal
+/// at one point deciding which. From a `d` at `theta` to the axis the circle's angles run
+/// from `|theta - beta|` to `min(theta + beta, 2 pi - theta - beta)`. `None` where the box
+/// is not proved or reaches past the apex, or where the circle gives the whole `0..=pi`.
+fn axial_interval(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    fu: FaceuseId,
+    surface: &Surface,
+    d: Vec3,
+) -> Result<Option<[f64; 2]>> {
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(None);
+    };
+    let position = &c.rev().position;
+    let (o, a) = (position.origin(), position.z_axis());
+    let a_len = a.length();
+    if !(a_len.is_finite() && above(a_len, 0.0)) {
+        return Ok(None);
+    }
+    let a = a / a_len;
+    let (r0, slope) = (c.base_radius(), c.tan_semi_angle());
+    // the generator runs straight, so the radius is affine along it and the corners of the
+    // face's proved UV box bound it over the face
+    let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
+        return Ok(None);
+    };
+    let mut corners = Vec::with_capacity(4);
+    for (nx, ny) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        corners.push(
+            match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
+                Ok(p) => p,
+                Err(SolidError::InvalidInput { .. }) => return Ok(None),
+                Err(e) => return Err(e),
+            },
+        );
+    }
+    let e = gamma(64)
+        * (corners.iter().map(|p| p.length()).fold(0.0, f64::max) + o.length() + r0.abs());
+    // the face may reach the apex, a point with no normal, but not past it into the other
+    // nappe
+    let radii: Vec<f64> = corners
+        .iter()
+        .map(|&p| r0 + slope * (p - o).dot(a))
+        .collect();
+    let m = slope.abs() * 2.0 * e + e;
+    let sign = if radii.iter().all(|&r| r > -m) && radii.iter().any(|&r| r > m) {
+        1.0
+    } else if radii.iter().all(|&r| r < m) && radii.iter().any(|&r| r < -m) {
+        -1.0
+    } else {
+        return Ok(None);
+    };
+    let s = slope * sign;
+    let line = det::atan2(1.0, -s);
+    let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
+    for uv in candidate_uvs(k, b, f, first)? {
+        let p = match qbrep::evaluate_surface_point(k, Some(surface), uv) {
+            Ok(p) => p,
+            Err(SolidError::InvalidInput { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let v = p - o;
+        let q = v - a * v.dot(a);
+        let q_len = q.length();
+        if !(q_len.is_finite() && above(q_len, 0.0)) {
+            continue;
+        }
+        let Some(n) = outward_at(k, b, f, uv, fu)? else {
+            continue;
+        };
+        let sense = n.value.dot(q / q_len - a * s);
+        if !(sense.is_finite() && above(sense.abs(), 0.0)) {
+            continue;
+        }
+        let beta = if sense > 0.0 { line } else { PI - line };
+        let theta = det::atan2(a.cross(d).length(), a.dot(d));
+        if !(beta.is_finite() && theta.is_finite()) {
+            return Ok(None);
+        }
+        let g = gamma(8);
+        let lo = (theta - beta).abs() * (1.0 - g) - g;
+        let hi = (theta + beta).min(2.0 * PI - theta - beta) * (1.0 + g) + g;
+        let (lo, hi) = (lo.max(0.0), hi.min(PI));
+        // the whole range proves nothing
+        return Ok((lo > 0.0 || hi < PI).then_some([lo, hi]));
+    }
+    Ok(None)
 }
 
 /// A bound whose orientation is proved from a point in the ball or the one-nappe box.

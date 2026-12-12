@@ -267,6 +267,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::chamfer_sides(Self::own(body)?, edges, d1, side, flip))
     }
 
+    fn chamfer_end(&self, body: &dyn HeldBody, end: &solidcraft_kernel_api::EndChamfer) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_end(Self::own(body)?, end))
+    }
+
     fn fillet_setback(
         &self,
         body: &dyn HeldBody,

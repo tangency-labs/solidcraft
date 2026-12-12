@@ -56,7 +56,7 @@ fn start_camera() -> Camera {
 /// A design with `bodies` boxes in a row and `sketches` finished, unused circles beside them, so
 /// the scene's box has bodies and sketches to cover.
 fn app(bodies: usize, sketches: usize) -> SolveApp {
-    let mut s = solidcraft_engine::Session::default();
+    let mut s = solidcraft_engine_app::session();
     for i in 0..bodies {
         let corner = [i as f64 * 15.0, 0.0, 0.0];
         s.execute("solid.box", &json!({"length": 10, "width": 8, "height": 6, "corner": corner})).unwrap();

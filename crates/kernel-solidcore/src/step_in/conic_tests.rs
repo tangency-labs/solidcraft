@@ -2,6 +2,7 @@
 //! parallel to its axis meets it in a hyperbola, by a plane parallel to a generator in a
 //! parabola. Hand-written files, volumes against closed forms.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_4, PI};
 
 use super::*;
@@ -88,16 +89,16 @@ fn parabola_piece() -> String {
 fn hyperbola_piece_volume() -> f64 {
     let d = 4.0;
     let s = (H * H - d * d).sqrt();
-    H.powi(3) / 3.0 * (d / H).acos() - 2.0 / 3.0 * d * H * s + d.powi(3) / 3.0 * ((H + s) / d).ln()
+    H.det_powi(3) / 3.0 * (d / H).det_acos() - 2.0 / 3.0 * d * H * s + d.det_powi(3) / 3.0 * ((H + s) / d).det_ln()
 }
 
 /// ∫ from C/2 to H of the part `y ≤ z − C` of the disc of radius z.
 fn parabola_piece_volume() -> f64 {
     let c = 8.0;
     let q: f64 = 2.0 * c * H - c * c;
-    H.powi(3) / 3.0 * (PI - (1.0 - c / H).acos())
-        - (0.4 * q.powf(2.5) + 4.0 / 3.0 * c * c * q.powf(1.5) + 2.0 * c.powi(4) * q.sqrt()) / (24.0 * c * c)
-        + (0.4 * q.powf(2.5) - 2.0 / 3.0 * c * c * q.powf(1.5)) / (4.0 * c * c)
+    H.det_powi(3) / 3.0 * (PI - (1.0 - c / H).det_acos())
+        - (0.4 * q.det_powf(2.5) + 4.0 / 3.0 * c * c * q.det_powf(1.5) + 2.0 * c.det_powi(4) * q.sqrt()) / (24.0 * c * c)
+        + (0.4 * q.det_powf(2.5) - 2.0 / 3.0 * c * c * q.det_powf(1.5)) / (4.0 * c * c)
 }
 
 fn import_piece(text: &str, want: f64) -> StepImport {
@@ -178,7 +179,7 @@ fn a_cone_bounded_only_by_its_base_circle_reaches_its_point() {
     for apex_loop in [false, true] {
         let mut t = String::from(HEAD);
         t += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,-1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n";
-        t += &format!("#5=CONICAL_SURFACE('',#4,{r:.1},{:.15});\n", (r / h).atan());
+        t += &format!("#5=CONICAL_SURFACE('',#4,{r:.1},{:.15});\n", (r / h).det_atan());
         t += "#6=DIRECTION('',(0.,0.,1.));\n#7=AXIS2_PLACEMENT_3D('',#1,#6,#3);\n#8=PLANE('',#7);\n";
         t += &format!("#9=CIRCLE('',#7,{r:.1});\n#10=CARTESIAN_POINT('',({r:.1},0.,0.));\n#11=VERTEX_POINT('',#10);\n");
         t += "#12=EDGE_CURVE('',#11,#11,#9,.T.);\n";

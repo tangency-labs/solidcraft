@@ -21,7 +21,7 @@ path = "src/compute_protocol.rs"
 default = ["profile", "usage-stats", "mesh-convert", "cadir", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-engine/solidcore"]
+solidcore = ["solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
 # Anonymous usage statistics (docs/privacy.md). A build without it has no counting, no notice,
 # no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
@@ -38,6 +38,7 @@ cadir = ["solidcraft-engine/cadir"]
 
 [dependencies]
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-ui-egui = { workspace = true }
 # The window device's request (`window_device_request`).

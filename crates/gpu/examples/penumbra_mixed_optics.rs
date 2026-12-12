@@ -150,6 +150,7 @@ fn beauty(maps: &Path, out: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
         return Err("usage: penumbra_mixed_optics SOURCE_MAP_DIRECTORY NEW_OUTPUT_DIRECTORY".into());

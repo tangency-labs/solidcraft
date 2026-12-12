@@ -26,7 +26,7 @@ fn pos(sk: &Sketch, curve: &str) -> Vec<Vec2> {
 /// A sketch on XY with a dimensioned, constrained rectangle tied to the origin, a circle with a
 /// diameter, an arc, a spline and a point.
 fn drawing() -> (Session, Vec<String>, String) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
     let rect = strs(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}))["curves"]);
     run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", rect[0]), "b": "origin"}));
@@ -124,7 +124,7 @@ fn paste_without_a_position_steps_away_from_the_original_each_time() {
 
 #[test]
 fn every_kind_of_sketch_geometry_pastes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let line = strs(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"]);
     let arc = strs(&run(&mut s, "sketch.arc.three_point", json!({"start": [20, 0], "end": [30, 0], "through": [25, 4]}))["curves"]);
@@ -201,7 +201,7 @@ fn paste_into_another_sketch_lands_on_its_plane() {
 
 #[test]
 fn copy_and_paste_refuse_politely() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     assert!(s.execute("sketch.copy", &json!({"entities": ["l1"]})).is_err());
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     assert!(s.execute("sketch.paste", &json!({})).is_err(), "nothing copied");
@@ -260,7 +260,7 @@ fn clipboard_commands_refuse_parameters_that_are_not_an_object() {
 /// one typed as a number keeps it.
 #[test]
 fn sketch_geometry_pastes_into_another_design_with_values_not_foreign_parameters() {
-    let mut a = Session::default();
+    let mut a = crate::session();
     run(&mut a, "parameters.change", json!({"name": "w", "expression": "1 in"}));
     run(&mut a, "sketch.create", json!({"plane": "XY"}));
     let rect = strs(&run(&mut a, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [30, 15]}))["curves"]);
@@ -271,7 +271,7 @@ fn sketch_geometry_pastes_into_another_design_with_values_not_foreign_parameters
     run(&mut a, "sketch.copy", json!({"entities": rect}));
     let clip = a.sketch_clipboard.clone().unwrap();
 
-    let mut b = Session::default();
+    let mut b = crate::session();
     // Another design with its own `w`, and a sketch with the copied one's id.
     run(&mut b, "parameters.change", json!({"name": "w", "expression": "3 mm"}));
     run(&mut b, "sketch.create", json!({"plane": "XZ"}));
@@ -303,7 +303,7 @@ fn volume(s: &Session) -> f64 {
 /// A design with sketch `Small` (a 10 x 10 square from the origin) extruded 5 mm, then sketch
 /// `Big` (a dimensioned 30 x 20 rectangle tied to the origin) on the same plane.
 fn two_sketches() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Small"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -361,6 +361,34 @@ fn replace_sketch_gives_a_sketch_another_sketchs_contents_and_keeps_its_features
     assert_eq!(s.doc.to_json(), before, "one undo step");
 }
 
+/// A sketch's name belongs to the component that holds it (#11258). The components Left and Right
+/// each hold a sketch `Source`, Left's made first. Replacing Right's `Target` from `Source` takes
+/// Right's own (three lines), not Left's (one line). From the design root, which holds neither,
+/// the shared name is refused with both ids.
+#[test]
+fn replace_sketch_takes_its_source_from_the_component_that_asks() {
+    let mut s = crate::session();
+    let make = |s: &mut Session, name: &str, lines: &[[[f64; 2]; 2]]| {
+        let id = run(s, "sketch.create", json!({"plane": "XY", "name": name}))["sketch"].as_u64().unwrap();
+        for line in lines {
+            run(s, "sketch.line", json!({"points": line}));
+        }
+        run(s, "sketch.finish", json!({}));
+        id
+    };
+    run(&mut s, "component.create", json!({"name": "Left"}));
+    let left = make(&mut s, "Source", &[[[0.0, 0.0], [10.0, 0.0]]]);
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    let right = make(&mut s, "Source", &[[[0.0, 0.0], [10.0, 0.0]], [[0.0, 5.0], [10.0, 5.0]], [[0.0, 9.0], [10.0, 9.0]]]);
+    let target = make(&mut s, "Target", &[[[0.0, 0.0], [1.0, 1.0]]]);
+    assert_eq!(sketch(&s, right).curves.len(), 3);
+    run(&mut s, "sketch.replace", json!({"sketch": target, "from": "Source"}));
+    assert_eq!(sketch(&s, target).curves.len(), 3, "Right's own `Source` came in, not Left's");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let why = s.execute("sketch.replace", &json!({"sketch": target, "from": "Source"})).unwrap_err().to_string();
+    assert!(why.contains(&format!("{left}, {right}")), "{why}");
+}
+
 /// The old contents' dimension parameters go with them, unless something else uses them; a
 /// parameter the user made stays.
 #[test]
@@ -389,7 +417,7 @@ fn replace_sketch_drops_the_old_dimension_parameters_nothing_else_uses() {
 /// from unrelated geometry (30 x 20 x 5 = 3000 mm³ here).
 #[test]
 fn replace_sketch_never_rebinds_a_reference_to_an_old_curve_onto_a_new_one() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Small"}));
     let square = strs(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}))["curves"]);
     run(&mut s, "sketch.finish", json!({}));
@@ -419,7 +447,7 @@ fn replace_sketch_never_rebinds_a_reference_to_an_old_curve_onto_a_new_one() {
 /// Without `keep_ids` the same replace leaves the fillet's edge unknown.
 #[test]
 fn replace_sketch_with_keep_ids_keeps_the_features_built_on_its_curves() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Part"}));
     let square = strs(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}))["curves"]);
     run(&mut s, "sketch.finish", json!({}));
@@ -482,7 +510,7 @@ fn replace_sketch_takes_a_sketch_from_another_design_file() {
     let dir = std::env::temp_dir().join(format!("solidcraft-replace-sketch-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Other.sc");
-    let mut other = Session::default();
+    let mut other = crate::session();
     run(&mut other, "parameters.change", json!({"name": "w", "expression": "1 in"}));
     run(&mut other, "sketch.create", json!({"plane": "XZ", "name": "Plate"}));
     let rect = strs(&run(&mut other, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [25.4, 10]}))["curves"]);
@@ -530,7 +558,7 @@ fn replace_sketch_refuses_bad_requests_and_leaves_the_design_as_it_was() {
 /// constraints (like coincidence to the origin) are still dropped so the copy moves freely (#15664).
 #[test]
 fn copy_paste_keeps_external_equal_constraints_within_same_sketch() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
     let rect1 = strs(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}))["curves"]);
     run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", rect1[0]), "b": "origin"}));
@@ -591,7 +619,7 @@ fn copy_paste_keeps_external_equal_constraints_within_same_sketch() {
 /// referenced curve still exists, and drops them cleanly when that curve was deleted.
 #[test]
 fn cut_paste_keeps_external_equal_while_referenced_curve_exists() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let l1 = strs(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"])[0].clone();
     let l2 = strs(&run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"])[0].clone();
@@ -625,7 +653,7 @@ fn cut_paste_keeps_external_equal_while_referenced_curve_exists() {
 /// the target sketch has a curve with the same id.
 #[test]
 fn external_equal_is_dropped_when_pasting_to_another_sketch_or_design() {
-    let mut a = Session::default();
+    let mut a = crate::session();
     run(&mut a, "sketch.create", json!({"plane": "XY", "name": "A"}));
     let l1 = strs(&run(&mut a, "sketch.line", json!({"points": [[0, 0], [20, 0]]}))["curves"])[0].clone();
     let l2 = strs(&run(&mut a, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"])[0].clone();
@@ -644,7 +672,7 @@ fn external_equal_is_dropped_when_pasting_to_another_sketch_or_design() {
     assert!(!sketch(&a, sb).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Equal { .. })));
 
     // Pasting into another design (even with matching sketch and curve ids) drops the external Equal.
-    let mut b = Session::default();
+    let mut b = crate::session();
     run(&mut b, "sketch.create", json!({"plane": "XY", "name": "A"}));
     let sb2 = b.active_sketch.unwrap();
     assert_eq!(sb2, 1);
@@ -659,7 +687,7 @@ fn external_equal_is_dropped_when_pasting_to_another_sketch_or_design() {
 
 #[test]
 fn copied_spline_keeps_its_guides_and_can_delete_one_after_paste() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let out = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [8, 6], [17, 2], [25, 10], [20, 18], [3, 15]]}));
     let spline = out["curves"][0].as_str().unwrap().to_owned();
@@ -681,7 +709,7 @@ fn copied_spline_keeps_its_guides_and_can_delete_one_after_paste() {
 }
 
 fn spline_with_guides(control: bool) -> (Session, u64, String, Vec<String>) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Source"}));
     let sid = s.active_sketch.unwrap();
     let command = if control { "sketch.spline.control_point" } else { "sketch.spline.fit_point" };

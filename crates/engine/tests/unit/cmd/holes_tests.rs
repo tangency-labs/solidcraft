@@ -2,6 +2,7 @@
 //! hand from each fixture's geometry: a 60 x 40 x 10 plate from the origin, holes entered on its
 //! top face (z = 10) and drilled down (axis [0, 0, -1]).
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -32,7 +33,7 @@ fn at(r: &Value, x: f64, y: f64) -> Value {
 
 #[test]
 fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 6, "name": "Through"}));
     run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "M6", "depth": 8, "name": "Tapped"}));
@@ -68,11 +69,36 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
     assert!(s.execute("inspect.holes", &json!({"body": "Nope"})).is_err());
 }
 
+/// A tapped hole's thread is reported as the hole is cut: a thread given as a text parameter by
+/// the size the parameter comes to now (not its name), and a left-hand designation as left-hand.
+#[test]
+fn a_tapped_holes_thread_is_reported_as_it_is_cut() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "bolt", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "bolt", "depth": 8, "name": "Sized"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6-LH", "depth": 8, "name": "Left"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let left = at(&r, 15.0, 20.0);
+    assert_eq!(left["thread"]["hand"], "left", "{left}");
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M6", "{sized}");
+    // Two specifications: the right-hand M6 and the left-hand one.
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(2), "{r}");
+    // The parameter changed, the hole follows it, and so does what is reported.
+    run(&mut s, "parameters.change", json!({"name": "bolt", "expression": "M8"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M8", "{sized}");
+    assert!(close(&sized["diameter"], 6.8), "the M8 tap drill: {sized}");
+    assert!(r["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["thread"] == "M8")), "{r}");
+}
+
 /// #27480: an extruded ring's inward cylinder exchanges the axial and angular
 /// NURBS directions. Its bore and a cut plate bore have the same physical depth.
 #[test]
 fn an_extruded_washer_bore_measures_thickness_not_circumference() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.25}));
@@ -98,7 +124,7 @@ fn an_extruded_washer_bore_measures_thickness_not_circumference() {
 
 #[test]
 fn a_mirrored_hole_is_reported_where_it_ends_up() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 6, "name": "Through"}));
     run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
@@ -112,7 +138,7 @@ fn a_mirrored_hole_is_reported_where_it_ends_up() {
 
 #[test]
 fn a_patterned_hole_reports_every_copy_and_the_copies_are_one_group() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 6, "name": "Through"}));
     run(&mut s, "solid.pattern.rectangular", json!({"features": ["Through"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 8}));
@@ -135,7 +161,7 @@ fn a_patterned_hole_reports_every_copy_and_the_copies_are_one_group() {
 
 #[test]
 fn a_hole_leaning_off_its_faces_normal_is_flagged_with_the_deviation() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     // 15° off the face's normal, in the XZ plane.
     run(
@@ -162,7 +188,7 @@ fn a_hole_leaning_off_its_faces_normal_is_flagged_with_the_deviation() {
 
 #[test]
 fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(
         &mut s,
@@ -193,9 +219,48 @@ fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
     assert!(sunk.get("counterbore").is_none(), "{sunk}");
 }
 
+/// A countersink with head clearance: the pocket over it reads as a counterbore as wide as the
+/// countersink's rim, and the countersink is found at the pocket's floor, not lost.
+#[test]
+fn a_countersink_under_its_head_clearance_is_reported() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [45, 20, 10], "diameter": 5, "depth": 8, "type": "countersink", "cs_diameter": 10, "head_clearance": 1, "name": "Sunk"}),
+    );
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let sunk = at(&r, 45.0, 20.0);
+    assert!(close(&sunk["diameter"], 5.0) && close(&sunk["depth"], 8.0), "{sunk}");
+    assert!(close(&sunk["countersink"]["diameter"], 10.0) && close(&sunk["countersink"]["angle_deg"], 90.0), "{sunk}");
+    assert!(close(&sunk["counterbore"]["diameter"], 10.0) && close(&sunk["counterbore"]["depth"], 1.0), "{sunk}");
+    // A plain counterbore's flat floor has no countersink.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 20, 10], "diameter": 5, "depth": 8, "type": "counterbore", "cb_diameter": 10, "cb_depth": 1, "name": "Bored"}),
+    );
+    let bored = at(&run(&mut s, "inspect.holes", json!({})), 15.0, 20.0);
+    assert!(bored.get("countersink").is_none(), "{bored}");
+    // A stepped pocket: a 10 mm, 1 mm deep counterbore over an 8 mm countersink's 2 mm head
+    // clearance. The countersink's surface carried on would reach the wider step's floor too, at
+    // 10 mm; it is reported where it starts, 8 mm across.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 20, 10], "diameter": 5, "depth": 8, "type": "countersink", "cs_diameter": 8, "head_clearance": 2, "name": "Stepped"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 1, "base": [30, 20, 9], "operation": "cut", "targets": ["Plate"]}));
+    let stepped = at(&run(&mut s, "inspect.holes", json!({})), 30.0, 20.0);
+    assert!(close(&stepped["countersink"]["diameter"], 8.0) && close(&stepped["countersink"]["angle_deg"], 90.0), "{stepped}");
+    assert!(close(&stepped["counterbore"]["diameter"], 10.0) && close(&stepped["counterbore"]["depth"], 1.0), "{stepped}");
+}
+
 #[test]
 fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     let none = run(&mut s, "inspect.holes", json!({}));
     assert_eq!((none["holes"].clone(), none["groups"].clone(), none["unchecked"].clone()), (json!([]), json!([]), json!([])), "{none}");
@@ -214,7 +279,7 @@ fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() 
 /// cos = -1/2, leaving 240 degrees). A half hole on the far edge is a notch, not a hole.
 #[test]
 fn a_keyway_hole_and_an_edge_breakout_are_holes_but_a_notch_is_not() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     for x in [30.0, 1.5, 60.0] {
         run(&mut s, "solid.cylinder", json!({"base": [x, 20, -1], "radius": 3, "height": 12, "axis": "Z", "operation": "cut", "targets": ["Plate"]}));
@@ -230,7 +295,7 @@ fn a_keyway_hole_and_an_edge_breakout_are_holes_but_a_notch_is_not() {
 
 #[test]
 fn a_blind_hole_with_a_drill_point_is_not_through() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(
         &mut s,
@@ -247,7 +312,7 @@ fn a_blind_hole_with_a_drill_point_is_not_through() {
 /// both is two through holes, neither blind nor missing.
 #[test]
 fn a_hole_through_two_close_fins_is_two_through_holes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 24, "width": 20, "height": 5, "corner": [0, 0, 0], "operation": "new", "body_name": "Fins"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, 5], "operation": "join", "name": "Fin1"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [12, 0, 5], "operation": "join", "name": "Fin2"}));
@@ -261,10 +326,10 @@ fn a_hole_through_two_close_fins_is_two_through_holes() {
 /// and out-of-range tip angles are refused on both `solid.hole` and hole edits.
 #[test]
 fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     let plate_vol = 60.0 * 40.0 * 10.0;
-    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.powi(2) * 5.0;
+    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.det_powi(2) * 5.0;
 
     // 180° is accepted on `solid.hole` and cuts a flat-bottomed cylinder (no extra drill cone).
     run(
@@ -332,7 +397,7 @@ fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
 /// exit face are refused on `solid.hole` and hole edits.
 #[test]
 fn through_all_counterbore_and_countersink_head_clearance_past_exit_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
 
     for bad_cb in [10, 20] {
@@ -407,7 +472,7 @@ fn through_all_counterbore_and_countersink_head_clearance_past_exit_are_refused(
 /// still evaluate cleanly without error via `Model::evaluate`.
 #[test]
 fn saved_055_holes_still_evaluate_without_error() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     plate(&mut s);
     run(
         &mut s,

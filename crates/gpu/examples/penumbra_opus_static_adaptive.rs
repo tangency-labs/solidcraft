@@ -39,6 +39,7 @@ fn render(h: &ImageHost, out: &Path, key: &str, i: u64, s: ProductScene, r: &Ima
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     use solidcraft_geom::MeshGeom;
     use solidcraft_kernel_api::Vec3;
     use solidcraft_render::transmission::Transmission;

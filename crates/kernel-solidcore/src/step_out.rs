@@ -162,6 +162,7 @@ pub fn step_export_bodies_with_pmi(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
     use solidcore_step::p21;
     use solidcraft_geom::prelude::*;
@@ -348,7 +349,7 @@ mod tests {
 
         let r = 5.0_f64;
         let side = 40.0_f64;
-        let expected = side.powi(3) - 2.0 * PI * r * r * side + 16.0 * r.powi(3) / 3.0;
+        let expected = side.det_powi(3) - 2.0 * PI * r * r * side + 16.0 * r.det_powi(3) / 3.0;
 
         // Case 1: primitive cylinders along Z and X through the block centre.
         let block = crate::box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap();

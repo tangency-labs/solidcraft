@@ -144,7 +144,7 @@ pub struct SeamAngleEnclosure {
 struct Side {
     net: NetSurface,
     w: NurbsCurve,
-    collapsed: Vec<(bool, bool, V3<f64>)>,
+    collapsed: Vec<(bool, bool, V3<Ivl>)>,
     last_gap: core::cell::Cell<Option<([u64; 2], Option<f64>)>>,
     last_reach: core::cell::Cell<Option<([u64; 5], Option<f64>)>>,
 }
@@ -774,7 +774,7 @@ fn partials_hull_over(
 /// [`FOOT_GROWTHS`] strips.
 fn apex_cones(
     net: &NetSurface,
-    (across_u, at_max, apex): (bool, bool, V3<f64>),
+    (across_u, at_max, a): (bool, bool, V3<Ivl>),
     (wu, wv): (Ivl, Ivl),
     gap: f64,
     c: V3<Ivl>,
@@ -806,11 +806,6 @@ fn apex_cones(
     if !(w_off.is_finite() && w_across.lo >= across.lo && w_across.hi <= across.hi) {
         return Ok(None);
     }
-    let a = V3 {
-        x: Ivl::from(apex.x),
-        y: Ivl::from(apex.y),
-        z: Ivl::from(apex.z),
-    };
     let Some(ca) = norm_hi(v_sub(c, a)) else {
         return Ok(None);
     };
@@ -1665,6 +1660,96 @@ mod tests {
             "{e:?} against {angle:e}"
         );
         assert!(e.upper <= angle + 1.0e-4, "{e:?}");
+    }
+
+    /// A rational triangular patch with distinct weights `[1, 1/sqrt(2), 1]` along its
+    /// collapsed apex `(1, 0, 0)` satisfies exact projective equality (`x_i * w_0 == x_0 * w_i`)
+    /// so `S(s, 1) == (1, 0, 0)` and `S_s(s, 1) == 0` identically; `NetSurface::collapsed_sides`
+    /// detects it and `seam_angle_enclosure` encloses the angle up to the apex. Conversely, a
+    /// far-from-origin rational boundary whose weighted coordinates round by 1 ulp is not
+    /// identically constant in real arithmetic and must NOT be returned as an exact apex.
+    #[test]
+    fn a_rational_triangle_with_varying_weights_is_enclosed_up_to_its_apex() {
+        let k = Kernel::default();
+        let a = 2.0e-3_f64;
+        let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+        let net = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+            ],
+            vec![
+                CPoint::new(0.0, 0.5 * w_mid, 0.5 * a * w_mid, w_mid),
+                CPoint::new(w_mid, 0.0, 0.0, w_mid),
+            ],
+            vec![
+                CPoint::new(0.0, 1.0, a, 1.0),
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+            ],
+        ];
+        let s = NurbSurface::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let triangle = Surface::from(BSplineSurface::from_nurb(s, false));
+        let probe = [crate::math::Point2::new(0.5, 0.5)];
+        let net_srf = NetSurface::of(&k, &triangle, &probe).unwrap().unwrap();
+        assert_eq!(net_srf.collapsed_sides().len(), 1);
+
+        let flat = leaning(0.0, 0.0);
+        let angle = det::atan(a);
+        // On a rational net with varying u-weights, interval evaluation of `S_uv` over a
+        // coarse apex part carries the dependency width of `D'(u) D(u) - D(u) D'(u)`, so the
+        // proved upper bound is looser than on the bilinear non-rational triangle, but still
+        // closes to a finite enclosure holding `angle` (whereas without `collapsed_sides`
+        // detecting the varying-weight apex, `seam_angle_enclosure` returns `None`).
+        let e = seam_angle_enclosure(
+            &k,
+            &x_axis(),
+            Extent1d::from_min_max(0.0, 1.0),
+            [&triangle, &flat],
+            0.5,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            e.lower <= angle && angle <= e.upper,
+            "{e:?} against {angle:e}"
+        );
+        assert!(e.upper <= 0.5, "{e:?}");
+
+        // Far-from-origin rounded rational boundary: fl(100000.3 * w_mid) / w_mid != 100000.3
+        // in real arithmetic, so NetSurface::collapsed_sides must not claim S_s(s, 1) == 0.
+        let x_far = 100_000.3_f64;
+        let rounded_net = vec![
+            vec![
+                CPoint::new(x_far - 1.0, 0.0, 0.0, 1.0),
+                CPoint::new(x_far, 0.0, 0.0, 1.0),
+            ],
+            vec![
+                CPoint::new((x_far - 1.0) * w_mid, 0.5 * w_mid, 0.5 * a * w_mid, w_mid),
+                CPoint::new(x_far * w_mid, 0.0, 0.0, w_mid),
+            ],
+            vec![
+                CPoint::new(x_far - 1.0, 1.0, a, 1.0),
+                CPoint::new(x_far, 0.0, 0.0, 1.0),
+            ],
+        ];
+        let rounded_s = NurbSurface::new(
+            rounded_net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let rounded_tri = Surface::from(BSplineSurface::from_nurb(rounded_s, false));
+        let rounded_ns = NetSurface::of(&k, &rounded_tri, &probe).unwrap().unwrap();
+        assert!(rounded_ns.collapsed_sides().is_empty());
     }
 
     /// Fact 1b narrows a box of feet to the nearest point's, inside the domain and on its

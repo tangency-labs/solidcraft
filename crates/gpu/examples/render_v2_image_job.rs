@@ -25,6 +25,7 @@ fn refuse(session: &mut Session, params: &Value, expected: &str) -> Result<Strin
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let output = std::env::args_os().nth(1).ok_or("usage: render_v2_image_job NEW_OUTPUT_DIR")?;
     let out = Path::new(&output);
     fs::create_dir(out)?;

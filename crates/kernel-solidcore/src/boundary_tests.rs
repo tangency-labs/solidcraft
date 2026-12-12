@@ -3,10 +3,11 @@
 //! approximation.
 
 use super::*;
+use cad_geom::det::DetMath;
 
 /// The angle between two vectors, in degrees.
 fn angle_deg(a: Vec3, b: Vec3) -> f64 {
-    (a.normalized().unwrap().dot(b.normalized().unwrap())).clamp(-1.0, 1.0).acos().to_degrees()
+    (a.normalized().unwrap().dot(b.normalized().unwrap())).clamp(-1.0, 1.0).det_acos().to_degrees()
 }
 
 /// The geometric shape of a surface curve from its first three derivatives along it: the unit
@@ -19,7 +20,7 @@ fn shape_of(d1: Vec3, d2: Vec3, d3: Vec3) -> (Vec3, Vec3, Vec3) {
     let nn = d2 - t * d2.dot(t);
     let np = d3 - t * d3.dot(t) - tp * d2.dot(t) - t * d2.dot(tp);
     let kappa = np * (sigma * sigma) - nn * (2.0 * d1.dot(d2));
-    (t, nn * (1.0 / (sigma * sigma)), kappa * (1.0 / (sigma.powi(5))))
+    (t, nn * (1.0 / (sigma * sigma)), kappa * (1.0 / (sigma.det_powi(5))))
 }
 
 /// Across a boundary: five samples a step `h` apart, `into` the patch from the parameter `(u, v)`,
