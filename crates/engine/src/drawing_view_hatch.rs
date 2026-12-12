@@ -19,6 +19,13 @@
 //!   refuses (a budget, an uncertain contact) is drawn unhatched, and the view says which and why.
 //! - A cut face narrower than its spacing everywhere would get one line at most, so it is painted
 //!   solid instead, as drafting does for thin parts.
+//! - **A part of a material its drawing gives a hatch takes that hatch's pattern** (#30410,
+//!   [`MaterialHatch`]) instead of the plain lines, scaled and turned as the drawing says. Its seed
+//!   is the material's name, so parts of one material start from the same hatch, and the screen's
+//!   rule still tells touching parts apart: one it turns is drawn a quarter turn further, one it
+//!   colours differently gets its pattern's spacing changed as a plain hatch's would be. A part with
+//!   no material, or one the list leaves out, keeps the plain lines. A pattern the hatcher refuses
+//!   over a part's faces leaves that part on the plain lines, and the view says why.
 
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_4;
@@ -26,6 +33,7 @@ use std::f64::consts::FRAC_PI_4;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::hatch::Pattern;
+use solidcraft_doc::drawing::material_hatch::{self, MaterialHatch};
 use solidcraft_doc::drawing::view::Cut;
 use solidcraft_feature_drawing::ops::section_reach::{self as section, JogEdge as Drawn};
 use solidcraft_geom::drawing_view::ViewFrame;
@@ -39,7 +47,7 @@ use solidcraft_kernel::hatch::Mark;
 use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin, History};
 use solidcraft_kernel::hlr::SilhouetteClip;
 use solidcraft_kernel::{Body, PlanarPiece};
-use solidcraft_viewport::hatch::{CutPart, HATCH_COLOURS, hatches as pick, seed};
+use solidcraft_viewport::hatch::{CutPart, HATCH_COLOURS, Hatch, hatches as pick, seed};
 
 use super::{SectionEdges, ShownSet};
 use crate::mesh_lines::EdgeClip;
@@ -72,10 +80,13 @@ const MAX_SPLINE_SAMPLES: usize = 1024;
 pub struct BodyHatch {
     /// The body's index among the shown set's.
     pub shown: usize,
-    /// Its lines' angle on paper, in radians: π/4 or 3π/4.
+    /// Its lines' angle on paper, in radians: π/4 or 3π/4 for plain lines, or how far a material's
+    /// pattern is turned.
     pub angle: f64,
-    /// Its lines' spacing, in paper millimetres.
+    /// Its lines' spacing, in paper millimetres: the narrowest of a material pattern's.
     pub spacing_mm: f64,
+    /// The material whose pattern it is hatched with; none for plain lines.
+    pub material: Option<String>,
     /// Painted solid: its cut faces are too thin to hatch.
     pub filled: bool,
     /// Its cut faces, on paper.
@@ -96,6 +107,9 @@ pub struct Hatching {
     /// Bodies hatched where a face of their own may be hatched too ([`CutFaces::InDoubt`]): their
     /// index among the shown set's, and why.
     pub doubted: Vec<(usize, String)>,
+    /// Bodies of a listed material hatched with plain lines instead, because the hatcher refused
+    /// the material's pattern over their faces: their index among the shown set's, and why.
+    pub plain: Vec<(usize, String)>,
 }
 
 /// How a section tells its cut faces among its faces that lie in the plane and face out of the kept
@@ -140,6 +154,19 @@ impl CoplanarFace {
 /// `group`: each body whose cut faces read exactly, in the shown set's order. A body is hatched
 /// whole or not at all.
 pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -> Hatching {
+    hatches_by_material(set, cut, frame, group, &[], &|_| None)
+}
+
+/// [`hatches`], each body of a material `list` gives a hatch drawn with its pattern ([`MaterialHatch`]).
+/// `material` names a body's material by the body's name, or none.
+pub fn hatches_by_material(
+    set: &ShownSet,
+    cut: &Cut,
+    frame: &ViewFrame,
+    group: LineGroup,
+    list: &[MaterialHatch],
+    material: &dyn Fn(&str) -> Option<String>,
+) -> Hatching {
     let Ok(planes) = cut.line.planes(&cut.parent) else {
         return Hatching::default();
     };
@@ -187,29 +214,59 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
             out.doubted.push((at, DOUBT.into()));
         }
         let tolerance_mm = body.body.planar_edges_tolerance() * map.scale();
-        cut_faces.push((at, body.name.as_str(), regions, tolerance_mm));
+        let listed = if list.is_empty() { None } else { material(&body.name).and_then(|m| material_hatch::for_material(list, &m)) };
+        cut_faces.push((at, body.name.as_str(), listed, regions, tolerance_mm));
         outlines.push(segs);
     }
-    // The screen's rule picks each hatch from the cut faces' outlines on paper, flat on z = 0.
-    let parts: Vec<CutPart> = cut_faces.iter().zip(&outlines).map(|((_, name, _, _), segments)| CutPart { seed: seed(name), segments }).collect();
+    // The screen's rule picks each hatch from the cut faces' outlines on paper, flat on z = 0. A
+    // listed material seeds its parts' hatches, so they start from one and differ only to tell
+    // touching parts apart.
+    let seed_of = |name: &str, listed: Option<&MaterialHatch>| listed.map_or_else(|| seed(name), |h| seed(&h.material.to_ascii_lowercase()));
+    let parts: Vec<CutPart> =
+        cut_faces.iter().zip(&outlines).map(|((_, name, listed, _, _), segments)| CutPart { seed: seed_of(name, *listed), segments }).collect();
     let picked = pick(&parts, Vec3::Z);
     let base = SPACING_LINES * LineKind::Thin.width_mm(group);
     let jobs: Vec<_> = cut_faces
         .into_iter()
         .zip(picked)
-        .map(|((shown, _, regions, tolerance_mm), hatch)| {
-            let angle = if hatch.turned() { 3.0 * FRAC_PI_4 } else { FRAC_PI_4 };
-            let spacing_mm = base * SPACINGS.get(hatch.colour()).copied().unwrap_or(1.0);
-            (shown, regions, angle, spacing_mm, tolerance_mm)
+        .map(|((shown, name, listed, regions, tolerance_mm), hatch)| {
+            let plain = (if hatch.turned() { 3.0 * FRAC_PI_4 } else { FRAC_PI_4 }, base * spacing(hatch.colour()));
+            let material = listed.map(|listed| {
+                // How the rule moved this part away from its material's own hatch.
+                let own = Hatch::own(seed_of(name, Some(listed)));
+                let quarter = hatch.turned() != own.turned();
+                let factor = spacing((hatch.colour() + HATCH_COLOURS - own.colour()) % HATCH_COLOURS);
+                let angle = listed.angle + if quarter { std::f64::consts::FRAC_PI_2 } else { 0.0 };
+                (listed.material.clone(), listed.drawn(quarter, factor), angle, listed.spacing_mm(factor))
+            });
+            (shown, regions, plain, material, tolerance_mm)
         })
         .collect();
-    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, _)| {
+    let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, (angle, spacing_mm), material, _)| {
+        // A material's pattern, or the plain lines when there is none or the hatcher refuses it.
+        let patterned = material.as_ref().map(|(_, pattern, _, spacing_mm)| {
+            let filled = regions.iter().all(|r| thin(r, *spacing_mm));
+            if filled { Ok(Vec::new()) } else { pattern_across(regions, pattern) }.map(|strokes| (filled, strokes))
+        });
+        let refused = match patterned {
+            Some(Ok((filled, strokes))) => return ((filled, Ok(strokes)), None),
+            Some(Err(why)) => Some(why),
+            None => None,
+        };
         let filled = regions.iter().all(|r| thin(r, *spacing_mm));
         let strokes = if filled { Ok(Vec::new()) } else { lines_across(regions, *angle, *spacing_mm, offset) };
-        (filled, strokes)
+        ((filled, strokes), refused)
     });
-    for ((shown, mut regions, angle, spacing_mm, tolerance_mm), result) in jobs.into_iter().zip(hatched) {
-        match result {
+    for ((shown, mut regions, (angle, spacing_mm), material, tolerance_mm), result) in jobs.into_iter().zip(hatched) {
+        let (angle, spacing_mm, material) = match (result.as_ref().and_then(|(_, refused)| refused.as_ref()), material) {
+            (None, Some((name, _, angle, spacing_mm))) => (angle, spacing_mm, Some(name)),
+            (Some(why), Some((name, ..))) => {
+                out.plain.push((shown, format!("{name}'s hatch: {why}")));
+                (angle, spacing_mm, None)
+            }
+            (_, None) => (angle, spacing_mm, None),
+        };
+        match result.map(|(done, _)| done) {
             Some((filled, Ok(strokes))) => {
                 if filled {
                     for region in &mut regions {
@@ -218,7 +275,7 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
                         }
                     }
                 }
-                out.bodies.push(BodyHatch { shown, angle, spacing_mm, filled, regions, strokes });
+                out.bodies.push(BodyHatch { shown, angle, spacing_mm, material, filled, regions, strokes });
             }
             Some((_, Err(why))) => out.refused.push((shown, why)),
             None => out.refused.push((shown, "hatch worker failed".into())),
@@ -248,6 +305,25 @@ fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
         closed.push(Seg2::Line { a, b });
     }
     ring.segs = closed;
+}
+
+/// A plain hatch's spacing for screen colour `colour`, as a share of the base spacing.
+fn spacing(colour: usize) -> f64 {
+    SPACINGS.get(colour).copied().unwrap_or(1.0)
+}
+
+/// `pattern`'s lines across the cut faces, each followed as a closed polygon ([`polygonal`]), or the
+/// hatcher's refusal. A pattern's dots are left out: a section's strokes are lines.
+fn pattern_across(regions: &[Region2], pattern: &Pattern) -> std::result::Result<Vec<Seg2>, String> {
+    let mut out = Vec::new();
+    for region in regions {
+        let marks = pattern.marks(&polygonal(region)).map_err(|e| e.to_string())?;
+        out.extend(marks.into_iter().filter_map(|mark| match mark {
+            Mark::Line { a, b } => Some(Seg2::Line { a, b }),
+            Mark::Dot { .. } => None,
+        }));
+    }
+    Ok(out)
 }
 
 /// Plain lines at `angle`, `spacing_mm` apart across the cut faces, each followed as a closed
@@ -824,7 +900,7 @@ mod tests {
             let filled = regions.iter().all(|r| thin(r, spacing_mm));
             let strokes = if filled { Ok(Vec::new()) } else { lines_across(&regions, angle, spacing_mm, false) };
             match strokes {
-                Ok(strokes) => serial.bodies.push(BodyHatch { shown, angle, spacing_mm, filled, regions, strokes }),
+                Ok(strokes) => serial.bodies.push(BodyHatch { shown, angle, spacing_mm, material: None, filled, regions, strokes }),
                 Err(why) => serial.refused.push((shown, why)),
             }
         }

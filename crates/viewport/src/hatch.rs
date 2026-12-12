@@ -32,6 +32,11 @@ impl Hatch {
         self.0 % 2 == 1
     }
 
+    /// The hatch `seed` picks for a part that touches no other ([`seed`]).
+    pub fn own(seed: u64) -> Hatch {
+        Hatch((mix(seed) % HATCHES as u64) as u8)
+    }
+
     fn of(colour: usize, turned: bool) -> Hatch {
         Hatch(((colour % HATCH_COLOURS) * 2 + usize::from(turned)) as u8)
     }
@@ -69,7 +74,7 @@ fn assign(parts: &[CutPart], neighbours: &HashMap<usize, Vec<usize>>) -> Vec<Hat
     for i in order {
         let Some(part) = parts.get(i) else { continue };
         let taken: Vec<Hatch> = neighbours.get(&i).into_iter().flatten().filter_map(|j| out.get(*j).copied().flatten()).collect();
-        let own = Hatch((mix(part.seed) % HATCHES as u64) as u8);
+        let own = Hatch::own(part.seed);
         let candidates = (0..HATCH_COLOURS).flat_map(|k| {
             let colour = own.colour() + k;
             [Hatch::of(colour, own.turned()), Hatch::of(colour, !own.turned())]

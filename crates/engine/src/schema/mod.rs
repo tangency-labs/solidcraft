@@ -92,6 +92,7 @@ pub mod drawing_fill;
 pub mod drawing_gdt;
 pub mod drawing_hardware_callout;
 pub mod drawing_image;
+pub mod drawing_material_hatch;
 pub mod drawing_model_dimensions;
 pub mod drawing_note;
 pub mod drawing_object;

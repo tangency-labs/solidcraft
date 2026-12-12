@@ -358,3 +358,26 @@ fn a_template_drops_gdt_and_symbols_with_their_views() {
     assert_eq!(kept.symbol, created.symbols.iter().next().unwrap().id, "it names the new drawing's symbol");
     assert_eq!((d.feature_frames.len(), d.datum_features.len(), d.placed_symbols.len()), (1, 1, 2), "the source drawing is unchanged");
 }
+
+/// A template's hatch for each material (#30410) is saved with it and comes with every new drawing
+/// made from it. Applied to a drawing, it replaces the drawing's hatch for the same material (named
+/// in any case) and adds the ones the drawing lacks; the drawing's own others stay.
+#[test]
+fn a_templates_material_hatches_come_with_its_drawings() {
+    use super::super::hatch::Pattern;
+    use super::super::material_hatch::MaterialHatch;
+    let hatch = |material: &str, pattern: Pattern, scale: f64| MaterialHatch { material: material.into(), pattern, scale, angle: 0.0 };
+    let mut template = made("iso-a3-part");
+    template.material_hatches = vec![hatch("Plywood", Pattern::lines_45(), 3.0), hatch("MDF", Pattern::cross_hatch(), 2.0)];
+    check(&template).unwrap();
+    let read = read(&template.to_json().unwrap()).unwrap();
+    assert_eq!(read.material_hatches, template.material_hatches);
+    let made_from = instantiate(&template, "Cabinet", &BTreeSet::from([template.id]), &mut IdSource::seeded(2)).unwrap();
+    assert_eq!(made_from.material_hatches, template.material_hatches);
+
+    let mut d = made("iso-a3-part");
+    d.material_hatches = vec![hatch("plywood", Pattern::cross_hatch(), 1.0), hatch("Oak", Pattern::lines_45(), 2.0)];
+    let (applied, _) = apply(&d, &template, &mut IdSource::seeded(3)).unwrap();
+    let names: Vec<(&str, &str, f64)> = applied.material_hatches.iter().map(|h| (h.material.as_str(), h.pattern.name.as_str(), h.scale)).collect();
+    assert_eq!(names, [("Plywood", "LINES_45", 3.0), ("Oak", "LINES_45", 2.0), ("MDF", "CROSS_HATCH", 2.0)]);
+}
