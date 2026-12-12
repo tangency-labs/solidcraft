@@ -3874,7 +3874,6 @@ fn show_menu(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(item) = crate::pen_wheel::show(app, ctx, at, &list) {
             run_item(app, &item, at);
         }
-        // More… shows the list from the next frame on.
         app.menu.shown = false;
         return;
     }
@@ -5021,7 +5020,7 @@ mod tests {
 
     /// A pen's right-click (here its barrel button set to Right-click) opens the view's menu as
     /// the pen wheel on the press. Let go where it pressed and it stays for a tap; a tap on More
-    /// opens the usual list, a flick to More does too, and Esc closes the wheel. With the setting
+    /// opens the category ring, a flick to More does too, and Esc closes the wheel. With the setting
     /// on Menu, or from a mouse, the list opens as before.
     #[test]
     fn a_pen_right_click_opens_the_pen_wheel_and_a_mouse_keeps_the_menu() {
@@ -5070,13 +5069,13 @@ mod tests {
         let more = h.at(&json!({"handle": format!("radial:{}", crate::pen_wheel::MORE)})).unwrap();
         let more = pos2(more[0] as f32, more[1] as f32);
         tap(&mut h, more);
-        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "More opens the list");
+        assert!(crate::pen_wheel::is_open(&h.app), "More opens the categories");
         close(&mut h.app);
         h.frame();
 
-        // A flick toward More and a release there opens the list too.
+        // A flick toward More and a release there opens the categories too.
         barrel(&mut h, more);
-        assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none(), "a flick to More opens the list");
+        assert!(crate::pen_wheel::is_open(&h.app), "a flick to More opens the categories");
         close(&mut h.app);
         h.frame();
 
@@ -5130,7 +5129,7 @@ mod tests {
             let button =
                 |pressed| egui::Event::PointerButton { pos: more, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
             h.frame_with(vec![egui::Event::PointerMoved(more), button(true)]);
-            assert!(h.app.viewport.context_menu.is_some() && h.app.menu.wheel.is_none());
+            assert!(crate::pen_wheel::is_open(&h.app));
             h.frame_with(vec![
                 button(false),
                 egui::Event::Key {
