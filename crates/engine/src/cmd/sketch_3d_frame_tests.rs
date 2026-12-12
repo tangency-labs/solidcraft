@@ -2955,3 +2955,16 @@ fn move_copy_3d_fully_fixed_line_stays_fixed() {
     assert_eq!(s.doc.to_json(), before);
     assert_eq!(stored_wire(&s, sketch, &line).fit.len(), 2);
 }
+
+#[test]
+fn move_copy_3d_line_with_fixed_start_moves_free_end() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    let before = stored_wire(&s, sketch, &line);
+    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,4],"z":2}));
+    let after = stored_wire(&s, sketch, &line);
+    // The start stays pinned; the free end reaches its translated target.
+    assert!((after.fit[0] - before.fit[0]).len() < 1e-6);
+    assert!((after.fit[1] - before.fit[1] - Vec3::new(3.0, 4.0, 2.0)).len() < 1e-6);
+}
