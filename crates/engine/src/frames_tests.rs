@@ -2493,6 +2493,37 @@ fn split_face_tool_point_ignores_an_unused_plane() {
     assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
 }
 
+/// An isoparametric curve in a sketch of a part moved and turned in the assembly, with the part or
+/// another component active, run along a direction given in the world as its face pick is: the
+/// curve crosses the block's 30 x 20 top along the diagonal that direction is where the part is
+/// shown, from (5, 0) to (25, 20), as on the part left where it was. The face was found where it
+/// is shown, but the direction was read unturned, so the curve ran askew.
+#[test]
+fn an_isoparametric_curve_on_a_moved_and_turned_part_runs_along_the_direction_shown() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Block"}));
+    };
+    for placing in PLACINGS {
+        let (mut s, frame) = turned_part(block, true, placing);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+        let d = solidcraft_doc::apply_vector(&frame, Vec3::new(1.0, 1.0, 0.0));
+        run(&mut s, "sketch.isoparametric_curve", json!({"face": shown(&frame, 15.0, 10.0, 10.0), "direction": [d.x, d.y, d.z]}));
+        let sketch_frame = s.active_component_frame();
+        run(&mut s, "sketch.finish", json!({}));
+        let wires = run(&mut s, "sketch.inspect", json!({"sketch": "Mark"}))["wires"].clone();
+        let to_part = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(&frame).unwrap(), &sketch_frame);
+        let mut ends: Vec<Vec3> = wires
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|w| [w["start"].clone(), w["end"].clone()])
+            .map(|e| solidcraft_doc::apply_point(&to_part, Vec3::new(e[0].as_f64().unwrap(), e[1].as_f64().unwrap(), e[2].as_f64().unwrap())))
+            .collect();
+        ends.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(ends.len() == 2 && near(ends[0], Vec3::new(5.0, 0.0, 10.0)) && near(ends[1], Vec3::new(25.0, 20.0, 10.0)), "{placing:?}: {ends:?}");
+    }
+}
+
 /// Fold, Jog and Unfold on a sheet in a part moved and turned, with the part, the root or another
 /// component active, the moves captured or not (#30845): the line and the fixed point picked where
 /// the sheet is shown give the sheet the shape the same picks give it in the part left where it
