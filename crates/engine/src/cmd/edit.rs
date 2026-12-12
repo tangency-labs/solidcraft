@@ -4137,6 +4137,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .chain(super::features_more::COMMANDS)
         .chain(super::dogbone::COMMANDS)
+        .chain(super::parting_draft::COMMANDS)
         .chain(super::cell_grid::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
@@ -5049,7 +5050,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if matches!(new.kind, FeatureKind::FrameMember { .. }) {
             slot.body_names.clear();
         }
-        slot.kind = new.kind;
+        let mut kind = new.kind;
+        // A Parting Draft names its two sides by the plane's normal when it was made: an edit
+        // that keeps the plane keeps that normal, so a plane reversed upstream since doesn't swap
+        // the sides when only the angle or method changes.
+        if let (FeatureKind::PartingDraft { plane: was, normal: kept, .. }, FeatureKind::PartingDraft { plane, normal, .. }) = (&old.kind, &mut kind)
+            && was == &*plane
+        {
+            *normal = *kept;
+        }
+        slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
                 slot.pattern_names_in_order = slot.pins_every_body_name();

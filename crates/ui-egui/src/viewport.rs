@@ -10141,6 +10141,26 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     }
+    // Parting Draft's Keep undrafted faces (#12626) are drawn in their own colour, apart from the
+    // selection's blue and the preview's blue and red: taken out of the selection here.
+    let kept_faces: Vec<(String, usize)> = app
+        .dialog
+        .as_ref()
+        .filter(|d| matches!(d.kind, crate::dialogs::Kind::PartingDraft { .. }))
+        .and_then(|d| d.inputs.get(2))
+        .map(|inp| {
+            inp.items
+                .iter()
+                .filter_map(|x| match x {
+                    Sel::Face { body, index, .. } => Some((body.clone(), *index)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !kept_faces.is_empty() {
+        sel.retain(|x| !matches!(x, Sel::Face { body, index, .. } if kept_faces.iter().any(|(b, i)| b == body && i == index)));
+    }
     // Align's From and To faces and edges, each in its own colour (drawn after the rest).
     let mut align_picks = crate::dialogs_align::coloured_picks(app);
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
@@ -10756,6 +10776,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 }
             }
             _ => {}
+        }
+    }
+    // A kept face stays exactly where it is, so it is drawn over a live preview too (unlike a
+    // selection on the body the preview stands in for, whose faces would fight with it), and after
+    // the selection, so a whole selected body's fill doesn't cover it.
+    for (body, index) in &kept_faces {
+        if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body)) {
+            face_tris(&mut feedback, &shown(b), *index, c4(t.sel_face_kept), true);
+            hidden_face_outline(&mut feedback, &drawn(b), *index, t.sel_face_kept);
         }
     }
     let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };

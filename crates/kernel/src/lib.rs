@@ -99,12 +99,12 @@ mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
-    delete_faces_grown, draft, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each,
-    fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails,
-    mirror_symmetric, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell,
-    sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep,
-    sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep,
-    wedge,
+    delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet,
+    fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
+    loft_with_rails, mirror_symmetric, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole,
+    revolve_whole_sides, shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed,
+    split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus,
+    transform_face, trim_keep, wedge,
 };
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
@@ -126,7 +126,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, RailFit, SweepOrientation,
+    TrimKeep,
 };
 
 /// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
@@ -217,8 +218,8 @@ pub use axes::{
 };
 pub use continuity::{Builds, built_by, continuity_levels};
 pub use measure::{
-    BodyMeasure, MassMeasure, TopoCounts, box_levels, levels_along, levels_along_direction, measure, measure_inertia, measure_many, measure_mass,
-    measure_mass_many, reach_past, reaches_past_plane,
+    BodyMeasure, MassMeasure, TopoCounts, box_levels, faces_on_pull_plane, levels_along, levels_along_direction, measure, measure_inertia,
+    measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
     CylinderFace, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
@@ -228,6 +229,8 @@ pub use picks::{
 pub use projection::{PlanarPiece, PlanarSpline};
 pub use rigor::with_rigor;
 pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
+/// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
+pub use solidcraft_kernel_api::pull_side;
 pub use validity::{SmlibCheck, Validity, largest_gap, validity};
 
 use solidcraft_kernel_api::OpKind;

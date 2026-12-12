@@ -1,0 +1,156 @@
+//! Parting Draft (`solid.parting_draft`, #12626): drafts every wall of a body away from a
+//! parting plane, on both sides, with no face picking. One feature in the timeline
+//! (`FeatureKind::PartingDraft`); what it builds, and which faces it drafts, leaves alone or
+//! refuses, is in `solidcraft_doc::parting_draft`. The faces are sorted again on every rebuild.
+use serde_json::Value;
+use solidcraft_doc::expr::Kind;
+use solidcraft_doc::{BodyName, Dir, FacePick, FeatureKind, PartingMethod};
+use solidcraft_geom::prelude::*;
+
+use super::CommandSpec;
+use crate::params::{bad, bool_, req_expr, str_};
+use crate::schema::parting_draft::{PartingDraftFaces, PartingDraftParams, PartingDraftResult};
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{Result, Session};
+
+const CONTRACT: TypedContract<PartingDraftParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] =
+    &[CommandSpec::new("solid.parting_draft", "Parting Draft", crate::checked!("solid.parting_draft", parting_draft))
+        .begins_edit()
+        .at("SOLID", "MODIFY")
+        .icon("draft")
+        .contract(&CONTRACT)
+        .output(output_schema_for::<PartingDraftResult>)
+        .params(concat!(
+            "plane: XY|XZ|YZ|plane name|{origin?, normal} (the parting plane; each side is drafted away from it; a plane that misses ",
+            "the body is refused, one on a face of it (a flat-back pattern) drafts the whole body away from it); ",
+            "angle: expr; ",
+            "method?: enlarge|shrink (enlarge, the default, shown as \"Enlarge at parting line\": the outline at the parting line ",
+            "grows by H × tan(angle), H the taller side's height, so every wall keeps its size at the taller side's far end and a ",
+            "shorter feature's far end comes out oversize by (H − its height) × tan(angle); adds material. shrink, \"Shrink at far ",
+            "ends\": the walls keep their size at the parting line and get smaller toward the far ends; removes material. Faces ",
+            "left alone keep their drawn size); ",
+            "split?: bool (split the part into two bodies at the parting plane, one for each side; default false); ",
+            "body_names?: [name on the normal's side, name on the other side] (with split; default `<body> (pos)`, `<body> (neg)`); ",
+            "body? (default: the only body). ",
+            "Walls are planes along the plane's normal and cylinders and cones around it; planes across it, rounds cut through ",
+            "their axis by the plane (natural draft), and faces that already lean away by the angle (and rounds across the pull tangent to two of them) are left alone; faces that ",
+            "lean back toward the plane by more than 0.01° (undercuts) or have less than the angle are refused, grouped by the feature that made them ",
+            "(round edges across the pull after the draft). ",
+            "Pieces of walls the plane cuts are named `<face>#[F<n>:split:pos]` and `…:split:neg`; with split, each side's ",
+            "parting face is `F<n>:parting`. ",
+            "exclude?: [face picks] (Keep undrafted: faces left exactly as drawn, such as a cored bore; a kept face tangent to a drafted wall is refused). ",
+            "Replies with `faces`: the faces of the body before it by name, as `kept`, `drafted`, `kept_taper`, ",
+            "`natural_draft` and `left_alone`."
+        ))];
+
+fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.parting_draft";
+    let angle = req_expr(cmd, p, "angle")?;
+    super::features::check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+    // Angles evaluate to radians.
+    let degrees = s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
+    if !(degrees.is_finite() && degrees > 0.0 && degrees < 45.0) {
+        return Err(bad(cmd, "`angle` must be more than 0 deg and less than 45 deg"));
+    }
+    let method = match str_(p, "method") {
+        None | Some("enlarge") => PartingMethod::Enlarge,
+        Some("shrink") => PartingMethod::Shrink,
+        Some(other) => return Err(bad(cmd, format!("unknown method `{other}` (enlarge or shrink)"))),
+    };
+    let split = bool_(p, "split").unwrap_or(false);
+    // Keep undrafted: faces left exactly as drawn, by a point on each (or a face name).
+    let exclude: Vec<FacePick> = match p.get("exclude") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) if a.len() <= 1000 => {
+            a.iter().map(|v| super::face::face_ref(s, v, str_(p, "body"), cmd).map(FacePick)).collect::<Result<_>>()?
+        }
+        Some(_) => return Err(bad(cmd, "`exclude` must be a list of up to 1000 face picks (points or face names)")),
+    };
+    // The names asked for the two sides, normal's side first (`body_names`).
+    let asked: Vec<String> =
+        p.get("body_names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+    if asked.len() > 2 {
+        return Err(bad(cmd, "`body_names` takes at most two names: the side the plane's normal points to, then the other"));
+    }
+    let plane = super::features::plane_param_named(s, p.get("plane"), cmd, "plane")?;
+    // The plane's normal as it is now names the two sides from here on.
+    let (vals, _) = s.doc.param_values();
+    let normal = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?.normal();
+    let body = match str_(p, "body") {
+        Some(b) if s.model.state().body(b).is_none() => return Err(bad(cmd, format!("no body `{b}`"))),
+        Some(b) => Some(BodyName(b.to_string())),
+        None => match s.model.state().bodies.len() {
+            0 => return Err(bad(cmd, "there is no body to draft")),
+            1 => None,
+            _ => return Err(bad(cmd, "there are several bodies: give `body`")),
+        },
+    };
+    // Split on a plane that only touches the body has nothing on the other side: say so.
+    let one_side = split && p.get("plane").is_some_and(|pl| s.parting_draft_flat_back(pl, str_(p, "body")));
+    let mut out = super::features::add_feature(s, p, FeatureKind::PartingDraft { plane, angle, method, split, normal: Dir(normal), body, exclude })?;
+    let mut notes: Vec<String> = Vec::new();
+    if one_side {
+        notes.push("split made one body: the parting plane lies on a face of it, so there is nothing on the other side".into());
+    }
+    if !split && !asked.is_empty() {
+        notes.push("`body_names` is for split: without it the body keeps its name".into());
+    }
+    if split && !one_side {
+        // A name another body already has is changed to stay unique: say so, since a later
+        // feature naming it would find the other body.
+        let made: Vec<String> = out
+            .get("created_bodies")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        for (want, got) in asked.iter().zip(&made) {
+            if !want.trim().is_empty() && want != got {
+                notes.push(format!("a body is already named `{want}`, so that side is named `{got}`"));
+            }
+        }
+    }
+    if !notes.is_empty() && out.get("warning").is_none_or(Value::is_null) {
+        out["warning"] = Value::String(notes.join("; "));
+    }
+    // What the feature did with each face.
+    let faces = out
+        .get("feature")
+        .and_then(Value::as_u64)
+        .and_then(|id| s.model.result(id).and_then(|res| res.state.parting_draft_report(id)).cloned())
+        .map(|r| PartingDraftFaces {
+            kept: r.kept,
+            drafted: r.drafted,
+            kept_taper: r.kept_taper,
+            natural_draft: r.natural_draft,
+            left_alone: r.left_alone,
+        })
+        .unwrap_or_default();
+    out["faces"] = serde_json::to_value(faces).map_err(|e| crate::EngineError::Internal(cmd.into(), e.to_string()))?;
+    Ok(out)
+}
+
+impl Session {
+    /// Whether `plane` (as `solid.parting_draft` takes it) only touches `body` (or the only body):
+    /// a flat-back pattern, drafted whole, with nothing to split. False when either can't be
+    /// read, or the plane crosses the body or misses it.
+    pub fn parting_draft_flat_back(&self, plane: &Value, body: Option<&str>) -> bool {
+        let Ok(plane) = super::features::plane_param_named(self, Some(plane), "solid.parting_draft", "plane") else { return false };
+        let (vals, _) = self.doc.param_values();
+        let st = self.model.state();
+        let Ok(plane) = self.doc.resolve_plane_in(&vals, &plane, 0, self.active_component, Some(&st)) else { return false };
+        let b = match body {
+            Some(name) => st.body(name),
+            None => match st.bodies.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            },
+        };
+        b.is_some_and(|b| solidcraft_doc::parting_draft::lies_on_a_face(&b.body, &plane))
+    }
+}
+
+#[cfg(test)]
+#[path = "parting_draft_tests.rs"]
+mod tests;

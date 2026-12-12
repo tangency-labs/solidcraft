@@ -2073,6 +2073,50 @@ fn placed_mirror_by_plane_name_lands_where_the_unplaced_copy_does() {
     }
 }
 
+/// Parting Draft with no `body` drafts the only body, so a parting plane given in world
+/// coordinates goes into that body's frame: a block in a component placed 100 up, parted at
+/// its middle in world terms, drafts as the unplaced block parted at its middle does.
+#[test]
+fn placed_parting_draft_without_a_body_maps_its_plane_into_the_blocks_frame() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({"summary": true}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut flat = Session::default();
+    run(&mut flat, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut flat, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 5], "normal": [0, 0, 1]}, "angle": 3}));
+    let mut placed = Session::default();
+    let part = run(&mut placed, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut placed, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut placed, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 100]}));
+    run(&mut placed, "component.activate", json!({"component": "root"}));
+    run(&mut placed, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 105], "normal": [0, 0, 1]}, "angle": 3}));
+    let (a, b) = (volume(&mut flat), volume(&mut placed));
+    assert!((a - b).abs() < 1e-6 * a, "{a} vs {b}");
+}
+
+/// Parting Draft's Keep undrafted faces given in world coordinates are found in the placed
+/// body's frame: the block placed 100 up, parted at its middle with its +X wall kept, drafts as
+/// the unplaced block with the same wall kept, and differently from it with nothing kept.
+#[test]
+fn placed_parting_draft_keeps_the_wall_picked_in_world_coordinates() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({"summary": true}))["total"]["volume_mm3"].as_f64().unwrap();
+    let flat = |exclude: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+        run(&mut s, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 5], "normal": [0, 0, 1]}, "angle": 3, "exclude": exclude}));
+        s
+    };
+    let mut kept = flat(json!([[20, 10, 5]]));
+    let mut all = flat(json!([]));
+    let mut placed = Session::default();
+    let part = run(&mut placed, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut placed, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut placed, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 100]}));
+    run(&mut placed, "component.activate", json!({"component": "root"}));
+    run(&mut placed, "solid.parting_draft", json!({"plane": {"origin": [10, 10, 105], "normal": [0, 0, 1]}, "angle": 3, "exclude": [[20, 10, 105]]}));
+    let (a, b, c) = (volume(&mut kept), volume(&mut placed), volume(&mut all));
+    assert!((a - b).abs() < 1e-6 * a, "kept {a} vs placed {b}");
+    assert!((a - c).abs() > 1e-3, "keeping the wall changes the draft: {a} vs {c}");
+}
+
 /// a draft's neutral plane with its origin in the air, on a block placed three ways, drafts
 /// as the unplaced block does with the same local values.
 #[test]

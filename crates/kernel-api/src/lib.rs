@@ -78,6 +78,7 @@ pub mod points;
 pub mod probe;
 pub mod profiles;
 pub mod projection;
+pub mod pull_side;
 pub mod query;
 pub mod refusals;
 pub mod regions;
@@ -123,7 +124,7 @@ pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
 pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
-pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal, RepairRefusal};
+pub use refusals::{CallError, CheckFailure, FailedTest, HealFailure, LipRefusal, OffsetCause, RepairRefusal};
 pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};

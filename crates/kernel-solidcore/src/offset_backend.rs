@@ -599,7 +599,7 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 /// around them extended or trimmed to meet them. A tilted face is the face itself (Modified).
 /// A face SMLib can't draft (neither flat nor a cone or cylinder about the pull, or a plane not
 /// parallel to it) is "not supported yet", naming which.
-pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
     if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Err(KernelError::Invalid("draft angle must be between −90° and 90°, and not 0°".into()));
@@ -609,10 +609,107 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
     if normal.dot(pull).abs() < 1e-9 {
         return Err(KernelError::Failed("the neutral plane is parallel to the pull direction".into()));
     }
-    const NAME: &str = "draft";
-    b.require_brep(NAME)?;
+    b.require_brep(DRAFT)?;
     let (sb, order) = smlib_body_ordered(b)?;
-    let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, false)?;
+    let picked = match faces.into() {
+        Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
+        Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
+    };
+    draft_picked(b, sb, order, picked, neutral, pull, normal, angle)
+}
+
+/// Which faces [`draft`] tilts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Draft<'a> {
+    /// The faces at these points ([`picked_faces`]).
+    At(&'a [Vec3]),
+    /// The faces with these numbers in the body's face order, as a feature that sorts the faces
+    /// itself has them (Parting Draft): handed to SMLib by index, as the faces picked at points
+    /// are, so the faces drafted are exactly these.
+    Numbered(&'a [usize]),
+}
+
+/// Faces picked at points, as a slice.
+impl<'a> From<&'a [Vec3]> for Draft<'a> {
+    fn from(at: &'a [Vec3]) -> Self {
+        Draft::At(at)
+    }
+}
+
+/// Faces picked at points, as an array.
+impl<'a, const N: usize> From<&'a [Vec3; N]> for Draft<'a> {
+    fn from(at: &'a [Vec3; N]) -> Self {
+        Draft::At(at)
+    }
+}
+
+/// The operation name of [`draft`].
+const DRAFT: &str = "draft";
+
+/// The faces `faces` of `b` (by number) as [`draft`] hands them to SMLib: each once, in SMLib's
+/// numbering (`sb` its SMLib form, `order` the record's numbering).
+fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Result<PickedFaces> {
+    if let Some(f) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("{DRAFT}: the body has no face {f}")));
+    }
+    let mut input: Vec<usize> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        if !input.contains(&f) {
+            input.push(f);
+        }
+    }
+    let smlib = match order {
+        Some(order) => in_smlib_order(DRAFT, &input, order)?,
+        None => numbered_apart(DRAFT, b, sb, &input)?,
+    };
+    Ok(PickedFaces { input, smlib })
+}
+
+/// The SMLib face of each face `faces` of `b`, where SMLib numbers its faces apart from `b`'s
+/// record (an import that re-shared topology): the SMLib face whose own inside point lies on it
+/// ([`one_each`]).
+fn numbered_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    let inside = sb.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
+    let reach = exact_pick_reach(b);
+    let mut on = Vec::new();
+    for p in &inside {
+        on.push(b.face_within(Vec3::new(p[0], p[1], p[2]), reach)?);
+    }
+    one_each(op, &on, faces)
+}
+
+/// The SMLib face of each face `faces`, from `on`, the face of `b` each SMLib face's inside point
+/// lies on (by SMLib's number). Each face must be met by exactly one SMLib face: none, or two (a
+/// point that fell on a neighbour, as one on a tip's edge can), is refused rather than guessed,
+/// so a draft never tilts a face it wasn't asked to.
+pub(crate) fn one_each(op: &str, on: &[Option<usize>], faces: &[usize]) -> Result<Vec<usize>> {
+    faces
+        .iter()
+        .map(|&f| {
+            let mut meeting = on.iter().enumerate().filter(|(_, g)| **g == Some(f)).map(|(j, _)| j);
+            match (meeting.next(), meeting.next()) {
+                (Some(j), None) => Ok(j),
+                (None, _) => Err(KernelError::Failed(format!("{op}: face {f} has no face in SMLib's numbering"))),
+                (Some(_), Some(_)) => Err(KernelError::Failed(format!("{op}: face {f} matches more than one face in SMLib's numbering"))),
+            }
+        })
+        .collect()
+}
+
+/// The draft of the faces `picked` of `b` (`sb` its SMLib form, `order` its numbering) about
+/// `neutral` (its unit `normal`) along the unit `pull`.
+#[allow(clippy::too_many_arguments)]
+fn draft_picked(
+    b: &Body,
+    sb: Brep,
+    order: Option<Order>,
+    picked: PickedFaces,
+    neutral: &solidcore_record::Plane,
+    pull: Vec3,
+    normal: Vec3,
+    angle: f64,
+) -> Result<Body> {
+    const NAME: &str = DRAFT;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let o = neutral.origin;
     let r = tagged
