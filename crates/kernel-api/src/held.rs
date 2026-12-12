@@ -527,6 +527,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// How far the body's kernel lets a piece of a planar edge it reads as a line or an arc lie
+    /// from the edge's curve (mm), at the body's size: the tolerance an application compares a
+    /// projected edge's ends with. `None`: its kernel gives none.
+    fn planar_edges_tolerance(&self) -> Option<Result<f64, BackendError>> {
+        None
+    }
+
     /// The body moved by the rigid motion `matrix` (4x4, by columns: rotation, then translation),
     /// held by the kernel: every face, edge and vertex where the move took it, numbered as they
     /// are here, so the move's history is the identity. A kernel gives it only when it moves the

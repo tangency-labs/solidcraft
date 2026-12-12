@@ -21,7 +21,7 @@ pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, Fac
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 use solidcraft_kernel_api::history::History;
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
-pub use solidcraft_kernel_api::{Mesh, MeshTolerance};
+pub use solidcraft_kernel_api::{DisplayGuide, DisplayGuidePoint, GuidedMesh, Mesh, MeshTolerance};
 
 use super::{NO_KERNEL, unanswered};
 use crate::{KernelError, Result};
@@ -204,6 +204,17 @@ impl Body {
     #[must_use]
     pub fn is_surface(&self) -> bool {
         self.held.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
+    }
+
+    /// How far a piece of a planar edge read as a line or an arc may lie from the edge's curve
+    /// (mm), as its kernel gives it; 0 where it gives none (no piece is taken as on the edge past
+    /// rounding).
+    #[must_use]
+    pub fn planar_edges_tolerance(&self) -> f64 {
+        match self.held.planar_edges_tolerance() {
+            Some(Ok(t)) if t.is_finite() && t >= 0.0 => t,
+            _ => unanswered("Body::planar_edges_tolerance", 0.0),
+        }
     }
 
     /// Characteristic size for tolerances: the diagonal of its kernel's box, or 1 where the
@@ -404,6 +415,14 @@ impl Body {
     /// Always, in the stub build: it meshes no body.
     pub fn mesh(&self, _tolerance: &MeshTolerance) -> Result<Mesh> {
         refused("a mesh of the body")
+    }
+
+    /// A mesh of the body with display paths `guides` laid along its triangles' sides.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it meshes no body.
+    pub fn mesh_with_guides(&self, _tolerance: &MeshTolerance, _guides: &[DisplayGuide]) -> Result<GuidedMesh> {
+        refused("a guided display mesh")
     }
 
     /// The body's modelling tolerance, as its kernel gives it; counted, and NaN, where it gives
@@ -1397,6 +1416,8 @@ mod tests {
         let body = Body::held(std::sync::Arc::new(Held));
         assert_eq!((body.face_count(), body.edge_count(), body.is_surface(), body.is_mesh()), (6, 12, false, false));
         assert_eq!(body.size(), 5.0);
+        // Its kernel gives no planar-edge tolerance: no piece is on an edge past rounding.
+        assert_eq!(body.planar_edges_tolerance(), 0.0);
         assert_eq!(body.classify_point(Vec3::new(0.5, 0.0, 0.0)), Ok(PointClass::Inside));
         assert_eq!(body.classify_point(Vec3::new(2.0, 0.0, 0.0)), Ok(PointClass::Outside));
         assert!(matches!(body.classify_point(Vec3::new(f64::NAN, 0.0, 0.0)), Err(KernelError::Invalid(_))));
