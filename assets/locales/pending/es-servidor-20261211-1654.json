@@ -1,0 +1,27 @@
+{
+  "es": {
+    "browser.joints_in": "Uniones en {assembly}",
+    "cmd.library_create": "Nueva biblioteca",
+    "cmd.library_entry_add": "Añadir elemento de biblioteca",
+    "cmd.library_entry_copy": "Copiar elemento de biblioteca",
+    "cmd.library_entry_edit": "Modificar elemento de biblioteca",
+    "cmd.library_entry_list": "Listar elementos de biblioteca",
+    "cmd.library_entry_remove": "Eliminar elemento de biblioteca",
+    "cmd.library_places_add": "Añadir ubicación de biblioteca",
+    "cmd.library_places_list": "Listar ubicaciones de bibliotecas",
+    "cmd.library_places_refresh": "Volver a examinar ubicaciones de bibliotecas",
+    "cmd.library_places_remove": "Eliminar ubicación de biblioteca",
+    "cmd.library_places_set": "Modificar ubicación de biblioteca",
+    "ui.drawing_export.lines": "Colores de línea",
+    "ui.drawing_export.lines_black": "Todo en negro",
+    "ui.drawing_export.lines_kinds": "Según el tipo de línea",
+    "ui.fillet_keep_edges_not_yet": "Aún no disponible para redondeos variables, por longitud de cuerda o de curvatura continua, con radio reducido o cónico, ni para varias aristas a la vez: por ahora, esos pasan más allá de la arista.",
+    "ui.sheet_page.colour.white_one_ink": "Blanco, una sola tinta",
+    "ui.sheet_page.lines.centre": "Color de las líneas de eje",
+    "ui.sheet_page.lines.help": "Se usa en las hojas blancas y oscuras y en los archivos exportados e impresos. Un tema puede definir sus propios colores; los tuyos tienen prioridad. Restablecer recupera los del tema.",
+    "ui.sheet_page.lines.hidden": "Color de las líneas ocultas",
+    "ui.sheet_page.lines.line": "Color de las líneas de cota",
+    "ui.sheet_page.lines.reset": "Restablecer valores predeterminados",
+    "ui.sheet_page.lines.text": "Color del texto de cota"
+  }
+}

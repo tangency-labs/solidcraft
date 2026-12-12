@@ -19,6 +19,7 @@ pub enum UiAction {
     StartRename { node: NodeId },
     ShowHelp { topic: String },
     Dismiss { node: NodeId },
+    RespondToNotice { notice: NodeId },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

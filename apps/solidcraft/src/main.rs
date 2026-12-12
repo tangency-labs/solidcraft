@@ -1355,7 +1355,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             std::env::var_os("APPDIR").as_deref(),
             std::path::Path::is_file,
         )
-        .map(|program| (program, graphics_restart_args(std::env::args().skip(1)))),
+        .map(|program| (program, graphics_restart_args(solidcraft_cli::text_arguments(std::env::args_os().skip(1))))),
         graphics_path: graphics_path().map(|p| p.to_string_lossy().to_string()),
         browser_safari: false,
         window_system: window_system_now(),
@@ -1983,8 +1983,11 @@ fn main() -> eframe::Result {
     // crafted link may have split into more arguments) is ignored, never taken as options or files.
     let open_url = startup::open_url_argument(std::env::args_os().skip(1));
     let mut links: Vec<String> = open_url.clone().flatten().into_iter().collect();
-    let mut args: Box<dyn Iterator<Item = String>> =
-        if open_url.is_some() { Box::new(std::iter::empty()) } else { Box::new(std::env::args().skip(1)) };
+    let mut args: Box<dyn Iterator<Item = String>> = if open_url.is_some() {
+        Box::new(std::iter::empty())
+    } else {
+        Box::new(solidcraft_cli::text_arguments(std::env::args_os().skip(1)).into_iter())
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
             // A `file:` URL names a local file; one that doesn't (another host, a bad escape) is dropped.
@@ -2843,6 +2846,13 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
     GpuSetup { rs: rs.clone(), depth_bits, samples, supported, scene_samples }
 }
 
+/// Whether the 3D view's pipelines may compile on a worker thread beside the window.
+/// OpenGL shares one WGL/EGL context across the device: running shader compilation and `check_msaa`
+/// on a worker thread bounces that context against the window thread while it paints.
+fn compile_pipelines_off_thread(backend: eframe::wgpu::Backend) -> bool {
+    backend != eframe::wgpu::Backend::Gl
+}
+
 /// The 3D view's setup (#1210): the shader compile runs on a [`Worker`] beside the window, whose
 /// start page is usable meanwhile; a design opened before it is done says in its view that the
 /// view is being prepared. The pipelines go in use the frame after it is done. `true` once it is
@@ -2874,6 +2884,12 @@ fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
         // Home's pictures, drawn off the window thread, wait for the renderer the compile installs.
         solidcraft_engine::capture::coming(true);
         a.solve.viewport.gpu_preparing = true;
+        if !compile_pipelines_off_thread(info.backend) {
+            log::info!("viewport pipelines: {:?} uses one context; compiling on the window's thread", info.backend);
+            gpu_ready(a, gpu, build(&gpu.rs));
+            mark("viewport pipelines");
+            return true;
+        }
         let rs = gpu.rs.clone();
         match Worker::spawn("viewport pipelines", ctx.clone(), move || build(&rs)) {
             Ok(job) => a.gpu_job = Some(job),
@@ -4109,5 +4125,14 @@ mod msaa_tests {
         assert_eq!(super::scene_samples(Backend::Gl, 4, &[]), 1);
         assert_eq!(super::scene_samples(Backend::Vulkan, 4, &[1, 4]), 4);
         assert_eq!(super::scene_samples(Backend::Dx12, 8, &[1, 2, 4]), 4);
+    }
+
+    #[test]
+    fn opengl_compiles_viewport_pipelines_on_the_window_thread() {
+        use eframe::wgpu::Backend;
+        assert!(!super::compile_pipelines_off_thread(Backend::Gl));
+        for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal] {
+            assert!(super::compile_pipelines_off_thread(backend), "{backend:?}");
+        }
     }
 }
