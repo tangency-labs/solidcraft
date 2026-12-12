@@ -800,7 +800,11 @@ fn run_with<T: Answer>(
     if token.as_ref().is_some_and(CancelToken::is_cancelled) {
         return Err(Error::Cancelled);
     }
-    let mut k = take();
+    // A call whose polls are counted runs on a fresh kernel: the content memos a pooled kernel
+    // holds change no result, only the work, so what they hold, which depends on the calls that
+    // ran on it before (other threads' among them), would change the count.
+    let counted = token.as_ref().is_some_and(|c| c.polls().is_some());
+    let mut k = if counted { fresh() } else { take() };
     start_clean(&mut k);
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
