@@ -28180,6 +28180,7 @@ mod grid_plane_tests {
         assert!(app.session.active_sketch.is_some(), "the sketch stays open");
         assert!(app.picking_plane(), "Measure's pick still takes planes");
         assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden");
+        assert!(origin_axes(&app).is_empty() && !origin_point_shown(&app), "#31093: hidden origin axes and point stay hidden");
         app.dialog = None;
         assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
     }
