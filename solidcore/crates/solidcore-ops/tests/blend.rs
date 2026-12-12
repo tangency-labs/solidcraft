@@ -8691,6 +8691,331 @@ fn a_round_runs_over_knot_lines_where_a_loft_face_s_normal_turns() {
     assert!((removed - 127.1).abs() < 1.0, "removed {removed}");
 }
 
+/// The ruled loft from the rhombus with half-diagonals (`a0`, `b0`) along x and y at z = 0 to
+/// the one with (`a1`, `b1`) at z = `h`, and the round of its crease in the plane y = 0 on
+/// the x > 0 side. The side face in x, y >= 0 is the bilinear patch
+/// `S(u, v) = (a (1 - u), b u, h v)` with `a = a0 + (a1 - a0) v` and `b = b0 + (b1 - b0) v`;
+/// its neighbour across the crease (u = 0) is its mirror image in y = 0. The two are planes
+/// when `a1 / a0 = b1 / b0` and twisted otherwise.
+#[derive(Clone, Copy)]
+struct RhombusLoft {
+    a0: f64,
+    b0: f64,
+    a1: f64,
+    b1: f64,
+    h: f64,
+}
+
+/// A station of [`RhombusLoft`]'s round: the rail's `u`, the ball's centre and its derivative
+/// along the height parameter, and the face's unit normal at the contact and its derivative.
+struct CreaseStation {
+    u: f64,
+    centre: [f64; 3],
+    centre_dv: [f64; 3],
+    normal: [f64; 3],
+    normal_dv: [f64; 3],
+}
+
+impl RhombusLoft {
+    fn body(self) -> Body {
+        let section = |a: f64, b: f64, z: f64| -> Vec<Curve> {
+            let p = [[a, 0.0, z], [0.0, b, z], [-a, 0.0, z], [0.0, -b, z]];
+            (0..4)
+                .map(|i| Curve::Line {
+                    start: p[i],
+                    end: p[(i + 1) % 4],
+                })
+                .collect()
+        };
+        let sections = [
+            section(self.a0, self.b0, 0.0),
+            section(self.a1, self.b1, self.h),
+        ];
+        solidcore_ops::sweep::loft(&sections, 1, true).unwrap()
+    }
+
+    /// The half-diagonals at the height parameter `v`.
+    fn half(self, v: f64) -> (f64, f64) {
+        (
+            self.a0 + (self.a1 - self.a0) * v,
+            self.b0 + (self.b1 - self.b0) * v,
+        )
+    }
+
+    /// The face's outward normal `S_u x S_v` at (u, v), its length, and the unit normal's
+    /// derivatives along u and v.
+    fn normal(self, u: f64, v: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let (da, db, h) = (self.a1 - self.a0, self.b1 - self.b0, self.h);
+        let (a, b) = self.half(v);
+        let big = [b * h, a * h, -a * db * u - b * da * (1.0 - u)];
+        let length = (big[0] * big[0] + big[1] * big[1] + big[2] * big[2]).sqrt();
+        let n = big.map(|c| c / length);
+        // the derivative of a unit vector: the part of the derivative square to it
+        let unit_d = |d: [f64; 3]| {
+            let along = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
+            [0, 1, 2].map(|i| (d[i] - n[i] * along) / length)
+        };
+        (
+            n,
+            unit_d([0.0, 0.0, b * da - a * db]),
+            unit_d([db * h, da * h, -da * db]),
+        )
+    }
+
+    /// The round's station at the height parameter `v`. The ball of radius `r` on both faces
+    /// has its centre `m = S - r n` in the mirror plane: the rail's u is the root of
+    /// `b u - r n_y = 0`, by Newton's method from the flat estimate `r / b`.
+    fn station(self, r: f64, v: f64) -> CreaseStation {
+        let (da, db, h) = (self.a1 - self.a0, self.b1 - self.b0, self.h);
+        let (a, b) = self.half(v);
+        let mut u = r / b;
+        for _ in 0..60 {
+            let (n, n_du, _) = self.normal(u, v);
+            let step = (b * u - r * n[1]) / (b - r * n_du[1]);
+            u -= step;
+            if step.abs() < 1e-15 {
+                break;
+            }
+        }
+        let (n, n_du, n_dv) = self.normal(u, v);
+        // the rail's u along v, from the root's equation
+        let u_dv = -(db * u - r * n_dv[1]) / (b - r * n_du[1]);
+        let point = [a * (1.0 - u), b * u, h * v];
+        let point_dv = [-a * u_dv + da * (1.0 - u), b * u_dv + db * u, h];
+        let normal_dv = [0, 1, 2].map(|i| n_du[i] * u_dv + n_dv[i]);
+        CreaseStation {
+            u,
+            centre: [0, 1, 2].map(|i| point[i] - r * n[i]),
+            centre_dv: [0, 1, 2].map(|i| point_dv[i] - r * normal_dv[i]),
+            normal: n,
+            normal_dv,
+        }
+    }
+
+    /// The round's surface at the station `v` and the fraction `sigma` of its half angle:
+    /// the canal surface `X = m + r d`, `d = cos(phi) e + sin(phi) y`, `phi = sigma phi0`,
+    /// where `sin(phi0) = n_y` and `e` is the unit vector of `(n_x, 0, n_z)` (the contacts
+    /// are at `phi = +-phi0`; `m'` is square to both contact normals, so to `e` and y).
+    /// Returns `X`'s height and `x d_x r J phi0`, the flux of `F = (x, 0, 0)` through the
+    /// surface per unit of v and sigma: `X_v x X_phi = r J d` with
+    /// `J = |m'| + r cos(phi) (e' . m' / |m'|)`.
+    fn canal(self, r: f64, v: f64, sigma: f64) -> (f64, f64) {
+        let s = self.station(r, v);
+        let (n, dn, m, dm) = (s.normal, s.normal_dv, s.centre, s.centre_dv);
+        let c = n[0].hypot(n[2]);
+        let phi0 = n[1].asin();
+        let e = [n[0] / c, n[2] / c];
+        let along = e[0] * dn[0] + e[1] * dn[2];
+        let e_dv = [(dn[0] - e[0] * along) / c, (dn[2] - e[1] * along) / c];
+        let speed = dm[0].hypot(dm[2]);
+        let phi = sigma * phi0;
+        let d_x = phi.cos() * e[0];
+        let x = m[0] + r * d_x;
+        let z = m[2] + r * phi.cos() * e[1];
+        let jacobian = speed + r * phi.cos() * (e_dv[0] * dm[0] + e_dv[1] * dm[2]) / speed;
+        (z, x * d_x * r * jacobian * phi0)
+    }
+
+    /// What the round of radius `r` removes: the region between the two faces' strips from
+    /// the crease to the rails, the canal surface and the planes z = 0 and z = h. By the
+    /// divergence theorem with `F = (x, 0, 0)` (no flux through the two planes), it is the
+    /// flux out through the two strips, `2 h int a b (u_r - u_r^2 / 2) dv` over v in
+    /// [0, 1] (`x N_x = a (1 - u) b h` over u up to the rail), less the flux through the
+    /// canal surface between the planes: twice the integral of [`Self::canal`]'s second
+    /// value over sigma in [0, 1] and v between the roots of `X_z = 0` and `X_z = h` (the
+    /// bilinear patch runs on past v in [0, 1], and the canal surface with it). Each
+    /// integral by a 40-point Gauss-Legendre rule (80 points give the same 12 digits).
+    fn round_removes(self, r: f64) -> f64 {
+        let strips = 2.0
+            * self.h
+            * gauss(
+                &|v| {
+                    let (a, b) = self.half(v);
+                    let u = self.station(r, v).u;
+                    a * b * (u - 0.5 * u * u)
+                },
+                0.0,
+                1.0,
+                40,
+                1,
+            );
+        // where the canal surface's line at `sigma` crosses the height z, from `v`
+        let crossing = |sigma: f64, z: f64, mut v: f64| {
+            for _ in 0..80 {
+                let slope =
+                    (self.canal(r, v + 1e-6, sigma).0 - self.canal(r, v - 1e-6, sigma).0) / 2e-6;
+                let step = (self.canal(r, v, sigma).0 - z) / slope;
+                v -= step;
+                if step.abs() < 1e-15 {
+                    break;
+                }
+            }
+            v
+        };
+        let canal = gauss(
+            &|sigma| {
+                let (v0, v1) = (crossing(sigma, 0.0, 0.0), crossing(sigma, self.h, 1.0));
+                gauss(&|v| self.canal(r, v, sigma).1, v0, v1, 40, 1)
+            },
+            0.0,
+            1.0,
+            40,
+            1,
+        );
+        strips - 2.0 * canal
+    }
+}
+
+/// #30537: a round on the crease between two twisted faces of a ruled loft. The loft runs
+/// from the rhombus with half-diagonals (40, 20) at z = 0 to the square with (10, 10) at
+/// z = 30, so its side faces are bilinear patches, not planes, and the crease in y = 0 runs
+/// from (40, 0, 0) to (10, 0, 30). Continued past the square the two faces of the crease
+/// become tangent to each other on the line x = 0, z = 40, where their rulings converge.
+/// The round's trace ran on past the edge's end over the faces' continuations (it does, to
+/// reach the faces that end the round), came to that line, where the round's two contacts
+/// become one point and the offsets' intersection branches, and went on along the other
+/// branch: the surface then had a point section between its ends, off one rail by 3.8e-5,
+/// which the skin refused. The round failed at every radius (the surface was not made).
+/// Upside down (the square at z = 0) the line lies before the edge's start, on the
+/// extension back from it.
+///
+/// Expected: the round builds at 0.1, 0.75 and 3 as one face on a valid body, (7, 15, 10)
+/// after (6, 12, 8). What it removes is [`RhombusLoft::round_removes`] (0.126857, 7.196185
+/// and 118.542085 of 24 000; the same upside down, by symmetry), within the round's
+/// tolerance of 4e-5 over its face, whose section is less than half a circle and which is
+/// as long as the crease, sqrt(1800): `4e-5 pi r sqrt(1800)`, 5.3e-4, 4.0e-3 and 1.6e-2. The
+/// integration is checked on the loft to the rhombus (10, 5), whose faces are planes with
+/// the normals (1, +-2, 1) / sqrt(6), an angle theta = acos(-1 / 3) apart: its round
+/// removes the prism `r^2 (tan(theta / 2) - theta / 2) sqrt(1800)`, cut by two parallel
+/// planes. The round is tangent to both faces along its rails: sampled at 101 points, each
+/// rail lies within 4e-5 of its face (measured along the face's normal from the face's
+/// point with the same x and z), the round's surface passes within 4e-5 of it, and the
+/// round's normal there is the face's within `2 * 4e-5 / r` (a rail the tolerance off the
+/// exact contact along the face turns the canal surface's normal by `4e-5 / r`).
+#[test]
+fn a_round_on_the_crease_between_two_twisted_loft_faces_ends_its_trace_where_it_closes_up() {
+    use solidcore_ops::face_surface::FaceSurface;
+    use solidcore_ops::query::Query;
+    const TOL: f64 = 4e-5;
+    all_fixes();
+
+    let planar = RhombusLoft {
+        a0: 40.0,
+        b0: 20.0,
+        a1: 10.0,
+        b1: 5.0,
+        h: 30.0,
+    };
+    let theta = (-1.0_f64 / 3.0).acos();
+    let prism = 0.75 * 0.75 * ((0.5 * theta).tan() - 0.5 * theta) * 1800.0_f64.sqrt();
+    assert!(
+        (planar.round_removes(0.75) - prism).abs() < 1e-9,
+        "{} {prism}",
+        planar.round_removes(0.75)
+    );
+
+    let twisted = RhombusLoft {
+        a0: 40.0,
+        b0: 20.0,
+        a1: 10.0,
+        b1: 10.0,
+        h: 30.0,
+    };
+    let upside_down = RhombusLoft {
+        a0: 10.0,
+        b0: 10.0,
+        a1: 40.0,
+        b1: 20.0,
+        h: 30.0,
+    };
+    let rows = [
+        ("twisted", twisted, 0.1),
+        ("twisted", twisted, 0.75),
+        ("twisted", twisted, 3.0),
+        ("upside down", upside_down, 0.1),
+        ("upside down", upside_down, 0.75),
+        ("upside down", upside_down, 3.0),
+    ];
+    for (name, loft, r) in rows {
+        let b = loft.body();
+        let before = b.volume(1e-10).unwrap();
+        assert!(rel(before, 24_000.0) < 1e-12, "{name} r {r}: {before}");
+        let (a_mid, _) = loft.half(0.5);
+        let crease = edge_at(&b, [a_mid, 0.0, 0.5 * loft.h]);
+        let made = blend(&b, Blend::Round, &[crease], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{name} r {r}: {e:?}"));
+        assert_eq!(made.dropped, vec![false], "{name} r {r}");
+        assert_eq!(made.made.len(), 1, "{name} r {r}: {:?}", made.made);
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name} r {r}: {}", report.text);
+        assert_eq!(b.counts().unwrap(), [7, 15, 10], "{name} r {r}");
+
+        let removed = before - b.volume(1e-10).unwrap();
+        let want = loft.round_removes(r);
+        let allowed = TOL * PI * r * 1800.0_f64.sqrt();
+        assert!(
+            (removed - want).abs() < allowed,
+            "{name} r {r}: removed {removed:.9}, {want:.9} within {allowed:.1e}"
+        );
+
+        let (record, _) = b.to_record().unwrap();
+        let query = Query::new(&record);
+        let round = FaceSurface::of(&record, made.made[0]).unwrap();
+        let middle = round.domain().map(|d| 0.5 * (d[0] + d[1]));
+        let mut rails = 0;
+        for e in 0..record.edges.len() {
+            if !query.edge_faces(e).contains(&made.made[0]) {
+                continue;
+            }
+            let [t0, t1] = query.edge_interval(e).unwrap();
+            let height = |t: f64| query.edge_at(e, t).unwrap().0.z;
+            if (height(t1) - height(t0)).abs() < 0.5 * loft.h {
+                // one of the round's two arcs on the end planes
+                continue;
+            }
+            rails += 1;
+            for i in 0..=100 {
+                let (p, _) = query
+                    .edge_at(e, t0 + (t1 - t0) * f64::from(i) / 100.0)
+                    .unwrap();
+                // the face's point with the rail point's x and z, and its normal there (the
+                // face in y < 0 is the mirror image)
+                let v = p.z / loft.h;
+                let (a, half_b) = loft.half(v);
+                let u = 1.0 - p.x / a;
+                let (n, _, _) = loft.normal(u, v);
+                let off_face = (p.y.abs() - half_b * u) * n[1];
+                assert!(
+                    off_face.abs() < TOL,
+                    "{name} r {r}: the rail (edge {e}) is {off_face:e} off its face at {p:?}"
+                );
+                let on_round = round.closest_point([p.x, p.y, p.z], middle).unwrap();
+                assert!(
+                    on_round.distance < TOL,
+                    "{name} r {r}: the round is {:e} off its rail (edge {e}) at {p:?}",
+                    on_round.distance
+                );
+                let face_normal = [n[0], n[1] * p.y.signum(), n[2]];
+                let m = round.normal(on_round.uv).unwrap();
+                let cross = [
+                    m[1] * face_normal[2] - m[2] * face_normal[1],
+                    m[2] * face_normal[0] - m[0] * face_normal[2],
+                    m[0] * face_normal[1] - m[1] * face_normal[0],
+                ];
+                let dot = m[0] * face_normal[0] + m[1] * face_normal[1] + m[2] * face_normal[2];
+                let kink = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2])
+                    .sqrt()
+                    .atan2(dot.abs());
+                assert!(
+                    kink < 2.0 * TOL / r,
+                    "{name} r {r}: the round meets its face at {kink:e} rad on edge {e} at {p:?}"
+                );
+            }
+        }
+        assert_eq!(rails, 2, "{name} r {r}");
+    }
+}
+
 /// A slot of width 9, its arc centres 20 apart along y, in the plane z = `z` with its centre
 /// line at x = `x`: the arc about y = 10, the side x - 4.5, the arc about y = -10, the side
 /// x + 4.5.
@@ -15970,6 +16295,289 @@ fn a_round_under_a_taller_wall_that_runs_out_of_fuel_says_so() {
     assert!(out > 0);
 }
 
+/// #29741: a round along a tangent chain that crosses a corner cylinder where a face cuts the
+/// cylinder at a shallow angle builds, in either mirror image and either order of its edges.
+///
+/// The body: the box x -20..20, y 0..40, z 0..30 with its edge x = -20, z = 30 rounded at
+/// radius 5 (axis x = -15, z = 25, along y), cut down to a trough: y >= 10 and z <= 29.95, the
+/// trough's edge y = 10, z = 29.95 rounded at radius 2.4 (axis y = 12.4, z = 27.55, along x).
+/// The trough's floor z = 29.95 cuts the corner cylinder 0.05 below its tangent line, 8.5
+/// degrees from it, at x = -15 - sqrt(25 - 4.95^2) = -15.7053. The chain: the trough's wall
+/// on the end face, the wall, its arc and its floor on the cylinder, rounded at 2.2.
+///
+/// Where the floor's round ends at the vertex on the floor's tangent edge with the arc, the
+/// ball's centre lies on both faces' offsets: z = 27.75 and the cylinder of radius 2.8, which
+/// cross at x = -15 -+ sqrt(2.8^2 - 2.75^2) = -15 -+ 0.5268. Its rail ends at -15.5268, 0.178
+/// along the edge from the vertex; the other crossing touches the cylinder where the floor
+/// cut it away. The edge parameters the end was sought from start the radius along the edge,
+/// 2.2, past the middle of the two (0.705): where the floor's round was the vertex's second
+/// geometry, which seeks its end only there, it ended on the other crossing and its exact
+/// surface lay on the far side of the cylinder's axis ("Corner Edge Computation Failure", or
+/// with the edges in the other order "larger than the faces beside its edges allow").
+///
+/// The removed volume is the body's opening by the ball (the round of convex edges is the
+/// union of the balls inside the body): a point of the body stays where it is within 2.2 of the
+/// ball centres' set, the body eroded by 2.2 (y >= 12.2, z <= 27.75 rounded at 0.2 about the
+/// arc's axis; x >= -17.8, z <= 27.8 rounded at 2.8 about the cylinder's). Along the wall's
+/// edge on the end face (z <= 25 - 2.2) the band is the prism (1 - pi/4) 2.2^2 per unit; past
+/// y = 12.4 + 2.2 the floor's band is the same in every slice. In between, each slice's removed
+/// length along x is solved for, and integrated by tanh-sinh quadrature between the slices'
+/// breaks (where the band starts or ends, and the faces' tangent lines).
+#[test]
+fn a_round_across_a_corner_cylinder_cut_at_a_shallow_angle_ends_its_rails_together() {
+    all_fixes();
+    let r = 2.2_f64;
+    // 61 points a panel: 30.8989636; 91 give 30.8989637 and 121 30.8989641 (the band's length
+    // has kinks inside the panels, where its nearest centre moves from one piece to another)
+    let expected = trough_across_a_rounded_corner_opening(r, 30, 0.1, 400);
+    let mut removed = Vec::new();
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        for reversed in [false, true] {
+            let body = trough_across_a_rounded_corner(sx, sy);
+            let before = volume(&body);
+            let y = |y: f64| if sy > 0.0 { y } else { 40.0 - y };
+            let on_wall = 15_f64.to_radians();
+            let on_arc = 45_f64.to_radians();
+            let arc_z = 27.55 + 2.4 * on_arc.sin();
+            let mut chain = vec![
+                edge_at(&body, [-20.0 * sx, y(10.0), 12.5]),
+                edge_at(
+                    &body,
+                    [
+                        sx * (-15.0 - 5.0 * on_wall.cos()),
+                        y(10.0),
+                        25.0 + 5.0 * on_wall.sin(),
+                    ],
+                ),
+                // the crossing of the two cylinders is a fitted curve: its nearest edge
+                nearest_edge(
+                    &body,
+                    [
+                        sx * (-15.0 - (25.0 - (arc_z - 25.0).powi(2)).sqrt()),
+                        y(12.4 - 2.4 * on_arc.cos()),
+                        arc_z,
+                    ],
+                ),
+                edge_at(
+                    &body,
+                    [
+                        sx * (-15.0 - (25.0_f64 - 4.95 * 4.95).sqrt()),
+                        y(25.0),
+                        29.95,
+                    ],
+                ),
+            ];
+            if reversed {
+                chain.reverse();
+            }
+            let at = format!("mirror ({sx}, {sy}), reversed {reversed}");
+            let made = blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert_eq!(made.dropped, [false; 4], "{at}");
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{at}: {check:?}");
+            let took = before - volume(&body);
+            assert!(
+                (took - expected).abs() < 1e-6,
+                "{at}: {took} against {expected}"
+            );
+            removed.push(took);
+        }
+    }
+    // mirror images and orders of one round: one volume
+    let (lo, hi) = removed
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    assert!(hi - lo < 1e-7, "{removed:?}");
+}
+
+/// The body of [`a_round_across_a_corner_cylinder_cut_at_a_shallow_angle_ends_its_rails_together`],
+/// mirrored by `sx` in x and by `sy` in y about y = 20.
+fn trough_across_a_rounded_corner(sx: f64, sy: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let y0 = |lo: f64, len: f64| if sy > 0.0 { lo } else { 40.0 - lo - len };
+    let x0 = |lo: f64, len: f64| if sx > 0.0 { lo } else { -lo - len };
+    let inner = make_box([x0(-20.0, 40.0), 0.0, 0.0], [40.0, 40.0, 30.0]).unwrap();
+    let rim = edge_at(&inner, [-20.0 * sx, 20.0, 30.0]);
+    blend(&inner, Blend::Round, &[rim], &[5.0], &[], Corners::Filled).unwrap();
+    let trough = make_box([-25.0, y0(10.0, 40.0), -5.0], [50.0, 40.0, 34.95]).unwrap();
+    let lip = edge_at(&trough, [0.0, if sy > 0.0 { 10.0 } else { 30.0 }, 29.95]);
+    blend(&trough, Blend::Round, &[lip], &[2.4], &[], Corners::Filled).unwrap();
+    boolean(trough, inner, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// The volume the round of radius `r` takes off the chain of
+/// [`trough_across_a_rounded_corner`] (unmirrored), as the body's opening by the ball:
+/// a point stays where it lies within `r` of the body eroded by `r`. Tanh-sinh quadrature of
+/// `2 n + 1` points at step `h` a panel; each slice's breaks are sought in `steps` steps.
+fn trough_across_a_rounded_corner_opening(r: f64, n: i32, h: f64, steps: i32) -> f64 {
+    // A quadrant u >= c[0] - rad, v <= c[1] + rad with its corner rounded at `rad` about `c`.
+    #[derive(Clone, Copy)]
+    struct Corner {
+        c: [f64; 2],
+        rad: f64,
+    }
+    impl Corner {
+        fn contains(self, u: f64, v: f64) -> bool {
+            let e = 1e-12;
+            u >= self.c[0] - self.rad - e
+                && v <= self.c[1] + self.rad + e
+                && !(u < self.c[0]
+                    && v > self.c[1]
+                    && det::hypot(u - self.c[0], v - self.c[1]) > self.rad + e)
+        }
+        fn project(self, u: f64, v: f64) -> (f64, f64) {
+            if u < self.c[0] && v > self.c[1] {
+                let (du, dv) = (u - self.c[0], v - self.c[1]);
+                let n = det::hypot(du, dv);
+                if n <= self.rad {
+                    return (u, v);
+                }
+                return (self.c[0] + du / n * self.rad, self.c[1] + dv / n * self.rad);
+            }
+            (u.max(self.c[0] - self.rad), v.min(self.c[1] + self.rad))
+        }
+        // the boundary's u at height v (v up to the top)
+        fn side(self, v: f64) -> f64 {
+            if v <= self.c[1] {
+                self.c[0] - self.rad
+            } else {
+                self.c[0]
+                    - (self.rad * self.rad - (v - self.c[1]).powi(2))
+                        .max(0.0)
+                        .sqrt()
+            }
+        }
+    }
+    // the body: the trough in (y, z), the box's rounded corner in (x, z)
+    let trough = Corner {
+        c: [12.4, 27.55],
+        rad: 2.4,
+    };
+    let inner = Corner {
+        c: [-15.0, 25.0],
+        rad: 5.0,
+    };
+    // the ball's centres: each eroded by r
+    let t = Corner {
+        c: trough.c,
+        rad: trough.rad - r,
+    };
+    let i = Corner {
+        c: inner.c,
+        rad: inner.rad - r,
+    };
+    let top = t.c[1] + t.rad; // 27.75, below the cylinder's eroded top 27.8
+    let dist = |x: f64, y: f64, z: f64| -> f64 {
+        if t.contains(y, z) && i.contains(x, z) {
+            return 0.0;
+        }
+        let mut best = f64::MAX;
+        let (ty, tz) = t.project(y, z);
+        if i.contains(x, tz) {
+            best = best.min(det::hypot(y - ty, z - tz));
+        }
+        let (ix, iz) = i.project(x, z);
+        if t.contains(y, iz) {
+            best = best.min(det::hypot(x - ix, z - iz));
+        }
+        if best < f64::MAX {
+            return best;
+        }
+        // else the nearest centre is on the spine, where both eroded sides meet: z up to the
+        // top on (i.side(z), t.side(z), z), then along y at the top
+        let d2 = |s: f64| (x - i.side(s)).powi(2) + (y - t.side(s)).powi(2) + (z - s).powi(2);
+        let (mut lo, mut hi) = (-50.0, top);
+        for _ in 0..100 {
+            let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if d2(m1) < d2(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        let along = (x - i.side(top)).powi(2) + (y - y.max(t.c[0])).powi(2) + (z - top).powi(2);
+        d2(0.5 * (lo + hi)).min(along).sqrt()
+    };
+    // how far in from the body's side along x the band reaches at (y, z)
+    let removed = |y: f64, z: f64| -> f64 {
+        if !trough.contains(y, z) {
+            return 0.0;
+        }
+        let from = inner.side(z) + 1e-13;
+        if dist(from, y, z) <= r {
+            return 0.0;
+        }
+        let (mut lo, mut hi) = (from, inner.c[0] + 3.0 * r);
+        for _ in 0..64 {
+            let m = 0.5 * (lo + hi);
+            if dist(m, y, z) > r {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        0.5 * (lo + hi) - from
+    };
+    // tanh-sinh nodes on [-1, 1]
+    let nodes: Vec<(f64, f64)> = (-n..=n)
+        .map(|j| {
+            let k = f64::from(j) * h;
+            let s = 0.5 * PI * k.sinh();
+            (s.tanh(), 0.5 * PI * h * k.cosh() / s.cosh().powi(2))
+        })
+        .collect();
+    let integrate = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+        nodes
+            .iter()
+            .map(|&(x, w)| w * f(0.5 * (b - a) * x + 0.5 * (a + b)))
+            .sum::<f64>()
+            * 0.5
+            * (b - a)
+    };
+    let (z0, z1) = (inner.c[1] - r, trough.c[1] + trough.rad);
+    // a slice's integral over z, broken where its band starts or ends and at the tangent lines
+    let slice = |y: f64| -> f64 {
+        let reaches = |z: f64| removed(y, z) > 0.0;
+        let mut breaks = vec![z0, z1, inner.c[1], trough.c[1], top, i.c[1] + i.rad];
+        let at = |s: i32| z0 + (z1 - z0) * f64::from(s) / f64::from(steps);
+        for s in 0..steps {
+            let (a, b) = (at(s), at(s + 1));
+            if reaches(a) != reaches(b) {
+                let (mut lo, mut hi) = (a, b);
+                for _ in 0..60 {
+                    let m = 0.5 * (lo + hi);
+                    if reaches(m) == reaches(a) {
+                        lo = m;
+                    } else {
+                        hi = m;
+                    }
+                }
+                breaks.push(0.5 * (lo + hi));
+            }
+        }
+        breaks.retain(|&b| (z0..=z1).contains(&b));
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        breaks
+            .windows(2)
+            .map(|w| integrate(w[0], w[1], &|z| removed(y, z)))
+            .sum()
+    };
+    let ys = [10.0, 12.2, 12.2, 12.4, 12.4 + r];
+    let middle: f64 = ys
+        .windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| integrate(w[0], w[1], &slice))
+        .sum();
+    let wall = (1.0 - PI / 4.0) * r * r * z0;
+    let floor = slice(12.4 + r + 1.0) * (40.0 - (12.4 + r));
+    wall + middle + floor
+}
+
 /// #29160: the same where the edge's wall goes on past the touch point and the taller wall
 /// leaves it inwards (a boss flush with the wall it stands over), at both ends of the flush
 /// stretch in one call.
@@ -20482,6 +21090,60 @@ fn corner_rounds_far_from_origin_pass_pole_check_and_build() {
             (vol - want).abs() <= 1e-8 * want.abs(),
             "{label}: volume {vol:.12} != expected {want:.12}"
         );
+    }
+}
+
+/// SolidCraft #28718: a frustum (radius 9.7 to 9.7 + 2 tan 30°, 2 high, half-angle 30°) cut by
+/// a plane 0.3 in from its side turned `e` off the generator, the cut's edge rounded 0.5. Near
+/// the generator the offsets' section is an ellipse or hyperbola whose centre runs off to
+/// thousands of times the spine's size (`B pn / L`), and its segments, built about that
+/// centre, carried rounding the exact check of the spine refused: e = 1e-10, ±1e-7, 1e-5 and
+/// 1e-4 failed, where e = 0 (a parabola), 3e-4 and ±1e-3 built. Now every e builds a valid
+/// body, and the volume the round removes is smooth in e: within 2e-11 of the quadratic
+/// through what main built at e = -1e-3, 0 and 1e-3 (2.919221423e-4, 2.900958351e-4 and
+/// 2.882961231e-4), whose curvature term is 1.3e-8 at 1e-3 and whose next would be far below.
+#[test]
+fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() {
+    use solidcore_ops::affine::rotation;
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let (s30, c30) = det::sin_cos(PI / 6.0);
+    let t30 = s30 / c30;
+    let a = 9.7;
+    let p0x = a - 0.3 / c30;
+    // what main removed at e = 0, its slope and curvature from e = ±1e-3
+    let (r0, slope, curve) = (
+        2.900_958_351_119_698e-4,
+        -1.813_009_589_568_537e-3,
+        1.329_760_834_778_426e-2,
+    );
+    for e in [
+        0.0, 1e-10, 1e-7, -1e-7, 1e-5, 1e-4, -1e-4, 3e-4, 1e-3, -1e-3,
+    ] {
+        let cone = make_cone([0.0; 3], a, a + 2.0 * t30, 2.0).unwrap();
+        let cutter = make_box([p0x, -15.0, -15.0], [30.0, 30.0, 30.0]).unwrap();
+        let map = rotation([p0x, 0.0, 0.0], [0.0, 1.0, 0.0], PI / 6.0 + e).unwrap();
+        cutter.transform(&map).unwrap();
+        let body = boolean(cone, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        // the cut's edge at height 1: x = p0x + z tan 30°, on the cone's radius a + z tan 30°
+        let (z, r) = (1.0, a + t30);
+        let x = p0x + z * t30;
+        let edge = nearest_edge(&body, [x, ((r - x) * (r + x)).sqrt(), z]);
+        let before = volume(&body);
+        blend(&body, Blend::Round, &[edge], &[0.5], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("e {e:e}: {err}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "e {e:e}: {report}");
+        let removed = before - volume(&body);
+        let expected = r0 + slope * e + curve * e * e;
+        assert!(
+            (removed - expected).abs() < 2e-11,
+            "e {e:e}: removed {removed:e} against {expected:e}"
+        );
+        let (record, _) = body.to_record().unwrap();
+        let (read, _) =
+            Body::from_record(&record, true).unwrap_or_else(|err| panic!("e {e:e}: {err}"));
+        assert!(read.check(CheckLevel::All).unwrap().is_valid(), "e {e:e}");
     }
 }
 

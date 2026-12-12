@@ -754,6 +754,7 @@ pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
+pub use surface_kind::weld_section_ends;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
