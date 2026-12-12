@@ -1,6 +1,7 @@
 //! What each family of the kernel's modelling operations makes, numbered: a change to the kernel
 //! that makes another result of the same input (another face split, another fillet surface, a body
-//! made where one was refused) raises its family's number in [`RESULT_VERSIONS`].
+//! made where one was refused) raises its family's number in [`RESULT_VERSIONS`]. It does so by
+//! adding one file to `result_versions/pending/` (its `README.md`), never by editing the table.
 //!
 //! The router marks the families each operation it runs belongs to ([`crate::which`]), on the thread
 //! that runs it. A design's evaluation reads what one feature used ([`take_used`]) and keeps it with
@@ -21,17 +22,21 @@ pub enum Family {
     Boolean,
     /// Fillets and chamfers.
     Blend,
-    /// Shells, thickening, face offsets and moves, drafts.
+    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals.
     Offset,
     /// Splits.
     Split,
     /// Reading and writing exchange files (STEP), and bodies built from a record taken apart.
     Exchange,
+    /// What a sketch feature makes of its curves, constraints and links: the solve, offsets and
+    /// profiles. No kernel operation belongs to it: the design's evaluation names it in each
+    /// sketch feature's tag.
+    Sketch,
 }
 
 impl Family {
     /// Every family, in the order of [`RESULT_VERSIONS`].
-    pub const ALL: [Family; 6] = [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Exchange];
+    pub const ALL: [Family; 7] = [Family::Make, Family::Boolean, Family::Blend, Family::Offset, Family::Split, Family::Exchange, Family::Sketch];
 
     /// The family's stable name, as a saved tag writes it.
     #[must_use]
@@ -43,6 +48,7 @@ impl Family {
             Family::Offset => "offset",
             Family::Split => "split",
             Family::Exchange => "exchange",
+            Family::Sketch => "sketch",
         }
     }
 
@@ -80,7 +86,10 @@ impl Family {
             | OpKind::Tessellate
             | OpKind::Runtime
             | OpKind::Profiles
-            | OpKind::ControlNets => None,
+            | OpKind::ControlNets
+            | OpKind::Datum
+            | OpKind::Measure
+            | OpKind::MeshFit => None,
         }
     }
 
@@ -95,10 +104,65 @@ impl Family {
     }
 }
 
-/// Each family's result number. Raise a family's number in the change that makes its operations
-/// give another result for the same input; never lower or reuse one.
-pub const RESULT_VERSIONS: &[(Family, u32)] =
-    &[(Family::Make, 1), (Family::Boolean, 1), (Family::Blend, 1), (Family::Offset, 1), (Family::Split, 1), (Family::Exchange, 1)];
+/// Each family's result number as of the last release. Never edit it: a change that makes a
+/// family's operations give another result for the same input adds one file to
+/// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
+/// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
+const BASE: [(Family, u32); Family::ALL.len()] = [
+    (Family::Make, 27),
+    (Family::Boolean, 38),
+    (Family::Blend, 48),
+    (Family::Offset, 29),
+    (Family::Split, 12),
+    (Family::Exchange, 17),
+    (Family::Sketch, 1),
+];
+
+/// The result changes no release has folded yet, one per file in `result_versions/pending/`:
+/// `(family, file name, why)`, by file name (listed by `build.rs`, which refuses a file that names
+/// no family of `BASE`).
+pub const PENDING: &[(&str, &str, &str)] = include!(concat!(env!("OUT_DIR"), "/result_versions_pending.rs"));
+
+/// Each family's result number: its `BASE` number plus one for each of its [`PENDING`] changes.
+/// Two changes to one family each add a file, so they never conflict, and each raises the
+/// number. A saved tag only holds when its number is this build's, so the number need only
+/// change, never be dense: two changes in one release raise it by two. Never lower or reuse one: a
+/// revert keeps its pending file.
+pub const RESULT_VERSIONS: &[(Family, u32)] = &NUMBERS;
+
+const NUMBERS: [(Family, u32); Family::ALL.len()] = with_pending(BASE);
+
+/// `table` with each family's number raised once for every [`PENDING`] change that names it.
+const fn with_pending(mut table: [(Family, u32); Family::ALL.len()]) -> [(Family, u32); Family::ALL.len()] {
+    let mut i = 0;
+    while i < table.len() {
+        let mut j = 0;
+        while j < PENDING.len() {
+            if same(PENDING[j].0, table[i].0.name()) {
+                table[i].1 += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    table
+}
+
+/// Whether `a` and `b` are the same text, in a const context.
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// This build's number for `family`.
 #[must_use]
@@ -146,6 +210,12 @@ pub(crate) fn mark(op: OpKind) {
     }
 }
 
+/// Marks `family` used on this thread, for work no routed operation stands for (an operation
+/// that does not go through [`crate::which`]).
+pub fn mark_family(family: Family) {
+    USED.with(|u| u.set(u.get() | family.bit()));
+}
+
 /// The families used on this thread since the last call, and starts over.
 #[must_use]
 pub fn take_used() -> Used {
@@ -185,6 +255,26 @@ mod tests {
         assert_eq!(RESULT_VERSIONS.len(), Family::ALL.len());
     }
 
+    /// A family's number is its base number plus its pending changes, and every pending change
+    /// names a family by the name a saved tag writes, which `build.rs` reads as the variant's name
+    /// in lowercase.
+    #[test]
+    fn a_number_is_the_base_plus_the_pending_changes() {
+        for (family, base) in BASE {
+            assert_eq!(family.name(), format!("{family:?}").to_ascii_lowercase());
+            let pending = PENDING.iter().filter(|(f, _, _)| *f == family.name()).count();
+            assert_eq!(version(family), base + u32::try_from(pending).unwrap(), "{}", family.name());
+        }
+        for (family, file, why) in PENDING {
+            assert!(Family::named(family).is_some(), "{file}: {family}");
+            assert!(file.starts_with(&format!("{family}-")) && !why.is_empty(), "{file}");
+        }
+        let mut table = BASE;
+        table[0].1 = 7;
+        assert_eq!(with_pending(table)[0].1, 7 + u32::try_from(PENDING.iter().filter(|(f, _, _)| *f == "make").count()).unwrap());
+        assert!(same("boolean", "boolean") && !same("boolean", "blend") && !same("make", "makes"));
+    }
+
     #[test]
     fn the_families_used_are_taken_once() {
         let _ = take_used();
@@ -193,8 +283,10 @@ mod tests {
         mark(OpKind::Query);
         let used = take_used();
         assert_eq!(used.families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Blend]);
-        assert_eq!(tag(used), vec![("boolean", 1), ("blend", 1)]);
+        assert_eq!(tag(used), vec![("boolean", version(Family::Boolean)), ("blend", version(Family::Blend))]);
         assert!(take_used().is_empty());
+        mark_family(Family::Sketch);
+        assert_eq!(tag(take_used()), vec![("sketch", version(Family::Sketch))]);
     }
 
     #[test]
@@ -206,6 +298,9 @@ mod tests {
         assert_eq!(from_tag(saved.iter().copied()), Some(used));
         assert_eq!(from_tag([("offset", u64::from(version(Family::Offset)) + 1)]), None, "another number");
         assert_eq!(from_tag([("warp", 1)]), None, "a family this build does not know");
+        // The exact plane/cone rim result changed for both families.
+        assert_eq!(from_tag([("boolean", 2)]), None);
+        assert_eq!(from_tag([("split", 2)]), None);
         assert_eq!(from_tag([]), Some(Used::default()));
     }
 }

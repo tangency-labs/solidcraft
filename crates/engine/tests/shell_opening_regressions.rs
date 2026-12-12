@@ -26,7 +26,7 @@ fn shell_volume(w: f64, t: f64) -> f64 {
 }
 
 fn shelled(w: f64, t: f64) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"height": 35.0, "length": 25.0, "width": 17.5}));
     run(&mut s, "solid.box", json!({"corner": [7.5, 0.0, 35.0], "height": 7.5, "length": 15.0, "operation": "join", "width": w}));
     run(&mut s, "solid.shell", json!({"faces": [[7.5, w / 2.0, 38.75]], "thickness": t}));

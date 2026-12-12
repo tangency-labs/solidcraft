@@ -46,7 +46,7 @@ fn the_list_schema_takes_each_readers_availability() {
         json!({"kind": "physical_profiles", "availability": "specification"}),
     ];
     for p in calls {
-        let handled = Session::default().execute("render.library.list", &p).is_ok();
+        let handled = crate::session().execute("render.library.list", &p).is_ok();
         assert_eq!(conforms(schema, schema, &p), handled, "{p}");
     }
 }
@@ -671,7 +671,7 @@ fn apply_and_prepare_commands_reply_with_their_schemas() {
         output_schema_for::<StudioApplied>(),
     );
     let ids = |kind: &str| -> Vec<String> {
-        let mut s = Session::default();
+        let mut s = crate::session();
         let r = s.execute("render.library.list", &json!({"kind": kind, "limit": 128})).unwrap();
         r["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect()
     };

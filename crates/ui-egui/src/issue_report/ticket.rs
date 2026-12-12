@@ -185,7 +185,7 @@ fn crashed_log_lines(report: &Value) -> Option<Vec<String>> {
 fn clean(s: &str, home: Option<&str>, limit: usize) -> String {
     let s = super::limited(s, limit);
     match home {
-        Some(h) => s.replace(h, "~"),
+        Some(h) => super::hide_home(&s, h),
         None => s,
     }
 }
@@ -231,7 +231,7 @@ fn names_files(id: &str) -> bool {
 /// Every string in `v` with the home folder as `~`.
 fn scrub(v: &mut Value, home: &str) {
     match v {
-        Value::String(s) => *s = s.replace(home, "~"),
+        Value::String(s) => *s = super::hide_home(s, home),
         Value::Array(a) => a.iter_mut().for_each(|v| scrub(v, home)),
         Value::Object(o) => o.values_mut().for_each(|v| scrub(v, home)),
         _ => {}

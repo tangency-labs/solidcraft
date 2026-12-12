@@ -22,8 +22,8 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::nurbs::srf_nurb::EuclidNet;
 
-/// The highest spline degree the evaluator takes (`cad-nurbs`, shared with the applications).
-pub use cad_nurbs::MAX_SPLINE_DEGREE;
+/// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
+pub use solidcore_nurbs::MAX_SPLINE_DEGREE;
 /// Most knots in one evaluable knot vector. A record spline of `131_072` controls has at most
 /// degree 16, so at most `131_089` knots; `262_144` covers that.
 pub const MAX_EVAL_KNOTS: usize = 1 << 18;
@@ -64,7 +64,7 @@ pub(crate) fn trig_derivative(t: f64, k: usize) -> (f64, f64) {
 }
 
 /// Whether `knots` fit a spline of degree `p` over `n` control points the evaluator takes.
-pub(crate) fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
+pub fn basis_check(p: usize, n: usize, knots: &[f64]) -> bool {
     (1..=MAX_SPLINE_DEGREE).contains(&p)
         && n > p
         && n.checked_add(p).and_then(|last| last.checked_add(1)) == Some(knots.len())

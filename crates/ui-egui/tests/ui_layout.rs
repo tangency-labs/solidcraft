@@ -31,7 +31,7 @@ fn the_harness_takes_english_as_the_system_language() {
 fn every_dialog_opens_at_the_right_within_its_width_limits() {
     let mut bad = Vec::new();
     let mut seen = 0;
-    for spec in solidcraft_engine::command_specs() {
+    for spec in solidcraft_engine_app::command_specs() {
         if spec.tab.is_empty() || spec.tab == "SKETCH" {
             continue;
         }

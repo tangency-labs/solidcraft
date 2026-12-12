@@ -33,7 +33,8 @@ mod curve;
 pub mod eval;
 #[cfg(test)]
 mod fixtures;
-mod hash;
+// The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
+use cad_geom::hash;
 mod iso;
 mod mesh;
 // SolidCraft's mesher, moved here (RFC 0003, item 1.1) and kept in SolidCraft's formatting so it
@@ -48,7 +49,8 @@ pub mod preview;
 #[rustfmt::skip]
 pub mod ray;
 mod ring;
-pub mod simplify;
+/// Display levels of detail of a large mesh: cad-geom's ([`cad_geom::simplify`]), under its old path.
+pub use cad_geom::simplify;
 mod spec;
 mod stats;
 mod tolerance;
@@ -75,8 +77,10 @@ pub use pole::PoleRule;
 pub use spec::MAX_MESH_MIN_ANGLE;
 pub use spec::MESH_MIN_ANGLE;
 pub use spec::MeshSpec;
+pub use spec::PlanarFaces;
 pub use spec::WeldedMesh;
 pub use spec::mesh;
+pub use spec::mesh_with_planar;
 pub use stats::Cap;
 pub use stats::CappedEdge;
 pub use stats::EdgeCap;
@@ -250,14 +254,6 @@ pub(crate) fn eval_message(e: solidcore::eval::EvalError) -> String {
         | solidcore::eval::EvalError::Degenerate(what)
         | solidcore::eval::EvalError::OffRange(what) => what,
     }
-}
-
-/// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
-/// `Vec::with_capacity` would panic).
-pub(crate) fn with_room<T>(n: usize) -> Option<Vec<T>> {
-    let mut v = Vec::new();
-    v.try_reserve(n).ok()?;
-    Some(v)
 }
 
 #[cfg(test)]

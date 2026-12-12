@@ -6,6 +6,7 @@
 //! about the insertion point. A placement anchored to an edge or a corner is drawn from its view's
 //! centre like a view's, with no leader to what it points at.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Vec2};
 use solidcraft_geom::cell::HAlign;
 use solidcraft_sketch::{PaperFonts, TextAlign, TextStyle};
@@ -61,7 +62,7 @@ pub fn text_group(placed: &PlacedSymbol, symbol: &Symbol, texts: &[String], lett
     let Some(map) = Similarity2::new(placed.scale, placed.angle, Vec2::new(placed.at[0], placed.at[1])) else {
         return empty(Some("its place, scale or angle isn't a finite number".to_string()));
     };
-    let dir = Vec2::new(placed.angle.cos(), placed.angle.sin());
+    let dir = Vec2::new(placed.angle.det_cos(), placed.angle.det_sin());
     let (mut items, mut fonts, mut why, mut pending) = (Vec::new(), Vec::new(), None, false);
     let mut read = texts.iter();
     for piece in &symbol.pieces {

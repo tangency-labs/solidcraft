@@ -970,6 +970,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("linked_faces")
         && !s.contains("sided_curves")
         && !s.contains("sides")
+        && !s.contains("mixed")
         && !s.contains("\\u")
     {
         return Ok(());
@@ -1619,7 +1620,7 @@ impl<'de> Visitor<'de> for CurveItemSeed<'_, 'de> {
                         }
                     }
                 }
-                "spline_handle_of" | "spline_control_polygon_of" => {
+                "spline_handle_of" | "spline_control_polygon_of" | "cut_from" => {
                     let raw = map.next_value::<&'de RawValue>()?;
                     if let Err(err) = check_numbers_str(raw.get(), "design", 6) {
                         return Err(fail(self.error, err));
@@ -2803,11 +2804,18 @@ impl<'de> DeserializeSeed<'de> for OptStrSeed {
 }
 
 /// Stream-validate a `profiles` selection (`whole_boundaries`, `offset_boundaries`,
-/// `text_regions`, `linked_faces`, `sided_curves`, or `curves` with `sides`) directly without
-/// allocating a `serde_json::Value` tree. Also the check behind the `*_selection_from_value`
-/// entry points of [`crate::format_offsets`], so a profile reference is judged by one function.
+/// `text_regions`, `linked_faces`, `sided_curves`, `curves` with `sides`, or `mixed`, whose picks
+/// are each judged as a selection of their own) directly without allocating a `serde_json::Value`
+/// tree. Also the check behind the `*_selection_from_value` entry points of
+/// [`crate::format_offsets`], so a profile reference is judged by one function.
 pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
-    struct OuterVisitor<'a>(&'a mut Option<DocError>);
+    validate_selection(s, false)
+}
+
+/// [`validate_profile_selection`]; `in_mixed` when `s` is a pick of a mixed list, which may not be
+/// a mixed list itself.
+fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
+    struct OuterVisitor<'a>(&'a mut Option<DocError>, bool);
     impl<'de> Visitor<'de> for OuterVisitor<'_> {
         type Value = ();
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2845,6 +2853,7 @@ pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
             let mut links: Option<&'de RawValue> = None;
             let mut loops: Option<&'de RawValue> = None;
             let mut sides: Option<&'de RawValue> = None;
+            let mut picks: Option<&'de RawValue> = None;
             let mut other_key = false;
             while let Some(key) = map.next_key::<BorrowedKey<'de>>()? {
                 match key.0.as_ref() {
@@ -2854,13 +2863,27 @@ pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
                     "links" => links = Some(map.next_value::<&'de RawValue>()?),
                     "loops" => loops = Some(map.next_value::<&'de RawValue>()?),
                     "sides" => sides = Some(map.next_value::<&'de RawValue>()?),
+                    "picks" => picks = Some(map.next_value::<&'de RawValue>()?),
                     _ => {
                         other_key = true;
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
             }
+            // `picks` belongs to a mixed list alone.
+            let other_key = other_key || (picks.is_some() && kind.as_deref() != Some("mixed"));
             match kind.as_deref() {
+                Some("mixed") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    }
+                    let Some(raw) = picks else {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    };
+                    if let Err(err) = validate_mixed_picks_str(raw.get()) {
+                        return Err(fail(self.0, err));
+                    }
+                }
                 Some("whole_boundaries") => {
                     if other_key || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
@@ -2922,7 +2945,41 @@ pub(crate) fn validate_profile_selection(s: &str) -> Result<()> {
     }
     let mut error = None;
     let mut de = serde_json::Deserializer::from_str(s);
-    let res = de.deserialize_any(OuterVisitor(&mut error)).and_then(|()| de.end());
+    let res = de.deserialize_any(OuterVisitor(&mut error, in_mixed)).and_then(|()| de.end());
+    if let Some(err) = error {
+        return Err(err);
+    }
+    res.map_err(|_| invalid_offset_ref())
+}
+
+/// A mixed list's picks: 1 to 128 of them, each a selection of one form judged as it is alone.
+fn validate_mixed_picks_str(s: &str) -> Result<()> {
+    struct PicksVisitor<'a>(&'a mut Option<DocError>);
+    impl<'de> Visitor<'de> for PicksVisitor<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("mixed profile picks")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            let mut count = 0usize;
+            while let Some(pick) = seq.next_element::<&'de RawValue>()? {
+                count = count.saturating_add(1);
+                if count > 128 {
+                    return Err(de::Error::custom("too many mixed profile picks"));
+                }
+                if let Err(err) = validate_selection(pick.get(), true) {
+                    return Err(fail(self.0, err));
+                }
+            }
+            if count == 0 {
+                return Err(de::Error::custom("empty mixed profile picks"));
+            }
+            Ok(())
+        }
+    }
+    let mut error = None;
+    let mut de = serde_json::Deserializer::from_str(s);
+    let res = de.deserialize_seq(PicksVisitor(&mut error)).and_then(|()| de.end());
     if let Some(err) = error {
         return Err(err);
     }
@@ -3002,7 +3059,7 @@ fn validate_sided_loops_str(s: &str) -> Result<()> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
             let mut count = 0usize;
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                count += 1;
+                count = count.saturating_add(1);
                 if count > 128 {
                     return Err(de::Error::custom("too many sided loops"));
                 }
@@ -3139,7 +3196,7 @@ fn validate_whole_profiles_str(s: &str) -> Result<()> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<Vec<String>>, A::Error> {
             let mut holes = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                if holes.len() >= 128 {
+                if holes.len() >= crate::profile_refs::MAX_MODEL_WHOLE_HOLES {
                     return Err(de::Error::custom("too many holes"));
                 }
                 let hole = parse_whole_loop(raw.get(), self.total).map_err(|_| de::Error::custom("invalid hole"))?;
@@ -3310,7 +3367,7 @@ fn validate_freeform_chain_offsets_str(s: &str) -> Result<()> {
             let mut count = 0usize;
             let mut outputs = BTreeSet::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                count += 1;
+                count = count.saturating_add(1);
                 if count > 128 {
                     return Err(de::Error::custom("too many chain offset records"));
                 }
@@ -3837,7 +3894,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -3871,10 +3928,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
@@ -3918,7 +3978,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -3960,10 +4020,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
@@ -4014,7 +4077,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4048,10 +4111,13 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }

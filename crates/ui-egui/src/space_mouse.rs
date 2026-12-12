@@ -3,8 +3,9 @@
 //! to [`navigate_frame`] once per frame. This module maps them, applies the dead zone and drops
 //! 3DxWare's emulated wheel; the page showing the camera moves it (`navigation::device`), so the
 //! cap does what that page's camera may do. A device with a program of its own can drive the view
-//! through that program instead: the desktop app reads it over the navigation bridge and hands
-//! its motion to [`bridge_frame`], which goes to the same page.
+//! through that program instead: the desktop app reads it over the navigation bridge (or
+//! OpenAxis) and hands it on as a cap's reading through [`cap_shares_frame`], the drag-like
+//! messages of older device apps included ([`drag_travel`]), so every 3D mouse setting applies.
 
 use std::time::Duration;
 
@@ -480,7 +481,7 @@ pub(crate) fn run_button_job(app: &mut SolveApp, job: &ButtonJob, modifiers: egu
     match job {
         // Navigation, where the 3D mouse's section is.
         ButtonJob::Settings => crate::prefs::open_at(app, crate::prefs::PAGE_MOUSE3D),
-        ButtonJob::View(view) => app.animate_view(view),
+        ButtonJob::View(view) => show_view(app, view),
         ButtonJob::Key(key @ (ButtonKey::Esc | ButtonKey::Enter | ButtonKey::Delete | ButtonKey::Tab | ButtonKey::Space)) => {
             let key = match key {
                 ButtonKey::Enter => egui::Key::Enter,
@@ -840,8 +841,7 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
         return false;
     }
     app.begin_external_navigation();
-    // A long gap (the first frame after a pause) moves as far as a 50 ms one.
-    let step = if seconds.is_finite() { seconds.min(0.05) } else { 0.0 };
+    let step = frame_step(seconds);
     let handed = DeviceMotion {
         motion: moved_as(
             mapping.with_user_axes(app.preferences.space_mouse_reverse, app.preferences.space_mouse_axis_speed).apply(axes),
@@ -855,78 +855,129 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     true
 }
 
-/// How far one message of a device app may move the view along one of its motions (points, or
-/// zoom steps), and how far a frame may sum to: a flood of large values can't throw the camera out.
+/// The largest value a device app's message may carry (points, or zoom steps): a huge or
+/// hostile number is cut to this before it becomes cap travel.
 pub const BRIDGE_MAX_STEP: f64 = 10_000.0;
 
 /// The standard views a device app may ask for over the navigation bridge, by the names
 /// `SolveApp::animate_view` takes ("fit" frames everything, as Fit does).
 pub const BRIDGE_VIEWS: [&str; 8] = ["front", "back", "left", "right", "top", "bottom", "iso", "fit"];
 
-/// What a device app (a homemade 3D input device's own program, read by the desktop app through
-/// its navigation bridge) moved the view by since the last frame. Unlike a 3D mouse's deflection,
-/// these are distances: orbit and pan as a pointer drag of that many points would move the view
-/// (the model follows), and zoom in steps (positive zooms in, as a wheel turned forward). Roll
-/// turns the view about the line of sight, in points of a pointer drag round the middle of the
-/// view as orbit counts them; positive turns the model clockwise on the screen.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BridgeMotion {
-    pub orbit: [f64; 2],
-    pub pan: [f64; 2],
-    pub zoom: f64,
-    pub roll: f64,
-}
-
-impl BridgeMotion {
-    /// Nothing to move.
-    pub fn is_still(self) -> bool {
-        self == Self::default()
-    }
-
-    /// Both motions summed, each within [`BRIDGE_MAX_STEP`]; a value that isn't a finite number
-    /// counts as none.
-    pub fn plus(self, other: Self) -> Self {
-        let sum = |a: f64, b: f64| (bridge_step(a) + bridge_step(b)).clamp(-BRIDGE_MAX_STEP, BRIDGE_MAX_STEP);
-        Self {
-            orbit: [sum(self.orbit[0], other.orbit[0]), sum(self.orbit[1], other.orbit[1])],
-            pan: [sum(self.pan[0], other.pan[0]), sum(self.pan[1], other.pan[1])],
-            zoom: sum(self.zoom, other.zoom),
-            roll: sum(self.roll, other.roll),
-        }
-    }
-}
-
 /// One value of a device app's message: finite and within [`BRIDGE_MAX_STEP`], else none.
 pub fn bridge_step(value: f64) -> f64 {
     if value.is_finite() { value.clamp(-BRIDGE_MAX_STEP, BRIDGE_MAX_STEP) } else { 0.0 }
 }
 
-/// Hands one frame of a device app's navigation to the page showing the camera, and shows the
-/// standard `views` it asked for (names outside [`BRIDGE_VIEWS`] are ignored). As with a 3D mouse,
-/// nothing happens with the bridge switched off, on the start page or while a file picker is open,
-/// or in a window without focus. Returns whether there was anything to hand over.
-pub fn bridge_frame(app: &mut SolveApp, ctx: &egui::Context, motion: BridgeMotion, views: &[String]) -> bool {
-    if !app.preferences.nav_bridge_enabled || app.home.open || app.file_picker_busy() || !ctx.input(|i| i.focused) {
+/// How far one zoom step of a device app (the bridge's `zoom`, a click of its ring or wheel) moves
+/// the camera: this share of its distance, compounded, as a wheel click does.
+pub const DEVICE_APP_ZOOM_STEP: f64 = 0.08;
+
+/// How far one point of a device app's roll turns the view about the line of sight, in radians:
+/// as far as one point of an orbit drag turns a free view.
+pub const DEVICE_APP_ROLL_PER_POINT: f64 = 0.008;
+
+/// The most cap travel a device app's drag-like messages may queue on one axis, in seconds of
+/// full deflection: a flood moves the view at the cap's top speed for at most this long.
+pub const MAX_CAP_TRAVEL: f64 = 1.0;
+
+/// A device app's drag-like navigation (the navigation bridge's `axis`, `roll` and `zoom`) as the
+/// travel of a 3D mouse's cap, so it reaches the view as a cap's reading through
+/// [`cap_shares_frame`] and every 3D mouse setting applies to it. For each axis of a `motion`
+/// (tx, ty, tz, rx, ry, rz), the seconds a full deflection takes to move the view as far as the
+/// message says at speed 1, read without a driver profile in the Object motion model:
+///
+/// - `pan` (x, y) as a pan drag of as many points in a view `height` points tall: tx, tz;
+/// - `zoom` in steps of [`DEVICE_APP_ZOOM_STEP`], positive zooming in: ty;
+/// - `orbit` (x, y) as an orbit drag of as many points: x on rz reversed, y on rx;
+/// - `roll` in points of [`DEVICE_APP_ROLL_PER_POINT`], positive turning the model clockwise on
+///   the screen: ry reversed.
+///
+/// The reversed ones are the cap's Ry and Rz, which the object mode swaps and reverses
+/// ([`DriverMapping::object_mode`]). Values that aren't finite numbers count as none.
+pub fn drag_travel(orbit: [f64; 2], pan: [f64; 2], zoom: f64, roll: f64, height: f64) -> [f64; 6] {
+    use crate::navigation::{CAP_ORBIT_POINTS_PER_SECOND, CAP_PAN_PER_SECOND, CAP_RADIANS_PER_SECOND, CAP_ZOOM_PER_SECOND};
+    let [ox, oy] = orbit.map(bridge_step);
+    let [px, py] = pan.map(bridge_step);
+    let pan_per_second = CAP_PAN_PER_SECOND * if height.is_finite() { height.max(1.0) } else { 1.0 };
+    [
+        px / pan_per_second,
+        bridge_step(zoom) * DEVICE_APP_ZOOM_STEP / CAP_ZOOM_PER_SECOND,
+        py / pan_per_second,
+        oy / CAP_ORBIT_POINTS_PER_SECOND,
+        -bridge_step(roll) * DEVICE_APP_ROLL_PER_POINT / CAP_RADIANS_PER_SECOND,
+        -ox / CAP_ORBIT_POINTS_PER_SECOND,
+    ]
+    .map(|travel| travel.clamp(-MAX_CAP_TRAVEL, MAX_CAP_TRAVEL))
+}
+
+/// Cap travel a device app queued ([`drag_travel`]) that the view hasn't been handed yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CapTravel([f64; 6]);
+
+impl CapTravel {
+    /// Queues more travel, each axis within [`MAX_CAP_TRAVEL`]; a value that isn't a finite
+    /// number counts as none.
+    pub fn add(&mut self, travel: [f64; 6]) {
+        for (left, more) in self.0.iter_mut().zip(travel) {
+            *left = (*left + bridge_step(more)).clamp(-MAX_CAP_TRAVEL, MAX_CAP_TRAVEL);
+        }
+    }
+
+    /// Nothing queued.
+    pub fn is_still(&self) -> bool {
+        self.0 == [0.0; 6]
+    }
+
+    /// The travel still queued, by axis.
+    pub fn left(&self) -> [f64; 6] {
+        self.0
+    }
+
+    /// This frame's part of the travel as the cap's deflection (shares for [`cap_shares_frame`]):
+    /// as much as a full deflection covers in the frame's step, which [`navigate_frame`] takes from
+    /// `seconds` the same way, and the rest left for the next frames. A quick flick moves the view
+    /// as far as it said, but no faster than the cap can. No time (the first frame) takes none.
+    pub fn take_shares(&mut self, seconds: f64) -> [f64; 6] {
+        let step = frame_step(seconds);
+        if step <= 0.0 {
+            return [0.0; 6];
+        }
+        let shares = self.0.map(|left| (left / step).clamp(-1.0, 1.0));
+        for (left, share) in self.0.iter_mut().zip(shares) {
+            *left -= share * step;
+            if left.abs() < 1e-9 {
+                *left = 0.0;
+            }
+        }
+        shares
+    }
+}
+
+/// The time one frame of 3D mouse motion stands for: a long gap (the first frame after a pause)
+/// moves as far as a 50 ms one.
+fn frame_step(seconds: f64) -> f64 {
+    if seconds.is_finite() { seconds.clamp(0.0, 0.05) } else { 0.0 }
+}
+
+/// Shows the standard views a device app asked for (the bridge's `view`; names outside
+/// [`BRIDGE_VIEWS`] are ignored), as a 3D mouse key set to that view does ([`ButtonJob::View`]).
+/// As with the cap, nothing happens on the start page, while a file picker is open or in a window
+/// without focus. Returns whether a view was shown.
+pub fn device_app_views(app: &mut SolveApp, ctx: &egui::Context, views: &[String]) -> bool {
+    if app.home.open || app.file_picker_busy() || !ctx.input(|i| i.focused) {
         return false;
     }
-    let motion = BridgeMotion::default().plus(motion);
-    let moved = !motion.is_still();
-    if moved {
-        app.begin_external_navigation();
-        app.viewport.bridge_motion = Some(app.viewport.bridge_motion.unwrap_or_default().plus(motion));
-        ctx.request_repaint();
+    let mut shown = false;
+    for view in views.iter().filter(|name| BRIDGE_VIEWS.contains(&name.as_str())) {
+        show_view(app, view);
+        shown = true;
     }
-    // After the motion, which would stop the view's animation.
-    let mut viewed = false;
-    for view in views.iter().filter_map(|name| BRIDGE_VIEWS.iter().find(|v| **v == name.as_str())) {
-        if *view == "fit" {
-            app.animate_fit_all();
-        } else {
-            app.animate_view(view);
-        }
-        viewed = true;
-    }
-    moved || viewed
+    shown
+}
+
+/// A standard view, as a 3D mouse key or a device app asks for it by name.
+fn show_view(app: &mut SolveApp, view: &str) {
+    app.animate_view(view);
 }
 
 /// The 3D mouse key a device app's `motion` and `button` are read and saved under (calibration,
@@ -1015,6 +1066,7 @@ const FULL_TRAVEL: f64 = 350.0;
 mod tests {
     use super::*;
     use crate::Services;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::prelude::*;
     use solidcraft_viewport::Camera;
@@ -1317,7 +1369,7 @@ mod tests {
         assert_eq!(printed("11"), command("edit.undo"));
         assert_eq!(printed("12"), command("edit.redo"));
         for &(number, id) in ENTERPRISE_COMMANDS {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
             assert!(button_name("smed 256f:c633", number, false).parse::<u8>().is_ok_and(|key| (1..=12).contains(&key)), "{number}");
         }
         for device in ["hid 256f:c633", "web 256f:c633", "hid 046d:c62b", "smed 046d:c62b", "spacenavd"] {
@@ -1790,10 +1842,10 @@ mod tests {
                     for i in 0..128 {
                         let before = app.cam;
                         assert!(frame(&mut app, &ctx, mapping, axes, step / (2.0 * f64::from(speed))));
-                        assert!((before.back().dot(app.cam.back()) - step.cos()).abs() < 1e-10);
+                        assert!((before.back().dot(app.cam.back()) - step.det_cos()).abs() < 1e-10);
                         if i == 0 {
                             let direction = if reversed { -1.0 } else { 1.0 };
-                            assert!((app.cam.back().dot(initial.basis().1) - direction * step.sin()).abs() < 1e-10);
+                            assert!((app.cam.back().dot(initial.basis().1) - direction * step.det_sin()).abs() < 1e-10);
                         }
                     }
                     assert!(app.cam.back().dist(initial.back()) < 1e-9 && app.cam.basis().0.dist(initial.basis().0) < 1e-9);
@@ -2478,97 +2530,183 @@ mod tests {
         assert!(calibration.axes.iter().enumerate().all(|(c, axis)| axis.source == c && !axis.reversed), "{calibration:?}");
     }
 
-    /// One frame of a device app's navigation, taken by the modelling viewport.
-    fn bridge(app: &mut SolveApp, ctx: &egui::Context, motion: BridgeMotion, views: &[&str]) -> bool {
-        let views: Vec<String> = views.iter().map(|v| v.to_string()).collect();
-        let handed = bridge_frame(app, ctx, motion, &views);
+    /// A device app's drag-like messages (`axis`, `roll`, `zoom`) as the navigation bridge hands them
+    /// on: queued as cap travel and handed to the modelling viewport as a 3D mouse's reading, 16 ms a
+    /// frame, until the queue is empty and the cap is back at rest. Returns whether any frame moved
+    /// the view.
+    fn drag(app: &mut SolveApp, ctx: &egui::Context, orbit: [f64; 2], pan: [f64; 2], zoom: f64, roll: f64) -> bool {
         let page = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        crate::navigation::device(app, page, crate::navigation::NavCaps::MODEL);
-        handed
+        let mut queued = CapTravel::default();
+        queued.add(drag_travel(orbit, pan, zoom, roll, 600.0));
+        let mut moved = false;
+        for _ in 0..1000 {
+            if queued.is_still() {
+                break;
+            }
+            let shares = queued.take_shares(0.016);
+            moved |= cap_shares_frame(app, ctx, bridge_device("MAKMOUSE"), shares, true, 0.016);
+            crate::navigation::device(app, page, crate::navigation::NavCaps::MODEL);
+        }
+        assert!(queued.is_still(), "the queue empties");
+        cap_shares_frame(app, ctx, bridge_device("MAKMOUSE"), [0.0; 6], true, 0.016);
+        moved
     }
 
-    const ORBIT: BridgeMotion = BridgeMotion { orbit: [40.0, 10.0], pan: [0.0; 2], zoom: 0.0, roll: 0.0 };
+    /// Whether two cameras show the same view, within `tolerance` of a radian or a share of the
+    /// distance: the cap's reading is in whole raw units, so a drag through it lands within a hair.
+    fn same_view(a: Camera, b: Camera, tolerance: f64) -> bool {
+        let scale = a.distance.max(1.0);
+        (a.yaw - b.yaw).abs() < tolerance
+            && (a.pitch - b.pitch).abs() < tolerance
+            && (a.roll - b.roll).abs() < tolerance
+            && (a.distance - b.distance).abs() < tolerance * scale
+            && (a.target - b.target).length() < tolerance * scale
+    }
 
+    /// Each old drag-like message moves the view as far as the same drag, wheel click or roll did
+    /// before it went through the 3D mouse path: pan and orbit as a drag of as many points, zoom 8 %
+    /// a step, roll 0.008 radians a point, clockwise. A move bigger than the cap covers in a frame
+    /// carries over to the next frames instead of being cut.
     #[test]
-    fn a_device_app_moves_the_view_only_with_the_bridge_on_and_the_window_focused() {
+    fn a_device_apps_drag_like_messages_move_the_view_as_far_as_before() {
         let ctx = window(true);
-        let mut off = app();
-        let before = off.cam;
-        assert!(!bridge(&mut off, &ctx, ORBIT, &[]), "the bridge is off by default");
-        assert_eq!(off.cam, before);
-        let on = || {
-            let mut app = app();
-            app.preferences.nav_bridge_enabled = true;
-            app
+        let before = app().cam;
+        let mut panned = before;
+        panned.pan(30.0, -20.0, 600.0);
+        let mut orbited = before;
+        orbited.orbit(40.0, 10.0);
+        let mut zoomed = before;
+        zoomed.zoom_at((-2.0 * DEVICE_APP_ZOOM_STEP).det_exp(), None);
+        let mut rolled = before;
+        rolled.roll_by(100.0 * DEVICE_APP_ROLL_PER_POINT);
+        let cases = [
+            ("pan", [0.0; 2], [30.0, -20.0], 0.0, 0.0, panned),
+            ("orbit", [40.0, 10.0], [0.0; 2], 0.0, 0.0, orbited),
+            ("zoom", [0.0; 2], [0.0; 2], 2.0, 0.0, zoomed),
+            ("roll", [0.0; 2], [0.0; 2], 0.0, 100.0, rolled),
+        ];
+        for (what, orbit, pan, zoom, roll, expected) in cases {
+            let mut app = self::app();
+            assert!(drag(&mut app, &ctx, orbit, pan, zoom, roll), "{what} moved the view");
+            assert!(same_view(app.cam, expected, 0.01), "{what}: {:?}, wanted {expected:?}", app.cam);
+            assert_eq!(app.space_mouse.device.as_deref(), Some("bridge MAKMOUSE"), "{what}: read as the app's 3D mouse");
+        }
+        // Positive roll turns the model clockwise: a point on the right moves down.
+        let mut app = self::app();
+        drag(&mut app, &ctx, [0.0; 2], [0.0; 2], 0.0, 100.0);
+        let (right, _, back) = before.basis();
+        let (_, up, new_back) = app.cam.basis();
+        assert!(new_back.dot(back) > 0.999_999, "the line of sight stays");
+        assert!((right * 10.0).dot(up) < -1.0, "clockwise");
+        // Zooming in and back out returns where it was.
+        let mut app = self::app();
+        drag(&mut app, &ctx, [0.0; 2], [0.0; 2], 3.0, 0.0);
+        assert!(app.cam.distance < before.distance, "positive steps zoom in");
+        drag(&mut app, &ctx, [0.0; 2], [0.0; 2], -3.0, 0.0);
+        assert!((app.cam.distance / before.distance - 1.0).abs() < 0.01);
+    }
+
+    /// The 3D mouse settings apply to the old messages as to a cap: each one's axis inverted moves the
+    /// view the other way, its axis speed and the overall speed scale it, Target camera turns every
+    /// motion around, and with the horizon kept level a roll never tilts the horizon.
+    #[test]
+    fn a_device_apps_drag_like_messages_follow_the_3d_mouse_settings() {
+        use crate::prefs::SpaceMouseMotion;
+        let ctx = window(true);
+        // Each message, and the cap axis it rides on (tx, ty, tz, rx, ry, rz).
+        let cases: [(&str, [f64; 2], [f64; 2], f64, f64, usize); 6] = [
+            ("pan x", [0.0; 2], [24.0, 0.0], 0.0, 0.0, 0),
+            ("zoom", [0.0; 2], [0.0; 2], 1.5, 0.0, 1),
+            ("pan y", [0.0; 2], [0.0, 24.0], 0.0, 0.0, 2),
+            ("orbit y", [0.0, 12.0], [0.0; 2], 0.0, 0.0, 3),
+            ("roll", [0.0; 2], [0.0; 2], 0.0, 40.0, 4),
+            ("orbit x", [12.0, 0.0], [0.0; 2], 0.0, 0.0, 5),
+        ];
+        let moved = |setup: &dyn Fn(&mut SolveApp), orbit: [f64; 2], pan: [f64; 2], zoom: f64, roll: f64| {
+            let mut app = self::app();
+            setup(&mut app);
+            drag(&mut app, &ctx, orbit, pan, zoom, roll);
+            app.cam
         };
-        let mut home = on();
+        let neg = |v: [f64; 2]| v.map(|x| -x);
+        let dbl = |v: [f64; 2]| v.map(|x| 2.0 * x);
+        for (what, orbit, pan, zoom, roll, axis) in cases {
+            let plain = moved(&|_| {}, orbit, pan, zoom, roll);
+            assert!(!same_view(plain, app().cam, 1e-3), "{what} moves the view");
+            let back = moved(&|_| {}, neg(orbit), neg(pan), -zoom, -roll);
+            let inverted = moved(&|app| app.preferences.space_mouse_reverse[axis] = true, orbit, pan, zoom, roll);
+            assert!(same_view(inverted, back, 0.01), "{what}: its axis inverted moves it the other way");
+            let other_axis = moved(&|app| app.preferences.space_mouse_reverse[(axis + 1) % 6] = true, orbit, pan, zoom, roll);
+            assert!(same_view(other_axis, plain, 1e-9), "{what}: another axis inverted leaves it");
+            let twice = moved(&|_| {}, dbl(orbit), dbl(pan), 2.0 * zoom, 2.0 * roll);
+            let fast_axis = moved(&|app| app.preferences.space_mouse_axis_speed[axis] = 2.0, orbit, pan, zoom, roll);
+            assert!(same_view(fast_axis, twice, 0.01), "{what}: its axis speed scales it");
+            let fast = moved(&|app| app.preferences.space_mouse_speed = 2.0, orbit, pan, zoom, roll);
+            assert!(same_view(fast, twice, 0.01), "{what}: the overall speed scales it");
+            let target_camera = moved(&|app| app.preferences.space_mouse_motion = SpaceMouseMotion::TargetCamera, orbit, pan, zoom, roll);
+            assert!(same_view(target_camera, back, 0.01), "{what}: Target camera moves the camera that way instead");
+        }
+        let level = moved(&|app| app.preferences.space_mouse_horizon_lock = true, [0.0; 2], [0.0; 2], 0.0, 40.0);
+        assert_eq!(level.roll, 0.0, "the horizon lock keeps the view level");
+        let off = moved(&|app| app.preferences.space_mouse_enabled = false, [40.0, 10.0], [30.0, 0.0], 2.0, 40.0);
+        assert_eq!(off, app().cam, "Navigate with the 3D mouse off: a device app doesn't move it either");
+    }
+
+    #[test]
+    fn a_device_app_moves_the_view_only_with_a_document_open_and_the_window_focused() {
+        let ctx = window(true);
+        let before = app().cam;
+        let mut home = app();
         home.home.open = true;
-        assert!(!bridge(&mut home, &ctx, ORBIT, &[]));
-        let mut unfocused = on();
-        assert!(!bridge(&mut unfocused, &window(false), ORBIT, &[]));
+        assert!(!drag(&mut home, &ctx, [40.0, 10.0], [0.0; 2], 0.0, 0.0));
+        let mut unfocused = app();
+        assert!(!drag(&mut unfocused, &window(false), [40.0, 10.0], [0.0; 2], 0.0, 0.0));
         assert_eq!((home.cam, unfocused.cam), (before, before));
-        let mut app = on();
-        assert!(bridge(&mut app, &ctx, ORBIT, &[]));
-        assert_ne!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "orbit turns the view");
-        assert!(app.viewport.bridge_motion.is_none(), "the page took the motion");
-        // At rest, nothing to hand over.
-        assert!(!bridge(&mut app, &ctx, BridgeMotion::default(), &[]));
     }
 
     #[test]
-    fn a_device_apps_motion_pans_and_zooms_as_a_drag_and_the_wheel_would() {
+    fn a_device_app_asks_for_standard_views_as_a_3d_mouse_key_does() {
         let ctx = window(true);
-        let mut app = app();
-        app.preferences.nav_bridge_enabled = true;
-        let before = app.cam;
-        bridge(&mut app, &ctx, BridgeMotion { pan: [30.0, -20.0], ..Default::default() }, &[]);
-        let mut dragged = before;
-        dragged.pan(30.0, -20.0, 600.0);
-        assert_eq!(app.cam, dragged, "a pan of so many points is a pan drag of as many");
-        let panned = app.cam;
-        bridge(&mut app, &ctx, BridgeMotion { zoom: 2.0, ..Default::default() }, &[]);
-        assert!(app.cam.distance < panned.distance, "positive steps zoom in");
-        bridge(&mut app, &ctx, BridgeMotion { zoom: -2.0, ..Default::default() }, &[]);
-        assert!((app.cam.distance - panned.distance).abs() < 1e-9, "and back out to where it was");
-        // Reverse zoom direction reverses it, as it does the wheel's.
-        app.preferences.zoom_reverse = true;
-        bridge(&mut app, &ctx, BridgeMotion { zoom: 2.0, ..Default::default() }, &[]);
-        assert!(app.cam.distance > panned.distance);
-    }
-
-    #[test]
-    fn a_device_app_asks_for_standard_views_by_name() {
-        let ctx = window(true);
-        let mut app = app();
-        app.preferences.nav_bridge_enabled = true;
+        let mut app = self::app();
         app.preferences.look_at_anim = false;
-        assert!(bridge(&mut app, &ctx, BridgeMotion::default(), &["top"]));
+        assert!(device_app_views(&mut app, &ctx, &["top".to_string()]));
+        let mut key = self::app();
+        key.preferences.look_at_anim = false;
+        run_button_job(&mut key, &ButtonJob::View("top".into()), egui::Modifiers::NONE, &mut egui::RawInput::default());
+        let target = |app: &SolveApp| app.cam_anim.map_or(app.cam, |a| a.to);
+        assert_eq!(target(&app), target(&key), "the same view as the key's");
         let mut top = Camera::default();
         top.set_view(solidcraft_viewport::StandardView::Top);
-        let target = app.cam_anim.map_or(app.cam, |a| a.to);
-        assert_eq!((target.yaw, target.pitch), (top.yaw, top.pitch));
-        // Names it doesn't know are no view.
+        assert_eq!((target(&app).yaw, target(&app).pitch), (top.yaw, top.pitch));
+        // Names it doesn't know are no view, nor is a window without focus.
         let still = app.cam;
-        assert!(!bridge(&mut app, &ctx, BridgeMotion::default(), &["TOP", "named view", ""]));
+        let unknown: Vec<String> = ["TOP", "named view", ""].map(String::from).into();
+        assert!(!device_app_views(&mut app, &ctx, &unknown));
+        assert!(!device_app_views(&mut app, &window(false), &["front".to_string()]));
         assert_eq!(app.cam, still);
     }
 
     #[test]
     fn a_flood_of_device_app_motion_stays_within_range() {
         let ctx = window(true);
-        let mut app = app();
-        app.preferences.nav_bridge_enabled = true;
+        let mut app = self::app();
         let hostile = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, -f64::MAX, 1e12];
         for value in hostile {
-            let motion = BridgeMotion { orbit: [value, -value], pan: [value, value], zoom: value, roll: value };
-            for _ in 0..3 {
-                bridge(&mut app, &ctx, motion, &[]);
-                assert!(app.cam.is_valid(), "{value}");
-            }
+            let travel = drag_travel([value, -value], [value, value], value, value, value);
+            assert!(travel.iter().all(|t| t.is_finite() && t.abs() <= MAX_CAP_TRAVEL), "{value}: {travel:?}");
+            drag(&mut app, &ctx, [value, -value], [value, value], value, value);
+            assert!(app.cam.is_valid(), "{value}");
         }
-        let summed = (0..10).fold(BridgeMotion::default(), |sum, _| sum.plus(BridgeMotion { pan: [f64::MAX, 1.0], ..Default::default() }));
-        assert_eq!(summed.pan, [BRIDGE_MAX_STEP, 10.0]);
-        assert_eq!(BridgeMotion { zoom: f64::NAN, ..Default::default() }.plus(BridgeMotion::default()), BridgeMotion::default());
+        // However much is queued, it is at most a second of full deflection, handed on no faster
+        // than the cap moves.
+        let mut queued = CapTravel::default();
+        for _ in 0..100 {
+            queued.add(drag_travel([1e4, 0.0], [0.0; 2], 0.0, 0.0, 600.0));
+        }
+        assert_eq!(queued.left()[5], -MAX_CAP_TRAVEL);
+        assert_eq!(queued.take_shares(0.016)[5], -1.0);
+        assert_eq!(queued.take_shares(0.0), [0.0; 6], "no time takes none");
+        assert!((queued.left()[5] + MAX_CAP_TRAVEL - 0.016).abs() < 1e-12);
     }
 
     /// A device app's `motion` shares read back as the cap's: 1 is full deflection, a share is that

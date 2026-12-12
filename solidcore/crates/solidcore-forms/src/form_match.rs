@@ -1,4 +1,5 @@
 //! Numerical constraints for one damped boundary Match iteration.
+use cad_geom::symmetry::MirrorPlane;
 use solidcore_kernel::eval::{plan::SurfaceJet, vec::VecExt};
 use solidcore_kernel::geom::regularized_fit;
 use solidcore_kernel::math::det;
@@ -159,40 +160,46 @@ pub fn residual(jet: SurfaceJet, target: Target, order: usize, diagonal: f64) ->
 /// Reflection partners in the solve's ordered control columns.
 pub struct MirrorColumns {
     partners: Vec<usize>,
-    axis: usize,
+    /// Only its normal counts: the columns are displacements.
+    plane: MirrorPlane,
 }
 
 impl MirrorColumns {
-    /// Create a checked involution with one sign-flipped axis.
-    pub fn new(partners: Vec<usize>, axis: usize) -> Result<Self> {
-        if axis >= 3
-            || partners.len() > 256
-            || partners
+    /// Create a checked involution mirrored about a plane with the given normal, made unit as
+    /// [`MirrorPlane::new`] does; a normal of no length by that measure is refused.
+    pub fn new(partners: Vec<usize>, normal: [f64; 3]) -> Result<Self> {
+        let involution = partners.len() <= 256
+            && partners
                 .iter()
                 .enumerate()
-                .any(|(index, &partner)| partners.get(partner) != Some(&index))
-        {
-            return Err(bad("invalid Match mirror columns"));
+                .all(|(index, &partner)| partners.get(partner) == Some(&index));
+        match MirrorPlane::new(normal.into(), 0.0) {
+            Some(plane) if involution => Ok(Self { partners, plane }),
+            _ => Err(bad("invalid Match mirror columns")),
         }
-        Ok(Self { partners, axis })
     }
 
+    /// The nearest columns that are mirrored; a control paired with itself keeps its in-plane part.
     fn project(&self, row: &mut [f64]) -> Result<()> {
+        let reflect =
+            |v: Vec3| Vec3::from_array(self.plane.reflect_vector(v.to_array().into()).into());
+        let column = |control: usize| 3 * control..3 * control + 3;
         for (i, &partner) in self.partners.iter().enumerate().filter(|&(i, p)| i <= *p) {
-            for axis in 0..3 {
-                let (a, b) = (3 * i + axis, 3 * partner + axis);
-                let sign = if axis == self.axis { -1.0 } else { 1.0 };
-                let va = *row
-                    .get(a)
+            let [a, b] = [i, partner].map(|control| {
+                let values = row.get(column(control))?.try_into().ok()?;
+                Some(Vec3::from_array(values))
+            });
+            let (Some(a), Some(b)) = (a, b) else {
+                return Err(bad("invalid Match mirror column"));
+            };
+            let value = (a + reflect(b)) * 0.5;
+            for (control, value) in [(i, value), (partner, reflect(value))] {
+                let slots = row
+                    .get_mut(column(control))
                     .ok_or_else(|| bad("invalid Match mirror column"))?;
-                let vb = *row
-                    .get(b)
-                    .ok_or_else(|| bad("invalid Match mirror column"))?;
-                let value = (va + sign * vb) * 0.5;
-                *row.get_mut(a)
-                    .ok_or_else(|| bad("invalid Match mirror column"))? = value;
-                *row.get_mut(b)
-                    .ok_or_else(|| bad("invalid Match mirror column"))? = sign * value;
+                for (slot, value) in slots.iter_mut().zip(value.to_array()) {
+                    *slot = value;
+                }
             }
         }
         Ok(())
@@ -439,6 +446,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mirror_columns_take_any_plane() {
+        // Controls 0 and 2 mirror each other, control 1 lies on the plane. About x + z = 0 a
+        // vector (x, y, z) becomes (-z, y, -x), so the mean of control 0 and the image of
+        // control 2 is (-2, -1.3, -0.6) and (-3.6, 2.9, -2.2) halved.
+        let mut row = [-2.0, -1.3, -0.6, 0.1, 0.8, 1.5, 2.2, 2.9, 3.6];
+        let columns = MirrorColumns::new(vec![2, 1, 0], [5.0, 0.0, 5.0]).unwrap();
+        columns.project(&mut row).unwrap();
+        let expected = [-2.8, 0.8, -1.4, -0.7, 0.8, 0.7, 1.4, 0.8, 2.8];
+        for (value, expected) in row.iter().zip(expected) {
+            assert!((value - expected).abs() < 1e-14, "{row:?}");
+        }
+        assert!(columns.project(&mut row[..8]).is_err());
+        assert!(MirrorColumns::new(vec![1, 1], [1.0, 0.0, 0.0]).is_err());
+        assert!(MirrorColumns::new(vec![0], [0.0; 3]).is_err());
+    }
+
+    #[test]
     fn closest_station_wraps_and_preserves_callback_failure() {
         let selected = closest(
             Vec3::new(0.3, 0.0, 0.0),
@@ -552,7 +576,7 @@ mod tests {
             vertex: true,
             ..station
         };
-        let mirror = MirrorColumns::new(vec![0], 0).unwrap();
+        let mirror = MirrorColumns::new(vec![0], [1.0, 0.0, 0.0]).unwrap();
         let incompatible = step(
             std::iter::once((station, target, jet, jet)),
             &[vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]],
