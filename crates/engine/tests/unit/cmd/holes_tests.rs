@@ -136,6 +136,27 @@ fn a_mirrored_hole_is_reported_where_it_ends_up() {
     assert!(holes(&r).iter().all(|h| close(&h["diameter"], 6.0) && h["through"] == true), "{r}");
 }
 
+/// A body mirror turns a tapped hole's thread the other way: the copy of a right-hand M6 is a
+/// left-hand hole and the copy of an M6-LH a right-hand one, as `model.threads` records them,
+/// though the copies' faces still trace to the Hole features.
+#[test]
+fn a_mirrored_tapped_hole_is_reported_with_the_hand_its_copy_turns() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6", "depth": 8, "name": "Right"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "M6-LH", "depth": 8, "name": "Left"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 4, "{r}");
+    for (x, hand) in [(15.0, "right"), (-15.0, "left"), (45.0, "left"), (-45.0, "right")] {
+        let h = at(&r, x, 20.0);
+        assert_eq!(h["thread"]["hand"], hand, "x {x}: {h}");
+    }
+    assert_eq!(at(&r, -15.0, 20.0)["source_feature"]["name"], "Right", "{r}");
+    // Each hand of each designation is a specification of its own.
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(4), "{r}");
+}
+
 #[test]
 fn a_patterned_hole_reports_every_copy_and_the_copies_are_one_group() {
     let mut s = crate::session();
