@@ -63,6 +63,8 @@ pub enum PanelAction {
     },
     /// Stop the agent and send the queued messages now.
     SendNow,
+    /// Send a single queued message at this index now, keeping the rest queued.
+    SendPendingNow(usize),
     Cancel,
     RemovePending(usize),
     /// Undo the changes of the message at this index.
@@ -151,6 +153,7 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
             }
         }
         PanelAction::SendNow => send_now(app, ctx),
+        PanelAction::SendPendingNow(n) => super::send_pending_now(app, ctx, n),
         PanelAction::Continue => super::continue_task(app),
         PanelAction::Cancel => cancel(app),
         PanelAction::RemovePending(n) => remove_pending(app, n),
@@ -3179,94 +3182,138 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         let young = now - last.at < 60_000.0;
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(if young { 1 } else { 30 }));
     }
-    let (mut send_now_clicked, mut send_queue_clicked) = (false, false);
+    let mut send_pending: Option<usize> = None;
+    let mut toggle_pending_collapsed = false;
     let mut remove: Option<usize> = None;
     let mut edit_done: Option<(usize, Option<String>)> = None;
     let stopped = chat.stopped;
     let editing = chat.pending_edit.clone();
     let mut start_edit: Option<(usize, String)> = None;
     let mut edit_buf = editing.as_ref().map(|(_, b)| b.clone());
-    for (n, p) in chat.pending.iter().enumerate() {
-        ui.add_space(6.0);
-        let frame = Container::new(ui.ctx(), Surface::Panel)
-            .edge_frame(t.panel)
-            .stroke(Stroke::new(1.0, t.accent))
-            .corner_radius(t.control_radius)
-            .inner_margin(egui::Margin::same(6));
-        Container::show_backing(ui, frame, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let tag = if stopped && !busy { "ui.agent_chat_queued_stopped" } else { "ui.agent_chat_queued" };
-                ui.label(RichText::new(tr_by_id(tag)).color(t.accent).semibold().size(solidcraft_theme::Tokens::get().font_small));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let x = ui_kit::button(ui, "×", ui_kit::Button::Small).backing_on_hover_text(tr!("ui.agent_chat_remove"));
-                    solidcraft_ui_registry::publish_handle(&format!("agent_chat:pending_remove:{n}"), x.rect.center());
-                    if x.clicked() {
-                        remove = Some(n);
-                    }
-                    if editing.as_ref().is_none_or(|(i, _)| *i != n) {
-                        let e = ui_kit::button(ui, tr!("ui.agent_chat_edit"), ui_kit::Button::Small);
-                        solidcraft_ui_registry::publish_handle(&format!("agent_chat:pending_edit:{n}"), e.rect.center());
-                        if e.clicked() {
-                            start_edit = Some((n, p.text.clone()));
+    if !chat.pending.is_empty() {
+        let collapsed = chat.pending_collapsed && editing.is_none();
+        let can_send = view.busy_other_tab.is_none();
+        let side = t.control_height - t.space_2;
+        ui.add_space(t.space_6);
+        let card = ui_kit::assistant_tool_frame(ui, false, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_4 as i8)).show(ui, |ui| {
+                ui.set_min_width(ui.available_width().max(0.0));
+                ui.spacing_mut().item_spacing.y = t.space_4;
+                // Single header bar: title, count pill, collapsed preview, and top-right collapse toggle.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_6;
+                    let title_key = if stopped && !busy { "ui.agent_chat_queued_stopped" } else { "ui.agent_chat_queued_messages" };
+                    ui.label(RichText::new(tr_by_id(title_key)).color(t.form_ink).semibold().size(t.font_small));
+                    ui_kit::assistant_badge(ui, &chat.pending.len().to_string(), ui_kit::AssistantTone::Neutral);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (toggle_rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                        let toggle_icon = if collapsed { "chevron_right" } else { "chevron" };
+                        let toggle_tip = tr_by_id(if collapsed { "ui.agent_chat_queued_expand" } else { "ui.agent_chat_queued_collapse" });
+                        let toggle = ui_kit::icon_button_at(ui, toggle_rect, toggle_icon, toggle_tip);
+                        solidcraft_ui_registry::publish_handle("agent_chat:pending_toggle", toggle.rect.center());
+                        if toggle.clicked() {
+                            toggle_pending_collapsed = true;
                         }
-                    }
-                });
-            });
-            match (&editing, edit_buf.as_mut()) {
-                (Some((i, _)), Some(buf)) if *i == n => {
-                    let te = ui_kit::message_field(ui, Id::unique(("sc_agent_pending_input", n)), buf, "");
-                    solidcraft_ui_registry::publish_rect("agent_chat:pending_input", te.rect);
-                    chat.report.focus.push(te.clone());
-                    ui.horizontal(|ui| {
-                        if ui_kit::button(ui, tr!("ui.agent_chat_save"), ui_kit::Button::Normal).clicked() {
-                            edit_done = Some((n, Some(buf.clone())));
-                        }
-                        if ui_kit::button(ui, tr!("ui.agent_chat_cancel"), ui_kit::Button::Normal).clicked() {
-                            edit_done = Some((n, None));
+                        if collapsed && let Some(first) = chat.pending.first() {
+                            let preview = queued_preview_text(first);
+                            if !preview.is_empty() {
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(egui::Label::new(RichText::new(preview).size(t.font_small).color(t.form_dim)).truncate());
+                                });
+                            }
                         }
                     });
-                }
-                _ => {
-                    if !p.text.is_empty()
-                        && let Some(group) = user_text(ui, &p.text, &p.context, &p.quotes, &[], &format!("agent_chat:queued:{n}"), false, false)
-                    {
-                        hovered = Some(Hovered::Group { sent: false, at: n, group });
+                });
+
+                if !collapsed {
+                    ui_kit::Menu::separator(ui);
+                    for (n, p) in chat.pending.iter().enumerate() {
+                        if n > 0 {
+                            ui.add_space(t.space_4);
+                        }
+                        ui.push_id(("sc_agent_pending_row", n), |ui| match (&editing, edit_buf.as_mut()) {
+                            (Some((i, _)), Some(buf)) if *i == n => {
+                                let te = ui_kit::message_field(ui, Id::unique(("sc_agent_pending_input", n)), buf, "");
+                                solidcraft_ui_registry::publish_rect("agent_chat:pending_input", te.rect);
+                                chat.report.focus.push(te.clone());
+                                ui.horizontal(|ui| {
+                                    if ui_kit::button(ui, tr!("ui.agent_chat_save"), ui_kit::Button::Normal).clicked() {
+                                        edit_done = Some((n, Some(buf.clone())));
+                                    }
+                                    if ui_kit::button(ui, tr!("ui.agent_chat_cancel"), ui_kit::Button::Normal).clicked() {
+                                        edit_done = Some((n, None));
+                                    }
+                                });
+                            }
+                            _ => {
+                                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                    ui.spacing_mut().item_spacing.x = t.space_2;
+                                    // Right-to-left icons so visual order left-to-right is: Send now, Edit, Delete.
+                                    let (del_rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                                    let del = ui_kit::icon_button_at(ui, del_rect, "delete", tr!("ui.agent_chat_remove"));
+                                    solidcraft_ui_registry::publish_handle(&format!("agent_chat:pending_remove:{n}"), del.rect.center());
+                                    if del.clicked() {
+                                        remove = Some(n);
+                                    }
+
+                                    let (edit_rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                                    let edit = ui_kit::icon_button_at(ui, edit_rect, "edit", tr!("ui.agent_chat_edit"));
+                                    solidcraft_ui_registry::publish_handle(&format!("agent_chat:pending_edit:{n}"), edit.rect.center());
+                                    if edit.clicked() {
+                                        start_edit = Some((n, p.text.clone()));
+                                    }
+
+                                    let send_tip = tr_by_id(if busy { "ui.agent_chat_send_now_tip" } else { "ui.agent_chat_send" });
+                                    let send = ui
+                                        .add_enabled_ui(can_send, |ui| {
+                                            let (send_rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                                            ui_kit::icon_button_at(ui, send_rect, "send", send_tip)
+                                        })
+                                        .inner;
+                                    solidcraft_ui_registry::publish_handle(&format!("agent_chat:pending_send_now:{n}"), send.rect.center());
+                                    if n == 0 {
+                                        solidcraft_ui_registry::publish_handle(
+                                            if busy { "agent_chat:send_now" } else { "agent_chat:send_queue" },
+                                            send.rect.center(),
+                                        );
+                                    }
+                                    if can_send && send.clicked() {
+                                        send_pending = Some(n);
+                                    }
+
+                                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                        ui.set_min_width(ui.available_width().max(0.0));
+                                        if !p.text.is_empty()
+                                            && let Some(group) =
+                                                user_text(ui, &p.text, &p.context, &p.quotes, &[], &format!("agent_chat:queued:{n}"), false, false)
+                                        {
+                                            hovered = Some(Hovered::Group { sent: false, at: n, group });
+                                        }
+                                        if p.image {
+                                            ui.label(RichText::new(tr!("ui.agent_chat_view_attached")).color(t.text_dim).size(t.font_small));
+                                        }
+                                        let (rest, rest_flags, places) = unplaced(&p.context, &[]);
+                                        if let Some(place) = context_chips(ui, &rest, &rest_flags, &format!("agent_chat:queued:{n}")).hovered
+                                            && let Some(item) = places.get(place)
+                                        {
+                                            hovered = Some(Hovered::Item { sent: false, at: n, item: *item });
+                                        }
+                                        files_line(ui, p.files.iter().map(|f| f.name.as_str()));
+                                    });
+                                });
+                            }
+                        });
                     }
-                    if p.image {
-                        ui.label(
-                            RichText::new(tr!("ui.agent_chat_view_attached")).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_small),
-                        );
-                    }
-                    let (rest, rest_flags, places) = unplaced(&p.context, &[]);
-                    if let Some(place) = context_chips(ui, &rest, &rest_flags, &format!("agent_chat:queued:{n}")).hovered
-                        && let Some(item) = places.get(place)
-                    {
-                        hovered = Some(Hovered::Item { sent: false, at: n, item: *item });
-                    }
-                    files_line(ui, p.files.iter().map(|f| f.name.as_str()));
-                }
-            }
-        });
-    }
-    if !chat.pending.is_empty() && editing.is_none() {
-        let can_send = view.busy_other_tab.is_none();
-        ui.add_enabled_ui(can_send, |ui| {
-            ui.horizontal(|ui| {
-                if busy {
-                    let b = ui_kit::button(ui, tr!("ui.agent_chat_send_now"), ui_kit::Button::Normal)
-                        .backing_on_hover_text(tr!("ui.agent_chat_send_now_tip"));
-                    solidcraft_ui_registry::publish_handle("agent_chat:send_now", b.rect.center());
-                    send_now_clicked = can_send && b.clicked();
-                } else {
-                    let b = ui_kit::primary_button(ui, tr!("ui.agent_chat_send"));
-                    solidcraft_ui_registry::publish_handle("agent_chat:send_queue", b.rect.center());
-                    send_queue_clicked = can_send && b.clicked();
                 }
             });
         });
+        solidcraft_ui_registry::publish_rect("agent_chat:pending_card", card.response.rect);
+    }
+    if toggle_pending_collapsed {
+        chat.pending_collapsed = !chat.pending_collapsed;
     }
     if let Some(start) = start_edit {
+        chat.pending_collapsed = false;
         chat.pending_edit = Some(start);
     } else if let (Some(buf), Some(slot)) = (edit_buf, chat.pending_edit.as_mut()) {
         slot.1 = buf;
@@ -3292,11 +3339,8 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
     if let Some(n) = remove {
         chat.actions.push(PanelAction::RemovePending(n));
     }
-    if send_now_clicked {
-        chat.actions.push(PanelAction::SendNow);
-    }
-    if send_queue_clicked {
-        chat.actions.push(PanelAction::SendNow);
+    if let Some(n) = send_pending {
+        chat.actions.push(PanelAction::SendPendingNow(n));
     }
     if open_gallery.is_some() {
         chat.gallery = open_gallery;
@@ -3320,6 +3364,22 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         chat.actions.push(PanelAction::ShowModelChanges(n));
     }
     prose_rects
+}
+
+/// Single-line summary shown in the collapsed queued-messages header bar.
+#[cfg(not(target_arch = "wasm32"))]
+fn queued_preview_text(pending: &super::Pending) -> String {
+    let trimmed = pending.text.trim();
+    if !trimmed.is_empty() {
+        return trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    if let Some(first_file) = pending.files.first() {
+        return first_file.name.clone();
+    }
+    if pending.image {
+        return tr!("ui.agent_chat_view_attached").to_string();
+    }
+    String::new()
 }
 
 /// A new chat's short introduction and the hint to type in the message box, at the bottom of the
@@ -4726,5 +4786,119 @@ mod tests {
             let expected: Vec<(bool, Vec<String>)> = expected.into_iter().map(|(t, n)| (t, n.into_iter().map(String::from).collect())).collect();
             assert_eq!(seen, expected);
         }
+    }
+
+    /// #30746: queued messages render inside a single collapsible ui-kit card with a top-right
+    /// collapse/expand toggle and per-row Send now, Edit, and Delete icon actions.
+    #[test]
+    fn queued_messages_card_collapses_and_dispatches_per_row_actions() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.open = true;
+        app.agent_chat.picking = Some(false);
+        app.agent_chat.state = Some(State::Busy);
+        for text in ["First queued request", "Second queued request", "Third queued request"] {
+            app.agent_chat.pending.push(super::Pending {
+                text: text.into(),
+                image: false,
+                context: super::Context::default(),
+                files: Vec::new(),
+                quotes: Vec::new(),
+            });
+        }
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(440.0, 720.0));
+        let run_frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
+            solidcraft_ui_registry::clear_handles();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let prefs = AgentPanelPrefs::read(&app.preferences);
+                let view = PanelView::of(app, ui.ctx());
+                desktop_body(&mut app.agent_chat, &view, ui, Flow::Tall, &prefs);
+            });
+            out.textures_delta.clear();
+        };
+        let click = |app: &mut SolveApp, pos: egui::Pos2| {
+            for pressed in [true, false] {
+                run_frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                    ],
+                );
+            }
+        };
+
+        for _ in 0..2 {
+            run_frame(&mut app, vec![]);
+        }
+        let expanded_rect = solidcraft_ui_registry::rect_of("agent_chat:pending_card").expect("queued messages card");
+        let toggle_pos = solidcraft_ui_registry::handle_at("agent_chat:pending_toggle").expect("collapse toggle at top-right");
+        assert!(toggle_pos.y < expanded_rect.top() + 36.0, "collapse toggle sits in the card header");
+        assert!(toggle_pos.x > expanded_rect.center().x, "collapse toggle sits at the right side of the header");
+
+        // Verify visual left-to-right order of per-row actions: Send now -> Edit -> Delete.
+        let send1 = solidcraft_ui_registry::handle_at("agent_chat:pending_send_now:1").expect("row 1 send now");
+        let edit1 = solidcraft_ui_registry::handle_at("agent_chat:pending_edit:1").expect("row 1 edit");
+        let del1 = solidcraft_ui_registry::handle_at("agent_chat:pending_remove:1").expect("row 1 remove");
+        assert!(send1.x < edit1.x && edit1.x < del1.x, "row actions order must be Send now, Edit, Delete");
+
+        // Clicking the top-right chevron collapses all queued messages into a single compact bar.
+        click(&mut app, toggle_pos);
+        run_frame(&mut app, vec![]);
+        assert!(app.agent_chat.pending_collapsed, "clicking header chevron collapses the queue card");
+        let collapsed_rect = solidcraft_ui_registry::rect_of("agent_chat:pending_card").expect("collapsed queued card");
+        assert!(
+            collapsed_rect.height() < expanded_rect.height(),
+            "collapsed bar ({}) must be shorter than expanded card ({})",
+            collapsed_rect.height(),
+            expanded_rect.height()
+        );
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:pending_send_now:1").is_none(), "collapsed card hides individual message rows");
+
+        // Clicking again expands the card back.
+        let toggle_pos = solidcraft_ui_registry::handle_at("agent_chat:pending_toggle").expect("expand toggle");
+        click(&mut app, toggle_pos);
+        run_frame(&mut app, vec![]);
+        assert!(!app.agent_chat.pending_collapsed, "second click expands the queue card");
+
+        // Clicking Send now on row 1 dispatches SendPendingNow(1).
+        let send1 = solidcraft_ui_registry::handle_at("agent_chat:pending_send_now:1").expect("row 1 send now after expand");
+        click(&mut app, send1);
+        assert_eq!(app.agent_chat.actions, [PanelAction::SendPendingNow(1)]);
+        app.agent_chat.actions.clear();
+
+        // Clicking Remove on row 0 dispatches RemovePending(0).
+        let del0 = solidcraft_ui_registry::handle_at("agent_chat:pending_remove:0").expect("row 0 remove");
+        click(&mut app, del0);
+        assert_eq!(app.agent_chat.actions, [PanelAction::RemovePending(0)]);
+        app.agent_chat.actions.clear();
+
+        // Clicking Edit on row 2 enters inline editing for row 2.
+        let edit2 = solidcraft_ui_registry::handle_at("agent_chat:pending_edit:2").expect("row 2 edit");
+        click(&mut app, edit2);
+        assert_eq!(app.agent_chat.pending_edit, Some((2, "Third queued request".into())));
+    }
+
+    #[test]
+    fn send_pending_now_sends_only_the_chosen_queued_message() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        for text in ["First", "Second", "Third"] {
+            app.agent_chat.pending.push(super::Pending {
+                text: text.into(),
+                image: false,
+                context: super::Context::default(),
+                files: Vec::new(),
+                quotes: Vec::new(),
+            });
+        }
+        super::send_pending_now(&mut app, &ctx, 1);
+        let remaining: Vec<&str> = app.agent_chat.pending.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(remaining, vec!["First", "Third"], "sending row 1 immediately leaves rows 0 and 2 queued in order");
+        assert!(
+            app.agent_chat.items.iter().any(|item| matches!(item, super::Item::User { text, .. } if text == "Second")),
+            "chosen queued message was submitted immediately"
+        );
     }
 }
