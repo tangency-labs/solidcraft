@@ -5316,20 +5316,6 @@ fn chord_wall(occurrence: &str) -> Value {
 /// bends the cable onto it and the keep-out then reads the leaned shape: one cable, two
 /// honest answers.
 #[test]
-fn probe_wall_samples_now() {
-    let mut s = r20_wall_demo();
-    let leaned = run(
-        &mut s,
-        "route.check",
-        json!({"route": "Hinge cable", "od": 2, "wall": chord_wall("A:1"), "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
-    );
-    let wall = leaned["shape"]["wall"].as_array().unwrap();
-    for (i, w) in wall.iter().enumerate() {
-        eprintln!("r20 wall[{i}] = {}", w["result"]);
-    }
-}
-
-#[test]
 fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     let mut s = r20_wall_demo();
     // The keep-out alone: the free cable dips into the block at the start of the motion, and

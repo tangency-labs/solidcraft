@@ -45,7 +45,8 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      pose finds the cable's equilibrium leaning on it (one touch, pushed and never pulled; a \
      stretch the cable would take along it held with its two lift-off ends, never passed off as \
      clear); the bends, the self-contact and `solved_against` all read the leaned shape (shape.wall \
-     says what the cable did at each pose: free | contact {from, to, bend_mm?} | unsupported \
+     says what the cable did at each pose: free | contact {from, to, bend_mm?} — a touch's ends \
+     meet, a stretch's are apart, the bend a rounded wall props open | unsupported {reason} | \
      {reason} | not_solved); guide?: {occurrence: id|name or occurrence path, point: [x,y,z] on \
      the edge the corner rounds (the support face's own edge, sharp or virtual), along: [x,y,z] \
      the way the cable runs over it (the support behind, the far side ahead), normal: [x,y,z] \
