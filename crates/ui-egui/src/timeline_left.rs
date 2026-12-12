@@ -1296,7 +1296,12 @@ fn feature_row_body(
         let mut menu = crate::timeline::feature_items(app, id);
         // Folder selection actions belong to this History layout; the remaining feature actions
         // reuse the same definitions as the bottom History and Browser.
-        menu.retain(|item| !matches!(item.id.as_str(), "ui.groupFeatures" | "ui.deleteAfterMarker" | "ui.findBrowser" | "ui.editDimensions"));
+        menu.retain(|item| match item.id.as_str() {
+            "ui.groupFeatures" | "ui.deleteAfterMarker" | "ui.editDimensions" => false,
+            // Body transfers share this action id for finding their source component.
+            "ui.findBrowser" => item.params.as_ref().is_none_or(|params| params.get("component").is_none()),
+            _ => true,
+        });
         for item in &mut menu {
             if item.id == "timeline.suppress" && item.params.as_ref().is_some_and(|p| p.get("feature").is_some()) {
                 item.label = if *suppressed { "Unsuppress Feature" } else { "Suppress Feature" }.into();
@@ -1398,6 +1403,24 @@ mod tests {
         assert!(handle_at("timeline:Base").is_some(), "Find in Timeline must open the folders holding the feature");
         let base = harness.app.session.doc.find_feature("Base").unwrap().id;
         assert_eq!(harness.app.session.selection, vec![solidcraft_engine::Sel::Feature { id: base }]);
+    }
+
+    #[test]
+    fn find_in_browser_from_vertical_history_reveals_the_features_body() {
+        let mut h = Harness::new();
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "name": "Base", "body_name": "Plate"})).unwrap();
+        crate::prefs::set(&mut h.app, &json!({"browser_rows_start_closed": true})).unwrap();
+        h.settle();
+        assert!(handle_at("row:Plate").is_none(), "the body starts inside a closed folder");
+
+        h.step(&json!({"click": {"handle": "timeline:Base"}, "button": "right"})).unwrap();
+        let [x, y] = h.widget("Find in Browser").expect("the vertical History menu offers Find in Browser");
+        h.step(&json!({"click": [x, y]})).unwrap();
+        h.settle();
+
+        assert!(handle_at("row:Plate").is_some(), "Find in Browser reveals the body row");
+        assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::Body { name: "Plate".into() }]);
     }
 
     /// The handle `name` drawn inside the vertical history (the browser publishes the same names).
