@@ -49,6 +49,7 @@ pub mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
 #[doc(hidden)]
+pub mod embed;
 pub mod types;
 
 #[cfg(test)]

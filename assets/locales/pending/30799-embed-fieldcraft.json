@@ -1,0 +1,58 @@
+{
+  "en": {
+    "cmd.app.embed.close": "Close FieldCraft",
+    "cmd.app.embed.open": "Open FieldCraft",
+    "ui.embed_close": "Close {app}",
+    "ui.embed_stopped": "{app} has stopped: {reason}",
+    "ui.embed_restart": "Start {app} again"
+  },
+  "ar": {
+    "cmd.app.embed.close": "إغلاق FieldCraft",
+    "cmd.app.embed.open": "فتح FieldCraft",
+    "ui.embed_close": "إغلاق {app}",
+    "ui.embed_stopped": "توقف {app}: {reason}",
+    "ui.embed_restart": "تشغيل {app} مرة أخرى"
+  },
+  "de": {
+    "cmd.app.embed.close": "FieldCraft schließen",
+    "cmd.app.embed.open": "FieldCraft öffnen",
+    "ui.embed_close": "{app} schließen",
+    "ui.embed_stopped": "{app} wurde beendet: {reason}",
+    "ui.embed_restart": "{app} erneut starten"
+  },
+  "he": {
+    "cmd.app.embed.close": "סגירת FieldCraft",
+    "cmd.app.embed.open": "פתיחת FieldCraft",
+    "ui.embed_close": "סגירת {app}",
+    "ui.embed_stopped": "{app} הפסיק לפעול: {reason}",
+    "ui.embed_restart": "הפעלת {app} מחדש"
+  },
+  "ja": {
+    "cmd.app.embed.close": "FieldCraft を閉じる",
+    "cmd.app.embed.open": "FieldCraft を開く",
+    "ui.embed_close": "{app} を閉じる",
+    "ui.embed_stopped": "{app} が停止しました: {reason}",
+    "ui.embed_restart": "{app} をもう一度起動"
+  },
+  "ko": {
+    "cmd.app.embed.close": "FieldCraft 닫기",
+    "cmd.app.embed.open": "FieldCraft 열기",
+    "ui.embed_close": "{app} 닫기",
+    "ui.embed_stopped": "{app}이(가) 중지되었습니다: {reason}",
+    "ui.embed_restart": "{app} 다시 시작"
+  },
+  "vi": {
+    "cmd.app.embed.close": "Đóng FieldCraft",
+    "cmd.app.embed.open": "Mở FieldCraft",
+    "ui.embed_close": "Đóng {app}",
+    "ui.embed_stopped": "{app} đã dừng: {reason}",
+    "ui.embed_restart": "Khởi động lại {app}"
+  },
+  "zh": {
+    "cmd.app.embed.close": "关闭 FieldCraft",
+    "cmd.app.embed.open": "打开 FieldCraft",
+    "ui.embed_close": "关闭 {app}",
+    "ui.embed_stopped": "{app} 已停止：{reason}",
+    "ui.embed_restart": "重新启动 {app}"
+  }
+}

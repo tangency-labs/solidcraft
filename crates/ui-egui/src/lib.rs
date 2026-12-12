@@ -129,6 +129,7 @@ pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
 pub mod edit_in_place;
+pub mod embed_workspace;
 pub mod end_plate_canvas;
 mod end_plate_geom;
 mod feature_edit;
@@ -1036,6 +1037,7 @@ pub struct SolveApp {
     pub(crate) insert_remeasure: Option<dialogs_insert_drawing::Remeasure>,
     pub viewport: viewport::ViewportState,
     pub render_workspace: render_workspace::State,
+    pub embed_workspace: embed_workspace::State,
     pub drawing_workspace: drawing_workspace::State,
     pub tool: Option<tools::Tool>,
     pub(crate) ink_color: Option<[u8; 3]>,
@@ -1583,6 +1585,7 @@ impl SolveApp {
             insert_remeasure: None,
             viewport: viewport::ViewportState::default(),
             render_workspace,
+            embed_workspace: Default::default(),
             drawing_workspace: Default::default(),
             tool: None,
             ink_color: None,
@@ -1926,6 +1929,7 @@ impl SolveApp {
         if built.msaa_fallback {
             self.msaa_compatibility = true;
         }
+        embed_workspace::adopt(self, rs);
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
         self.viewport.gpu_preparing = false;
@@ -2554,6 +2558,7 @@ impl SolveApp {
             Some(layout) if layout.starts_with("tab.layout.") => r.and_then(|v| view_setups::command(self, layout, v)),
             Some("view.set_compass") => r.and_then(|v| documents::set_compass(self, v)),
             Some(view) if view.starts_with("tab.view.") => r.and_then(|v| documents::view_command(self, view, v)),
+            Some(embed) if embed.starts_with("app.embed.") => r.and_then(|v| embed_workspace::command(self, embed, v)),
             Some(window) if window.starts_with("tab.window.") || window == "window.options.use_as_default" => {
                 r.and_then(|v| view_windows::command(self, window, v))
             }
@@ -6517,7 +6522,12 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
+        embed_workspace::set_context(self, ui.ctx());
+        if embed_workspace::active(self) {
+            // Another app fills the central area in place of the views; closing it shows them again.
+            dim_view::set_model_drawn(Vec::new());
+            embed_workspace::show(self, ui);
+        } else if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
             dim_view::set_model_drawn(Vec::new());
