@@ -2414,14 +2414,21 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
     }
 }
 
-/// Whether the saved record `r` was evaluated (not skipped) under a tag that holds for this build
-/// yet leaves out `required`: saved before its kind named that family.
+/// Whether the saved record `r` was evaluated (not skipped) without naming `required`: under a
+/// tag that holds for this build yet leaves that family out (saved before its kind named it), or
+/// with no tag at all (saved before results were tagged). A failure is saved without a tag and
+/// keeps the state before it, which no family made: it does not lack one.
 fn lacks_required_family(r: &Json, required: Option<kernel::result_versions::Family>) -> bool {
     let Some(family) = required else { return false };
     let skipped = r.get("skipped").and_then(Json::as_bool).unwrap_or(false);
-    let tag = r.get("results").and_then(Json::as_object);
-    let numbers: Option<Vec<(&str, u64)>> = tag.and_then(|t| t.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect());
-    !skipped && numbers.and_then(kernel::result_versions::from_tag).is_some_and(|used| !used.has(family))
+    let errored = r.get("errored").and_then(Json::as_bool).unwrap_or(false);
+    if skipped || errored {
+        return false;
+    }
+    let Some(tag) = r.get("results") else { return true };
+    let numbers: Option<Vec<(&str, u64)>> =
+        tag.as_object().and_then(|t| t.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect());
+    numbers.and_then(kernel::result_versions::from_tag).is_some_and(|used| !used.has(family))
 }
 
 /// The kernel families a saved feature record's tag names, when it holds for this build
@@ -3101,6 +3108,15 @@ mod tests {
         assert_eq!(taken.last_recomputed, 1, "only the surface");
         assert!(Model::adopt(&doc, &older).is_err());
         assert_eq!(Model::adopt_from_another_build(&doc, &older).expect("shown as saved").last_recomputed, 0);
+
+        // Saved before results were tagged at all (no `results` key, not an empty one): refused
+        // the same way, and still shown at once from another build's model.
+        let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        untagged.records["features"][1].as_object_mut().expect("record").remove("results");
+        assert!(Model::adopt(&doc, &untagged).is_err(), "a surface without a tag is not this build's result");
+        assert_eq!(Model::adopt_from_another_build(&doc, &untagged).expect("shown as saved").last_recomputed, 0);
+        let kept = untagged.up_to_first_changed(&doc).expect("kept up to the surface");
+        assert_eq!(Model::adopt(&doc, &kept).expect("taken").last_recomputed, 1, "only the surface");
     }
 
     /// A 3D sketch whose 3D wire solve failed in a 0.62.0 save (`report.wires.ok` not `true`, an
