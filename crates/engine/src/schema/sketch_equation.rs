@@ -127,6 +127,8 @@ pub struct EquationCurveParams {
     #[serde(default)]
     pub x: Option<Formula>,
     /// y(t), a formula of t; or f(x), a formula of x, with `explicit: true`. Required.
+    /// Bare trig arguments read degrees; use `sin(t rad)` (or `sin(x rad)` in the
+    /// explicit form) for a radian parameter.
     #[serde(default)]
     pub y: Option<Formula>,
     /// z(t), a formula of t: the curve leaves the sketch plane and becomes a 3D curve, which
