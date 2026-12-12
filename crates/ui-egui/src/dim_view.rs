@@ -2321,7 +2321,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // Panels over the view, and the constraint glyphs already drawn: a value is never
             // put over a glyph.
             let mut covering = crate::shell::covered_rects(app);
-            covering.extend(crate::sketch_tools::glyph_rects(crate::sketch_tools::glyph_px_now()));
+            // this view's own glyphs: another Model window's lie at its own camera (#29997 review)
+            covering.extend(crate::sketch_tools::glyph_rects_in((ui.ctx().viewport_id(), proj.rect), crate::sketch_tools::glyph_px_now()));
             let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys, canvas: proj.rect, covered: &covering };
             let pointer = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
             // A spot keeps the frame, and for an ellipse's half-axis the end the command will take

@@ -105,6 +105,10 @@ thread_local! {
     /// box selection picks as constraints.
     static FIXED_GLYPHS: RefCell<Vec<(String, Pos2)>> = const { RefCell::new(Vec::new()) };
     static GLYPH_PX: Cell<f32> = const { Cell::new(GLYPH) };
+    /// The glyph centres (constraint and fixed) each view drew last, by window and canvas: a
+    /// second Model window draws its own, at its own camera, and Automatic placement in one view
+    /// must not avoid the other's (#29997 review). A few views at most; the oldest is dropped.
+    static GLYPHS_BY_VIEW: RefCell<Vec<(GlyphView, Vec<Pos2>)>> = const { RefCell::new(Vec::new()) };
     static PICKED: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Simulated break-off Coincident glyph shown when hovering a shared endpoint of a selected curve.
     static DETACH_PREVIEW: RefCell<Option<DetachPreview>> = const { RefCell::new(None) };
@@ -1458,6 +1462,33 @@ pub(crate) fn glyph_rects(glyph: f32) -> Vec<egui::Rect> {
     let mut rects = GLYPHS.with(boxed);
     rects.extend(FIXED_GLYPHS.with(boxed));
     rects
+}
+
+/// A view the glyphs were drawn in: its window and canvas.
+pub(crate) type GlyphView = (egui::ViewportId, egui::Rect);
+
+/// [`glyph_rects`] of the glyphs the view `view` drew last; none for a view that drew none.
+pub(crate) fn glyph_rects_in(view: GlyphView, glyph: f32) -> Vec<egui::Rect> {
+    GLYPHS_BY_VIEW.with(|v| {
+        v.borrow()
+            .iter()
+            .find(|(k, _)| *k == view)
+            .map(|(_, centres)| centres.iter().map(|c| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0)).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// Keep the glyph centres `view` drew this frame for [`glyph_rects_in`].
+fn keep_view_glyphs(view: GlyphView, centres: Vec<Pos2>) {
+    const VIEWS: usize = 8;
+    GLYPHS_BY_VIEW.with(|v| {
+        let mut v = v.borrow_mut();
+        v.retain(|(k, _)| *k != view);
+        if v.len() >= VIEWS {
+            v.remove(0);
+        }
+        v.push((view, centres));
+    });
 }
 
 /// The side of the glyphs drawn this frame, in screen pixels.
@@ -3403,6 +3434,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
         // A label cut to fit beside the cursor shows only what fits in its chip.
         painter.with_clip_rect(chip.intersect(painter.clip_rect())).galley(chip.min + egui::vec2(3.0, 3.0), g, tk.text);
     }
+    keep_view_glyphs((painter.ctx().viewport_id(), proj.rect), drawn.iter().chain(drawn_fixed.iter()).map(|(_, c)| *c).collect());
     GLYPHS.with(|g| *g.borrow_mut() = drawn);
     FIXED_GLYPHS.with(|g| *g.borrow_mut() = drawn_fixed);
 }
@@ -3783,6 +3815,26 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         analysis(app, "inspect.center_of_mass", json!({}));
     }
     marks(app, painter, proj);
+}
+
+#[cfg(test)]
+mod glyph_view_tests {
+    /// #29997 review: the glyphs each view drew are kept for that view only. With two Model
+    /// windows, Automatic placement in one avoided the glyphs the other drew last, at that
+    /// window's camera, so a free spot could be refused for a glyph not shown there.
+    #[test]
+    fn glyph_rects_are_kept_per_view() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(400.0, 300.0));
+        let (a, b) = ((egui::ViewportId::ROOT, rect), (egui::ViewportId::from_hash_of("second window"), rect));
+        super::keep_view_glyphs(a, vec![egui::pos2(50.0, 50.0)]);
+        super::keep_view_glyphs(b, vec![egui::pos2(200.0, 100.0), egui::pos2(220.0, 100.0)]);
+        let in_a = super::glyph_rects_in(a, 15.0);
+        assert_eq!(in_a.len(), 1);
+        assert!(in_a[0].contains(egui::pos2(50.0, 50.0)) && !in_a[0].contains(egui::pos2(200.0, 100.0)));
+        assert_eq!(super::glyph_rects_in(b, 15.0).len(), 2);
+        let other = (egui::ViewportId::ROOT, egui::Rect::from_min_size(egui::pos2(400.0, 0.0), egui::vec2(400.0, 300.0)));
+        assert!(super::glyph_rects_in(other, 15.0).is_empty(), "a view that drew none has none");
+    }
 }
 
 #[cfg(test)]

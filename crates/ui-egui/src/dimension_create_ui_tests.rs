@@ -710,6 +710,61 @@ fn a_value_pressed_again_in_the_frame_of_its_release_drags_again() {
     assert!((to[0] - from[0] - 80.0).abs() < 3.0, "both drags moved the value: {from:?} -> {to:?}");
 }
 
+/// #29997 review: a value pressed and held still for a frame, then moved past a click's reach
+/// and released in a frame that also brings a fresh press elsewhere, moves to the release. The
+/// fresh press took the remembered press's place before the release was matched to it, so on
+/// the old code the value stayed put; without the fresh press the same drag moved it.
+#[test]
+fn a_quick_drag_released_before_a_fresh_press_in_one_frame_moves_the_value() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    h.frame_with(vec![]);
+    let far = p(0.0, 120.0);
+    h.frame_with(vec![egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false), egui::Event::PointerMoved(far), primary(far, true)]);
+    h.frame_with(vec![primary(far, false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "no drag is under way");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "the value moved to the first release: {from:?} -> {to:?}");
+}
+
+/// #29997 review: a Middle click while Primary holds a value does not stop the value following
+/// Primary. egui clears its shared press origin and its drag on the Middle release, and the
+/// drag's start read both, so on the old code the value did not follow the pointer while held.
+#[test]
+fn a_middle_click_while_primary_holds_a_value_keeps_the_drag() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let button = |at: egui::Pos2, button: egui::PointerButton, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Primary, true)]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Middle, true)]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Middle, false)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value follows Primary after the Middle click");
+    h.frame_with(vec![button(p(40.0, 0.0), egui::PointerButton::Primary, false)]);
+    h.frames(5);
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved with the drag: {from:?} -> {to:?}");
+}
+
 /// #29997 review: a value drag whose press, motion past a click's reach and release all arrive
 /// in one frame moves the value, as when the press came a frame earlier. egui clears the
 /// canvas's "pressed on" flag on the release, so on the old code the press counted as begun
