@@ -777,6 +777,11 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::row(ui, tr!("ui.assistant"), |ui| {
                 ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped);
             });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_chat_show_intro"), &mut app.preferences.agent_chat_show_intro);
+                solidcraft_ui_registry::publish_target("prefs:agent_chat_show_intro", response.rect);
+                solidcraft_ui_registry::publish_handle("prefs:agent_chat_show_intro", response.rect.center());
+            });
             ui_kit::row(ui, tr!("ui.agent_chat_tabs"), |ui| {
                 let was = app.preferences.agent_shared_session;
                 let response = ui_kit::checkbox(ui, tr!("ui.agent_shared_session"), &mut app.preferences.agent_shared_session)

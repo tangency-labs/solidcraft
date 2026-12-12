@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.agent_chat_intro_dismiss": "Don't show again",
+    "ui.agent_chat_show_intro": "Show introduction in empty chats"
+  },
+  "fr": {
+    "ui.agent_chat_intro_dismiss": "Ne plus afficher",
+    "ui.agent_chat_show_intro": "Afficher le message d'introduction dans les chats vides"
+  },
+  "de": {
+    "ui.agent_chat_intro_dismiss": "Nicht mehr anzeigen",
+    "ui.agent_chat_show_intro": "Einführung in leeren Chats anzeigen"
+  },
+  "ko": {
+    "ui.agent_chat_intro_dismiss": "다시 표시하지 않기",
+    "ui.agent_chat_show_intro": "빈 채팅에 안내 메시지 표시"
+  },
+  "ar": {
+    "ui.agent_chat_intro_dismiss": "عدم الإظهار مجددًا",
+    "ui.agent_chat_show_intro": "إظهار المقدمة في المحادثات الفارغة"
+  },
+  "he": {
+    "ui.agent_chat_intro_dismiss": "אל תציג שוב",
+    "ui.agent_chat_show_intro": "הצג הקדמה בצ׳אטים ריקים"
+  },
+  "ja": {
+    "ui.agent_chat_intro_dismiss": "今後表示しない",
+    "ui.agent_chat_show_intro": "空のチャットに案内を表示"
+  },
+  "vi": {
+    "ui.agent_chat_intro_dismiss": "Không hiển thị lại",
+    "ui.agent_chat_show_intro": "Hiển thị giới thiệu trong cuộc trò chuyện trống"
+  },
+  "zh": {
+    "ui.agent_chat_intro_dismiss": "不再显示",
+    "ui.agent_chat_show_intro": "在空对话中显示介绍"
+  }
+}
