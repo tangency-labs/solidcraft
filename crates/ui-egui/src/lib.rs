@@ -977,6 +977,8 @@ pub struct SolveApp {
     pub view_gizmo: view_gizmo::State,
     /// Seconds since start, as of this frame.
     pub now: f64,
+    /// How far apart the frames are, to know when the computer woke up.
+    pace: resume_ui::Pace,
     /// The views around opening the open sketch. Leaving it goes back to the earlier one as the
     /// "When a sketch ends" preference says (#7038).
     pub pre_sketch_cam: Option<PreSketchView>,
@@ -1552,6 +1554,7 @@ impl SolveApp {
             stopped_sketch_refreshes: Default::default(),
             view_gizmo: view_gizmo::State::default(),
             now: 0.0,
+            pace: Default::default(),
             pre_sketch_cam: None,
             sketch_last_views: Default::default(),
             sketch_view_named: false,
@@ -5171,10 +5174,18 @@ impl SolveApp {
             self.fit_view();
         }
         stand_up::offer(self, path, &[], Some(&r));
+        // Print faces the open left out (#30189), before the notices that follow, which keep the
+        // status line over it.
+        let left_out = print_face_ui::left_out_names(self, &r).map(|bodies| tr!(self, "file_load.print_faces_left_out", bodies = &bodies));
         // The import's warnings, as the desktop's open says them (`file_load`), before the
         // notices that follow it there too.
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             self.set_status(summary, false);
+            if let Some(text) = left_out {
+                print_face_ui::say_left_out(self, text, false);
+            }
+        } else if let Some(text) = left_out {
+            print_face_ui::say_left_out(self, text, true);
         }
         self.say_newer_file();
         self.say_plugin_data();
@@ -5799,7 +5810,7 @@ impl SolveApp {
         // Sleep/wake often skips frames without a device-lost signal; refresh egui GPU textures
         // when the frame clock jumps so the chrome is not stuck blank (#8749).
         let frame_time = ctx.input(|i| i.time);
-        if resume_ui::is_long_pause(self.now, frame_time) {
+        if self.pace.wakes(frame_time) {
             resume_ui::after_long_pause(ctx);
         }
         frame_watch::begin(self);

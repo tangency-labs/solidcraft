@@ -106,7 +106,7 @@ fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
         .filter_map(|(name, label)| {
             let symbol = crate::joint_symbols::symbol(JointKind::parse(name)?);
             let label = solidcraft_ui_text::tr_label(label);
-            Some(solidcraft_panel_layout::form::SymbolOption {
+            Some(solidcraft_ui_intent::form::SymbolOption {
                 key: format!("joint-kind:{name}"),
                 label: label.to_owned(),
                 help: format!("{label}\n{}", kind_body(name)),
@@ -2869,7 +2869,7 @@ fn interference_csv(r: &Value) -> Option<String> {
 }
 
 fn interference_rows(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
-    use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
+    use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
     if let Some(e) = r.get("error").and_then(Value::as_str) {
         host.show([Field::error_status("interference_error", e)]);
         return;
@@ -3996,7 +3996,10 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
 pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Option<Result<Built, String>> {
     // Any feature, when components are placed away from their frames: the preview must show
     // the world the viewport shows.
-    let moves = cmds.iter().all(|(c, _)| MOVES.contains(&c.as_str()));
+    // An edited Capture Position too, renamed or not: it only places occurrences (#28548).
+    let capture = |c: &str, p: &Value| c == "timeline.redefine" && p.get("command").and_then(Value::as_str) == Some("component.capture_position");
+    let edits_capture = cmds.iter().any(|(c, p)| capture(c, p));
+    let moves = cmds.iter().all(|(c, p)| MOVES.contains(&c.as_str()) || capture(c, p) || (edits_capture && c == "timeline.rename"));
     let was_placed = moves || solidcraft_engine::frames::placed(s);
     // A plugin's run can make a component and move it, in a design that has none placed yet:
     // only its result says so, and that is where the component has to show.

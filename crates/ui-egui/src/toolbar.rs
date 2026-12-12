@@ -1420,6 +1420,12 @@ fn paint_persistent_ribbon(app: &SolveApp, ui: &egui::Ui, paints: Vec<Persistent
     }
 }
 
+/// A ribbon tab's name wherever the tab is named (its tab, the toolbar's menu, Preferences): the
+/// name the person gave it in Customize Toolbar's saved settings, else its own [`ribbon_label`].
+pub(crate) fn tab_title(app: &SolveApp, tab: &str) -> String {
+    app.toolbar_custom.tab_names.get(tab).cloned().unwrap_or_else(|| ribbon_label(app, tab))
+}
+
 /// Ribbon headings use the translated labels, with normal word casing instead of registry caps.
 pub(crate) fn ribbon_label(app: &SolveApp, label: &str) -> String {
     let label = crate::workspace::word_cased(app.tr_label(crate::workspace::tab_label(label)));
@@ -1461,7 +1467,7 @@ pub(crate) fn builtin_ribbon_tabs(app: &SolveApp) -> Vec<&'static str> {
 fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool> {
     let t = Tokens::get();
     let ids = builtin_ribbon_tabs(app);
-    let labels: Vec<String> = ids.iter().map(|tab| ribbon_label(app, tab)).collect();
+    let labels: Vec<String> = ids.iter().map(|tab| tab_title(app, tab)).collect();
     let render = crate::render_workspace::active(app);
     // The application bar may hold the search field instead ([`HeaderLayout`]): the tabs then
     // run to the row's end.
