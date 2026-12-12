@@ -138,14 +138,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let rejected =
         host.prepare_submission(fixture(TRIANGLES), mapped, opts, None, CancelToken::default()).err().ok_or("105 bindings should refuse")?;
     assert!(rejected.to_string().contains("at most 104 body bindings"), "{rejected:?}");
-    const FINAL_MAX: usize = 1_250_000;
+    // This is a witness above the former policy ceiling, not a new cap.
+    const DENSE_TRIANGLES: usize = 1_250_002;
     let mut high_res = r.clone();
     high_res.width = 7680;
     high_res.height = 4320;
     let high_opts = JobOptions { supersampling: 2, ..opts };
-    let mut dense = fixture(FINAL_MAX);
+    let mut dense = fixture(DENSE_TRIANGLES);
     let count = match host.admit(&dense, &high_res, high_opts) {
-        Ok(_) => FINAL_MAX,
+        Ok(_) => DENSE_TRIANGLES,
         Err(e) if e.to_string().contains("exceed the device binding envelope:") => {
             println!("Portable adapter correctly refused high-tier geometry: {e}");
             dense = fixture(800_000);
@@ -173,9 +174,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     fs::write(output.join("dense.exr"), frame.linear_exr().ok_or("missing dense EXR")?)?;
     drop(frame);
     drop(j);
-    let over =
-        host.prepare_submission(fixture(FINAL_MAX + 2), r, opts, None, CancelToken::default()).err().ok_or("tiled geometry ceiling disappeared")?;
-    assert!(over.to_string().contains("1250002 triangles > 1250000"), "{over:?}");
     println!("8K 2x preflight: {} triangles; {} B planned work", high.triangles, high.estimated_total_bytes);
     println!("exact instance count {BODIES}; geometry {}", a.triangles);
     println!("peak admitted work bytes: {}", a.estimated_total_bytes);

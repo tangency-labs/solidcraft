@@ -3084,6 +3084,33 @@ mod native_memory_admission {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn registered_large_render_uses_live_shared_lease() {
+        const GIB: u64 = 1 << 30;
+        // A tiled job that exceeds its former fixed 2 GiB cap; this test
+        // reserves numbers in the ledger, not real image or GPU buffers.
+        const JOB: u64 = 2_320_600_768;
+        let ceiling = ImageHost::registered_pool_ceiling_bytes();
+        let physical = NativeMemoryPool::testing(8 * GIB);
+        let background = host(&physical, ceiling, true);
+        let foreground = host(&physical, ceiling, true);
+        let competing = background.0.shared.budget.reserve(6 * GIB).unwrap();
+        let err = foreground.0.shared.budget.reserve(JOB).err().unwrap();
+        assert_eq!(err.code, ErrorCode::LimitExceeded);
+        assert_eq!(foreground.admitted_bytes(), 0);
+        drop(competing);
+        let held = foreground.0.shared.budget.reserve(JOB).unwrap();
+        assert_eq!(foreground.admitted_bytes(), JOB);
+        drop(held);
+        assert_eq!(foreground.admitted_bytes(), 0);
+
+        let low_ram = NativeMemoryPool::testing(2 * GIB);
+        let low_ram_host = host(&low_ram, ceiling, true);
+        assert_eq!(low_ram_host.0.shared.budget.reserve(JOB).err().unwrap().code, ErrorCode::LimitExceeded);
+        assert_eq!(low_ram_host.admitted_bytes(), 0);
+    }
+
+    #[test]
     fn legacy_memory_policy_admits_low_or_zero_ram_without_bypassing_software_limits() {
         for capacity in [0, 32] {
             for registered in [false, true] {
