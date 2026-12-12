@@ -304,7 +304,6 @@ pub fn weld_body_within(
                 Err(e) => return Ok(Err(e)),
             };
             throats.push(throat);
-            };
             edges.push(e);
             sizes.push(ChamferSize::Distances(legs));
             pairs.push(pair);
@@ -1468,6 +1467,10 @@ pub fn pair_angle_range(
     })?
 }
 
+/// [`run_legs`]' answer: a bead's two legs, and its throat with the angle it was read at (a
+/// throat given).
+type RunLegs = ([f64; 2], Option<(f64, f64)>);
+
 /// The legs of a bead of `size` on edge `e` of `b` between `pair`, face `face`, as
 /// [`weld_body`] builds it: a throat's equal legs at the angle at the middle of the edge
 /// ([`Size::Throat`]), with the throat and that angle; [`Error::Argument`] for a throat whose
@@ -1480,7 +1483,7 @@ fn run_legs(
     pair: Option<[FaceId; 2]>,
     size: Size,
     face: BeadFace,
-) -> solidcore::Result<Result<([f64; 2], Option<(f64, f64)>)>> {
+) -> solidcore::Result<Result<RunLegs>> {
     match size {
         Size::Legs(legs) => Ok(Ok((legs, None))),
         Size::Throat(a) => {
