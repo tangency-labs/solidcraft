@@ -2707,6 +2707,54 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
     );
 }
 
+/// A loft from a face to a section that shares a straight line with it, as lofting from the top
+/// of a block to a sketch on its back face, whose top edge lies on the block's top edge
+/// (tangency-labs/solidcore#3676). The wall paired between the two segments on that line runs
+/// from one segment to the other along the line itself: it has no area. The skin built it as a
+/// face whose normal is zero everywhere, which the check refused ("the binormal stays zero after
+/// every step-off") and a boolean with the loft failed on ("Vec3::angle_between: invalid input:
+/// zero-length vector").
+///
+/// The loft is the solid the other walls and the two sections bound, which meet along the line.
+/// Its volume is the closed form of the ruled solid, by the divergence theorem over its bilinear
+/// walls and planar caps (the wall of no area adds nothing):
+/// - the back section the top's own edge: a prism along x of the triangle (y, z) = (0, 10),
+///   (6, 10), (0, 0), area 30, 10 long: 300. Five faces (the two sections, the slanted wall,
+///   the two triangular ends), nine edges, six vertices;
+/// - the back section's top edge reaching 1 past the top's, to x = -1: 315. Five faces, the
+///   back section's top edge split where the top's edge ends (ten edges, seven vertices).
+#[test]
+fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
+    rig_fixes();
+    let top = polygon(&[
+        [0.0, 0.0, 10.0],
+        [10.0, 0.0, 10.0],
+        [10.0, 6.0, 10.0],
+        [0.0, 6.0, 10.0],
+    ]);
+    for (back_from, volume, counts) in [(0.0, 300.0, [5, 9, 6]), (-1.0, 315.0, [5, 10, 7])] {
+        let back = polygon(&[
+            [back_from, 0.0, 10.0],
+            [10.0, 0.0, 10.0],
+            [10.0, 0.0, 0.0],
+            [back_from, 0.0, 0.0],
+        ]);
+        let b = loft(&[top.clone(), back], 1, true)
+            .unwrap_or_else(|e| panic!("back from x = {back_from}: {e}"));
+        assert_eq!(b.counts().unwrap(), counts, "back from x = {back_from}");
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "back from x = {back_from}: {}",
+            report.text
+        );
+        assert!(
+            rel(b.volume(1e-8).unwrap(), volume) < 1e-9,
+            "back from x = {back_from}"
+        );
+    }
+}
+
 /// A tapered duct of squares lofts with flat sides: six faces, every one a plane (the skin would
 /// make the sides bilinear B-spline surfaces), and the frustum's volume.
 #[test]
