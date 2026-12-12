@@ -190,7 +190,6 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "plastic.lip" => &[("face", Pick), ("body", Body)],
         "sheet.convert" => &[("face", Pick), ("faces", Picks), ("skip", Picks), ("engrave", Picks), ("bends", Picks), ("body", Body)],
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
-        "sheet.measure_body" => &[("face", Pick), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
         // A fold's line and fixed point are read in the fold's own component, which takes them
         // into its sheet's frame itself (as it does a sketch line): left in the sheet's frame
