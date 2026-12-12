@@ -13,6 +13,12 @@ own, and they count in mass properties and go into exports like any
 other body. No feature is built on a bead. A weld that does not build (its part or
 face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
 weld is built again only when its settings or the parts its picks name change.
+
+`weld.suppress {"ids": [...], "suppressed": true}` turns welds off: each keeps its record, number,
+label and symbol, but builds no bead and adds nothing to the model, and `weld.status` reports it
+`suppressed` ("W1 is suppressed"). `"suppressed": false` turns them back on, and they build
+again. The welds named change together or not at all, in one undo step; welds already so add
+none. A suppressed weld saves `"suppressed": true` on its record.
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
