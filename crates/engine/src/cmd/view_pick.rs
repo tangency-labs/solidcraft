@@ -299,8 +299,9 @@ fn kept_material_from(
     let keeps = |p: Vec3| crate::point_cloud_pick::section_keeps(section, p);
     // If the ray enters the kept interval through a section plane (`t_lo > 0`) inside the body,
     // that cut face is the nearest kept material — including when the ray starts inside the
-    // removed half of the body (`t_lo < first`).
-    if let Some(plane) = through.filter(|_| closed && t_lo > 0.0) {
+    // removed half of the body (`t_lo < first`). Two opposed planes at one place keep nothing
+    // between them, so there is no cut face there (`t_lo < t_hi`), as the app has it.
+    if let Some(plane) = through.filter(|_| closed && t_lo > 0.0 && t_lo < t_hi) {
         let p = o + d * t_lo;
         let aabb = body.outline_bounds();
         let pad = 1e-3;
@@ -937,5 +938,10 @@ pub(crate) mod tests {
         assert_eq!((&under["body"], &under["section_cap"]), (&json!("Cube"), &json!(true)), "{r}");
         assert!((depth(under) - 55.0).abs() < 1e-9 && (xyz(&under["point"])[2] - 5.0).abs() < 1e-9, "{r}");
         assert_eq!(xyz(&under["normal"]), [0.0, 0.0, -1.0], "{r}");
+        // With the opposed plane added at the same height, the section keeps nothing of either
+        // body: no cut face, no face.
+        run(&mut s, "inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}, "add": true}));
+        let r = run(&mut s, "view.pick", json!({"rays": [down(5.0), down(25.0)]}));
+        assert_eq!(r["hits"], json!([null, null]), "{r}");
     }
 }
