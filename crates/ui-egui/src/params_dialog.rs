@@ -4615,8 +4615,8 @@ mod tests {
             Row { name: "height".into(), source: "user".into(), ..Default::default() },
         ];
         let groups = [
-            solidcraft_engine::doc::UserParameterGroup { id: 10, name: "Favorites".into() },
-            solidcraft_engine::doc::UserParameterGroup { id: 11, name: "Empty".into() },
+            solidcraft_engine::doc::UserParameterGroup { id: 10, name: "Favorites".into(), parent: None, namespace: false },
+            solidcraft_engine::doc::UserParameterGroup { id: 11, name: "Empty".into(), parent: None, namespace: false },
         ];
         let visible: Vec<_> = rows.iter().collect();
         let sections = sections(&visible, ui_kit::Sort::Listed);

@@ -2472,6 +2472,77 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
 }
 
 #[test]
+fn parameter_group_paths_drive_geometry_and_survive_history() {
+    let mut s = Session::default();
+    let root = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].clone();
+    let mount = run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":root}))["group"]["id"].clone();
+    run(&mut s, "parameters.add", json!({"name":"servo.width", "expression":"25 mm","favorite":true}));
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), root.as_u64());
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.param("servo.width").is_none());
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), None);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), root.as_u64());
+    run(&mut s, "parameters.add", json!({"name":"servo.clearance","expression":"1 mm"}));
+    let formula = "servo.width + 2 * servo.clearance";
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,27]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":"p1","b":"origin"}));
+    run(&mut s, "sketch.dimension", json!({"entities":["l1"],"value":40}));
+    run(&mut s, "sketch.dimension", json!({"entities":["l2"],"value":formula}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"10 * servo.clearance","body_name":"Gauge"}));
+    let span = |s: &mut Session| volume(s) / (40.0 * 10.0);
+    assert!((span(&mut s) - 27.).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name":"servo.width","expression":"30 mm"}));
+    assert!((span(&mut s) - 32.).abs() < 1e-6);
+    s.evaluations = 0;
+    run(&mut s, "parameters.group.rename", json!({"group":mount,"name":"empty","parent":null}));
+    assert_eq!(s.evaluations, 0);
+    run(&mut s, "config.configure", json!({"params":["servo.width"]}));
+    run(&mut s, "config.row", json!({"name":"small","values":{"servo.width":"25 mm"}}));
+    s.evaluations = 0;
+    run(&mut s, "parameters.group.rename", json!({"group":root,"name":"motor","parent":mount}));
+    assert!(s.evaluations > 0, "renaming a populated namespace triggers a normal rebuild");
+    assert!(s.doc.favorites.contains("empty.motor.width"));
+    assert!((span(&mut s) - 32.).abs() < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.param("servo.width").is_some());
+    run(&mut s, "edit.redo", json!({}));
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut s = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    assert!((span(&mut s) - 32.).abs() < 1e-6);
+    run(&mut s, "config.activate", json!({"row":"small"}));
+    assert!((span(&mut s) - 27.).abs() < 1e-6);
+    err(&mut s, "parameters.delete", json!({"name":"empty.motor.width"}));
+    err(&mut s, "parameters.group.delete", json!({"group":root}));
+}
+
+#[test]
+fn parameter_group_conversion_and_interchange_are_explicit() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"servo_width","expression":"25 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"twice","expression":"2 * servo_width"}));
+    run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}));
+    assert_eq!(expr_of(&mut s, "twice"), "2 * servo_width");
+    run(&mut s, "parameters.rename", json!({"name":"servo_width","new_name":"servo.width"}));
+    assert_eq!(expr_of(&mut s, "twice"), "2 * servo.width");
+    for format in ["csv", "json"] {
+        let text = run(&mut s, "parameters.export", json!({"format":format}))["text"].clone();
+        let mut other = Session::default();
+        err(&mut other, "parameters.import", json!({"text":text}));
+        assert!(other.doc.params.is_empty());
+        run(&mut other, "parameters.group.create", json!({"name":"servo","namespace":true}));
+        run(&mut other, "parameters.import", json!({"text":text}));
+        assert_eq!(expr_of(&mut other, "twice"), "2 * servo.width");
+    }
+    let before = s.doc.clone();
+    err(&mut s, "parameters.change", json!({"name":"servo.width","expression":"twice"}));
+    err(&mut s, "parameters.add", json!({"name":"servo.bad","expression":"unknown.path"}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
 fn parameter_groups_keep_values_and_geometry_through_history() {
     let mut s = Session::default();
     block(&mut s);

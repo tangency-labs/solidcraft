@@ -450,7 +450,7 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         (doc.saved_sections.is_empty(), "saved section analyses"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
-        (doc.user_parameter_groups.is_empty(), "user parameter groups"),
+        (!doc.user_parameter_groups.groups().iter().any(|g| !g.namespace), "user parameter groups"),
         (doc.visibility.is_empty(), "hidden items and display opacity"),
     ] {
         if !empty {
@@ -628,6 +628,18 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
         }
     };
     let mut sim_next = 1u64;
+    // Namespace IDs are allocated before any expression can refer to them.
+    // A recorded feature keeps its ID. Never consume it for a folder instead.
+    let mut namespace_ids = std::collections::BTreeMap::new();
+    for (g, ..) in doc.user_parameter_groups.tree()?.into_iter().filter(|(g, ..)| g.namespace) {
+        if doc.features.iter().any(|f| f.id == sim_next) {
+            return Err(not_supported("a parameter namespace that would take a recorded feature's id"));
+        }
+        let parent = g.parent.and_then(|id| namespace_ids.get(&id).copied());
+        out.push(step("parameters.group.create", json!({"name": g.name, "namespace": true, "parent": parent})));
+        namespace_ids.insert(g.id, sim_next);
+        sim_next = sim_next.saturating_add(1);
+    }
     // The ids a replay gives the components and occurrences (deleted steps
     // leave gaps its allocator does not cross), and the identification colour
     // number its component creations hand out.

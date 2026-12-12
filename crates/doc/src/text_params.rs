@@ -202,6 +202,9 @@ fn terms(s: &str) -> Result<Vec<(Term, usize, usize)>> {
             let start = i;
             i = word_end(&cs, i);
             let word = s.get(at(start)..at(i)).unwrap_or_default().to_string();
+            if !crate::expr::parameter_path(&word) {
+                return Err(DocError::Expr(format!("invalid text parameter path `{word}`")));
+            }
             let open = skip_blanks(&cs, i);
             if word == NUMBER && cs.get(open).is_some_and(|x| x.1 == '(') {
                 let (term, end) = number_call(s, &cs, open + 1)?;
@@ -223,7 +226,7 @@ fn terms(s: &str) -> Result<Vec<(Term, usize, usize)>> {
 }
 
 fn word_end(cs: &[(usize, char)], mut i: usize) -> usize {
-    while cs.get(i).is_some_and(|x| x.1.is_alphanumeric() || x.1 == '_') {
+    while cs.get(i).is_some_and(|x| x.1.is_alphanumeric() || matches!(x.1, '_' | '.')) {
         i += 1;
     }
     i
@@ -286,9 +289,7 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
     if !cs.get(i).is_some_and(|x| x.1 == ')') {
         return Err(usage());
     }
-    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str())
-        && arg.chars().all(|c| c.is_alphanumeric() || c == '_')
-        && arg.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
+    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str()) && crate::expr::parameter_path(&arg);
     let at = (at(first), at(last));
     let term = if bare { Term::Number { name: arg, at, decimals } } else { Term::NumberExpr { expr: arg, at, decimals } };
     Ok((term, i + 1))
@@ -482,9 +483,7 @@ impl Document {
 
     /// Set text parameter `name` to `text` (as typed: [`unquote`]), adding it when new.
     pub fn set_text_param(&mut self, name: &str, text: &str, comment: Option<&str>) -> Result<()> {
-        if let Some(p) = Self::param_name_problem(name) {
-            return Err(DocError::Invalid(p));
-        }
+        let namespace = self.user_parameter_namespace(name)?;
         if text.len() > MAX_LEN {
             return Err(DocError::Expr("text too long".into()));
         }
@@ -507,6 +506,7 @@ impl Document {
         if self.params.len() + self.text_params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
+        self.user_parameter_groups.bind(name, namespace);
         self.text_params.push(TextParam { name: name.to_string(), text, comment: comment.unwrap_or_default().to_string(), built });
         Ok(())
     }

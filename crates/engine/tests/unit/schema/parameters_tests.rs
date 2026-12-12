@@ -565,4 +565,11 @@ fn parameter_group_commands_reply_with_their_schemas() {
     assert_eq!(list["user_groups"][0], renamed["group"]);
     let deleted = run("parameters.group.delete", json!({"group": id}));
     matches(output_schema_for::<ParamGroupDeleted>(), "parameters.group.delete", &deleted);
+    let root = run("parameters.group.create", json!({"name":"servo", "namespace":true}));
+    let sub = run("parameters.group.create", json!({"name":"mount", "parent":root["group"]["id"]}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.create", &sub);
+    assert_eq!(sub["group"]["namespace"], true);
+    let moved = run("parameters.group.rename", json!({"name":"mount", "group":sub["group"]["id"], "parent":null}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.rename", &moved);
+    assert!(moved["group"].get("parent").is_none());
 }

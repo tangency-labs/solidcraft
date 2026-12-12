@@ -103,13 +103,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&TypedContract::<ParamGroupCreate>::new())
         .output(output_schema_for::<ParamGroupSaved>)
-        .params("name: the new group name"),
+        .params("name, optional parent group id, namespace: true for a new root namespace"),
     CommandSpec::new("parameters.group.rename", "Rename Parameter Group", crate::checked!("parameters.group.rename", rename_group))
         .icon("rename")
         .doc_only()
         .contract(&TypedContract::<ParamGroupRename>::new())
         .output(output_schema_for::<ParamGroupSaved>)
-        .params("group: id, name: the new group name"),
+        .params("group: id, name: new name, optional parent id or null for the root"),
     CommandSpec::new("parameters.group.delete", "Delete Parameter Group", crate::checked!("parameters.group.delete", delete_group))
         .icon("delete")
         .doc_only()
@@ -730,7 +730,8 @@ fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.group.create";
     let input: ParamGroupCreate = group_input(cmd, p)?;
-    let group = s.doc_mut().create_user_parameter_group(&input.name)?;
+    let inherited = input.parent.map(|id| s.doc.user_parameter_groups.group(id)).transpose()?.is_some_and(|g| g.namespace);
+    let group = s.doc_mut().create_parameter_group(&input.name, input.parent, input.namespace.unwrap_or(inherited))?;
     reply(cmd, ParamGroupSaved { group: ParameterGroup::from(&group) })
 }
 
@@ -738,11 +739,15 @@ fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.group.rename";
     let input: ParamGroupRename = group_input(cmd, p)?;
     let old = s.doc.user_parameter_groups.group(input.group)?;
-    let group = if old.name == input.name.trim() {
-        ParameterGroup::from(old)
-    } else {
-        ParameterGroup::from(&s.doc_mut().rename_user_parameter_group(input.group, &input.name)?)
-    };
+    let parent = input.parent.unwrap_or(old.parent);
+    if old.name != input.name.trim() || old.parent != parent {
+        let edits = s.doc_mut().edit_parameter_group(input.group, &input.name, parent)?;
+        for (from, to) in edits {
+            rename_pending_move_records(s, &from, &to);
+            rename_pending_joint_bases(s, &from, &to);
+        }
+    }
+    let group = ParameterGroup::from(s.doc.user_parameter_groups.group(input.group)?);
     reply(cmd, ParamGroupSaved { group })
 }
 

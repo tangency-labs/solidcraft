@@ -469,7 +469,8 @@ impl Document {
     }
 
     pub(crate) fn name_taken(&self, n: &str) -> bool {
-        self.param(n).is_some()
+        self.user_parameter_groups.roots().any(|name| name == n)
+            || self.param(n).is_some()
             || self.text_param(n).is_some()
             || self.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
             || self.is_driven_param(n)
@@ -479,7 +480,12 @@ impl Document {
     /// asking `name_taken` for each candidate searched the whole design once per candidate, quadratic in the named inputs.
     fn taken_names(&self) -> impl Iterator<Item = &str> {
         let inputs = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str));
-        self.params.iter().map(|p| p.name.as_str()).chain(self.text_params.iter().map(|p| p.name.as_str())).chain(inputs)
+        self.params
+            .iter()
+            .map(|p| p.name.as_str())
+            .chain(self.text_params.iter().map(|p| p.name.as_str()))
+            .chain(inputs)
+            .chain(self.user_parameter_groups.roots())
     }
 
     /// The first of `base`, `base2`, `base3`, … that no parameter or feature input has.
@@ -497,7 +503,7 @@ impl Document {
     pub fn free_param_name(&self, base: &str) -> String {
         // One candidate more than there are names, so one of them is free.
         let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
-        (1..=names + self.driven_params().len() + 1)
+        (1..=names + self.driven_params().len() + self.user_parameter_groups.groups.len() + 1)
             .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
             .find(|name| !self.name_taken(name))
             .unwrap_or_else(|| base.to_string())
@@ -1186,9 +1192,7 @@ impl Document {
         if unit.map_or(self.text_param(name).is_some(), crate::text_params::is_text_unit) {
             return self.set_text_param(name, expr_s, comment);
         }
-        if let Some(p) = Self::param_name_problem(name) {
-            return Err(DocError::Invalid(p));
-        }
+        let namespace = self.user_parameter_namespace(name)?;
         if expr_s.trim().is_empty() {
             return Err(DocError::Expr("empty expression".into()));
         }
@@ -1225,6 +1229,7 @@ impl Document {
                 });
             }
         }
+        self.user_parameter_groups.bind(name, namespace);
         let def = self.params.iter().find(|p| p.name == name).map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() });
         let value = def.and_then(|d| {
             expr::eval_def(&d, &|n| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))), doc_len(&self.units)).ok()
@@ -1242,6 +1247,11 @@ impl Document {
 pub struct UserParameterGroup {
     pub id: u64,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    /// Only an explicitly created namespace participates in expression names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub namespace: bool,
 }
 
 /// Document organization for the Named view.
@@ -1274,14 +1284,71 @@ impl UserParameterGroups {
         self.members.remove(name);
     }
 
-    fn checked_label(&self, name: &str, except: Option<u64>) -> Result<String> {
-        let name = name.trim();
-        check_group_label(name)?;
-        if self.groups.iter().any(|g| Some(g.id) != except && g.name == name) {
-            return Err(DocError::Invalid(format!("there is already a parameter group called `{name}`")));
-        }
-        Ok(name.to_string())
+    fn roots(&self) -> impl Iterator<Item = &str> {
+        self.groups.iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.as_str())
     }
+
+    /// Ancestors before children, in insertion order among siblings. The walk
+    /// visits at most eight levels even for cyclic or hostile input.
+    pub fn tree(&self) -> Result<Vec<(&UserParameterGroup, String, usize)>> {
+        let mut children = BTreeMap::<_, Vec<_>>::new();
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for group in &self.groups {
+            check_group_label(&group.name)?;
+            if group.id == 0 || group.name.trim() != group.name || !ids.insert(group.id) || !names.insert((group.parent, &group.name)) {
+                return Err(DocError::Invalid(format!("invalid or duplicate parameter group `{}`", group.name)));
+            }
+            if group.namespace
+                && let Some(why) = Document::param_name_problem(&group.name)
+            {
+                return Err(DocError::Invalid(why));
+            }
+            children.entry(group.parent).or_default().push(group);
+        }
+        let mut out = Vec::with_capacity(self.groups.len());
+        let mut stack = Vec::new();
+        if let Some(roots) = children.get(&None) {
+            stack.extend(roots.iter().rev().map(|&g| (g, g.name.clone(), 0usize)));
+        }
+        while let Some((group, path, depth)) = stack.pop() {
+            if depth >= 8 || (group.namespace && path.len() > 62) {
+                return Err(DocError::Invalid("a parameter path allows eight groups and 64 bytes including the parameter".into()));
+            }
+            if let Some(nested) = children.get(&Some(group.id)) {
+                for child in nested.iter().rev() {
+                    if child.namespace != group.namespace {
+                        return Err(DocError::Invalid("a namespace and an ordinary group cannot contain each other".into()));
+                    }
+                    let separator = if group.namespace { "." } else { " / " };
+                    stack.push((*child, format!("{path}{separator}{}", child.name), depth + 1));
+                }
+            }
+            out.push((group, path, depth));
+        }
+        if out.len() != self.groups.len() {
+            return Err(DocError::Invalid("parameter groups have a missing parent or a cycle".into()));
+        }
+        Ok(out)
+    }
+
+    fn namespaces(&self) -> Result<BTreeMap<String, u64>> {
+        Ok(self.tree()?.into_iter().filter(|(g, ..)| g.namespace).map(|(g, path, _)| (path, g.id)).collect())
+    }
+
+    pub(crate) fn bind(&mut self, name: &str, namespace: Option<u64>) {
+        if let Some(id) = namespace {
+            self.members.insert(name.to_string(), id);
+        }
+    }
+}
+
+fn qualified_group(name: &str, paths: &BTreeMap<String, u64>) -> Result<u64> {
+    if name.len() > 64 || !expr::parameter_path(name) || name.split('.').any(expr::is_reserved) || paths.contains_key(name) {
+        return Err(DocError::Invalid(format!("invalid or reserved parameter path `{name}`")));
+    }
+    let (prefix, _) = name.rsplit_once('.').ok_or_else(|| DocError::Invalid(format!("expected a qualified name, got `{name}`")))?;
+    paths.get(prefix).copied().ok_or_else(|| DocError::Unknown(format!("parameter namespace `{prefix}`")))
 }
 
 fn check_group_label(name: &str) -> Result<()> {
@@ -1297,25 +1364,95 @@ impl Document {
     }
 
     pub fn create_user_parameter_group(&mut self, name: &str) -> Result<UserParameterGroup> {
+        self.create_parameter_group(name, None, false)
+    }
+
+    pub fn create_parameter_group(&mut self, name: &str, parent: Option<u64>, namespace: bool) -> Result<UserParameterGroup> {
         if self.user_parameter_groups.groups.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameter groups".into()));
         }
-        let name = self.user_parameter_groups.checked_label(name, None)?;
-        let group = UserParameterGroup { id: self.allocate_id()?, name };
-        self.user_parameter_groups.groups.push(group.clone());
+        let name = name.trim().to_string();
+        if namespace && parent.is_none() && self.name_taken(&name) {
+            return Err(DocError::Invalid(format!("the name `{name}` is already used")));
+        }
+        let mut groups = self.user_parameter_groups.clone();
+        let group = UserParameterGroup { id: self.next_item_id()?, name, parent, namespace };
+        groups.groups.push(group.clone());
+        let paths = groups.namespaces()?;
+        if namespace
+            && parent.is_some()
+            && let Some((path, _)) = paths.iter().find(|(_, id)| **id == group.id)
+            && self.name_taken(path)
+        {
+            return Err(DocError::Invalid(format!("parameter `{path}` already exists")));
+        }
+        self.allocate_id()?;
+        self.user_parameter_groups = groups;
         Ok(group)
     }
 
     pub fn rename_user_parameter_group(&mut self, id: u64, name: &str) -> Result<UserParameterGroup> {
-        let name = self.user_parameter_groups.checked_label(name, Some(id))?;
-        let group =
-            self.user_parameter_groups.groups.iter_mut().find(|g| g.id == id).ok_or_else(|| DocError::Unknown(format!("parameter group {id}")))?;
-        group.name = name;
-        Ok(group.clone())
+        let parent = self.user_parameter_groups.group(id)?.parent;
+        self.edit_parameter_group(id, name, parent)?;
+        self.user_parameter_groups.group(id).cloned()
+    }
+
+    /// Change the tree and its canonical names as one edit. The caller also
+    /// applies the returned renames to session-only pending edits.
+    pub fn edit_parameter_group(&mut self, id: u64, name: &str, parent: Option<u64>) -> Result<Vec<(String, String)>> {
+        let mut groups = self.user_parameter_groups.clone();
+        let group = groups.groups.iter_mut().find(|g| g.id == id).ok_or_else(|| DocError::Unknown(format!("parameter group {id}")))?;
+        group.name = name.trim().to_string();
+        group.parent = parent;
+        let namespace = group.namespace;
+        let paths = groups.namespaces()?;
+        if !namespace {
+            self.user_parameter_groups = groups;
+            return Ok(Vec::new());
+        }
+        let by_id: BTreeMap<_, _> = paths.iter().map(|(path, &id)| (id, path)).collect();
+        let mut edits = Vec::new();
+        for (old, group) in &groups.members {
+            if let Some(prefix) = by_id.get(group)
+                && let Some((_, leaf)) = old.rsplit_once('.')
+            {
+                let new = format!("{prefix}.{leaf}");
+                if new != *old {
+                    edits.push((old.clone(), new));
+                }
+            }
+        }
+        let mut next = self.clone();
+        next.user_parameter_groups = groups;
+        for (old, new) in &edits {
+            next.rename_param(old, new)?;
+        }
+        next.check_user_parameter_groups()?;
+        *self = next;
+        Ok(edits)
+    }
+
+    /// Validate only user keys here. Model names and driven dimensions
+    /// continue to use the original single-segment validator.
+    pub fn user_parameter_namespace(&self, name: &str) -> Result<Option<u64>> {
+        if !name.contains('.') {
+            if let Some(why) = Self::param_name_problem(name) {
+                return Err(DocError::Invalid(why));
+            }
+            if self.user_parameter_groups.roots().any(|root| root == name) {
+                return Err(DocError::Invalid(format!("`{name}` names a namespace")));
+            }
+            return Ok(None);
+        }
+        qualified_group(name, &self.user_parameter_groups.namespaces()?).map(Some)
     }
 
     pub fn delete_user_parameter_group(&mut self, id: u64) -> Result<usize> {
-        self.user_parameter_groups.group(id)?;
+        let groups = &self.user_parameter_groups;
+        let current = groups.group(id)?;
+        if groups.groups.iter().any(|g| g.parent == Some(id)) || (current.namespace && groups.members.values().any(|member| *member == id)) {
+            return Err(DocError::Invalid("move the child groups and qualified parameters first".into()));
+        }
         self.user_parameter_groups.groups.retain(|g| g.id != id);
         let members = &mut self.user_parameter_groups.members;
         let before = members.len();
@@ -1327,8 +1464,9 @@ impl Document {
         if !self.is_groupable_parameter(name) {
             return Err(DocError::Invalid(format!("`{name}` is not a stored user parameter")));
         }
-        if let Some(id) = group {
-            self.user_parameter_groups.group(id)?;
+        let target = group.map(|id| self.user_parameter_groups.group(id)).transpose()?;
+        if (name.contains('.') || target.is_some_and(|g| g.namespace)) && group != self.user_parameter_groups.membership(name) {
+            return Err(DocError::Invalid("rename the parameter to its full destination name to change namespace".into()));
         }
         Ok(())
     }
@@ -1343,38 +1481,155 @@ impl Document {
         Ok(())
     }
 
-    /// Repair saved user parameter groups on load so invalid or duplicate metadata never prevents
-    /// a design from opening. Groups breaking any rule are dropped, affected or non-eligible
-    /// assignments return to Ungrouped, and any repair is reported in `load_warnings`.
-    pub(crate) fn validate_user_parameter_groups(&mut self) {
-        let mut ids = HashSet::new();
-        let mut names = HashSet::new();
-        let mut kept = Vec::with_capacity(self.user_parameter_groups.groups.len().min(MAX_PARAMS));
-        let mut dropped_groups = 0usize;
-        for group in std::mem::take(&mut self.user_parameter_groups.groups) {
-            let valid_id = group.id != 0 && group.id != u64::MAX && !ids.contains(&group.id);
-            let valid_name = check_group_label(&group.name).is_ok() && group.name.trim() == group.name && !names.contains(group.name.as_str());
-            if kept.len() < MAX_PARAMS && valid_id && valid_name {
-                ids.insert(group.id);
-                names.insert(group.name.clone());
-                kept.push(group);
-            } else {
-                dropped_groups += 1;
+    /// Strict invariant check for live group/namespace edits.
+    fn check_user_parameter_groups(&self) -> Result<()> {
+        if self.user_parameter_groups.groups.iter().any(|g| g.namespace)
+            && self.driven_names().any(|name| self.user_parameter_groups.roots().any(|root| name == root))
+        {
+            return Err(DocError::Invalid("a driven dimension name conflicts with a namespace".into()));
+        }
+        let groups = &self.user_parameter_groups;
+        if groups.groups.len() > MAX_PARAMS || groups.members.len() > MAX_PARAMS.saturating_mul(2) {
+            return Err(DocError::Invalid("too many parameter groups or members".into()));
+        }
+        let paths = groups.namespaces()?;
+        let namespaces: HashSet<_> = paths.values().copied().collect();
+        let mut qualified = HashSet::new();
+        let keys = self
+            .params
+            .iter()
+            .map(|p| (p.name.as_str(), p.model))
+            .chain(self.text_params.iter().map(|p| (p.name.as_str(), false)))
+            .chain(self.features.iter().flat_map(|f| f.param_names.iter().map(|n| (n.as_str(), true))));
+        for (name, model) in keys {
+            if paths.contains_key(name) {
+                return Err(DocError::Invalid(format!("parameter and namespace both named `{name}`")));
+            }
+            if name.contains('.') {
+                let id = qualified_group(name, &paths)?;
+                if model || !qualified.insert(name) || groups.membership(name) != Some(id) {
+                    return Err(DocError::Invalid(format!("invalid namespace membership for `{name}`")));
+                }
             }
         }
+        if groups.members.iter().any(|(n, id)| namespaces.contains(id) && !qualified.contains(n.as_str())) {
+            return Err(DocError::Invalid("invalid namespace member".into()));
+        }
+        Ok(())
+    }
+
+    /// Repair saved user parameter groups and namespaces on load so invalid, cyclic, over-deep or
+    /// duplicate metadata never prevents a design from opening. Invalid groups and descendants are
+    /// dropped, mismatched assignments are repaired or returned to Ungrouped, and any repair is
+    /// reported in `load_warnings`.
+    pub(crate) fn validate_user_parameter_groups(&mut self) {
+        let taken_names: HashSet<String> = self
+            .params
+            .iter()
+            .map(|p| p.name.clone())
+            .chain(self.text_params.iter().map(|p| p.name.clone()))
+            .chain(self.features.iter().flat_map(|f| f.param_names.iter().cloned()))
+            .chain(self.driven_names().map(str::to_owned))
+            .collect();
+
+        let original_groups = std::mem::take(&mut self.user_parameter_groups.groups);
+        let original_group_count = original_groups.len();
+        let mut seen_ids = HashSet::new();
+        let mut children = BTreeMap::<Option<u64>, Vec<UserParameterGroup>>::new();
+        for group in original_groups {
+            let valid_id = group.id != 0 && group.id != u64::MAX && !seen_ids.contains(&group.id);
+            let valid_name = check_group_label(&group.name).is_ok() && group.name.trim() == group.name;
+            let valid_segment = !group.namespace || Self::param_name_problem(&group.name).is_none();
+            if valid_id && valid_name && valid_segment {
+                seen_ids.insert(group.id);
+                children.entry(group.parent).or_default().push(group);
+            }
+        }
+
+        let mut kept = Vec::with_capacity(seen_ids.len().min(MAX_PARAMS));
+        let mut kept_ids = HashSet::new();
+        let mut ns_paths = BTreeMap::<String, u64>::new();
+        let mut ns_ids = HashSet::new();
+        let mut seen_siblings = HashSet::<(Option<u64>, String)>::new();
+        let mut stack: Vec<(UserParameterGroup, String, usize)> = Vec::new();
+        if let Some(roots) = children.remove(&None) {
+            for group in roots.into_iter().rev() {
+                let path = group.name.clone();
+                stack.push((group, path, 0));
+            }
+        }
+        while let Some((group, path, depth)) = stack.pop() {
+            if kept.len() >= MAX_PARAMS || depth >= 8 || (group.namespace && path.len() > 62) {
+                continue;
+            }
+            if group.namespace && taken_names.contains(&path) {
+                continue;
+            }
+            if !seen_siblings.insert((group.parent, group.name.clone())) {
+                continue;
+            }
+            let id = group.id;
+            let namespace = group.namespace;
+            if let Some(nested) = children.remove(&Some(id)) {
+                let separator = if namespace { "." } else { " / " };
+                for child in nested.into_iter().rev() {
+                    if child.namespace == namespace {
+                        let child_path = format!("{path}{separator}{}", child.name);
+                        stack.push((child, child_path, depth + 1));
+                    }
+                }
+            }
+            kept_ids.insert(id);
+            if namespace {
+                ns_paths.insert(path, id);
+                ns_ids.insert(id);
+            }
+            kept.push(group);
+        }
+        let dropped_groups = original_group_count - kept.len();
         self.user_parameter_groups.groups = kept;
+
+        let eligible: HashSet<String> =
+            self.params.iter().filter(|p| !p.model).map(|p| p.name.clone()).chain(self.text_params.iter().map(|p| p.name.clone())).collect();
         let mut dropped_members = 0usize;
+        let mut repaired_members = 0usize;
+        let mut orphaned_qualified = 0usize;
+        let mut qualified_expected = BTreeMap::<String, u64>::new();
+        for name in &eligible {
+            if name.contains('.') {
+                match qualified_group(name, &ns_paths) {
+                    Ok(id) => {
+                        qualified_expected.insert(name.clone(), id);
+                    }
+                    Err(_) => {
+                        orphaned_qualified += 1;
+                    }
+                }
+            }
+        }
         if !self.user_parameter_groups.members.is_empty() {
-            let eligible: HashSet<_> =
-                self.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(self.text_params.iter().map(|p| p.name.as_str())).collect();
             let before = self.user_parameter_groups.members.len();
-            self.user_parameter_groups.members.retain(|name, id| ids.contains(id) && eligible.contains(name.as_str()));
+            self.user_parameter_groups.members.retain(|name, id| {
+                if !eligible.contains(name.as_str()) || !kept_ids.contains(id) {
+                    return false;
+                }
+                if name.contains('.') {
+                    return qualified_expected.contains_key(name.as_str());
+                }
+                !ns_ids.contains(id)
+            });
             dropped_members = before - self.user_parameter_groups.members.len();
+        }
+        for (name, expected_id) in qualified_expected {
+            if self.user_parameter_groups.members.get(&name).copied() != Some(expected_id) {
+                self.user_parameter_groups.members.insert(name, expected_id);
+                repaired_members += 1;
+            }
         }
         if let Some(floor) = self.user_parameter_groups.groups.iter().filter_map(|g| g.id.checked_add(1)).max() {
             self.next_id = self.next_id.max(floor).max(1);
         }
-        if dropped_groups > 0 || dropped_members > 0 {
+        if dropped_groups > 0 || dropped_members > 0 || repaired_members > 0 || orphaned_qualified > 0 {
             let mut details = Vec::new();
             if dropped_groups > 0 {
                 let noun =
@@ -1384,6 +1639,14 @@ impl Document {
             if dropped_members > 0 {
                 let noun = if dropped_members == 1 { "parameter assignment was" } else { "parameter assignments were" };
                 details.push(format!("{dropped_members} {noun} returned to Ungrouped"));
+            }
+            if repaired_members > 0 {
+                let noun = if repaired_members == 1 { "namespace parameter assignment was" } else { "namespace parameter assignments were" };
+                details.push(format!("{repaired_members} {noun} repaired"));
+            }
+            if orphaned_qualified > 0 {
+                let noun = if orphaned_qualified == 1 { "qualified parameter had" } else { "qualified parameters had" };
+                details.push(format!("{orphaned_qualified} {noun} no matching namespace"));
             }
             self.load_warnings.push(format!("Parameters: {}", details.join("; ")));
         }
@@ -2009,14 +2272,15 @@ impl Document {
     /// [`Document::rename_param`], renaming the name in expressions with `rename`.
     fn rename_param_with(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<usize> {
         let new = new.trim();
-        if !self.name_taken(old) {
+        if !self.name_taken(old) || self.user_parameter_groups.roots().any(|root| root == old) {
             return Err(DocError::Unknown(format!("parameter `{old}`")));
         }
         if old == new {
             return Ok(0);
         }
-        if let Some(p) = Self::param_name_problem(new) {
-            return Err(DocError::Invalid(p));
+        let namespace = self.user_parameter_namespace(new)?;
+        if namespace.is_some() && !self.is_groupable_parameter(old) {
+            return Err(DocError::Invalid("only a user parameter can enter a namespace".into()));
         }
         if self.name_taken(new) {
             return Err(DocError::Invalid(format!("there is already a parameter `{new}`")));
@@ -2124,9 +2388,9 @@ impl Document {
                 }
             }
         }
-        if let Some(group) = self.user_parameter_groups.members.remove(old) {
-            self.user_parameter_groups.members.insert(new.to_string(), group);
-        }
+        let previous = self.user_parameter_groups.members.remove(old);
+        let target = if old.contains('.') || namespace.is_some() { namespace } else { previous };
+        self.user_parameter_groups.bind(new, target);
         if self.favorites.remove(old) {
             self.favorites.insert(new.to_string());
         }
@@ -3239,6 +3503,93 @@ pub(crate) mod param_rows_tests {
 #[cfg(test)]
 mod user_group_tests {
     use super::*;
+
+    #[test]
+    fn nested_groups_are_bounded_and_renames_follow_identity() {
+        let mut doc = Document::new("paths");
+        let servo = doc.create_parameter_group("servo", None, true).unwrap();
+        let mount = doc.create_parameter_group("mount", Some(servo.id), true).unwrap();
+        let board = doc.create_parameter_group("pcb", None, true).unwrap();
+        for invalid in ["servo", "servo.mount", "servo.x", "servo.y", "servo.pi", "missing.width", "servo..width"] {
+            assert!(doc.add_user_param(invalid, "1", None, None).is_err(), "{invalid}");
+        }
+        doc.add_user_param("servo_width", "10 mm", None, None).unwrap();
+        doc.add_user_param("servo.mount.width", "servo_width + 1 mm", None, None).unwrap();
+        doc.add_user_param("pcb.width", "servo.mount.width * 2", None, None).unwrap();
+        doc.add_user_param("servo.label", "Part", Some("text"), None).unwrap();
+        doc.add_user_param("caption", r#"servo.label + " " + number(servo.mount.width)"#, Some("text"), None).unwrap();
+        let before = doc.clone();
+        assert!(doc.edit_parameter_group(servo.id, "servo", Some(mount.id)).is_err());
+        assert!(doc.edit_parameter_group(mount.id, "width", Some(board.id)).is_err());
+        assert!(doc.delete_user_parameter_group(mount.id).is_err());
+        assert!(doc.remove_param("servo.mount.width").is_err());
+        assert_eq!(doc, before);
+        doc.edit_parameter_group(mount.id, "holes", Some(board.id)).unwrap();
+        doc.rename_user_parameter_group(servo.id, "motor").unwrap();
+        let doc = Document::from_json(&doc.to_json_checked().unwrap()).unwrap();
+        assert_eq!(doc.user_parameter_groups.membership("pcb.holes.width"), Some(mount.id));
+        assert_eq!(doc.param("pcb.width").unwrap().expr, "pcb.holes.width * 2");
+        let vals = doc.param_values().0;
+        assert_eq!(vals["pcb.width"], Value::length(22.0));
+        assert!(doc.text_value("caption", &vals).unwrap().starts_with("Part 11"));
+        // Corrupted saved hierarchy/membership repairs gracefully on open with load_warnings
+        // rather than failing to open the design.
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value["user_parameter_groups"]["groups"][0]["parent"] = servo.id.into();
+        let cyclic = Document::from_json(&value.to_string()).unwrap();
+        assert!(cyclic.user_parameter_groups.group(servo.id).is_err());
+        assert_eq!(cyclic.user_parameter_groups.membership("pcb.holes.width"), Some(mount.id));
+        assert_eq!(cyclic.load_warnings.len(), 1);
+        assert!(cyclic.load_warnings[0].contains("dropped"), "{:?}", cyclic.load_warnings);
+
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value["user_parameter_groups"]["members"]["pcb.width"] = servo.id.into();
+        let repaired_member = Document::from_json(&value.to_string()).unwrap();
+        assert_eq!(repaired_member.user_parameter_groups.membership("pcb.width"), Some(board.id));
+        assert_eq!(repaired_member.load_warnings.len(), 1);
+        assert!(repaired_member.load_warnings[0].contains("repaired"), "{:?}", repaired_member.load_warnings);
+        assert!(Document::from_json(&repaired_member.to_json_checked().unwrap()).unwrap().load_warnings.is_empty());
+
+        // Missing parent, mutual cycle, depth > 8, mixed namespace/ordinary child, invalid
+        // namespace identifier, namespace colliding with a parameter, and ordinary param in a
+        // namespace group all repair on load and emit load_warnings.
+        let mut corrupt = serde_json::to_value(&doc).unwrap();
+        let groups = corrupt["user_parameter_groups"]["groups"].as_array_mut().unwrap();
+        groups.push(serde_json::json!({"id": 500, "name": "Orphan", "parent": 999999}));
+        groups.push(serde_json::json!({"id": 501, "name": "CycleA", "parent": 502}));
+        groups.push(serde_json::json!({"id": 502, "name": "CycleB", "parent": 501}));
+        groups.push(serde_json::json!({"id": 503, "name": "MixedChild", "parent": board.id, "namespace": false}));
+        groups.push(serde_json::json!({"id": 504, "name": "1bad", "namespace": true}));
+        groups.push(serde_json::json!({"id": 505, "name": "servo_width", "namespace": true}));
+        let mut deep_parent: Option<u64> = None;
+        for depth in 0..9u64 {
+            let id = 600 + depth;
+            groups.push(serde_json::json!({"id": id, "name": format!("lvl{depth}"), "parent": deep_parent}));
+            deep_parent = Some(id);
+        }
+        corrupt["user_parameter_groups"]["members"]["servo_width"] = board.id.into();
+        let opened = Document::from_json(&corrupt.to_string()).unwrap();
+        assert!(opened.user_parameter_groups.group(500).is_err());
+        assert!(opened.user_parameter_groups.group(501).is_err());
+        assert!(opened.user_parameter_groups.group(502).is_err());
+        assert!(opened.user_parameter_groups.group(503).is_err());
+        assert!(opened.user_parameter_groups.group(504).is_err());
+        assert!(opened.user_parameter_groups.group(505).is_err());
+        assert!(opened.user_parameter_groups.group(607).is_ok());
+        assert!(opened.user_parameter_groups.group(608).is_err(), "9th nesting level must be dropped");
+        assert_eq!(opened.user_parameter_groups.membership("servo_width"), None);
+        assert_eq!(opened.load_warnings.len(), 1);
+        assert!(opened.load_warnings[0].contains("7 invalid or duplicate parameter groups were dropped"), "{:?}", opened.load_warnings);
+        assert!(opened.load_warnings[0].contains("1 parameter assignment was returned to Ungrouped"), "{:?}", opened.load_warnings);
+        assert!(Document::from_json(&opened.to_json_checked().unwrap()).unwrap().load_warnings.is_empty());
+
+        let mut doc = doc;
+        let mut parent = None;
+        for _ in 0..8 {
+            parent = Some(doc.create_parameter_group("layer", parent, false).unwrap().id);
+        }
+        assert!(doc.create_parameter_group("too deep", parent, false).is_err());
+    }
 
     #[test]
     fn user_parameter_groups_validate_saved_membership() {

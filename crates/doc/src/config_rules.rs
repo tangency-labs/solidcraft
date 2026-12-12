@@ -157,7 +157,7 @@ fn check_expression(value: Option<&Value>) -> Result<()> {
 /// these checks, as the design opens. A rule naming no parameter fails when it is evaluated.
 fn check_parameter(value: Option<&Value>) -> Result<()> {
     let name = value.and_then(Value::as_str).ok_or_else(|| invalid("parameter name required"))?;
-    if name.len() > 64 || !expr::is_name_shaped(name) {
+    if name.len() > 64 || !expr::parameter_path(name) {
         return Err(invalid("invalid parameter name"));
     }
     Ok(())

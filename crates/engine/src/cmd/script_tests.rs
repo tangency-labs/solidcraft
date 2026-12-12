@@ -110,6 +110,20 @@ fn plate(s: &mut Session) {
 }
 
 #[test]
+fn parameter_group_namespaces_precede_the_parameters_that_drive_a_sketch() {
+    let mut s = Session::default();
+    let root = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}));
+    run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":root["group"]["id"]}));
+    plate(&mut s);
+    run(&mut s, "parameters.rename", json!({"name":"w","new_name":"servo.mounting.width"}));
+    let sc = script(&mut s);
+    assert_eq!(commands(&sc).first(), Some(&"parameters.group.create"));
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+}
+
+#[test]
 fn a_dimensioned_part_replays_into_the_same_design() {
     let mut s = Session::default();
     plate(&mut s);
