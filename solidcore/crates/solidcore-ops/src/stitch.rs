@@ -134,7 +134,10 @@ fn stitch_with(body: Body, tolerance: f64, cover: bool) -> Result<(Body, bool)> 
 }
 
 /// Copies of `bodies` put in one body, unsewn: the first copied, the others merged into it
-/// ([`merge_brep`]). The bodies are unchanged; a body given twice is taken once.
+/// ([`merge_brep`]). The bodies are unchanged; a body given twice is taken once. The body's own
+/// tolerance is the smallest of theirs, whichever comes first (#31023): taking the first's, a
+/// loose first body (a trimmed sheet's 0.01) left a tight one's items far under it, and the
+/// check refused them; their items keep their own tolerances either way.
 ///
 /// # Errors
 /// [`Error::Argument`] for no body; [`Error::Empty`]; the kernel's.
@@ -148,6 +151,7 @@ pub fn gather(bodies: &[&Body]) -> Result<Body> {
             let g = first.lock();
             brep_copy(k, &g)?
         };
+        let mut tightest = gathered.tolerance();
         let mut taken: Vec<&Body> = vec![*first];
         for body in rest {
             if taken.iter().any(|t| std::ptr::eq(*t, *body)) {
@@ -158,11 +162,17 @@ pub fn gather(bodies: &[&Body]) -> Result<Body> {
                 let g = body.lock();
                 brep_copy(k, &g)?
             };
+            tightest = tightest.min(copy.tolerance());
             let serial = notify_serial(&mut k.context, &mut copy)?;
             let source_key = move |e| topology_ref(serial, e);
             with_kernel_callbacks(k, &mut gathered, |k, g, env| {
                 merge_brep(k, env, g, &copy, &source_key, None, None, true)
             })?;
+        }
+        // (only ever lower: an item under the new tolerance is raised to it, as set_tolerance
+        // does, and none of a body's items is under its own)
+        if tightest.is_finite() && tightest > 0. && tightest < gathered.tolerance() {
+            solidcore::topology::brep::p2::set_tolerance(k, &mut gathered, tightest, true, true)?;
         }
         gathered.refresh_cached_topology();
         finish(k, gathered, Expect::FACES)
