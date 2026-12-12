@@ -645,12 +645,16 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
         faces: &[FilletObject],
         keep_wires: Option<&[FilletObject]>,
     ) -> Result<Option<(Vec<FilletObject>, Vec<FilletObject>)>> {
-        if faces.is_empty() {
+        let Some(&first) = faces.first() else {
             return Ok(Some((Vec::new(), Vec::new())));
-        }
-        let mut by_role: Vec<(InsertionBody, Vec<FaceId>)> = Vec::new();
+        };
+        let (first_role, _) = fid(first)?;
+        let mut role_faces: Vec<FaceId> = Vec::new();
         for &f in faces {
             let (role, face_id) = fid(f)?;
+            if role != first_role {
+                return Ok(None);
+            }
             if self
                 .body(role)
                 .faces()
@@ -660,37 +664,27 @@ impl ti::IntersectorBrep<FilletObject> for InsertionGeometry<'_> {
             {
                 return Ok(None);
             }
-            if let Some((_, list)) = by_role.iter_mut().find(|(r, _)| *r == role) {
-                list.push(face_id);
-            } else {
-                by_role.push((role, vec![face_id]));
-            }
+            role_faces.push(face_id);
         }
-        let mut deleted_edges = Vec::new();
-        let mut deleted_verts = Vec::new();
-        for (role, role_faces) in by_role {
-            let role_keep: Option<Vec<EdgeId>> = keep_wires.map(|ws| {
-                ws.iter()
-                    .filter_map(|&w| match Self::topology(w) {
-                        Some((r, EntityRef::Edge(e))) if r == role => Some(e),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let (edges, verts) = self.with_edit(role, |b, env| {
-                brep::p3::delete_faces_batch(k, b, env, &role_faces, role_keep.as_deref())
-            })?;
-            deleted_edges.extend(
-                edges
-                    .into_iter()
-                    .map(|e| Self::handle(role, EntityRef::Edge(e))),
-            );
-            deleted_verts.extend(
-                verts
-                    .into_iter()
-                    .map(|v| Self::handle(role, EntityRef::Vertex(v))),
-            );
-        }
+        let role_keep: Option<Vec<EdgeId>> = keep_wires.map(|ws| {
+            ws.iter()
+                .filter_map(|&w| match Self::topology(w) {
+                    Some((r, EntityRef::Edge(e))) if r == first_role => Some(e),
+                    _ => None,
+                })
+                .collect()
+        });
+        let (edges, verts) = self.with_edit(first_role, |b, env| {
+            brep::p3::delete_faces_batch(k, b, env, &role_faces, role_keep.as_deref())
+        })?;
+        let deleted_edges = edges
+            .into_iter()
+            .map(|e| Self::handle(first_role, EntityRef::Edge(e)))
+            .collect();
+        let deleted_verts = verts
+            .into_iter()
+            .map(|v| Self::handle(first_role, EntityRef::Vertex(v)))
+            .collect();
         Ok(Some((deleted_edges, deleted_verts)))
     }
 }
