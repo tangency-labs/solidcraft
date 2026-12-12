@@ -281,16 +281,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             let now: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
             let gone: std::collections::HashSet<&str> = copies_before.iter().map(String::as_str).filter(|id| !now.contains(id)).collect();
             if !gone.is_empty() {
-                for f in &mut doc.features {
-                    if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
-                        && sketch.0 == sketch_id
-                    {
-                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
-                        if !kept.is_empty() {
-                            thin.curves = kept;
-                        }
-                    }
-                }
+                crate::forget_thin_curves(&mut doc.features, sketch_id, &gone);
             }
         }
         let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
