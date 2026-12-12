@@ -13640,16 +13640,8 @@ fn apply_traced_with(
                 // Sheet metal keeps its body whole: what the cut left of the sheet is read back
                 // onto it.
                 let sheet = state.surface_sheets.iter().any(|s| s.body == mb.name);
-                let pieces = affected.get(&mb.name).filter(|_| !sheet).and_then(|&had| {
-                    let region_count = if mb.body.is_mesh() { 1 } else { mb.body.material_region_count().max(1) };
-                    if region_count <= had {
-                        return None;
-                    }
-                    let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
-                    (pieces.len() > had).then_some(pieces)
-                });
-                let mut made = match pieces {
-                    Some(pieces) => named_pieces_of(&mb, pieces, &mut taken, f.id, &f.body_names, &mut extra),
+                let mut made = match affected.get(&mb.name).filter(|_| !sheet) {
+                    Some(&had) => newly_separated_pieces(mb, had, &mut taken, f, &mut extra),
                     None => vec![mb],
                 };
                 // The body itself, the first piece, stays first.
@@ -14137,20 +14129,20 @@ fn groups_from_body(mb: &ModelBody, groups: &[Vec<usize>]) -> Option<Vec<bool>> 
 /// Cuts and shells separate newly disconnected material using the same body policy.
 /// `lumps` groups inner void shells with their containing material region in solidcore.
 fn newly_separated_pieces(
-    mb: &ModelBody,
+    mb: ModelBody,
     had: usize,
     taken: &mut std::collections::BTreeSet<String>,
     f: &Feature,
     extra: &mut usize,
-) -> Result<Vec<ModelBody>> {
+) -> Vec<ModelBody> {
     if mb.body.is_mesh() || mb.body.material_region_count() <= had {
-        return Ok(vec![mb.clone()]);
+        return vec![mb];
     }
     let pieces = mb.body.lumps().unwrap_or_else(|_| vec![mb.body.clone()]);
     if pieces.len() <= had {
-        return Ok(vec![mb.clone()]);
+        return vec![mb];
     }
-    Ok(named_pieces_of(mb, pieces, taken, f.id, &f.body_names, extra))
+    named_pieces_of(&mb, pieces, taken, f.id, &f.body_names, extra)
 }
 
 /// The bodies the pieces of `mb` become: the first keeps its name, the others are numbered after
@@ -29605,7 +29597,7 @@ fn eval_feature_kind(
             let had = mb.body.material_region_count().max(1);
             let remade = mb.remade(nb);
             let mut taken = st.bodies.iter().map(|b| b.name.clone()).collect();
-            let bodies = newly_separated_pieces(&remade, had, &mut taken, f, &mut 0)?;
+            let bodies = newly_separated_pieces(remade, had, &mut taken, f, &mut 0);
             st.bodies.splice(i..i + 1, bodies);
             Ok(())
         }

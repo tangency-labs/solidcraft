@@ -8713,7 +8713,6 @@ fn a_sketch_spline_cut_keeps_one_wall_and_shells_at_two_mm() {
     assert!(state.bodies[0].body.is_manifold_solid().unwrap());
 }
 
-/// Shell Inside, Outside and Both, and a tangent chain of open faces.
 /// Opening the bottom disconnects the blind pocket's liner from the block (#24814).
 /// The block is 100² × 50 less its 96² × 48 cavity. The liner has a
 /// 20..22 radius wall 30 high and a radius 22 cap 2 thick.
@@ -8750,6 +8749,7 @@ fn shell_separates_a_free_standing_pocket_liner() {
     check(&s);
 }
 
+/// Shell Inside, Outside and Both, and a tangent chain of open faces.
 #[test]
 fn shell_directions_and_tangent_chain() {
     let shell = |extra: Value| {
