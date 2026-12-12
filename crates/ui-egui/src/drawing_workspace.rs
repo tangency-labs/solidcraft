@@ -4090,6 +4090,55 @@ mod tests {
         assert_eq!(size(&h), SheetSize::Standard(PaperSize::A3));
     }
 
+    /// Everything on a sheet stays selected, also after going to Design and back. The Sheet kept only
+    /// some kinds when it put its picks away and back, so a centre mark, a centre line, a GD&T frame or
+    /// a datum was lost, and Delete left them on the sheet (#23234).
+    #[test]
+    fn every_kind_of_sheet_object_stays_selected() {
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"})).unwrap();
+        let hole = json!({"radius": 3, "height": 40, "base": [20, -10, 5], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [175, 140]})).unwrap();
+        let view = made["view"].clone();
+        h.frames(4);
+        let edges = h.app.session.model.state().body("Block").unwrap().mesh().edges.len();
+        let on_edge = |index: usize| json!({"body": "Block", "index": index});
+        // The first edge the front view takes for each: the hole's rim for the centre mark, a straight edge for the datum
+        // and the frame naming it. The centre line runs between two of the box's corners.
+        let marked = (0..edges).any(|i| h.app.run("drawing.center_mark.add", json!({"view": view, "edge": on_edge(i), "overshoot_mm": 2.0})).is_ok());
+        let line = json!({"view": view, "a": [0, 0, 0], "b": [40, 0, 0], "overshoot_mm": 2.0});
+        h.app.run("drawing.center_line.add", line).unwrap();
+        let datum_edge =
+            (0..edges).find(|i| h.app.run("drawing.gdt.datum.add", json!({"view": view, "controls": {"edge": on_edge(*i)}, "at": [0, 30]})).is_ok());
+        let frame = json!({"view": view, "controls": {"edge": on_edge(datum_edge.unwrap())}, "at": [10, 40], "characteristic": "parallelism", "tolerance_mm": 0.05, "datums": [{"letters": "A"}]});
+        h.app.run("drawing.gdt.frame.add", frame).unwrap();
+        h.frames(3);
+        assert!(marked, "a centre mark on the hole");
+
+        let drawing = the_drawing(&h);
+        let on = drawing.on_sheet(drawing.sheets[0].id);
+        let objects = [on.views[0], on.centre_marks[0], on.centre_lines[0], on.feature_frames[0], on.datum_features[0]];
+        let items: Vec<_> = objects.iter().map(|&object| solidcraft_engine::Sel::Drawing { drawing: drawing.id, object }).collect();
+        h.app.run("select.set", json!({"items": items})).unwrap();
+        h.frames(3);
+        enter(&mut h.app, false).unwrap();
+        h.frames(2);
+        enter(&mut h.app, true).unwrap();
+        h.frames(3);
+        let kept = &h.app.session.selection;
+        let lost: Vec<_> = items.iter().filter(|item| !kept.contains(item)).collect();
+        assert!(
+            lost.is_empty() && kept.len() == items.len(),
+            "a view, a centre mark, a centre line, a frame and a datum are still selected after Design and back; lost {lost:?}"
+        );
+    }
+
     /// A view picked while Apply Drawing Template is open leaves the window open: the view's panel
     /// opens beside it, as it does beside Drawing Settings.
     #[test]
