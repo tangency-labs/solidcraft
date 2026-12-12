@@ -479,6 +479,26 @@ mod tests {
         }
     }
 
+    /// A flared boss (a negative draft) is narrowest at its foot: a hole wider than the foot is
+    /// refused, as on a drafted one, instead of cutting the post off the face. It was checked
+    /// against the top only: a 10.4 mm hole in a post 10 mm at the face, 10.84 at the top, left
+    /// the plate and a 23 mm³ ring apart.
+    #[test]
+    fn a_hole_wider_than_a_flared_bosss_foot_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 3}));
+        let v0 = volume(&mut s);
+        let flared = json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "draft": "-2 deg", "hole_diameter": 10.4});
+        let e = s.execute("plastic.boss", &flared).unwrap_err().to_string();
+        assert!(e.contains("the boss hole must fit inside the boss"), "{e}");
+        assert!(rel(volume(&mut s), v0) < 1e-12, "the refused boss changed nothing");
+        // 5 deep, the hole ends 7 up, where the post is 5 + 7·tan 2° = 5.24 wide: it fits.
+        let mut p = flared;
+        p["hole_depth"] = json!(5);
+        run(&mut s, "plastic.boss", p);
+        assert_eq!(run(&mut s, "inspect.measure", json!({}))["body_count"], 1);
+    }
+
     #[test]
     fn lip_and_groove_on_a_shelled_box() {
         let shelled = || {
@@ -714,7 +734,10 @@ mod tests {
             assert!(e.contains(&format!("snap fit's {key} must be at least 0.01 mm")), "{key}={tiny}: {e}");
         }
         let boss = json!({"position": [20, 20, 4], "diameter": 6, "height": 5});
-        for (key, tiny) in [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9)] {
+        // A negative root fillet was dropped without a word, a tiny one left to the kernel.
+        for (key, tiny) in
+            [("diameter", 1e-9), ("height", 1e-9), ("hole_diameter", 1e-9), ("rib_thickness", 1e-9), ("fillet", -2.0), ("fillet", 1e-6)]
+        {
             let mut p = boss.clone();
             p[key] = json!(tiny);
             if key == "rib_thickness" {
@@ -730,6 +753,13 @@ mod tests {
         let mut p = snap.clone();
         p["thickness"] = json!(0.01);
         run(&mut s, "plastic.snap_fit", p);
+        // A root fillet of 0 is none: the plain post, π·3²·5.
+        let mut b = Session::default();
+        run(&mut b, "solid.box", json!({"length": 40, "width": 40, "height": 4}));
+        let mut p = boss;
+        p["fillet"] = json!(0);
+        run(&mut b, "plastic.boss", p);
+        assert!(rel(volume(&mut b) - 6400.0, PI * 9.0 * 5.0) < 1e-3, "{}", volume(&mut b));
     }
 
     #[test]
