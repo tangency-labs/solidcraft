@@ -5,7 +5,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -241,7 +241,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("interference")
         .noundo()
         .params(
-        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
+        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
     ),
 ];
 
@@ -267,21 +267,38 @@ pub fn place(s: &mut Session) -> joints::Solution {
 /// the values they had, it would put the part back by the whole move.
 pub(crate) fn hold_after_body_move(s: &mut Session, components: &BTreeSet<u64>) {
     let st = s.model.state();
-    let moved = |occ: u64| s.doc.occurrences.iter().any(|o| o.id == occ && components.contains(&o.component));
+    // Looked up once: a search of the design for each joint end, and for where each side's part
+    // is, made a body move in a large design take seconds.
+    let moved_occurrences: std::collections::HashSet<u64> =
+        s.doc.occurrences.iter().filter(|o| components.contains(&o.component)).map(|o| o.id).collect();
+    let moved = |occ: u64| moved_occurrences.contains(&occ);
+    let worlds = std::cell::LazyCell::new(|| {
+        // The first occurrence of an id is the one `occurrence_world` finds.
+        let mut at = std::collections::HashMap::new();
+        for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
+            at.entry(o.id).or_insert(world);
+        }
+        at
+    });
+    let placed = |occ: u64| worlds.get(&occ).copied().unwrap_or(solidcraft_doc::IDENTITY);
     let updates: Vec<(u64, Vec<f64>)> = s
         .doc
         .assembly
         .joints
         .iter()
         .filter(|j| !j.suppressed && (moved(j.a.part()) || moved(j.b.part())))
-        .filter_map(|j| joints::values_holding_poses(&s.doc, &st, j).filter(|q| *q != j.values).map(|q| (j.id, q)))
+        .filter_map(|j| joints::values_holding_poses_at(&s.doc, &st, j, &placed).filter(|q| *q != j.values).map(|q| (j.id, q)))
         .collect();
     if updates.is_empty() {
         return;
     }
     let doc = s.doc_mut();
+    let mut at = std::collections::HashMap::new();
+    for (i, j) in doc.assembly.joints.iter().enumerate() {
+        at.entry(j.id).or_insert(i);
+    }
     for (id, q) in updates {
-        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+        if let Some(j) = at.get(&id).and_then(|&i| doc.assembly.joints.get_mut(i)) {
             j.values = q;
         }
     }
@@ -686,6 +703,11 @@ fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, F
         }
     }
     let ends: BTreeSet<u64> = s.doc.assembly.joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
+    // As `occurrence_name` finds them, from one look at the design.
+    let mut names = HashMap::new();
+    for o in &s.doc.occurrences {
+        names.entry(o.id).or_insert(o.name.as_str());
+    }
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for &start in next.keys() {
@@ -712,7 +734,7 @@ fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, F
         out.push((
             js.iter().map(|(id, _)| *id).collect(),
             FloatingChain {
-                occurrences: occs.iter().map(|o| occurrence_name(s, *o)).collect(),
+                occurrences: occs.iter().map(|o| names.get(o).map_or_else(|| o.to_string(), |n| (*n).to_string())).collect(),
                 joints: js.iter().map(|(_, n)| (*n).to_string()).collect(),
             },
         ));
@@ -981,22 +1003,23 @@ fn axis_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<soli
 /// The occurrence a string side sits on when none is given, in the order every resolver shares:
 /// the named construction feature's component, then its datum key's own placement, the root for
 /// a bare origin name, else where the pick is.
-fn side_occurrence(s: &Session, name: &str, world_pick: Option<Vec3>) -> u64 {
+fn side_occurrence(s: &Session, name: &str, world_pick: Option<Vec3>, cmd: &str) -> Result<u64> {
     let trimmed = name.trim();
     let st = s.model.state();
-    // A name several components share is refused where the side's plane or axis is read.
-    if let Ok(Some(c)) = construct_named(s, &st, trimmed, s.active_component, "") {
+    // A name several components share is refused here: an occurrence settled on for it would
+    // pick the root's own plane or axis.
+    if let Some(c) = construct_named(s, &st, trimmed, s.active_component, cmd)? {
         let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
-        return if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) };
+        return Ok(if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) });
     }
     if let Some(datum) = solidcraft_doc::construct::DatumRef::parse_key(trimmed) {
-        return datum.path.last().copied().unwrap_or(0);
+        return Ok(datum.path.last().copied().unwrap_or(0));
     }
     let upper = trimmed.to_ascii_uppercase();
     if matches!(upper.as_str(), "XY" | "XZ" | "YZ" | "X" | "Y" | "Z") {
-        return 0;
+        return Ok(0);
     }
-    world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))
+    Ok(world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0)))
 }
 
 /// Resolve an origin from a name, in the order every resolver shares: a construction plane or
@@ -1049,8 +1072,8 @@ fn plane_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => p_val
             .as_str()
-            .map(|name| side_occurrence(s, name, world_pick))
-            .unwrap_or_else(|| world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))),
+            .map(|name| side_occurrence(s, name, world_pick, cmd))
+            .unwrap_or_else(|| Ok(world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))))?,
     };
     let key = p_val.as_str().and_then(|name| solidcraft_doc::construct::DatumRef::parse_key(name.trim())).map(|datum| datum.path);
     let (placement, t) = datum_placement(s, v, occurrence, key, cmd)?;
@@ -1137,8 +1160,8 @@ fn axis_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => a_val
             .as_str()
-            .map(|name| side_occurrence(s, name, world_pick))
-            .unwrap_or_else(|| world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))),
+            .map(|name| side_occurrence(s, name, world_pick, cmd))
+            .unwrap_or_else(|| Ok(world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))))?,
     };
     let key = a_val.as_str().and_then(|name| solidcraft_doc::construct::DatumRef::parse_key(name.trim())).map(|datum| datum.path);
     let (placement, t) = datum_placement(s, v, occurrence, key, cmd)?;
@@ -2586,6 +2609,7 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
+        out.warnings.extend(links_at_limits(s));
         let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
         if let Some(first) = held.first()
             && !out.moved
@@ -2601,6 +2625,30 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
         out.unconnected = unconnected;
     }
     reply(cmd, out)
+}
+
+/// A warning for each motion link whose joint is held at a limit while the link asks for more:
+/// the driver goes on and the follower stays, which the reply said nothing of (#29578).
+fn links_at_limits(s: &Session) -> Vec<String> {
+    let active = s.doc.active_assembly();
+    let asm = &active.assembly;
+    let vals = joints::joint_values(asm);
+    let joint = |id: u64| asm.joints.iter().find(|j| j.id == id);
+    asm.links
+        .iter()
+        .filter_map(|l| {
+            let (a, b) = (joint(l.a)?, joint(l.b)?);
+            let asked = l.follow(*vals.get(&l.a)?.get(l.ia)?);
+            let past = super::limit_warnings::beyond(b, l.ib, asked)?;
+            Some(format!(
+                "joint `{}`: its motion link from `{}` asks for {}; the value is held at the limit while `{}` goes on (joint.limits changes it)",
+                b.name,
+                a.name,
+                past.phrase(),
+                a.name
+            ))
+        })
+        .collect()
 }
 
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
@@ -2998,7 +3046,26 @@ pub fn reach_preview(
     if !sol.world.is_empty() {
         doc.apply_joint_solution(&sol);
     }
+    follow_mirrors_in_pose(doc, st);
     reached
+}
+
+/// A part kept at the mirror image of another (`component.mirror`) goes where its source and
+/// plane put it in `doc`, a drag's own copy of the design, as the refresh after the command
+/// places it on release. A chain of mirrors settles in as many passes as it is long. Nothing is
+/// evaluated: the frame shows placements only.
+fn follow_mirrors_in_pose(doc: &mut Document, st: &ModelState) {
+    for _ in 0..=doc.assembly.mirrors.len().min(solidcraft_doc::occurrence_mirror::MAX_MIRRORS) {
+        let (moves, _, _) = solidcraft_doc::occurrence_mirror::follow(doc, Some(st));
+        if moves.is_empty() {
+            return;
+        }
+        for (id, t) in moves {
+            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                o.transform = t;
+            }
+        }
+    }
 }
 
 /// One frame of a joint-handle drag, shown before it is applied: drive joint `id`'s coordinate
@@ -3060,10 +3127,12 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
             }
             let (lo_doc, _, lo_val) = try_at(lo);
             *doc = lo_doc;
+            follow_mirrors_in_pose(doc, st);
             return (lo_val, Some(name));
         }
     }
     *doc = best_doc;
+    follow_mirrors_in_pose(doc, st);
     (best_val, None)
 }
 
@@ -4187,6 +4256,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     let sol = joints::solve(&s.doc, &st);
     let vals = active_joint_values(&s.doc);
+    // Each row's frames from lookups made once: a search of the design for each took seconds.
+    let origins = joints::OriginResolver::new(&s.doc, &st);
     let js: Vec<ListedJoint> = s
         .doc
         .assembly
@@ -4203,8 +4274,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .map(|j| {
             let world = |o: &JointOrigin, is_a: bool| {
-                s.doc
-                    .origin_world(&st, o)
+                origins
+                    .world(o)
                     .ok()
                     .map(|m| if is_a { j.offset_frame_a(m) } else { m })
                     .map(|m| JointFrame { origin: [m[3][0], m[3][1], m[3][2]], z: [m[2][0], m[2][1], m[2][2]] })

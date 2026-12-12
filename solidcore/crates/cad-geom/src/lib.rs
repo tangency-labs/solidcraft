@@ -34,6 +34,7 @@ pub mod numbered;
 pub mod path;
 pub mod planar;
 pub mod plane_geom;
+pub mod plate_samples;
 pub mod profile;
 pub mod ray_frame;
 pub mod retained_triangle;
@@ -47,6 +48,7 @@ pub mod symmetry;
 pub mod values;
 pub mod vec_geom;
 pub mod vector;
+pub mod view_orientation;
 
 #[cfg(test)]
 mod unit_vec3_tests;

@@ -197,11 +197,16 @@ fn mapped_name(n: &mut String, names: &BTreeMap<String, String>) {
 
 /// Simultaneous generated-parameter substitution: map values may themselves be old keys.
 pub fn clone_expression(source: &str, parameters: &BTreeMap<String, String>) -> String {
+    // Only the names the expression uses: each substitution below is checked against every new
+    // name, so a paste of thousands of inputs would otherwise compare millions of names for each
+    // expression, most of which name nothing.
+    let used = crate::expr::references(source);
+    let parameters: Vec<(&String, &String)> = parameters.iter().filter(|(old, _)| used.contains(old)).collect();
     let mut result = source.to_string();
     let mut temporary = Vec::new();
     for (index, (old, new)) in parameters.iter().enumerate() {
         let mut token = format!("__clone_reference_{index}");
-        while source.contains(&token) || parameters.values().any(|n| n == &token) {
+        while source.contains(&token) || parameters.iter().any(|(_, n)| **n == token) {
             token.push('_');
         }
         result = crate::expr::rename_reference(&result, old, &token);
@@ -544,12 +549,7 @@ impl crate::Feature {
         for n in self.face_names.iter_mut().chain(&mut self.edge_names) {
             *n = remap_topology(n, ids, bodies);
         }
-        for (_, e, _) in self.kind.inputs_mut() {
-            *e = clone_expression(e, parameters).into();
-        }
-        for e in self.kind.placement_exprs_mut() {
-            *e = clone_expression(e, parameters).into();
-        }
+        self.kind.clone_expressions(parameters);
         self.kind.remap_bodies(bodies);
         match &mut self.kind {
             K::Form { definition, .. } => {
@@ -570,15 +570,6 @@ impl crate::Feature {
                 }
                 for n in sketch.driven_dimension_params_mut().into_iter().flatten() {
                     mapped_name(n, parameters);
-                }
-                for e in sketch.text_exprs_mut() {
-                    *e = clone_expression(e, parameters);
-                }
-                // An equation curve's variable is its own: a parameter of that name is not renamed in it.
-                for (variable, e) in sketch.equation_exprs_mut() {
-                    let others: BTreeMap<String, String> =
-                        parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
-                    *e = clone_expression(e, &others);
                 }
                 // A 3D constraint held to a construction plane holds the copy's (#28953); one held
                 // to a face, the copy's face, by its body and its face's name together.
@@ -681,7 +672,7 @@ impl crate::Feature {
                     }
                 }
             }
-            K::CapturePosition { moves, joints } => {
+            K::CapturePosition { moves, .. } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
                     // A move's inputs are named in the order of the moves: the names of a move
                     // left out (a placement outside the copy) go with it.
@@ -711,13 +702,66 @@ impl crate::Feature {
                         }
                     }
                 }
-                for e in joints.iter_mut().flat_map(|j| j.exprs.iter_mut()).flatten() {
-                    *e = clone_expression(e, parameters);
-                }
             }
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl crate::FeatureKind {
+    /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
+    /// inputs, placements, a sketch's texts and equations, and a Capture Position's joint values.
+    pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
+        if parameters.is_empty() {
+            return;
+        }
+        for (_, e, _) in self.inputs_mut() {
+            *e = clone_expression(e, parameters).into();
+        }
+        for e in self.placement_exprs_mut() {
+            *e = clone_expression(e, parameters).into();
+        }
+        if let Self::Sketch { sketch, .. } = self {
+            for e in sketch.text_exprs_mut() {
+                *e = clone_expression(e, parameters);
+            }
+            // An equation curve's variable is its own: a parameter of that name is not renamed in it.
+            for (variable, e) in sketch.equation_exprs_mut() {
+                let others: BTreeMap<String, String> =
+                    parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
+                *e = clone_expression(e, &others);
+            }
+        }
+        if let Self::CapturePosition { joints, .. } = self {
+            for e in joints.iter_mut().flat_map(|j| j.exprs.iter_mut()).flatten() {
+                *e = clone_expression(e, parameters);
+            }
+        }
+    }
+
+    /// Point a pasted feature's picks at what the same paste copied: sketch points, curves and
+    /// planes by the copied sketch's id, faces and edges by their names on the copied bodies, as
+    /// a copy into a new component does. A pick of something the paste left behind stays on it.
+    /// A plane with an exact face attachment and a placed edge are left out: paste maps those
+    /// itself (`AnchorPaste`, a Coil's axis), and a second mapping would carry a copy's name on
+    /// to the copy of a body that had that name (`X` -> `X (2)` -> `X (2)(2)`).
+    pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+        use crate::feature_geometry::Geo;
+        use crate::walk::Walk;
+        let mut result = Ok(());
+        self.walk_geometry_mut(&mut |g| {
+            if result.is_ok() {
+                result = match g {
+                    Geo::Construct(crate::construct::GeoRef::PlacedEdge { .. }) => Ok(()),
+                    Geo::Plane(p) if crate::face_anchor::plane_face_anchor(p).is_some() => Ok(()),
+                    Geo::Construct(r) => remap_geo(r, ids, bodies, 0, PlacementRemap::InPlace),
+                    Geo::Plane(p) => remap_plane(p, ids, bodies, 0, PlacementRemap::InPlace),
+                    _ => Ok(()),
+                };
+            }
+        });
+        result
     }
 }
 

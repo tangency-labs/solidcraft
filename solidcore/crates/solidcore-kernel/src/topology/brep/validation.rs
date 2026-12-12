@@ -26,13 +26,13 @@ mod soundness;
 pub(crate) mod spatial;
 mod wide_vertices;
 
+pub(crate) use assert_valid::{assert_test_face34, edge_ends, edges_read_in_radial_order};
 pub use assert_valid::{
     assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_local,
     check_brep_scoped, check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
     validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
     ValidityScope,
 };
-pub(crate) use assert_valid::{edge_ends, edges_read_in_radial_order};
 pub use pointers::validate_geometry;
 pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
 pub use pointers::{
@@ -45,13 +45,16 @@ pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};
 pub use wide_vertices::update_tolerances_after_boolean;
 
 use crate::error::{EntityRef, Result, SolidError};
+use crate::geom::assert_array::labels::{EDGEUSE_TYPE, EDGE_TYPE};
 use crate::geom::assert_array::{AssertArray, AssertReport, ObjectKey, ReportSpec};
 use crate::math::UNDEF_DOUBLE;
-use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
+use crate::topology::{Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "topology::brep::validation";
 const BREP_TYPE: i64 = 16011;
 const FACE_TYPE: i64 = 16002;
+const EDGE_CURVE_SPACE: u64 = 20001;
+const UV_TRIM_SPACE: u64 = 20003;
 
 /// The face named as a topology owner by a B-rep validation report.
 /// Geometry report keys may identify derived surfaces and carry no face ID.
@@ -63,6 +66,23 @@ pub fn reported_face(report: &AssertReport) -> Option<FaceId> {
     }
     let index = u32::try_from(key & u64::from(u32::MAX)).ok()?;
     Some(FaceId::from_index(index))
+}
+
+/// (not upstream) The edge a check report's key names: the edge itself, one of its uses, the UV
+/// trim an edge use stores, or the edge's 3D curve. `None` for any other key, and for one whose
+/// edge or edge use `b` does not have. `b` is the B-rep the check ran on.
+#[must_use]
+pub fn edge_of_report_key(b: &Brep, key: ObjectKey) -> Option<EdgeId> {
+    let index = u32::try_from(key.0 & u64::from(u32::MAX)).ok()?;
+    let space = key.0 >> 32;
+    if space == EDGE_TYPE as u64 || space == EDGE_CURVE_SPACE {
+        let edge = EdgeId::from_index(index);
+        return b.edge(edge).ok().map(|_| edge);
+    }
+    if space == EDGEUSE_TYPE as u64 || space == UV_TRIM_SPACE {
+        return b.edgeuse(EdgeuseId::from_index(index)).ok()?.edge;
+    }
+    None
 }
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -95,8 +115,8 @@ fn topology_type(entity: EntityRef) -> (i64, &'static str, u32) {
         EntityRef::Faceuse(x) => (16022, "SmFaceuse", x.index()),
         EntityRef::Loop(x) => (16003, "SmLoop", x.index()),
         EntityRef::Loopuse(x) => (16004, "SmLoopuse", x.index()),
-        EntityRef::Edge(x) => (16016, "SmEdge", x.index()),
-        EntityRef::Edgeuse(x) => (16005, "SmEdgeuse", x.index()),
+        EntityRef::Edge(x) => (EDGE_TYPE, "SmEdge", x.index()),
+        EntityRef::Edgeuse(x) => (EDGEUSE_TYPE, "SmEdgeuse", x.index()),
         EntityRef::Vertex(x) => (16021, "SmVertex", x.index()),
         EntityRef::Vertexuse(x) => (16006, "SmVertexuse", x.index()),
     }
@@ -117,7 +137,7 @@ fn object_info(b: &Brep, object: Object) -> Result<(ObjectKey, i64, &'static str
             let (_, owner) = crate::topology::edgeuse::p1::uv_trim_curve(b, eu)?;
             let owner = required(owner)?;
             let c = required(b.edgeuse(owner)?.uv_trim_curve.as_ref())?;
-            (20003, 14033, c.class_string(), owner.index())
+            (UV_TRIM_SPACE, 14033, c.class_string(), owner.index())
         }
     };
     Ok((ObjectKey((space << 32) | u64::from(index)), ty, name))

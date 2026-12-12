@@ -1,19 +1,19 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::view::SetBy;
+use solidcraft_engine::doc::drawing::view::{SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges};
+use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges, ViewDirection};
 use solidcraft_engine::drawing_view::Filter;
 
 use super::view_bodies::{Bodies, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
-    drawing_view::Scale,
+    drawing_view::{NamedView, Scale},
     title_block::{self, TitleBlock},
 };
 use solidcraft_engine::render::VisualStyle;
@@ -176,19 +176,13 @@ fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
         } else {
             caption(ui, "ui.drawing_panel.face_pick");
             ui.horizontal_wrapped(|ui| {
-                for (index, label) in [
-                    tr!("ui.front"),
-                    tr!("ui.top"),
-                    tr!("ui.right"),
-                    tr!("ui.drawing_panel.left"),
-                    tr!("ui.bottom"),
-                    tr!("ui.back"),
-                    tr!("ui.drawing_panel.iso"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    ui_kit::button(ui, label, if index == 0 { Button::SmallSelected } else { Button::Small });
+                for (index, &(_, _, label)) in super::placement::PRINCIPAL_ORIENTATIONS.iter().enumerate() {
+                    ui_kit::button(ui, tr(label), if index == 0 { Button::SmallSelected } else { Button::Small });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for &(_, _, label) in &super::placement::ISOMETRIC_ORIENTATIONS {
+                    ui_kit::button(ui, tr(label), Button::Small);
                 }
             });
             choice(ui, tr!("ui.drawing_panel.saved_view"), 0, &[tr!("ui.drawing_panel.none")]);
@@ -232,16 +226,20 @@ fn visual_style(ui: &mut egui::Ui, label: &str, style: VisualStyle) {
 
 pub(super) struct ViewEdit {
     view: u64,
+    /// Chosen named orientation for a base view (`None` for non-base views or an unreplaced custom direction).
+    orientation: Option<NamedView>,
+    /// In-plane rotation angle in degrees for a base view's orientation.
+    angle: String,
     scale: String,
     style: VisualStyle,
     /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
     tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
-    /// The view's scale, visual style, tangent edges and assembly state the fields above were read
-    /// from. When an Apply, an undo or another command changes them, the fields are read again, so
-    /// OK never writes back a value the view no longer has.
-    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>),
+    /// The view's scale, visual style, tangent edges, assembly state and base orientation the
+    /// fields above were read from. When an Apply, an undo or another command changes them, the
+    /// fields are read again, so OK never writes back a value the view no longer has.
+    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>),
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -389,6 +387,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             None => drawing.views.iter().find(|view| Some(view.sheet) == sheet).map(|view| view.as_ref()),
         }?;
         let has_parent = view.kind.parent().is_some();
+        let base_direction = match &view.kind {
+            ViewKind::Base { view: direction, .. } => Some(*direction),
+            _ => None,
+        };
         // A base view that sets nothing draws the assembly: there's no parent to follow.
         let exploded = if has_parent { view.settings.exploded } else { Some(view.settings.exploded.unwrap_or_default()) };
         drawing.resolve_view(view.id).ok().map(|settings| {
@@ -402,11 +404,11 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 shows: settings.shows.value,
             };
             let display = (settings.visual_style.value, settings.tangent_edges.value);
-            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded)
+            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -417,18 +419,28 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
-    let read = (scale, style, tangent, exploded);
-    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| ViewEdit {
-        view,
-        scale: scale.to_string(),
-        style,
-        tangent,
-        exploded,
-        read,
-        bodies: None,
-        inherited: false,
-        shows: ShowsChoice::All,
-        read_from: None,
+    let mut orient_apply = false;
+    let mut current_direction = base_direction;
+    let read = (scale, style, tangent, exploded, base_direction);
+    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
+        let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
+            Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
+            None => (None, "0".into()),
+        };
+        ViewEdit {
+            view,
+            orientation,
+            angle,
+            scale: scale.to_string(),
+            style,
+            tangent,
+            exploded,
+            read,
+            bodies: None,
+            inherited: false,
+            shows: ShowsChoice::All,
+            read_from: None,
+        }
     });
     if edit.read_from.as_ref() != Some(&from) {
         edit.bodies = if flat { None } else { read_bodies(app, view, &from) };
@@ -443,6 +455,13 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let labels = visual_style_labels();
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
+        let mut valid = true;
+        if base_direction.is_some() {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
+            let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
+            valid &= pick.valid;
+            orient_apply = pick.apply;
+        }
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
         let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "drawing:edit:style", &mut index, &labels);
         crate::scenario::publish_handle("drawing:edit:style", row.rect.right_center() - egui::vec2(12.0, 0.0));
@@ -467,7 +486,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
-        let mut valid = edit.scale.trim().parse::<Scale>().is_ok();
+        let scale_read = edit.scale.trim().parse::<Scale>().is_ok();
+        valid &= scale_read;
+        // Say why Apply is greyed out, as the bodies checks below do.
+        if !scale_read {
+            ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+        }
         if !flat {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
             let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);
@@ -523,6 +547,16 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if cancel {
         return true;
     }
+    if orient_apply
+        && let Some(named) = edit.orientation
+        && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
+    {
+        let next = ViewDirection::rotated(named, degrees);
+        if current_direction != Some(next) && super::placement::apply_orientation(app, view, named, degrees) {
+            current_direction = Some(next);
+            edit.read.4 = Some(next);
+        }
+    }
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
         if let Err(error) = app.run("drawing.hardware_callout.add", params) {
@@ -532,6 +566,13 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     let mut settings = serde_json::Map::new();
+    if let Some(original) = current_direction
+        && let Some(named) = edit.orientation
+        && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
+        && original.named_and_angle() != Some((named, degrees))
+    {
+        settings.insert("view".into(), json!(ViewDirection::rotated(named, degrees)));
+    }
     if let Ok(value) = edit.scale.trim().parse::<Scale>()
         && value != scale
     {
@@ -1146,6 +1187,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
+            title_block_design_field(app, ui, &drawing, sheet);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1154,6 +1196,31 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.separator();
         settings_note(ui, "ui.drawing_settings.immediate");
     });
+}
+
+/// Whether the sheet reads the design (`documents`): its title block and notes show its part
+/// number, material, mass and Design Properties. A new drawing's sheets do; ticking it on a sheet
+/// made before sets it to the drawing's own design, unticking it leaves the title block and notes
+/// to their own text (`drawing.sheet.set`). It can't be ticked on a drawing whose design can't be
+/// read (only a linked one, or none).
+fn title_block_design_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet: &Sheet) {
+    next_sheet_section(ui, "ui.drawing_panel.title_block");
+    // Only the design itself can be read: a linked design's file can't be yet, and a drawing with
+    // no source has none. Unticking stays open, so a sheet that reads one can stop.
+    let design = drawing.own_source();
+    let mut reads = sheet.documents.is_some();
+    let enabled = reads || design.is_some();
+    let check = ui.add_enabled_ui(enabled, |ui| ui_kit::checkbox(ui, tr!("ui.drawing_panel.title_reads_design"), &mut reads)).inner;
+    crate::scenario::publish_target("drawing:settings:title_reads_design", check.rect);
+    let toggled = check.changed();
+    settings_note(ui, "ui.drawing_panel.title_reads_design_help");
+    if toggled {
+        let documents = match (reads, design) {
+            (true, Some(source)) => json!({"source": ids::encode(source), "component": 0}),
+            _ => Value::Null,
+        };
+        change_sheet(app, sheet.id, "documents", documents);
+    }
 }
 
 fn next_sheet_section(ui: &mut egui::Ui, key: &'static str) {
