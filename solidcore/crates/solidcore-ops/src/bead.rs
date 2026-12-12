@@ -298,30 +298,11 @@ pub fn weld_body(
             return Ok(Err(Error::Argument));
         };
         let bead_ends = [e0, e1];
-        let bead = match bead_body(
-            k,
-            b,
-            &edges,
-            &sizes,
-            face,
-            &pairs,
-            &along,
-            bead_ends,
-        ) {
+        let bead = match bead_body(k, b, &edges, &sizes, face, &pairs, &along, bead_ends) {
             Ok(bead) => bead,
             Err(e) => {
                 let fit = throat_fit(face, &sizes, &throats, &e, |face, sizes| {
-                    bead_body(
-                        k,
-                        b,
-                        &edges,
-                        sizes,
-                        face,
-                        &pairs,
-                        &along,
-                        bead_ends,
-                    )
-                    .map(drop)
+                    bead_body(k, b, &edges, sizes, face, &pairs, &along, bead_ends).map(drop)
                 });
                 return refused_at_throat(k, b, e, fit).map(Err);
             }
@@ -504,28 +485,11 @@ pub fn weld_among(
             return Ok(Err(Error::Argument));
         };
         let bead_ends = [e0, e1];
-        let bead = match beads_among(
-            k,
-            &mut refs,
-            &placed,
-            &sizes,
-            face,
-            &along,
-            bead_ends,
-        ) {
+        let bead = match beads_among(k, &mut refs, &placed, &sizes, face, &along, bead_ends) {
             Ok(bead) => bead,
             Err(e) => {
                 let fit = throat_fit(face, &sizes, &throats, &e, |face, sizes| {
-                    beads_among(
-                        k,
-                        &mut refs,
-                        &placed,
-                        sizes,
-                        face,
-                        &along,
-                        bead_ends,
-                    )
-                    .map(drop)
+                    beads_among(k, &mut refs, &placed, sizes, face, &along, bead_ends).map(drop)
                 });
                 return match refs.first() {
                     Some(b) => refused_at_throat(k, b, e, fit).map(Err),
