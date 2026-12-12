@@ -3,6 +3,9 @@
 //! Non-construction lines and arcs form a planar graph (end points within a small tolerance are
 //! merged). Dangling edges are pruned, then faces are traced with the "first clockwise turn"
 //! rule, which yields every bounded region counter-clockwise. Circles are loops of their own.
+//! A construction/centerline line whose two ends both meet real curve ends is tried as a
+//! closing side when no profile was found at all (see `search`): a revolve half-section
+//! closes on its centreline, and without that side the loop looks open.
 //! A loop that lies inside another loop of a different connected component becomes a hole of
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
@@ -1370,6 +1373,8 @@ fn bezier_definition(sk: &Sketch, kind: &CurveKind) -> Option<BezierDefinition> 
 }
 
 /// The curves profile finding searches, in sketch order.
+/// Construction/centerline curves are left out here; one that closes an otherwise open
+/// loop is tried by `search` only when no profile was found at all.
 fn searched_curves(sk: &Sketch) -> Vec<usize> {
     // Repeated SVG outlines contribute one graph boundary. Keep the first curve's identity,
     // and retain all source curves in the sketch so editing a duplicate can separate it again.
@@ -1383,7 +1388,86 @@ fn searched_curves(sk: &Sketch) -> Vec<usize> {
         .collect()
 }
 
+/// A construction/centerline line or arc that could close an otherwise open profile: it
+/// is not part of any profile on its own (see `searched_curves`), but when both of its
+/// ends meet the ends of real curves it is the missing side of a loop — the axis a
+/// revolve half-section closes on, as in a sapata whose left side is its centreline. A
+/// line crossing the drawing, or hanging off one end, meets this test at most at one end
+/// and stays out, so a centreline never creates a profile by itself. Infinite lines have
+/// no closing segment and are never candidates.
+fn closing_line_candidates(sk: &Sketch) -> Vec<usize> {
+    let mut real_ends: Vec<Vec2> = Vec::new();
+    for c in sk.curves.iter() {
+        if c.construction || c.centerline || c.infinite {
+            continue;
+        }
+        let Some((a, b)) = c.kind.ends() else { continue };
+        let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { continue };
+        if pa.is_finite() && pb.is_finite() {
+            real_ends.push(pa);
+            real_ends.push(pb);
+        }
+    }
+    if real_ends.is_empty() {
+        return Vec::new();
+    }
+    let touches_real_end = |p: Vec2| real_ends.iter().any(|q| p.dist(*q) <= ENDPOINT_JOIN_TOL);
+    sk.curves
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| (c.construction || c.centerline) && !c.infinite)
+        .filter(|(_, c)| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
+        .filter(|(_, c)| {
+            let Some((a, b)) = c.kind.ends() else { return false };
+            let (Some(pa), Some(pb)) = (sk.point(a), sk.point(b)) else { return false };
+            pa.is_finite()
+                && pb.is_finite()
+                && pa.dist(pb) > MERGE_TOL
+                && touches_real_end(pa)
+                && touches_real_end(pb)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
+    let first = search_without_closing_lines(sk, max_edges, split, cached);
+    if !first.profiles.is_empty() {
+        return first;
+    }
+    // No closed profile at all: retry once with the lines that could close one treated as
+    // real curves. Sketches that already have a profile never reach this, so their profiles,
+    // holes and text counters are exactly the ones the plain search found.
+    let candidates = closing_line_candidates(sk);
+    if candidates.is_empty() {
+        return first;
+    }
+    let mut with_closing = sk.clone();
+    for &ci in &candidates {
+        if let Some(c) = with_closing.curves.get_mut(ci) {
+            c.construction = false;
+            c.centerline = false;
+        }
+    }
+    let retry = search_without_closing_lines(&with_closing, max_edges, split, cached);
+    let candidate_ids: std::collections::HashSet<&str> = candidates
+        .iter()
+        .filter_map(|&ci| sk.curves.get(ci).map(|c| c.id.as_str()))
+        .collect();
+    let profiles: Vec<Profile> = retry
+        .profiles
+        .into_iter()
+        .filter(|p| {
+            p.outer_curves
+                .iter()
+                .chain(p.hole_curves.iter().flatten())
+                .any(|id| candidate_ids.contains(id.as_str()))
+        })
+        .collect();
+    ProfileSearch { incomplete: first.incomplete || retry.incomplete, profiles }
+}
+
+fn search_without_closing_lines(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSearch {
     let curves = searched_curves(sk);
     let groups = if split { islands(sk, &curves) } else { vec![curves] };
     let found: Vec<Arc<Island>> = groups
@@ -6136,5 +6220,54 @@ mod tests {
             assert_eq!(cache.len_and_weight(), (MAX_ENTRIES, 8 * MAX_ENTRIES));
             assert!(cache.get(0).is_some() && cache.get(1).is_none() && cache.get(2).is_some());
         }
+    }
+
+    /// A profile closed by a centerline counts: the centerline is the missing side of the
+    /// loop, as the axis of a revolve half-section (a sapata drawn from the origin, up the
+    /// axis, over, down and back along the bottom, closes on the axis).
+    #[test]
+    fn a_profile_closed_by_a_centerline_counts() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(22.5, 0.0), None, None, Some("l1")).unwrap();
+        sk.add_line(Vec2::new(22.5, 0.0), Vec2::new(22.5, 8.0), None, None, Some("l2")).unwrap();
+        sk.add_line(Vec2::new(22.5, 8.0), Vec2::new(0.0, 8.0), None, None, Some("l3")).unwrap();
+        let axis = sk.add_line(Vec2::new(0.0, 8.0), Vec2::new(0.0, 0.0), None, None, Some("l9")).unwrap();
+        sk.curves[axis].centerline = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "the centerline closes the loop");
+        assert!(
+            profiles[0].outer_curves.contains(&"l9".to_string()),
+            "the centerline bounds the profile"
+        );
+        assert!((profiles[0].area - 180.0).abs() < 1e-6, "area {}", profiles[0].area);
+    }
+
+    /// The same loop closed by a construction line counts too.
+    #[test]
+    fn a_profile_closed_by_a_construction_line_counts() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, Some("l1")).unwrap();
+        sk.add_line(Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), None, None, Some("l2")).unwrap();
+        sk.add_line(Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0), None, None, Some("l3")).unwrap();
+        let closing = sk.add_line(Vec2::new(0.0, 10.0), Vec2::new(0.0, 0.0), None, None, Some("l4")).unwrap();
+        sk.curves[closing].construction = true;
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 1, "the construction line closes the loop");
+        assert!(
+            profiles[0].outer_curves.contains(&"l4".to_string()),
+            "the construction line bounds the profile"
+        );
+        assert!((profiles[0].area - 100.0).abs() < 1e-6, "area {}", profiles[0].area);
+    }
+
+    /// A centerline crossing an open sketch creates no profile by itself: only a
+    /// centerline whose two ends both touch real curve ends can close a loop.
+    #[test]
+    fn a_centerline_crossing_an_open_sketch_creates_no_profile() {
+        let mut sk = Sketch::new();
+        sk.add_line(Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), None, None, Some("l1")).unwrap();
+        let axis = sk.add_line(Vec2::new(5.0, -10.0), Vec2::new(5.0, 10.0), None, None, Some("l9")).unwrap();
+        sk.curves[axis].centerline = true;
+        assert!(find_profiles(&sk).is_empty(), "a crossing centerline closes nothing");
     }
 }
