@@ -262,6 +262,17 @@ mod tests {
         h.frames(4);
         let gap = two_rows - strip;
 
+        // A layout saved at the old one-row minimum lies in the gap nearer two rows, so it loads as 2D.
+        {
+            use solidcraft_engine::panels::{InstanceId, normalize_column_widths};
+            let service = h.app.panel_runtime().unwrap().layout();
+            let mut saved = service.layout().clone();
+            let history = saved.containing(&InstanceId::new("history").unwrap()).unwrap().id.clone();
+            saved.sections.iter_mut().filter(|s| s.id == history).for_each(|s| s.size.height = two_rows - canvas::ROW_HEIGHT);
+            normalize_column_widths(&mut saved, service.registry()).unwrap();
+            assert_eq!(saved.section(&history).unwrap().size.height, two_rows, "an old one-row 2D layout comes back as two rows");
+        }
+
         // From 2D, a drag into the middle of the gap stops at two rows and stays 2D.
         let tall = panel_rect(&h, "history").unwrap().height();
         drag_top_edge(&mut h, tall - (strip + gap / 2.0));
