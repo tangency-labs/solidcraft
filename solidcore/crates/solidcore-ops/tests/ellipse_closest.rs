@@ -36,6 +36,7 @@ fn never() -> bool {
 /// at the record's parameter. Over [π/2, π], which leaves that foot out, nearest at the end
 /// t = π/2 from (10, 2, 3): the squared distance (5·cos t − 9)² + 9·sin² t grows over the range.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms and inputs, not ops computing geometry
 fn an_ellipse_record_is_nearest_where_eberly_says_and_keeps_to_its_range() {
     let e = ellipse([1.0, 2.0, 3.0], 5.0, 3.0);
     let r = closest_point(&e, [2.0, 2.0, 3.0], 1e-9).unwrap().unwrap();
@@ -66,6 +67,7 @@ fn an_ellipse_record_is_nearest_where_eberly_says_and_keeps_to_its_range() {
 /// inside at t = −0.35° comes nearest at its deeper end, 0.001 away (both dips fall in one
 /// sample step, which a sampled search narrowed the wrong way). Certified.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms and inputs, not ops computing geometry
 fn a_segment_against_a_long_thin_ellipse_is_certified() {
     let e = ellipse([0.0; 3], 1000.0, 1.0);
     let inside = |deg: f64, depth: f64| {
@@ -89,6 +91,7 @@ fn a_segment_against_a_long_thin_ellipse_is_certified() {
 /// 0.05 rad either side of (20, 0, 0); 2 from the plane z = 2; and 10 from itself moved 30
 /// along x.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed forms and inputs, not ops computing geometry
 fn arcs_planes_and_ellipses() {
     let e = ellipse([5.0, 0.0, 0.0], 10.0, 4.0);
     let circle = EllipseTarget::Arc {
