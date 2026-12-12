@@ -4389,6 +4389,9 @@ fn move_placements(s: &mut Session, p: &Value, plan: crate::frames::PlacementMov
         q["occurrence"] = json!(occurrence);
         q["path"] = json!(path);
         q["space"] = json!("world");
+        // The bodies were named on purpose; a rigid group lifts the move to the grounded assembly
+        // holding them (#31152), which stays grounded.
+        q["move_grounded"] = json!(true);
         spec.run_nested(s, &q)?;
         moved.push(occurrence);
     }
