@@ -1169,10 +1169,10 @@ fn recognise_revolved_recognises_multi_turn_cylinders_only_when_continuous_and_e
 
 /// A revolution placed far from the world origin keeps its profile's radius when its meridian is
 /// turned into the canonical half-plane (#27204): a line 10 from the axis k = (0.768, -0.576,
-/// 0.28) through C = (1e5, -2e5, 5e4), 12.5 either side of C along it. The canonical origin is
-/// the foot of the world origin on the axis, 206 000 mm along the axis from the line (C·k =
-/// 76 800 + 115 200 + 14 000), and the turned line's ends are still 10 from the axis, to the
-/// rounding of coordinates near 2.2e5, not 1e-12 of lean times 206 000 mm.
+/// 0.28) through C = (1e5, -2e5, 5e4), 12.5 either side of C along it. The frame's origin stays
+/// beside the profile, not at the foot of the world origin on the axis 206 000 mm away (C·k =
+/// 76 800 + 115 200 + 14 000), so the turned line's ends are still 10 from the axis to the
+/// rounding of coordinates near 2.2e5. A guard: it passes on main as well.
 #[test]
 fn a_revolution_far_from_the_origin_keeps_its_radius_in_the_canonical_half_plane() {
     let c = Vec3::new(1.0e5, -2.0e5, 5.0e4);

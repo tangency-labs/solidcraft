@@ -804,7 +804,7 @@ fn profile_nurbs(profile: &Curve, range: Option<[f64; 2]>) -> Option<(Vec<f64>, 
 /// A revolution's frame: a point of the axis and the unit axis, x the radial direction of the
 /// profile's first control point off the axis (angle zero), y = axis × x.
 ///
-/// Not upstream (#27204): the frame's point is the axis point nearest the profile's first
+/// Not upstream: the frame's point is the axis point nearest the profile's first
 /// control point, not the record's origin, and x is made square to the axis a second time.
 /// A record's origin is the foot of the world origin on the axis, which for a part placed far
 /// out lies far along the axis from the profile (206 000 mm for a ball moved to
