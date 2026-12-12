@@ -624,17 +624,21 @@ pub(crate) fn hide_body_in_view(app: &mut SolveApp, view: u64, body: solidcraft_
         .map_err(|error| error.to_string())
 }
 
-/// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
-/// with `at` where the menu was opened).
-/// Edit View on view `view`, its Name field ready to type in (#24734).
+/// Edit View on view `view`, its Name field ready to type in (#24734). A detail view's card has no
+/// Name field, so a detail is renamed in Edit View too, as its View settings… opens it.
 pub(crate) fn rename_view(app: &mut SolveApp, view: u64) {
     if app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.view(view)).is_none() {
         return;
     }
     edit_object(app, "view", view);
+    if app.drawing_workspace.options == Some(Tool::Detail(Some(view))) {
+        app.drawing_workspace.options = Some(Tool::Edit(Some(view)));
+    }
     app.drawing_workspace.rename_view = Some(view);
 }
 
+/// Edit object `object` of the open drawing, as a double-click on it at `at` does (the menu's Edit,
+/// with `at` where the menu was opened).
 pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
     let Some(kind) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| page_for(drawing, object)) else { return };
     // A dimension's or a note's text is edited where it is drawn; the menu has no pointer on it,
@@ -2100,7 +2104,7 @@ mod tests {
         h.frames(3);
         let menu = crate::context_menu::describe(&h.app);
         let rows: Vec<&str> = menu["items"].as_array().unwrap().iter().filter_map(|item| item["label"].as_str()).collect();
-        assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+        assert_eq!(&rows[..4], ["Edit View", "Rename", "Projected View", "Delete"], "{rows:?}");
         crate::context_menu::close(&mut h.app);
         h.frames(2);
 
@@ -2242,6 +2246,15 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))), "View settings… opens Edit View");
         assert!(inspector_visible(&h.app));
+
+        // Rename opens Edit View, which has the Name field, not the detail's card (#24734).
+        close_panel(&mut h.app);
+        rename_view(&mut h.app, view);
+        assert_eq!(h.app.drawing_workspace.options, Some(Tool::Edit(Some(view))), "Rename on a detail opens Edit View");
+        assert_eq!(h.app.drawing_workspace.rename_view, Some(view), "its Name field is to take the focus");
+        h.frames(2);
+        assert!(inspector_visible(&h.app));
+        assert_eq!(h.app.drawing_workspace.rename_view, None, "and Edit View's Name field took it");
     }
 
     /// A view's panel has a Tangent edges tick (#26524). It shows the view's value, which a projected

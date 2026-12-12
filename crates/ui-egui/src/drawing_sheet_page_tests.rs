@@ -586,7 +586,7 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.step(&json!({"click": screen(140.0, 180.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = labels(&h);
-    assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..4], ["Edit View", "Rename", "Projected View", "Delete"], "{rows:?}");
     crate::context_menu::pick(&mut h.app, "Edit View").unwrap();
     h.frames(3);
     assert!(crate::drawing_workspace::inspector_visible(&h.app), "Edit opens the view's options, as a double-click does");
@@ -4737,14 +4737,14 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.step(&json!({"click": on_screen(140.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..3], ["Edit View", "Projected View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..4], ["Edit View", "Rename", "Projected View", "Delete"], "{rows:?}");
     h.call("ui.menu", json!({"close": true}));
 
     // On the door's left edge.
     h.step(&json!({"click": on_screen(290.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..4], ["Edit View", "Projected View", "Hide in This View", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..5], ["Edit View", "Rename", "Projected View", "Hide in This View", "Delete"], "{rows:?}");
     let undo = h.app.session.undo.len();
     crate::context_menu::pick(&mut h.app, "Hide in This View").unwrap();
     settle(&mut h);
