@@ -303,13 +303,12 @@ pub fn library(name: &str) -> Option<Look> {
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
 
-/// The look a built-in physical material gives a body that has no appearance of its own. The
-/// name is found as the material's density is (case-insensitive, spaces trimmed), so a body
-/// stored as `steel` looks like the Steel it weighs as.
+/// The look a built-in physical material gives a body that has no appearance of its own: its row's
+/// look in [`crate::MATERIALS`]. The name is found as the material's density is (case-insensitive,
+/// spaces trimmed), so a body stored as `steel` looks like the Steel it weighs as.
 pub fn material_look(material: &str) -> Option<Look> {
-    let (name, _) = crate::MATERIALS.iter().find(|(n, _)| n.eq_ignore_ascii_case(material.trim()))?;
-    let color = crate::material_color(name)?;
-    let opacity = if *name == "Glass" { 0.25 } else { 1.0 };
+    let (name, _, look) = crate::MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(material.trim()))?;
+    let (color, opacity) = (*look)?;
     Some(Look { name: name.to_string(), color, opacity, pbr: None })
 }
 
@@ -1105,7 +1104,7 @@ mod tests {
         assert_eq!(library("abs - red").map(|l| l.color), Some([196, 40, 40]));
         assert!(library("Glass - Clear").is_some_and(|l| l.opacity < 0.5));
         assert!(library("nope").is_none());
-        assert_eq!(material_look("Brass").map(|l| l.color), crate::material_color("Brass"));
+        assert_eq!(material_look("Brass").map(|l| l.color), Some([208, 172, 88]));
         assert!(material_look("Glass").is_some_and(|l| l.opacity < 1.0));
         assert_eq!(Look::custom([1, 2, 3], 7.0).opacity, 1.0);
         assert_eq!(Look::custom([255, 0, 16], 1.0).hex(), "#ff0010");
@@ -1287,7 +1286,7 @@ mod tests {
         ];
         let painted_solid = solid.with_paint(Some(solidcraft_kernel::Paint { opacity: 1.0, faces: imported_faces, name: None, layer: None }));
         let mut body = crate::ModelBody::new("TestBody".into(), painted_solid, 1);
-        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+        body.names = crate::naming::NameCell::saved(Arc::new(Names::new(face_names, info)), Some(1));
 
         let mut doc = Document::default();
         let make = |name: Option<&str>, point: Vec3, rgb: [u8; 3]| FaceLook {
@@ -1422,7 +1421,7 @@ mod tests {
             info.push(fi);
         }
         let mut body = crate::ModelBody::new("BenchBody".into(), solid, 1);
-        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+        body.names = crate::naming::NameCell::saved(Arc::new(Names::new(face_names, info)), Some(1));
 
         let mut doc = Document::default();
         for k in 0..500usize {
