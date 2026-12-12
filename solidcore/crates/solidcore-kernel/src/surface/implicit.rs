@@ -1355,6 +1355,11 @@ pub(crate) const OP_EXACT: &str = "surface::implicit::check_exact_net";
 /// A quadric `x.A.x + 2 b.x + c = 0` as `(A, b, c)`.
 pub type QuadricEquation = ([[f64; 3]; 3], [f64; 3], f64);
 
+/// The size of the terms a quadric's linear part `b` and constant `c` were computed from,
+/// `[b, c]` (the largest over `b`'s components): where they cancel, each is rounded at that
+/// size, not at its own.
+pub type QuadricSizes = [f64; 2];
+
 /// The surface an exact class lies on (#2485), derived from its supports: an analytic
 /// surface by its implicit equation (the line, circle and point classes), or the canal
 /// surface of a rational spine (the conic, conic-pair and nodal-quartic classes): the
@@ -1371,6 +1376,11 @@ pub enum ClassSurface {
         map: LeaderMap,
         /// The faces' offsets by the ball's radius, which the spine lies on.
         offsets: [QuadricEquation; 2],
+        /// The size of the terms each offset's linear part `b` and constant `c` were computed
+        /// from, `[b, c]` ([`QuadricSizes`]): a cylinder's `b = -A p` and `c = p.A.p - R^2`
+        /// cancel to far below their rounding where its axis point `p` lies far along the axis
+        /// from the round (#23148).
+        sizes: Box<[QuadricSizes; 2]>,
         /// The ball's radius.
         radius: f64,
     },
@@ -1426,9 +1436,10 @@ pub fn check_exact_net(k: &Kernel, net: &Surface, check: &ExactNetCheck) -> Resu
             spine,
             map,
             offsets,
+            sizes,
             radius,
         } => {
-            if !spine_on_offsets(spine, offsets, [0.0; 2])? {
+            if !spine_on_offsets(spine, offsets, **sizes)? {
                 return Err(SolidError::invalid_input(
                     OP_EXACT,
                     "the spine is off the faces' offsets",
@@ -1487,8 +1498,8 @@ fn curve_segments(curve: &BSplineCurve) -> Result<(Vec<CurveSegment>, Vec3)> {
 /// quadric about the spine's first point `O`, homogeneous `(Y, V)`) is within the
 /// rounding of computing it, `gamma_K` times the size of its terms in the spine's
 /// absolute points (the move to `O` is exact algebra; its rounding is theirs), as
-/// [`lies_on`]. Each quadric's constant counts at the larger of its own size and
-/// `constants`, the size of the terms it was computed from.
+/// [`lies_on`]. Each quadric's linear part and constant count at the larger of their own
+/// size and `sizes`, the size of the terms they were computed from.
 ///
 /// # Errors
 ///
@@ -1496,12 +1507,12 @@ fn curve_segments(curve: &BSplineCurve) -> Result<(Vec<CurveSegment>, Vec3)> {
 fn spine_on_offsets(
     spine: &BSplineCurve,
     offsets: &[QuadricEquation; 2],
-    constants: [f64; 2],
+    sizes: [QuadricSizes; 2],
 ) -> Result<bool> {
     let (segs, o) = curve_segments(spine)?;
     let oa = [o.x, o.y, o.z];
     let dot3 = |x: &[f64; 3], y: &[f64; 3]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>();
-    for (&(a, b, c), c_terms) in offsets.iter().zip(constants) {
+    for (&(a, b, c), [b_terms, c_terms]) in offsets.iter().zip(sizes) {
         // the quadric about O: A, b' = b + A O, c' = O.A.O + 2 b.O + c
         let ao = a.map(|row| dot3(&row, &oa));
         let b1 = [b[0] + ao[0], b[1] + ao[1], b[2] + ao[2]];
@@ -1524,8 +1535,10 @@ fn spine_on_offsets(
             // the terms of the quadric in the spine's own (absolute) homogeneous points: the
             // move to O is exact algebra, its rounding that of these terms
             let ya = ys + omax * vs;
-            // c is rounded at the size of the terms it was computed from, not at its own size
-            let scale = amax * ya * ya + 2.0 * bmax * ya * vs + c.abs().max(c_terms) * vs * vs;
+            // b and c are rounded at the size of the terms they were computed from, not at
+            // their own size
+            let scale =
+                amax * ya * ya + 2.0 * bmax.max(b_terms) * ya * vs + c.abs().max(c_terms) * vs * vs;
             let tol = gamma(8 * (p + 1) + 16) * scale;
             if !f.c.iter().all(|x| x.abs() <= tol) {
                 return Ok(false);
@@ -1543,15 +1556,15 @@ fn spine_on_offsets(
 pub(crate) fn spine_offsets_rounding(
     spine: &BSplineCurve,
     offsets: &[QuadricEquation; 2],
-    constants: [f64; 2],
+    sizes: [QuadricSizes; 2],
 ) -> Result<(bool, f64)> {
-    let on = spine_on_offsets(spine, offsets, constants)?;
+    let on = spine_on_offsets(spine, offsets, sizes)?;
     let mut within = true;
     let mut used = 0.0_f64;
     let (segs, o) = curve_segments(spine)?;
     let oa = [o.x, o.y, o.z];
     let dot3 = |x: &[f64; 3], y: &[f64; 3]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f64>();
-    for (&(a, b, c), c_terms) in offsets.iter().zip(constants) {
+    for (&(a, b, c), [b_terms, c_terms]) in offsets.iter().zip(sizes) {
         let ao = a.map(|row| dot3(&row, &oa));
         let b1 = [b[0] + ao[0], b[1] + ao[1], b[2] + ao[2]];
         let c1 = c + dot3(&oa, &ao) + 2.0 * dot3(&b, &oa);
@@ -1571,7 +1584,8 @@ pub(crate) fn spine_offsets_rounding(
             let ys = y.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max);
             let vs = v.max_abs();
             let ya = ys + omax * vs;
-            let scale = amax * ya * ya + 2.0 * bmax * ya * vs + c.abs().max(c_terms) * vs * vs;
+            let scale =
+                amax * ya * ya + 2.0 * bmax.max(b_terms) * ya * vs + c.abs().max(c_terms) * vs * vs;
             let tol = gamma(8 * (p + 1) + 16) * scale;
             within &= f.c.iter().all(|x| x.abs() <= tol);
             for x in &f.c {
@@ -1594,7 +1608,7 @@ pub(crate) fn spine_offsets_rounding(
 ///
 /// `SM_ERR` without NURB data; those of the Bezier decomposition.
 pub fn curve_on_quadrics(curve: &BSplineCurve, q: &[QuadricEquation; 2]) -> Result<bool> {
-    spine_on_offsets(curve, q, [0.0; 2])
+    spine_on_offsets(curve, q, [[0.0; 2]; 2])
 }
 
 /// As [`curve_on_quadrics`], with each quadric's constant `c` rounded at the size `constants`
@@ -1609,7 +1623,7 @@ pub fn curve_on_quadrics_with_constants(
     q: &[QuadricEquation; 2],
     constants: [f64; 2],
 ) -> Result<bool> {
-    spine_on_offsets(curve, q, constants)
+    spine_on_offsets(curve, q, constants.map(|c| [0.0, c]))
 }
 
 /// How many halvings [`conic_turn`] makes of one Bézier segment before it gives up: a

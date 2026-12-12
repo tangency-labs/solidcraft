@@ -14,7 +14,7 @@
 //! |------------|--------------------------------------------------------------|
 //! | [`crease`] | the creases with the cliff faces: explicit graphs, certified |
 //! | [`geometry`] | the torus's frame, the cliff's profile, the creases as curves |
-//! | [`RollOver`], [`classify_roll_over`], [`classify_cusp`] | the event's corner: which vertex, which round goes first, ledge or cusp |
+//! | [`RollOver`], [`classify_roll_over`], [`classify_cusp`] | the event's corner: which vertex, which round goes first, ledge, cusp or notch |
 //! | [`concave_chain`] | the second pass's edges: B2's remainder and B1's end arc on E |
 //! | [`is_concave_chain`] | whether edges asked of one round are such a chain (the event's second pass asked as a feature of its own) |
 //! | [`concave_chain_ends`] | the second pass's V: each end of an end arc where the cliff is |
@@ -90,6 +90,14 @@ pub enum RollOverKind {
     /// E; the second pass rounds B2's remainder and B1's end on E as one tangent chain, its ball
     /// rolling off T onto B1's surface. Nothing overflows: no cliff.
     Cusp,
+    /// The notch (#23148, [`classify_roll_over`]): the seam between F1 and the face F3 beyond
+    /// it is sharp and concave, the edge beyond it (E3, between E and F3) sharp and convex: a
+    /// face's corner sits in the notch two faces make (a rib whose slope starts on a block's
+    /// edge, a wall flush with a plate's notch). B1 ends on E as it would alone; the second
+    /// pass rounds B2's remainder and B1's end on E as one chain, a plain pass of it handed the
+    /// first pass's faces, its ball rolling over B1 down to the notch's seam. No cliff: the
+    /// rim E3 runs on away from B1.
+    Notch,
 }
 
 /// The Roll-over of a vertex the session's Mixed corner of rounds takes (#22151): a convex
@@ -128,7 +136,10 @@ pub fn classify_cusp(
 /// E (E's normal along E1, within `tangency_tol_deg`), F1 a plane or a cylinder whose axis
 /// runs along E1 (B1 is then a cylinder about a line parallel to E1, and E is square to it);
 /// the seam tangent at V (the cliff F1 + F3 runs on smoothly), and E3 sharp and convex (the
-/// cliff's rim). `None` for every other vertex.
+/// cliff's rim). Or the notch ([`RollOverKind::Notch`], #23148): the seam sharp and concave
+/// at V and E3 sharp and convex, of any geometry (the second pass is a plain pass of the
+/// chain; where it does not build, the caller's refusal stands). `None` for every other
+/// vertex.
 ///
 /// # Errors
 /// Those of the ring's convexity and face lookups, and of the tangent tests.
@@ -151,6 +162,20 @@ pub fn classify_roll_over(
     let convex = eu1::edge(b, ring.convex)?.ok_or_else(nul)?;
     let concave = eu1::edge(b, ring.concave)?.ok_or_else(nul)?;
     let beyond_e = eu1::edge(b, beyond)?.ok_or_else(nul)?;
+    let seam_e = eu1::edge(b, ring.seam)?.ok_or_else(nul)?;
+    // the notch: the seam and E3 both sharp, the seam concave and E3 convex
+    if !check_tangential_edgeuse_at_vertex(k, b, ring.seam, vertex, tangency_tol_deg)?
+        && !check_tangential_edgeuse_at_vertex(k, b, beyond, vertex, tangency_tol_deg)?
+        && is_concave_edge(k, b, seam_e)?
+        && !is_concave_edge(k, b, beyond_e)?
+    {
+        return Ok(Some(RollOver {
+            vertex,
+            convex,
+            concave,
+            kind: RollOverKind::Notch,
+        }));
+    }
     // the cliff F1 + F3 runs on smoothly across the seam; its rim E3 is sharp and convex
     if !check_tangential_edgeuse_at_vertex(k, b, ring.seam, vertex, tangency_tol_deg)?
         || check_tangential_edgeuse_at_vertex(k, b, beyond, vertex, tangency_tol_deg)?
@@ -386,7 +411,11 @@ fn plane_normal(b: &Brep, f: FaceId) -> Result<Option<Vec3>> {
 /// it made): `remnants` (what is left of B2's edges) and, walked on from each end of the
 /// chain they form, every concave edge of a face in `first` that continues the chain G1 at
 /// its end (within the kernel's angular tolerance): B1's end arc on E, along which B2 rolls
-/// over B1. The walk takes each edge once, so it ends within the body's edge count.
+/// over B1. An edge of `input` (one the first pass did not make) is taken only as a piece of a
+/// chain edge's own curve past a seam's vertex (a run-on, #2864): at a notch (#23148) the seam,
+/// concave and on F1, continues B1's end arc G1 on E, and F1 is in `first` wherever the first
+/// pass gave it a new id, which depends only on the body's orientation.
+/// The walk takes each edge once, so it ends within the body's edge count.
 ///
 /// # Errors
 /// Those of the topology walks, the convexity and the tangency tests.
@@ -395,6 +424,7 @@ pub fn concave_chain(
     b: &mut Brep,
     remnants: &[EdgeId],
     first: &[FaceId],
+    input: &[EdgeId],
 ) -> Result<Vec<EdgeId>> {
     let tol_deg = k.tolerances.ang_tol_deg;
     let mut chain: Vec<EdgeId> = remnants.to_vec();
@@ -408,6 +438,20 @@ pub fn concave_chain(
                 };
                 for next in crate::topology::vertex::edges(b, end, None)? {
                     if chain.contains(&next) {
+                        continue;
+                    }
+                    // an edge of the input joins only as a piece of a chain edge's own curve
+                    // past a seam's vertex (which the session blends with it, #2864)
+                    if input.contains(&next)
+                        && !crate::blend::fillet_executive::session::runs_on_across_seams(
+                            k,
+                            b,
+                            &[at],
+                            tol_deg,
+                        )?
+                        .iter()
+                        .any(|r| r.edge == next)
+                    {
                         continue;
                     }
                     let on_first = edge::faces(b, next, None)?
