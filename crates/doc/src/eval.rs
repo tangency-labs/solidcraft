@@ -1651,6 +1651,11 @@ impl ModelState {
         self.dogbones.get(&feature)
     }
 
+    /// What living hinge `feature` cut: its slots, rows and the slots it left out.
+    pub fn living_hinge_report(&self, feature: u64) -> Option<&living_hinge::HingeReport> {
+        self.living_hinges.get(&feature)
+    }
+
     /// What Tab and Slot `feature` did: its joints (cut or why skipped) and each plate's tool faces.
     pub fn tab_slot_report(&self, feature: u64) -> Option<&tab_slot::TabSlotReport> {
         self.tab_slots.get(&feature)
@@ -1798,6 +1803,8 @@ pub struct ModelState {
     grown_pick: BTreeMap<u64, GrownFaces>,
     /// What each dogbone feature relieved and skipped (by feature id), for its result.
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
+    /// What each living hinge cut (by feature id), for its result.
+    living_hinges: BTreeMap<u64, living_hinge::HingeReport>,
     /// What each Tab and Slot did (by feature id), for its result.
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
@@ -1999,6 +2006,7 @@ impl ModelState {
             cut_splits,
             dogbones,
             tab_slots,
+            living_hinges,
             mating,
             grown,
         } = self;
@@ -2032,6 +2040,7 @@ impl ModelState {
             cut_splits: cut_splits.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
+            living_hinges: living_hinges.clone(),
             mating: mating.clone(),
             grown: grown.clone(),
         }
@@ -6733,6 +6742,8 @@ struct ModelChange {
     tapered: Option<Vec<(Vec3, kernel::Taper)>>,
     /// A join's touching pieces it kept as bodies of their own.
     kept_separate: Option<KeptSeparate>,
+    /// A living hinge's report.
+    living_hinge: Option<living_hinge::HingeReport>,
     /// What a cut that split a body says about the pieces.
     cut_split: Option<String>,
     /// A Delete Face's faces deleted beyond its pick.
@@ -7172,6 +7183,7 @@ impl ModelState {
             && others_same(&self.cut_splits, &before.cut_splits, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
+            && others_same(&self.living_hinges, &before.living_hinges, feature)
             && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
@@ -7243,6 +7255,7 @@ impl ModelState {
             cut_split: self.cut_splits.get(&feature).cloned(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
+            living_hinge: self.living_hinges.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
@@ -7389,6 +7402,10 @@ impl ModelState {
         next.grown_pick.remove(&feature);
         if let Some(g) = &change.grown {
             next.grown_pick.insert(feature, g.clone());
+        }
+        next.living_hinges.remove(&feature);
+        if let Some(r) = &change.living_hinge {
+            next.living_hinges.insert(feature, r.clone());
         }
         next.tab_slots.remove(&feature);
         if let Some(r) = &change.tab_slot {
@@ -22231,6 +22248,7 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
             },
             crate::plain(targets),
         ),
+        FeatureKind::LivingHinge { targets, .. } => (Operation::Cut, crate::plain(targets)),
         FeatureKind::Rib { .. } => (Operation::Join, Vec::new()),
         _ => (Operation::NewBody, Vec::new()),
     }
@@ -27778,6 +27796,8 @@ pub mod cell_grid;
 mod form_offset;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
+#[path = "eval_living_hinge.rs"]
+pub mod living_hinge;
 #[path = "eval_loft_shape.rs"]
 pub(crate) mod loft_shape;
 #[path = "eval_release.rs"]
@@ -30218,6 +30238,17 @@ fn eval_feature_kind(
             let before: Option<Vec<Body>> = (op == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
             apply_traced(doc, st, f, tools, op, &crate::plain(targets))?;
             if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
+                append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the depth".into());
+            }
+            Ok(())
+        }
+        FeatureKind::LivingHinge { targets, .. } => {
+            let (tools, report) = living_hinge::tools(doc, vals, f, st, warning)?;
+            // An area beside the plate's material changes nothing: say so, as a cut does.
+            let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            apply_traced(doc, st, f, tools, Operation::Cut, &crate::plain(targets))?;
+            st.living_hinges.insert(f.id, report);
+            if cut_left_bodies_unchanged(&before, st) {
                 append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the depth".into());
             }
             Ok(())
@@ -32867,7 +32898,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
         | FeatureKind::Coil { operation, .. } => *operation != Operation::NewBody,
-        FeatureKind::CellGrid { .. } | FeatureKind::Hole { position_in_component: true, .. } => true,
+        FeatureKind::CellGrid { .. } | FeatureKind::LivingHinge { .. } | FeatureKind::Hole { position_in_component: true, .. } => true,
         _ => false,
     }
 }

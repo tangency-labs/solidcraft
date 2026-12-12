@@ -640,6 +640,80 @@ fn planar_face_regions_with_data<T: Clone>(
     Ok(out)
 }
 
+/// One planar face of a body parallel to a frame, read as regions of the frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParallelFace {
+    /// The face's regions, outer loops counter-clockwise in the frame, holes clockwise, in
+    /// canonical order.
+    pub regions: Vec<Region2>,
+    /// The face's level along the frame's normal (0 in the frame's plane).
+    pub level: f64,
+    /// Whether the face's outward normal is the frame's normal (`+n`).
+    pub up: bool,
+}
+
+/// A body's faces seen along a frame's normal: the planar faces parallel to the frame, read as
+/// regions, and the count of faces that are neither those nor walls along the normal.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParallelFaces {
+    /// The planar faces parallel to the frame, in the body's face order.
+    pub faces: Vec<ParallelFace>,
+    /// Faces along the normal: planes square to the frame and sweeps along `n` (a cylinder
+    /// whose axis is along `n`).
+    pub walls: usize,
+    /// The other faces (a chamfer, a rounded edge, a slanted side): counted, not read.
+    pub other: usize,
+}
+
+/// The faces of `b` seen along `frame`'s normal `n`: every planar face parallel to the frame read
+/// exactly as regions of the frame (as [`sheet_regions`] reads a face, then in canonical order),
+/// with its level along `n` and whether its outward normal (not its surface's) is `+n`; the faces along `n` (a plane
+/// square to the frame, a surface swept along `n`) counted as walls and the rest as `other`.
+/// `tol` (mm, at least the body's edges') is how far an edge's curve may end from its vertices.
+///
+/// # Errors
+///
+/// `Unsupported` for an edge of a parallel face not read exactly in the frame, a hole held by no
+/// piece or not decided; those of the topology walk and the surface queries.
+pub fn parallel_faces(k: &Kernel, b: &Brep, frame: &Frame, tol: f64) -> Result<ParallelFaces> {
+    let (o, _, _, n) = super::profile::axes(frame);
+    let mut out = ParallelFaces::default();
+    for face in get_faces(b)? {
+        let surface = b
+            .face(face)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| refused("a face without a surface"))?;
+        if let SurfaceKind::Plane(plane) = surface.kind() {
+            let up = plane.evaluate_normal().dot(n);
+            if up.abs() >= 1.0 - 1e-9 {
+                // this face alone, read as `sheet_regions` reads each face, in canonical order
+                let regions = planar_face_regions(k, b, frame, tol, |g, _| Ok(g == face))?.regions;
+                let (point, _, _) = plane.is_planar();
+                // the face's outward side, not its surface's normal: a boolean keeps a face on a
+                // surface facing the other way (a recess floor on the pocket tool's bottom)
+                let natural = super::measure::outward_is_natural(b, face)
+                    .ok_or_else(|| refused("a face whose outward side is not known"))?;
+                out.faces.push(ParallelFace {
+                    regions,
+                    level: (point - o).dot(n),
+                    up: (up > 0.0) == natural,
+                });
+                continue;
+            }
+            if up.abs() <= 1e-9 {
+                out.walls += 1;
+                continue;
+            }
+        } else if surface.is_parallel_to_vector(k, n)? {
+            out.walls += 1;
+            continue;
+        }
+        out.other += 1;
+    }
+    Ok(out)
+}
+
 /// `regions` in their canonical order, whatever order the sheet's faces, loops and edges came in:
 /// every arc starts at an angle in (-π, π] (a loop reversed for a face seen from below starts
 /// each arc at its old end, `start + sweep`, which can lie past either end), each loop starts at

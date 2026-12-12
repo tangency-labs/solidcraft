@@ -1413,6 +1413,66 @@ pub fn planar_faces_on(
     })
 }
 
+/// One planar face of a body parallel to a plane, as [`parallel_faces`] reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParallelFace {
+    /// The face as regions in the plane's coordinates, holes included.
+    pub regions: Vec<Region2>,
+    /// The face's level along the plane's normal (0 in the plane).
+    pub level: f64,
+    /// Whether the face's outward normal is the plane's normal.
+    pub up: bool,
+}
+
+/// A body's faces seen along a plane's normal, as [`parallel_faces`] reads them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParallelFaces {
+    /// The planar faces parallel to the plane, in the body's face order.
+    pub faces: Vec<ParallelFace>,
+    /// Faces along the normal (walls).
+    pub walls: usize,
+    /// Faces neither parallel to the plane nor along its normal: counted, not read.
+    pub other: usize,
+    /// The tolerance the faces were read to (mm), the body's own
+    /// ([`read::planar_edges_tolerance`]).
+    pub tolerance: f64,
+}
+
+/// `body`'s faces seen along `plane`'s normal ([`sheet::parallel_faces`]): every planar face
+/// parallel to the plane read exactly as regions in the plane's coordinates, with its level and
+/// whether it faces along the normal, and the counts of the walls along the normal and of the
+/// other faces, read to the body's own tolerance ([`read::planar_edges_tolerance`]). Nothing is
+/// changed.
+///
+/// # Errors
+/// [`Error::Empty`] for a body without edges; the kernel's refusal for a parallel face whose
+/// edges are not read exactly in the plane or whose outward side is not decided; those of the
+/// session.
+pub fn parallel_faces(body: &Body, plane: &Plane) -> Result<ParallelFaces> {
+    let frame = convert::plane(plane);
+    let read = read_body("parallel_faces", body, |k, b| {
+        let Some(tolerance) = read::planar_edges_tolerance(b) else {
+            return Ok(None);
+        };
+        let read = sheet::parallel_faces(k, b, &frame, tolerance)?;
+        Ok(Some(ParallelFaces {
+            faces: read
+                .faces
+                .iter()
+                .map(|f| ParallelFace {
+                    regions: f.regions.iter().map(convert::record_region2).collect(),
+                    level: f.level,
+                    up: f.up,
+                })
+                .collect(),
+            walls: read.walls,
+            other: read.other,
+            tolerance,
+        }))
+    })?;
+    read.ok_or(Error::Empty)
+}
+
 /// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined end to
 /// end within `tolerance` and holes placed ([`section::plane_section_regions`]). Nothing is
 /// changed.

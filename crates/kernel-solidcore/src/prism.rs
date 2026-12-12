@@ -76,6 +76,26 @@ pub fn planar_faces_on(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
     })
 }
 
+/// `body`'s faces seen along `plane`'s normal: its planar faces parallel to the plane as regions
+/// in the plane's coordinates, each with its level and whether it faces along the normal, and the
+/// counts of walls and other faces, read to the body's own tolerance. A mesh body, a body without
+/// edges and a face not read exactly are [`KernelError::Invalid`]. solidcore's
+/// ([`solidcore_ops::prism::parallel_faces`]).
+pub fn parallel_faces(body: &Body, plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+    let form = body.ops_body_result("parallel faces", || KernelError::Invalid("parallel faces need an exact body".into()))?;
+    let (ops, _) = &*form;
+    crate::guard("parallel faces", || match solidcore_ops::prism::parallel_faces(ops, plane) {
+        Ok(read) => Ok(solidcraft_kernel_api::ParallelFaces {
+            faces: read.faces.into_iter().map(|f| solidcraft_kernel_api::ParallelFace { regions: f.regions, level: f.level, up: f.up }).collect(),
+            walls: read.walls,
+            other: read.other,
+            tolerance: read.tolerance,
+        }),
+        Err(solidcore_ops::Error::Empty) => Err(KernelError::Invalid("parallel faces: a body without edges".into())),
+        Err(e) => Err(plane_read_error("parallel faces", e)),
+    })
+}
+
 /// `body`'s section by `plane` as closed regions in the plane's coordinates, loops joined within
 /// `tolerance`. solidcore's ([`solidcore_ops::prism::plane_section_regions`]).
 pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>> {

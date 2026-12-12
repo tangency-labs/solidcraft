@@ -32,6 +32,11 @@ pub(crate) mod cell_grid {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod living_hinge {
+    #[path = "living_hinge_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod component {
     #[path = "."]
     pub(crate) mod drag {

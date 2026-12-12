@@ -43,6 +43,30 @@ pub struct PlanarFaceOn {
     pub regions: Vec<Region2>,
 }
 
+/// One planar face of a body parallel to a plane ([`Regions::parallel_faces`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParallelFace {
+    /// The face as regions in the plane's coordinates, holes included.
+    pub regions: Vec<Region2>,
+    /// The face's level along the plane's normal (0 in the plane).
+    pub level: f64,
+    /// Whether the face's outward normal is the plane's normal.
+    pub up: bool,
+}
+
+/// A body's faces seen along a plane's normal ([`Regions::parallel_faces`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParallelFaces {
+    /// The planar faces parallel to the plane, in the body's face order.
+    pub faces: Vec<ParallelFace>,
+    /// Faces along the normal (walls).
+    pub walls: usize,
+    /// Faces neither parallel to the plane nor along its normal: counted, not read.
+    pub other: usize,
+    /// The tolerance the faces were read to (mm), the body's own.
+    pub tolerance: f64,
+}
+
 /// A kernel's planar region operations.
 pub trait Regions: Backend {
     /// `a` combined with `b` by `op`, exactly: every boundary of the result is a piece of a
@@ -79,6 +103,13 @@ pub trait Regions: Backend {
     /// to end within `tolerance` and holes placed. An error for a mesh body, a section that is not
     /// read exactly, does not close or whose loops' places are not decided.
     fn plane_section_regions(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
+
+    /// `body`'s faces seen along `plane`'s normal: every planar face parallel to the plane read
+    /// exactly as regions in the plane's coordinates, with its level along the normal and whether
+    /// it faces along it, and the counts of the walls along the normal and of the other faces,
+    /// read to the body's own tolerance. An error for a mesh body, a body without edges and a
+    /// parallel face that is not read exactly or whose outward side is not decided.
+    fn parallel_faces(&self, body: &Self::Form, plane: &Plane) -> Result<ParallelFaces, Self::Error>;
 
     /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided.
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool>;
