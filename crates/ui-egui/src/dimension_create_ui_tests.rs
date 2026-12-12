@@ -469,6 +469,26 @@ fn dimension_tool_click_on_an_existing_dimension_edits_its_value() {
     crate::dim_view::cancel();
 }
 
+/// #31535: emptying the value box of an existing dimension and pressing Enter leaves the value
+/// as it was, with no `expression: empty expression` error (as #28157 did for the other boxes).
+#[test]
+fn emptying_an_existing_dimensions_box_keeps_its_value_without_error() {
+    let mut h = line([20., 0.]);
+    h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.dimension"})).unwrap();
+    h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+    assert!(crate::dim_view::editing());
+    h.frames(5);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, err)| !*err), "an emptied box is not an error: {:?}", h.app.status);
+    assert!(!crate::dim_view::editing(), "the box closes");
+    assert!((h.app.session.doc.eval("d1", solidcraft_engine::doc::expr::Kind::Length).unwrap() - 20.).abs() < 1e-6, "the value is as it was");
+    crate::dim_view::cancel();
+}
+
 /// With dimensions off in the selection filter, the Dimension tool leaves them alone.
 #[test]
 fn dimension_tool_click_respects_the_selection_filter() {

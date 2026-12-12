@@ -2811,6 +2811,9 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
     if done.is_some() {
         PAD_AT.set(None);
     }
+    // An emptied box on an existing dimension means "not typed" (#28157, #31535): the value
+    // stays as it was, as in the Parameters window, instead of `expression: empty expression`.
+    let done = if done == Some(true) && e.draft.is_none() && e.sheet.is_none() && e.expr.trim().is_empty() { Some(false) } else { done };
     match done {
         Some(true) => {
             // The first attempt submits exactly what was typed. Only the explicit
