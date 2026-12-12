@@ -1135,7 +1135,6 @@ impl Reader {
         Ok(frame_matrix(&reader.frame(item)?))
     }
 
-    /// Representations of a product (its own shape representations and those linked to them).
     /// The physical materials the file states ([`solidcore_step::material::read`]): each part's,
     /// by its product definition, and each shape aspect's, by its part and item. A body takes its
     /// part's material where the walk reads it ([`Batch::owner`]), so a solid two parts share
@@ -1180,6 +1179,7 @@ impl Reader {
         self.aspect_materials.get(&(pd, item)).or_else(|| self.part_materials.get(&pd)).cloned()
     }
 
+    /// Representations of a product (its own shape representations and those linked to them).
     fn rep_closure(&self, roots: &[u64]) -> Vec<u64> {
         let mut seen: Vec<u64> = Vec::new();
         let mut stack: Vec<u64> = roots.to_vec();
