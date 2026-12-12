@@ -425,7 +425,7 @@ pub enum DocError {
 pub struct RefusedFaces {
     /// The body the faces are on.
     pub body: String,
-    /// The first line of the refusal: how many faces, and at what.
+    /// The refusal as the feature's error words it: the line the dialog shows above the list.
     pub head: String,
     pub groups: Vec<RefusedGroup>,
 }

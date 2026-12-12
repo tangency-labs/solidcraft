@@ -6511,7 +6511,9 @@ fn refused_kind_id(kind: solidcraft_engine::doc::RefusedKind) -> &'static str {
 
 /// Face `face` (named `name`) of `body`, as the model shows the body now: the same face where it
 /// still has that name, else the face that has the name now (an edit before the feature, or a
-/// feature after it, renumbered the faces), none where no face has it.
+/// feature after it, renumbered the faces), none where no face has it. The view rings it on the
+/// body by that name: a component's first placement, which keeps the body's own name, not a
+/// second one (named after its placement).
 pub(crate) fn refused_face_now(app: &SolveApp, body: &str, face: usize, name: &str) -> Option<usize> {
     let st = app.session.model.state();
     let names = solidcraft_engine::doc::naming::face_names(st.body(body)?);
