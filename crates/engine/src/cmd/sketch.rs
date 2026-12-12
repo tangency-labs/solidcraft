@@ -5024,13 +5024,9 @@ fn c_symmetry(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(out)
     })?;
-    let note = mirrored_lines_instead.then(|| LINES_MIRRORED_INSTEAD.to_string());
+    let note = mirrored_lines_instead.then(|| solidcraft_ui_text::format_with_shared_english("sketch.symmetry_lines_mirrored", &[]));
     reply(cmd, SymmetryResult { constraints: ids, sketch: info, note, param_warnings: Vec::new() })
 }
-
-/// What Symmetry says when it mirrored two lines whose ends could not mirror.
-const LINES_MIRRORED_INSTEAD: &str =
-    "The ends of the two lines cannot mirror, so the lines are mirrored and their ends stay free to slide along them";
 
 /// Mirror the supporting lines. Keep the first line and the axis where possible.
 fn symmetry_lines(sk: &mut Sketch, a: usize, b: usize, l: usize, cmd: &str) -> Result<Vec<String>> {
