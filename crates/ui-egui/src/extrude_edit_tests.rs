@@ -1782,10 +1782,18 @@ fn taper_angle_steps_by_one_degree() {
         crate::dialogs::Kind::Extrude { taper, .. } => taper.clone(),
         other => panic!("extrude: {other:?}"),
     };
+    assert_eq!(taper(&h), "0°");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
-    assert_eq!(taper(&h), "1 deg");
+    assert_eq!(taper(&h), "1°");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
-    assert_eq!(taper(&h), "0 deg");
+    assert_eq!(taper(&h), "0°");
+
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    assert_eq!(taper(&h), "");
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
+    assert_eq!(taper(&h), "1°");
 }
 
 /// Taper Angle 2 (#22419) shows with Two Sides only. Empty, it shows the first side's taper
@@ -2647,10 +2655,11 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
     for keyboard_free in [false, true] {
         let mut h = new_extrude_over_a_box();
         let depth = h.app.session.undo.len();
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+        assert_eq!(taper(&h).as_deref(), Some("0°"));
         drag_taper(&mut h);
         let dragged = taper(&h).unwrap();
-        assert_ne!(dragged, "0 deg", "the drag tilts the walls");
+        assert!(dragged.ends_with('°'));
+        assert_ne!(dragged, "0°", "the drag tilts the walls");
         if keyboard_free {
             h.ctx.memory_mut(|m| m.stop_text_input());
             h.frames(1);
@@ -2658,13 +2667,13 @@ fn undo_takes_back_a_dialogs_handle_drag_before_the_design() {
             assert!(h.ctx.memory(|m| m.focused()).is_some(), "the value box has the keyboard back");
         }
         key(&mut h, "Z");
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"), "keyboard free: {keyboard_free}");
+        assert_eq!(taper(&h).as_deref(), Some("0°"), "keyboard free: {keyboard_free}");
         assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
         key(&mut h, "Y");
         assert_eq!(taper(&h), Some(dragged.clone()), "Redo drags it again");
         assert_eq!(h.app.session.redo.len(), 0);
         key(&mut h, "Z");
-        assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+        assert_eq!(taper(&h).as_deref(), Some("0°"));
         if keyboard_free {
             key(&mut h, "Z");
             assert_eq!(h.app.session.undo.len(), depth - 1, "no drag left: the design's Undo, as before");
@@ -2701,9 +2710,9 @@ fn undo_on_another_key_takes_back_a_handle_drag() {
     crate::keymap::bind(&mut h.app, "edit.undo", "Ctrl+U", true).unwrap();
     let depth = h.app.session.undo.len();
     drag_taper(&mut h);
-    assert_ne!(taper(&h).as_deref(), Some("0 deg"));
+    assert_ne!(taper(&h).as_deref(), Some("0°"));
     key(&mut h, "U");
-    assert_eq!(taper(&h).as_deref(), Some("0 deg"));
+    assert_eq!(taper(&h).as_deref(), Some("0°"));
     assert_eq!(h.app.session.undo.len(), depth);
 }
 
