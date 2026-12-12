@@ -17,10 +17,11 @@ use super::joints::{cannot_move, effective_values, joint_id, occurrence_id, plac
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
-    ContactSetCreated, ContactSetEdited, ContactSetInfo, ContactSets, ContactSwitch, ExplodeCreateParams, ExplodeCreated, ExplodeDeleteParams,
-    ExplodeDeleted, ExplodeListParams, ExplodeMoveInfo, ExplodeShowParams, ExplodeShown, ExplodeViews, ExplodedViewInfo, FindLimitsParams,
-    FindLimitsResult, MotionListParams, MotionStudies, MotionStudyDeleteParams, MotionStudyDeleted, MotionStudyInfo, MotionStudyKeyInfo,
-    MotionStudyParams, MotionStudySaved, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params, parse_study_segments,
+    ContactSetCreated, ContactSetEdited, ContactSetInfo, ContactSets, ContactSwitch, ContactUnchecked, ExplodeCreateParams, ExplodeCreated,
+    ExplodeDeleteParams, ExplodeDeleted, ExplodeListParams, ExplodeMoveInfo, ExplodeShowParams, ExplodeShown, ExplodeViews, ExplodedViewInfo,
+    FindLimitsParams, FindLimitsResult, MotionListParams, MotionStudies, MotionStudyDeleteParams, MotionStudyDeleted, MotionStudyInfo,
+    MotionStudyKeyInfo, MotionStudyParams, MotionStudySaved, StudyConfigKeyInfo, StudyParamKeyInfo, parse_study_configs, parse_study_params,
+    parse_study_segments,
 };
 use crate::schema::motion_animation::{AnimationExported, ExportAnimationParams};
 use crate::schema::motion_play::{
@@ -337,53 +338,102 @@ fn occurrences_in(s: &Session, p: &Value, cmd: &str, allow_root: bool) -> Result
 
 /// The placed bodies of the design, each with the occurrences it sits in.
 fn placed(s: &Session) -> Vec<(Vec<u64>, Body)> {
+    placed_named(s).into_iter().filter_map(|(path, _, body)| Some((path, body.ok()?))).collect()
+}
+
+/// Every body placed through an occurrence: its occurrence path, its name, and the body in world
+/// place, or why it can't be checked for contact (a mesh body, or a placement the kernel
+/// refused).
+fn placed_named(s: &Session) -> Vec<(Vec<u64>, String, std::result::Result<Body, &'static str>)> {
     let st = s.model.state();
     let mut out = Vec::new();
     for (comp, path, m) in s.doc.placements() {
         if comp == 0 {
             continue;
         }
-        for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp && !b.body.is_mesh()) {
+        for b in st.bodies.iter().filter(|b| s.doc.model_body_component(b) == comp) {
+            if b.body.is_mesh() {
+                out.push((path.clone(), b.name.clone(), Err("a mesh body is not checked for contact")));
+                continue;
+            }
             // Moving a body into another component preserves its world placement using an
             // offset from its authoring frame. Contact and explode centres must use that
             // same offset as display and physical properties.
             let frame = s.doc.model_body_offset(b).map(|offset| solidcraft_doc::mat_mul(&m, offset)).unwrap_or(m);
-            if let Ok(t) = solidcraft_kernel::transform_matrix(&b.body, frame) {
-                out.push((path.clone(), t));
-            }
+            let placed = solidcraft_kernel::transform_matrix(&b.body, frame).map_err(|_| "its placement could not be applied");
+            out.push((path.clone(), b.name.clone(), placed));
         }
     }
     out
 }
 
-/// Pairs of bodies in one active contact set that pass through each other: (occurrence names).
-pub fn collisions(s: &Session) -> Vec<(String, String, f64)> {
+/// A body of an active contact set that was left out of the check, and why (#29845: it used to be
+/// left out with no word, so the check could say "no collision" for a pair it never looked at).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unchecked {
+    /// The member occurrence's name.
+    pub occurrence: String,
+    /// The body's name.
+    pub body: String,
+    /// Why it was not checked.
+    pub reason: &'static str,
+}
+
+/// Pairs of bodies in one active contact set that pass through each other: (occurrence names),
+/// and the bodies of the sets that could not be checked.
+pub fn collisions(s: &Session) -> (Vec<(String, String, f64)>, Vec<Unchecked>) {
     let a = &s.doc.assembly;
     if !a.contact_enabled {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let sets: Vec<Vec<u64>> = if a.contact_all {
         vec![s.doc.occurrences.iter().map(|o| o.id).collect()]
     } else {
         a.contact_sets.iter().filter(|c| !c.suppressed).map(|c| c.occurrences.clone()).collect()
     };
-    let bodies = placed(s);
+    let bodies = placed_named(s);
     let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     let mut out = Vec::new();
+    let mut unchecked = Vec::new();
+    let mut skip = |occurrence: u64, body: &str, reason: &'static str| {
+        let u = Unchecked { occurrence: name(occurrence), body: body.to_string(), reason };
+        if !unchecked.contains(&u) {
+            unchecked.push(u);
+        }
+    };
     for set in &sets {
         // The member of the set each body belongs to (its innermost occurrence in the set).
-        let tagged: Vec<(u64, &Body)> = bodies.iter().filter_map(|(path, b)| path.iter().rev().find(|o| set.contains(o)).map(|o| (*o, b))).collect();
-        for (a, b, v) in collide_set(&tagged) {
+        let member = |path: &Vec<u64>| path.iter().rev().find(|o| set.contains(o)).copied();
+        let mut tagged: Vec<(u64, &Body)> = Vec::new();
+        let mut names: Vec<&str> = Vec::new();
+        for (path, body_name, body) in &bodies {
+            let Some(o) = member(path) else { continue };
+            match body {
+                Ok(b) => {
+                    tagged.push((o, b));
+                    names.push(body_name);
+                }
+                Err(reason) => skip(o, body_name, reason),
+            }
+        }
+        let (pairs, unmeshed) = collide_set(&tagged);
+        for (a, b, v) in pairs {
             out.push((name(a), name(b), v));
         }
+        for i in unmeshed {
+            if let (Some((o, _)), Some(body_name)) = (tagged.get(i), names.get(i)) {
+                skip(*o, body_name, "it could not be tessellated");
+            }
+        }
     }
-    out
+    (out, unchecked)
 }
 
-/// The colliding pairs of one contact set, in pair order. Each body is tessellated at most once,
-/// the first time a pair needs it, and not at all when its exact box keeps it apart from every
-/// body it is paired with (#29794).
-fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
+/// The colliding pairs of one contact set, in pair order, and the bodies (by index into `tagged`)
+/// a pair needed whose tessellation failed, so the pair went unchecked. Each body is tessellated
+/// at most once, the first time a pair needs it, and not at all when its exact box keeps it apart
+/// from every body it is paired with (#29794).
+fn collide_set(tagged: &[(u64, &Body)]) -> (Vec<(u64, u64, f64)>, Vec<usize>) {
     let meshes: Vec<OnceCell<Option<_>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let mesh = |i: usize| {
         meshes[i]
@@ -397,6 +447,7 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
     let boxes: Vec<OnceCell<Option<Aabb3>>> = tagged.iter().map(|_| OnceCell::new()).collect();
     let exact = |i: usize| *boxes[i].get_or_init(|| tagged[i].1.exact_bounds().ok());
     let mut out = Vec::new();
+    let mut unmeshed = Vec::new();
     for (i, (oa, ba)) in tagged.iter().enumerate() {
         for (j, (ob, bb)) in tagged.iter().enumerate().skip(i + 1) {
             if oa == ob {
@@ -406,14 +457,24 @@ fn collide_set(tagged: &[(u64, &Body)]) -> Vec<(u64, u64, f64)> {
             if apart_by_exact_boxes(exact(i), exact(j), tol) {
                 continue;
             }
-            if let (Some(ma), Some(mb)) = (mesh(i), mesh(j))
-                && let Some(v) = mesh_overlap(ma, mb, tol)
-            {
-                out.push((*oa, *ob, v));
+            match (mesh(i), mesh(j)) {
+                (Some(ma), Some(mb)) => {
+                    if let Some(v) = mesh_overlap(ma, mb, tol) {
+                        out.push((*oa, *ob, v));
+                    }
+                }
+                (ma, mb) => {
+                    for (k, m) in [(i, ma), (j, mb)] {
+                        if m.is_none() && !unmeshed.contains(&k) {
+                            unmeshed.push(k);
+                        }
+                    }
+                }
             }
         }
     }
-    out
+    unmeshed.sort_unstable();
+    (out, unmeshed)
 }
 
 /// Whether two bodies' exact boxes keep them apart for [`mesh_overlap`]'s box test. A mesh's
@@ -1038,8 +1099,11 @@ fn list_sets(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn check(s: &mut Session, _p: &Value) -> Result<Value> {
-    let collisions = collisions(s).into_iter().map(|(a, b, depth_mm)| ContactCollision { a, b, depth_mm }).collect();
-    typed_reply("contact.check", ContactCheck { collisions, param_warnings: Vec::new() })
+    let (found, unchecked) = collisions(s);
+    let collisions = found.into_iter().map(|(a, b, depth_mm)| ContactCollision { a, b, depth_mm }).collect();
+    let unchecked =
+        unchecked.into_iter().map(|u| ContactUnchecked { occurrence: u.occurrence, body: u.body, reason: u.reason.to_string() }).collect();
+    typed_reply("contact.check", ContactCheck { collisions, unchecked, param_warnings: Vec::new() })
 }
 
 // ---- Motion studies ----

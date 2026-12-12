@@ -1340,6 +1340,22 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                     )
                 };
                 host.show([body]);
+                // Bodies the check left out are named, so "none" never stands for a pair it never
+                // looked at (#29845).
+                let unchecked: Vec<String> = c
+                    .get("unchecked")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|u| {
+                        let text = |k: &str| u[k].as_str().unwrap_or_default().to_owned();
+                        format!("{}: {} · {} ({})", tr!("render.children.not_checked"), text("occurrence"), text("body"), text("reason"))
+                    })
+                    .collect();
+                if !unchecked.is_empty() {
+                    let text = unchecked.join("\n");
+                    host.show([Field::warning("contact_unchecked", &text)]);
+                }
             }
         }
         Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),

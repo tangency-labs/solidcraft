@@ -444,9 +444,25 @@ pub struct ContactCheck {
     /// The pairs of occurrences in one contact set whose bodies pass through each other now;
     /// none while contact is off.
     pub collisions: Vec<ContactCollision>,
+    /// Bodies of an active contact set that were not checked, and why: a mesh body, or one whose
+    /// tessellation or placement failed. Pairs with them are not in `collisions` whether or not
+    /// they pass through each other. Absent when every body was checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<ContactUnchecked>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A body `contact.check` could not check.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ContactUnchecked {
+    /// The contact set member (occurrence) the body is in.
+    pub occurrence: String,
+    /// The body's name.
+    pub body: String,
+    /// Why it was not checked.
+    pub reason: String,
 }
 
 /// Two occurrences whose bodies pass through each other.
