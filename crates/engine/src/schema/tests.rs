@@ -18,6 +18,12 @@ use crate::Session;
 mod helpers;
 pub(crate) use helpers::*;
 
+/// A new session, for the shared helpers (test_helpers.rs): the lib tests run without the family
+/// crates, so a plain one.
+fn new_session() -> Session {
+    Session::default()
+}
+
 fn parse<T: DeserializeOwned>(v: Value) -> Option<T> {
     serde_json::from_value(v).ok()
 }
@@ -318,7 +324,8 @@ fn extrude_keywords() {
     assert!(parse::<DirectionParam>(json!("flip")).is_some());
     assert!(parse::<DirectionParam>(json!(" symmetric")).is_none(), "not trimmed");
     assert!(parse::<ExtentKeyword>(json!("Through_All")).is_some());
-    assert!(parse::<ExtentKeyword>(json!("to_next")).is_none());
+    assert_eq!(parse::<ExtentKeyword>(json!("To_Next")), Some(ExtentKeyword::ToNext));
+    assert!(parse::<ExtentKeyword>(json!("to_object")).is_none());
     assert!(parse::<ConventionParam>(json!("total_distance")).is_some());
     assert!(parse::<ConventionParam>(json!("Total_Distance")).is_none(), "serde, case-sensitive");
     assert!(parse::<ThinSideParam>(json!(" Two-Sides ")).is_some(), "ThinSide::parse trims and maps '-'");
@@ -327,10 +334,23 @@ fn extrude_keywords() {
 
 #[test]
 fn profiles_match_features_profiles() {
-    for v in [json!("all"), json!("ALL"), json!(0), json!([0, 1]), json!([{"point": [1, 2]}]), json!([["l1", "l2"]]), json!([{"curves": ["l1"]}])] {
+    for v in [
+        json!("all"),
+        json!("ALL"),
+        json!(0),
+        json!([0, 1]),
+        json!([{"point": [1, 2]}]),
+        json!([["l1", "l2"]]),
+        json!([{"curves": ["l1"]}]),
+        // A list that mixes forms is read with the feature's sketch.
+        json!([0, {"point": [1, 2]}]),
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+    ] {
         assert!(parse::<ProfilesParam>(v.clone()).is_some(), "{v}");
     }
-    for v in [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": [1, 2]}])] {
+    for v in
+        [json!("none"), json!([]), json!([true]), json!(null), json!(-1), json!([0, {"point": "x"}]), json!([0, {"point": [1, 2], "curves": []}])]
+    {
         assert!(parse::<ProfilesParam>(v.clone()).is_none(), "{v}");
     }
     let c = TypedContract::<ExtrudeParams>::new();
@@ -710,6 +730,18 @@ fn the_profiles_schema_matches_the_contract() {
         json!([{"point": [1, 2], "curves": ["a"]}, {"curves": ["b"]}]),
         json!([{"point": [0, 0], "loops": [{"curves": ["l1"]}]}, {"curves": "l2"}]),
         json!({"type": "offset_boundaries", "associations": ["a"], "offset_boundaries": []}),
+        // Lists that mix forms.
+        json!([{"curves": ["l1"]}, {"point": [1, 2]}]),
+        json!([["l1"], 0, {"loops": [{"curves": ["l2"]}]}]),
+        json!([0, {"point": "x"}]),
+        json!([0, {"point": null}]),
+        json!([0, {"point": [1, 2], "curves": []}]),
+        json!([0, {"point": [1, 2], "loops": [{"curves": ["l1"]}]}]),
+        json!([0, {}]),
+        json!([0, -1]),
+        json!([0, "l1"]),
+        json!([0, [[]]]),
+        json!([{"point": [0, 0], "curves": ["l1"]}, {"point": [1, 2]}]),
     ] {
         assert_eq!(conforms(root, node, &v), accepted(&v), "{v}");
     }
@@ -1277,6 +1309,18 @@ fn revolve_keywords_match_the_handler() {
     assert!(parse::<RevolveToPoint>(json!([1, 2, 3])).is_some() && parse::<RevolveToPoint>(json!([1, 2])).is_none());
 }
 
+/// Revolve's `to` takes a plane and a construction point as `solid.revolve` does (#8527), so a
+/// strict check lets them through; anything else is refused with the handler's message.
+#[test]
+fn revolve_to_takes_a_plane_and_a_construction_point() {
+    for v in [json!({"plane": "Stop"}), json!("XZ"), json!({"construct_point": "P1"}), json!([1, 2, 3])] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_some(), "{v}");
+    }
+    for v in [json!([1, 2]), json!({"edge": [1, 2, 3]}), json!(5)] {
+        assert!(parse::<RevolveToPoint>(v.clone()).is_none(), "{v}");
+    }
+}
+
 /// A construction plane's name is refused when `features::check_plane_name` refuses it. (The
 /// schema can't say which names: see `PlaneName`.)
 #[test]
@@ -1346,6 +1390,7 @@ fn step_and_component_link_schema_keys_and_replies() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",

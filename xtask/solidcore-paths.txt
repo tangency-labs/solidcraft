@@ -7,4 +7,3 @@
 # solidcore-ops or solidcore-tess (solidcore docs/layers.md). `cargo xtask layers --paths [crate]`
 # lists the paths counted.
 crates/smlib 300
-crates/feature-mesh-fit 145

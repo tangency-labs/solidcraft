@@ -9,7 +9,7 @@ fn run(s: &mut Session, command: &str, params: Value) -> Value {
 }
 
 fn rectangle() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name":"wall","expression":"1 mm"}));
     run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
     run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[20,10],[0,10]],"closed":true}));

@@ -586,7 +586,7 @@ pub(crate) fn sketch_stroke(app: &mut SolveApp, ctx: &egui::Context, proj: &Proj
                     Hit::Face { body, index, point } if crate::dialogs::planar_face(&app.session, &body, index).is_some() => {
                         Some(Sel::Face { body, index, point })
                     }
-                    Hit::Plane { name, .. } => Some(Sel::Plane { name }),
+                    Hit::Plane { name, feature, .. } => Some(Sel::Plane { name, feature }),
                     _ => None,
                 });
                 app.viewport.pen_sketch_stroke = plane.map(|plane| SketchStroke {

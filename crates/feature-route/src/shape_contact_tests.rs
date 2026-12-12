@@ -2,6 +2,7 @@
 //! counts of the segment distances each one evaluates.
 
 use super::*;
+use cad_geom::det::DetMath;
 
 fn v(x: f64, y: f64, z: f64) -> Vec3 {
     Vec3::new(x, y, z)
@@ -160,7 +161,7 @@ fn loose_coil() -> Shape {
     let n = MAX_SEGMENTS;
     let point = |i: usize| {
         let t = i as f64 * 0.011;
-        v(100.0 * (3.0 * t).sin(), 80.0 * (5.0 * t + 1.0).sin(), 60.0 * (7.0 * t + 2.0).sin())
+        v(100.0 * (3.0 * t).det_sin(), 80.0 * (5.0 * t + 1.0).det_sin(), 60.0 * (7.0 * t + 2.0).det_sin())
     };
     cable((0..=n).map(point).collect())
 }

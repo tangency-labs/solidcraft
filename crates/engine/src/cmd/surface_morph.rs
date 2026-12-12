@@ -68,10 +68,10 @@ fn morph_surface(s: &mut Session, p: &Value) -> Result<Value> {
                 .get("direction")
                 .and_then(direction3)
                 .ok_or_else(|| bad(cmd, "`direction` [dx, dy, dz] is required when `projection` is \"direction\""))?;
-            if !solidcraft_kernel::services::morph::is_valid_direction([d.x, d.y, d.z]) {
+            if !solidcraft_kernel::morph::direction_valid([d.x, d.y, d.z])? {
                 return Err(bad(cmd, "`direction` must be a non-zero finite vector"));
             }
-            MorphProjection::Direction { dir: [d.x, d.y, d.z] }
+            MorphProjection::Direction { dir: d.into() }
         }
         Some(other) => return Err(bad(cmd, format!("unknown `projection` `{other}` (expected `normal` or `direction`)"))),
     };
@@ -194,6 +194,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// A morph made while a turned component is active projects along the world direction given,
+    /// as one made from the root does.
+    #[test]
+    fn surface_morph_direction_is_the_same_from_a_turned_component() {
+        let mut s = Session::new(solidcraft_doc::Document::new("test"));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 2, "body_name": "Block"}));
+        for (plane, sketch, sheet) in [("XY", "BaseSk", "BaseSrf"), ("TopPl", "CtrlSk", "CtrlSrf")] {
+            if plane == "TopPl" {
+                run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "TopPl"}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": plane, "name": sketch}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [15, 15]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": sketch, "body_name": sheet}));
+        }
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "activate": true}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 1, 0], "angle": "90 deg", "origin": [0, 0, 0]}));
+        run(
+            &mut s,
+            "surface.morph",
+            json!({"body": "Block", "base": "BaseSrf", "control": "CtrlSrf", "projection": "direction", "direction": [0, 0, 1], "tolerance": 0.05}),
+        );
+        let m = solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap();
+        assert!((m.bbox.min.z - 5.0).abs() < 0.1 && (m.bbox.max.z - 7.0).abs() < 0.1, "raised by 5 mm: {:?}", m.bbox);
     }
 
     #[test]

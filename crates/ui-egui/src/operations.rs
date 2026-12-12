@@ -114,6 +114,8 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// A Motion Study step solving beside the window.
+    MotionStudy,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -245,6 +247,16 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
         });
     }
+    // A Motion Study step solving: the step of how many, once it has taken long enough to show.
+    if let Some(solve) = crate::motion_study_job::solving(app).filter(|s| s.long()) {
+        rows.push(Row {
+            steps: Some((solve.step as usize, solve.total as usize)),
+            completed: true,
+            cancelling: solve.cancelling(),
+            cancel: Some(Cancel::MotionStudy),
+            ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.study"))
+        });
+    }
     if let Some(saving) = &app.saving {
         let command = saving.command();
         let (steps, percent) = work_steps(&saving.progress).map_or((None, false), |(steps, percent)| (Some(steps), percent));
@@ -262,7 +274,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         let key = format!("file:{}", file.serial);
         let label = if file.name.is_empty() { command_name(file.command) } else { format!("{} {}", command_name(file.command), file.name) };
         let label = match file.importer_status {
-            Some(stage) => format!("{label}: {stage}"),
+            Some(stage) => format!("{label}: {}", stage.text),
             None => label,
         };
         let cancel = if file.waiting {
@@ -508,6 +520,12 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // when the analysis is run again.
         Cancel::Thickness => {
             if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check: the pose that landed last stays shown.
+        Cancel::MotionStudy => {
+            if !crate::motion_study_job::cancel(app) {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }
@@ -869,9 +887,44 @@ fn paint_row(ui: &egui::Ui, painter: &egui::Painter, t: &Tokens, row: &Row, alph
         None => {}
     }
     if let Some(status) = row.status() {
-        crate::ui_kit::paint_anchored(painter, bar.center(), Align2::CENTER_CENTER, status, FontId::monospace(t.font_small), fade(t.text));
+        // The text keeps to the bar (#29122): one wider than it would run over the name and the X.
+        let font = FontId::monospace(t.font_small);
+        let room = (bar.width() - 8.0).max(0.0);
+        let fits = |text: &str| painter.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x <= room;
+        let (shown, cut) = status_over_bar(&status, fits);
+        let job = egui::text::LayoutJob {
+            wrap: egui::text::TextWrapping::truncate_at_width(room),
+            ..egui::text::LayoutJob::simple_singleline(shown, font, fade(t.text))
+        };
+        let galley = painter.layout_job(job);
+        let cut = cut || galley.elided;
+        let rise = egui::galley_cap_ink_rise(painter, &galley);
+        let at = Align2::CENTER_CENTER.anchor_size(bar.center(), galley.size()).translate(vec2(0.0, -rise));
+        painter.galley(at.min, galley, fade(t.text));
+        if cut {
+            let _ = ui.interact(bar, egui::Id::unique(("sc_operation_status", &row.key)), Sense::hover()).backing_on_hover_text(status);
+        }
     }
     row.cancellable() && response.clicked()
+}
+
+/// What a row shows over its bar of `status`, and whether that is less than all of it: all of it
+/// when `fits` says so. Otherwise its parts (`Feature 1 of 1 · Part 1019 of 2025`) go from the
+/// front, behind a "…", until the rest fits: the last part is the one that counts up. A last part
+/// that does not fit either is returned as it is, for the painter to cut at the bar's width.
+fn status_over_bar(status: &str, fits: impl Fn(&str) -> bool) -> (String, bool) {
+    if fits(status) {
+        return (status.to_string(), false);
+    }
+    let mut rest = status;
+    while let Some((_, tail)) = rest.split_once(" · ") {
+        let shown = format!("… {tail}");
+        if fits(&shown) {
+            return (shown, true);
+        }
+        rest = tail;
+    }
+    (rest.to_string(), true)
 }
 
 /// `ui.operations`: list the operations under way (`{}`), or cancel one (`{"cancel": key}`).
@@ -952,6 +1005,22 @@ mod tests {
         assert!(seen[1] > seen[0] && seen[4] < 0.4 && (seen[8] - 1.0).abs() < 1e-9, "{seen:?}");
         assert_eq!(overall_steps((0, 0), None), None);
         assert_eq!(overall_steps((0, 0), Some(("reading", 1, 2))), Some((250, 1000)));
+    }
+
+    /// A text wider than its bar keeps the part that counts up (#29122): the parts before it go,
+    /// behind a "…". One that fits is shown whole, and a single part too wide is left to the
+    /// painter, which cuts it at the bar's width.
+    #[test]
+    fn a_status_wider_than_its_bar_keeps_its_last_part() {
+        let within = |room: usize| move |text: &str| text.chars().count() <= room;
+        let open = "Feature 1 of 1 · Part 1019 of 2025";
+        assert_eq!(status_over_bar(open, within(40)), (open.to_string(), false));
+        assert_eq!(status_over_bar(open, within(20)), ("… Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(15)), ("… Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(17)), ("… b · Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar(open, within(5)), ("Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("3 / 12", within(6)), ("3 / 12".to_string(), false));
+        assert_eq!(status_over_bar("", within(0)), (String::new(), false));
     }
 
     /// An open's count says the feature it is on and how far the file it reads is.

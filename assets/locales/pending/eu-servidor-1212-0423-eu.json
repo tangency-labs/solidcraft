@@ -1,0 +1,24 @@
+{
+  "eu": {
+    "X, Y and Z limit a move between points: tick all three for a face, a face or circle center, a round edge, a plane or a frame; or pick vertices or straight edges": "X, Y eta Z ardatzek puntuen arteko mugimendua mugatzen dute: markatu hirurak aurpegi, aurpegi edo zirkulu baten zentro, ertz borobil, plano edo marko batentzat; edo aukeratu erpinak edo ertz zuzenak",
+    "browser.bodies_all_tip": "Egin Alt-klik karpetaren begian (Option-klik macOS-en) hauxe bera egiteko.",
+    "browser.bodies_hide_all": "Ezkutatu gorputz guztiak",
+    "browser.bodies_show_all": "Erakutsi gorputz guztiak",
+    "diagnostic.delete_face_grew_emptied": "Ezabatu aurpegia: {count} aurpegi ere kendu dira (konponketak ezerezera murriztu dituen aurpegiak)",
+    "diagnostic.delete_face_grew_emptied_one": "Ezabatu aurpegia: aurpegi 1 ere kendu da (konponketak ezerezera murriztu duen aurpegia)",
+    "dialog.align_components_tip": "Aukerakoa: mugitzen dena. Hutsik utziz gero, Nondik hautapena dagoen osagaia mugitzen da.",
+    "dialog.align_flip_needs": "Buelta emateko aurpegi bat, aurpegi baten zentroa, zirkulu baten zentroa, plano bat edo marko bat behar da alde batean: bi punturi ezin zaie inolako biderik eman buelta emateko.",
+    "dialog.align_objects_tip": "Aukerakoa: mugitzen dena. Hutsik utziz gero, Nondik hautapena dagoen gorputza mugitzen da.",
+    "file_load.print_faces_left_out": "{bodies} gorputzen inprimatze-aurpegirik gabe ireki da: «Mantendu inprimatze-aurpegiak» (Hobespenak > Orokorra) desaktibatuta dago.",
+    "prefs.sketch_state_marks": "(-) eta (+) bozetoen izenen aurretik",
+    "prefs.sketch_state_marks_note": "Historian eta nabigatzailean, behar baino murrizketa gutxiagoko bozeto baten izenaren aurretik (-) doa, eta gatazkan dagoen bozeto baten izenaren aurretik (+) doa. Guztiz murriztutako bozetoak bere izena bakarrik erakusten du.",
+    "the From pick is on no body: pick the bodies to move": "Nondik hautapena ez dago gorputzik gainean: aukeratu mugitu beharreko gorputzak",
+    "the From pick is on no component: pick the components to move": "Nondik hautapena ez dago osagairik gainean: aukeratu mugitu beharreko osagaiak",
+    "the To pick is on a body that moves: pick the target on another body": "Nora hautapena mugitzen den gorputz baten gainean dago: aukeratu helburua beste gorputz batean",
+    "ui.drawing_note.wrap": "Biltze-zabalera",
+    "ui.drawing_note.wrap_none": "Bat ere ez",
+    "ui.drawing_note.wrap_range": "Biltze-zabalera 1etik 5000ra bitarteko milimetro kopuru bat da, edo hutsik, biltzerik ez izateko.",
+    "ui.print_face_set_not_saved": "{body}: inprimatze-aurpegien multzoa saio honetarako soilik. Gordetzean kanpoan uzten da «Mantendu inprimatze-aurpegiak» (Hobespenak > Orokorra) desaktibatuta dagoen bitartean.",
+    "ui.print_faces_not_saved": "{bodies} gorputzen inprimatze-aurpegirik gabe gorde da: «Mantendu inprimatze-aurpegiak» (Hobespenak > Orokorra) desaktibatuta dago."
+  }
+}

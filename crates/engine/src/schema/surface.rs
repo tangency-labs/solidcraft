@@ -115,6 +115,9 @@ pub struct StitchParams {
     /// How far apart two edges may be and still be sewn together. Default: 0, edges that meet.
     #[serde(default)]
     pub tolerance: Option<LengthExpr>,
+    /// Suppress the open-boundary warning when an open sheet is intended. Default: false.
+    #[serde(default)]
+    pub allow_open: bool,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -165,6 +168,10 @@ pub struct ThickenParams {
     /// How the thickened bodies combine with existing ones. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -932,7 +939,22 @@ pub struct SurfaceLoftParams {
     pub crown: Option<Value>,
     #[serde(default)]
     pub rails: Option<LoftRails>,
-    /// How the rails reshape the sections. Default: scale. Used only with `rails`.
+    /// How the rails reshape the sections. Default: scale. Used only with `rails`. A side whose
+    /// edge lies in one plane in every section (within 1e-9 of the loft's size) stays in that
+    /// plane when one of one or two rails lies in it: the sections are sized along and across the
+    /// plane instead of turned. With one rail `rail_fit` still decides both ways (scale: the
+    /// rail's size both ways; stretch: each way its share of the stretch toward the rail); with
+    /// two rails each way is sized by the rails and `rail_fit` only decides a way they do not set.
+    /// Where that sizing cannot keep every such plane and follow the rails, the sections turn
+    /// as without the plane: a rail crossing a kept plane, two rails almost level (under 1/1000
+    /// of their distance) along a way they move apart, two kept planes almost parallel
+    /// (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k
+    /// times, under about 1e-3 times the square root of k) that the rails size differently
+    /// across and along them, or a section whose sizing would round past 1e-9 of the loft's
+    /// size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead
+    /// of the other, along the line the kept planes run along, by more than about a million
+    /// times the distance between the section's two guided points across that line; rails
+    /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
@@ -971,7 +993,7 @@ fn patch_word() -> Value {
 
 /// The words a patch's `continuity` may be, as the handler spells them out when it is neither.
 fn patch_continuity_words() -> String {
-    let levels = solidcraft_kernel::solidcore_levels(Construction::Patch);
+    let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
     solidcraft_kernel::Continuity::words(levels.lowest, levels.highest)
 }
 

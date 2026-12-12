@@ -79,7 +79,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let planes = section_planes(s, p)?;
     let started = web_time::Instant::now();
     Stage::new("dxf_meshes", 1).check().map_err(|e| bad(CMD, refused(e)))?;
-    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name))?;
+    let (world, uncut_meshes) = sectioned(s.world_state()?, &planes, |b| s.body_visible(&b.name), ModelBody::section)?;
     let meshes = mesh_lines::prepare(s, &world, CMD, tolerance, mesh_lines::Ask::default(), |b| s.body_visible(&b.name), refused)?;
     let prepare_ms = started.elapsed().as_secs_f64() * 1000.;
     // The sketch runs (up to 4,000,000 points) go once the lines are made, not through writing.
@@ -224,33 +224,61 @@ fn section_planes(s: &Session, p: &Value) -> Result<Vec<Plane>> {
 }
 
 /// `world` with each body `shown` picks cut by every one of `planes`, the side each faces kept
-/// ([`ModelBody::section`], which remembers the cut), and a body with nothing left left out; and how
-/// many shown mesh bodies are drawn whole, having no faces to cut. Without planes, `world` as it is.
-fn sectioned(world: Arc<ModelState>, planes: &[Plane], shown: impl Fn(&ModelBody) -> bool) -> Result<(Arc<ModelState>, usize)> {
-    if planes.is_empty() {
-        return Ok((world, 0));
-    }
-    let mut state = ModelState::clone(&world);
-    let (mut keep, mut meshes, mut cut, mut left) = (Vec::with_capacity(state.bodies.len()), 0, 0, 0);
-    for body in &mut state.bodies {
-        if !shown(body) || body.body.is_mesh() {
-            meshes += usize::from(shown(body));
-            keep.push(true);
+/// (`cut`: [`ModelBody::section`], which remembers the cut), and a body with nothing left left out;
+/// and how many shown mesh bodies are drawn whole, having no faces to cut. Without planes, `world`
+/// as it is. The bodies are cut side by side, as a drawing's section view cuts them, each by its
+/// planes in turn; an error is the first failing body's in the state's order.
+fn sectioned(
+    world: Arc<ModelState>,
+    planes: &[Plane],
+    shown: impl Fn(&ModelBody) -> bool,
+    cut: impl Fn(&ModelBody, &Plane) -> solidcraft_doc::Result<Option<ModelBody>> + Sync,
+) -> Result<(Arc<ModelState>, usize)> {
+    let Some((first, rest)) = planes.split_first() else { return Ok((world, 0)) };
+    let mut meshes = 0;
+    let mut to_cut = Vec::new();
+    for (index, body) in world.bodies.iter().enumerate() {
+        if !shown(body) {
             continue;
         }
-        cut += 1;
-        let mut kept = Some(body.clone());
-        for plane in planes {
-            let Some(whole) = kept else { break };
-            kept = whole.section(plane).map_err(|e| bad(CMD, format!("the section can't cut {}: {e}", body.name)))?;
-        }
-        keep.push(kept.is_some());
-        if let Some(kept) = kept {
-            left += 1;
-            *body = kept;
+        if body.body.is_mesh() {
+            meshes += 1;
+        } else {
+            to_cut.push((index, body));
         }
     }
-    if cut > 0 && left == 0 && meshes == 0 {
+    // A body is cut where it lies, not cloned first: each cut makes a new body.
+    let cut_one = |body: &ModelBody| -> std::result::Result<Option<ModelBody>, String> {
+        let says = |e: solidcraft_doc::DocError| format!("the section can't cut {}: {e}", body.name);
+        let mut kept = cut(body, first).map_err(says)?;
+        for plane in rest {
+            let Some(whole) = &kept else { break };
+            kept = cut(whole, plane).map_err(says)?;
+        }
+        Ok(kept)
+    };
+    let outcomes: Vec<Result<Option<ModelBody>>> = if to_cut.len() > 1 {
+        solidcraft_kernel::map_with_local_pools(&to_cut, mesh_lines::WORKERS, |&(_, body)| Ok(cut_one(body)))
+            .into_iter()
+            .map(|outcome| outcome.map_err(crate::EngineError::from).and_then(|kept| kept.map_err(|e| bad(CMD, e))))
+            .collect()
+    } else {
+        to_cut.iter().map(|&(_, body)| cut_one(body).map_err(|e| bad(CMD, e))).collect()
+    };
+    let mut state = ModelState::clone(&world);
+    let mut keep = vec![true; state.bodies.len()];
+    let mut left = 0;
+    for (&(index, _), outcome) in to_cut.iter().zip(outcomes) {
+        let kept = outcome?;
+        left += usize::from(kept.is_some());
+        if let Some(slot) = keep.get_mut(index) {
+            *slot = kept.is_some();
+        }
+        if let (Some(kept), Some(slot)) = (kept, state.bodies.get_mut(index)) {
+            *slot = kept;
+        }
+    }
+    if !to_cut.is_empty() && left == 0 && meshes == 0 {
         return Err(bad(CMD, "the section cuts away every visible body: move or flip its planes"));
     }
     let mut kept = keep.into_iter();

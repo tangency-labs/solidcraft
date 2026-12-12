@@ -2,6 +2,7 @@
 //! from each other join without any intersection work, their records side by side.
 
 use crate::placement::Rigid;
+use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcore_record::brep::part;
 use solidcraft_geom::prelude::*;
@@ -202,28 +203,7 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
         if any_two_meet(&inner_boxes) {
             return Ok(None);
         }
-        // Copies of one template share a single `source_bounds` cell; only fan out on threads when
-        // more than one distinct bounds cell still needs SMLib measurement.
-        let distinct_cold = {
-            let mut seen = std::collections::HashSet::new();
-            for b in bodies {
-                if let Some(k) = b.cold_bounds_key() {
-                    seen.insert(k);
-                    if seen.len() > 1 {
-                        break;
-                    }
-                }
-            }
-            seen.len()
-        };
-        let mut entries: Vec<(solidcraft_geom::Aabb3, bool)> = if distinct_cold > 1 {
-            crate::par::map_on_threads(bodies, 16, |b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact)))
-                .into_iter()
-                .map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into()))))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            bodies.iter().map(|b| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact))).collect::<Result<Vec<_>>>()?
-        };
+        let mut entries = grown_bounds(bodies)?;
         let mut candidates: Vec<(usize, usize)> = Vec::new();
         if any_two_meet_pairs(&entries, &mut candidates) {
             return Ok(None);
@@ -265,6 +245,41 @@ pub fn union_apart(bodies: &[Body]) -> Result<Option<Body>> {
         }
         join_apart(bodies)
     })
+}
+
+/// Each body's [`Body::conservative_bounds`] grown by twice its tolerance, in body order, as
+/// [`union_apart`] compares them; the first error in body order. Copies of one template share
+/// one bounds cell, so they go on threads only when more than one cell is still to measure, in
+/// the order of [`cold_cells_first`].
+pub(crate) fn grown_bounds(bodies: &[Body]) -> Result<Vec<(solidcraft_geom::Aabb3, bool)>> {
+    let grown = |b: &Body| b.conservative_bounds().map(|(bb, exact)| (bb.inflated(2.0 * b.tolerance()), exact));
+    let (order, cells) = cold_cells_first(bodies);
+    if cells < 2 {
+        return bodies.iter().map(grown).collect();
+    }
+    let measured = crate::par::map_on_threads(&order, 16, |&i| bodies.get(i).map(grown));
+    let mut done: Vec<(usize, Option<Option<Result<_>>>)> = order.into_iter().zip(measured).collect();
+    done.sort_unstable_by_key(|(i, _)| *i);
+    done.into_iter().map(|(_, r)| r.flatten().unwrap_or_else(|| Err(KernelError::Internal("parallel bounds worker failed".into())))).collect()
+}
+
+/// The order in which threads that pull items in turn measure `bodies`' boxes: first one body
+/// per bounds cell still to measure, then the rest, each part in body order; and the number of
+/// such cells. Copies of one template share its cell (#28853): in body order every thread took a
+/// copy of the first template and waited on its cell, so the templates were measured one after
+/// another. The order changes only who waits: each body's box is the same.
+pub(crate) fn cold_cells_first(bodies: &[Body]) -> (Vec<usize>, usize) {
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut first, mut rest) = (Vec::new(), Vec::new());
+    for (i, b) in bodies.iter().enumerate() {
+        match b.cold_bounds_key() {
+            Some(cell) if seen.insert(cell) => first.push(i),
+            _ => rest.push(i),
+        }
+    }
+    let cells = first.len();
+    first.extend(rest);
+    (first, cells)
 }
 
 /// A box of points guaranteed to lie on B-rep body `x`: its vertices, exact world-space extrema
@@ -588,7 +603,7 @@ pub fn transform(body: &Body, translate: Vec3, origin: Vec3, axis: Vec3, angle: 
     }
     // Same motion as a matrix: rotate about the line through `origin`, then translate.
     let ax = if angle.abs() > 1e-12 { axis.normalized().ok_or_else(|| KernelError::Invalid("rotation axis".into()))? } else { Vec3::Z };
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (angle.det_cos(), angle.det_sin());
     let t = 1.0 - c;
     let r = [
         [t * ax.x * ax.x + c, t * ax.x * ax.y + s * ax.z, t * ax.x * ax.z - s * ax.y],

@@ -37,12 +37,10 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
         size_by_leg: state.size_by_leg,
         groove: GROOVES.get(state.groove).copied().unwrap_or("v").into(),
         penetration: if state.partial_penetration { "partial" } else { "full" }.into(),
-        face: match state.face {
-            Face::Flat => "flat",
-            Face::Convex => "convex",
-            Face::Concave => "concave",
-        }
-        .into(),
+        face: face_name(state.face).into(),
+        // halves of different shapes show no contour (W23)
+        different_halves: state.different_halves,
+        face2: Some(face_name(state.face2).into()),
         side: if on_other_side(state) { "other" } else { "arrow" }.into(),
         spans,
         staggered: state.staggered,
@@ -53,6 +51,14 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
         ..Default::default()
     }
     .symbol()
+}
+/// A face's saved name.
+pub(crate) fn face_name(face: Face) -> &'static str {
+    match face {
+        Face::Flat => "flat",
+        Face::Convex => "convex",
+        Face::Concave => "concave",
+    }
 }
 /// Manufacturing side: the arrow side or the other side of the joint.
 fn on_other_side(state: &WeldPanelState) -> bool {

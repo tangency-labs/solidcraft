@@ -20,6 +20,9 @@ pub enum KernelError {
     CoordinateCeiling,
     #[error("the operation failed: {0}")]
     Failed(String),
+    /// A full check refused a cut at a uniquely identified original target face.
+    #[error("the operation failed: {detail}")]
+    GrazingCut { detail: String, target_id: usize, face: usize },
     /// A call of the solidcore wrapper that failed, with the wrapper's error kept as the
     /// interface's data (the adapter's `call_error`: its words and the status it stands for): `call` names
     /// the step (`SMLib chamfer: operation`), `error` is what the wrapper gave, and `note` is what
@@ -105,7 +108,7 @@ pub fn fold_wall_bound(radius: f64) -> f64 {
     }
     // the step in micrometres: 10 from 0.1 mm up, else a tenth of the radius's leading digit
     let um = radius * 1000.0;
-    let step = if radius >= 0.1 { 10.0 } else { 10f64.powf(um.log10().floor() - 1.0) };
+    let step = if radius >= 0.1 { 10.0 } else { cad_geom::det::powf(10.0, cad_geom::det::log10(um).floor() - 1.0) };
     (um / step).ceil() * step / 1000.0
 }
 
@@ -123,22 +126,23 @@ pub const BREP_COORDINATE_CEILING: &str = "non-finite or excessive coordinate";
 
 impl KernelError {
     /// The words after "the operation failed: " of the operation's failure:
-    /// [`KernelError::Failed`]'s, or a failed call of the solidcore wrapper's
+    /// [`KernelError::Failed`]'s, [`KernelError::GrazingCut`]'s, or a failed call of the solidcore wrapper's
     /// ([`KernelError::Wrapper`]). `None` for any other error.
     pub fn failed_words(&self) -> Option<String> {
         match self {
-            KernelError::Failed(m) => Some(m.clone()),
+            KernelError::Failed(m) | KernelError::GrazingCut { detail: m, .. } => Some(m.clone()),
             KernelError::Wrapper { call, error, note } => Some(wrapper_words(call, error, note)),
             _ => None,
         }
     }
 
-    /// The operation's failure ([`KernelError::Failed`], [`KernelError::Wrapper`]) with `words`
+    /// The operation's failure ([`KernelError::Failed`], [`KernelError::GrazingCut`], [`KernelError::Wrapper`]) with `words`
     /// said after its own; a failed wrapper call keeps its error whole. Any other error as it is.
     #[must_use]
     pub fn failed_and(self, words: &str) -> KernelError {
         match self {
             KernelError::Failed(m) => KernelError::Failed(m + words),
+            KernelError::GrazingCut { detail, target_id, face } => KernelError::GrazingCut { detail: detail + words, target_id, face },
             KernelError::Wrapper { call, error, note } => KernelError::Wrapper { call, error, note: note + words },
             e => e,
         }
@@ -181,7 +185,7 @@ impl From<KernelError> for BackendError {
                 BackendError::TooLarge { why, largest }
             }
             KernelError::Internal(m) => BackendError::Internal(m),
-            KernelError::Failed(m) => BackendError::Failed(m),
+            KernelError::Failed(m) | KernelError::GrazingCut { detail: m, .. } => BackendError::Failed(m),
             KernelError::Wrapper { call, error, note } => BackendError::Failed(wrapper_words(&call, &error, &note)),
             // The words after "the operation failed: ", so the way back reads the same.
             KernelError::Lip(r) => BackendError::Failed(format!("raising a band: {r}")),
@@ -273,6 +277,10 @@ mod tests {
         assert_eq!(wrapper.failed_words().as_deref(), Some("SMLib chamfer: operation: SMLib status 1001; try a smaller size"));
         assert_eq!(wrapper.wrapper_status(), Some(1001));
         assert_eq!(KernelError::Failed("a".into()).failed_and("b"), KernelError::Failed("ab".into()));
+        let cut = KernelError::GrazingCut { detail: "Bad CurveCusp".into(), target_id: 11, face: 2 };
+        assert_eq!(cut.failed_words().as_deref(), Some("Bad CurveCusp"));
+        assert_eq!(BackendError::from(cut.clone()), BackendError::Failed("Bad CurveCusp".into()));
+        assert_eq!(cut.failed_and("; hint"), KernelError::GrazingCut { detail: "Bad CurveCusp; hint".into(), target_id: 11, face: 2 });
         let sized = KernelError::TooLarge(format!("the round leaves the face; {}", largest_fit_note("radius", 3.0)));
         assert_eq!((sized.largest_fit(), sized.blend_fit()), (Some(3.0), Some(BlendFit::Radius(3.0))));
     }

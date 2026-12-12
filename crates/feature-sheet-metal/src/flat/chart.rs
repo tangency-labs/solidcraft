@@ -14,10 +14,11 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_2;
 
 use cad_values::{Loop2, Region2, Seg2, Vec2};
-use solidcore_record::brep::{Curve2, Frame, Surface as Placed};
+use solidcraft_kernel::api::record::brep::{Curve2, Frame, Surface as Placed};
 use solidcraft_kernel::developables::{DevelopRefused, FlatEdge, chart_jacobian, chart_param, chart_point, flatten_curves};
 use solidcraft_kernel::profiles::seg_spans;
 use solidcraft_math::prelude::*;
@@ -73,7 +74,7 @@ impl Flatten {
                     return Err(PanelRefusal::ConeHalfAngle);
                 }
                 let surface = Placed::Cone { frame: AXES, radius_at_origin: 0.0, half_angle };
-                Ok(Flatten::Cone { surface, depth: depth(material_inward), cos: half_angle.cos() })
+                Ok(Flatten::Cone { surface, depth: depth(material_inward), cos: half_angle.det_cos() })
             }
         }
     }
@@ -267,6 +268,8 @@ fn refusal(e: DevelopRefused) -> PanelRefusal {
 mod tests {
     use super::{FOLLOW_TOL, Flatten, Loop2, ROLL_K, Region2, Seg2, Vec2};
     use crate::flat::{PanelRefusal, Sheet, Surface};
+    use cad_geom::det;
+    use cad_geom::det::DetMath;
     use solidcraft_math::prelude::*;
 
     fn from_angle(a: f64) -> Vec2 {
@@ -309,8 +312,8 @@ mod tests {
                 let map = Flatten::of(&Surface::Cone { half_angle, material_inward: inward }, &sheet()).unwrap();
                 let h = if inward { -(1.0 - ROLL_K) * T } else { ROLL_K * T };
                 for p in [Vec2::new(40.0, 0.0), Vec2::new(90.0, 5.5), Vec2::new(65.0, -2.0), Vec2::new(1234.5, 3.0)] {
-                    let rho = p.x + h / f64::tan(half_angle);
-                    let want = from_angle(p.y * f64::sin(half_angle)) * rho;
+                    let rho = p.x + h / det::tan(half_angle);
+                    let want = from_angle(p.y * det::sin(half_angle)) * rho;
                     let got = map.point(p).unwrap();
                     let ulp = f64::from_bits(rho.to_bits() + 1) - rho;
                     let tol = 4.0 * ulp;
@@ -329,12 +332,12 @@ mod tests {
         let half_angle = std::f64::consts::FRAC_PI_6;
         let map = Flatten::of(&Surface::Cone { half_angle, material_inward: false }, &sheet()).unwrap();
         let (a, b) = (Vec2::new(100.0, 0.0), Vec2::new(200.0, 1.0));
-        let (sin, shift) = (f64::sin(half_angle), ROLL_K * T / f64::tan(half_angle));
+        let (sin, shift) = (det::sin(half_angle), ROLL_K * T / det::tan(half_angle));
         let spiral = |t: f64| {
             let p = a.lerp(b, t);
             from_angle(p.y * sin) * (p.x + shift)
         };
-        let along = |q: Vec2| (q.y.atan2(q.x) / sin - a.y) / (b.y - a.y);
+        let along = |q: Vec2| (q.y.det_atan2(q.x) / sin - a.y) / (b.y - a.y);
         let (flat, from) = map.region(&one_loop(vec![Seg2::Line { a, b }])).unwrap();
         let segs = &flat.outer.segs;
         assert!(segs.len() > 1 && segs.iter().all(|s| matches!(s, Seg2::Cubic { .. })), "{segs:?}");
@@ -358,7 +361,7 @@ mod tests {
         for inward in [false, true] {
             let map = Flatten::of(&Surface::Cone { half_angle, material_inward: inward }, &sheet()).unwrap();
             let h = if inward { -(1.0 - ROLL_K) * T } else { ROLL_K * T };
-            let (sin, shift) = (f64::sin(half_angle), h / f64::tan(half_angle));
+            let (sin, shift) = (det::sin(half_angle), h / det::tan(half_angle));
             for p in [Vec2::new(40.0, 0.5), Vec2::new(90.0, 5.5)] {
                 for v in [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.6, 0.8)] {
                     let out = from_angle(p.y * sin);

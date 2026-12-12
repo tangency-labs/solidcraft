@@ -7,6 +7,7 @@ use crate::{
     schema::{TypedContract, output_schema_for},
 };
 use serde_json::Value;
+use solidcraft_io::vfs::same_file;
 use std::path::Path;
 
 const TRANSFER_CONTRACT: TypedContract<FileTransferParams> = TypedContract::new();
@@ -40,17 +41,6 @@ pub static COMMANDS: &[CommandSpec] = &[
 /// ran (`Session::execute`, #6651), which is also what the contract check uses.
 fn arg<'a>(p: &'a Value, key: &str) -> Result<&'a str> {
     str_(p, key).filter(|s| !s.trim().is_empty() && s.len() < 4096 && !s.contains('\0')).ok_or_else(|| bad("", format!("A valid {key} is required")))
-}
-
-pub(crate) fn same_file(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let (Ok(a), Ok(b)) = (solidcraft_io::vfs::canonicalize(a), solidcraft_io::vfs::canonicalize(b)) {
-        return a == b;
-    }
-    false
 }
 
 /// Refuse removal of an open design or a file referenced by its linked components. A link the
@@ -422,9 +412,27 @@ mod tests {
         assert!(!uses_file(&s, part.to_str().unwrap()));
         // Only the open design itself and the file were resolved: two calls, none for a link.
         assert_eq!(solidcraft_io::vfs::file_calls() - calls, 2, "a refused link path was resolved");
+        // A refused file parameter is not resolved either, to compare it with the open design (#27594).
+        let calls = solidcraft_io::vfs::file_calls();
+        for path in [r"\\server\share\part.sc", "//server/share/part.sc", r"\\.\pipe\p.sc"] {
+            assert!(!uses_file(&s, path), "{path}");
+        }
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused file parameter was resolved");
         // An allowed link is still compared, and still guards its file.
         s.doc_mut().links.insert(5, solidcraft_doc::DesignLink { path: "Part.solidcraft".into(), feature: 1, ..Default::default() });
         assert!(uses_file(&s, part.to_str().unwrap()));
+    }
+
+    /// The open design is guarded by any spelling of its path, also once its file is gone (the
+    /// session still edits it): the same answer the window's tabs give (#27594).
+    #[test]
+    fn library_guard_matches_the_open_design_by_any_spelling_of_its_path() {
+        let f = Fixture::new();
+        let mut s = session();
+        let gone = f.0.join("Gone.solidcraft");
+        s.path = Some(gone.to_string_lossy().into_owned());
+        assert!(uses_file(&s, f.0.join("./Gone.solidcraft").to_str().unwrap()));
+        assert!(!uses_file(&s, f.0.join("Other.solidcraft").to_str().unwrap()));
     }
 
     #[test]

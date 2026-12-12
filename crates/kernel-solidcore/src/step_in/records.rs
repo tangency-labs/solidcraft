@@ -526,6 +526,7 @@ fn renumbered(nodes: &[StepNode], kept: &[Option<usize>], made: &[ImportedBody])
             left_out.sort_by_key(|l| l.at);
             StepNode {
                 name: n.name.clone(),
+                occurrence: n.occurrence.clone(),
                 transform: n.transform,
                 metadata: n.metadata.clone(),
                 bodies,
@@ -650,6 +651,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
     }
     let tree = vec![StepNode {
         name: product_name.to_string(),
+        occurrence: None,
         transform: super::IDENTITY,
         metadata: StepMetadata::default(),
         bodies: (0..imported_bodies.len()).collect(),

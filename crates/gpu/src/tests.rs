@@ -1,5 +1,5 @@
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::EvaluateMesh as _;
+use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use solidcraft_kernel::{Body, BoolOp};
 use solidcraft_kernel_api::Vec3;
 
@@ -411,7 +411,7 @@ fn higher_order_rational_pole_normals_match_their_exact_plane_on_the_gpu() {
                             let uv = if swap { [t, pole] } else { [pole, t] };
                             let surface_id = plan.surfaces.len() as u32;
                             plan.surfaces.push(surface.clone());
-                            plan.faces.push(solidcraft_geom::tess::FacePlan {
+                            plan.faces.push(solidcraft_kernel::services::tess::FacePlan {
                                 face: surface_id,
                                 surface: Some(surface_id),
                                 uv: vec![uv],
@@ -512,7 +512,7 @@ fn a_spheres_pole_normal_is_the_surfaces_normal_on_the_gpu() {
 #[test]
 fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
     let Some(gpu) = gpu() else { return };
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     ok(session.execute("solid.cone", &serde_json::json!({"radius": 10, "height": 20})));
     let state = session.model.state();
     let body = ok(state.bodies.first().ok_or("no cone"));
@@ -672,7 +672,7 @@ fn bench_plate() {
 /// Plans that use every packed field: a plane face with a pinned node, a flipped rational NURBS
 /// face closed along u, and a revolved face with its parameters swapped under a mirroring transform.
 fn synthetic_plans() -> Vec<KernelPlan> {
-    use solidcraft_geom::tess::{EvalCurve, EvalSurface, FacePlan, to_kernel};
+    use solidcraft_kernel::services::tess::{EvalCurve, EvalSurface, FacePlan, to_kernel};
     let plane = EvalSurface::Plane {
         origin: to_kernel(Vec3::new(1.0, 2.0, 3.0)),
         du: to_kernel(Vec3::new(0.5, 0.0, 0.0)),

@@ -126,7 +126,3 @@ fn paste_components(
     s.accept_computed(scratch)?;
     Ok(json!({"paths": made, "component": to}))
 }
-
-#[cfg(test)]
-#[path = "component_foreign_tests.rs"]
-mod tests;

@@ -43,6 +43,7 @@ fn fixture() -> (Session, String, usize, usize) {
         settings: ViewOverrides { scale: Some("1:1".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -612,6 +613,75 @@ fn step_export_with_pmi_writes_datums_and_frames_on_their_faces_and_lists_the_re
     assert!(refused(&mut s, "file.export_step", json!({"path": plain.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true or false"));
 }
 
+/// RFC 0025 S4: export with PMI, insert the file with `pmi: true`, export again: the datums
+/// (on faces and an edge) and the frames come back on the imported faces and edges, with their
+/// letters, characteristics, zones, modifiers and datums, every reference found; the second
+/// export writes the same datums and tolerances. Dimensions are listed as not brought in yet.
+#[test]
+fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
+    let mut s = model_fixture();
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for at in [[40.0, 20.0, 0.0], [0.0, 20.0, 15.0], [40.0, 40.0, 25.0]] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 30]}}, "at": [20, 40]}));
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [46, 20, 15]}, "at": [60, 40], "characteristic": "cylindricity", "tolerance_mm": 0.02}),
+    );
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [80, 20, 15]}, "at": [90, 0], "characteristic": "perpendicularity", "tolerance_mm": 0.1,
+               "datums": [{"letters": "A"}, {"letters": "B", "material": "least"}]}),
+    );
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"edge": {"edge": [20, 0, 0]}}, "at": [20, -20], "characteristic": "straightness", "tolerance_mm": 0.01}),
+    );
+    run(
+        &mut s,
+        "sketch.dimension",
+        json!({"sketch": plane, "entities": [{"edge": [46, 0, 15], "body": "Box"}], "type": "diameter", "text_at": [60, 30]}),
+    );
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-import-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Box.step");
+    let wrote = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    assert_eq!((wrote["pmi"]["datums"].as_u64(), wrote["pmi"]["tolerances"].as_u64()), (Some(4), Some(3)), "{wrote}");
+
+    let mut t = Session::default();
+    let plain = run(&mut t, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert!(plain.get("pmi").is_none(), "no PMI without `pmi`: {plain}");
+    assert!(t.doc.annotations.planes.is_empty());
+    let mut t = Session::default();
+    let reply = run(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let pmi = &reply["pmi"];
+    assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(4), Some(3)), "{reply}");
+    let not_read: Vec<&str> = pmi["not_read"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(not_read.len(), 1, "{not_read:?}");
+    assert!(not_read[0].contains("dimensions are not brought in yet"), "{not_read:?}");
+    let list = run(&mut t, "annotation.list", json!({}));
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 7, "{list}");
+    assert!(items.iter().all(|i| i["status"] == "ok"), "every reference is found: {list}");
+    let mut letters: Vec<&str> = items.iter().filter(|i| i["kind"] == "datum").filter_map(|i| i["text"].as_str()).collect();
+    letters.sort_unstable();
+    assert_eq!(letters, ["A", "B", "C", "D"], "{list}");
+    let mut texts: Vec<&str> = items.iter().filter(|i| i["kind"] == "frame").filter_map(|i| i["text"].as_str()).collect();
+    texts.sort_unstable();
+    assert_eq!(texts, ["⌭ | 0.02", "⏤ | 0.01", "⟂ | 0.1 | A | BⓁ"], "{list}");
+    // Exported again, the same datums and tolerances are written.
+    let again = dir.join("Again.step");
+    let rewrote = run(&mut t, "file.export_step", json!({"path": again.to_string_lossy(), "pmi": true, "bodies": reply["bodies"]}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((rewrote["pmi"]["datums"].as_u64(), rewrote["pmi"]["tolerances"].as_u64()), (Some(4), Some(3)), "{rewrote}");
+    assert!(rewrote["pmi"].get("not_written").is_none(), "{rewrote}");
+    assert!(refused(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true"));
+}
+
 /// RFC 0025 S3: a datum and a frame on model edges are written on those edges: datum A's
 /// feature and the straightness frame's toleranced feature each have one usage, of an
 /// `EDGE_CURVE`, the frame's a different one from the datum's.
@@ -1053,5 +1123,36 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     assert!(s.folder_hidden("c0/annotations/welds"));
     for key in ["c0/annotations/widgets", "c0/annotations/frames/x", "o:4/annotations/frames"] {
         refused(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
+    }
+}
+
+/// A view's feature control frames and datum features turn with it, as its notes and balloons do:
+/// their places, and a face's leader end, are paper offsets from its centre, so a turn of 90 degrees
+/// takes one at (10, 40) to (-40, 10), and turning back takes it home. Left unturned, a frame stood
+/// where it was on the sheet while the edge it points at turned away.
+#[test]
+fn a_turned_views_frames_and_datums_turn_with_it() {
+    let (mut s, view, top, _) = fixture();
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
+    let datum = id(run(&mut s, DATUM_ADD, json!({"view": view, "controls": edge(top), "at": [0, 30]})), "datum");
+    let on_edge = json!({"view": view, "controls": edge(top), "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = id(run(&mut s, FRAME_ADD, on_edge), "frame");
+    let on_face = json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [20, -40], "characteristic": "cylindricity", "tolerance_mm": 0.05});
+    let face = id(run(&mut s, FRAME_ADD, on_face), "frame");
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        let end = match &d.feature_frame(face).unwrap().controls {
+            solidcraft_doc::drawing::gdt::Controls::Face { end, .. } => *end,
+            other => panic!("not a face: {other:?}"),
+        };
+        [d.datum_feature(datum).unwrap().at, d.feature_frame(frame).unwrap().at, d.feature_frame(face).unwrap().at, end]
+    };
+    for (rotation, want) in [
+        (90, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (450, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (0, [[0.0, 30.0], [10.0, 40.0], [20.0, -40.0], [6.0, 0.0]]),
+    ] {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
+        assert_eq!(places(&s), want, "{rotation}");
     }
 }

@@ -1,41 +1,61 @@
 //! The router's planar projection ([`solidcraft_kernel_api::Projections`]), as
 //! `solidcraft_kernel::projection`: sketch curves carried between planes, body edges read in a
 //! plane as sketch geometry, and projected outlines tidied.
+// The stub build answers without reading the arguments.
+#![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
+use solidcraft_kernel_api::OpKind;
+#[cfg(feature = "solidcore")]
+use solidcraft_kernel_api::Projections;
 use solidcraft_kernel_api::record::brep::{Brep, Curve};
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{OpKind, Projections};
 
 pub use solidcraft_kernel_api::projection::ProjectionRefused;
 pub use solidcraft_kernel_api::record::projection::{OutlinePiece, PlanarPiece, PlanarSpline, PlaneRelation, Projection};
 
+#[cfg(not(feature = "solidcore"))]
+use crate::stub::{NO_KERNEL, unanswered};
 use crate::{Which, which};
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The budget of one body's big nets ([`is_big_net`]): a caller that reads many edges of one body
 /// starts at this and passes it to each read ([`project_curve_within`]).
+#[cfg(feature = "solidcore")]
 pub const NET_WORK: usize = <Solidcore as Projections>::NET_WORK;
+/// The stub build reads no nets, so it has no budget to spend.
+#[cfg(not(feature = "solidcore"))]
+pub const NET_WORK: usize = 0;
 
 /// Whether `curve` is a big net: a spline of more than 4096 controls, whose reads and the merges
 /// of what is read from it are paid from the body's budget ([`NET_WORK`]).
 #[must_use]
 pub fn is_big_net(curve: &Curve) -> bool {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.is_big_net(curve),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::is_big_net", false),
     }
 }
 
 /// How `source` stands to `target`: parallel normals, seen edge on, an orientation reversed.
 pub fn plane_relation(source: &Plane, target: &Plane) -> PlaneRelation {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.plane_relation(source, target),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::plane_relation", PlaneRelation { parallel: false, edge_on: false, flip: false }),
     }
 }
 
 /// Points of `source` projected along `target`'s normal into `target`'s coordinates.
 pub fn project_points(source: &Plane, target: &Plane, points: &[Vec2]) -> Vec<Vec2> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.project_points(source, target, points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::project_points", Vec::new()),
     }
 }
 
@@ -51,7 +71,10 @@ pub fn project_control(
     max_coord: f64,
 ) -> Result<Vec<Projection>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.project_control(source, target, points, degree, metadata, collapse, max_coord),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -64,7 +87,10 @@ pub fn project_beziers(
     max_coord: f64,
 ) -> Result<Vec<Projection>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.project_beziers(source, target, pieces, collapse, max_coord),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -79,7 +105,10 @@ pub fn project_fit(
     max_coord: f64,
 ) -> Result<Vec<Projection>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.project_fit(source, target, points, periodic, limit, collapse, max_coord),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -87,14 +116,20 @@ pub fn project_fit(
 /// project to circles, arcs, ellipses or lines.
 pub fn project_arcs(source: &Plane, target: &Plane, arcs: &[Seg2], max_coord: f64) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.project_arcs(source, target, arcs, max_coord),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
 /// Pieces read in `target` classified into sketch geometry, splines past `limit` points split.
 pub fn classify_pieces(target: &Plane, pieces: &[PlanarPiece], limit: usize, max_coord: f64) -> Result<Vec<Projection>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.classify_pieces(target, pieces, limit, max_coord),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -111,7 +146,10 @@ pub fn classify_pieces_within(
     nets: &mut usize,
 ) -> Result<Vec<Projection>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.classify_pieces_within(target, pieces, limit, max_coord, nets),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -127,7 +165,10 @@ pub fn project_curve(
     work: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.project_curve(curve, interval, forward, ends, plane, tol, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -146,7 +187,10 @@ pub fn project_curve_within(
     nets: &mut usize,
 ) -> Option<Vec<PlanarPiece>> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.project_curve_within(curve, interval, forward, ends, plane, tol, work, nets),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 
@@ -162,7 +206,10 @@ pub fn projected_part(
     max_coord: f64,
 ) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.projected_part(curve, interval, ends, plane, tol, limit, max_coord),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -177,7 +224,10 @@ pub fn projected_edge(
     max_coord: f64,
 ) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.projected_edge(body, plane, index, tol, limit, max_coord),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -193,7 +243,10 @@ pub fn projected_edge_within(
     nets: &mut usize,
 ) -> Result<Option<Vec<Projection>>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.projected_edge_within(body, plane, index, tol, limit, max_coord, nets),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }
 
@@ -202,7 +255,10 @@ pub fn projected_edge_within(
 /// conics as arcs of their circle, joined.
 pub fn tidy_stretch(geom: Vec<OutlinePiece>) -> Vec<OutlinePiece> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.tidy_stretch(geom),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::tidy_stretch", geom),
     }
 }
 
@@ -210,28 +266,40 @@ pub fn tidy_stretch(geom: Vec<OutlinePiece>) -> Vec<OutlinePiece> {
 /// of their circle, joined.
 pub fn tidy_silhouette(geom: Vec<OutlinePiece>) -> Vec<OutlinePiece> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.tidy_silhouette(geom),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::tidy_silhouette", geom),
     }
 }
 
 /// Whether `p` lies within `tol` of the piece `g`.
 pub fn near(g: &OutlinePiece, p: Vec2, tol: f64) -> bool {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.near(g, p, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::near", false),
     }
 }
 
 /// The pieces, an end within `gap` of an end met before moved onto it.
 pub fn meet_at_shared_ends(geom: Vec<OutlinePiece>, gap: f64) -> Vec<OutlinePiece> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.meet_at_shared_ends(geom, gap),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::meet_at_shared_ends", geom),
     }
 }
 
 /// The pieces, those that coincide within `tol` drawn once.
 pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.drop_coincident(geom, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::drop_coincident", geom),
     }
 }
 
@@ -239,6 +307,9 @@ pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
 /// `tol` times (1 + its size); `None` when none of them cuts it.
 pub fn split_spline_at(spline: &PlanarSpline, at: &[Vec2], tol: f64) -> Result<Option<Vec<PlanarSpline>>, ProjectionRefused> {
     match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.split_spline_at(spline, at, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(ProjectionRefused(NO_KERNEL.into())),
     }
 }

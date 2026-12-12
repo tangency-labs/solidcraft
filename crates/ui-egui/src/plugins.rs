@@ -250,7 +250,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
     let path = dir.join("plugin.json");
     let meta = std::fs::symlink_metadata(&path).map_err(|_| "no plugin.json".to_string())?;
     if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
-        return Err("plugin.json is missing or larger than 64 KiB".into());
+        return Err("plugin.json is missing or larger than 128 KiB".into());
     }
     let (parsed, approval) = read_package_listed(dir, folder)?;
     let of = |kind: solidcraft_engine::plugin::shader::ShaderKind| -> Vec<(String, String)> {

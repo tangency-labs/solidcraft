@@ -38,7 +38,9 @@ use solidcore::offset::offset_executive::p2::{
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_faces::{OffsetFacesExecutive, OffsetFacesRefusal};
 use solidcore::offset::thin_features::shell_brep;
-use solidcore::offset::wall_room::{shell_wall_room, shell_wall_room_of_proved, WallRoom};
+use solidcore::offset::wall_room::{
+    face_offset_room_of_proved, shell_wall_room, shell_wall_room_of_proved, WallRoom,
+};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
@@ -54,6 +56,13 @@ use solidcore::offset::draft::drafted_through;
 
 /// The largest offset distance or wall the operations take.
 const MAX_DISTANCE: f64 = 1e6;
+
+/// What a ring move that failed once built leaves to its call (#27064, review of #28584): `Some`
+/// the error that stops the call, a cancellation or spent fuel; `None` for any other failure,
+/// after which the face moves the general way (the ring's edit rolled back with the body).
+fn ring_failed(e: Error) -> Option<Error> {
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. }).then_some(e)
+}
 
 /// An offset's kernel error as the operation's: its offset refusal where it is one
 /// ([`typed`]); a face's surface the kernel refuses to extend as far as the faces beside it
@@ -280,6 +289,9 @@ fn offset_refused(
         // a rounded offset's tube that folds (#13685): the wall is the tube's radius
         OffsetFailure::TubeFolds { largest, .. } => return Error::WallFolds { largest, at: None },
         OffsetFailure::WallsTouch { .. } => return Error::WallsTouch,
+        OffsetFailure::SectionOrderLost {
+            distance, limit, ..
+        } => OffsetRefusal::SectionOrderLost { distance, limit },
         OffsetFailure::EdgeVanishes { .. } => OffsetRefusal::EdgeVanishes,
         // (the kernel's fold kind also covers an offset not certified regular, which is no
         // fold: its own reason, #14783)
@@ -498,17 +510,6 @@ fn bare_room(
     Ok(bare(room(k, b, open, wall)?))
 }
 
-/// [`bare_room`] of a body proved a valid solid facing out just before, unchanged since
-/// ([`room_of_proved`]).
-fn bare_room_of_proved(
-    k: &mut Kernel,
-    b: &mut Brep,
-    open: &[FaceId],
-    wall: f64,
-) -> solidcore::Result<Result<()>> {
-    Ok(bare(room_of_proved(k, b, open, wall)?))
-}
-
 /// A room refusal as the bare [`Error::NoRoom`].
 fn bare(room: Result<()>) -> Result<()> {
     room.map_err(|e| match e {
@@ -706,12 +707,6 @@ pub fn offset_faces_with(
         }
         // faces moved in: the body must reach deeper than the move behind them
         if distance < 0.0 {
-            let others: Vec<FaceId> = b
-                .face_list()
-                .iter()
-                .copied()
-                .filter(|f| !picked.contains(f))
-                .collect();
             #[allow(
                 clippy::float_arithmetic,
                 reason = "the asked distance's size: a sign, not geometry"
@@ -719,15 +714,39 @@ pub fn offset_faces_with(
             let inward = -distance;
             // (Proved: the expect above proved the body, or read its proof, so it is not proved
             // again; Closed: its orientation is taken as given)
-            if let Err(e) = bare_room_of_proved(k, b, &others, inward)? {
+            if let Err(e) = bare(room_answer(
+                face_offset_room_of_proved(k, b, &picked, inward)?,
+                inward,
+            )) {
                 return Ok(Err(e));
             }
         }
-        let mut exec = OffsetFacesExecutive::new();
-        if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
-            return Ok(Err(
-                faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
-            ));
+        // (#27064) a whole cylinder wall between two planes square to its axis (a drilled hole,
+        // a turned boss) moves by one Boolean with the ring between its radii, not by the
+        // general move's intersections over the whole body. Anything else (the ring's guards
+        // answer `None` before building) moves the general way, and so does a ring that fails
+        // once built (`ring_failed`): its edit is rolled back with the body, so the general move
+        // starts from the body as it was, and the ring never refuses a wall the general move
+        // would move. A cancelled call, or one out of fuel, stops there.
+        let ring = match picked.as_slice() {
+            [f] => match solidcore::topology::brep::local_operation::offset_complete_cylinder(
+                k, b, *f, distance,
+            ) {
+                Ok(found) => found.is_some(),
+                Err(e) => match ring_failed(status(e, &in_order(order))) {
+                    Some(stop) => return Ok(Err(stop)),
+                    None => false,
+                },
+            },
+            _ => false,
+        };
+        if !ring {
+            let mut exec = OffsetFacesExecutive::new();
+            if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
+                return Ok(Err(
+                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
+                ));
+            }
         }
         let moved = std::mem::take(b);
         match contract {

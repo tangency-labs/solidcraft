@@ -2,9 +2,10 @@
 //! fallback is an extrude cap whose sketch loop changed (`Document::anchored_face_indices`).
 use crate::config::ConfigFaceTarget;
 use crate::{DocError, Document, EmbossFace, FeatureKind, Model, ModelBody, ModelState, PlaneRef, Result};
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Plane;
 use solidcraft_geom::prelude::*;
 
 #[cfg(test)]
@@ -79,7 +80,7 @@ impl FaceAnchor {
             || self.placement.as_ref().is_some_and(|m| !crate::valid_transfer_matrix(m))
             || self.coordinates.iter().any(|value| !value.is_finite() || value.abs() > 1e9)
             || self.x_axis.iter().any(|value| !value.is_finite())
-            || (self.x_axis[0].hypot(self.x_axis[1]) - 1.).abs() > 1e-6
+            || (self.x_axis[0].det_hypot(self.x_axis[1]) - 1.).abs() > 1e-6
         {
             return Err(DocError::Invalid("invalid exact face attachment".into()));
         }
@@ -429,7 +430,13 @@ impl Document {
                 if renew(&mut target, "face appearance") {
                     face.name = Some(target.name);
                 }
-                face.certificate = target.certificate;
+                // A painted face (not strict, with no certificate) follows its face by name and
+                // by point, and stays so: it takes the new name only. A design file keeps a
+                // certificate on a strict appearance alone, and one on any other is refused when
+                // the file is read, so the design could no longer be saved.
+                if face.strict_name || face.certificate.is_some() {
+                    face.certificate = target.certificate;
+                }
             }
         }
         warnings.extend(flat_lost);
@@ -455,17 +462,28 @@ impl Document {
     /// plane when exactly that face is still there: the name finds the face, made by the extrude
     /// the certificate names, on a body whose certified face is nowhere else, a saved point lies on
     /// it, and it still lies in the saved plane. A moved or edited face stays lost.
+    ///
+    /// A box's face (a `box` certificate) and a cylinder's cap (a `cylinder_cap` one) are kept the
+    /// same way (#28794). A join merges such a face with a coplanar face beside it, and a draft or
+    /// an offset of a neighbouring face leaves the body without face sources: an image on the face
+    /// (a canvas or a decal, which looks for its face in the body as it is now) was no longer drawn.
     fn old_cap_plane(
         &self,
         anchor: &FaceAnchor,
         name: Option<&str>,
-        at: solidcore_record::Vec3,
+        at: cad_values::Vec3,
         saved: &Plane,
         state: &ModelState,
     ) -> Option<(Plane, Option<String>)> {
         let target = &anchor.target;
         let certificate = target.certificate.as_ref()?;
-        if !matches!(certificate, crate::config::FaceCertificate::ExtrudeCap { .. } | crate::config::FaceCertificate::ExtrudeSide { .. }) {
+        if !matches!(
+            certificate,
+            crate::config::FaceCertificate::Box { .. }
+                | crate::config::FaceCertificate::CylinderCap { .. }
+                | crate::config::FaceCertificate::ExtrudeCap { .. }
+                | crate::config::FaceCertificate::ExtrudeSide { .. }
+        ) {
             return None;
         }
         if !anchor.path.is_empty() || !anchor.author_path.is_empty() || anchor.placement.is_some() {
@@ -473,7 +491,22 @@ impl Document {
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
         let body = state.body(&target.body)?;
-        let solid = self.feature(target.origin_feature).is_some_and(|f| matches!(f.kind, FeatureKind::Extrude { thin: None, .. }));
+        // The body is still in the component the attachment was made in. One made a component of
+        // its own stays lost, as an attachment that still has its mark does
+        // ([`FaceAnchor::source_to_author`]).
+        if self.model_body_component(body) != anchor.component {
+            return None;
+        }
+        // The feature the certificate names is still of the kind that makes such a face.
+        let solid = self.feature(target.origin_feature).is_some_and(|f| match certificate {
+            crate::config::FaceCertificate::Box { .. } => {
+                matches!(f.kind, FeatureKind::Box { operation: crate::Operation::NewBody | crate::Operation::Join, .. })
+            }
+            crate::config::FaceCertificate::CylinderCap { .. } => {
+                matches!(f.kind, FeatureKind::Cylinder { operation: crate::Operation::NewBody | crate::Operation::Join, .. })
+            }
+            _ => matches!(f.kind, FeatureKind::Extrude { thin: None, .. }),
+        });
         if !solid || body.body.is_mesh() || body.definition_name() != target.body || !at.is_finite() {
             return None;
         }
@@ -491,6 +524,13 @@ impl Document {
                 crate::config::FaceCertificate::ExtrudeSide { sketch, curve },
                 Some(solidcraft_kernel::FaceSource::CertifiedExtrudeSide { producer, sketch: from, curve: along, .. }),
             ) => *producer == target.origin_feature && from == sketch && along == curve,
+            (
+                crate::config::FaceCertificate::Box { axis, high },
+                Some(solidcraft_kernel::FaceSource::Box { producer: Some(producer), axis: along, high: end, .. }),
+            ) => *producer == target.origin_feature && along == axis && end == high,
+            (crate::config::FaceCertificate::CylinderCap { high }, Some(solidcraft_kernel::FaceSource::CylinderCap { producer, high: end, .. })) => {
+                *producer == target.origin_feature && end == high
+            }
             _ => false,
         };
         if state.bodies.iter().any(|other| other.body.face_sources().is_some_and(|sources| sources.iter().any(certified))) {
@@ -507,8 +547,10 @@ impl Document {
             return None;
         }
         let note = match certificate {
-            crate::config::FaceCertificate::ExtrudeSide { .. } => format!("the face this sketch sits on was found again by its name `{name}`"),
-            _ => format!("the face this sketch sits on was found again by its name `{name}`: its extrude-cap certificate no longer marks it"),
+            crate::config::FaceCertificate::ExtrudeCap { .. } => {
+                format!("the face this sketch sits on was found again by its name `{name}`: its extrude-cap certificate no longer marks it")
+            }
+            _ => format!("the face this sketch sits on was found again by its name `{name}`"),
         };
         Some((*saved, Some(note)))
     }
@@ -528,12 +570,16 @@ impl Document {
                 return Err(DocError::Invalid("attached plane nesting exceeds budget".into()));
             }
             match plane {
-                PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved } => {
+                PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved, centred } => {
                     let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some(saved)) {
                         Ok(found) => found,
                         Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
-                    let (resolved, note) = found;
+                    let (mut resolved, note) = found;
+                    // The middle of the face as it is now, on the face's plane.
+                    if *centred && let Some(centre) = doc.face_anchor_centre(anchor, author, state, saved) {
+                        resolved.origin = resolved.to_world(resolved.to_local(centre));
+                    }
                     *plane = PlaneRef::Custom { plane: resolved };
                     Ok(note)
                 }
@@ -559,6 +605,20 @@ pub enum FaceAttachmentStatus {
     Legacy { plane: Option<Plane> },
     Healthy { plane: Plane, target: ConfigFaceTarget, path: Vec<u64> },
     Lost { message: String, repair_plane: Option<Plane> },
+}
+
+/// The area centroid of faces `indices` of `body` together, in the body's own coordinates, from
+/// each face's exact surface and trim (`Body::face_centroid`). `None` when there are none, or any
+/// of them can't be measured: a centre of only some of the pieces would be the wrong one.
+pub fn face_centroid(body: &ModelBody, indices: &[usize]) -> Option<Vec3> {
+    let mut area = 0.0;
+    let mut moment = Vec3::ZERO;
+    for index in indices {
+        let (a, c) = body.body.face_centroid(*index).ok().flatten().filter(|(a, c)| *a > 0.0 && c.is_finite())?;
+        area += a;
+        moment += c * a;
+    }
+    (area > 0.0).then(|| moment * (1.0 / area)).filter(|c| c.is_finite())
 }
 
 fn map_plane(matrix: &crate::Mat, plane: &Plane) -> Result<Plane> {
@@ -765,6 +825,25 @@ impl Document {
 
     pub fn resolve_face_anchor(&self, anchor: &FaceAnchor, author: u64, state: &ModelState) -> Result<Plane> {
         self.resolve_face_anchor_saved(anchor, author, state, None).map(|(plane, _)| plane)
+    }
+
+    /// The middle of the face an attachment holds, as `state` has it, in the author's frame: the
+    /// area centroid of its pieces together. The pieces are the ones the attachment resolves to
+    /// ([`Document::resolve_face_anchor_saved`]), with its fallback to the cap that faces the way
+    /// the `saved` plane does. `None` when the face or its area can't be found, so the plane keeps
+    /// the origin the attachment gives it.
+    pub fn face_anchor_centre(&self, anchor: &FaceAnchor, author: u64, state: &ModelState, saved: &Plane) -> Option<Vec3> {
+        let body = self.anchored_body(state, &anchor.target)?;
+        let indices = match self.anchored_face_indices(state, body, &anchor.target) {
+            Ok((indices, _)) => indices,
+            Err(_) => {
+                self.certify_config_face(&anchor.target).ok()?;
+                let to_body = crate::mat_inverse(&anchor.source_to_author(self, author, body).ok()?)?;
+                self.lineage_cap_end_at(body, &anchor.target, &crate::map_plane(&to_body, saved)?)?
+            }
+        };
+        let centre = face_centroid(body, &indices)?;
+        Some(crate::apply_point(&anchor.source_to_author(self, author, body).ok()?, centre))
     }
 
     /// [`Document::resolve_face_anchor`] with the note of an attachment found by fallback
@@ -1009,7 +1088,7 @@ pub fn validate_face_anchor_json(value: &Value) -> Result<()> {
         if values.iter().any(|value| value.as_f64().is_none_or(|value| !value.is_finite() || value.abs() > 1e9)) {
             return Err(DocError::Invalid("face anchor vector is invalid".into()));
         }
-        if key == "x_axis" && (values[0].as_f64().unwrap_or(0.).hypot(values[1].as_f64().unwrap_or(0.)) - 1.).abs() > 1e-6 {
+        if key == "x_axis" && (values[0].as_f64().unwrap_or(0.).det_hypot(values[1].as_f64().unwrap_or(0.)) - 1.).abs() > 1e-6 {
             return Err(DocError::Invalid("face anchor basis must be normalized".into()));
         }
     }
@@ -1135,7 +1214,7 @@ mod tests {
         let (doc, body, index, picked) = fixture();
         let anchor = doc.capture_face_anchor(&body, index, &picked, &[], 0, &[]).unwrap();
         let plane = PlaneRef::Offset {
-            base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) }),
+            base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false }),
             distance: "2".into(),
         };
         let mut state = ModelState::default();
@@ -1229,7 +1308,7 @@ mod tests {
             .add_feature(
                 FeatureKind::Sketch {
                     plane: PlaneRef::Offset {
-                        base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: None }),
+                        base: Box::new(PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: None, centred: false }),
                         distance: "2".into(),
                     },
                     sketch: solidcraft_sketch::Sketch::new(),
@@ -1273,7 +1352,7 @@ mod tests {
         let sk = doc
             .add_feature(
                 FeatureKind::Sketch {
-                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)) },
+                    plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false },
                     sketch,
                 },
                 None,

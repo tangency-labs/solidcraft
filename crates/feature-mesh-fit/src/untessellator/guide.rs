@@ -11,6 +11,7 @@ use super::geom::*;
 use super::mesh::Mesh;
 use super::paint::Group;
 use super::surface::Surface;
+use cad_geom::det::DetMath;
 
 /// One run of rounds. `raw` is each round's own spine as fitted, in order along the run; `points` is the run
 /// aligned (align): one radius, and its rounds' ends met at the midpoints of the gaps between them, so one line.
@@ -103,7 +104,7 @@ fn tangent_sides(mesh: &Mesh, groups: &[Group], owner: &[i64], gi: usize, s: &Su
             let [p, q] = shared[..] else { continue };
             let m = scale(add(p, q), 0.5);
             let (n, nh) = (s.normal(m), hs.normal(m));
-            if dot(n, nh).abs() < TANGENT.cos() {
+            if dot(n, nh).abs() < TANGENT.det_cos() {
                 continue;
             }
             sides.push(profile_angle(s, m, n));
@@ -125,13 +126,13 @@ fn profile_angle(s: &Surface, m: V3, n: V3) -> f64 {
         Surface::Cylinder { axis, .. } => {
             let u = perp(axis);
             let w = cross(axis, u);
-            dot(n, w).atan2(dot(n, u))
+            dot(n, w).det_atan2(dot(n, u))
         }
         Surface::Torus { axis, center, .. } => {
             let d = sub(m, center);
             let radial = sub(d, scale(axis, dot(d, axis)));
             let rn = if norm(radial) > 0.0 { normalize(radial) } else { perp(axis) };
-            dot(n, axis).atan2(dot(n, rn))
+            dot(n, axis).det_atan2(dot(n, rn))
         }
         _ => 0.0,
     }
@@ -153,7 +154,7 @@ fn spine_of(mesh: &Mesh, tris: &[usize], s: &Surface) -> Option<(Vec<V3>, bool, 
                 .filter_map(|v| {
                     let d = sub(v, center);
                     let r = sub(d, scale(axis, dot(d, axis)));
-                    (norm(r) > 0.0).then(|| dot(r, w).atan2(dot(r, u)))
+                    (norm(r) > 0.0).then(|| dot(r, w).det_atan2(dot(r, u)))
                 })
                 .collect();
             angles.sort_by(|a, b| a.total_cmp(b));
@@ -170,7 +171,7 @@ fn spine_of(mesh: &Mesh, tris: &[usize], s: &Surface) -> Option<(Vec<V3>, bool, 
             let closed = gap < WHOLE_GAP;
             let (start, span) = if closed { (0.0, tau) } else { (start, tau - gap) };
             let steps = ((span / ARC_STEP).ceil() as usize).max(1);
-            let at = |a: f64| add(center, add(scale(u, major * a.cos()), scale(w, major * a.sin())));
+            let at = |a: f64| add(center, add(scale(u, major * a.det_cos()), scale(w, major * a.det_sin())));
             let points: Vec<V3> = (0..steps + usize::from(!closed)).map(|i| at(start + span * i as f64 / steps as f64)).collect();
             Some((points, closed, minor))
         }
@@ -205,8 +206,8 @@ fn near_slots(
     reach: f64,
     at: [V3; 2],
 ) -> Option<Vec<usize>> {
-    let exp = (reach.log2().ceil() + 1.0) as i32;
-    let size = 2f64.powi(exp);
+    let exp = (reach.det_log2().ceil() + 1.0) as i32;
+    let size = 2f64.det_powi(exp);
     if !(reach > 0.0 && size.is_finite() && size >= 2.0 * reach) {
         return None;
     }
@@ -326,7 +327,7 @@ fn align(run: Vec<Piece>, closed: bool) -> Spine {
     for i in 0..joints {
         let (a, b) = (&run[i], &run[(i + 1) % n]);
         max_gap = max_gap.max(norm(sub(start(b), end(a))));
-        max_kink = max_kink.max(dot(dir_end(a), dir_start(b)).clamp(-1.0, 1.0).acos());
+        max_kink = max_kink.max(dot(dir_end(a), dir_start(b)).clamp(-1.0, 1.0).det_acos());
         meet.push(scale(add(end(a), start(b)), 0.5));
     }
     let mut points: Vec<V3> = Vec::new();

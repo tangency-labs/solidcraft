@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.drawing_panel.title_reads_design": "Title block reads the design",
+    "ui.drawing_panel.title_reads_design_help": "Its part number, material, mass and Design Properties fill the title block and the sheet's notes"
+  },
+  "ar": {
+    "ui.drawing_panel.title_reads_design": "كتلة العنوان تقرأ التصميم",
+    "ui.drawing_panel.title_reads_design_help": "رقم القطعة والمادة والكتلة وخصائص التصميم تملأ كتلة العنوان وملاحظات الورقة"
+  },
+  "de": {
+    "ui.drawing_panel.title_reads_design": "Schriftfeld liest das Design",
+    "ui.drawing_panel.title_reads_design_help": "Teilenummer, Werkstoff, Masse und Designeigenschaften füllen das Schriftfeld und die Notizen des Blatts"
+  },
+  "he": {
+    "ui.drawing_panel.title_reads_design": "טבלת הכותרת קוראת את התכן",
+    "ui.drawing_panel.title_reads_design_help": "מספר החלק, החומר, המסה ומאפייני התכן ממלאים את טבלת הכותרת ואת ההערות בגיליון"
+  },
+  "ja": {
+    "ui.drawing_panel.title_reads_design": "表題欄に設計の情報を表示",
+    "ui.drawing_panel.title_reads_design_help": "部品番号、材料、質量、設計プロパティが表題欄とシートの注記に入ります"
+  },
+  "ko": {
+    "ui.drawing_panel.title_reads_design": "표제란에 설계 정보 표시",
+    "ui.drawing_panel.title_reads_design_help": "부품 번호, 재료, 질량, 설계 속성이 표제란과 시트의 주석을 채웁니다"
+  },
+  "vi": {
+    "ui.drawing_panel.title_reads_design": "Khung tên đọc từ thiết kế",
+    "ui.drawing_panel.title_reads_design_help": "Mã chi tiết, vật liệu, khối lượng và thuộc tính thiết kế điền vào khung tên và các ghi chú của tờ"
+  },
+  "zh": {
+    "ui.drawing_panel.title_reads_design": "标题栏读取设计信息",
+    "ui.drawing_panel.title_reads_design_help": "零件号、材料、质量和设计属性填入标题栏和图纸的注释"
+  }
+}

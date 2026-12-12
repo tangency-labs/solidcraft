@@ -1,6 +1,7 @@
 //! `assembly.stability` against closed forms: a box chassis on its four bottom corners, the
 //! same with a payload that moves the centre of mass, and inputs it must refuse.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -28,7 +29,7 @@ fn contacts() -> Value {
 
 #[test]
 fn a_box_on_its_four_corners() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     chassis(&mut s);
     let r = run(&mut s, "assembly.stability", json!({"contacts": contacts()}));
     // A uniform box's centre of mass is its centre; the margin is the half width (50, not the
@@ -38,7 +39,7 @@ fn a_box_on_its_four_corners() {
     assert_eq!(r["stable"], json!(true));
     assert!((num(&r["margin_mm"]) - 50.0).abs() < 1e-6, "{}", r["margin_mm"]);
     let tip = r["tip"].as_object().expect("a tilt");
-    assert!((num(&tip["angle_deg"]) - (50.0_f64 / 25.0).atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
+    assert!((num(&tip["angle_deg"]) - (50.0_f64 / 25.0).det_atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
     // The hull is the four corners, counter-clockwise from the lowest.
     assert_eq!(r["polygon"], json!([[-100.0, -50.0], [100.0, -50.0], [100.0, 50.0], [-100.0, 50.0]]), "{}", r["polygon"]);
     assert!(r["samples"].is_null(), "{}", r["samples"]);
@@ -47,7 +48,7 @@ fn a_box_on_its_four_corners() {
 
 #[test]
 fn a_payload_moves_the_centre_of_mass() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     chassis(&mut s);
     // The chassis (from the reply of the plain check) and a payload of the same mass at
     // [0, 40, 40]: the centre of mass moves to [0, 20, 32.5], the margin to 30 and the tilt to
@@ -60,14 +61,14 @@ fn a_payload_moves_the_centre_of_mass() {
     assert_eq!(r["stable"], json!(true));
     assert!((num(&r["margin_mm"]) - 30.0).abs() < 1e-6, "{}", r["margin_mm"]);
     let tip = r["tip"].as_object().expect("a tilt");
-    assert!((num(&tip["angle_deg"]) - (30.0_f64 / 32.5).atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
+    assert!((num(&tip["angle_deg"]) - (30.0_f64 / 32.5).det_atan().to_degrees()).abs() < 1e-6, "{}", tip["angle_deg"]);
     // The edge it tips about is the near long side (y = 50).
     assert_eq!(tip["about"], json!([[100.0, 50.0], [-100.0, 50.0]]), "{}", tip["about"]);
 }
 
 #[test]
 fn a_payload_past_the_edge_tips_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     chassis(&mut s);
     let plain = run(&mut s, "assembly.stability", json!({"contacts": contacts()}));
     let kg = num(&plain["mass_kg"]);
@@ -86,7 +87,7 @@ fn a_study_carries_the_centre_of_mass_over_the_polygon() {
     // volumes (2 × 10⁵ : 4 × 10⁴, the density cancels): the centre of mass starts at
     // [0, 0, 20] with a margin of 50, and at 90° the arm carries it to |y| = 50·(4/24),
     // z = (2·10⁵·10 + 4·10⁴·20) / 2.4·10⁵, a margin of 50 − 50/6.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "component.create", json!({"name": "Chassis", "grounded": true}));
     run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 20, "corner": [-50, -50, 0]}));
     run(&mut s, "component.create", json!({"name": "Arm"}));
@@ -130,7 +131,7 @@ fn a_study_carries_the_centre_of_mass_over_the_polygon() {
 
 #[test]
 fn two_contacts_stand_on_a_line() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     chassis(&mut s);
     // Two contacts along one long side: the centre of mass at [0, 0] is 50 mm off their line,
     // and the answer says so — outside the support, at a margin of −50.
@@ -149,7 +150,7 @@ fn two_contacts_stand_on_a_line() {
 
 #[test]
 fn hostile_parameters_are_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     chassis(&mut s);
     let one = json!({"point": [0, 0, 0]});
     let many: Vec<Value> = (0..17).map(|_| one.clone()).collect();

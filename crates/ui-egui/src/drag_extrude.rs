@@ -7,6 +7,7 @@
 //! leaves the Extrude window open to adjust and confirm with OK. A press that goes any other
 //! way stays a box selection.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::Pos2;
 use solidcraft_engine::Sel;
@@ -37,7 +38,7 @@ fn step_scale(doc: &solidcraft_engine::doc::Document) -> f64 {
 
 /// The ladder position nearest to `step`, in the ladder's units.
 fn nearest_step(step: f64) -> usize {
-    (0..STEPS.len()).min_by(|a, b| (STEPS[*a] / step).ln().abs().total_cmp(&(STEPS[*b] / step).ln().abs())).unwrap_or(0)
+    (0..STEPS.len()).min_by(|a, b| (STEPS[*a] / step).det_ln().abs().total_cmp(&(STEPS[*b] / step).det_ln().abs())).unwrap_or(0)
 }
 
 /// The ladder position `dx` screen points sideways from `base`, clamped to the ladder.

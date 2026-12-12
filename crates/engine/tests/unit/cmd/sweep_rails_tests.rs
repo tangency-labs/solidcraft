@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -20,7 +21,7 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
 /// XY from x = −10 to 10 (`l`); and in `R` on XZ two arcs from x = ±10 at the bottom to x = ±10
 /// at the top, bulging out to x = ±20 halfway (radius 25 about (∓5, 0, 20)).
 fn setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "c"}));
     run(&mut s, "sketch.finish", json!({}));
@@ -85,7 +86,7 @@ fn a_rail_sweeps_a_frustum_and_stretching_is_an_edit() {
     assert!((a - lateral).abs() < 2e-3 * lateral, "side {a} vs {lateral}");
 
     let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    let reopened = Session::new(doc);
+    let reopened = crate::session_new(doc);
     assert!((measure(&reopened, "Frustum").volume - m.volume).abs() < 1e-9 * volume);
 
     // Stretched: k = 1 − z/80 across (x) only, so sections are π · 100 · k.
@@ -107,7 +108,7 @@ fn two_rails_carry_a_line_between_arcs() {
         json!({"sketch": "L", "curves": ["l"], "path_sketch": "P", "path": ["up"], "rails": [{"sketch": "R", "curves": ["left"]}, {"sketch": "R", "curves": ["right"]}], "body_name": "Between"}),
     );
     let m = measure(&s, "Between");
-    let area = 2.0 * (20.0 * 15.0 + 625.0 * 0.8f64.asin()) - 400.0;
+    let area = 2.0 * (20.0 * 15.0 + 625.0 * 0.8f64.det_asin()) - 400.0;
     assert!((m.area - area).abs() < 1e-3 * area, "area {} vs {area}", m.area);
     assert!((m.bbox.max.x - 20.0).abs() < 1e-2 && (m.bbox.min.x + 20.0).abs() < 1e-2, "{:?}", m.bbox);
 }

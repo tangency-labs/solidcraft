@@ -624,6 +624,7 @@ fn creates_body(f: &Feature) -> bool {
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Pipe { .. }
+            | FeatureKind::CableBody { .. }
             | FeatureKind::Coil { .. }
             | FeatureKind::Import { .. }
     )
@@ -660,6 +661,9 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
         PlaneRef::Tangent { face, .. } | PlaneRef::AlongPath { path: face, .. } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
         }
+        PlaneRef::Sketch { sketch } => {
+            prereqs.insert(sketch.0);
+        }
         _ => {}
     }
 }
@@ -667,13 +671,11 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
 /// Collects prerequisites from a `GeoRef`.
 fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &HashMap<&str, u64>, body_producers: &HashMap<String, u64>) {
     match geo {
-        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => {
+        GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } | GeoRef::SketchPlane { sketch } => {
             prereqs.insert(*sketch);
         }
-        GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => {
-            if let Some(&id) = name_to_id.get(name.as_ref()) {
-                prereqs.insert(id);
-            }
+        GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
+            prereqs.insert(feature.0);
         }
         GeoRef::Face { name: Some(name), .. } | GeoRef::Edge { name: Some(name), .. } => {
             if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name) {
@@ -751,6 +753,9 @@ fn collect_link_source_prereqs(
                 prereqs.insert(id);
             }
         }
+        LinkSource::ConstructionPlane { feature } => {
+            prereqs.insert(*feature);
+        }
         LinkSource::Edge { body, .. }
         | LinkSource::Face { body, .. }
         | LinkSource::Body { body }
@@ -793,7 +798,7 @@ mod tests {
     /// the feature keeps a corridor wider than its own step and is nobody's dependent.
     #[test]
     fn a_feature_is_never_its_own_prerequisite() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for (cmd, p) in [
             ("solid.box", serde_json::json!({"length": 10, "width": 10, "height": 10})),
             ("construct.plane.offset", serde_json::json!({"base": "XY", "offset": 5})),
@@ -818,7 +823,7 @@ mod tests {
     /// join with no participants comes after the body it may join: no corridor lets either swap.
     #[test]
     fn an_edge_between_two_features_and_a_join_keep_their_order() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         for corner in [[0, 0, 0], [0, 0, 10], [40, 0, 0]] {
             s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": corner})).unwrap();
         }

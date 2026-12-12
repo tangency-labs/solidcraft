@@ -8,14 +8,11 @@ use solidcraft_engine::{
         forms::{NativeGuide, NativeGuides},
         kernel::{Body, DisplayGuidePoint},
     },
-    geom::{
-        bspline::{CurveN, HPoint, NurbsSurface},
-        tess::{EvalSurface, from_kernel},
-    },
+    geom::bspline::{CurveN, HPoint, NurbsSurface},
 };
+use solidcraft_kernel::api::eval::{RecordEval as _, SurfaceEval as _, SurfaceForm};
 use solidcraft_kernel::api::record::brep::{Curve, Curve2, Loop, Surface};
 use solidcraft_kernel::curves::pcurve_eval;
-use solidcraft_kernel::services::brep::eval::SurfaceEval;
 use std::collections::{BTreeMap, btree_map::Entry};
 
 type Result<T> = std::result::Result<T, String>;
@@ -160,15 +157,14 @@ fn guide_surface(surface: &Surface, remaining: &mut usize) -> Result<GuideSurfac
             );
         }
     }
-    match SurfaceEval::new(surface).map_err(|error| error.to_string())? {
-        SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => {
-            Ok(GuideSurface::Plane { origin: from_kernel(origin), du: from_kernel(du), dv: from_kernel(dv) })
-        }
-        SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, ctrl, .. }, _) => {
+    let evaluated = solidcraft_kernel::record_eval().surface(surface).map_err(|error| error.to_string())?;
+    match evaluated.form() {
+        SurfaceForm::Plane { origin, du, dv } => Ok(GuideSurface::Plane { origin, du, dv }),
+        SurfaceForm::Nurbs { degree, knots, ctrl, .. } => {
             let surface = NurbsSurface::from_homogeneous(
                 degree,
-                knots,
-                ctrl.into_iter().map(|point| HPoint { x: point[0], y: point[1], z: point[2], w: point[3] }).collect(),
+                knots.map(<[f64]>::to_vec),
+                ctrl.iter().map(|point| HPoint { x: point[0], y: point[1], z: point[2], w: point[3] }).collect(),
             )
             .map_err(|error| error.to_string())?;
             Ok(GuideSurface::Nurbs(surface))
@@ -292,8 +288,8 @@ mod tests {
         kernel::{self, DisplayGuide},
     };
     use solidcraft_engine::geom::Vec3Geom as _;
+    use solidcraft_kernel::api::eval::CurveEval as _;
     use solidcraft_kernel::api::record::brep::Frame;
-    use solidcraft_kernel::services::brep::eval::CurveEval;
 
     fn frame() -> Frame {
         Frame { origin: [3.0, -2.0, 1.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
@@ -313,7 +309,7 @@ mod tests {
         for source in [Curve::Circle { frame: frame(), radius: 4.0 }, Curve::Ellipse { frame: frame(), radii: [4.0, 2.0] }] {
             for range in [[0.17, 1.2], [5.8, 6.5], [-0.3, 0.7]] {
                 let pieces = source_curve(&source, range, &mut 1_000_000).unwrap();
-                let expected = CurveEval::new(&source).unwrap();
+                let expected = solidcraft_kernel::record_curve(&source).unwrap();
                 let [a, b] = ends(&pieces);
                 assert!(a.dist(expected.point(range[0]).unwrap()) < 1e-12);
                 assert!(b.dist(expected.point(range[1]).unwrap()) < 1e-12);
@@ -332,7 +328,7 @@ mod tests {
         let (id, edge) = body.record().edges.iter().enumerate().find(|(_, edge)| matches!(edge.curve, Curve::Circle { .. })).unwrap();
         let [a, b] = edge.interval;
         let range = [a * 0.83 + b * 0.17, a * 0.23 + b * 0.77];
-        let expected = CurveEval::new(edge.parameters()).unwrap();
+        let expected = solidcraft_kernel::record_curve(edge.parameters()).unwrap();
         let face = edge.uses.first().unwrap().face;
         for reversed in [false, true] {
             let range = if reversed { [range[1], range[0]] } else { range };

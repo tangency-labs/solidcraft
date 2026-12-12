@@ -69,6 +69,7 @@
 //! Holes made by other features, and the copies a pattern or a mirror makes of a hole's body, are
 //! not supported yet: a hole whose body is copied reads as failed, not supported yet.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
@@ -593,7 +594,7 @@ fn measure(
         _ => None,
     };
     // The depth from the start face: as given, or to the To Object.
-    let depth = match crate::eval::hole_depth_to(before, &at, dir, &to.map(Vec3::from), depth)? {
+    let depth = match crate::eval::hole_depth_to(before, &at, dir, crate::eval::hole_to_at(doc, vals, before, f)?.as_ref(), depth)? {
         Some(d) if to.is_none() => Some(length(&crate::eval::hole_depth_shifted(vals, &d, shift, "depth")?, "depth")?),
         Some(d) => Some(length(&d, "depth")?),
         None => None,
@@ -603,7 +604,7 @@ fn measure(
     // thread starts, below any counterbore or countersink, so that recess is added.
     let recess = match form {
         Form::Counterbore { depth, .. } => depth,
-        Form::Countersink { diameter: sink, angle } => head_clearance + ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).tan(),
+        Form::Countersink { diameter: sink, angle } => head_clearance + ((sink - diameter) / 2.0).max(0.0) / (angle / 2.0).det_tan(),
         Form::Simple | Form::Drilled { .. } => 0.0,
     };
     let thread_depth = thread_depth.map(|t| t + recess).filter(|t| t.is_finite());
@@ -948,7 +949,7 @@ fn hole_space(at: Vec3, dir: Vec3, r: f64, form: &Form, run: f64) -> (Vec<solidc
             pts.extend([[diameter / 2.0 - e, top], [diameter / 2.0 - e, e - cb], [r - e, e - cb]]);
         }
         Form::Countersink { diameter, angle } => {
-            let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).tan();
+            let sink = ((diameter / 2.0 - r).max(0.0)) / (angle / 2.0).det_tan();
             if !(sink.is_finite() && sink > 2.0 * e && sink < run) {
                 return (Vec::new(), e);
             }
@@ -1559,7 +1560,7 @@ fn seen_holes(st: &ModelState, id: u64) -> std::result::Result<Vec<Seen>, String
             holes.entry((point.to_string(), copy.to_string())).or_default().push((i, surface, part));
         }
         let bores: BTreeSet<usize> = holes.values().flatten().map(|(i, _, _)| *i).collect();
-        let record = b.body.record();
+        let record = b.body.try_record().map_err(|e| e.to_string())?;
         for ((_, copy), faces) in holes {
             let mut cylinders: Vec<(usize, Vec3, Vec3, f64)> = faces
                 .iter()
@@ -1724,7 +1725,7 @@ fn blind_depth(
         FaceSurface::Plane { normal, point } => (on + dir * level(on, dir, point), Vec3::from(normal)),
         FaceSurface::Cone { apex, axis, half_angle } => {
             let a = Vec3::from(axis);
-            let shoulder = apex + a * (radius / half_angle.tan());
+            let shoulder = apex + a * (radius / half_angle.det_tan());
             (on + dir * level(on, dir, shoulder), a)
         }
         _ => return Err("a bore's floor is not flat or conical".into()),
@@ -2261,7 +2262,7 @@ fn length(mm: f64, style: &TextStyle) -> Result<String> {
     // The decimals of its first significant digit, or one more where the binary value rounds
     // down there (0.0995 → 0.10).
     let value = mm * display_units::unit_scale(&style.units).0;
-    let first = (-value.log10()).ceil();
+    let first = (-value.det_log10()).ceil();
     if first.is_finite() && first <= f64::from(MAX_DECIMALS) {
         let first = (first.max(0.0) as u8).max(style.decimals);
         for decimals in [first, first.saturating_add(1).min(MAX_DECIMALS)] {
@@ -2305,6 +2306,7 @@ fn words(language: &str) -> Words {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn style(units: &str, decimals: u8, language: &str) -> TextStyle {
         TextStyle { units: units.into(), decimals, language: language.into(), count: CountPlace::Before }
@@ -2646,8 +2648,8 @@ mod tests {
         // Radial ring of 72 axes in the YZ plane (tests non-X primary axis sweep and antiparallel pairs).
         for step in 0usize..72usize {
             let theta = (step as f64) * (2.0 * std::f64::consts::PI / 72.0);
-            let axis = Vec3::new(0.0, theta.cos(), theta.sin());
-            let pos = Vec3::new(300.0 + (step as f64) * 12.0, 100.0 * theta.cos(), 100.0 * theta.sin());
+            let axis = Vec3::new(0.0, theta.det_cos(), theta.det_sin());
+            let pos = Vec3::new(300.0 + (step as f64) * 12.0, 100.0 * theta.det_cos(), 100.0 * theta.det_sin());
             seen.push(through_seen(pos, axis, r, true, true));
         }
         assert_copies_parity(&seen, Vec3::new(0.0, 0.0, 0.0), z, r).unwrap();
@@ -2657,7 +2659,7 @@ mod tests {
         // Place the 0.015 deg and 0.030 deg holes 400 mm apart along Z and 1.0 mm apart laterally so they run together.
         let tilt = |deg: f64| {
             let rad = deg.to_radians();
-            Vec3::new(rad.sin(), 0.0, rad.cos())
+            Vec3::new(rad.det_sin(), 0.0, rad.det_cos())
         };
         let chain_ok = vec![
             through_seen(Vec3::new(0.0, 0.0, 0.0), tilt(0.0), r, false, true),

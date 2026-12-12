@@ -462,7 +462,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             return None;
         }
         let body = state.bodies.get(i)?;
-        let mut measured = crate::cmd::mass_properties::inertia_properties(&body.body).ok().flatten()?;
+        let mut measured = solidcraft_io::inertia_properties(&body.body).ok().flatten()?;
         if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name()) {
             sheet.correct_perforation_mass_properties(&mut measured, &solidcraft_doc::IDENTITY).ok()?;
         }

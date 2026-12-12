@@ -46,8 +46,9 @@ mod write;
 use std::collections::{HashMap, HashSet};
 
 use cadmpeg_ir::document::CadIr;
+use cadmpeg_ir::ids::{FaceId, ShellId};
 use cadmpeg_ir::topology::{
-    BodyKind, Coedge, Edge, Face, FaceLoops, Loop, LoopBoundary, Sense, Shell,
+    BodyKind, Coedge, Edge, Face, FaceBoundary, Loop, LoopBoundary, Sense, Shell,
 };
 use solidcore_ops::pcurve::Trims;
 pub use solidcore_step::assembly::Solid;
@@ -121,7 +122,7 @@ pub fn read_bodies(ir: &CadIr, trims: Option<&dyn Trims>) -> Bodies {
     let model = Model::of(ir);
     let mut out = Bodies::default();
     let mut budget = MAX_FILE_FACES;
-    for body in &ir.model.bodies {
+    for body in &ir.geometry.bodies {
         let id = body.id.as_str().to_string();
         let kind = match body.kind {
             BodyKind::Solid => Some(Kind::Solid),
@@ -145,7 +146,7 @@ pub fn read_bodies(ir: &CadIr, trims: Option<&dyn Trims>) -> Bodies {
                     Some(Err(m)) => m,
                     _ => "not supported yet: a placement that scales".to_string(),
                 };
-                for k in 0..body.regions.len() {
+                for k in 0..model.regions_of(body.id.as_str()).len() {
                     out.failures.push(Failure {
                         body: id.clone(),
                         region: k,
@@ -155,15 +156,26 @@ pub fn read_bodies(ir: &CadIr, trims: Option<&dyn Trims>) -> Bodies {
                 continue;
             }
         };
-        for (k, region) in body.regions.iter().enumerate() {
+        for (k, region) in model.regions_of(body.id.as_str()).iter().enumerate() {
+            // A region its counts refuse (too many shells, faces or loops, or a face or loop used
+            // twice) is refused whole, before anything walks it: the open-surface fallback walks
+            // it face by face, which is the work the counts bound.
+            if let Err(message) = model.shells_of(region).and_then(|s| model.preflight(s)) {
+                out.failures.push(Failure {
+                    body: id.clone(),
+                    region: k,
+                    message,
+                });
+                continue;
+            }
             let name = body.name.clone().unwrap_or_default();
             let none = HashSet::new();
             let read = model
                 .region(
-                    region.as_str(),
+                    region,
                     kind,
                     name.clone(),
-                    model.region_tolerance(region.as_str(), tolerance(ir)),
+                    model.region_tolerance(region, tolerance(ir)),
                     trims,
                     &none,
                     &mut budget,
@@ -172,10 +184,10 @@ pub fn read_bodies(ir: &CadIr, trims: Option<&dyn Trims>) -> Bodies {
                 .or_else(|message| {
                     model
                         .without_named_faces(
-                            region.as_str(),
+                            region,
                             kind,
                             name,
-                            model.region_tolerance(region.as_str(), tolerance(ir)),
+                            model.region_tolerance(region, tolerance(ir)),
                             trims,
                             message.clone(),
                             &mut budget,
@@ -203,10 +215,26 @@ pub fn read_bodies(ir: &CadIr, trims: Option<&dyn Trims>) -> Bodies {
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a shell's loops were walked to collect its edges ([`Model::edges_of`]), so
+    /// a test can see that a region is not walked.
+    static LOOP_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The model's arenas by id.
 struct Model<'a> {
     regions: HashMap<&'a str, &'a cadmpeg_ir::topology::Region>,
+    /// Each body's regions, in the model's order (CADIR states a region's body, not a body's
+    /// regions).
+    body_regions: HashMap<&'a str, Vec<&'a str>>,
+    /// Each region's shells, its outer one first, where the model states every shell, face and
+    /// loop of it; `None` where it does not (such a region is refused).
+    region_shells: HashMap<&'a str, Option<Vec<ShellId>>>,
     shells: HashMap<&'a str, &'a Shell>,
+    /// Each shell's faces, in the model's order (CADIR states a face's shell, not a shell's
+    /// faces).
+    shell_faces: HashMap<&'a str, Vec<&'a FaceId>>,
     faces: HashMap<&'a str, (usize, &'a Face)>,
     loops: HashMap<&'a str, &'a Loop>,
     coedges: HashMap<&'a str, &'a Coedge>,
@@ -224,10 +252,57 @@ struct Model<'a> {
 
 impl<'a> Model<'a> {
     fn of(ir: &'a CadIr) -> Model<'a> {
-        let m = &ir.model;
+        let m = &ir.geometry;
+        // Whether each shell states all of itself: not marked, and no face of it partial. Found
+        // once a shell, so a region naming one shell many times costs one look each.
+        let mut whole_shells: HashMap<&'a str, bool> = m
+            .shells
+            .iter()
+            .map(|s| (s.id.as_str(), s.unstated.is_none()))
+            .collect();
+        for face in m.faces.iter().filter(|f| f.loops.is_partial()) {
+            whole_shells.insert(face.shell.as_str(), false);
+        }
+        let marked_bodies: HashSet<&'a str> = m
+            .bodies
+            .iter()
+            .filter(|b| b.unstated.is_some())
+            .map(|b| b.id.as_str())
+            .collect();
+        // A region states every shell when it is not marked: its stated shells are then its
+        // positional list, the outer one first. A shell the model does not have is the reader's
+        // to refuse ("missing shell"), after the counts.
+        let complete = |r: &'a cadmpeg_ir::topology::Region| -> Option<Vec<ShellId>> {
+            let whole = r.unstated.is_none()
+                && !marked_bodies.contains(r.body.as_str())
+                && r.stated_shells()
+                    .all(|s| whole_shells.get(s.as_str()).copied().unwrap_or(true));
+            whole.then(|| r.stated_shells().cloned().collect())
+        };
+        let mut shell_faces: HashMap<&'a str, Vec<&'a FaceId>> = HashMap::new();
+        for face in &m.faces {
+            shell_faces
+                .entry(face.shell.as_str())
+                .or_default()
+                .push(&face.id);
+        }
+        let mut body_regions: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for region in &m.regions {
+            body_regions
+                .entry(region.body.as_str())
+                .or_default()
+                .push(region.id.as_str());
+        }
         Model {
             regions: m.regions.iter().map(|x| (x.id.as_str(), x)).collect(),
+            body_regions,
+            region_shells: m
+                .regions
+                .iter()
+                .map(|x| (x.id.as_str(), complete(x)))
+                .collect(),
             shells: m.shells.iter().map(|x| (x.id.as_str(), x)).collect(),
+            shell_faces,
             faces: m
                 .faces
                 .iter()
@@ -263,6 +338,50 @@ impl<'a> Model<'a> {
                     .fold(0.0, f64::max),
             },
         }
+    }
+
+    /// The regions of body `id`, in the model's order.
+    fn regions_of(&self, id: &str) -> &[&'a str] {
+        self.body_regions.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The shells of region `id`, its outer one first; none where the model does not have the
+    /// region or does not state all of it ([`Model::shells_of`] says which).
+    fn shells_in(&self, id: &str) -> &[ShellId] {
+        self.region_shells
+            .get(id)
+            .and_then(Option::as_deref)
+            .unwrap_or(&[])
+    }
+
+    /// The shells of region `id`, its outer one first, or why it cannot be read.
+    fn shells_of(&self, id: &str) -> R<&[ShellId]> {
+        match self.region_shells.get(id) {
+            None => Err(format!("missing region {id}")),
+            Some(None) => Err(format!(
+                "region {id}: not every shell, face or loop of it is stated"
+            )),
+            Some(Some(shells)) => Ok(shells.as_slice()),
+        }
+    }
+
+    /// The shells of region `id` the model has, each once, in the region's order. The walks
+    /// that run before a region's counts are checked ([`Model::preflight`]) take these, so a
+    /// region naming one shell many times costs one walk of it, not one a reference.
+    fn distinct_shells(&self, id: &str) -> Vec<&'a Shell> {
+        let mut seen = HashSet::new();
+        self.shells_in(id)
+            .iter()
+            .filter(|s| seen.insert(s.as_str()))
+            .filter_map(|s| self.shells.get(s.as_str()).copied())
+            .collect()
+    }
+
+    /// The faces of `shell`, in the model's order.
+    fn faces_of(&self, shell: &Shell) -> &[&'a FaceId] {
+        self.shell_faces
+            .get(shell.id.as_str())
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The fit tolerance a procedural surface's construction states for its solved cache (mm), or
@@ -312,7 +431,7 @@ impl<'a> Model<'a> {
         budget: &mut usize,
     ) -> R<Solid> {
         let of_region = self.face_indices(id);
-        let shells = self.regions.get(id).map_or(0, |r| r.shells.len());
+        let shells = self.shells_in(id).len();
         // A solid's region, and a general body's of closed shells alone (a solid's with voids:
         // its outer shell, then its cavities), comes in as a solid with faces left out: a shell
         // still closed bounds its own region, a cavity's a void. Any other region of a general
@@ -393,17 +512,22 @@ impl<'a> Model<'a> {
     /// nor is a region the model does not have, or a shell it does not. Two edges the reader
     /// makes one ([`Model::twin_edges`]) count as one.
     fn closed_shells(&self, id: &str) -> bool {
-        let Some(region) = self.regions.get(id) else {
+        if !self.regions.contains_key(id) {
             return false;
-        };
+        }
         let twins = self.twin_edges(id);
-        region.shells.iter().all(|s| {
-            let Some(shell) = self.shells.get(s.as_str()) else {
-                return false;
-            };
+        // A shell the model does not have is not closed.
+        if self
+            .shells_in(id)
+            .iter()
+            .any(|s| !self.shells.contains_key(s.as_str()))
+        {
+            return false;
+        }
+        self.distinct_shells(id).into_iter().all(|shell| {
             let mut uses: HashMap<&str, usize> = HashMap::new();
-            let whole_sphere = shell
-                .faces()
+            let whole_sphere = self
+                .faces_of(shell)
                 .iter()
                 .take(MAX_FACES)
                 .filter_map(|f| self.faces.get(f.as_str()))
@@ -425,12 +549,13 @@ impl<'a> Model<'a> {
     /// faces a model may have and the loops a face may have (a face listing a loop over and over
     /// is not walked over and over). `None` when a use is missing.
     fn edges_of(&self, shell: &'a Shell) -> Option<Vec<&'a str>> {
-        shell
-            .faces()
+        #[cfg(test)]
+        LOOP_WALKS.with(|n| n.set(n.get() + 1));
+        self.faces_of(shell)
             .iter()
             .take(MAX_FACES)
             .filter_map(|f| self.faces.get(f.as_str()))
-            .flat_map(|&(_, face)| face.loops.iter().take(MAX_BOUNDS))
+            .flat_map(|&(_, face)| face.loops.stated().take(MAX_BOUNDS))
             .filter_map(|l| match &self.loops.get(l.as_str())?.boundary {
                 LoopBoundary::Ring(ring) => Some(ring.coedges().iter().take(MAX_LOOP)),
                 LoopBoundary::Vertex { .. } => None,
@@ -460,15 +585,8 @@ impl<'a> Model<'a> {
     /// reader may make one is left two, as before.
     fn twin_edges(&self, id: &str) -> HashMap<&'a str, &'a str> {
         let mut twins = HashMap::new();
-        let Some(region) = self.regions.get(id) else {
-            return twins;
-        };
         let mut uses: HashMap<&'a str, usize> = HashMap::new();
-        for shell in region
-            .shells
-            .iter()
-            .filter_map(|s| self.shells.get(s.as_str()))
-        {
+        for shell in self.distinct_shells(id) {
             for e in self.edges_of(shell).into_iter().flatten() {
                 *uses.entry(e).or_default() += 1;
             }
@@ -480,11 +598,14 @@ impl<'a> Model<'a> {
         let joined: HashSet<&str> = edges
             .iter()
             .filter(|edge| self.collapses(edge))
-            .flat_map(|edge| [edge.start.as_str(), edge.end.as_str()])
+            .filter_map(|edge| edge.ends.as_ref())
+            .flat_map(|ends| [ends.start.as_str(), ends.end.as_str()])
             .collect();
         let mut by_vertices: HashMap<(&str, &str), Vec<&'a Edge>> = HashMap::new();
         for edge in edges {
-            let (a, b) = (edge.start.as_str(), edge.end.as_str());
+            // A closed edge with no vertex has no pair of vertices to be a twin over.
+            let Some(ends) = &edge.ends else { continue };
+            let (a, b) = (ends.start.as_str(), ends.end.as_str());
             if uses.get(edge.id.as_str()) == Some(&1)
                 && a != b
                 && !joined.contains(a)
@@ -517,7 +638,7 @@ impl<'a> Model<'a> {
     /// Whether `face` is a whole sphere as the reader makes one: on a sphere, with no loop that
     /// holds an edge (`Builder::face`, `Assembly::add_face`).
     fn whole_sphere(&self, face: &Face) -> bool {
-        let edged = face.loops.iter().any(|l| {
+        let edged = face.loops.stated().any(|l| {
             self.loops
                 .get(l.as_str())
                 .is_none_or(|l| matches!(l.boundary, LoopBoundary::Ring(_)))
@@ -556,14 +677,10 @@ impl<'a> Model<'a> {
     /// or vertex's own tolerance (one off its curve) is that entity's alone, never the region's:
     /// one loose edge does not loosen every face.
     fn region_tolerance(&self, id: &str, document: f64) -> f64 {
-        let Some(region) = self.regions.get(id) else {
-            return document;
-        };
-        let most = region
-            .shells
-            .iter()
-            .filter_map(|s| self.shells.get(s.as_str()))
-            .flat_map(|shell| shell.faces())
+        let most = self
+            .distinct_shells(id)
+            .into_iter()
+            .flat_map(|shell| self.faces_of(shell))
             .filter_map(|f| self.faces.get(f.as_str()))
             .filter_map(|(_, face)| face.tolerance.map(|t| t.get()))
             .filter(|t| t.is_finite())
@@ -573,14 +690,9 @@ impl<'a> Model<'a> {
 
     /// The model indices of region `id`'s faces (what a refusal names a face by).
     fn face_indices(&self, id: &str) -> HashSet<u64> {
-        let Some(region) = self.regions.get(id) else {
-            return HashSet::new();
-        };
-        region
-            .shells
-            .iter()
-            .filter_map(|s| self.shells.get(s.as_str()))
-            .flat_map(|shell| shell.faces())
+        self.distinct_shells(id)
+            .into_iter()
+            .flat_map(|shell| self.faces_of(shell))
             .filter_map(|f| self.faces.get(f.as_str()).map(|(i, _)| *i as u64))
             .collect()
     }
@@ -598,27 +710,24 @@ impl<'a> Model<'a> {
         skip: &HashSet<u64>,
         budget: &mut usize,
     ) -> R<Solid> {
-        let region = self
-            .regions
-            .get(id)
-            .ok_or_else(|| format!("missing region {id}"))?;
+        let region_shells = self.shells_of(id)?;
         let kind = match kind {
-            Kind::Solid if region.shells.len() > 1 => Kind::Voids,
+            Kind::Solid if region_shells.len() > 1 => Kind::Voids,
             k => k,
         };
         let mut b = Builder {
             model: self,
-            asm: Assembly::new(tol, trims),
+            asm: Assembly::new(tol, trims).anchoring_lines(),
             vertices: HashMap::new(),
             joined: HashMap::new(),
             edges: HashMap::new(),
         };
-        self.preflight(&region.shells)?;
-        b.join_collapsed(&region.shells);
+        self.preflight(region_shells)?;
+        b.join_collapsed(region_shells);
         let mut shells = Vec::new();
         let mut left_out = 0usize;
         let mut outer_left_out = false;
-        for (k, s) in region.shells.iter().enumerate() {
+        for (k, s) in region_shells.iter().enumerate() {
             if shells.len() >= solidcore_record::brep::MAX_SHELLS {
                 return Err(format!(
                     "more than {} shells",
@@ -630,9 +739,9 @@ impl<'a> Model<'a> {
                 .get(s.as_str())
                 .ok_or_else(|| format!("missing shell {s}"))?;
             // A shell's wire edges and free vertices have no place in a record of faces yet.
-            left_out += shell.wire_edges().len() + shell.free_vertices().len();
+            left_out += shell.wire_edges().count() + shell.free_vertices().count();
             let mut faces = Vec::new();
-            for f in shell.faces() {
+            for f in self.faces_of(shell) {
                 if self
                     .faces
                     .get(f.as_str())
@@ -679,7 +788,7 @@ impl<'a> Model<'a> {
     /// loops, and no face or loop used twice (a face is in one shell once, and a loop bounds one
     /// face once). Every face and loop it walks is then one of the model's, once, so the walk is
     /// no longer than the model's own lists.
-    fn preflight(&self, shells: &'a [cadmpeg_ir::ids::ShellId]) -> R<()> {
+    fn preflight(&self, shells: &[cadmpeg_ir::ids::ShellId]) -> R<()> {
         if shells.len() > solidcore_record::brep::MAX_SHELLS {
             return Err(format!(
                 "more than {} shells",
@@ -695,10 +804,10 @@ impl<'a> Model<'a> {
                 .shells
                 .get(s.as_str())
                 .ok_or_else(|| format!("missing shell {s}"))?;
-            if shell.faces().len() > MAX_FACES {
+            if self.faces_of(shell).len() > MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
-            for f in shell.faces() {
+            for f in self.faces_of(shell) {
                 let &(_, face) = self
                     .faces
                     .get(f.as_str())
@@ -706,10 +815,11 @@ impl<'a> Model<'a> {
                 if !faces.insert(f.as_str()) {
                     return Err(format!("face {f} used more than once"));
                 }
-                if face.loops.len() > MAX_BOUNDS {
-                    return Err(format!("face {f} with {} loops", face.loops.len()));
+                let count = face.loops.stated().count();
+                if count > MAX_BOUNDS {
+                    return Err(format!("face {f} with {count} loops"));
                 }
-                for l in face.loops.iter() {
+                for l in face.loops.stated() {
                     if !loops.insert(l.as_str()) {
                         return Err(format!("face {f}: loop {l} used more than once"));
                     }
@@ -743,9 +853,9 @@ impl<'a> Builder<'_, 'a, '_> {
         let coedges = shells
             .iter()
             .filter_map(|s| model.shells.get(s.as_str()))
-            .flat_map(|shell| shell.faces().iter().take(MAX_FACES))
+            .flat_map(|shell| model.faces_of(shell).iter().take(MAX_FACES))
             .filter_map(|f| model.faces.get(f.as_str()))
-            .flat_map(|&(_, face)| face.loops.iter())
+            .flat_map(|&(_, face)| face.loops.stated())
             .filter_map(|l| match &model.loops.get(l.as_str())?.boundary {
                 LoopBoundary::Ring(ring) => Some(ring.coedges().iter().take(MAX_LOOP)),
                 LoopBoundary::Vertex { .. } => None,
@@ -767,12 +877,14 @@ impl<'a> Builder<'_, 'a, '_> {
                     .get(c.as_str())
                     .is_some_and(|c| geometry::degenerate(&c.geometry)),
             };
+            // A closed edge with no vertex joins none.
+            let Some(ends) = &edge.ends else { continue };
             if !collapses {
                 continue;
             }
             let (a, b) = (
-                self.joined_to(edge.start.as_str()),
-                self.joined_to(edge.end.as_str()),
+                self.joined_to(ends.start.as_str()),
+                self.joined_to(ends.end.as_str()),
             );
             if a != b && model.same_point(a, b, self.asm.tolerance()) {
                 self.joined.insert(b, a);
@@ -838,9 +950,13 @@ impl<'a> Builder<'_, 'a, '_> {
             .edges
             .get(id)
             .ok_or_else(|| format!("missing edge {id}"))?;
+        let ends = edge
+            .ends
+            .as_ref()
+            .ok_or_else(|| format!("edge {id}: not supported yet: a closed edge with no vertex"))?;
         let (start, end) = (
-            self.vertex(edge.start.as_str())?,
-            self.vertex(edge.end.as_str())?,
+            self.vertex(ends.start.as_str())?,
+            self.vertex(ends.end.as_str())?,
         );
         // How far the carrier may lie from the curve it stands for, as its producer states it:
         // a polyline's chordal deflection, or the fit of a procedural curve's cache.
@@ -961,7 +1077,12 @@ impl<'a> Builder<'_, 'a, '_> {
             Err(m) => Err(m),
         };
         let (surface, reversed) = read.map_err(|m| format!("face {id}: {m}"))?;
-        let ids: Vec<&'a cadmpeg_ir::ids::LoopId> = face.loops.iter().collect();
+        // A face whose boundary is not stated in full has no extent to read.
+        let boundary = face
+            .loops
+            .boundary()
+            .ok_or_else(|| format!("face {id}: its boundary is not stated in full"))?;
+        let ids: Vec<&'a cadmpeg_ir::ids::LoopId> = boundary.iter().collect();
         // A face with no boundary is all of its closed surface: a sphere is made whole on its
         // poles (`Assembly::add_face`); any other is refused.
         let whole_sphere = matches!(
@@ -973,9 +1094,9 @@ impl<'a> Builder<'_, 'a, '_> {
                 "face {id}: not supported yet: a face with no boundary"
             ));
         }
-        let outer = match &face.loops {
-            FaceLoops::Classified { outer, .. } => ids.iter().position(|l| *l == outer),
-            FaceLoops::Unspecified { .. } => None,
+        let outer = match boundary {
+            FaceBoundary::Classified { outer, .. } => ids.iter().position(|l| *l == outer),
+            FaceBoundary::Unspecified(_) => None,
         };
         let mut bounds = Vec::new();
         for l in ids {

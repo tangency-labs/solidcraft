@@ -166,6 +166,13 @@ pub(crate) fn lookup(k: &Kernel, digest: ContentId) -> Option<FaceBox> {
     }
 }
 
+/// What the memo keeps under `digest`, without counting a hit or a miss: for work done
+/// ahead of the query that looks it up ([`crate::query::brep::calculate_tight_bounding_box`]'s
+/// faces worked out beside each other), so the query's own lookups count as before.
+pub(crate) fn peek(k: &Kernel, digest: ContentId) -> Option<FaceBox> {
+    lock(&k.caches.face_box_memo).entries.get(&digest).copied()
+}
+
 /// Store `entry` under `digest` (never downgrading an `Exact` entry to `Contained`).
 pub(crate) fn insert(k: &Kernel, digest: ContentId, entry: FaceBox) {
     let mut memo = lock(&k.caches.face_box_memo);

@@ -239,7 +239,7 @@ fn params_with_axes(
                 .map(|entity| match entity {
                     SketchPoint { id } => Some(json!(id)),
                     // An origin axis along the sketch's own x or y: the symmetry line (#24334).
-                    Sel::Axis { name } => axis_of(name).map(|axis| json!(axis)),
+                    Sel::Axis { name, .. } => axis_of(name).map(|axis| json!(axis)),
                     s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -323,7 +323,7 @@ fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
         // An origin axis is a straight line of the sketch once projected: Coincident takes it
         // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
         // other constraints' own rules take no axis from a selection yet.
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         s => external_ref(s, active).map(|(_, is_curve)| if is_curve { Kind::ExternalCurve } else { Kind::Point }),
     }
 }
@@ -516,7 +516,7 @@ fn coincident_operands_in(selection: &[Sel], active: Option<u64>) -> Option<Valu
         Sel::SketchPoint { id } => Some(json!(id)),
         Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
         // An origin axis, either operand: the command projects it into the sketch.
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(json!({"axis": name})),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(json!({"axis": name})),
         s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
     };
     let (a, b) = (operand(a)?, operand(b)?);
@@ -561,19 +561,26 @@ enum SymmetryPick {
     Unknown,
 }
 
-fn symmetry_pick(pick: &Value, sketch: Option<&Sketch>) -> SymmetryPick {
+fn symmetry_pick<'a>(pick: &Value, sketch: Option<&Sketch>, other: &dyn Fn(u64) -> Option<&'a Sketch>) -> SymmetryPick {
     use crate::sketch::CurveKind;
     if pick.get("vertex").is_some() || (pick.get("sketch").is_some() && pick.get("point").is_some()) {
         return SymmetryPick::Point;
     }
+    let of_curve = |curve: &crate::sketch::Curve| match curve.kind {
+        CurveKind::Line { .. } => SymmetryPick::Line,
+        CurveKind::Circle { .. } | CurveKind::Arc { .. } => SymmetryPick::Round,
+        _ => SymmetryPick::Other,
+    };
+    // Another sketch's curve, which the command projects first: its projection is a curve of the
+    // same kind, so the kind is known when the caller can look the sketch up (#28355).
+    if let (Some(from), Some(id)) = (pick.get("sketch").and_then(Value::as_u64), pick.get("curve").and_then(Value::as_str)) {
+        let curve = other(from).and_then(|sk| sk.curve_index(id).and_then(|i| sk.curves.get(i)));
+        return curve.map_or(SymmetryPick::Unknown, of_curve);
+    }
     let (Some(id), Some(sk)) = (pick.as_str(), sketch) else { return SymmetryPick::Unknown };
     let curve = sk.curve_index(id).and_then(|i| sk.curves.get(i));
     match (curve, sk.resolve_point(id)) {
-        (Some(curve), None) => match curve.kind {
-            CurveKind::Line { .. } => SymmetryPick::Line,
-            CurveKind::Circle { .. } | CurveKind::Arc { .. } => SymmetryPick::Round,
-            _ => SymmetryPick::Other,
-        },
+        (Some(curve), None) => of_curve(curve),
         (None, Some(_)) => SymmetryPick::Point,
         // The command reads `x` / `y` as the sketch's own axes only when nothing has that id.
         (None, None) if matches!(id, "x" | "y") => SymmetryPick::Axis,
@@ -602,9 +609,16 @@ fn symmetry_roles_fit(about: SymmetryPick, a: SymmetryPick, b: SymmetryPick) -> 
 /// them (the line drawn between the two it mirrors), else the last pick. The two mirrored picks
 /// keep their order, because the command keeps the first in place and moves the second.
 pub fn symmetry_args(picks: &[Value], sketch: Option<&Sketch>) -> Option<Value> {
+    symmetry_args_with(picks, sketch, &|_| None)
+}
+
+/// [`symmetry_args`] when a pick may be another sketch's curve `{sketch, curve}`: `other` gives
+/// that sketch, so the curve's kind takes part in choosing the roles as a curve of this sketch
+/// does. Without it such a pick fits any role.
+pub fn symmetry_args_with<'a>(picks: &[Value], sketch: Option<&Sketch>, other: &dyn Fn(u64) -> Option<&'a Sketch>) -> Option<Value> {
     let [p0, p1, p2] = picks else { return None };
     let picks = [p0, p1, p2];
-    let kinds = picks.map(|pick| symmetry_pick(pick, sketch));
+    let kinds = picks.map(|pick| symmetry_pick(pick, sketch, other));
     let others = |about: usize| {
         let mut rest = (0..3).filter(move |i| *i != about);
         (rest.next().unwrap_or(0), rest.next().unwrap_or(0))

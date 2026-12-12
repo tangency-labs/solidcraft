@@ -16,6 +16,7 @@
 //! looser when one of them is larger on Open CASCADE than on solidcore by more than 1e-15 (the
 //! last bits of a double), and is counted again when it is also above 1e-12.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -412,7 +413,7 @@ fn cases() -> Vec<Case> {
             name: "a side of a 10 cube tilted 0.1 rad in going up from z 0",
             build: || some(solidcraft_kernel::draft(&cube(0.0, 10.0)?, &[v(10.0, 5.0, 5.0)], &Plane::XY, v(0.0, 0.0, 1.0), 0.1)),
             // The cube less a wedge of section 10 · 10 tan(0.1) / 2, 10 deep (area not derived).
-            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.tan(), area: None },
+            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.det_tan(), area: None },
         },
         Case {
             op: "loft",
@@ -514,7 +515,10 @@ fn run(case: &Case, kernel: Kernel) -> Run {
                     let check = solidcraft_kernel::failing_check(&body);
                     if ve > EXACT || ae.is_some_and(|e| e > EXACT) {
                         out.why = format!("volume {} (want {volume}), area {}", m.volume, m.area);
-                    } else if !matches!(check, Ok(None)) {
+                    } else if let Ok(solidcraft_kernel::Checked::NotChecked(why)) = &check {
+                        out.verdict = "not checked";
+                        out.why = why.to_string();
+                    } else if !matches!(check, Ok(solidcraft_kernel::Checked::Passed)) {
                         out.why = format!("the shared check fails: {check:?}");
                     } else {
                         out.verdict = "pass";

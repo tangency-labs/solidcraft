@@ -1,5 +1,6 @@
 //! Faceted booleans with helical tools (modelled threads).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::{Plane, Vec2, Vec3};
@@ -24,7 +25,7 @@ fn faceted_cut_of_a_helical_groove() {
     let m = crate::measure(&cut).unwrap();
     // In the shaft from z = 0: the section (r 1.2…1.5, 0.12 tall) for 4 turns, plus the part of
     // the first turn's section above z = 0 (its z range is ±0.06 about the turn's height).
-    let per_turn = 2.0 * PI * 0.12 * (1.5f64.powi(2) - 1.2f64.powi(2)) / 2.0;
+    let per_turn = 2.0 * PI * 0.12 * (1.5f64.det_powi(2) - 1.2f64.det_powi(2)) / 2.0;
     let removed = PI * 2.25 * 4.0 - m.volume;
     assert!((removed - 4.0 * per_turn).abs() < 0.03 * per_turn * 4.0, "{removed} vs {}", 4.0 * per_turn);
 }
@@ -44,7 +45,7 @@ fn faceted_cut_into_a_bore() {
     let cut = faceted_boolean(&nut, &groove, BoolOp::Cut, 2.5e-3).unwrap().unwrap();
     let removed = v0 - cut.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
     // Four turns of the section's part outside the bore (r 1.23…1.5, 0.2 tall).
-    let want = 4.0 * PI * 0.2 * (1.5f64.powi(2) - 1.23f64.powi(2));
+    let want = 4.0 * PI * 0.2 * (1.5f64.det_powi(2) - 1.23f64.det_powi(2));
     assert!((removed - want).abs() < 0.03 * want, "{removed} vs {want}");
 }
 
@@ -95,9 +96,9 @@ fn long_thread(turns: u32) {
     let groove_volume = |s: f64| {
         let (a, b) = (3.3 * s, r);
         let (c0, c1) = (0.16 - 1.05 * 3.3, 1.05 / s);
-        f64::from(turns) * 2.0 * PI * (c0 * (b * b - a * a) / 2.0 + c1 * (b.powi(3) - a.powi(3)) / 3.0)
+        f64::from(turns) * 2.0 * PI * (c0 * (b * b - a * a) / 2.0 + c1 * (b.det_powi(3) - a.det_powi(3)) / 3.0)
     };
-    let (exact, chords) = (groove_volume(1.0), groove_volume((PI / f64::from(steps)).cos()));
+    let (exact, chords) = (groove_volume(1.0), groove_volume((PI / f64::from(steps)).det_cos()));
     // 1e-4 of slack for the facets' own triangulation (a side's quads are not quite flat).
     assert!(removed > exact * (1.0 - 1e-4) && removed < chords * (1.0 + 1e-4), "{removed} not in {exact}…{chords}");
 }

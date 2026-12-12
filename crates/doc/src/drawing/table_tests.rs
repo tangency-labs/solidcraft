@@ -69,6 +69,7 @@ fn bom_row(id: u64, item: u32, count: u64) -> bom::Row {
         count,
         each: count,
         quantity: Quantity::Count,
+        each_quantity: None,
         members: Vec::new(),
         mass: Mass::NotAsked,
         children: Vec::new(),
@@ -144,6 +145,19 @@ fn a_rows_values_read_as_a_list_shows_them() {
     }
 }
 
+/// A mass or a quantity the list can't work out is left out, never read from a free property of
+/// that name.
+#[test]
+fn a_free_property_is_not_shown_as_a_mass_or_quantity_that_isnt_known() {
+    let mut row = bom_row(7, 1, 2);
+    row.quantity = Quantity::Unknown(bom::Uncounted::Mixed);
+    row.mass = Mass::Unknown(bom::Unknown::Differs);
+    row.properties.insert("quantity".into(), "12".into());
+    row.properties.insert("mass".into(), "99".into());
+    let rows = parts_list(MassFormat::default()).rows(&bom_of(vec![row]), "mm");
+    assert_eq!((rows[0].fields.get("quantity"), rows[0].fields.get("mass")), (None, None));
+}
+
 /// A row listed under another reads its full item and how many are in one of its parent, and keys
 /// apart from the same part listed elsewhere. Worked by hand on a fixed-width measure of half the cap
 /// height a letter: the table's outline and each cell's corners, with a value it hasn't got marked.
@@ -170,7 +184,7 @@ fn a_lists_rows_lay_out_in_a_table() {
     let kind = Kind::PartsList(parts);
     let definition = kind.default_table();
     let measure = |text: &str, cap: f64| text.chars().count() as f64 * cap / 2.0;
-    let laid = definition.layout(&rows, solidcore_record::Vec2::new(400.0, 280.0), &measure).unwrap();
+    let laid = definition.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &measure).unwrap();
     assert_eq!(laid.rows.len(), 3);
     // ITEM, QTY, FRAME's NAME, DESCRIPTION, MATERIAL, MASS: letters at 1.75 mm, a 1 mm pad each
     // side; the outer two also hold half an outline line and half a cell line, the rest two half cell lines.
@@ -213,7 +227,7 @@ fn a_row_at_the_deepest_level_keeps_its_key() {
     assert_eq!(deepest.key.split('/').count(), 65);
     assert_eq!(rows.iter().map(|r| r.key.as_str()).collect::<BTreeSet<_>>().len(), 65);
     let definition = Kind::PartsList(parts).default_table();
-    definition.layout(&rows, solidcore_record::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0).unwrap();
+    definition.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0).unwrap();
 }
 
 /// `change` on the saved drawing is refused on reading, for the reason given.
@@ -262,7 +276,7 @@ fn a_parts_list_saved_before_the_finish_column_keeps_its_columns() {
     let Kind::PartsList(list) = &back.tables.by_id(first).unwrap().kind else { panic!("a parts list") };
     let rows = list.rows(&bom_of(vec![row]), "mm");
     let table = &back.tables.by_id(first).unwrap().table;
-    table.layout(&rows, solidcore_record::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0).unwrap();
+    table.layout(&rows, cad_values::Vec2::new(400.0, 280.0), &|t, cap| t.len() as f64 * cap / 2.0).unwrap();
 }
 
 #[test]

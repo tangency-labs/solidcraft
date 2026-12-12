@@ -11,7 +11,7 @@ default-run = "solidcraft"
 default = ["raytrace-cpu", "bundled-render-library", "profile", "usage-stats", "mesh-convert", "cadir", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-cli/solidcore", "solidcraft-engine/solidcore"]
+solidcore = ["solidcraft-cli/solidcore", "solidcraft-engine/solidcore", "solidcraft-engine-app/solidcore"]
 # Anonymous usage statistics (docs/privacy.md). A build without it (`--no-default-features`, or
 # leaving it out) has no counting, no notice, no network code for them and no endpoint.
 usage-stats = ["solidcraft-ui-egui/usage-stats"]
@@ -70,6 +70,7 @@ solidcraft-viewport-gpu = { workspace = true }
 solidcraft-window-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-engine = { workspace = true }
+solidcraft-engine-app = { workspace = true }
 solidcraft-control = { workspace = true }
 # The D3D12 shader compiler the window starts with (#6756).
 solidcraft-gpu = { workspace = true }
@@ -192,6 +193,9 @@ smed-client = "0.2.1"
 embed-resource = "3.0.11"
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # Protocol-to-UI regression coverage belongs in the app, above both layer-five crates.
 solidcraft-mcp = { workspace = true }
 solidcraft-ui-kit = { workspace = true, features = ["test-support"] }

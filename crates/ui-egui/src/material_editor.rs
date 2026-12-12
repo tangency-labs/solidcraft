@@ -8,7 +8,7 @@ use solidcraft_engine::doc::{Document, UserMaterial, appearance::Look};
 
 use crate::SolveApp;
 use crate::tool_form::{Accessory, CatalogItem, Content, Field, Report, render};
-use solidcraft_panel_layout::form::CardDelete;
+use solidcraft_ui_intent::form::CardDelete;
 use solidcraft_ui_text::tr_by_id;
 
 const KINDS: [&str; 9] = [

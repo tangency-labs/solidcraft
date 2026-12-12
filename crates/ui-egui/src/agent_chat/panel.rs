@@ -1205,7 +1205,8 @@ fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut
                 if view.follow_opened_tabs {
                     ui.painter().rect_filled(rect.shrink(t.space_2), t.radius_sm, t.selected_bg);
                 }
-                let follow = ui_kit::icon_button_at(ui, rect, "eye", tr!("ui.agent_follow_opened_tabs_tip"));
+                let tip = if view.follow_opened_tabs { tr!("ui.agent_follow_opened_tabs_tip") } else { tr!("ui.agent_follow_opened_tabs_off_tip") };
+                let follow = ui_kit::icon_button_at(ui, rect, "eye", tip);
                 solidcraft_ui_registry::publish_target("agent_chat:follow-opened-tabs", follow.rect);
                 solidcraft_ui_registry::publish_handle("agent_chat:follow-opened-tabs", follow.rect.center());
                 if follow.clicked() {

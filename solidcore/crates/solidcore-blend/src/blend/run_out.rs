@@ -27,7 +27,7 @@
 //! the face by its depth is the part with them carried on exactly ([`RunOut::backing_slabs`],
 //! tangency-labs/solidcraft#22821).
 
-use crate::blend::carried_face::plane_normal;
+use crate::blend::carried_face::{face_normal_at, plane_normal};
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
@@ -40,6 +40,7 @@ use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::point_on_face;
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, vertex, EdgeId, FaceId, VertexId};
 use crate::{Brep, Kernel, Point3, Result, Vec3};
 
@@ -262,6 +263,34 @@ pub fn plan(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    plan_ending(k, b, edges, kind, each, false)
+}
+
+/// [`plan`] only where an edge ends on a flat face narrower than its band that turns into a
+/// curved face ([`narrow_end_into_curve`]): the blend executives build such an edge's blend
+/// capped by a wall in that face's plane, so the run-out goes before them, not after a refusal.
+///
+/// # Errors
+/// As [`plan`].
+pub fn plan_past_narrow_ends(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    plan_ending(k, b, edges, kind, each, true)
+}
+
+/// [`plan`], or with `narrow_only` [`plan_past_narrow_ends`].
+fn plan_ending(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+    narrow_only: bool,
+) -> Result<Option<Vec<RunOut>>> {
     if edges.len() != each.len() || edges.is_empty() {
         return Ok(None);
     }
@@ -280,14 +309,21 @@ pub fn plan(
         }
     }
     let mut plans = Vec::new();
+    let mut narrow = false;
     for (w, &d) in wedges.iter().zip(each) {
         let Some(p) = one(w, kind, d, size, tolerance) else {
             return Ok(None);
         };
-        if !fits(k, b, w, p.reach, tolerance)? {
+        if !fits(k, b, w, p.reach, tolerance, narrow_only)? {
             return Ok(None);
         }
+        if narrow_only && narrow_end(k, b, w, p.reach, tolerance)? {
+            narrow = true;
+        }
         plans.push(p);
+    }
+    if narrow_only && !narrow {
+        return Ok(None);
     }
     for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
         for ((c, pc), &dc) in wedges.iter().zip(&plans).zip(each).skip(i + 1) {
@@ -420,13 +456,31 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
 /// ends meet is too narrow for it. The contact line is tested whole ([`holds_contact_line`]):
 /// no point of it is sampled. A face narrower than the band is the blend executives'
 /// refusal to give, with the largest size that fits; an edge ending on flat faces only is
-/// theirs to settle.
-fn fits(k: &Kernel, b: &mut Brep, w: &StraightWedge, reach: f64, tolerance: f64) -> Result<bool> {
+/// theirs to settle, except, with `narrow_counts` ([`plan_past_narrow_ends`]), a flat end face
+/// narrower than the band that turns into a curved face ([`narrow_end_into_curve`]): the band
+/// runs past that face onto the curved one, as it would at a curved end.
+fn fits(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+    narrow_counts: bool,
+) -> Result<bool> {
     let mut curved_end = false;
-    for v in w.vertices {
+    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
         for f in vertex::faces(b, v)? {
-            if !w.faces.contains(&f) && plane_normal(k, b, f, tolerance)?.is_none() {
-                curved_end = true;
+            if w.faces.contains(&f) {
+                continue;
+            }
+            match plane_normal(k, b, f, tolerance)? {
+                None => curved_end = true,
+                Some(n) => {
+                    if narrow_counts && narrow_end_into_curve(k, b, w, f, at, n, reach, tolerance)?
+                    {
+                        curved_end = true;
+                    }
+                }
             }
         }
     }
@@ -596,6 +650,98 @@ fn clear_of_line(span: Vec<H2>, a: Vec2, b: Vec2, near: f64) -> Option<bool> {
     }
     Some(true)
 }
+
+/// Whether a flat face at an end of `w` is narrower than its band of `reach` and turns into a
+/// curved face ([`narrow_end_into_curve`]).
+fn narrow_end(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+        for f in vertex::faces(b, v)? {
+            if w.faces.contains(&f) {
+                continue;
+            }
+            if let Some(n) = plane_normal(k, b, f, tolerance)? {
+                if narrow_end_into_curve(k, b, w, f, at, n, reach, tolerance)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the flat face `f` (plane normal `n`, not necessarily outward) at the end `at` of `w` is
+/// narrower than the blend's band and turns tangentially into a curved face: a contact point,
+/// `reach` in from `at` along one of the edge's faces, lies in `f`'s plane (within [`IN_PLANE`])
+/// but off `f` (the band runs past `f`'s far edge), and a face sharing an edge with `f` is curved
+/// and tangent to `f` along that edge (outward normal matching `f`'s outward normal within
+/// [`TANGENT`], as a tab's side running tangentially into the wall it stands out of, not a sharp
+/// crease into an overhanging boss). A flat face as wide as the band holds the contact point on
+/// its edge, and is the executives' to settle.
+#[allow(clippy::too_many_arguments)]
+fn narrow_end_into_curve(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    f: FaceId,
+    at: Point3,
+    n: Vec3,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let mut narrow = false;
+    for into in w.into {
+        // a direction square to the edge, off `f`'s plane by no more than a sketch's rounding
+        // (an end drawn square to its sides only to the solver's precision) is read in the plane
+        let off = into.dot(n);
+        if off.abs() > IN_PLANE {
+            continue;
+        }
+        let p = at + (into - n * off) * reach;
+        if point_on_face(k, b, f, p, tolerance)?.is_none() {
+            narrow = true;
+        }
+    }
+    if !narrow {
+        return Ok(false);
+    }
+    let Some(outward) = face_normal_at(k, b, f, at, tolerance)? else {
+        return Ok(false);
+    };
+    for e in face_edges(b, f)? {
+        let Some(mid) = edge_midpoint(k, b, e)? else {
+            continue;
+        };
+        for g in edge::faces(b, e, None)? {
+            if g != f
+                && plane_normal(k, b, g, tolerance)?.is_none()
+                && face_normal_at(k, b, g, mid, tolerance)?
+                    .is_some_and(|ng| ng.dot(outward) >= TANGENT)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The midpoint of `e`'s curve over its interval, or `None` when `e` has no curve.
+fn edge_midpoint(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Point3>> {
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    Ok(Some(curve.evaluate_point(k, interval.evaluate(0.5))?))
+}
+
+/// The greatest sine between a direction and a face's plane for [`narrow_end_into_curve`] to
+/// read the direction in the plane: about a twentieth of a degree.
+const IN_PLANE: f64 = 1e-3;
 
 /// The least cosine between an edge's line and another edge leaving its end for [`fits`] to
 /// take the other edge as going on from it tangentially: within about half a degree.
@@ -790,6 +936,163 @@ mod tests {
         // depth would open a gap wider than the tolerance the part keeps
         let leaning = leaning_box(&mut k, zone * 50.0)?;
         assert!(!slab_is_prism(&k, &leaning, &along_z)?);
+        Ok(())
+    }
+
+    /// #30526: a flat end face narrower than the chamfer that meets a curved cylinder at a sharp
+    /// concave crease (not tangentially) must not be planned by [`plan_past_narrow_ends`].
+    #[test]
+    fn narrow_end_meeting_curved_boss_at_sharp_crease_is_not_run_out() -> Result<()> {
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::mirror::transform_matrix;
+
+        let mut k = Kernel::default();
+        let shaft = create_box(&mut k, Point3::new(-6.5, -6.75, -33.0), 13.0, 13.5, 29.0)?;
+        let mut rod = create_cylinder(&mut k, Point3::new(0.0, 0.0, -7.5), 7.5, 15.0)?;
+        let rot = [
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        transform_matrix(&mut k, &mut rod, &rot, true)?;
+        let mut part = crate::boolean::api_brep::boolean(
+            &mut k,
+            rod,
+            shaft,
+            crate::geom::a_object::BooleanOperation::Union,
+        )?
+        .result;
+        // Find the four upright edges at x = +-6.5, y = +-6.75.
+        let mut upright = Vec::new();
+        for e in part.edges().ids().collect::<Vec<_>>() {
+            let (Some(s), Some(t)) = (edge::start_vertex(&part, e)?, edge::end_vertex(&part, e)?)
+            else {
+                continue;
+            };
+            let (p, q) = (vertex::point(&part, s)?, vertex::point(&part, t)?);
+            if (p.x - q.x).abs() < 1e-9 && (p.y - q.y).abs() < 1e-9 && (p.z - q.z).abs() > 20.0 {
+                upright.push(e);
+            }
+        }
+        assert_eq!(upright.len(), 4);
+        for d in [0.45, 0.7, 1.0] {
+            let planned =
+                plan_past_narrow_ends(&k, &mut part, &upright, RunOutKind::Chamfer, &[d; 4])?;
+            assert!(
+                planned.is_none(),
+                "d={d}: sharp concave boss crease must not trigger plan_past_narrow_ends"
+            );
+        }
+        Ok(())
+    }
+
+    /// A narrow flat end face tangent to a cylinder still qualifies for [`plan_past_narrow_ends`]
+    /// even when its raw surface plane normal points inward (opposite to its outward face normal).
+    #[test]
+    fn narrow_end_tangent_to_cylinder_with_inward_raw_plane_normal_is_run_out() -> Result<()> {
+        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::face::p1::swap_uv;
+        use crate::topology::face::p2::outer_faceuse;
+
+        let mut k = Kernel::default();
+        // Cylinder centered at (0, 0) of radius 5, height 10, unioned with a tangent tab extending
+        // to x = 6 across y in [-5, 5]. Swap UV on the y = +5 flat tangent face so its raw plane
+        // normal points inward (outer faceuse = OrientType::Opposite) while the y = -5 face keeps
+        // an outward raw plane normal (OrientType::Same).
+        let cyl = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 5.0, 10.0)?;
+        let tab = create_box(&mut k, Point3::new(0.0, -5.0, 0.0), 6.0, 10.0, 10.0)?;
+        let mut part = crate::boolean::api_brep::boolean(
+            &mut k,
+            cyl,
+            tab,
+            crate::geom::a_object::BooleanOperation::Union,
+        )?
+        .result;
+        let tol = brep_zone_tol_3d(&k, &part, SmallTopoType::default());
+        let mut flipped_one = false;
+        for f in part.faces().ids().collect::<Vec<_>>() {
+            let Some(n) = plane_normal(&k, &part, f, tol)? else {
+                continue;
+            };
+            if n.y.abs() < 0.99 {
+                continue;
+            }
+            if !flipped_one {
+                swap_uv(&k, &mut part, f)?;
+                flipped_one = true;
+            }
+        }
+        assert!(flipped_one, "expected tangent flat side face");
+        let mut saw_inward_raw_normal = false;
+        for f in part.faces().ids().collect::<Vec<_>>() {
+            let Some(n) = plane_normal(&k, &part, f, tol)? else {
+                continue;
+            };
+            if n.y.abs() < 0.99 {
+                continue;
+            }
+            if let Some(fu) = outer_faceuse(&part, f)? {
+                if part.faceuse(fu)?.orientation == OrientType::Opposite {
+                    saw_inward_raw_normal = true;
+                }
+            }
+        }
+        assert!(
+            saw_inward_raw_normal,
+            "test setup must include a tangent flat face whose raw plane normal points inward"
+        );
+        // Chamfering the top horizontal edge at (x = 6, y in [-5, 5], z = 10) with distance 7
+        // (wider than the 6 mm flat end faces y = +-5) must trigger run-out past both tangent
+        // flat ends — including the one whose raw plane normal points inward.
+        let mut top_front = None;
+        for e in part.edges().ids().collect::<Vec<_>>() {
+            let (Some(s), Some(t)) = (edge::start_vertex(&part, e)?, edge::end_vertex(&part, e)?)
+            else {
+                continue;
+            };
+            let (p, q) = (vertex::point(&part, s)?, vertex::point(&part, t)?);
+            if (p.x - 6.0).abs() < 1e-6
+                && (q.x - 6.0).abs() < 1e-6
+                && (p.z - 10.0).abs() < 1e-6
+                && (q.z - 10.0).abs() < 1e-6
+            {
+                top_front = Some(e);
+            }
+        }
+        let top_front =
+            top_front.ok_or_else(|| SolidError::invalid_input("test", "no top edge"))?;
+        let w = straight_wedge(&k, &mut part, top_front, tol)?
+            .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
+        // Check narrow_end_into_curve directly on BOTH y = +5 and y = -5 flat tangent faces.
+        let mut checked_inward = false;
+        let mut checked_outward = false;
+        for (v, at) in w.vertices.into_iter().zip([w.start, w.end]) {
+            for f in vertex::faces(&part, v)? {
+                if w.faces.contains(&f) {
+                    continue;
+                }
+                let Some(n) = plane_normal(&k, &part, f, tol)? else {
+                    continue;
+                };
+                if n.y.abs() < 0.99 {
+                    continue;
+                }
+                assert!(
+                    narrow_end_into_curve(&k, &mut part, &w, f, at, n, 7.0, tol)?,
+                    "narrow flat end tangent to cylinder must qualify regardless of raw plane sign"
+                );
+                let fu = outer_faceuse(&part, f)?
+                    .ok_or_else(|| SolidError::invalid_input("test", "no outer faceuse"))?;
+                if part.faceuse(fu)?.orientation == OrientType::Opposite {
+                    checked_inward = true;
+                } else {
+                    checked_outward = true;
+                }
+            }
+        }
+        assert!(checked_inward && checked_outward);
         Ok(())
     }
 }

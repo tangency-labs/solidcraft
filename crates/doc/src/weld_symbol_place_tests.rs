@@ -31,7 +31,7 @@ fn tee() -> (Body, Body) {
 }
 
 fn pick(point: Option<[f64; 3]>, face: Option<[f64; 3]>, body: Option<&str>, index: Option<usize>) -> WeldPick {
-    WeldPick { point, edge: None, face, body: body.map(Into::into), index, name: None, from_edges: None }
+    WeldPick { point, edge: None, face, body: body.map(Into::into), index, name: None, from_edges: None, source: None }
 }
 
 /// A fillet in the corner between the base's top and the plate's +x side, on `side`.

@@ -1,0 +1,1 @@
+offset: inward planar face offsets can find room on narrow parts and on faces trimmed from much larger planes

@@ -3,6 +3,7 @@
 //! orthonormalised; a scale, shear or mirror is refused with the reason (a mirror is
 //! `solid.mirror`'s, not a placement's).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_doc::{IDENTITY, Mat};
 
@@ -196,7 +197,7 @@ pub fn axis_angle(m: &Mat) -> (solidcraft_kernel::api::record::Vec3, f64) {
     use solidcraft_kernel::api::record::Vec3;
     let skew = Vec3::new(m[1][2] - m[2][1], m[2][0] - m[0][2], m[0][1] - m[1][0]);
     let cosine = ((m[0][0] + m[1][1] + m[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
-    let angle = (skew.len() * 0.5).atan2(cosine);
+    let angle = (skew.len() * 0.5).det_atan2(cosine);
     if cosine > -0.999999 {
         return (if skew.len() > 0.0 { skew / skew.len() } else { Vec3::Z }, angle);
     }

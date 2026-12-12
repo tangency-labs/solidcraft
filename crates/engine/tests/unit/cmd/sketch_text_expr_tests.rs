@@ -43,12 +43,12 @@ fn stored(s: &Session, link: &str) -> (Vec2, f64, f64, solidcraft_sketch::TextEx
 }
 
 fn reopened(s: &Session) -> Session {
-    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
 }
 
 #[test]
 fn a_texts_height_and_place_typed_as_expressions_follow_their_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "tall", "expression": "20 mm"}));
     run(&mut s, "parameters.add", json!({"name": "left", "expression": "30 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -93,7 +93,7 @@ fn a_texts_height_and_place_typed_as_expressions_follow_their_parameters() {
 
 #[test]
 fn a_texts_angle_can_be_an_expression_too() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "turn", "expression": "0 deg"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.text", json!({"text": "LIVE", "at": [0, 0], "height": 10, "angle": "turn"}));
@@ -122,7 +122,7 @@ fn spacing(s: &Session, link: &str) -> (f64, f64, Option<String>, Option<String>
 
 #[test]
 fn a_texts_letter_and_line_spacing_can_be_expressions_too() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
     run(&mut s, "parameters.add", json!({"name": "lines", "expression": "1", "unit": ""}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -197,7 +197,7 @@ fn a_texts_letter_and_line_spacing_can_be_expressions_too() {
 
 #[test]
 fn the_parameters_a_text_uses_are_listed_renamed_and_kept() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "tall", "expression": "12 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.text", json!({"text": "LIVE", "at": [0, 0], "height": "tall * 2"}));
@@ -223,7 +223,7 @@ fn the_parameters_a_text_uses_are_listed_renamed_and_kept() {
 
 #[test]
 fn a_number_replaces_an_expression_and_plain_numbers_save_as_before() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "tall", "expression": "20 mm"}));
     run(&mut s, "parameters.add", json!({"name": "left", "expression": "30 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -259,7 +259,7 @@ fn a_number_replaces_an_expression_and_plain_numbers_save_as_before() {
 
 #[test]
 fn a_text_expression_that_cannot_be_used_is_refused_and_changes_nothing() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "turn", "expression": "30 deg"}));
     run(&mut s, "parameters.add", json!({"name": "tall", "expression": "20 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -276,6 +276,8 @@ fn a_text_expression_that_cannot_be_used_is_refused_and_changes_nothing() {
         (json!({"height": "tall - 30 mm"}), "`height` must be positive"),
         (json!({"height": "-3 mm"}), "`height` must be positive"),
         (json!({"height": "0 * tall"}), "`height` must be positive"),
+        // 200 m: refused as too tall, not as not positive.
+        (json!({"height": "tall * 10000"}), "`height` must be less than 100000 mm"),
         (json!({"height": ""}), "`height` must be a length"),
         (json!({"angle": "tall"}), "`angle`"),
         (json!({"angle": "5 mm"}), "`angle`"),
@@ -301,7 +303,7 @@ fn a_text_expression_that_cannot_be_used_is_refused_and_changes_nothing() {
 
 #[test]
 fn a_parameter_that_leaves_a_text_no_height_is_an_error_of_its_sketch_not_a_crash() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "tall", "expression": "12 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.text", json!({"text": "LIVE", "at": [0, 0], "height": "tall"}));
@@ -309,7 +311,10 @@ fn a_parameter_that_leaves_a_text_no_height_is_an_error_of_its_sketch_not_a_cras
     no_trouble(&s);
     run(&mut s, "parameters.change", json!({"name": "tall", "expression": "0 mm"}));
     let sketch = s.model.results.iter().find(|r| r.name == "S").unwrap();
-    assert!(sketch.error.as_deref().is_some_and(|e| e.contains("height")), "{:?}", sketch.error);
+    assert!(sketch.error.as_deref().is_some_and(|e| e.contains("height must be positive")), "{:?}", sketch.error);
+    run(&mut s, "parameters.change", json!({"name": "tall", "expression": "200 m"}));
+    let sketch = s.model.results.iter().find(|r| r.name == "S").unwrap();
+    assert!(sketch.error.as_deref().is_some_and(|e| e.contains("height must be less than 100000 mm")), "{:?}", sketch.error);
     run(&mut s, "parameters.change", json!({"name": "tall", "expression": "6 mm"}));
     no_trouble(&s);
     let (lo, hi) = text_box(&s);
@@ -336,7 +341,7 @@ fn dimension_and_expression(s: &Session, id: u64) -> (String, Option<String>) {
 
 #[test]
 fn a_cloned_components_text_follows_the_cloned_dimension_it_names_not_the_original() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 20]}));
@@ -364,7 +369,7 @@ fn a_cloned_components_text_follows_the_cloned_dimension_it_names_not_the_origin
 
 #[test]
 fn bare_numbers_in_a_text_expression_are_in_the_designs_units() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     s.doc_mut().units = "in".into();
     let r = run(&mut s, "sketch.text", json!({"text": "A", "at": [0, 0], "height": "1"}));
@@ -416,7 +421,7 @@ fn word_expr(s: &Session, link: &str) -> Value {
 /// design saves and reopens the same.
 #[test]
 fn an_older_text_parameter_named_after_a_unit_is_renamed_in_its_texts_words() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "qqg", "expression": "IT", "unit": "text", "comment": "tag"}));
     let r = block_with_text(&mut s, json!({"text_expression": "qqg + '-L'"}));
     let link = r["link"].as_str().unwrap().to_string();
@@ -424,7 +429,7 @@ fn an_older_text_parameter_named_after_a_unit_is_renamed_in_its_texts_words() {
     let mut file: Value = serde_json::from_str(&s.doc.to_json().replace("qqg", "g")).unwrap();
     file["format"] = json!("solidcraft/30");
     file.as_object_mut().unwrap().remove("format_pending");
-    let opened = Session::new(solidcraft_doc::format::read(&file.to_string()).unwrap());
+    let opened = crate::session_new(solidcraft_doc::format::read(&file.to_string()).unwrap());
     no_trouble(&opened);
     assert_eq!(word_expr(&opened, &link), json!("g_param + '-L'"));
     assert_eq!(words(&opened, &link), "IT-L");
@@ -438,13 +443,13 @@ fn an_older_text_parameter_named_after_a_unit_is_renamed_in_its_texts_words() {
 #[test]
 fn a_texts_words_follow_its_text_parameters_and_so_does_its_cut() {
     let typed = |words: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         block_with_text(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
     let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6, "{what}: {a} against {b} typed");
-    let mut s = Session::default();
+    let mut s = crate::session();
     let r = run(&mut s, "parameters.add", json!({"name": "Label", "expression": "IT", "unit": "text"}));
     assert_eq!((r["unit"].as_str(), r["text"].as_str()), (Some("text"), Some("IT")), "{r}");
     let r = block_with_text(&mut s, json!({"text_expression": "Label + '-L'"}));
@@ -509,12 +514,12 @@ fn a_texts_words_follow_its_text_parameters_and_so_does_its_cut() {
 #[test]
 fn a_cut_of_a_texts_regions_picked_by_index_follows_its_new_words() {
     let whole = |words: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         block_with_text(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "Label", "expression": "22", "unit": "text"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
@@ -545,7 +550,7 @@ fn a_cut_of_a_texts_regions_picked_by_index_follows_its_new_words() {
     assert!((volume(&mut again) - first).abs() < 1e-6, "22 after a save");
 
     // One letter of two stays one letter: a part of a text never grows into the whole text.
-    let mut one = Session::default();
+    let mut one = crate::session();
     run(&mut one, "parameters.add", json!({"name": "Label", "expression": "22", "unit": "text"}));
     run(&mut one, "sketch.create", json!({"plane": "XY"}));
     run(&mut one, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
@@ -565,7 +570,7 @@ fn a_cut_of_a_texts_regions_picked_by_index_follows_its_new_words() {
 /// one text into the other, the letters they cut apart are an error, not a pick of their pieces.
 #[test]
 fn a_cut_of_two_texts_that_new_words_run_together_is_an_error() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "Label", "expression": "1", "unit": "text"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 30]}));
@@ -592,13 +597,13 @@ fn a_cut_of_two_texts_that_new_words_run_together_is_an_error() {
 #[test]
 fn a_texts_words_show_a_number_parameter_and_follow_it() {
     let typed = |words: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         block_with_text(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
     let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6, "{what}: {a} against {b} typed");
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "Width", "expression": "85 mm"}));
     run(&mut s, "parameters.add", json!({"name": "Tilt", "expression": "30 deg"}));
     let r = block_with_text(&mut s, json!({"text_expression": "'W' + number(Width)"}));
@@ -636,13 +641,13 @@ fn a_texts_words_show_a_number_parameter_and_follow_it() {
 #[test]
 fn a_texts_words_follow_a_text_parameter_built_from_a_count() {
     let typed = |words: &str| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         block_with_text(&mut s, json!({"text": words}));
         no_trouble(&s);
         volume(&mut s)
     };
     let same = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 1e-6, "{what}: {a} against {b} typed");
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "k", "expression": "4", "unit": ""}));
     run(&mut s, "parameters.add", json!({"name": "code", "expression": "\"STRIP-\" + k", "unit": "text"}));
     let r = block_with_text(&mut s, json!({"text_expression": "code"}));
@@ -665,7 +670,7 @@ fn a_texts_words_follow_a_text_parameter_built_from_a_count() {
 
 #[test]
 fn a_parameter_change_is_saved_in_the_texts_words_place_and_outlines() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "p", "expression": "12.3"}));
     run(&mut s, "parameters.add", json!({"name": "hh", "expression": "5"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
@@ -708,7 +713,7 @@ fn saved_text_and_line(s: &Session, link: &str, id: &str) -> (String, Vec2, Vec2
 
 #[test]
 fn a_text_with_more_glyphs_leaves_the_lines_made_after_it_on_their_own_points() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "p", "expression": "1"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.text", json!({"text_expression": "number(p, 0)", "at": [0, 0], "height": 5}));
@@ -726,7 +731,7 @@ fn a_text_with_more_glyphs_leaves_the_lines_made_after_it_on_their_own_points() 
 
 #[test]
 fn an_offset_that_does_not_follow_the_text_does_not_keep_the_saved_text_stale() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "p", "expression": "1"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     let r = run(&mut s, "sketch.text", json!({"text_expression": "number(p, 0)", "at": [0, 0], "height": 5}));

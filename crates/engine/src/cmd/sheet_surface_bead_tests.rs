@@ -2,6 +2,7 @@
 //! built in the panel's frame and sewn with its faces in the folded solid, which the model names
 //! after the bead feature and its centreline (#7990).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use solidcraft_derive::json;
 
@@ -52,10 +53,10 @@ fn measured(s: &Session) -> (f64, usize, usize, f64, f64) {
 fn a_bead_is_sewn_into_its_panel_and_its_straight_part_adds_its_cross_section() {
     let (rb, rc, t, d, w, a) = (1.0, 1.0, T, 2.0, 10.0, std::f64::consts::FRAC_PI_4);
     let ro = rc + t;
-    let half = (a / 2.0).tan();
+    let half = (a / 2.0).det_tan();
     let xf = w / 2.0 + rb * half;
-    let uc = rb * half + d / a.tan() + ro * half;
-    let flank = Vec2::new(rb * a.sin(), rb * (1.0 - a.cos())).dist(Vec2::new(uc - ro * a.sin(), d - ro + ro * a.cos()));
+    let uc = rb * half + d / a.det_tan() + ro * half;
+    let flank = Vec2::new(rb * a.det_sin(), rb * (1.0 - a.det_cos())).dist(Vec2::new(uc - ro * a.det_sin(), d - ro + ro * a.det_cos()));
     let mid = 2.0 * ((rb + t / 2.0) * a + flank + (rc + t / 2.0) * a) + 2.0 * (xf - uc);
     let added = t * (mid - 2.0 * xf) * 100.0;
     let with = |len: f64, flip: bool| {
@@ -98,7 +99,7 @@ fn a_bead_is_listed_in_the_flat_pattern_and_drawn_in_the_dxf() {
             q[0].as_f64().unwrap_or(f64::NAN),
             q[1].as_f64().unwrap_or(f64::NAN),
         );
-        ((px - qx).powi(2) + (py - qy).powi(2)).sqrt()
+        ((px - qx).det_powi(2) + (py - qy).det_powi(2)).sqrt()
     };
     assert!((len(&b["start"], &b["end"]) - 320.0).abs() < 1e-9, "{b}");
     assert_eq!(b["footprint"].as_array().map_or(0, Vec::len), 4);
@@ -321,7 +322,7 @@ fn a_mirrored_copy_has_its_bead_where_the_mirror_puts_it() {
 /// ends lies on no panel, so no sheet takes it.
 #[test]
 fn a_bead_a_hair_clear_of_an_edge_is_pressed_and_one_across_a_hole_is_not() {
-    let xf = 5.0 + (std::f64::consts::FRAC_PI_8).tan();
+    let xf = 5.0 + (std::f64::consts::FRAC_PI_8).det_tan();
     let x = xf + 5e-4;
     let mut s = plate();
     line(&mut s, "Near", T, [x, 40.0], [x, 360.0]);

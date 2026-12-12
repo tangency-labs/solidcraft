@@ -4,11 +4,14 @@
 
 use std::sync::Arc;
 
+use cad_values::Plane;
 use serde::{Deserialize, Deserializer, Serialize};
-use solidcore_record::Plane;
+use solidcraft_feature_drawing::view_orientation::{match_named_view, rotated_looking};
 use solidcraft_geom::drawing_view::{Invalid, NamedView, Scale, basis_looking};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
+
+use crate::drawing::view::{kept_turn, turn_sin_cos};
 
 /// The most of its reference parts a view shows, as a percent.
 pub const MAX_REFERENCE_SHOWN_PERCENT: f64 = 100.0;
@@ -80,6 +83,36 @@ impl ViewDirection {
         match *self {
             ViewDirection::Named(view) => Ok(view.basis()),
             ViewDirection::Looking(Looking { direction, up, origin }) => basis_looking(direction.into(), up.into(), origin.into()),
+        }
+    }
+
+    /// `view` turned anticlockwise on paper by `degrees` (kept to 0.01° in 0..360°).
+    /// Returns [`ViewDirection::Named`] at 0°, and [`ViewDirection::Looking`] with the same
+    /// line of sight and rotated `up` otherwise, so views projected from it stay aligned.
+    pub fn rotated(view: NamedView, degrees: f64) -> Self {
+        let angle = kept_turn(degrees);
+        if angle == 0.0 {
+            return ViewDirection::Named(view);
+        }
+        let (sin, cos) = turn_sin_cos(angle);
+        let (direction, up) = rotated_looking(view, sin, cos);
+        ViewDirection::Looking(Looking { direction, up, origin: [0.0, 0.0, 0.0] })
+    }
+
+    /// Which [`NamedView`] this direction looks along and how far anticlockwise on paper it is
+    /// turned (0 up to 360°, in steps of 0.01°), when its origin is at the world origin and its
+    /// line of sight matches one of [`NamedView::ALL`].
+    pub fn named_and_angle(&self) -> Option<(NamedView, f64)> {
+        match *self {
+            ViewDirection::Named(view) => Some((view, 0.0)),
+            ViewDirection::Looking(Looking { origin, .. }) => {
+                if origin.iter().any(|&c| !c.is_finite() || c.abs() > 1e-9) {
+                    return None;
+                }
+                let basis = self.basis().ok()?;
+                let (named, degrees) = match_named_view(basis.x, basis.y)?;
+                Some((named, kept_turn(degrees)))
+            }
         }
     }
 }
