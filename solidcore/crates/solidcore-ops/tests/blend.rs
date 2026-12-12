@@ -19247,18 +19247,37 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                 };
                 rails += 1;
                 // the bound, and the Hausdorff distance of the rail from its row at rounding
-                // (the part is 40 mm across: a few hundred ulps of 40 are under 1e-11)
+                // (the part is 40 mm across: a few hundred ulps of 40 are under 1e-11). The
+                // rail and its row hold the net's C1 stations twice (#30754); the certified
+                // Hausdorff cuts both into Bezier pieces, a knot inserted at each, and counts
+                // gamma_(12 (h + 1)) 2 S on each curve's coordinates for h insertions, S the
+                // largest coordinate, twice each in its bound: 8 gamma_(12 (h + 1)) S more
+                let e = eu1::edge(b, eu)?.unwrap();
+                let Some(solidcore::curve::curve::CurveKind::BSpline(curve)) = b
+                    .edge(e)?
+                    .curve
+                    .as_ref()
+                    .map(solidcore::curve::curve::Curve::kind)
+                else {
+                    panic!("a rail is a B-spline");
+                };
+                let (_, mults) = curve.knots(None)?;
+                let held = mults.iter().filter(|&&m| m == 2).count();
+                let size = curve
+                    .control_points()?
+                    .iter()
+                    .fold(0.0_f64, |m, p| m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs()));
+                let inserted = 8.0 * solidcore::nurbs::math::gamma(12 * (held + 1)) * size;
                 assert!(
                     rail.gap_3d >= bound,
                     "{eu:?}: {} under {bound}",
                     rail.gap_3d
                 );
                 assert!(
-                    rail.gap_3d - bound < 1e-11,
-                    "{eu:?}: {} against {bound}",
+                    rail.gap_3d - bound < 1e-11 + inserted,
+                    "{eu:?}: {} against {bound} ({held} knots held twice)",
                     rail.gap_3d
                 );
-                let e = eu1::edge(b, eu)?.unwrap();
                 let sampled = edge_face_gap_samples(k, b, e, f)?
                     .iter()
                     .map(|s| s.distance.value)
