@@ -689,6 +689,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             steep_flank: _,
             old_auto_size: _,
             face_as_drawn: _,
+            fit_face: _,
             series_from_designation: _,
             additional_faces: _,
             target_bodies,

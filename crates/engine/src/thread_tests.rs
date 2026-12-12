@@ -1142,6 +1142,202 @@ fn a_hole_too_narrow_or_a_shaft_too_thick_takes_the_threads_size() {
     assert!((over_crests(&s, "Shaft") - 8.0).abs() < 1e-6, "{}", over_crests(&s, "Shaft"));
 }
 
+/// #18467, #24279: a modelled thread with a designation sets a face far off that size to it when
+/// asked (`fit_face: true`, the refusal's fix) instead of refusing it. M8 on a 10 mm shaft is
+/// refused, saying so, and with `fit_face: true` is turned down to M8's 8 mm; the reply and the
+/// thread's record give the new size with no warning, and the design saves the flag and rebuilds
+/// the same when opened again.
+#[test]
+fn fit_face_sets_a_shaft_far_off_the_chosen_thread_to_its_size() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Shaft"}));
+    let refused = json!({"face": [5, 0, 10], "designation": "M8", "modeled": true, "from": [5, 0, 20]});
+    let before = s.doc.to_json();
+    let e = s.execute("solid.thread", &refused).unwrap_err().to_string();
+    assert!(e.contains("an M8 thread does not fit a 10.00 mm shaft"), "{e}");
+    assert!(e.ends_with("`fit_face: true` resizes the shaft to 8 mm"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    let mut ask = refused.clone();
+    ask["fit_face"] = json!(true);
+    let made = run(&mut s, "solid.thread", ask);
+    assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
+    assert!((over_crests(&s, "Shaft") - 8.0).abs() < 1e-6, "{}", over_crests(&s, "Shaft"));
+    let (from, to) = (made["resized"]["from_mm"].as_f64().unwrap_or(0.0), made["resized"]["to_mm"].as_f64().unwrap_or(0.0));
+    assert!((from - 10.0).abs() < 1e-6 && (to - 8.0).abs() < 1e-6, "{made}");
+    assert!(made["warning"].is_null(), "{made}");
+    let listed = run(&mut s, "model.threads", json!({}));
+    assert!((listed["threads"][0]["radius"].as_f64().unwrap_or(0.0) - 4.0).abs() < 1e-9, "{listed}");
+    let saved = s.doc.to_json();
+    let value: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(value["features"].as_array().unwrap().last().unwrap()["fit_face"], json!(true));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert!((over_crests(&reopened, "Shaft") - 8.0).abs() < 1e-6, "{}", over_crests(&reopened, "Shaft"));
+    // A cosmetic thread changes no face: it keeps the size refusal.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Shaft"}));
+    let e = s.execute("solid.thread", &json!({"face": [5, 0, 10], "designation": "M8"})).unwrap_err().to_string();
+    assert!(e.contains("an M8 thread does not fit a 10.00 mm shaft"), "{e}");
+}
+
+/// A taper pipe thread sets its shaft to the pipe's diameter both ways (1/2-14 NPT: 0.840 in,
+/// 21.336 mm): a 14 mm shaft grows to it and a 25 mm one is turned down to it, with `fit_face:
+/// true`. Without it each is refused, and the refusal names the pipe's size.
+#[test]
+fn fit_face_sets_a_taper_pipe_threads_shaft_to_its_pipe_either_way() {
+    let pipe = 0.84 * 25.4;
+    for d in [14.0, 25.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": d / 2.0, "height": 30, "body_name": "Shaft"}));
+        let refused = json!({"face": [d / 2.0, 0, 25], "designation": "1/2 NPT", "modeled": true, "from": [d / 2.0, 0, 30]});
+        let e = s.execute("solid.thread", &refused).unwrap_err().to_string();
+        assert!(e.contains(&format!("thread does not fit a {d:.2} mm shaft")), "{d}: {e}");
+        assert!(e.ends_with("`fit_face: true` resizes the shaft to 21.336 mm"), "{d}: {e}");
+        let mut ask = refused.clone();
+        ask["fit_face"] = json!(true);
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty(), "{d}");
+        assert!((over_crests(&s, "Shaft") - pipe).abs() < 1e-6, "{d}: {}", over_crests(&s, "Shaft"));
+        assert!((made["resized"]["to_mm"].as_f64().unwrap_or(0.0) - pipe).abs() < 1e-6, "{d}: {made}");
+        let record = s.model.state().modelled_threads.values().flatten().next().map(|t| t.radius).unwrap_or(0.0);
+        assert!((record - pipe / 2.0).abs() < 1e-9, "{d}: {record}");
+    }
+}
+
+/// A hole is set to the thread's minor diameter however wide it was drilled, with `fit_face: true`:
+/// M8 in a 10 mm hole (refused without it, naming the size) to D1 = 8 - 1.082532 x 1.25 mm, and a 1/2-14 NPT in a 14 mm hole
+/// out to its tap drill, which the thread's record gives as its radius.
+#[test]
+fn fit_face_sets_a_hole_to_the_threads_minor_diameter_or_tap_drill() {
+    let plate = |bore: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 12, "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": bore / 2.0, "height": 14, "body_name": "Bore"}));
+        run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Bore"], "operation": "cut"}));
+        s
+    };
+    let mut s = plate(10.0);
+    let refused = json!({"face": [5, 0, 6], "designation": "M8", "modeled": true, "from": [5, 0, 12]});
+    let e = s.execute("solid.thread", &refused).unwrap_err().to_string();
+    assert!(e.contains("does not fit a 10.00 mm hole"), "{e}");
+    assert!(e.contains("`fit_face: true` resizes the hole to 6.64"), "{e}");
+    let mut ask = refused.clone();
+    ask["fit_face"] = json!(true);
+    let made = run(&mut s, "solid.thread", ask);
+    let d1 = 8.0 - 1.082532 * 1.25;
+    assert!(s.model.state().body("Part").unwrap().body.validity().is_empty());
+    assert!((across_crests(&s, "Part") - d1).abs() < 1e-6, "{}", across_crests(&s, "Part"));
+    assert!((made["resized"]["to_mm"].as_f64().unwrap_or(0.0) - d1).abs() < 1e-6, "{made}");
+
+    let drill = solidcraft_doc::read_thread("1/2 NPT").unwrap().tap_drill().unwrap();
+    let mut s = plate(14.0);
+    let made =
+        run(&mut s, "solid.thread", json!({"face": [7, 0, 6], "designation": "1/2 NPT", "modeled": true, "from": [7, 0, 12], "fit_face": true}));
+    assert!(s.model.state().body("Part").unwrap().body.validity().is_empty());
+    assert!((made["resized"]["to_mm"].as_f64().unwrap_or(0.0) - drill).abs() < 1e-6, "{made}");
+    let record = s.model.state().modelled_threads.values().flatten().next().map(|t| t.radius).unwrap_or(0.0);
+    assert!((record - drill / 2.0).abs() < 1e-9, "{record} vs {}", drill / 2.0);
+}
+
+/// The refusal for a modelled thread's face size carries what `fit_face: true` would do, so a script
+/// (or the dialog's button) can take it: `solidcraft_doc::thread_fix` reads from the real refusal the
+/// size the thread then sets the face to, for a shaft too thin for its thread as for one far off it,
+/// a hole, a taper pipe thread's shaft and hole, and a thread with a clearance. A cosmetic thread
+/// changes no face and has none to offer.
+#[test]
+fn a_refused_threads_fix_names_the_size_fit_face_sets() {
+    use solidcraft_doc::{ThreadFix, thread_fix};
+    let shaft = |radius: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 20, "body_name": "Shaft"}));
+        (s, json!({"face": [radius, 0, 10], "modeled": true, "from": [radius, 0, 20]}))
+    };
+    let hole = |radius: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 12, "body_name": "Part"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": radius, "height": 14, "body_name": "Bore"}));
+        run(&mut s, "solid.combine", json!({"target": "Part", "tools": ["Bore"], "operation": "cut"}));
+        (s, json!({"face": [radius, 0, 6], "modeled": true, "from": [radius, 0, 12]}))
+    };
+    // 17.2 mm for M20 is the thin refusal ("make the shaft 20 mm"); 10 mm for M8 the plain one.
+    let cases = [
+        (shaft(8.6), "M20", false, None),
+        (shaft(5.0), "M8", false, None),
+        (shaft(5.0), "M8", false, Some("0.1")),
+        (shaft(7.0), "1/2 NPT", false, None),
+        (hole(5.0), "M8", true, None),
+        (hole(7.0), "1/2 NPT", true, None),
+    ];
+    for ((mut s, mut ask), designation, internal, clearance) in cases {
+        ask["designation"] = json!(designation);
+        if let Some(clearance) = clearance {
+            ask["clearance"] = json!(clearance);
+        }
+        let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
+        let Some(ThreadFix::Resize { hole, to_mm }) = thread_fix(&e) else { panic!("{designation}: no fix in {e}") };
+        assert_eq!(hole, internal, "{designation}: {e}");
+        ask["fit_face"] = json!(true);
+        let made = run(&mut s, "solid.thread", ask);
+        assert!((made["resized"]["to_mm"].as_f64().unwrap_or(0.0) - to_mm).abs() < 1e-5, "{designation}: {e}: {made}");
+    }
+    // Cosmetic: refused for its size, nothing to resize.
+    let (mut s, mut ask) = shaft(5.0);
+    ask["designation"] = json!("M8");
+    ask["modeled"] = json!(false);
+    let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
+    assert!(e.contains("does not fit") && thread_fix(&e).is_none(), "{e}");
+}
+
+/// A modelled thread's record (`model.threads`) gives the face as it was drawn, as it always has: M8
+/// on a 9 mm shaft (within today's range) is recorded at 4.5 mm, and the design saves no `fit_face`.
+/// With `fit_face: true` the record has the size it set (4 mm). An edit that doesn't name the flag
+/// does not keep it: it refuses a face off the size (M6 on the 9 mm shaft), and so does one of a
+/// thread that was made with it.
+#[test]
+fn a_modelled_threads_record_keeps_the_drawn_radius_and_an_edit_asks_again() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 4.5, "height": 10, "body_name": "Shaft"}));
+    let ask = json!({"face": [4.5, 0, 5], "designation": "M8", "modeled": true, "from": [4.5, 0, 10]});
+    let made = run(&mut s, "solid.thread", ask.clone());
+    let record = s.model.state().modelled_threads.values().flatten().next().map(|t| t.radius).unwrap_or(0.0);
+    assert!((record - 4.5).abs() < 1e-9, "{record}");
+    assert!(made["resized"].is_null(), "{made}");
+    let saved = s.doc.to_json();
+    assert!(!saved.contains("fit_face"), "{saved}");
+    let before = exact_volume(&s, "Shaft");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    assert!((exact_volume(&reopened, "Shaft") - before).abs() < 1e-9);
+    let feature = made["feature"].as_u64().unwrap();
+    let mut other = ask.clone();
+    other["designation"] = json!("M6");
+    let e = reopened.execute("timeline.redefine", &json!({"feature": feature, "command": "solid.thread", "params": other})).unwrap_err().to_string();
+    assert!(e.contains("an M6 thread does not fit a 9.00 mm shaft"), "{e}");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Shaft"}));
+    let mut fixed = json!({"face": [5, 0, 10], "designation": "M8", "modeled": true, "from": [5, 0, 20], "fit_face": true});
+    let made = run(&mut s, "solid.thread", fixed.clone());
+    let record = s.model.state().modelled_threads.values().flatten().next().map(|t| t.radius).unwrap_or(0.0);
+    assert!((record - 4.0).abs() < 1e-9, "{record}");
+    let feature = made["feature"].as_u64().unwrap();
+    fixed.as_object_mut().unwrap().remove("fit_face");
+    let e = s.execute("timeline.redefine", &json!({"feature": feature, "command": "solid.thread", "params": fixed})).unwrap_err().to_string();
+    assert!(e.contains("does not fit a 10.00 mm shaft"), "{e}");
+}
+
+/// A shaft a thread would grow past a narrower shoulder is refused, naming the shoulder: M20 on the
+/// 10 mm shaft standing on a 16 mm collar. The design is left as it was.
+#[test]
+fn fit_face_refuses_to_grow_a_shaft_past_a_narrower_shoulder() {
+    let mut s = shaft_on_collar();
+    let before = s.doc.to_json();
+    let e = s
+        .execute("solid.thread", &json!({"face": [5, 0, 25], "designation": "M20", "modeled": true, "from": [5, 0, 35], "fit_face": true}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("can't grow this 10 mm shaft to 20 mm") && e.contains("shoulder"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// #17146: an 80 x 50 x 8 plate with a Ø24 boss 14 high on it and a Ø12 bore down through both,
 /// and a Ø3 hole drilled in from the plate's side along y at x = 40, z = 4, which runs into the
 /// bore (y 19 … 31), so the hole's wall is open there. A modelled M3 thread in the hole's near
@@ -2077,7 +2273,8 @@ fn a_thread_of_some_length_starts_at_the_only_free_end() {
 
 /// Ladder 06/003: a pick in the middle of a face whose two ends are both free was a coin toss
 /// (it fell to whichever end rounding favoured). It is refused, naming `from`; with `from` it runs
-/// from that end, and a square stop inside the face takes exactly length / P turns.
+/// from that end, and a square stop inside the face takes exactly length / P turns. The refusal
+/// carries the fix the window offers, `from` at the nearer end, and `fit_face` is no way round it.
 #[test]
 fn a_mid_face_pick_between_two_free_ends_needs_from() {
     let mut s = Session::default();
@@ -2085,6 +2282,9 @@ fn a_mid_face_pick_between_two_free_ends_needs_from() {
     let e = s.execute("solid.thread", &json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "modeled": true}));
     let e = e.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("both ends of the face are free") && e.contains("`from`"), "{e}");
+    assert_eq!(solidcraft_doc::thread_fix(&e), Some(solidcraft_doc::ThreadFix::NearerEnd));
+    let again = s.execute("solid.thread", &json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "modeled": true, "fit_face": true}));
+    assert_eq!(again.err().map(|e| e.to_string()), Some(e));
     run(&mut s, "solid.thread", json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "from": [0, 0, 30], "modeled": true}));
     let want = PI * 25.0 * 30.0 - 10.0 * ext_turn(10.0, 1.5, 5.0);
     let got = exact_volume(&s, "Part");
