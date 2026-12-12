@@ -4819,10 +4819,15 @@ fn a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim() {
 }
 
 /// The step of [`a_round_wider_than_a_step_rolls_on_the_step_s_sharp_rim`] built from cylinders
-/// turned half a turn: the lower one about x (its axis down, z still 0..10), the upper one about
-/// z (its seam at -x). The round rolls on the rim the same way in every one of the four: the
-/// same faces and the same closed-form volume. (#3683: the lower one down with the upper one
-/// turned failed with a bare status 1001, the fillet face's loop not closing.)
+/// turned about their axis by every quarter turn, with the lower one also upright or turned over
+/// (half a turn about x, its axis down, z still 0..10), so the two seams meet or sit a quarter or
+/// half a turn apart. The round rolls on the rim the same way in all 32: the same kinds of faces,
+/// the closed-form volume, and every edge within a thousandth (a wrong piece of the closed rim grew
+/// its edge's tolerance to the rim's diameter, 14). The fill's seam carries on one of the two
+/// cylinders' seams, so it ends at the rim and the top of the fill in 4 vertices when the seams
+/// meet; apart, the other seam's end splits one of those circles: 5 vertices and 8 edges. (#3683:
+/// the lower one down with the upper one turned half a turn failed with a bare status 1001, the
+/// fillet face's loop not closing.)
 #[test]
 fn a_round_wider_than_a_step_rolls_on_its_rim_however_the_cylinders_turn() {
     let half_turn_about_x = [
@@ -4831,12 +4836,15 @@ fn a_round_wider_than_a_step_rolls_on_its_rim_however_the_cylinders_turn() {
         [0.0, 0.0, -1.0, 0.0],
         [0.0, 0.0, 0.0, 1.0],
     ];
-    let half_turn_about_z = [
-        [-1.0, 0.0, 0.0, 0.0],
-        [0.0, -1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
+    let quarter_turns_about_z = |q: usize| {
+        let (c, s) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][q];
+        [
+            [c, -s, 0.0, 0.0],
+            [s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    };
     let kinds = |b: &Body| {
         let (record, _) = b.to_record().unwrap();
         let mut kinds: Vec<String> = record
@@ -4854,38 +4862,52 @@ fn a_round_wider_than_a_step_rolls_on_its_rim_however_the_cylinders_turn() {
         kinds.sort();
         kinds
     };
+    // on the rim's circle away from every seam, which lie at whole quarter turns
+    let pick = 5.5 * std::f64::consts::FRAC_1_SQRT_2;
     let mut upright = None;
     for lower_down in [false, true] {
-        for upper_turned in [false, true] {
-            fixes();
-            let lower = if lower_down {
-                let lower = make_cylinder([0.0, 0.0, -10.0], 7.0, 10.0).unwrap();
-                lower.transform(&half_turn_about_x).unwrap();
+        for lower_turns in 0..4 {
+            for upper_turns in 0..4 {
+                fixes();
+                let lower = if lower_down {
+                    let lower = make_cylinder([0.0, 0.0, -10.0], 7.0, 10.0).unwrap();
+                    lower.transform(&half_turn_about_x).unwrap();
+                    lower
+                } else {
+                    make_cylinder([0.0, 0.0, 0.0], 7.0, 10.0).unwrap()
+                };
                 lower
-            } else {
-                make_cylinder([0.0, 0.0, 0.0], 7.0, 10.0).unwrap()
-            };
-            let upper = make_cylinder([0.0, 0.0, 10.0], 5.5, 20.0).unwrap();
-            if upper_turned {
-                upper.transform(&half_turn_about_z).unwrap();
-            }
-            let b = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
-            let e = edge_at(&b, [5.5, 0.0, 10.0]);
-            let case = format!("lower down {lower_down}, upper turned {upper_turned}");
-            blend(&b, Blend::Round, &[e], &[10.0], &[], Corners::Filled)
-                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
-            let report = b.check(CheckLevel::All).unwrap();
-            assert!(report.is_valid(), "{case}: {report}");
-            let volume = b.volume(1e-10).unwrap();
-            assert!(
-                (volume - 3535.251934799158).abs() < 1e-9,
-                "{case}: volume {volume}"
-            );
-            // the faces, not the edges: a seam turned away from the other adds an edge
-            let form = (b.counts().unwrap()[0], kinds(&b));
-            match &upright {
-                None => upright = Some(form),
-                Some(upright) => assert_eq!(&form, upright, "{case}"),
+                    .transform(&quarter_turns_about_z(lower_turns))
+                    .unwrap();
+                let upper = make_cylinder([0.0, 0.0, 10.0], 5.5, 20.0).unwrap();
+                upper
+                    .transform(&quarter_turns_about_z(upper_turns))
+                    .unwrap();
+                let b = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+                let e = edge_at(&b, [pick, pick, 10.0]);
+                let case = format!(
+                    "lower down {lower_down}, lower turned {lower_turns}, upper turned {upper_turns}"
+                );
+                blend(&b, Blend::Round, &[e], &[10.0], &[], Corners::Filled)
+                    .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+                let report = b.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                let volume = b.volume(1e-10).unwrap();
+                assert!(
+                    (volume - 3535.251934799158).abs() < 1e-9,
+                    "{case}: volume {volume}"
+                );
+                let seams_meet = lower_turns == upper_turns;
+                let counts = if seams_meet { [5, 7, 4] } else { [5, 8, 5] };
+                assert_eq!(b.counts().unwrap(), counts, "{case}");
+                let (record, _) = b.to_record().unwrap();
+                let widest = record.edges.iter().map(|e| e.tolerance).fold(0.0, f64::max);
+                assert!(widest < 1e-3, "{case}: an edge's tolerance {widest}");
+                let kinds = kinds(&b);
+                match &upright {
+                    None => upright = Some(kinds),
+                    Some(upright) => assert_eq!(&kinds, upright, "{case}"),
+                }
             }
         }
     }
