@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use solidcraft_kernel::api::record::Vec3;
 
-use crate::pick_pieces::grouped_selection;
 use crate::{Sel, Session};
 
 /// Model picks retain an on-surface point, but their identity is the body and topology index.
@@ -424,13 +423,16 @@ pub fn selection_count(session: &Session, selection: &[Sel]) -> usize {
 pub fn clicked(session: &Session, selection: &[Sel]) -> Vec<Vec<Sel>> {
     let mut groups: Vec<Vec<Sel>> = Vec::new();
     let mut taken = vec![false; selection.len()];
+    // one world and each body's whole-edge table for the whole selection, not per item (#30729 review)
+    let world = session.world_state().unwrap_or_default();
+    let mut grouping = crate::pick_pieces::Grouping::default();
     for (i, sel) in selection.iter().enumerate() {
         if taken[i] {
             continue;
         }
         let mut group = vec![sel.clone()];
         if selection.len() <= MAX_GROUPING && matches!(sel, Sel::Edge { .. } | Sel::Face { .. }) {
-            for piece in grouped_selection(session, sel) {
+            for piece in grouping.group(&world, sel) {
                 if let Some(j) = selection.iter().enumerate().position(|(j, x)| j != i && !taken[j] && same_item(x, &piece)) {
                     taken[j] = true;
                     group.push(selection[j].clone());
