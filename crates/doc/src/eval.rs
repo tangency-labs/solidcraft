@@ -1561,6 +1561,16 @@ fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// Warn of a modelled thread depth that ran past its wall, given as (depth, wall length) (#30844).
+fn warn_short_thread(warning: &mut Option<String>, short: Option<(f64, f64)>) {
+    if let Some((depth, wall)) = short {
+        append_warning(
+            warning,
+            format!("thread depth {} mm is longer than the {} mm wall; threaded along the whole wall", show_mm(depth), show_mm(wall)),
+        );
+    }
+}
+
 /// The refusal of a sketch that makes no closed profile, saying where it is open: how many of its
 /// profile curves' ends touch nothing, and where the first of them are (two ends a hair apart
 /// show a rounding gap a coincident constraint closes), so the curves to join are found without
@@ -3829,6 +3839,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. }) {
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Hole { thread: Some(_), thread_depth: Some(_), modeled: true, .. }) {
+        // Saved modelled threads predating the warning of a thread depth past the wall (#30844) rebuild once.
+        "modeled-thread-depth-warning-30844".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
@@ -26653,10 +26667,12 @@ fn replay_planned(
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
         }
-        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches)?;
+        let short = std::cell::Cell::new(None);
+        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches, &short)?;
         if unthreaded > 0 {
             append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
         }
+        warn_short_thread(warning, short.get());
         Ok(())
     }
 
@@ -26714,10 +26730,12 @@ fn replay_planned(
             *total += t + (entry.instances.len() - unsure.len());
         }
         for entry in &batch.entries {
-            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches)?;
+            let short = std::cell::Cell::new(None);
+            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches, &short)?;
             if unthreaded > 0 {
                 append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
             }
+            warn_short_thread(warning, short.get());
         }
         Ok(())
     }
@@ -27672,7 +27690,8 @@ pub(crate) mod tab_slot;
 /// Cuts or lists a tapped hole's thread at `spots`, drilled along `dir` as deep as `reaches`
 /// (measured before the hole was cut). `id` names the thread's faces. A `copy` whose spot
 /// has no bore wall missed the material and is skipped; one whose wall cannot take the thread
-/// is left unthreaded and counted in the result.
+/// is left unthreaded and counted in the result. A modelled thread whose depth runs past its wall
+/// threads the whole wall and sets `short` to that depth and the wall's length, for a warning.
 #[allow(clippy::too_many_arguments)]
 fn hole_threads(
     doc: &Document,
@@ -27685,6 +27704,7 @@ fn hole_threads(
     reaches: &[f64],
     copy: bool,
     collect: Option<&mut TapBatch>,
+    short: &std::cell::Cell<Option<(f64, f64)>>,
 ) -> Result<usize> {
     let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, half_turn_flanks, .. } = &src.kind else {
         return Ok(0);
@@ -27735,13 +27755,6 @@ fn hole_threads(
         // The modelled thread of a hole of a design saved before modelled threads set their face to
         // the thread's size is cut from the drill, as it was made.
         let face_as_drawn = matches!(src.kind, FeatureKind::Hole { face_as_drawn: true, .. });
-        let too_deep = |depth: f64, available: f64| {
-            DocError::Invalid(format!(
-                "thread depth {} mm exceeds the cylindrical wall's useful length of {} mm; reduce the thread depth or use full thread depth",
-                show_mm(depth),
-                show_mm(available)
-            ))
-        };
         let ask = thread::ThreadAsk {
             designation: Some(d),
             class: thread_class.as_deref(),
@@ -27754,11 +27767,12 @@ fn hole_threads(
             // Cut from the entry, as deep as `thread_depth` or along the whole wall:
             // at a blind hole's bottom the groove stops clear of it, or fades out
             // before it with a runout. Every piece is found before any is cut. A depth past the
-            // wall is refused, as for a cosmetic thread (#30844).
-            if let (Some(depth), Some((_, end, _))) = (thread_depth, walls.last())
+            // wall it reaches threads that whole wall and is noted for a warning (#30844).
+            let reached = stop.and_then(|s| walls.iter().rev().find(|w| s > w.0));
+            if let (Some(depth), Some((_, end, _))) = (thread_depth, reached)
                 && depth > end - first + 1e-9
             {
-                return Err(too_deep(depth, end - first));
+                short.set(Some((depth, end - first)));
             }
             let mut on = Vec::new();
             for (lo, hi, wall) in &walls {
@@ -27786,7 +27800,11 @@ fn hole_threads(
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
             if depth > available + 1e-9 {
-                return Err(too_deep(depth, available));
+                return Err(DocError::Invalid(format!(
+                    "thread depth {} mm exceeds the cylindrical wall's useful length of {} mm; reduce the thread depth or use full thread depth",
+                    show_mm(depth),
+                    show_mm(available)
+                )));
             }
             // Stop `depth` past the first wall's start in the drilling direction,
             // independently of the wall probe's position and the cylinder surface's
@@ -27877,7 +27895,9 @@ fn record_taps(st: &mut ModelState, id: u64, ons: &[thread::ThreadOn]) {
 }
 
 /// Threads the hole copies at every axis group of one source: the modelled taps that lie apart
-/// are cut together, the rest one by one. The count is the copies left unthreaded.
+/// are cut together, the rest one by one. The count is the copies left unthreaded; `short` is as
+/// for [`hole_threads`].
+#[allow(clippy::too_many_arguments)]
 fn hole_threads_copies(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -27886,6 +27906,7 @@ fn hole_threads_copies(
     id: u64,
     axes: &[Vec<(Vec3, Vec3)>],
     reaches: &[Vec<f64>],
+    short: &std::cell::Cell<Option<(f64, f64)>>,
 ) -> Result<usize> {
     let modeled = matches!(&src.kind, FeatureKind::Hole { modeled: true, .. });
     let continuous_flanks = !matches!(&src.kind, FeatureKind::Hole { half_turn_flanks: true, .. });
@@ -27893,7 +27914,7 @@ fn hole_threads_copies(
         let mut batch = TapBatch::default();
         for (on, reach) in axes.iter().zip(reaches) {
             if let Some((_, d)) = on.first() {
-                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch))?;
+                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch), short)?;
             }
         }
         if !batch.failed
@@ -27907,7 +27928,7 @@ fn hole_threads_copies(
     let mut unthreaded = 0;
     for (on, reach) in axes.iter().zip(reaches) {
         if let Some((_, d)) = on.first() {
-            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None)?;
+            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None, short)?;
         }
     }
     Ok(unthreaded)
@@ -30244,7 +30265,9 @@ fn eval_feature_kind(
             // When material was removed, a thread that cannot be placed still fails the hole.
             // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
             // as the copies of a tapped hole do.
-            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            let short = std::cell::Cell::new(None);
+            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None, &short)?;
+            warn_short_thread(warning, short.get());
             if unthreaded > 0 {
                 // The wording follows the spot count: one unthreaded spot of several is not the
                 // whole feature unthreaded.

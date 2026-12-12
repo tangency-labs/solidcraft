@@ -846,19 +846,40 @@ fn tapped_thread_depth_rejects_invalid_or_excessive_values_atomically() {
     assert_eq!(s.doc.to_json(), before);
 }
 
-/// A modelled thread deeper than its wall is refused as a cosmetic one is, not cut along the wall
-/// there is with no word (#30844).
+/// A modelled thread deeper than its wall still builds: it threads the whole wall, as a thread of
+/// the wall's own length does, and the hole warns of it (#30844). A hole across a slot has its
+/// wall at 0..10 and 15..25 mm from the entry, so a depth that ends in the slot runs past the wall
+/// it reaches.
 #[test]
-fn tapped_thread_depth_past_the_wall_is_refused_for_a_modelled_thread_too() {
-    for modeled in [false, true] {
+fn a_modelled_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
+    let plate = |depth: f64| {
         let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":5}));
-        let before = s.doc.to_json();
-        let hole = json!({"position":[20,20,5],"thread":"M8","thread_depth":20,"modeled":modeled});
-        let error = s.execute("solid.hole", &hole).unwrap_err().to_string();
-        assert!(error.contains("thread depth 20 mm exceeds the cylindrical wall's useful length of 5 mm"), "modeled {modeled}: {error}");
-        assert_eq!(s.doc.to_json(), before, "modeled {modeled}");
-        run(&mut s, "solid.hole", json!({"position":[20,20,5],"thread":"M8","thread_depth":4,"modeled":modeled}));
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":5,"body_name":"Part"}));
+        let made = run(&mut s, "solid.hole", json!({"position":[20,20,5],"thread":"M8","thread_depth":depth,"modeled":true}));
+        (s, made)
+    };
+    let slotted = |depth: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":40,"body_name":"Part"}));
+        run(&mut s, "solid.box", json!({"corner":[-1,-1,25],"length":32,"width":21,"height":5,"operation":"cut","targets":["Part"]}));
+        let made = run(
+            &mut s,
+            "solid.hole",
+            json!({"position":[15,10,40],"direction":[0,0,-1],"thread":"M4","depth":25,"thread_depth":depth,"modeled":true}),
+        );
+        (s, made)
+    };
+    for (build, past, wall, warning) in [
+        (&plate as &dyn Fn(f64) -> (Session, Value), 20.0, 5.0, "thread depth 20 mm is longer than the 5 mm wall; threaded along the whole wall"),
+        (&slotted, 12.0, 10.0, "thread depth 12 mm is longer than the 10 mm wall; threaded along the whole wall"),
+    ] {
+        let (mut deep, made) = build(past);
+        assert_eq!(made["warning"].as_str(), Some(warning), "{made}");
+        assert_eq!(deep.model.state().modelled_threads.values().flatten().count(), 1, "{warning}");
+        let (mut fits, made) = build(wall);
+        assert!(made["warning"].is_null(), "{made}");
+        let (a, b) = (volume(&mut deep, "Part"), volume(&mut fits, "Part"));
+        assert!(a > 0.0 && (a - b).abs() < a * 1e-9, "{warning}: {a} vs {b}");
     }
 }
 
