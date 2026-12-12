@@ -3463,7 +3463,7 @@ mod tests {
         for h in [0.1, 1.0] {
             let top = cone(100.0, 0.0, h).top_radius();
             assert!(
-                (0.0..=crate::math::EFF_ZERO_SQRT * 101.0).contains(&top),
+                (0.0..=EFF_ZERO_SQRT * 101.0).contains(&top),
                 "height {h}: top radius {top}"
             );
         }
