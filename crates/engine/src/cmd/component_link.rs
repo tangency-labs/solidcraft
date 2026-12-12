@@ -5109,9 +5109,9 @@ fn apply_evaluated_link(
     // The design's occurrences, read once for the three lookups below: nothing changes them
     // between the first and the last.
     let occurrences = (!same && !old_link_reads()).then(|| OccurrenceComponents::of(&ctx.s.doc));
-    // Joints on linked faces (tie-numbered or hashed), and where they were, so an update that shifts
-    // a tie-numbered face or redirects a linked face onto a tilted/different-radius surface warns
-    // instead of moving the assembly silently.
+    // Joints on linked faces (tie-numbered or hashed), and where they were, so an update that
+    // shifts a tie-numbered face, or turns a linked face or makes it of another radius or kind (the
+    // linked design may have given its name to another face), is said instead of passing unnoticed.
     let tie_before = if same { Vec::new() } else { snapshot_linked_joints_in(ctx.s, occurrences.as_ref(), comp, link.feature, true) };
     if !same {
         for name in numbered_references(ctx.s, occurrences.as_ref(), comp, link.feature) {
@@ -6149,7 +6149,7 @@ fn snapshot_linked_joints_in(
         for (is_a, side) in [(true, &j.a), (false, &j.b)] {
             if let Some((face_name, tie_numbered)) = linked_face(side) {
                 let before = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side).ok();
-                let before_radius = solidcraft_doc::joints::round_radius(&s.doc, &st, side);
+                let before_radius = solidcraft_doc::joints::named_round_radius(&s.doc, &st, side);
                 out.push(TieNumberedJointSide { joint_id: j.id, joint_name: j.name.clone(), is_a, face_name, tie_numbered, before, before_radius });
             }
         }
@@ -6174,8 +6174,8 @@ fn tie_numbered_origin_references(s: &Session, index: Option<&OccurrenceComponen
 
 /// Warnings for joints that still resolve through a linked face after `component.update_links`:
 /// positional tie-numbered faces always warn (reporting shift/tilt), while hashed `link:<digest>`
-/// faces warn whenever the resolved face tilted or changed round radius (indicating the face
-/// identity may have been reassigned to another surface).
+/// faces warn when the named face tilted, changed radius or stopped being round (the linked
+/// design may have given that name to another face).
 fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJointSide]) -> Vec<String> {
     let st = s.model.state();
     let mut out = Vec::new();
@@ -6184,29 +6184,29 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
         let side = if entry.is_a { &j.a } else { &j.b };
         let Ok(after) = solidcraft_doc::joints::resolve_origin(&s.doc, &st, side) else { continue };
         if !entry.tie_numbered {
-            let after_radius = solidcraft_doc::joints::round_radius(&s.doc, &st, side);
-            let radius_changed = match (entry.before_radius, after_radius) {
-                (Some(rb), Some(ra)) if (ra - rb).abs() > 1e-3 => Some((rb, ra)),
-                _ => None,
-            };
-            let (dist, deg) = entry.before.as_ref().map_or((0.0, 0.0), |before| frame_deviation(before, &after));
-            let tilted = deg > 1.0;
-            if radius_changed.is_some() || tilted {
-                let mut details = Vec::new();
-                if let Some((rb, ra)) = radius_changed {
-                    details.push(format!("round radius changed from {rb:.2} mm to {ra:.2} mm"));
+            // A face moved along by the update is followed in silence; one of another size or
+            // kind, or turned, may be another face the linked design now gives that name.
+            let mut changes = Vec::new();
+            match (entry.before_radius, solidcraft_doc::joints::named_round_radius(&s.doc, &st, side)) {
+                (Some(was), Some(now)) if (now - was).abs() > 1e-3 => {
+                    changes.push(format!("is now round with radius {now:.2} mm instead of {was:.2} mm"));
                 }
-                if tilted {
-                    details.push(format!("orientation tilted by {deg:.1}°"));
-                }
+                (Some(_), None) => changes.push("is no longer round (the joint takes a round face beside it)".to_string()),
+                _ => {}
+            }
+            let (dist, deg) = entry.before.map_or((0.0, 0.0), |before| frame_deviation(&before, &after));
+            if deg > 1.0 {
+                changes.push(format!("tilted by {deg:.1}°"));
+            }
+            if !changes.is_empty() {
                 if dist > 1e-3 {
-                    details.push(format!("origin shifted by {dist:.2} mm"));
+                    changes.push(format!("moved by {dist:.2} mm"));
                 }
                 out.push(format!(
-                    "joint {} refers to linked face `{}` of {cname} whose {} in this update: check it, and pick its face again",
+                    "joint {} is on linked face `{}` of {cname}, which {} in this update: if that is another face now, pick it again",
                     entry.joint_name,
                     entry.face_name,
-                    details.join(", ")
+                    changes.join(", ")
                 ));
             }
             continue;
@@ -9785,6 +9785,38 @@ mod tests {
         let warnings = tie_numbered_joint_warnings(&s, "Plate", &before);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("joint PinInHole") && warnings[0].contains("shifted by 30.00 mm"), "{warnings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A joint on a hashed linked face whose name the linked design now gives to a face that is
+    /// not round (the joint then takes a cylinder beside that face) is warned about, not followed
+    /// in silence.
+    #[test]
+    fn hashed_linked_face_that_is_no_longer_round_emits_warning() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-not-round-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft");
+        let _part = plate(&path);
+        let mut s = pinned(&path, false);
+        let (&comp, link) = s.doc.links.iter().next().unwrap();
+        let feature = link.feature;
+        let before = snapshot_linked_joints_in(&s, None, comp, feature, true);
+        assert_eq!(before.len(), 1);
+        assert!(!before[0].tie_numbered && before[0].before_radius.is_some_and(|r| (r - 3.0).abs() < 1e-6), "{:?}", before[0].before_radius);
+
+        // The hole's name now on the plate's top face, as a linked design that gave it there would.
+        let top = {
+            let st = s.model.state();
+            solidcraft_doc::joints::face_name_at(&s.doc, &st, comp, cad_values::Vec3::new(-20.0, 10.0, 5.0), false).unwrap()
+        };
+        if let solidcraft_doc::joints::Snap::CircleCenter { face, .. } = &mut s.doc_mut().assembly.joints[0].a.snap {
+            *face = Some(top);
+        }
+        s.refresh();
+        let warnings = tie_numbered_joint_warnings(&s, "Plate", &before);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("joint PinInHole") && warnings[0].contains("no longer round"), "{warnings:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
