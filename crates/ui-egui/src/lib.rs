@@ -539,6 +539,7 @@ mod viewport_details;
 mod viewport_layout;
 mod viewport_status;
 mod viewport_status_fixture;
+mod warm_caches;
 mod weld_figures;
 #[doc(hidden)]
 pub mod weld_panel;
@@ -1220,6 +1221,8 @@ pub struct SolveApp {
     /// Links held back by Not now, by design ([`solidcraft_engine::Session::uid`]) and component:
     /// not read by themselves, nor asked about again, until their folder is allowed.
     pub link_folders_held: Vec<(u64, u64)>,
+    /// Silent background linked-cache warming jobs for open assemblies (never shows a popup).
+    pub(crate) warm_caches: warm_caches::BackgroundWarm,
     /// Designs left by crashed apps, offered for recovery.
     pub recoverable: Vec<solidcraft_engine::recovery::Entry>,
     /// The recovery folder holding this launch's reopen-guard marker (#5064); `None` when
@@ -1454,6 +1457,7 @@ impl Drop for SolveApp {
     /// The Home pictures it started are drawn before it goes: one still on the GPU as the
     /// process exits can crash the graphics driver.
     fn drop(&mut self) {
+        self.warm_caches.cancel_all();
         #[cfg(not(target_arch = "wasm32"))]
         home::finish_pictures(&mut self.home, std::time::Duration::from_secs(10));
     }
@@ -1672,6 +1676,7 @@ impl SolveApp {
             network_prompt: None,
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
+            warm_caches: warm_caches::BackgroundWarm::default(),
             recoverable: Vec::new(),
             reopen_guard_dir: None,
             recovery_discard_all: false,
@@ -3904,6 +3909,10 @@ impl SolveApp {
             network_prompt::update_links(self);
             return;
         }
+        if id == "component.warm_caches" {
+            warm_caches::run_async(self);
+            return;
+        }
         if id == "component.insert_design" {
             // The designs open in other tabs first, each a click away, then Browse… (#8570).
             if self.preferences.insert_lists_open_designs && !documents::other_designs(self).is_empty() {
@@ -5853,6 +5862,7 @@ impl SolveApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         open_meshing::tick(self, ctx);
+        warm_caches::tick(self, ctx);
         stand_up::tick(self, ctx);
         open_meshing::refresh(self, ctx.input(|i| i.time));
         // Routing survives a layout re-pass, but never the next input frame. The legacy

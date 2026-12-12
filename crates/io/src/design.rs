@@ -383,6 +383,85 @@ pub fn write_design_container_with_provenance(
     reopens(write_container(doc, compression, preview, geometry, thumbnail, max_design(), ContainerContents::Signed(save), None)?)
 }
 
+/// Atomically replace ONLY the derived model and preview caches (`cache/model.json`,
+/// `cache/bodies.bin`, `cache/preview.json`, `cache/preview.bin`) inside an existing unsigned
+/// design container, copying `document.json`, `container.json`, blobs, drawings, plugin data, and
+/// thumbnails verbatim byte-for-byte.
+///
+/// Returns `Ok(None)` when `geometry` is `None` or the model cache could not be encoded within
+/// the container budgets (leaving the original container untouched). Refuses drawings and signed
+/// containers so provenance is never invalidated.
+pub fn update_design_container_caches(
+    bytes: &[u8],
+    preview: Option<&DesignPreview>,
+    geometry: Option<&solidcraft_doc::SavedModel>,
+    generate_preview: bool,
+) -> Result<Option<Vec<u8>>> {
+    let _span = solidcraft_profile::span("io", "update_design_container_caches");
+    let Some(geometry) = geometry else {
+        return Ok(None);
+    };
+    if !is_design_container(bytes) {
+        return Err(invalid("not a design container"));
+    }
+    let mut reader = PackageReader::new(Cursor::new(bytes))?;
+    if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+        return Err(invalid("cannot update model cache on a drawing container"));
+    }
+    if reader.has_part(provenance::ENTRY) {
+        return Err(invalid("cannot update cache of a signed container"));
+    }
+    let document = reader.document(max_design())?;
+    let mut writer = PackageWriter::new();
+    const REPLACED_CACHE_ENTRIES: [&str; 4] = [native_cache::MANIFEST, native_cache::PAYLOAD, "cache/preview.json", "cache/preview.bin"];
+    for name in reader.part_names() {
+        if REPLACED_CACHE_ENTRIES.contains(&name.as_str()) {
+            continue;
+        }
+        writer.copy_raw(&mut reader.0, &name)?;
+    }
+    if crate::safe_write::cancelled() {
+        return Err(cancelled());
+    }
+    let budget = max_design();
+    native_cache::take_last_cache_refusal();
+    native_cache::take_last_cache_partial();
+    let cache = match native_cache::encode_model_with_budget(geometry, &document, writer.file_space(2, budget), writer.expanded_space(2)) {
+        Ok(cache) => Some(cache),
+        Err(_) if crate::safe_write::cancelled() => return Err(cancelled()),
+        Err(_) => None,
+    };
+    let Some((manifest, data)) = cache else {
+        return Ok(None);
+    };
+    native_cache::take_last_cache_refusal();
+    let [manifest_entry, payload_entry] = native_cache::ENTRIES;
+    writer.part(manifest_entry, &manifest, true)?;
+    writer.part(payload_entry, &data, true)?;
+    if generate_preview {
+        let generated;
+        let preview_ref = match preview {
+            Some(p) => Some(p),
+            None => {
+                generated = native_cache::geometry_preview(&document, geometry).ok();
+                generated.as_ref()
+            }
+        };
+        if let Some((p_manifest, p_data)) = preview_ref.and_then(|p| encode_preview(p, &document).ok())
+            && writer.room(2, p_manifest.len().saturating_add(p_data.len()), budget)
+        {
+            writer.part("cache/preview.json", &p_manifest, false)?;
+            writer.part("cache/preview.bin", &p_data, true)?;
+        }
+    }
+    let out = writer.finish()?;
+    let mut check = DesignContainerReader::from_written_bytes(&out)?;
+    if check.cache_standing() != Some(CacheStanding::Current) {
+        return Err(invalid("updated model cache failed verification"));
+    }
+    Ok(Some(out))
+}
+
 enum ContainerContents<'a> {
     Design,
     Recovery(Option<&'a [u8]>),
@@ -1109,6 +1188,21 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::ENTRIES.iter().all(|entry| self.reader.has_part(entry))
     }
 
+    /// Whether the container holds a drawing rather than a design.
+    pub fn is_drawing(&mut self) -> Result<bool> {
+        Ok(drawing::container_kind(&mut self.reader)? == FileKind::Drawing)
+    }
+
+    /// How the container's model cache stands for this build and `document.json`, without
+    /// decoding B-rep bodies. Returns `None` when absent, incompatible, or corrupt.
+    pub fn cache_standing(&mut self) -> Option<CacheStanding> {
+        if !self.has_model_cache() {
+            return None;
+        }
+        let document = self.reader.document(max_design()).ok()?;
+        native_cache::standing_of(&mut self.reader, &document)
+    }
+
     /// The saved model, when this build wrote it for exactly this document.
     pub fn geometry(&mut self) -> Option<solidcraft_doc::SavedModel> {
         let document = self.reader.document(16 << 20).ok()?;
@@ -1682,6 +1776,52 @@ fn read_design_file_for(
     #[cfg(not(target_arch = "wasm32"))]
     let disk = disk.map(|stamp| stamp.with_file_digest(&mut source));
     Ok(DesignFile { doc, disk, model, signed, chain, report, stale, shown, content })
+}
+
+/// Cache standing summary returned by [`inspect_design_cache_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesignCacheStatus {
+    /// Model cache is valid and current for this build and `document.json`.
+    Current,
+    /// Design container is cache-eligible and missing or has a stale model cache.
+    NeedsWarm,
+    /// Not eligible for container caching (plain JSON, drawing, signed, empty, or saved without linked bodies).
+    Ineligible,
+}
+
+/// Inspect a single design file's container cache standing using metadata/header reads only,
+/// without decoding B-rep bodies or evaluating geometry.
+pub fn inspect_design_cache_status(path: &str) -> Result<DesignCacheStatus> {
+    use serde::Deserialize;
+    use serde::de::IgnoredAny;
+
+    #[derive(Deserialize)]
+    struct CacheEligibility {
+        #[serde(default)]
+        features: Vec<IgnoredAny>,
+        #[serde(default)]
+        linked_bodies_left_out: bool,
+        #[serde(default)]
+        links: BTreeMap<String, IgnoredAny>,
+    }
+
+    let mut source = open_regular_file(path)?;
+    if !is_container_source(&mut source)? {
+        return Ok(DesignCacheStatus::Ineligible);
+    }
+    let mut reader = DesignContainerReader::new(source)?;
+    if reader.is_drawing()? || reader.has_provenance() {
+        return Ok(DesignCacheStatus::Ineligible);
+    }
+    let document = reader.reader.document(max_design())?;
+    if reader.has_model_cache() && native_cache::standing_of(&mut reader.reader, &document) == Some(CacheStanding::Current) {
+        return Ok(DesignCacheStatus::Current);
+    }
+    let meta: CacheEligibility = serde_json::from_slice(&document).map_err(invalid)?;
+    if meta.features.is_empty() || (meta.linked_bodies_left_out && !meta.links.is_empty()) {
+        return Ok(DesignCacheStatus::Ineligible);
+    }
+    Ok(DesignCacheStatus::NeedsWarm)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

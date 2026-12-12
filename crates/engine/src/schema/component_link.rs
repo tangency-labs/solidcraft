@@ -1088,6 +1088,68 @@ pub struct ReplaceWithLinkResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Recursively warm the model and preview caches of linked `.sc` designs bottom-up (leaves
+/// before sub-assemblies), and optionally the active saved assembly's own cache, without
+/// modifying authoritative document content or session dirty state.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct WarmCachesParams {
+    /// Also update the active session's own saved `.sc` file when writable and unsigned.
+    /// Default: true.
+    #[serde(default)]
+    pub include_active: Option<bool>,
+    /// Also generate or update display preview caches (`cache/preview.json` and
+    /// `cache/preview.bin`). Default: true.
+    #[serde(default)]
+    pub preview: Option<bool>,
+}
+
+/// A design file skipped during `component.warm_caches`, with why it was skipped.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WarmCacheSkipped {
+    /// The file path.
+    pub path: String,
+    /// Why this file's cache was not written.
+    pub reason: String,
+}
+
+/// A design file that failed during `component.warm_caches`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WarmCacheError {
+    /// The file path.
+    pub path: String,
+    /// What failed.
+    pub error: String,
+}
+
+/// What `component.warm_caches` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WarmCachesResult {
+    /// Files whose model and preview caches were freshly written, in bottom-up order.
+    pub cached: Vec<String>,
+    /// Files whose model cache was already current for this build, skipped without rewriting.
+    pub already_current: Vec<String>,
+    /// Files skipped cleanly without rewriting (signed, read-only, plain JSON, etc.).
+    pub skipped: Vec<WarmCacheSkipped>,
+    /// Per-file non-fatal errors encountered while inspecting, evaluating, or writing.
+    pub errors: Vec<WarmCacheError>,
+    /// Non-fatal warnings (for example dependency cycles avoided during traversal).
+    pub warnings: Vec<String>,
+    /// Number of files in `cached`.
+    pub cached_count: usize,
+    /// Number of files in `already_current`.
+    pub already_current_count: usize,
+    /// Number of files in `skipped`.
+    pub skipped_count: usize,
+    /// Number of files in `errors`.
+    pub error_count: usize,
+    /// Total distinct files accounted for across `cached`, `already_current`, `skipped`, and `errors`.
+    pub total_count: usize,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 #[cfg(test)]
 #[path = "component_link_tests.rs"]
 mod tests;

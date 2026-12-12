@@ -69,6 +69,8 @@ pub enum Kind {
     /// Read the active design's linked designs again (`component.update_links`, with the
     /// request's options: `component` or `components` reads only those links).
     UpdateLinks,
+    /// Warm model and preview caches for reachable linked `.sc` dependencies (`component.warm_caches`).
+    WarmCaches,
     /// Read a point cloud's file again (`pointcloud.reload`, with the request's `cloud`).
     ReloadCloud,
 }
@@ -271,6 +273,7 @@ impl Request {
             Kind::ExportSheet => ("drawing.export", Value::Object(self.options.clone())),
             Kind::Export { .. } => ("file.export", self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
+            Kind::WarmCaches => ("component.warm_caches", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
         }
     }
@@ -737,7 +740,8 @@ impl FileLoad {
                 // A plugin import is as far as the plugin says, and the row counts its time.
                 steps: importer.as_ref().and_then(|i| i.fraction).or_else(|| steps(r)),
                 percent: importer.as_ref().is_some_and(|i| i.fraction.is_some())
-                    || r.request.kind != Kind::UpdateLinks && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
+                    || !matches!(r.request.kind, Kind::UpdateLinks | Kind::WarmCaches)
+                        && work(r).is_some_and(|(stage, _, _)| crate::operations::bytes_stage(stage)),
                 text: importer.as_ref().map(|i| i.elapsed.clone()).or_else(|| open_text(r)),
                 importer_status: importer,
                 queued: false,
@@ -784,7 +788,7 @@ fn work(r: &Running) -> Option<(&'static str, usize, usize)> {
 }
 
 fn steps(r: &Running) -> Option<(usize, usize)> {
-    if (r.request.kind == Kind::UpdateLinks || r.request.sheet_batch.is_some())
+    if (matches!(r.request.kind, Kind::UpdateLinks | Kind::WarmCaches) || r.request.sheet_batch.is_some())
         && let Some((_, i, n)) = r.progress.item()
     {
         return Some((i, n));
@@ -1036,7 +1040,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 say_export(app, &request, &r);
                 r
             }
-            Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration => {
+            Kind::UpdateLinks | Kind::WarmCaches | Kind::ReloadCloud | Kind::ChangeConfiguration => {
                 let (command, params) = request.command();
                 let result = solidcraft_engine::io::vfs::allowing_hosts(&request.allow_hosts, || app.run(command, params));
                 if request.kind == Kind::ChangeConfiguration
@@ -1515,10 +1519,11 @@ fn start(app: &mut SolveApp) {
     let insert = request.insert();
     let before = if insert { crate::open_meshing::session_world(&app.session).bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
     let update = request.reads_again();
+    let warm_caches = request.kind == Kind::WarmCaches;
     // Drawing exports need the sheet as shown, including deferred views.
     let mut scratch = if matches!(request.kind, Kind::ExportDxf | Kind::ExportSheet) {
         app.session.scratch_as_shown()
-    } else if insert || update || matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
+    } else if insert || update || warm_caches || matches!(request.kind, Kind::ExportMesh | Kind::Export { .. }) {
         app.session.scratch()
     } else {
         app.session.fresh_for_background_work()
@@ -1554,7 +1559,7 @@ fn start(app: &mut SolveApp) {
     }
     // Link paths are kept relative to the design's own file: a design JSON writes its links so, and
     // a URDF or MJCF reads its linked designs from there, as `file.export` does on the window.
-    if update || matches!(request.kind, Kind::Export { .. }) {
+    if update || warm_caches || matches!(request.kind, Kind::Export { .. }) {
         scratch.path.clone_from(&app.session.path);
     }
     let base = app.session.doc.clone();
@@ -2613,6 +2618,7 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
         }
         Kind::Open | Kind::Recover { .. } if quiet(app, r) => Land::Now,
         Kind::Open | Kind::Recover { .. } => Land::Behind,
+        Kind::WarmCaches => Land::Now,
         _ if r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) || !quiet(app, r) => Land::Wait,
         _ if !r.request.configuration_is_current(app) => Land::Now,
         _ if job.as_ref().is_ok_and(|made| made.configurations.is_some()) => Land::Now,
@@ -2642,6 +2648,17 @@ fn behind(app: &mut SolveApp, mut running: Running) {
     let request = &running.request;
     let key = format!("file:{}", request.serial);
     let uid = made.session.uid;
+    let should_warm = request.kind == Kind::Open
+        && !app.docs.quiet_open
+        && request.reply.is_none()
+        && request.chat_turn.is_none()
+        && solidcraft_engine::io::is_design_path(&request.path)
+        && !made.session.doc.links.is_empty();
+    let warm_scratch = should_warm.then(|| {
+        let mut scratch = made.session.scratch();
+        scratch.path.clone_from(&made.session.path);
+        scratch
+    });
     // The design keeps the folders its caller may use, as one shown at once does (`land_now`).
     app.docs.opening_scope = request.link_scope();
     let opened = match request.new_tab_at {
@@ -2661,6 +2678,9 @@ fn behind(app: &mut SolveApp, mut running: Running) {
                 app.home.add_recent(&request.path);
                 crate::documents::opened_behind(app, uid);
                 crate::documents::design_opened(app, &request.path);
+                if let Some(scratch) = warm_scratch {
+                    crate::warm_caches::start_for(app, uid, scratch, request.link_scope().or_else(|| request.scope.clone()));
+                }
             }
             if rebind_agent_tab
                 && let Some(turn) = opened_turn.as_ref()
@@ -2808,6 +2828,18 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     outcome = Outcome::Cancelled;
                     request.answer(Err("file operation cancelled".into()));
                 }
+                Ok(made) if request.kind == Kind::WarmCaches => {
+                    let (id, _) = request.command();
+                    if running.matches(&app.session) && !app.session.is_dirty() && app.session.path == made.session.path {
+                        app.session.disk = made.session.disk;
+                    }
+                    let r = Ok(made.result);
+                    app.finish_command(id, &r);
+                    let has_errors = r.as_ref().ok().and_then(|v| v["error_count"].as_u64()).unwrap_or(0) > 0;
+                    let status = crate::warm_caches::completion_status(&app.preferences.language, &r);
+                    app.set_localized_status(status, has_errors);
+                    request.answer(r);
+                }
                 Ok(made) if request.reads_again() && running.matches(&app.session) => 'reload: {
                     let (id, _) = request.command();
                     let accepted = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
@@ -2880,7 +2912,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     } else {
                         // A tab of its own at the place asked for, or the blank design's place.
                         // Opened by a program, not the user: nothing is asked about its links.
-                        app.docs.quiet_open = request.reply.is_some() || request.chat_turn.is_some();
+                        let was_quiet = app.docs.quiet_open;
+                        app.docs.quiet_open = was_quiet || request.reply.is_some() || request.chat_turn.is_some();
                         app.docs.keep_saved_links_on_open = made.result["link_warning"].is_string();
                         // The design keeps the folders its caller may use: what it reads by itself stays within them.
                         app.docs.opening_scope = request.link_scope();
@@ -2899,7 +2932,8 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 None => crate::documents::adopt(app, made.session),
                             })
                         };
-                        app.docs.quiet_open = false;
+                        let warm_caches_silently = request.kind == Kind::Open && !app.docs.quiet_open;
+                        app.docs.quiet_open = was_quiet;
                         app.docs.keep_saved_links_on_open = false;
                         app.docs.opening_scope = None;
                         // No tab left for it: the status said why, and nothing else of the open happens.
@@ -2926,6 +2960,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         }
                         if request.kind == Kind::Open {
                             app.home.add_recent(&request.path);
+                            if warm_caches_silently && solidcraft_engine::io::is_design_path(&request.path) && !app.session.doc.links.is_empty() {
+                                crate::warm_caches::start(app, request.link_scope().or_else(|| request.scope.clone()));
+                            }
                         }
                     }
                     app.home.open = false;
@@ -3049,7 +3086,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     let e = failure.text;
                     // A real cancel took the `running.cancelled()` arm above; this is a failure.
                     outcome = Outcome::Failed(e.clone());
-                    if request.reads_again() {
+                    if request.reads_again() || request.kind == Kind::WarmCaches {
                         // Said as when the command ran here (the status line, the run's messages).
                         app.finish_command(request.command().0, &Err(e));
                     } else if matches!(request.kind, Kind::Export { .. }) {
@@ -3184,7 +3221,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let name = match &r.request.kind {
         Kind::Recover { .. } => r.request.path.clone(),
         // The linked design being read again, once the worker is on one.
-        Kind::UpdateLinks => match r.progress.item() {
+        Kind::UpdateLinks | Kind::WarmCaches => match r.progress.item() {
             Some((name, i, n)) => tr!("file_load.link_item", name = &name, done = &(i + 1).min(n).to_string(), total = &n.to_string()),
             None => app.session.doc.name.clone(),
         },
@@ -3247,6 +3284,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::Export { .. } => "cmd.file_export",
             Kind::ExportSheet => "drawing_export.exporting",
             Kind::UpdateLinks => "file_load.updating_links",
+            Kind::WarmCaches => "file_load.warming_caches",
             Kind::ChangeConfiguration => "insert_design.changing_configuration",
             Kind::ReloadCloud => "file_load.reloading_cloud",
         })
@@ -3256,7 +3294,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::Open => "open",
         Kind::Recover { .. } => "restore",
         Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. } => "export",
-        Kind::UpdateLinks | Kind::ChangeConfiguration => "update",
+        Kind::UpdateLinks | Kind::WarmCaches | Kind::ChangeConfiguration => "update",
         Kind::ReloadCloud => "import",
     };
     let (closed, action) = ui_kit::Window::new(card_id, icon, title)
@@ -3340,7 +3378,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 1.0
             };
             // Linked designs read again: how far through them, the one being read in part.
-            let fraction = match r.progress.item().filter(|_| r.request.kind == Kind::UpdateLinks && !cancelled) {
+            let fraction = match r.progress.item().filter(|_| matches!(r.request.kind, Kind::UpdateLinks | Kind::WarmCaches) && !cancelled) {
                 Some((_, i, n)) => (i as f32 + fraction.clamp(0.0, 1.0)) / n.max(1) as f32,
                 None => fraction,
             };

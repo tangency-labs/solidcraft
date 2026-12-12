@@ -9,8 +9,8 @@ use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
-const MANIFEST: &str = "cache/model.json";
-const PAYLOAD: &str = "cache/bodies.bin";
+pub(super) const MANIFEST: &str = "cache/model.json";
+pub(super) const PAYLOAD: &str = "cache/bodies.bin";
 /// Body records (a placed copy is one record; its part is stored once).
 const MAX_RECORDS: usize = 200_000;
 /// Distinct stored bodies.
@@ -858,6 +858,22 @@ pub(super) fn import_store_identity() -> Option<String> {
 /// unless `in_tests` (the `trust-unknown-source` feature is only enabled by dev-dependencies).
 pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
     source != "unknown" || in_tests
+}
+
+/// How `reader`'s model cache stands to this build for `document`, verifying payload integrity
+/// without decoding B-rep bodies. Returns `None` if missing, incompatible, or corrupt.
+pub(super) fn standing_of<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Option<CacheStanding> {
+    let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096).ok()?).ok()?;
+    if container.get("format").and_then(Value::as_str) != Some(VERSION) {
+        return None;
+    }
+    let manifest: Value = serde_json::from_slice(&reader.limited_part(MANIFEST, max_manifest()).ok()?).ok()?;
+    let standing = standing(&manifest, document)?;
+    let data = reader.limited_part(PAYLOAD, max_design()).ok()?;
+    if manifest.get("payload").and_then(Value::as_str) != Some(digest(&data).as_str()) {
+        return None;
+    }
+    Some(standing)
 }
 
 /// [`read_geometry_with`], a cache another build computed too, saying which it read.

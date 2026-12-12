@@ -32,7 +32,7 @@ use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
     InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
     MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult,
-    UpdateLinksParams, UpdateLinksResult,
+    UpdateLinksParams, UpdateLinksResult, WarmCachesParams, WarmCachesResult,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -47,7 +47,10 @@ pub(super) use extract::file_in_use;
 pub(crate) use extract::unlinked;
 #[path = "component_link_tree.rs"]
 mod tree;
+#[path = "component_warm_caches.rs"]
+mod warm_caches;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
+pub use warm_caches::{LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links, warm_linked_caches_silently};
 
 #[path = "robot_links.rs"]
 pub(super) mod robot_links;
@@ -68,6 +71,11 @@ mod reads_tests;
 mod tree_tests;
 
 #[cfg(test)]
+#[path = "component_warm_caches_tests.rs"]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod warm_caches_tests;
+
+#[cfg(test)]
 #[path = "component_link_materials_tests.rs"]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod materials_tests;
@@ -82,6 +90,7 @@ const COPIES_CONTRACT: TypedContract<CopiesParams> = TypedContract::new();
 const REPLACE_WITH_LINK_CONTRACT: TypedContract<ReplaceWithLinkParams> = TypedContract::new();
 const LINKS_CONTRACT: TypedContract<LinksParams> = TypedContract::new();
 const LINK_MODE_CONTRACT: TypedContract<LinkModeParams> = TypedContract::new();
+const WARM_CACHES_CONTRACT: TypedContract<WarmCachesParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("component.insert_design", "Insert Design", crate::checked!("component.insert_design", insert_design)).begins_edit()
@@ -218,6 +227,18 @@ pub static COMMANDS: &[CommandSpec] = &[
          network location); state (missing, unreadable, not_allowed: a network location not allowed or outside the folders this \
          agent may use) and reason when the file can't be reached",
     ),
+    CommandSpec::new("component.warm_caches", "Warm Link Caches", crate::checked!("component.warm_caches", warm_caches::warm_caches))
+        .icon("update")
+        .noundo()
+        .contract(&WARM_CACHES_CONTRACT)
+        .output(output_schema_for::<WarmCachesResult>)
+        .params(
+        "include_active?: bool (default true: also warm the active saved .sc file's own cache when clean, writable, and unsigned); \
+         preview?: bool (default true: also populate display preview caches `cache/preview.json` and `cache/preview.bin`) — recursively \
+         discovers linked .sc designs bottom-up (leaves before subassemblies) and populates missing or stale container caches without \
+         modifying authoritative document content, signatures, or session dirty state \
+         → cached, already_current, skipped ({path, reason}), errors ({path, error}), warnings, cached_count, already_current_count, skipped_count, error_count, total_count",
+    ),
 ];
 
 /// Why the file a stored link names may not be reached, from its text alone (`None`: it may): a
@@ -229,7 +250,7 @@ fn link_refusal(design: Option<&str>, link: &str) -> Option<solidcraft_io::vfs::
 }
 
 /// The error for a link [`link_refusal`] refuses.
-fn link_refused(design: Option<&str>, link: &str) -> Result<()> {
+pub(super) fn link_refused(design: Option<&str>, link: &str) -> Result<()> {
     solidcraft_io::vfs::check_design_path(link, design).map_err(|e| EngineError::Other(e.to_string()))?;
     let file = resolve(design, link);
     solidcraft_io::vfs::check_design_path(&file.to_string_lossy(), design).map_err(|e| EngineError::Other(e.to_string()))

@@ -926,7 +926,7 @@ pub const SECTIONS: &[Section] = &[
         promoted: 3,
         ids: &["parts.fastener", "parts.library", "parts.resize", "gear.insert", "parts.insert", "gear.edit", "pulley.insert", "generator.insert"],
     },
-    Section { tab: "INSERT", panel: "LINKS", promoted: 2, ids: &["component.update_links", "component.break_link"] },
+    Section { tab: "INSERT", panel: "LINKS", promoted: 2, ids: &["component.update_links", "component.break_link", "component.warm_caches"] },
     // Notes (#1631) sit with Measure: both mark up the model where you point, for review.
     Section {
         tab: "INSPECT",
