@@ -6381,7 +6381,13 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         // field never moves away while it is typed in).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if reveal_refusal(d.error.as_ref() == Some(&error), typing, ui.data(|m| m.get_temp::<String>(shown_id)).as_deref(), &error) {
-            ui.scroll_to_rect(rect, None);
+            // The remedy for an unknown name sits by its editor. Scrolling to the
+            // bottom error instead can hide both the editor and its action on Enter.
+            if let Some(offer) = crate::scenario::rect_of("dialog:create_variable") {
+                ui.scroll_to_rect(offer, Some(egui::Align::Center));
+            } else {
+                ui.scroll_to_rect(rect, None);
+            }
             ui.data_mut(|m| m.insert_temp(shown_id, error));
         }
     }
@@ -7423,7 +7429,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
-                let (accepted, fields) = crate::ui_kit::value_fields(ctx, || dense::rows(app, ctx, d, ui));
+                let error = d.error.as_deref().or(app.preview.error.as_deref());
+                let unknown = crate::tool_form::unknown_variable(&app.session.doc, error);
+                let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
                 value_fields = fields;
                 d.sync_fillet_chain(&app.session);
