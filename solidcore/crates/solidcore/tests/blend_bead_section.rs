@@ -2408,20 +2408,20 @@ fn a_tolerance_the_net_cannot_hold_is_refused_at_the_station_cap() {
     }
 }
 
-/// A sagitta's fit is named only where the feet are proved: on a branch off the main tube's
-/// axis (main r 20, branch r 10 from (0, 6, 0) along (1, 0, 0.3)) the feet at legs of 4 are
-/// not, and a bead with a sagitta is refused without a sagitta to retry at, concave and
-/// convex. The refusal is the feet's proof's own (`NotCertified`: a piece of one side's feet
-/// stays unproved after its halvings), the proof the build and the sagitta's search both run
-/// before a size is named; it names no size. The part does not change.
+/// A sagitta too large is refused with a sagitta that builds, where the feet are proved: on a
+/// branch off the main tube's axis (main r 20, branch r 10 from (0, 6, 0) along (1, 0, 0.3))
+/// the feet at legs of 4 are proved, and a bead with a sagitta past what the faces allow is
+/// refused as `BeadCutsFace` (`FilletTooLarge`), naming a sagitta (a magnitude, smaller than
+/// the one asked for) at which the bead, with the sign asked for, builds, concave and convex.
+/// The part does not change. (The bead built there has a strip across the branch's seam,
+/// which is #29434's: with it, the bead is also sound.)
 ///
-/// The joint is #22763's: at one of its check stations a foot's Newton does not converge, so
-/// no bound on the sagitta is enclosed over it either. That defect is still there, but it is
-/// not what this refusal reports any more: the proof makes its own stations and fails first.
-/// When #22763 is fixed this joint should build, or be refused with a size that builds, and
-/// this test is to be rewritten.
+/// The joint is #22763's. Its feet were not proved before the chain's steps were halved up the
+/// leg (#24180 W80), and the bead was refused as `NotCertified` with no size; its foot's
+/// Newton that did not converge at a check station was the one past the branch's seam.
 #[test]
-fn a_sagitta_s_fit_is_named_only_where_the_feet_are_proved() {
+fn a_sagitta_too_large_is_refused_with_a_sagitta_that_builds() {
+    use solidcore::blend::fillet_executive::NoRoomReason;
     let mut k = kernel();
     let offset = [
         Tube {
@@ -2443,18 +2443,30 @@ fn a_sagitta_s_fit_is_named_only_where_the_feet_are_proved() {
     for h in [-0.5, 1.0] {
         let err = weld_bead_body(&mut k, &mut part, &joints, &[size], h, &[], &[], SQUARE)
             .err()
-            .unwrap();
+            .unwrap_or_else(|| panic!("sagitta {h} builds"));
         println!("sagitta {h}: {err}");
         assert!(
-            err.fit()
-                .is_none_or(|fit| fit.measure != FitMeasure::Sagitta),
+            matches!(
+                err.blend_failure(),
+                Some(BlendFailure::NoRoom(NoRoomReason::BeadCutsFace))
+            ),
             "{err:?}"
         );
+        assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
+        let fit = err
+            .fit()
+            .unwrap_or_else(|| panic!("no size named: {err:?}"));
+        assert_eq!(fit.measure, FitMeasure::Sagitta, "{err:?}");
         assert!(
-            matches!(err.blend_failure(), Some(BlendFailure::NotCertified { .. })),
-            "{err:?}"
+            fit.size > 0.0 && fit.size < h.abs(),
+            "sagitta {h}: {}",
+            fit.size
         );
-        assert_eq!(err.kind(), ErrorKind::NotWithinTolerance, "{err}");
+        let named = fit.size.copysign(h);
+        if let Err(e) = weld_bead_body(&mut k, &mut part, &joints, &[size], named, &[], &[], SQUARE)
+        {
+            panic!("the bead at the sagitta named, {named}: {e}");
+        }
     }
     assert!(smb(&k, &part) == before, "the tubes changed");
 }
@@ -3904,6 +3916,82 @@ fn a_leg_far_past_a_narrow_face_is_refused_with_the_leg_that_fits() {
     {
         panic!("refused at the leg named, {fit}: {refused:?}");
     }
+}
+
+/// A step of the chain from the root to the foot whose test fails over the whole step is
+/// halved in `ρ` (#24180 W80): near the root a step's box spans a fair part of a small
+/// tube's turn. A bead of legs 2 round a branch of diameter 10 leaning 50 degrees on a main
+/// tube of 40 failed its first step; one of legs 6 round a branch of diameter 20 turned 45
+/// degrees about its axis failed a step near the toe. Neither is refused as not certified
+/// now, and the tubes are unchanged. (What the build meets after the proof on these joints,
+/// a foot's solve past the branch's seam and a strip across it, is #29389's and #29434's;
+/// with both, each bead builds and is sound.)
+#[test]
+fn a_chain_step_not_proved_whole_is_halved_up_the_leg() {
+    let (sin, cos) = det::sin_cos(50.0_f64.to_radians());
+    let cases = [
+        (
+            "a branch of 10 leaning 50",
+            5.0,
+            Vec3::new(sin, 0.0, cos),
+            0.0_f64,
+            2.0,
+        ),
+        (
+            "a branch of 20 turned 45",
+            10.0,
+            Vec3::new(1.0, 0.0, 0.0),
+            45.0,
+            6.0,
+        ),
+    ];
+    for (what, r, d, turn, legs) in cases {
+        let [main, branch] = branch_on_main(r, d);
+        let mut k = kernel();
+        let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, turn.to_radians())]);
+        assert_eq!(joints.len(), 1, "{what}");
+        let before = smb(&k, &part);
+        let size = ChamferSize::Distances([legs; 2]);
+        let got = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE);
+        if let Err(e) = &got {
+            assert!(
+                !matches!(e.blend_failure(), Some(BlendFailure::NotCertified { .. })),
+                "{what}, legs {legs}: {e}"
+            );
+        }
+        assert!(smb(&k, &part) == before, "{what}: the tubes changed");
+    }
+}
+
+/// The chain from the root to the foot is proved where the joint starts exactly on the
+/// support's seam (#24180 W80): round the tee (a branch of diameter 20 on a main tube of 40)
+/// the joint's closed edge starts on the branch's seam, so its first piece's root path ends
+/// on the seam of the branch's form. The bead of legs 3 is certified and sound.
+#[test]
+fn a_chain_that_starts_on_the_support_s_seam_is_proved() {
+    let [main, branch] = branch_on_main(10.0, Vec3::new(1.0, 0.0, 0.0));
+    let mut k = kernel();
+    let (mut part, joints) = spun_tubes(&mut k, &[(main, 0.0), (branch, 0.0)]);
+    assert_eq!(joints.len(), 1);
+    // the joint's start, at its angle about the branch's axis from where the branch's seam
+    // lies (`spun_tubes`' X axis for a tube not turned)
+    let lo = edge::interval(&part, joints[0]).unwrap().min();
+    let curve = edge::curve(&part, joints[0]).unwrap().unwrap();
+    let start = curve.evaluate(&k, lo, 0, true, false).unwrap()[0];
+    let seam = Vec3::new(0.0, 0.0, 1.0).cross(branch.d).unitize().unwrap();
+    let w = start - branch.o;
+    let w = w - branch.d * w.dot(branch.d);
+    let off = det::atan2(w.dot(branch.d.cross(seam)), w.dot(seam)).to_degrees();
+    assert!(
+        off.abs() <= 1e-6,
+        "the joint starts {off} degrees off the seam"
+    );
+    let before = smb(&k, &part);
+    let size = ChamferSize::Distances([3.0; 2]);
+    let mut body = weld_bead_body(&mut k, &mut part, &joints, &[size], 0.0, &[], &[], SQUARE)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(smb(&k, &part) == before, "the tubes changed");
+    assert_sound(&mut k, &mut body, "legs 3 round the tee");
 }
 
 /// A leg is named only where that side's feet are proved at it, by the proof the build runs
