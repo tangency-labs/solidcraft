@@ -6319,3 +6319,25 @@ fn a_line_perpendicular_to_an_exact_horizontal_one_is_exactly_vertical() {
         assert!(end.x.abs() < rounding && (end.y + 12.0).abs() < rounding, "off {off}, perpendicular {perpendicular}: {end:?}");
     }
 }
+
+/// Congruent profiles keep the numbers saved designs pick them by (#19163). A circle of radius 18
+/// crossed by three circles of radius 2 on it, 20° apart, has three lenses outside it and three
+/// inside, equal in area up to round-off. They are numbered by the area summed about the origin
+/// (`area_about_origin`). Summed about a point of each loop, as `area` is since #29898, the
+/// round-off differs and every lens gets another lens's number.
+#[test]
+fn congruent_profiles_keep_their_numbers() {
+    let mut sk = Sketch::new();
+    sk.add_circle(v(0.0, 0.0), 18.0, None, None).unwrap();
+    for a in [90.0_f64, 70.0, 110.0] {
+        let t = a.to_radians();
+        sk.add_circle(v(18.0 * t.det_cos(), 18.0 * t.det_sin()), 2.0, None, None).unwrap();
+    }
+    // The centres, by index, as every build before #29898 numbered them.
+    let want = [(0.0, -0.3025), (6.4395, 17.6924), (0.0, 18.8279), (-6.4395, 17.6924), (-5.8593, 16.0983), (5.8593, 16.0983), (0.0, 17.1314)];
+    let got = find_profiles(&sk);
+    assert_eq!(got.len(), want.len());
+    for (i, (p, (x, y))) in got.iter().zip(want).enumerate() {
+        assert!(p.centroid.dist(v(x, y)) < 1e-3, "profile {i} is the one at {:?}, not ({x}, {y})", p.centroid);
+    }
+}

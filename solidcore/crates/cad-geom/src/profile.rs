@@ -1108,6 +1108,11 @@ pub trait Region2Geom {
     fn triangulate(&self, tol: f64) -> Vec<[Vec2; 3]>;
     /// The region's centre of area.
     fn centroid(&self) -> Vec2;
+    /// [`Region2Geom::area`] summed about the origin, as it was before #29898 summed it about a
+    /// point of each loop. Sketch profiles are numbered by it: congruent regions have equal areas
+    /// up to round-off, and the round-off orders them, so a saved design's profile numbers
+    /// depend on this sum staying as it is (#19163).
+    fn area_about_origin(&self) -> f64;
 }
 
 /// The chord error of the polylines a point is tested against.
@@ -1133,6 +1138,10 @@ impl PreparedRegion2<'_> {
 }
 
 impl Region2Geom for Region2 {
+    fn area_about_origin(&self) -> f64 {
+        let about_origin = |l: &Loop2| l.segs.iter().map(Seg2::area_term).sum::<f64>().abs();
+        about_origin(&self.outer) - self.holes.iter().map(about_origin).sum::<f64>()
+    }
     fn area(&self) -> f64 {
         self.outer.signed_area().abs()
             - self

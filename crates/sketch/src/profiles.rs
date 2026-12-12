@@ -3109,9 +3109,11 @@ fn assemble(sk: &Sketch, islands: &[Arc<Island>]) -> Vec<Profile> {
         .collect();
     let index: std::collections::HashMap<&str, usize> = sk.curves.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
     let first_curve = |p: &Profile| p.outer_curves.iter().filter_map(|id| index.get(id.as_str()).copied()).min().unwrap_or(usize::MAX);
-    let mut keyed: Vec<(usize, Profile)> = out.into_iter().map(|p| (first_curve(&p), p)).collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.area.total_cmp(&a.1.area)));
-    let out: Vec<Profile> = keyed.into_iter().map(|x| x.1).collect();
+    // Numbered by the area summed about the origin, not `area`: congruent profiles are ordered
+    // by its round-off, so saved designs keep their profile numbers (#19163).
+    let mut keyed: Vec<(usize, f64, Profile)> = out.into_iter().map(|p| (first_curve(&p), p.region.area_about_origin(), p)).collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    let out: Vec<Profile> = keyed.into_iter().map(|x| x.2).collect();
     out
 }
 
