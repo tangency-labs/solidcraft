@@ -15,10 +15,9 @@ use super::edge_pick::{self, Picked, Shape};
 use crate::{
     SolveApp,
     drawing_sheet_page::{OnScreen, active_sheet},
-    ui_kit::{self, Button},
+    ui_kit,
 };
 
-const PICK: &str = "ui.drawing_centre_line_tool.pick";
 const OVERSHOOT: &str = "ui.drawing_centre_line_tool.overshoot";
 
 /// The tool's overshoot, kept while it is in hand, and the holes picked so far.
@@ -182,33 +181,6 @@ fn result_line(draft: &Draft) -> String {
     }
 }
 
-pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    drop_stale(app);
-    let draft = app.drawing_workspace.centre_line.get_or_insert_with(Draft::default);
-    let count = draft.picks.as_ref().map_or(0, |picks| picks.holes.len());
-    let (line, refused, ready) = (result_line(draft), draft.refused.is_some(), count >= 2);
-    let (ok, cancel) = super::inset(ui, |ui| {
-        ui_kit::text(ui, tr(PICK), ui_kit::Text::Note(PICK));
-        ui_kit::text(ui, &line, ui_kit::Text::Report("drawing_centre_line_tool:result", refused));
-        let enter = ui_kit::expr_row(ui, tr(OVERSHOOT), &mut draft.overshoot);
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let ok = ui_kit::button(ui, tr("ui.heading_ok"), if ready { Button::Primary } else { ui_kit::Button::Enabled(false) }).clicked();
-                let cancel = ui_kit::button(ui, tr("ui.cancel"), Button::Normal).clicked();
-                (ok || (enter && ready), cancel)
-            })
-            .inner
-        })
-        .inner
-    });
-    if cancel {
-        close_panel(app);
-    } else if ok {
-        apply(app);
-    }
-}
-
 /// The tool's card, drawn every frame while the tool is in hand ([`crate::drawing_center_line_tool_panel`]
 /// builds it). Apply adds what the picks make and keeps the tool; the Holes selector's × drops the
 /// picks; Escape drops them first, then, like Finish and the close button, puts the tool away.
@@ -232,7 +204,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
     }
     match answer {
         Some(ui_kit::Action::Apply) => apply(app),
-        // The first Escape only drops the picks, as the docked panel's did.
+        // The first Escape only drops the picks; the next puts the tool away.
         Some(ui_kit::Action::Cancel) if app.esc_handled && clear_picks(app) => {}
         Some(ui_kit::Action::Cancel) => {
             close_panel(app);

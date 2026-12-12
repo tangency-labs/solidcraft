@@ -1530,6 +1530,7 @@ pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
     match app.drawing_workspace.options.filter(|_| active(app)) {
         Some(Tool::Detail(view)) => detail::card(app, ctx, view),
         Some(Tool::CentreMark) => centre_mark::card(app, ctx),
+        Some(Tool::CentreLine) => centre_line::card(app, ctx),
         Some(Tool::Image) => insert_image::card(app, ctx),
         Some(Tool::Balloon(None)) => balloon::card(app, ctx),
         Some(Tool::Balloon(Some(placed))) => balloon::editor(app, ctx, placed),
@@ -1800,8 +1801,6 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if placing_dimension(app) {
         dimension::panel(app, ui);
-    } else if placing_centre_line(app) {
-        centre_line::panel(app, ui);
     } else if let Some(Tool::Dimension(Some(placed))) = app.drawing_workspace.options {
         if panels::dimension_editor(app, ui, placed) {
             close_panel(app);
