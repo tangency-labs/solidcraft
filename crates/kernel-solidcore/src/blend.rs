@@ -251,10 +251,11 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// [`fillet`], its rounds turning at side edges as `turn` says, with the picks whose edges are
 /// gone: where some of the rounds overflow their faces, those are built first, and a picked edge
 /// one of them removes whole is not rounded (the others round what is left of their edges).
-/// The round of an edge beside a wall lower than its contact line ([`short_walls`]) is built
-/// tangent to both faces with the wall carried on ([`carried_wall_round`]), without SMLib's
-/// round of the body as it is, which would roll onto the wall's top edge; among other picks, in
-/// turn ([`carried_in_turn`]); where that does not build, SMLib's round. Where SMLib refuses the
+/// Where this thread's fillets roll past ([`carries_low_walls`]), the round of an edge beside a
+/// wall lower than its contact line ([`short_walls`]) is built tangent to both faces with the
+/// wall carried on ([`carried_wall_round`]), without SMLib's round of the body as it is, which
+/// ends on the wall's top edge; among other picks, in turn ([`carried_in_turn`]); where that does
+/// not build, and where the fillets keep their edges, SMLib's round. Where SMLib refuses the
 /// round of a single edge as too large or fails it as an operation, the concave round whose
 /// contact line runs off the flat face it rolls on is built by carrying that face on
 /// ([`concave_overflow_round`]), and the round of a closed loop of edges round a boss's foot by
@@ -263,31 +264,19 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
     fillet_removing_rolled(body, edges, radius, turn).map(|(b, gone, _)| (b, gone))
 }
 
-/// [`fillet_removing`] with the picks whose rounds stay rolled onto the top edge of a wall lower
-/// than their contact line, tangent to the other face only, where carrying the wall on does not
-/// build: SMLib's round, or the one built with the other face carried on where it keeps an edge
-/// along the wall's top edge ([`keeps_top_edge`]).
+/// [`fillet_removing`] with the picks whose rounds end on the top edge of a wall lower than their
+/// contact line, tangent to the other face only, where the fillet rolls past but carrying the
+/// wall on does not build: SMLib's round, or the one built with the other face carried on where
+/// it keeps an edge along the wall's top edge ([`keeps_top_edge`]).
 pub fn fillet_removing_rolled(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
-    fillet_removing_with(body, edges, radius, turn, true)
-}
-
-/// [`fillet_removing`] keeping SMLib's round past a wall lower than its contact line (`fit:
-/// keep_edge`): it rolls onto the wall's top edge, tangent to the other face only, and the top
-/// face and its edge stay as they are. No wall is carried on, so no pick is named as rolled.
-pub fn fillet_keep_edge(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    fillet_removing_with(body, edges, radius, turn, false).map(|(b, gone, _)| (b, gone))
-}
-
-/// [`fillet_removing_rolled`], carrying short walls on only with `carry_walls`.
-fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, carry_walls: bool) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
-    rounds_removing(body, edges, radius, turn, carry_walls)
+    rounds_removing(body, edges, radius, turn)
 }
 
-/// [`fillet_removing_with`] within its span, also for each step of [`carried_in_turn`].
-fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, carry_walls: bool) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
-    let short = if carry_walls { short_walls(body, edges, radius) } else { Vec::new() };
+/// [`fillet_removing_rolled`] within its span, also for each step of [`carried_in_turn`].
+fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
+    let short = walls_to_carry_on(body, edges, radius);
     match (edges, short.as_slice()) {
         ([pick], [w]) if w.wall.carry.is_some() => {
             if let Some(b) = carried_wall_round(body, *pick, radius, turn, w) {
@@ -606,6 +595,19 @@ fn short_walls(body: &Body, picks: &[Vec3], radius: f64) -> Vec<ShortWall> {
     picked.iter().zip(walls).enumerate().filter_map(|(pick, (edge, wall))| Some(ShortWall { pick, edge: *edge, wall: wall? })).collect()
 }
 
+/// Whether this thread's fillets carry a wall lower than a round's contact line on, the round
+/// rolling past the wall's top edge (`roll_past`, also with no overflow held), or end the round on
+/// that edge (`keep_edges`, which SMLib's round does): [`fillet_overflow_scope`].
+fn carries_low_walls() -> bool {
+    solidcraft_smlib::overflow() == solidcraft_smlib::Overflow::RollPast
+}
+
+/// [`short_walls`] where this thread's fillets carry such walls on ([`carries_low_walls`]); none
+/// where they keep the walls' top edges.
+fn walls_to_carry_on(body: &Body, picks: &[Vec3], radius: f64) -> Vec<ShortWall> {
+    if carries_low_walls() { short_walls(body, picks, radius) } else { Vec::new() }
+}
+
 /// The indices of `picks` whose edges lie beside a wall lower than the contact line of a round of
 /// radius `radius` ([`short_walls`]): a round of that radius does not fit the wall there.
 pub(crate) fn short_wall_picks(body: &Body, picks: &[Vec3], radius: f64) -> Vec<usize> {
@@ -636,7 +638,7 @@ fn carried_in_turn(body: &Body, picks: &[Vec3], short: &[ShortWall], radius: f64
     let (mut out, mut history, mut gone, mut rolled): (Option<Body>, Option<crate::history::History>, Vec<Vec3>, Vec<Vec3>) =
         (None, None, Vec::new(), Vec::new());
     for (k, step) in steps.enumerate() {
-        let (next, g, r) = rounds_removing(out.as_ref().unwrap_or(body), &step, radius, turn, true).ok()?;
+        let (next, g, r) = rounds_removing(out.as_ref().unwrap_or(body), &step, radius, turn).ok()?;
         history = match (k, next.history(), history) {
             (0, Some(h), _) => Some(h.clone()),
             (_, Some(outer), Some(inner)) => outer.clone().substituted(0, &inner).ok(),
@@ -1033,16 +1035,16 @@ fn radius_step(radius: f64) -> f64 {
     solidcore_ops::fit_step(radius)
 }
 
-/// The largest radius below `radius` (to three significant digits) at which the fillet of
-/// these edges works, with its result; `Ok(None)` when none does. Each candidate is a real fillet
-/// of the edges, so the radius returned is one that was built. Past a wall lower than its contact
-/// line that is the round carried on ([`fillet_removing_rolled`]), or where none is, the one
-/// rolled onto the wall's top edge. The search runs up to 22 of them, with up to 6 led by the
-/// sizes the refusals name (a refusal of a fillet feature's exact fit runs it to name the largest
-/// that fits, and so does `fit: reduce`). The budget is that count of candidates, never time, so
-/// the radius found is the same on every computer and however busy it is. A refusal as too large
-/// or a failed operation permits another size; bad input and kernel faults stop the search. The
-/// rounds turn at side edges as `turn` says.
+/// The largest radius below `radius` (to three significant digits) at which the fillet of these
+/// edges works, with its result; `Ok(None)` when none does. Each candidate is a real fillet of the
+/// edges, so the radius returned is one that was built. Past a wall lower than its contact line,
+/// where the fillet rolls past, that is the round carried on ([`fillet_removing_rolled`]), or where
+/// none is, the one ending on the wall's top edge. The search runs up to 22 of them, with up to 6
+/// led by the sizes the refusals name (a refusal of a fillet feature's exact fit runs it to name
+/// the largest that fits, and so does `fit: reduce`). The budget is that count of candidates, never
+/// time, so the radius found is the same on every computer and however busy it is. A refusal as too
+/// large or a failed operation permits another size; bad input and kernel faults stop the search.
+/// The rounds turn at side edges as `turn` says.
 pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(f64, Body)>> {
     fillet_max_why(body, edges, radius, turn, None).map(|search| search.found)
 }
@@ -1055,20 +1057,20 @@ pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn
         (b, false) => Ok(b),
         _ => Err(too_large("the round rolls onto the top edge of a wall lower than its contact line")),
     })?;
-    if search.found.is_none() && !short_walls(body, edges, radius).is_empty() {
+    if search.found.is_none() && !walls_to_carry_on(body, edges, radius).is_empty() {
         return largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn));
     }
     Ok(search)
 }
 
 /// The round of `edges` at radius `r` as the exact fit builds it past a wall lower than its
-/// contact line ([`short_walls`], [`rounds_removing`]), or SMLib's ([`fillet_turning`]) where
-/// there is none or that fails or removes a picked edge whole; and whether it rolls onto such a
-/// wall's top edge.
+/// contact line where the fillet rolls past ([`walls_to_carry_on`], [`rounds_removing`]), or
+/// SMLib's ([`fillet_turning`]) where there is none or that fails or removes a picked edge whole;
+/// and whether it ends on such a wall's top edge instead.
 fn exact_round(body: &Body, edges: &[Vec3], r: f64, turn: FilletTurn) -> Result<(Body, bool)> {
-    let past_low_wall = !short_walls(body, edges, r).is_empty();
+    let past_low_wall = !walls_to_carry_on(body, edges, r).is_empty();
     if past_low_wall
-        && let Ok((b, gone, rolled)) = rounds_removing(body, edges, r, turn, true)
+        && let Ok((b, gone, rolled)) = rounds_removing(body, edges, r, turn)
         && gone.is_empty()
     {
         return Ok((b, !rolled.is_empty()));
@@ -1206,7 +1208,7 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
         }
         sized.push((pts, r));
     }
-    let past_low_wall = sized.iter().any(|(pts, r)| !short_walls(body, pts, *r).is_empty());
+    let past_low_wall = sized.iter().any(|(pts, r)| !walls_to_carry_on(body, pts, *r).is_empty());
     let in_turn = if past_low_wall { rounds_in_turn(body, &sized, turn).ok() } else { None };
     match in_turn.map_or_else(|| fillet_each(body, edges, &radii, turn), Ok) {
         Ok(b) => Ok(Some((radii, b))),
@@ -2839,9 +2841,9 @@ mod tests {
     /// contacts 10.01 and 10.02 from the edge that is under 5e-5 thick at x 30, thinner than the
     /// boolean that cuts it there takes, and the round is built without cutting it on its own
     /// (with no history). The round 12 from the edge, which SMLib rolls onto the top's sharp end,
-    /// is carried on alike, without SMLib's round of the body as it is. Each blend is in one
-    /// shell and none stands past x 30; the chamfers and the round 12 from the edge are one face
-    /// each.
+    /// is carried on alike where the fillet rolls past, without SMLib's round of the body as it
+    /// is; keeping the edge (`keep_edges`), it is SMLib's round. Each blend is in one shell and
+    /// none stands past x 30; the chamfers and the round 12 from the edge are one face each.
     fn wall_blends_run_on_past_the_tops_end(wedge: f64) {
         let body = walled_plate(wedge);
         let before = crate::measure(&body).unwrap().volume;
@@ -2887,7 +2889,13 @@ mod tests {
                 Err(KernelError::TooLarge(_)) if !onto_edge => {}
                 other => panic!("{wedge}°, r {r}: SMLib gave {:?}", other.as_ref().map(|_| ())),
             }
-            // where SMLib rolls the round onto the top's end, the top is carried on all the same
+            if let (true, Ok(plain)) = (onto_edge, &plain) {
+                let _keep = fillet_overflow_scope(FilletOverflow::KeepEdges);
+                let (kept, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
+                assert!(gone.is_empty());
+                assert_eq!(crate::encode_native_body(&kept).unwrap(), crate::encode_native_body(plain).unwrap(), "{wedge}°, r {r} keeping the edge");
+            }
+            // where SMLib rolls the round onto the top's end, rolling past carries the top on
             let (out, gone) = fillet_removing(&body, &[WALL_EDGE], r, FilletTurn::Mitre).unwrap_or_else(|e| panic!("{wedge}°, r {r}: {e}"));
             assert!(gone.is_empty());
             let section = c * r - r * r * (std::f64::consts::FRAC_PI_2 - half);

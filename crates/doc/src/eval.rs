@@ -1235,12 +1235,10 @@ pub struct SketchCopy {
 /// for each group of edges sharing a face; the radius per edge is returned. With
 /// [`FilletFit::Taper`](crate::FilletFit::Taper) it tapers along each edge it doesn't fit. With
 /// the exact fit a radius too large is refused directly with the largest size SMLib reports
-/// without searching by retrying builds (#10849); [`FilletFit::KeepEdge`](crate::FilletFit::KeepEdge)
-/// is refused the same way, and keeps the round past a low wall rolled onto its top edge
-/// ([`kernel::fillet_keep_edge`]).
-/// Also the picks whose edges a round overflowing its faces removed whole, and those whose rounds
-/// stay rolled onto a low wall's top edge where the wall can't be carried on
-/// ([`kernel::fillet_removing_rolled`]).
+/// without searching by retrying builds (#10849).
+/// Also the picks whose edges a round overflowing its faces removed whole, and, where the
+/// fillet rolls past (`overflow: roll_past`), those whose rounds stay on a low wall's top edge
+/// because the wall can't be carried on ([`kernel::fillet_removing_rolled`]).
 fn fillet_fitted(
     body: &kernel::Body,
     edges: &[Vec3],
@@ -1250,17 +1248,12 @@ fn fillet_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
-    let built = if fit == crate::FilletFit::KeepEdge {
-        kernel::fillet_keep_edge(body, edges, r, turn).map(|(b, gone)| (b, gone, Vec::new()))
-    } else {
-        kernel::fillet_removing_rolled(body, edges, r, turn)
-    };
-    match built {
+    match kernel::fillet_removing_rolled(body, edges, r, turn) {
         Ok((b, gone, rolled)) => Ok((b, None, gone, rolled)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
         // geometry (never by retrying builds): return it directly instead of running a search,
         // dropping any fit note naming a radius at or above the one just refused (#431).
-        Err(kernel::KernelError::TooLarge(why)) if matches!(fit, crate::FilletFit::Exact | crate::FilletFit::KeepEdge) => {
+        Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Exact => {
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
@@ -1291,16 +1284,17 @@ fn removed_note(gone: &[Vec3]) -> String {
     }
 }
 
-/// The warning of a fillet whose rounds at `rolled` stay rolled onto the top edge of a wall lower
-/// than their contact line, tangent to the other face only, where the wall can't be carried on.
+/// The warning of a fillet rolling past (`overflow: roll_past`) whose rounds at `rolled` end on
+/// the top edge of a wall lower than their contact line, tangent to the other face only, as with
+/// `keep_edges`, because the wall can't be carried on.
 fn rolled_note(rolled: &[Vec3]) -> String {
     match rolled {
         [_] => format!(
-            "the round of the edge at {} rolls onto the top edge of the wall beside it, tangent to the other face only: the wall can't be carried on there",
+            "the round of the edge at {} ends on the top edge of the wall beside it, tangent to the other face only: the wall can't be carried on there to roll past it",
             shown_points(rolled)
         ),
         _ => format!(
-            "the rounds of the edges at {} roll onto the top edges of the walls beside them, tangent to the other faces only: those walls can't be carried on there",
+            "the rounds of the edges at {} end on the top edges of the walls beside them, tangent to the other faces only: those walls can't be carried on there to roll past them",
             shown_points(rolled)
         ),
     }

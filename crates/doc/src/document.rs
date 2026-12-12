@@ -4277,8 +4277,10 @@ pub enum FilletTurn {
     Auto,
 }
 
-/// What a lone constant round bigger than a face beside its edge does at that face's far edge
-/// (#30466): keep it, or roll past it on the face continued and swallow it.
+/// What a constant round bigger than a face beside its edge does at that face's far edge
+/// (#30466): keep it, or roll past it on the face continued and swallow it. A convex round keeps
+/// it only alone (#30568); a concave round past a wall lower than its contact line keeps the
+/// wall's top edge, or carries the wall on and grows the top to meet it (#27370).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletOverflow {
@@ -4448,18 +4450,18 @@ pub enum FilletStyle {
 /// A fillet radius too large for the geometry around its edges: refused (`Exact`, the default),
 /// reduced to the largest that works for all of them (`Reduce`), or tapered along each edge it
 /// doesn't fit to the room there, down to zero where a face closes to a point (`Taper`); a
-/// warning says what was done. A concave round whose contact line lies above the top of the flat
-/// wall it rises on carries the wall's plane on, and the top face grows to meet it, except with
-/// `KeepEdge`: it ends on the wall's top edge, tangent to the floor only, so the top face and its
-/// edge stay as they are; every other edge is rounded as with `Exact`.
+/// warning says what was done. `keep_edge`, which an earlier release wrote for a concave round
+/// taller than the wall it rises on, reads as `Exact`: [`FilletOverflow::KeepEdges`] builds that
+/// round (ending on the wall's top edge, tangent to the floor only), and a saved `keep_edge`
+/// without `overflow` reads as it (`format/pending/fillet-keep-edge-keeps-edges.rs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FilletFit {
     #[default]
+    #[serde(alias = "keep_edge")]
     Exact,
     Reduce,
     Taper,
-    KeepEdge,
 }
 
 impl FilletFit {
