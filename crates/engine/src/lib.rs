@@ -5524,13 +5524,19 @@ impl Session {
                         }
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
+                        // A save evaluates nothing once its file is written: what it changed (the
+                        // names it pinned, the design's name, a rebuild it waited for) needs no
+                        // evaluation, as a command's own pins need none. A refresh here could
+                        // change the design again (prune the browser, solve the joints) after it
+                        // was marked saved: the design left unsaved, the file without the change.
+                        None if is_save => self.revision += 1,
                         // The next command that reads the model evaluates the design, as after
                         // a finished sketch.
                         None if leaves_evaluation => {
                             self.sketch_finish_pending = true;
                             self.revision += 1;
                         }
-                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo") || is_save),
+                        None => self.refresh_from(&previous_doc, matches!(spec.id, "edit.undo" | "edit.redo")),
                     }
                     // Now that `self.model` holds its new states, drop any kept step evaluation
                     // whose unshared footprint exceeds the byte budget (#29271).
