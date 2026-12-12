@@ -14,6 +14,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
         at,
         content: Content(vec![Part::Text("ROUND".into())]),
         cap_mm,
+        wrap_mm: None,
         align: None,
         branches: Vec::new(),
         hardware: None,
@@ -327,4 +328,50 @@ fn view_label_cap_height_follows_drafting_standard() {
         let measured = f64::from(font.metrics.cap_height) * texts[0].scale;
         assert!(close(measured, want), "{standard:?}: measured {measured}, want {want}");
     }
+}
+
+/// The heights of `group`'s lines, top first, each with where its first run starts and how far its
+/// runs reach.
+fn lines_of(group: &Group) -> Vec<(f64, f64, f64)> {
+    let mut lines: Vec<(f64, f64, f64)> = Vec::new();
+    for run in runs(group) {
+        let (start, end) = (run.origin.x, run.origin.x + run.reach());
+        match lines.iter_mut().find(|line| close(line.0, run.origin.y)) {
+            Some(line) => (line.1, line.2) = (line.1.min(start), line.2.max(end)),
+            None => lines.push((run.origin.y, start, end)),
+        }
+    }
+    lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+    lines
+}
+
+/// A note with a wrap width breaks its lines between words to stand within it, each starting at its
+/// place for left, and its box is no wider than the width; without one, the same words stand on one
+/// line. Its own line breaks stay, and a word wider than the width stands on a line of its own
+/// (#25829).
+#[test]
+fn a_note_wraps_its_lines_to_its_width() {
+    let words = "BREAK ALL SHARP EDGES AND REMOVE BURRS";
+    let first = "BREAK ALL SHARP";
+    let wrap = width(first, TEXT_MM) + 0.5;
+    assert!(width(words, TEXT_MM) > 2.0 * wrap);
+    let one = drawn(&aligned([100.0, 60.0], HAlign::Left), words, None);
+    assert_eq!(lines_of(&one.group).len(), 1);
+    let wrapped = Note { wrap_mm: Some(wrap), ..aligned([100.0, 60.0], HAlign::Left) };
+    let on = drawn(&wrapped, words, None);
+    assert_eq!(on.why, None);
+    let lines = lines_of(&on.group);
+    assert!(lines.len() >= 3, "{lines:?}");
+    for (_, start, end) in &lines {
+        assert!(close(*start, 100.0), "{lines:?}");
+        assert!(end - start <= wrap + 1e-9, "{lines:?} wraps to {wrap}");
+    }
+    assert!(close(lines[0].2 - lines[0].1, width(first, TEXT_MM)), "{lines:?}: the first line is {first:?}");
+    let [corner, far, ..] = on.layout.text_boxes[0][..] else { panic!("{:?}", on.layout) };
+    assert!((far - corner).length() <= wrap + 1e-9, "{:?}", on.layout);
+    // A line break stays a line break, and a word wider than the width stands alone.
+    let narrow = Note { wrap_mm: Some(width("SHARP", TEXT_MM) + 0.5), ..aligned([100.0, 60.0], HAlign::Left) };
+    let lines = lines_of(&drawn(&narrow, "A\nDEBURRED EDGES", None).group);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[1].2 - lines[1].1 > width("SHARP", TEXT_MM) + 0.5, "{lines:?}: DEBURRED stands alone");
 }

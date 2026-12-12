@@ -1,0 +1,1 @@
+blend: a round where a cut runs all but parallel to a cone's side builds its exact section instead of failing with status 1001 (#28718)
