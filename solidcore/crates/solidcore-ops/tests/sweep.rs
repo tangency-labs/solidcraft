@@ -2717,12 +2717,11 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
 ///
 /// The loft is the solid the other walls and the two sections bound, which meet along the line.
 /// Its volume is the closed form of the ruled solid, by the divergence theorem over its bilinear
-/// walls and planar caps (the wall of no area adds nothing):
-/// - the back section the top's own edge: a prism along x of the triangle (y, z) = (0, 10),
-///   (6, 10), (0, 0), area 30, 10 long: 300. Five faces (the two sections, the slanted wall,
-///   the two triangular ends), nine edges, six vertices;
-/// - the back section's top edge reaching 1 past the top's, to x = -1: 315. Five faces, the
-///   back section's top edge split where the top's edge ends (ten edges, seven vertices).
+/// walls and planar caps (the wall of no area adds nothing). Each has five faces (the two
+/// sections, the slanted wall and the two ends) and ten edges and seven vertices, the longer of
+/// the two edges on the line split where the shorter ends:
+/// - the back section's top edge reaching 1 past the top's, to x = -1: 315;
+/// - the back section's top edge stopping 1 short of the top's end, from x = 1: 285.
 #[test]
 fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
     rig_fixes();
@@ -2732,7 +2731,7 @@ fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
         [10.0, 6.0, 10.0],
         [0.0, 6.0, 10.0],
     ]);
-    for (back_from, volume, counts) in [(0.0, 300.0, [5, 9, 6]), (-1.0, 315.0, [5, 10, 7])] {
+    for (back_from, volume) in [(-1.0, 315.0), (1.0, 285.0)] {
         let back = polygon(&[
             [back_from, 0.0, 10.0],
             [10.0, 0.0, 10.0],
@@ -2741,7 +2740,7 @@ fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
         ]);
         let b = loft(&[top.clone(), back], 1, true)
             .unwrap_or_else(|e| panic!("back from x = {back_from}: {e}"));
-        assert_eq!(b.counts().unwrap(), counts, "back from x = {back_from}");
+        assert_eq!(b.counts().unwrap(), [5, 10, 7], "back from x = {back_from}");
         let report = b.check(CheckLevel::All).unwrap();
         assert!(
             report.is_valid(),
