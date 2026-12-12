@@ -628,6 +628,64 @@ fn design_host(session: Session) -> SolidCraftHost {
     }
 }
 
+/// Host calls carry the same world picks as scripts, even while plugin.run is on the stack.
+#[test]
+fn host_world_picks_on_linked_and_unlinked_bodies() {
+    fn guest_call(host: &mut SolidCraftHost, command: &str, params: &Value) -> Value {
+        // Reproduce the ambient stack of plugin.run without needing a compiled guest.
+        let (_guest, outer) = crate::frames::Nested::enter("plugin.run");
+        assert!(outer);
+        let reply = host.run_command(command, params).unwrap();
+        assert_eq!(crate::frames::depth(), 1);
+        reply
+    }
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-world-picks-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("part.sc");
+    let mut part = Session::default();
+    part.execute("solid.box", &json!({"length":10,"width":10,"height":4,"body_name":"Block"})).unwrap();
+    part.execute("file.save", &json!({"path":path})).unwrap();
+    for linked in [false, true] {
+        let mut session = if linked { Session::default() } else { part.scratch() };
+        if linked {
+            let inserted = session.execute("component.insert_design", &json!({"path":path,"name":"P"})).unwrap();
+            let occurrence = inserted["occurrence"].clone();
+            session.execute("occurrence.ground", &json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            session.execute("occurrence.move", &json!({"occurrence":occurrence,"matrix":[[1,0,0,100],[0,1,0,50],[0,0,1,5]]})).unwrap();
+        }
+        let mut script = session.scratch();
+        let mut host = design_host(session);
+        host.begin_transaction().unwrap();
+        let faces = guest_call(&mut host, "model.faces", &json!({"body":"Block"}));
+        let top = faces["faces"].as_array().unwrap().iter().find(|f| f["plane_normal"] == json!([0., 0., 1.])).unwrap();
+        let point = top["point"].clone();
+        assert_eq!(point[2], if linked { json!(9.) } else { json!(4.) });
+        let params = json!({"body":"Block","faces":[point],"color":"#ff0000"});
+        guest_call(&mut host, "appearance.assign", &params);
+        script.execute("appearance.assign", &params).unwrap();
+        let painted = guest_call(&mut host, "appearance.list", &json!({"body":"Block"}));
+        assert_eq!(painted["body"]["faces"].as_array().unwrap().len(), 1);
+        assert_eq!(painted["body"]["faces"][0]["face"], top["index"]);
+        assert_eq!(host.transaction.as_ref().unwrap().doc.appearances, script.doc.appearances);
+        // Other commands use the same face/edge mapping table. Exercise both kinds with
+        // fresh sessions so neither operation changes the other's picked topology.
+        let edges = guest_call(&mut host, "model.edges", &json!({"body":"Block"}));
+        for (command, params) in [
+            ("solid.shell", json!({"body":"Block","faces":[point],"thickness":"1 mm"})),
+            ("solid.chamfer", json!({"body":"Block","edges":[edges["edges"][0]["mid"]],"distance":"0.5 mm"})),
+        ] {
+            let mut expected = script.scratch();
+            let expected_reply = expected.execute(command, &params).unwrap();
+            let mut other = design_host(script.scratch());
+            other.begin_transaction().unwrap();
+            let reply = guest_call(&mut other, command, &params);
+            assert_eq!(reply, expected_reply, "{command}, linked={linked}");
+            assert!(other.transaction.as_ref().unwrap().model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
 fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
