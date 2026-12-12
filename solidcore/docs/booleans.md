@@ -1108,7 +1108,7 @@ What the port does today:
   them 3e-5 to 2.5e-4 from the cusp, within the tolerance of both of the tool's edges, and
   a vertex there split one edge while the intersection ran along the other (the imprint
   failed with no vertex at an edge definition's end, or the merge with a vertex that is no
-  end of its edge; #15049). Five sites now read each such contact as one touch:
+  end of its edge; #15049). Six sites now read each such contact as one touch:
   - Two surfaces of revolution about one axis meet in one circle per meeting of their
     generators in a plane through the axis (`intersect_revolved_into`,
     `surface/surf_of_revolution/p3.rs`). Where both are faces' surfaces the generators are
@@ -1150,6 +1150,16 @@ What the port does today:
     whole stretch between them, by enclosure and not by sampling: the line's distance is
     convex, so its two ends bound it, and the circle's out-of-plane and radial deviations
     along the stretch are bounded in outward-rounded intervals (`stretch_within_circle`).
+  - In a coincident face pair a face's own edge is classified on its own face against the
+    neighbour edge it shares the cusp's vertex with, and the curve/curve solve reports the
+    stretch where the two lie within the tolerance of each other as a range that ends at
+    the vertex and as single points farther out (0.085 mm before the vertex, the edges
+    1.3e-5 apart, on the outline of the material a G2 round of 5.5 adds beside its contact
+    arc; #15417). Such a point split both edges, and the tip of the cusp became a face
+    between two coincident edges. A solution whose stretches of the two edges, from it to
+    the vertex, are proved within the tolerance of each other (`coincidence_bound`, at the
+    tolerance the solution was found at) is the contact the edges have at the vertex
+    (`contact_at_shared_vertex`, `intersect/curve_class/shared_vertex_run.rs`).
 
   Bare surfaces and curves keep upstream's zero contact.
 

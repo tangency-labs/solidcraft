@@ -2395,6 +2395,8 @@ impl Dialog {
                 | Kind::Midplane
                 | Kind::Construct { .. }
                 | Kind::Move { .. }
+                // Its editor shows each part where the feature puts it (#28548).
+                | Kind::CapturePosition(_)
                 | Kind::Hole { .. }
                 | Kind::Primitive { .. }
                 | Kind::Combine { .. }
@@ -2565,6 +2567,15 @@ impl Dialog {
     /// Switch a pattern or Mirror dialog's Object Type (`0` Bodies, `1` Features, `2` Components),
     /// preserving each type's existing picks in `other_objects`.
     fn set_pattern_object_type(&mut self, s: &Session, ty: usize) {
+        // A pattern of components is spaced by distance, not up to a reference: leaving the
+        // reference pick behind would show a picker that changes nothing.
+        if ty == 2 && self.inputs.first().is_some_and(|i| i.accept != selection::OCCURRENCES) {
+            for direction in 0..PATTERN_REFERENCE_LABELS.len() {
+                if self.pattern_reference_input(direction).is_some() {
+                    set_pattern_reference(self, direction, false);
+                }
+            }
+        }
         let Some(inp) = self.inputs.first_mut() else { return };
         let cur = match inp.accept {
             selection::FEATURES => 1,
@@ -4860,9 +4871,10 @@ fn is_pattern(k: &Kind) -> bool {
 /// The Object Type row of a pattern: bodies (picked in the view), features (picked in the
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
 fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
-    // Components creates placements directly, while Edit Feature must redefine a timeline feature.
-    let components = d.editing.is_none();
     let mirror = matches!(d.kind, Kind::Mirror);
+    // A body or feature pattern can be redefined into one of components (#22942). A mirror of
+    // components creates placements directly, while Edit Feature must redefine a timeline feature.
+    let components = d.editing.is_none() || (!mirror && !edits_components(d, s));
     let Some(inp) = d.inputs.first() else { return };
     let cur = match inp.accept {
         selection::FEATURES => 1,
@@ -4879,7 +4891,7 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if ty != cur {
         d.set_pattern_object_type(s, ty);
     }
-    if components && !mirror && ty == 0 {
+    if d.editing.is_none() && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
     // Placements that are not a component's first one are placed once, with no timeline feature.
@@ -5577,7 +5589,7 @@ impl PickEvents {
     fn note(
         &mut self,
         at: PickAt,
-        outcome: &solidcraft_panel_layout::form::PickOutcome,
+        outcome: &solidcraft_ui_intent::form::PickOutcome,
         single: Option<&Sel>,
         gone: usize,
         item_at: impl Fn(usize) -> Option<Sel>,
@@ -5760,8 +5772,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             .filter(|(j, _)| *j == i)
             .and_then(|(_, item)| (0..count).find(|&row| item_at(row) == Some(item)));
         let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item));
-        let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
-        let pick = solidcraft_panel_layout::form::GeometryPick {
+        let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
+        let pick = solidcraft_ui_intent::form::GeometryPick {
             label: inp.label,
             prompt: &text.prompt,
             help: &text.help,
@@ -5771,7 +5783,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             clearable: text.clearable,
             expanded,
             chain: inp.chain,
-            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList {
+            listed: (count != 0).then_some(solidcraft_ui_intent::form::PickList {
                 count,
                 label: &label_at,
                 missing: gone,
@@ -5812,8 +5824,8 @@ struct PickSlot {
 }
 
 impl PickSlot {
-    fn pick(&self) -> solidcraft_panel_layout::form::GeometryPick<'_> {
-        solidcraft_panel_layout::form::GeometryPick {
+    fn pick(&self) -> solidcraft_ui_intent::form::GeometryPick<'_> {
+        solidcraft_ui_intent::form::GeometryPick {
             label: self.at.1,
             prompt: &self.text.prompt,
             help: &self.text.help,
@@ -5823,7 +5835,7 @@ impl PickSlot {
             clearable: self.text.clearable,
             expanded: self.expanded,
             chain: self.chain,
-            listed: (!self.listed.is_empty()).then_some(solidcraft_panel_layout::form::PickList {
+            listed: (!self.listed.is_empty()).then_some(solidcraft_ui_intent::form::PickList {
                 count: self.listed.len(),
                 label: &*self.list_label,
                 missing: 0,
@@ -5835,8 +5847,8 @@ impl PickSlot {
 
     fn field<'a>(
         &'a self,
-        pick: &'a solidcraft_panel_layout::form::GeometryPick<'a>,
-        outcome: &'a mut solidcraft_panel_layout::form::PickOutcome,
+        pick: &'a solidcraft_ui_intent::form::GeometryPick<'a>,
+        outcome: &'a mut solidcraft_ui_intent::form::PickOutcome,
     ) -> crate::tool_form::Field<'a> {
         let field = crate::tool_form::Field::accessory(&self.id, crate::tool_form::Accessory::GeometryPick(pick, outcome));
         if let Some(tip) = self.tip { field.with_help(solidcraft_ui_text::tr_by_id(tip)) } else { field }
@@ -5926,7 +5938,7 @@ impl PickSlots {
         Some(self.slots.swap_remove(at))
     }
 
-    fn put(&mut self, slot: PickSlot, outcome: &solidcraft_panel_layout::form::PickOutcome) {
+    fn put(&mut self, slot: PickSlot, outcome: &solidcraft_ui_intent::form::PickOutcome) {
         let PickSlot { at, single, listed, .. } = slot;
         if outcome.shown {
             self.shown.push(at.1);
@@ -5948,7 +5960,7 @@ impl PickSlots {
         }
         let taken: Vec<Option<PickSlot>> = labels.iter().map(|label| self.take(label)).collect();
         let picks: Vec<_> = taken.iter().map(|slot| slot.as_ref().map(PickSlot::pick)).collect();
-        let mut outcomes: Vec<solidcraft_panel_layout::form::PickOutcome> = labels.iter().map(|_| Default::default()).collect();
+        let mut outcomes: Vec<solidcraft_ui_intent::form::PickOutcome> = labels.iter().map(|_| Default::default()).collect();
         let result = {
             let mut extra =
                 taken.iter().zip(&picks).zip(outcomes.iter_mut()).map(|((slot, pick), outcome)| Some(slot.as_ref()?.field(pick.as_ref()?, outcome)));
@@ -5977,7 +5989,7 @@ impl PickSlots {
         crate::scenario::publish_count("dialog:unplaced_picks", unplaced.len() as f64);
         for label in unplaced {
             if let Some(slot) = self.take(label) {
-                let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
+                let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
                 let pick = slot.pick();
                 host.show([slot.field(&pick, &mut outcome)]);
                 self.put(slot, &outcome);
@@ -6781,6 +6793,9 @@ fn sync_reach(app: &SolveApp, d: &mut Dialog) {
         Some(Sel::ConstructionPoint { name, feature }) if plain => {
             profiles().zip(point_of_pick(&app.session, name, *feature)).map(|(plane, point)| plane.height(point))
         }
+        Some(Sel::ExternalSketchPoint { sketch, id }) if plain => {
+            profiles().zip(sketch_point_of_pick(&app.session, *sketch, id)).map(|(plane, point)| plane.height(point))
+        }
         // Where the plane meets the line along the extrusion through the profiles' origin.
         Some(Sel::Plane { name, feature }) if plain => profiles()
             .zip(plane_of_pick(&app.session, name, *feature))
@@ -7054,6 +7069,90 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
     }
 }
 
+/// The key a tool dialog's place beside the navigation bar is kept under in `dialog_dock`: its
+/// command (`solid.extrude`), else its title.
+fn bar_dock_key(d: &Dialog) -> &'static str {
+    if press_pull_extrude(d) { "solid.press_pull" } else { d.command().unwrap_or(title_of(d)) }
+}
+
+/// A tool dialog docked beside the navigation bar ([`bar_docked`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BarDocked {
+    /// Its anchor, the card's top-right corner.
+    pub(crate) at: egui::Pos2,
+    /// The size it had when last drawn (the guess before it ever was), which it is placed from.
+    drawn: egui::Vec2,
+    /// What it wanted beyond that ([`Panel::wanted_height`](crate::ui_kit::Panel::wanted_height)).
+    wanted: f32,
+    window: egui::Id,
+    /// The room the card is held to: beside a bar at the bottom of the view it ends level with the
+    /// bar, and a form too tall for the room above scrolls.
+    pub(crate) room: egui::Rect,
+}
+
+/// Where the tool `key`'s dialog sits docked beside the navigation bar; None: not docked, or
+/// there is no bar or no room in `bounds`.
+pub(crate) fn bar_docked(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    key: &str,
+    window: egui::Id,
+    bounds: egui::Rect,
+    guess: egui::Vec2,
+) -> Option<BarDocked> {
+    let side = app.preferences.dialog_dock.get(key).and_then(|s| crate::canvas::BarDock::from_pref(s))?;
+    let bar = crate::canvas::nav_bar_in(ctx, bounds)?;
+    let drawn = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
+    // Placed for its whole height: a card held short by the room below its top would stay short.
+    let wanted = crate::ui_kit::Panel::wanted_height(ctx, window);
+    let r = crate::canvas::dialog_by_bar(bar, bounds, side, drawn + egui::vec2(0.0, wanted))?;
+    // The card keeps its surface's gap from the bottom of its room.
+    let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
+    let room =
+        if bar.center().y < bounds.center().y { bounds } else { egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), r.bottom() + gap)) };
+    Some(BarDocked { at: egui::pos2(r.right(), r.top().max(bounds.top())), drawn, wanted, window, room })
+}
+
+/// After a dialog docked beside the bar is drawn at `rect`: placed for another size (it grew or
+/// shrank, or opened for the first time, or its body now wants more room than it has), it is
+/// drawn again this frame at its new size, so its edge never leaves the bar's for a frame.
+pub(crate) fn settle_bar_docked(ctx: &egui::Context, placed: Option<BarDocked>, moved: egui::Vec2, rect: Option<egui::Rect>) {
+    if let (Some(placed), Some(rect)) = (placed, rect)
+        && moved == egui::Vec2::ZERO
+        && ((rect.size() - placed.drawn).abs().max_elem() > 0.5
+            || (crate::ui_kit::Panel::wanted_height(ctx, placed.window) - placed.wanted).abs() > 0.5)
+    {
+        ctx.request_discard("docked dialog resized");
+        ctx.request_repaint();
+    }
+}
+
+/// A tool dialog dropped by its title at `dropped`: beside the navigation bar it docks there for
+/// its tool `key`, and opens there next time; dropped away from it, it floats where it was dropped
+/// and the next opens at the view's edge. With the bar hidden a drop keeps the docked side.
+/// `offset`: its drag offset now; `shift`: how far its docked place was from the view's edge.
+pub(crate) fn bar_drop(
+    app: &mut SolveApp,
+    ctx: &egui::Context,
+    (key, drag_key): (&str, &str),
+    bounds: egui::Rect,
+    dropped: egui::Rect,
+    offset: egui::Vec2,
+    shift: egui::Vec2,
+) {
+    let Some(bar) = crate::canvas::nav_bar_in(ctx, bounds) else { return };
+    // The dialog moves to its new place on the next frame, with no input to wake it.
+    ctx.request_repaint();
+    match crate::canvas::BarDock::beside(bar, dropped, crate::canvas::DIALOG_DOCK_SNAP) {
+        Some(side) => {
+            app.preferences.dialog_dock.insert(key.to_owned(), crate::canvas::BarDock::pref(Some(side)).to_owned());
+            crate::frame::set_dock_offset(ctx, drag_key, egui::Vec2::ZERO);
+        }
+        None if app.preferences.dialog_dock.remove(key).is_some() => crate::frame::set_dock_offset(ctx, drag_key, offset + shift),
+        None => {}
+    }
+}
+
 /// Whether OK and Cancel in the view's corner act on the dialog (#6709): every docked dialog;
 /// a deletion asks in a modal card of its own, which the corner must not answer.
 pub(crate) fn corner_confirms(d: &Dialog) -> bool {
@@ -7166,10 +7265,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-    let docked = egui::pos2(side.anchor_x(placement), top);
+    let edge = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
     // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
+    let dock_key = bar_dock_key(&d);
+    let by_bar = bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0));
+    let docked = by_bar.map_or(edge, |b| b.at);
+    // Held level with the bar while it sits there; dragged, it moves as any dialog does.
+    let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
     let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
     let mut keep = true;
     let mut ok = false;
@@ -7246,8 +7351,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let fixed_width = manager && !chart_rule;
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
-    let panel = crate::ui_kit::Panel::new(&heading, egui::Id::unique(("sc_dialog", title_of(&d))), anchor, drag_bounds, side, frame);
-    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
+    let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
@@ -7377,6 +7482,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             size.apply(ctx, resize, host.panel.width, host.panel.last_body_height(ctx), vp);
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
+        settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
+        if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
+            let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
+            bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
+        }
         // OK and Cancel in the view's corner do what the dialog's own do (#6709).
         if app.issue_report.draft.is_none() {
             match corner {
@@ -8371,6 +8481,9 @@ fn object_target(s: &Session, reference: &cad_values::Plane, sel: &Sel) -> bool 
             [plane.origin, plane.origin + plane.x, plane.origin + plane.y].iter().any(|p| reference.height(*p).abs() > TOLERANCE)
         }),
         Sel::ConstructionPoint { name, feature } => point_of_pick(s, name, *feature).is_some_and(|point| reference.height(point).abs() > TOLERANCE),
+        Sel::ExternalSketchPoint { sketch, id } => {
+            sketch_point_of_pick(s, *sketch, id).is_some_and(|point| reference.height(point).abs() > TOLERANCE)
+        }
         _ => false,
     }
 }
@@ -8380,15 +8493,66 @@ pub(crate) fn to_object_point(inputs: &[SelInput]) -> Option<Value> {
     object_point(inputs, TO_OBJECT)
 }
 
-/// A To or From Object pick as its command parameter: a point, or a plane or construction point
-/// the extrude follows (#8527).
+/// A To or From Object pick as its command parameter: a point, or a plane, construction point or
+/// another sketch's point the extrude follows (#8527, #29553).
 pub(crate) fn object_point(inputs: &[SelInput], label: &str) -> Option<Value> {
     inputs.iter().find(|i| i.label == label)?.items.first().and_then(|x| match x {
         Sel::Face { point, .. } | Sel::Vertex { point, .. } | Sel::Edge { point, .. } => Some(pt(*point)),
         Sel::Plane { name, feature } => Some(json!({"plane": Sel::pick_key(name, *feature)})),
         Sel::ConstructionPoint { name, feature } => Some(json!({"construct_point": Sel::pick_key(name, *feature)})),
+        Sel::ExternalSketchPoint { sketch, id } => Some(json!({"sketch": sketch, "point": id})),
         _ => None,
     })
+}
+
+/// A To or From Object pick (Extrude, Hole) of the end of another sketch's curve, which the
+/// curve woke, as that sketch's point: saved as `{sketch, point}`, the feature follows it when
+/// the sketch changes (#29553). Made when the pick is, so a place saved before stays a place
+/// until something is picked. A curve's middle or centre stays the place it was picked.
+pub(crate) fn followed_pick(app: &SolveApp, sel: Sel) -> Sel {
+    use solidcraft_engine::snap::SnapKind;
+    let Sel::Vertex { body, point } = &sel else { return sel };
+    let object = app.dialog.as_ref().is_some_and(|d| {
+        d.active_input().is_some_and(|i| match d.kind {
+            Kind::Extrude { .. } => [TO_OBJECT, FROM_OBJECT, TO_OBJECT2].contains(&i.label),
+            Kind::Hole { .. } => i.label == TO_OBJECT,
+            _ => false,
+        })
+    });
+    if object
+        && body.is_empty()
+        && let Some((Sel::ExternalSketchCurve { sketch, id: curve }, snap)) = crate::snap_wake::snapped(app, *point)
+        && matches!(snap.kind, SnapKind::End | SnapKind::Vertex)
+        && let Some(id) = curve_point_at(app, *sketch, curve, *point)
+    {
+        return Sel::ExternalSketchPoint { sketch: *sketch, id };
+    }
+    sel
+}
+
+/// The point of `curve` (in another sketch) at `at`: the curve's own end there (the nearer one
+/// when both are), even where another point of the sketch lies at the same place; else any
+/// point of the sketch there.
+fn curve_point_at(app: &SolveApp, sketch: u64, curve: &str, at: Vec3) -> Option<String> {
+    let end = || {
+        let st = app.session.world_state().ok()?;
+        let ss = st.sketch(sketch)?;
+        let tol = 1e-6 * (1.0 + at.len());
+        let (a, b) = ss.sketch.curves.get(ss.sketch.curve_index(curve)?)?.kind.ends()?;
+        [a, b]
+            .into_iter()
+            .filter_map(|i| Some((i, ss.plane.to_world(ss.sketch.point(i)?).dist(at))))
+            .filter(|(_, d)| *d <= tol)
+            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .and_then(|(i, _)| ss.sketch.points.get(i))
+            .map(|p| p.id.clone())
+    };
+    end().or_else(|| sketch_point_at(app, sketch, at))
+}
+
+/// Where another sketch's point `id` is now, in the world.
+fn sketch_point_of_pick(s: &Session, sketch: u64, id: &str) -> Option<Vec3> {
+    solidcraft_engine::doc::construct::sketch_point_position(&crate::open_meshing::session_world(s), sketch, id)
 }
 
 /// Where a To or From Object pick lies, for the window's arrow (#8527).
@@ -8404,13 +8568,15 @@ pub(crate) fn object_place(s: &Session, inputs: &[SelInput], label: &str) -> Opt
     match inputs.iter().find(|i| i.label == label)?.items.first()? {
         Sel::Face { point, .. } | Sel::Vertex { point, .. } | Sel::Edge { point, .. } => Some(ObjectPlace::Point(*point)),
         Sel::ConstructionPoint { name, feature } => point_of_pick(s, name, *feature).map(ObjectPlace::Point),
+        Sel::ExternalSketchPoint { sketch, id } => sketch_point_of_pick(s, *sketch, id).map(ObjectPlace::Point),
         Sel::Plane { name, feature } => plane_of_pick(s, name, *feature).map(ObjectPlace::Plane),
         _ => None,
     }
 }
 
 /// The pick that stands for a stored To / From Object reference (#8527): an origin or
-/// construction plane, or a construction point. `None` for one the dialog does not offer.
+/// construction plane, a construction point, or another sketch's point (#29553). `None` for one
+/// the dialog does not offer.
 fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<Sel> {
     use solidcraft_engine::doc::{PlaneRef, construct::GeoRef};
     match &r.0 {
@@ -8422,6 +8588,7 @@ fn reference_pick(s: &Session, r: &solidcraft_engine::doc::ObjectRef) -> Option<
         }
         // A point that is gone stays the reference until another is picked (#28953).
         GeoRef::ConstructPoint { feature } => construction_pick(s, feature.0, gone_point),
+        GeoRef::SketchPoint { sketch, point } => Some(Sel::ExternalSketchPoint { sketch: *sketch, id: point.clone() }),
         _ => None,
     }
 }
@@ -9978,7 +10145,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 common["through_all"] = json!(true);
             }
             if to_object_on(&d.inputs) {
-                common["to"] = to_object_point(&d.inputs).ok_or("select the object to extrude to")?;
+                common["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to extrude to")?;
                 put(&mut common, &[("to_offset", to_offset)]);
             }
             // The To bodies join only from Target Bodies, where the window shows them: an edited
@@ -10326,7 +10493,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if !pattern_reference_params(app, d, &mut p, 0, count)? {
                 pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
             }
-            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
+            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
                 Some(x) => Some(picked_axis(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
@@ -10350,7 +10517,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
-            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
+            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit, rail_type, tip, continuity } => {
@@ -10816,7 +10983,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             } else {
                 put(&mut p, &[("start", start)]);
             }
-            pattern_objects(s, sels(d, 0), d.editing.is_some(), &mut p);
+            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
             ("solid.pattern.path", p)
         }
         Kind::Pipe { wall, hollow, .. } => {
@@ -11153,7 +11320,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     params["direction"] = direction.clone();
                 }
                 if to_object_on(&d.inputs) {
-                    params["to"] = to_object_point(&d.inputs).ok_or("select the object to drill to")?;
+                    params["to"] = object_point(&d.inputs, TO_OBJECT).ok_or("select the object to drill to")?;
                 } else if !opts.all {
                     params["depth"] = json!(depth);
                 }
@@ -11542,6 +11709,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             {
                 continue;
             }
+            // A body pattern redefined into one of components leaves its body copies' options behind.
+            if matches!(k.as_str(), "join" | "body_name_template" | "body_name_start") && d.pattern_uses_components() && d.editing.is_some() {
+                continue;
+            }
             // Saved selection mode is editor state, not a command parameter.
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode" {
                 continue;
@@ -11656,14 +11827,19 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// The features that made these bodies (what patterns and mirrors copy).
 /// The features a pattern repeats: picked features as they are, picked bodies by the features
 /// that made them.
+/// Whether the pattern being edited is already one of components.
+fn edits_components(d: &Dialog, s: &Session) -> bool {
+    d.editing.is_some_and(|(id, _)| s.doc.is_component_pattern(id))
+}
+
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
 /// they are now, with every feature that shaped them (a fillet after the extrude included).
 ///
 /// Placements picked for a new pattern that are each the first, root-level placement of their
 /// component make a pattern of components: a timeline feature that follows its count and spacing
 /// and can be previewed and edited (#22942). Any other picked placement is placed again once
-/// (`occurrences`), as the engine keeps no feature for those. An edited pattern with placements
-/// is always a pattern of components (#21044).
+/// (`occurrences`), as the engine keeps no feature for those (a pattern being redefined is then
+/// refused). An edited pattern of components always sends its components (#21044).
 pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
     let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
     if placements && !editing && !placements_are_first_of_their_components(s, objects) {
