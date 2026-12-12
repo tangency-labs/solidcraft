@@ -488,6 +488,7 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     let placed: Vec<Placed> = runs.iter().map(|&run| Placed::Run { part: 0, run }).collect();
     hole_notices(&[weld.part], &placed, &joints, sagitta, &spans, &mut notices)?;
     let length = runs.iter().map(|run| edge_length(weld.part, run.edge).ok()).sum();
+    let _span = solidcraft_profile::span("weld", "fillet_bead");
     let mut bodies = groups.iter().map(|(shapes, spans)| bead::weld(weld.part, &runs, sagitta, spans, &within, *shapes));
     let body = bodies.next().ok_or(FilletRefusal::AllSectionsSkipped)??;
     let more = bodies.collect::<std::result::Result<Vec<Body>, KernelError>>()?;
@@ -1124,6 +1125,7 @@ fn concavity(weld: &FilletWeld, size: Size, sagitta: f64, angle: f64, joint: usi
 /// [`fillet_weld`] among `weld.part` and `weld.others` (T289): each pick on the first part that
 /// holds it, two faces of different parts along the inside corner where they meet.
 fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
+    let _span = solidcraft_profile::span("weld", "fillet_among");
     let parts: Vec<&Body> = std::iter::once(weld.part).chain(weld.others.iter().copied()).collect();
     let reach = profiles::zone_tolerance()?;
     // each joint, its pick, and the faces' angle and the joint's middle where the pick's
@@ -1185,7 +1187,11 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 }
                 // along every edge of one face lying on the other, straight or curved
                 let meet = Meet { parts: [a, b], faces: [f, g], size };
-                let Some(read) = bead::meet_read(&parts, &meet)? else {
+                let read = {
+                    let _span = solidcraft_profile::span("weld", "fillet_meet_read");
+                    bead::meet_read(&parts, &meet)?
+                };
+                let Some(read) = read else {
                     return Err(FilletRefusal::FacesApart { joint });
                 };
                 // an end at a gap in the joint is told as the gap, not as the part's end
@@ -1261,6 +1267,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let reaches = |[start, end]: [bool; 2]| spans.is_empty() || spans.iter().any(|&[from, to]| (start && from <= 0.0) || (end && to >= 1.0));
     let told: Vec<FilletNotice> = cut_ends.into_iter().filter(|(ends, _)| reaches(*ends)).map(|(_, n)| n).collect();
     notices.splice(0..0, told);
+    let notices_span = solidcraft_profile::span("weld", "fillet_notices");
     gap_notices(weld, &pieces, &mut notices)?;
     let length = placed
         .iter()
@@ -1283,9 +1290,11 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let numbers: Vec<usize> = placed.iter().map(|(_, joint, _)| *joint).collect();
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
     hole_notices(&parts, &joints, &numbers, sagitta, &spans, &mut notices)?;
+    drop(notices_span);
     let mut bodies = Vec::with_capacity(groups.len());
     let mut stopped = Vec::new();
     for (shapes, group) in &groups {
+        let _span = solidcraft_profile::span("weld", "fillet_bead_among");
         let (body, at) = bead::weld_among(&parts, &joints, sagitta, group, *shapes, &stops)?;
         bodies.push(body);
         for s in at {

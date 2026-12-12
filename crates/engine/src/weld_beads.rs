@@ -270,6 +270,13 @@ pub fn weld_groove_shape(settings: &WeldSettings, world: &ModelState) -> Option<
     solidcraft_doc::weld_build::groove_shape_of(settings, &parts)
 }
 
+/// A quick stand-in for the beads of `settings` on the model `world`, shown while their exact
+/// build runs ([`solidcraft_doc::weld_build::stand_in`]); `None` for a weld that builds quickly.
+pub fn weld_stand_in(settings: &WeldSettings, world: &ModelState) -> Option<Vec<Body>> {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::stand_in(settings, &parts)
+}
+
 /// Whether a fillet weld of `settings` runs closed round its joint on the model `world` (a ring
 /// round a stud, a rod or a tube): all around by itself, with no ends and no other side. False
 /// for another weld type. For a thread of its own, like the preview.

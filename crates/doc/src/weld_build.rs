@@ -977,6 +977,25 @@ fn far_side_is_free(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
         })
 }
 
+/// A quick stand-in for a weld whose exact build takes seconds, for the Weld panel to show while
+/// that build runs (#24180 W6): all around a part's foot, a straight bead or ring on each joint
+/// round it, the corners not wrapped; a pass layout, the weld as one bead. `None` where the weld
+/// is not one of these, or no stand-in builds.
+pub fn stand_in(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Vec<Body>> {
+    let _span = solidcraft_profile::span("weld", "stand_in");
+    if wants_passes(s) && s.passes.iter().sum::<u32>() > 1 {
+        let mut one = s.clone();
+        one.passes.clear();
+        return build_weld(&one, parts).ok().map(|built| built.bodies);
+    }
+    if s.weld_type != "fillet" || !s.all_around || fillet_runs_closed(s, parts) {
+        return None;
+    }
+    let (size, face) = (fillet_size(s).ok()?, fillet_face(s));
+    let beads: Vec<Body> = around_picks(s, parts)?.iter().filter_map(|pick| quick_fillet(pick, parts, size, face)).collect();
+    (!beads.is_empty()).then_some(beads)
+}
+
 /// Whether a fillet's run is closed: every joint its picks name is a ring ([`ring_joint`]: round
 /// a stud, a rod or a tube standing on a flat face, a pin in a hole's mouth). Such a weld is all
 /// around by itself, with no ends to shape and no other side. False for any other weld.
@@ -2847,6 +2866,7 @@ fn butt_bead(
         // each pass kept to the bead itself: no bulge under the root, over the plates or past the ends
         let mut bodies = Vec::new();
         for pass in weld_passes(&g.body, &g.frame, &touching, layout)? {
+            let _span = solidcraft_profile::span("weld", "passes_keep");
             if let Some(kept) = solidcraft_kernel::boolean(&pass.body, &g.body, BoolOp::Intersect)? {
                 bodies.push(kept);
             }

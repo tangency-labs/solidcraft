@@ -583,6 +583,10 @@ fn weld_interactions_timing() {
         }
         let cold_spans = spans();
         let cold_stages = stage_spans();
+        // the panel's stand-in, shown while a slow build runs
+        let start = Instant::now();
+        let quick = solidcraft_engine::weld_beads::weld_stand_in(&steps[0], world);
+        println!("WI   stand-in {:.0} ms, {} beads", ms(start), quick.map_or(0, |q| q.len()));
         if steps.len() == 1 {
             let (warm, _) = preview(&steps[0], world);
             println!("WI | {name} | cold {} | warm {} | {outcome} |", stages(cold), stages(warm));

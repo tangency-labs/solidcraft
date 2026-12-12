@@ -480,6 +480,20 @@ fn a_groove_s_passes_build_from_its_record() {
     };
     let here = build(false);
     assert_eq!(here.len(), 3, "a root pass and two over it");
+    // the panel's stand-in while the passes build: the weld as one bead
+    {
+        let (left, right) = vee_plates(false);
+        let lf = left.face_hits_by_ray([0.0, -4.0, 60.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let rf = right.face_hits_by_ray([0.0, -4.0, 60.0], [1.0, 0.0, 0.0]).unwrap()[0];
+        let (lo, ro) = ([-30.0, 0.0, 60.0], [30.0, 0.0, 60.0]);
+        let groove = vec![face("left", lf.face, lf.point), face("right", rf.face, rf.point)];
+        let area = vec![face("left", face_at(&left, [0.0, 1.0, 0.0], lo), lo), face("right", face_at(&right, [0.0, 1.0, 0.0], ro), ro)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", groove), ("area", area)], |s| {
+            (s.face, s.passes_shown, s.passes) = ("flat".into(), true, vec![1, 2]);
+        });
+        let quick = super::stand_in(&s, &[("left", &left), ("right", &right)]).expect("a stand-in for passes");
+        assert_eq!(quick.len(), 1, "the weld as one bead");
+    }
     same_moved(&here, &build(true), "passes");
 }
 
@@ -1051,6 +1065,15 @@ fn a_fillet_all_around_a_web_shorter_than_its_base_runs_round_its_ends() {
         // foot's 56 mm outline (a bead inside the tube would add another 40 mm of it)
         let v = bodies[0].volume_at(1e-9).unwrap();
         assert!((8.0 * 56.0 * 0.99..8.0 * 56.0 + 8.0 * 30.0).contains(&v), "{what}: {v}");
+        // the panel's stand-in while it builds: a straight bead on each of the four sides, within
+        // the bead's reach
+        let quick = super::stand_in(&s, &parts).unwrap_or_else(|| panic!("{what}: no stand-in"));
+        assert_eq!(quick.len(), 4, "{what}: one straight bead a side");
+        for q in &quick {
+            let qb = q.exact_bounds().unwrap();
+            let inside = qb.min.x >= bb.min.x - 1e-6 && qb.max.x <= bb.max.x + 1e-6 && qb.min.y >= bb.min.y - 1e-6 && qb.max.y <= bb.max.y + 1e-6;
+            assert!(inside && qb.min.z >= 8.0 - 1e-6 && qb.max.z <= 12.0 + 1e-6, "{what}: stand-in {qb:?} outside {bb:?}");
+        }
     }
 }
 
