@@ -12255,7 +12255,7 @@ fn cosmetic_threads_follow_body_patterns_and_mirrors() {
             assert!((t.axis_point.x - x).abs() < 1e-8);
             assert!((t.axis_point.y - seed.axis_point.y).abs() < 1e-8);
             assert!((t.axis_point.z - seed.axis_point.z).abs() < 1e-8);
-            assert_eq!(t.hand, seed.hand);
+            assert_eq!(t.hand, if mirror && k > 0 { crate::thread_forms::ThreadHand::Left } else { seed.hand });
             if join && !mirror && spacing == 30 {
                 assert_eq!(t.body, "Plate");
             } else if k > 0 {

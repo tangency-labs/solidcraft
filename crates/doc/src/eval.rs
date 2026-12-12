@@ -22428,9 +22428,7 @@ fn prepare_pattern_body(
 }
 
 /// Cosmetic records are outputs of the copying feature, just like its new bodies.
-/// Mirroring a body keeps each cosmetic thread's handedness (matching feature mirrors and
-/// standard mechanical CAD practice where mirrored parts and fasteners retain right-hand threads).
-fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &Mat) -> Result<Vec<ThreadInfo>> {
+fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &Mat, mirror: bool) -> Result<Vec<ThreadInfo>> {
     st.threads
         .iter()
         .filter(|t| t.body == source)
@@ -22438,6 +22436,14 @@ fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &M
             let mut copy = t.moved(m).ok_or_else(|| DocError::Invalid("a copied thread's axis cannot be placed".into()))?;
             copy.body = name.to_string();
             copy.feature = feature;
+            if mirror {
+                use crate::thread_forms::ThreadHand;
+                copy.hand = match copy.hand {
+                    ThreadHand::Right => ThreadHand::Left,
+                    ThreadHand::Left => ThreadHand::Right,
+                    ThreadHand::Both => ThreadHand::Both,
+                };
+            }
             Ok(copy)
         })
         .collect()
@@ -22642,7 +22648,7 @@ fn pattern_bodies(
             };
             let Some((_, body, local)) = copies.next_if(|(index, _, _)| *index == k) else { continue };
             let copy = moved_copy(&p.mb, body, k + 1);
-            let threads = copied_threads(st, &p.mb.name, &name, f.id, &local)?;
+            let threads = copied_threads(st, &p.mb.name, &name, f.id, &local, false)?;
             st.threads.extend(threads);
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
@@ -30892,7 +30898,7 @@ fn eval_feature_kind(
                 for (p, res) in prepped.into_iter().zip(results) {
                     match res? {
                         MirrorOut::Combined(parts) => {
-                            let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own)?;
+                            let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             st.threads.extend(threads);
                             let mut outputs = vec![p.mb.name.clone()];
                             for (k, (piece, lineage)) in parts.into_iter().enumerate() {
@@ -30911,7 +30917,7 @@ fn eval_feature_kind(
                         }
                         MirrorOut::Copy(mirrored) => {
                             let name = copy_body_name(st, f, output, &p.mb.name);
-                            let threads = copied_threads(st, &p.mb.name, &name, f.id, &p.copy)?;
+                            let threads = copied_threads(st, &p.mb.name, &name, f.id, &p.copy, true)?;
                             st.threads.extend(threads);
                             copy_sheet(st, &p.mb.name, &name, &p.copy);
                             let mut body = ModelBody::traced_new(name, *mirrored, f.id);
@@ -30939,7 +30945,7 @@ fn eval_feature_kind(
                     let joined = Traced::step(joined, &[&mb.traced(), &mirrored]);
                     let pieces = joined.body.lumps()?;
                     let lineages = crate::lineage::Lineage::lumps(&joined.body, joined.lineage.as_ref(), &pieces);
-                    let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own)?;
+                    let threads = copied_threads(st, &mb.name, &mb.name, f.id, &p.own, true)?;
                     st.threads.extend(threads);
                     let mut outputs = vec![mb.name.clone()];
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {

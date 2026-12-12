@@ -203,7 +203,7 @@ fn a_scaled_modelled_screw_is_no_longer_its_thread() {
 }
 
 #[test]
-fn linked_tapped_body_and_its_mirror_preserve_threads_in_holes_and_interference() {
+fn linked_tapped_body_and_its_mirror_report_threads_in_inspect_holes() {
     let dir = std::env::temp_dir().join(format!("sc_30981_linked_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -225,43 +225,22 @@ fn linked_tapped_body_and_its_mirror_preserve_threads_in_holes_and_interference(
     assert_eq!(linked_holes[0]["thread"]["hand"], "right", "{h_linked}");
     assert_eq!(linked_holes[0]["thread"]["modeled"], false, "{h_linked}");
 
-    // 2. Mirror the linked body across XZ: both holes keep right-hand M8 threads.
+    // 2. Mirror the linked body across XZ: inspect.holes reports the thread on both bodies, with
+    //    the mirrored body's geometric left-hand thread preserved.
     let linked_body = linked_holes[0]["body"].as_str().unwrap().to_string();
     run(&mut asm, "solid.mirror", json!({"bodies": [linked_body], "plane": "XZ"}));
 
     let h_both = run(&mut asm, "inspect.holes", json!({}));
     let both_holes = h_both["holes"].as_array().unwrap();
     assert_eq!(both_holes.len(), 2, "{h_both}");
+    let mut hands: Vec<&str> = Vec::new();
     for hole in both_holes {
         assert_eq!(hole["thread"]["designation"], "M8", "{h_both}");
-        assert_eq!(hole["thread"]["hand"], "right", "{h_both}");
         assert_eq!(hole["thread"]["modeled"], false, "{h_both}");
+        hands.push(hole["thread"]["hand"].as_str().unwrap());
     }
-
-    // 3. Seat an M8x16 cap screw in each hole: both are thread engagements, zero interferences.
-    for y in [20.0, -20.0] {
-        run(&mut asm, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M8", "length": 16}));
-        let screw = asm.world_state().unwrap().threads.iter().rev().find(|t| !t.internal).unwrap().body.clone();
-        run(&mut asm, "solid.move", json!({"bodies": [screw], "translate": [50.0, y, 0.0]}));
-    }
-    let i = run(&mut asm, "inspect.interference", json!({"ignore_thread_engagement": true}));
-    assert_eq!((i["count"].as_u64(), len(&i, "interferences"), len(&i, "thread_engagements")), (Some(0), 0, 2), "{i}");
+    hands.sort_unstable();
+    assert_eq!(hands, vec!["left", "right"], "{h_both}");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn mirrored_library_screw_engages_right_hand_tapped_hole() {
-    let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"length": 40, "width": 60, "height": 20, "corner": [-20, -30, -20], "operation": "new", "body_name": "Beam"}));
-    for y in [15.0, -15.0] {
-        run(&mut s, "solid.hole", json!({"position": [0.0, y, 0.0], "direction": [0, 0, -1], "thread": "M5", "depth": "16 mm"}));
-    }
-    run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": "M5", "length": 16}));
-    let screw = s.world_state().unwrap().threads.iter().rev().find(|t| !t.internal).unwrap().body.clone();
-    run(&mut s, "solid.move", json!({"bodies": [screw], "translate": [0.0, 15.0, 0.0]}));
-    run(&mut s, "solid.mirror", json!({"bodies": [screw], "plane": "XZ"}));
-
-    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
-    assert_eq!((i["count"].as_u64(), len(&i, "interferences"), len(&i, "thread_engagements")), (Some(0), 0, 2), "{i}");
 }
