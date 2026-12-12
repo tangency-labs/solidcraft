@@ -1487,7 +1487,15 @@ pub fn local_operation(
                 "unturned local_operation_on returned None without cone-seam clearing",
             ));
         }
-        Ok(Err(e)) if e.is_unported_or_cancelled() => {
+        // (not upstream) a face whose trims the build could not compute is this attempt's
+        // failure, not an unported dependency or a stop: a seam kept within the lift's
+        // rounding (`uv_rounding`) can leave a trim query without trims, and the
+        // seam-clearing retry below builds what it tripped over. So it is retried as any
+        // other refusal; a cancelled or unported first attempt still answers as it came.
+        Ok(Err(e))
+            if e.is_unported_or_cancelled()
+                && !matches!(e, SolidError::FaceTrimsUnavailable { .. }) =>
+        {
             *notifications.records = records;
             *notifications.attributes = attributes;
             return Err(e);
