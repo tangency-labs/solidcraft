@@ -226,15 +226,17 @@ pub(crate) fn hermite_knots_held(s: &[f64], double: &[bool]) -> (Vec<f64>, Vec<u
 /// marks: the control points of the same curves on [`hermite_knots_held`].
 #[must_use]
 pub(crate) fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) -> Vec<T> {
-    // (the last station's row is the last row)
-    let last = (cps.len() / width.max(1)).saturating_sub(1) / 3;
-    cps.chunks(width.max(1))
+    // (the last station's row is the last row; a row of no width holds no point)
+    let row_of = |k: usize| k.checked_div(width).unwrap_or(0);
+    let last = row_of(cps.len()).saturating_sub(1) / 3;
+    cps.iter()
         .enumerate()
-        .filter(|&(i, _)| {
+        .filter(|&(k, _)| {
+            let i = row_of(k);
             let j = i / 3;
             i % 3 != 0 || j == 0 || j >= last || !double.get(j).copied().unwrap_or(false)
         })
-        .flat_map(|(_, row)| row.iter().copied())
+        .map(|(_, &p)| p)
         .collect()
 }
 

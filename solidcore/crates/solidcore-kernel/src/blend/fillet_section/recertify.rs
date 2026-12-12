@@ -483,7 +483,7 @@ pub(crate) fn stored_net_distance(
         })
     };
     // the rows three to a span, each held station's put back
-    let mut rows: Vec<Vec<Hpt>> = Vec::with_capacity(3 * last + 1);
+    let mut rows: Vec<Vec<Hpt>> = Vec::new();
     let mut r = 0;
     for i in 0..=3 * last {
         let j = i / 3;
