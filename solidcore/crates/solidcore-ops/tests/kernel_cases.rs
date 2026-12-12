@@ -4706,6 +4706,48 @@ fn replay_entry(entry: &Path, e: &Value) -> Value {
     })
 }
 
+/// Moving the cap and flanks also keeps the exact circular transition when
+/// the result is written as a B-rep and read by a fresh kernel.
+#[test]
+fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
+    use solidcore_ops::datum::{face_analytic, Analytic};
+    use solidcore_ops::CheckLevel;
+    use solidcore_record::brep::blend::{BlendDefinition, ExactClassRecord};
+    use solidcore_record::brep::Surface;
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("shell/31237-offset-tilted-rounded-thread-moved-cap.json");
+    let case: Value = serde_json::from_slice(&std::fs::read(&entry).unwrap()).unwrap();
+    let source = records(&entry, &case);
+    let source = serde_json::from_value(source["b1"].clone()).unwrap();
+    let (body, order) = Body::from_record(&source, true).unwrap();
+    let input = Slot {
+        body: Arc::new(body),
+        order: Some(order),
+    };
+    let result = call(&case["calls"][0], &mut [input]).unwrap().unwrap();
+    let (record, _) = result.body.to_record().unwrap();
+    let (reopened, _) = Body::from_record(&record, true).unwrap();
+    assert_eq!(reopened.check(CheckLevel::All).unwrap().failures, 0);
+    let (reopened, _) = reopened.to_record().unwrap();
+    assert!(
+        reopened.faces.iter().enumerate().any(|(index, face)| {
+            matches!(
+                &face.surface,
+                Surface::Blend { definition }
+                    if matches!(definition.as_ref(), BlendDefinition::ExactRound(round)
+                        if round.class == ExactClassRecord::Circle)
+            ) && matches!(
+                face_analytic(&reopened, index),
+                Ok(Analytic::Torus { centre, major, minor, .. })
+                    if (centre[2] - 168.0).abs() < 1e-5
+                    && (major - 8.0).abs() < 1e-5 && (minor - 1.8).abs() < 1e-5
+            )
+        }),
+        "the exact round at the moved cap did not survive reimport"
+    );
+}
+
 /// Two bands on one torus can have different trims and identical surface charts. A rim's
 /// new chart must stay distinct from the other band's so the shell can restore each seam.
 #[test]
