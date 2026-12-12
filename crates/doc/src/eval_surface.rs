@@ -385,6 +385,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => 0.0,
             };
             let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
+            // A body or face to stop at is used where it is shown, as Trim's cutting body is: the
+            // model as seen from this feature's component (a body is kept in its own frame).
+            let tst = if matches!(up_to, Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_))) {
+                crate::eval::state_in_frame(doc, st, f.component)?
+            } else {
+                std::borrow::Cow::Borrowed(&*st)
+            };
             let out = match up_to {
                 None => {
                     kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?
@@ -398,11 +405,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     if target == body {
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
-                    let tb = st.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                    let tb = tst.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
                     kernel::extend_surface(&mb.body, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
                 }
                 Some(crate::ExtendTo::Face(t)) => {
-                    let tb = st.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
+                    let tb = tst.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
                     let face = crate::appearance::face_index_at(tb, t.point.0)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the target point", t.body)))?;
                     let tool = kernel::SplitTool::Face { body: &tb.body, face };
