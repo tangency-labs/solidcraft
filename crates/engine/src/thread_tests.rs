@@ -3038,15 +3038,13 @@ fn a_runout_fades_the_groove_out_before_the_shoulder() {
 #[test]
 fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
     // Captured from the segmented build before continuous_flanks existed, including the old
-    // groove-before-chamfer construction. Picks near both chamfered ends exercise its order. The
-    // exact circle where the coaxal tip cone meets the stock split the groove root from the flank,
-    // so the bottom flank pick is face 50 now (the root cylinder took 41); its point is unchanged.
+    // groove-before-chamfer construction. Picks near both chamfered ends exercise its order.
     let cases = [
         ("none", vec![("F2:face:12", Vec3::new(4.7828951862188696, -0.0057530612776590315, 1.6606274291037717))]),
         (
             "both",
             vec![
-                ("F2:face:50", Vec3::new(0.09242260275006192, 4.273234209721337, 0.23586874398281996)),
+                ("F2:face:41", Vec3::new(0.09242260275006192, 4.273234209721337, 0.23586874398281996)),
                 ("F2:face:7", Vec3::new(0.9625365002593353, -4.6849682261915895, 6.262443362555148)),
                 ("F2:face:51", Vec3::new(-0.0924226027501412, 4.273234209721336, 11.764131256017183)),
             ],

@@ -1861,6 +1861,28 @@ fn recover_numbered_sphere_face<'a>(bodies: impl Iterator<Item = (usize, &'a Mod
     found.ok_or(Miss::Gone)
 }
 
+/// The one face of feature `stem` (`F2`) that a saved pick lies on, when a face named only by
+/// its place among that feature's faces (`F2:face:41`) no longer is the face it was: a rebuild
+/// renumbered the feature's faces, and the pick is all the old name still says. `None` when no
+/// face of the feature lies under the pick, or several do (the numbered name then stands).
+fn numbered_face_at<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)>, stem: &str, pick: Vec3) -> Option<FaceHit> {
+    let mut found: Option<FaceHit> = None;
+    for (body, b) in bodies.filter(|(_, b)| !b.body.is_mesh() && b.body.face_count() <= MAX_PROJECTION_RECOVERY_FACES) {
+        let names = naming::names(b);
+        for (face, own) in names.faces.iter().enumerate() {
+            if !own.split_once(':').is_some_and(|(s, _)| s == stem) {
+                continue;
+            }
+            let Some((_, point)) = on_face(b, face, pick) else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(FaceHit { body, face, point, verified: names.verified(face), on_point: true });
+        }
+    }
+    found
+}
+
 /// An edge touching a sphere face saved by its old boolean result index. If the name has such
 /// a side, both sides and the saved point must match; a different edge of the other face is unsafe.
 fn recover_numbered_sphere_edge(b: &ModelBody, names: &Names, wanted: &str, near: Vec3) -> Option<Result<EdgeHit, String>> {
@@ -2576,7 +2598,19 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         return resuffixed_face(&stem, name, pick, found).map_or_else(|| recover_numbered_sphere_face(bodies, name, pick), Ok);
     };
     if let [one] = faces.as_slice() {
-        return found(*one).ok_or(Miss::Gone);
+        let hit = found(*one).ok_or(Miss::Gone)?;
+        // A face named only by its place among feature `F2`'s faces (`F2:face:41`) says
+        // nothing more than that place. A rebuild may renumber the feature's faces (an exact
+        // circle can split one face in two), and the saved pick is then the only thing left
+        // that says which face the design meant.
+        if !hit.on_point
+            && let Some(stem) = numbered_face_name(name)
+            && let Some(p) = pick.filter(|p| p.is_finite())
+            && let Some(hit) = numbered_face_at(bodies.clone(), stem, p)
+        {
+            return Ok(hit);
+        }
+        return Ok(hit);
     }
     // The very face on several bodies (a body and its copies, whose faces keep their names): the
     // one the reference's point lies on. Pieces of one face on one body are never told apart by
@@ -3383,6 +3417,45 @@ mod tests {
             let name = format!("F3:side:l4#[{bound},F3:start]#1");
             assert!(locate(name.as_str(), Some(Vec3::new(10., 3., 2.))).is_none(), "a bound the piece never had: {bound}");
         }
+    }
+
+    #[test]
+    fn a_face_numbered_by_its_place_is_found_where_its_saved_pick_lies() {
+        use crate::history_names::FaceInfo;
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let names_of_faces = Arc::make_mut(&mut names.faces);
+        names_of_faces.resize(faces.len(), String::new());
+        let at = |want: Vec3| faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dot(want) > 0.9)).unwrap().index;
+        let (minus_x, plus_x, plus_y) = (at(-Vec3::X), at(Vec3::X), at(Vec3::Y));
+        names_of_faces[minus_x] = "F2:face:41".into();
+        names_of_faces[plus_x] = "F2:face:50".into();
+        names_of_faces[plus_y] = "F2:face:51".into();
+        body.names = NameCell::saved(Arc::new(names), None);
+        let locate = |name: &str, p: Vec3| locate_in(std::iter::once((0, &body)), name, Some(p)).ok();
+        // The number names -x, but the saved pick lies on +x: the pick says which face it was.
+        let hit = locate("F2:face:41", Vec3::new(10., 3., 2.)).expect("the face under the saved pick");
+        assert_eq!(hit.face, plus_x);
+        assert!(hit.on_point && !hit.verified);
+        // A pick still on the numbered face keeps that face.
+        assert_eq!(locate("F2:face:41", Vec3::new(0., 3., 2.)).unwrap().face, minus_x);
+        // The pick on the shared edge of two faces of the feature is ambiguous: the number stands.
+        assert_eq!(locate("F2:face:41", Vec3::new(10., 6., 2.)).unwrap().face, minus_x);
+        // A pick on no face of the feature leaves the numbered face as it was.
+        let hit = locate("F2:face:41", Vec3::new(10., 30., 2.)).unwrap();
+        assert_eq!(hit.face, minus_x);
+        assert!(!hit.on_point);
+        // A face of another feature under the pick is not the numbered feature's face.
+        let saved = naming::names(&body);
+        let mut other_names = Names { faces: saved.faces.clone(), info: saved.info.clone() };
+        Arc::make_mut(&mut other_names.faces)[plus_x] = "F3:face:50".into();
+        let mut other = body.clone();
+        other.names = NameCell::saved(Arc::new(other_names), None);
+        let hit = locate_in(std::iter::once((0, &other)), "F2:face:41", Some(Vec3::new(10., 3., 2.))).unwrap();
+        assert_eq!(hit.face, minus_x);
     }
 
     #[test]
