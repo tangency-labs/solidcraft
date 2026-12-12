@@ -62,6 +62,14 @@ The guest compute deadline defaults to 5000 ms and excludes native host work. Ra
 request needs the user's `max_host_calls` or `max_deadline_ms` ceiling raised in Preferences
 or the `--plugin-limits` file. Changing a request changes the content hash: inspect again
 and obtain approval. Never treat an inspected hash as consent or retry automatically.
+For bounded searches, regenerate bindings from the current WIT and call
+`control.usage()` between candidates. It returns `fuel-used`, `fuel-limit`,
+`host-calls-used`, `host-calls-limit`, `elapsed-ms` and `deadline-ms`; these are
+live counters and effective limits, shared with the final run report. Elapsed
+time excludes host work. The query spends no host call (like `cancelled`), but
+guest instructions still cost fuel. Leave enough fuel to return the best result.
+The additive function keeps `control@0.2.0`; older components still run unchanged.
+
 One successful run is one undo step; any refusal discards the transaction, even if caught.
 
 ## Check, test and package
