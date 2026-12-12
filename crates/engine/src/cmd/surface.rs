@@ -5637,6 +5637,27 @@ mod tests {
         );
     }
 
+    /// `surface.blend` between a box in the root and a box in a part moved 7 mm along x: the
+    /// part's box is modelled at x -7…3 so that it is shown at x 0…10, facing the root's box
+    /// across a 10 mm gap. Its rim is found where it is shown, and the blend is the flat 10 × 10
+    /// sheet between the two top faces at z = 10, as between two boxes of one component.
+    #[test]
+    fn surface_blend_bridges_to_a_box_in_a_placed_component() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+        run(&mut s, "component.create", json!({"name": "FarPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-7, 20, 0], "body_name": "B"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "FarPart:1", "space": "world", "translate": [7, 0, 0]}));
+        let blend = json!({"from": {"body": "A", "edges": [[5, 10, 10]]}, "to": {"body": "B", "edges": [[5, 20, 10]]}, "body_name": "Bridge"});
+        run(&mut s, "surface.blend", blend);
+        assert!((area(&s, "Bridge") - 100.0).abs() < 1e-6, "{}", area(&s, "Bridge"));
+        let bb = bbox(&s, "Bridge");
+        assert!(bb.min.x.abs() < 1e-9 && (bb.max.x - 10.0).abs() < 1e-9 && (bb.min.z - 10.0).abs() < 1e-9, "{bb:?}");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Bridge") - 100.0).abs() < 1e-6, "{}", area(&cold, "Bridge"));
+    }
+
     /// `surface.blend` between two tube rims: each rim runs along both halves of its tube's wall
     /// (two faces), the rims are closed, and the blend is the wall between them, straight up the
     /// axis. Picked `seam` points turn it, are saved with the design, and a closed rim does not
