@@ -378,9 +378,7 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
             "temporary component placements are active (for example an exploded view)" => {
                 tr!(locale, "diagnostic.save_cache_reason.temporary_placements").to_string()
             }
-            "the cache could not fit or be encoded within the design file budget" => {
-                tr!(locale, "diagnostic.save_cache_reason.budget").to_string()
-            }
+            "the cache could not fit or be encoded within the design file budget" => tr!(locale, "diagnostic.save_cache_reason.budget").to_string(),
             _ => english_reason.strip_prefix("feature ").and_then(|name| name.strip_suffix(" has an error")).map_or_else(
                 || english_reason.to_string(),
                 |feature| tr!(locale, "diagnostic.save_cache_reason.feature_error", feature = &locale.given_name(feature)).to_string(),
@@ -400,9 +398,7 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
             && let Some((feature, after)) = rest.split_once(") were left out of the cache; opening this design will re-evaluate only those features.")
             && after.is_empty()
         {
-            return Some(
-                tr!(locale, "diagnostic.save_cache_partial_many", count = count, feature = &locale.given_name(feature)).to_string(),
-            );
+            return Some(tr!(locale, "diagnostic.save_cache_partial_many", count = count, feature = &locale.given_name(feature)).to_string());
         }
     }
     const LIMIT_ON_DISK: &str = " MB, over the ";
@@ -414,11 +410,7 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         && limit.bytes().all(|c| c.is_ascii_digit())
     {
         let guidance = save_limit_guidance(locale, after);
-        return Some(format!(
-            "{}{}",
-            tr!(locale, "diagnostic.save_limit_on_disk", size = size, limit = limit),
-            guidance
-        ));
+        return Some(format!("{}{}", tr!(locale, "diagnostic.save_limit_on_disk", size = size, limit = limit), guidance));
     }
     if let Some(rest) = text.strip_prefix("Design saved. Reopening it requires a higher file-size limit for its unpacked contents.") {
         let guidance = save_limit_guidance(locale, rest);
@@ -1168,7 +1160,8 @@ mod tests {
         let zh = Locale::for_language("zh").diagnostic(messages[0]);
         assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
         // Unknown cache refusals keep their detail verbatim rather than being masked.
-        let other = "Model cache not saved: a body could not be stored exactly: native body encoding failed; opening this design will rebuild its model.";
+        let other =
+            "Model cache not saved: a body could not be stored exactly: native body encoding failed; opening this design will rebuild its model.";
         let translated = Locale::for_language("zh").diagnostic(other);
         assert!(translated.contains("native body encoding failed"), "{translated}");
         assert!(translated.starts_with("模型缓存未保存："), "{translated}");
