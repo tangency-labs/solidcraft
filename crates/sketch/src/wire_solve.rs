@@ -898,6 +898,11 @@ impl Sketch {
     /// ([`Sketch::wire_point`]), the start or end of a 3D curve included from the model
     /// (`<curve>.start`, `.end`, or an included point's own id), or a 2D point of the sketch.
     pub fn point_operand(&self, r: &str) -> Option<WirePoint> {
+        // A 2D point whose own id has an `@` in it keeps its name: `wire_point` would read the `@`
+        // as a separator (#31004).
+        if r.contains('@') && self.point_index(r).is_some() {
+            return Some(WirePoint { wire: r.to_string(), index: 0 });
+        }
         if let Some(p) = self.wire_point(r) {
             return Some(p);
         }
