@@ -490,54 +490,8 @@ fn cone_bezier_piece_bound(ctx: &ConeCurveCtx, pts: &[[Ivl; 4]]) -> Option<f64> 
     (bound.is_finite() && bound.hi.is_finite()).then_some(bound.hi)
 }
 
-/// Proved upper bound on the distance from every point of the piecewise rational Bézier curve
-/// `cn` over `[lo, hi]` to the cone (or cylinder) `cone` over its STEP domain, in closed form.
-///
-/// With `F = [X Y Z]` the stored frame, `g ≥ ‖FᵀF − I‖` and `d = C − O`, the surface's
-/// exact formula `E(x, v) = O + F (R(v) cos x°, R(v) sin x°, v)`, `R(v) = R0 + t v`, has
-/// `C − E = F (Fᵀd − e) + (I − FFᵀ) d`, `e = (R cos x°, R sin x°, v)` (as in
-/// [`cone_net_residual`]). Taken at the curve point's own height `v = (Fᵀd)_z` and angle `x`
-/// (that of `((Fᵀd)_x, (Fᵀd)_y)`), `|Fᵀd − e| = |ρ − R(v)|`, `ρ` the length of that pair. In
-/// homogeneous form, with `c_i = Fᵀ(P_i − O) w_i` and `W = Σ w_i B_i`,
-///
-/// `|ρ − R(v)| = |N| / (W² (ρ + R(v)))`, `N = c_x² + c_y² − (R0 W + t c_z)²`,
-///
-/// a polynomial of degree `2p` in Bernstein form ([`super::bernstein_product`]; Farouki and
-/// Rajan, "Algorithms for polynomials in Bernstein form", 1988), as `W²` is with positive
-/// coefficients: `M = N / W² = ρ² − R²` lies in the hull of the ratios `N_k / (W²)_k`.
-/// `ρ + R(v) ≥ R_min + √(R_min² + M_lo)` over the heights `v`, with `R_min > 0`.
-///
-/// For a partial-turn cone, each Bézier piece's angular sector (under half a turn) is compared
-/// against `[a0, a1]`. For a whole-turn cone whose NURB covers its polar circle over a full
-/// turn, every angle is reached by the polar converter except the seam-snap window bounded by
-/// [`seam_reach`] (`#31025`), so `Δx` is bounded by `seam_reach + slack`. For a multi-piece
-/// Bézier chain (such as a full circle NURBS), each overlapping segment (clipped to `[lo, hi]`
-/// with [`super::bezier_part`] when partial) is bounded and the largest bound is returned.
-///
-/// `None` (the bisection decides) for a curve that is not a clamped piecewise Bézier chain of
-/// degree at most [`CURVE_MAX_DEGREE`] with positive finite weights, a partial-turn piece
-/// spanning half a turn or more, a whole-turn cone without a proved polar seam reach,
-/// `R_min ≤ 0`, or a non-finite bound.
-pub(super) fn cone_curve_gap_bound(
-    k: &Kernel,
-    cone: &Cone,
-    cn: &NurbsCurve,
-    [lo, hi]: [f64; 2],
-) -> Option<f64> {
-    let p = cn.p;
-    if !(lo.is_finite() && hi.is_finite() && lo < hi) || p == 0 || p > CURVE_MAX_DEGREE {
-        return None;
-    }
-    if cn.pw.len() != 4 * cn.n
-        || !crate::surface::surface::trim_row_gap::bezier_chain(&cn.u, p, cn.n)
-    {
-        return None;
-    }
-    let breaks = super::distinct_knots(&cn.u);
-    let (&d0, &d1) = (breaks.first()?, breaks.last()?);
-    if !(d0 <= lo && hi <= d1) {
-        return None;
-    }
+/// Builds the cone context shared across every Bézier piece of [`cone_curve_gap_bound`].
+fn cone_curve_ctx(k: &Kernel, cone: &Cone) -> Option<ConeCurveCtx> {
     let rev = &cone.rev;
     let position = &rev.position;
     let (o, x, y, z) = (
@@ -632,7 +586,7 @@ pub(super) fn cone_curve_gap_bound(
     } else {
         ConeAngular::Partial { a0, a1 }
     };
-    let ctx = ConeCurveCtx {
+    Some(ConeCurveCtx {
         o,
         axes,
         g,
@@ -643,36 +597,113 @@ pub(super) fn cone_curve_gap_bound(
         h0,
         h1,
         big,
+    })
+}
+
+/// Proved upper bound on the distance from every point of the piecewise rational Bézier curve
+/// `cn` over `[lo, hi]` to the cone (or cylinder) `cone` over its STEP domain, in closed form.
+///
+/// With `F = [X Y Z]` the stored frame, `g ≥ ‖FᵀF − I‖` and `d = C − O`, the surface's
+/// exact formula `E(x, v) = O + F (R(v) cos x°, R(v) sin x°, v)`, `R(v) = R0 + t v`, has
+/// `C − E = F (Fᵀd − e) + (I − FFᵀ) d`, `e = (R cos x°, R sin x°, v)` (as in
+/// [`cone_net_residual`]). Taken at the curve point's own height `v = (Fᵀd)_z` and angle `x`
+/// (that of `((Fᵀd)_x, (Fᵀd)_y)`), `|Fᵀd − e| = |ρ − R(v)|`, `ρ` the length of that pair. In
+/// homogeneous form, with `c_i = Fᵀ(P_i − O) w_i` and `W = Σ w_i B_i`,
+///
+/// `|ρ − R(v)| = |N| / (W² (ρ + R(v)))`, `N = c_x² + c_y² − (R0 W + t c_z)²`,
+///
+/// a polynomial of degree `2p` in Bernstein form ([`super::bernstein_product`]; Farouki and
+/// Rajan, "Algorithms for polynomials in Bernstein form", 1988), as `W²` is with positive
+/// coefficients: `M = N / W² = ρ² − R²` lies in the hull of the ratios `N_k / (W²)_k`.
+/// `ρ + R(v) ≥ R_min + √(R_min² + M_lo)` over the heights `v`, with `R_min > 0`.
+///
+/// For a partial-turn cone, each Bézier piece's angular sector (under half a turn) is compared
+/// against `[a0, a1]`. For a whole-turn cone whose NURB covers its polar circle over a full
+/// turn, every angle is reached by the polar converter except the seam-snap window bounded by
+/// [`seam_reach`] (`#31025`), so `Δx` is bounded by `seam_reach + slack`. For a multi-piece
+/// Bézier chain (such as a full circle NURBS), each overlapping segment (clipped to `[lo, hi]`
+/// with [`super::bezier_part`] when partial) is bounded and the largest bound is returned,
+/// polling cancellation between spans.
+///
+/// Returns `Ok(None)` (the bisection decides) for a curve that is not a clamped piecewise
+/// Bézier chain of degree at most [`CURVE_MAX_DEGREE`] with positive finite weights, a
+/// partial-turn piece spanning half a turn or more, a whole-turn cone without a proved polar
+/// seam reach, `R_min ≤ 0`, or a non-finite bound.
+///
+/// # Errors
+///
+/// [`crate::SolidError::Cancelled`] when the kernel's cancel token fires during a multi-span
+/// Bézier chain traversal.
+pub(super) fn cone_curve_gap_bound(
+    k: &Kernel,
+    cone: &Cone,
+    cn: &NurbsCurve,
+    [lo, hi]: [f64; 2],
+) -> Result<Option<f64>> {
+    let p = cn.p;
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) || p == 0 || p > CURVE_MAX_DEGREE {
+        return Ok(None);
+    }
+    if cn.pw.len() != 4 * cn.n
+        || !crate::surface::surface::trim_row_gap::bezier_chain(&cn.u, p, cn.n)
+    {
+        return Ok(None);
+    }
+    let breaks = super::distinct_knots(&cn.u);
+    let (Some(&d0), Some(&d1)) = (breaks.first(), breaks.last()) else {
+        return Ok(None);
+    };
+    if !(d0 <= lo && hi <= d1) {
+        return Ok(None);
+    }
+    let Some(ctx) = cone_curve_ctx(k, cone) else {
+        return Ok(None);
     };
     let mut worst = 0.0_f64;
     let mut covered = false;
     for (j, span_ends) in breaks.windows(2).enumerate() {
+        if j > 0 {
+            k.check_cancelled(OP)?;
+        }
         let &[t0, t1] = span_ends else {
-            return None;
+            return Ok(None);
         };
         if t1 <= lo || t0 >= hi {
             continue;
         }
         let mut pts = Vec::new();
         for i in 0..=p {
-            let idx = j.checked_mul(p)?.checked_add(i)?;
-            let s = cn.pw.get(4 * idx..4 * idx + 4)?;
-            let (&px, &py, &pz, &wi) = (s.first()?, s.get(1)?, s.get(2)?, s.get(3)?);
+            let Some(idx) = j.checked_mul(p).and_then(|v| v.checked_add(i)) else {
+                return Ok(None);
+            };
+            let Some(s) = cn.pw.get(4 * idx..4 * idx + 4) else {
+                return Ok(None);
+            };
+            let (Some(&px), Some(&py), Some(&pz), Some(&wi)) =
+                (s.first(), s.get(1), s.get(2), s.get(3))
+            else {
+                return Ok(None);
+            };
             if !(wi.is_finite() && wi > 0.0 && px.is_finite() && py.is_finite() && pz.is_finite()) {
-                return None;
+                return Ok(None);
             }
             pts.push([Ivl::from(px), Ivl::from(py), Ivl::from(pz), Ivl::from(wi)]);
         }
         let piece = if lo > t0 || hi < t1 {
-            super::bezier_part(&pts, [t0, t1], [lo.max(t0), hi.min(t1)])?
+            let Some(clipped) = super::bezier_part(&pts, [t0, t1], [lo.max(t0), hi.min(t1)]) else {
+                return Ok(None);
+            };
+            clipped
         } else {
             pts
         };
-        let b = cone_bezier_piece_bound(&ctx, &piece)?;
+        let Some(b) = cone_bezier_piece_bound(&ctx, &piece) else {
+            return Ok(None);
+        };
         worst = worst.max(b);
         covered = true;
     }
-    (covered && worst.is_finite()).then_some(worst)
+    Ok((covered && worst.is_finite()).then_some(worst))
 }
 
 /// The `j`-th basis of the span `k` (degree `p`) as a polynomial about `m`.
@@ -2283,6 +2314,7 @@ mod tests {
                 // Whole-turn cone (#31025): bounded in closed form including the seam-snap tear.
                 let whole = arc(r, h, a0 + 10.0, a0 + 100.0);
                 let on = super::cone_curve_gap_bound(&k, c, &whole, [0.0, 1.0])
+                    .unwrap()
                     .unwrap_or_else(|| panic!("{name}: no bound on whole-turn cone"));
                 assert!(on <= 2e-6 * (1.0 + r / r0.max(1e-3)), "{name}: {on:e}");
                 for d in [1e-6, 1e-3, 0.1] {
@@ -2292,6 +2324,7 @@ mod tests {
                         &arc(r + d, h, a0 + 10.0, a0 + 100.0),
                         [0.0, 1.0],
                     )
+                    .unwrap()
                     .unwrap_or_else(|| panic!("{name}: no bound {d:e} off whole-turn cone"));
                     assert!(
                         off >= d * cos_alpha * (1.0 - 1e-9),
@@ -2323,10 +2356,36 @@ mod tests {
                 let ivl = full_circle.natural_interval();
                 let full_bound =
                     super::cone_curve_gap_bound(&k, c, &full_cn, [ivl.min(), ivl.max()])
+                        .unwrap()
                         .unwrap_or_else(|| panic!("{name}: no bound on full circle"));
                 assert!(
                     full_bound <= 2e-6 * (1.0 + r / r0.max(1e-3)),
                     "{name}: full circle bound {full_bound:e}"
+                );
+                // Cancellation fires mid-traversal on a multi-span Bézier chain.
+                let mut kc = Kernel::default();
+                kc.set_cancel_token(crate::kernel::CancelToken::after_polls(1));
+                let stopped = super::cone_curve_gap_bound(&kc, c, &full_cn, [ivl.min(), ivl.max()]);
+                assert!(
+                    matches!(&stopped, Err(e) if e.is_cancelled()),
+                    "{name}: expected Cancelled mid-chain, got {stopped:?}"
+                );
+                let mut kc2 = Kernel::default();
+                kc2.set_cancel_token(crate::kernel::CancelToken::after_polls(2));
+                let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+                let stopped_pub = super::super::curve_surface_gap_bound_within(
+                    &kc2,
+                    &s,
+                    &dom,
+                    &full_circle,
+                    [ivl.min(), ivl.max()],
+                    1e-8,
+                    [1e-5, f64::INFINITY],
+                    false,
+                );
+                assert!(
+                    matches!(&stopped_pub, Err(e) if e.is_cancelled()),
+                    "{name}: expected Cancelled through public query, got {stopped_pub:?}"
                 );
                 continue;
             }
@@ -2337,10 +2396,12 @@ mod tests {
                 (a0 + 5.0, a0 + 150.0)
             };
             let on = super::cone_curve_gap_bound(&k, c, &arc(r, h, b0, b1), [0.0, 1.0])
+                .unwrap()
                 .unwrap_or_else(|| panic!("{name}: no bound on the cone"));
             assert!(on <= 1e-12 * (1.0 + r), "{name}: {on:e}");
             for d in [1e-9, 1e-6, 1e-3, 0.1] {
                 let off = super::cone_curve_gap_bound(&k, c, &arc(r + d, h, b0, b1), [0.0, 1.0])
+                    .unwrap()
                     .unwrap_or_else(|| panic!("{name}: no bound {d:e} off"));
                 assert!(
                     off >= d * cos_alpha * (1.0 - 1e-9),
@@ -2358,13 +2419,14 @@ mod tests {
                 Point3::new(rv * det::cos(m), rv * det::sin(m), v)
             };
             let ruling = super::cone_curve_gap_bound(&k, c, &segment(at(0.0), at(3.0)), [0.0, 1.0])
+                .unwrap()
                 .unwrap_or_else(|| panic!("{name}: no bound on the ruling"));
             assert!(ruling <= 1e-12 * (1.0 + r), "{name}: ruling {ruling:e}");
             // half a turn or more spans no sector
             if a1 - a0 > 200.0 {
                 let wide = arc(r, h, a0 + 1.0, a0 + 181.0);
                 assert_eq!(
-                    super::cone_curve_gap_bound(&k, c, &wide, [0.0, 1.0]),
+                    super::cone_curve_gap_bound(&k, c, &wide, [0.0, 1.0]).unwrap(),
                     None,
                     "{name}"
                 );
@@ -2394,13 +2456,15 @@ mod tests {
         let r = c.base_radius + c.tan_semi_angle() * 1.5;
         let clamped = arc(r, 1.5, a0 + 5.0, a0 + 60.0);
         assert!(
-            super::cone_curve_gap_bound(&k, c, &clamped, [0.0, 1.0]).is_some(),
+            super::cone_curve_gap_bound(&k, c, &clamped, [0.0, 1.0])
+                .unwrap()
+                .is_some(),
             "{name}"
         );
         let mut open = clamped.clone();
         open.u = vec![0.0, 0.1, 0.2, 0.8, 0.9, 1.0];
         assert_eq!(
-            super::cone_curve_gap_bound(&k, c, &open, [0.2, 0.8]),
+            super::cone_curve_gap_bound(&k, c, &open, [0.2, 0.8]).unwrap(),
             None,
             "{name}"
         );
