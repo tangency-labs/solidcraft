@@ -48,6 +48,7 @@ pub mod topology;
 mod beside;
 pub mod blend;
 pub mod boolean;
+pub mod cone_plug;
 pub mod curve;
 pub mod eval;
 pub mod faceted_exchange;
