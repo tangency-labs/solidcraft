@@ -383,8 +383,16 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
     Ok(sides)
 }
 
-/// For each point, the face of `body` nearest it (over one tessellation).
+/// For each point, the face of `body` nearest it: by the exact distance to each trimmed face
+/// ([`Body::nearest_face`]), else (a body without solidcore form) over one tessellation, by the
+/// triangles' corners and middles. A display triangle's corners are no measure of how near its
+/// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
+/// the short piece can lie as near the long one's corners.
 fn nearest_faces(body: &Body, at: &[Vec3]) -> Result<Vec<usize>> {
+    let exact: Option<Vec<usize>> = at.iter().map(|p| body.nearest_face(*p).map(|(_, f)| f)).collect();
+    if let Some(faces) = exact {
+        return Ok(faces);
+    }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
     at.iter()
         .map(|p| {

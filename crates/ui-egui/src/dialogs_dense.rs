@@ -2296,7 +2296,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick; the null clears it from the feature.
             if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, .. })
-                && d.extra.get("up_to").is_some_and(|v| !v.is_null() && v != "bounds")
+                && d.extra.get("up_to").is_some_and(crate::dialogs_surface::extend_kept_target)
             {
                 d.extra.insert("up_to".into(), Value::Null);
             }

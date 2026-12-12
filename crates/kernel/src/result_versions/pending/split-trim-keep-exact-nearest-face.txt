@@ -1,0 +1,1 @@
+split: a trim keeping the piece a point picks finds the face the point lies on by its exact distance, not by the corners of the nearest display triangles (#31078)

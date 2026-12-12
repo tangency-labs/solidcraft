@@ -453,6 +453,13 @@ const UNTRIM_HOLES: [&str; 3] = ["All", "Picked", "None"];
 /// How far Extend goes: a distance, or up to a picked plane, face or body.
 const EXTENTS: [&str; 2] = ["Distance", "To Object"];
 
+/// Whether Extend's kept `up_to` (in the window's `extra`) is a plane, face or body the window
+/// couldn't pick, which To Object keeps and Distance drops: not a null (one already dropped), nor
+/// `bounds` or `each_other`, which go with Distance as stored.
+pub(crate) fn extend_kept_target(v: &Value) -> bool {
+    !v.is_null() && v != "bounds" && v != "each_other"
+}
+
 /// Extend's `mode` words by the dialog's index: natural, then tangent (G1) and curvature (G2), the
 /// Continuity row's levels, then law, which the Type row's Law chooses.
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
@@ -1427,8 +1434,8 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let mut p = json!({"body": body, "edges": edges});
             let picked = inputs.iter().find(|i| i.label == EXTEND_TO).and_then(|i| i.items.first());
             // A plane or face kept from the feature (one the dialog can't pick); a stored "bounds"
-            // goes with Distance, and a null is one Distance dropped.
-            let kept = extra.get("up_to").is_some_and(|v| !v.is_null() && v != "bounds");
+            // or "each_other" goes with Distance, and a null is one Distance dropped.
+            let kept = extra.get("up_to").is_some_and(extend_kept_target);
             match (*to_object, picked) {
                 (true, Some(Sel::Plane { name, feature })) => p["up_to"] = json!(Sel::pick_key(name, *feature)),
                 (true, Some(Sel::Face { body, point, .. })) => p["up_to"] = json!({"body": body, "point": pt(*point)}),

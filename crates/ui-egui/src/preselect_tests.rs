@@ -3978,6 +3978,50 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(crate::timeline::icon_of(&h.app.session.doc.features.last().unwrap().kind), "surface_extend");
 }
 
+/// Two faces extended at each other (#31078) keep that limit through their Extend window: the
+/// window has no input for it, so it shows Distance and sends `up_to: "each_other"` as stored,
+/// and OK on the unchanged window rebuilds the same feature (before, Distance's drop of a kept
+/// target sent `up_to: null` and asked for an extension by the stored distance). The issue's
+/// sheet: the 20 × 20 square with strips off x = 20 (30°, 5 long) and y = 20 (15°, 8 long),
+/// 660, each strip grown to meet the other: 660 + 25 sin 30° / (2 tan 15°) + 64 sin 15° /
+/// (2 tan 30°).
+#[test]
+fn extend_dialog_keeps_two_faces_at_each_other() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let (a, b) = (30f64.to_radians(), 15f64.to_radians());
+    let first = [20.0 + 2.5 * a.det_cos(), 20.0, 2.5 * a.det_sin()];
+    let second = [20.0, 20.0 + 4.0 * b.det_cos(), 4.0 * b.det_sin()];
+    for (command, params) in [
+        ("sketch.create", json!({"plane":"XY","name":"F"})),
+        ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,20]})),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch":"F","body_name":"Sheet"})),
+        ("surface.extend", json!({"body":"Sheet","edges":[[20,10,0]],"distance":5,"mode":"law","angle":"30 deg"})),
+        ("surface.extend", json!({"body":"Sheet","edges":[[10,20,0]],"distance":8,"mode":"law","angle":"15 deg"})),
+        ("surface.extend", json!({"body":"Sheet","edges":[first, second],"up_to":"each_other"})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(4);
+    let want = 660.0 + 25.0 * a.det_sin() / (2.0 * b.det_tan()) + 64.0 * b.det_sin() / (2.0 * a.det_tan());
+    assert!((sheet_measure(&h).area - want).abs() < 1e-9, "{} vs {want}", sheet_measure(&h).area);
+    let saved = last_extend(&h);
+    assert_eq!(saved["up_to"], "each_other", "{saved}");
+
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
+    h.frames(4);
+    assert!(!extend_values(&h).1, "each other shows as Distance");
+    // An edit sends the feature's new params.
+    let (_, sent) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(sent["params"]["up_to"], "each_other", "{sent}");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert_eq!(last_extend(&h)["up_to"], "each_other");
+    assert!((sheet_measure(&h).area - want).abs() < 1e-9, "{} vs {want}", sheet_measure(&h).area);
+}
+
 /// Law up to an object (#22415): To Object with a box's bottom face at z = 2 (its plane extended)
 /// at 30° stops the strip where it reaches z = 2, 4 long: 100 + 10 × 4 = 140 mm²; editing it shows
 /// Law, 30° and To Object with the face.

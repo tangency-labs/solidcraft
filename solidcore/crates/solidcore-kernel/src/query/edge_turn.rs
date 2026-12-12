@@ -294,12 +294,19 @@ pub fn past_corner(
     if !(straight > 0.0 && straight < std::f64::consts::FRAC_PI_2) {
         return Err(invalid("a straight angle not in (0, pi / 2)"));
     }
-    if end_at(b, side, v)?.is_none() {
-        return Ok(PastCorner::Along);
-    }
     if !edge::faces(b, side, None)?.contains(&face) {
         return Err(invalid("an edge that does not bound the face"));
     }
+    // A closed side (its one vertex at both ends) has no corner to run past: checked to be that
+    // vertex first, as an open side's ends are.
+    let start = edge::start_vertex(b, side)?;
+    if start == edge::end_vertex(b, side)? {
+        if start != Some(v) {
+            return Err(invalid("a vertex that is not an end of the edge"));
+        }
+        return Ok(PastCorner::Along);
+    }
+    end_at(b, side, v)?;
     let Some(back) = leaving(k, b, side, v)? else {
         return Ok(PastCorner::Along);
     };
@@ -388,7 +395,7 @@ fn corner_of(k: &Kernel, b: &mut Brep, h: FaceId, v: VertexId) -> Result<Option<
         return Ok(None);
     };
     if into.dot(eval.binormal) < 0.0 {
-        into = into * -1.0;
+        into *= -1.0;
     }
     let mut turn = det::atan2(other.dot(into), other.dot(along));
     if turn < 0.0 {

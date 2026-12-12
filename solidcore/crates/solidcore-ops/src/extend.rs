@@ -941,10 +941,21 @@ mod tests {
         for straight in [0.0, -1.0, std::f64::consts::FRAC_PI_2, f64::NAN] {
             assert!(past_corner_ordered(&body, &order, seam, face, v, straight).is_err());
         }
+        let reason = |r: Result<PastCorner>| match r {
+            Err(Error::Refused { reason, .. }) => reason,
+            other => panic!("refused: {other:?}"),
+        };
+        // The square's edge y = 0 from its corner (0, 0, 0): a side of the square, not of the strip.
         let free = edge_at(&body, &order, [10.0, 0.0, 0.0]);
-        assert!(past_corner_ordered(&body, &order, free, face, v, half).is_err());
-        let far = vertex_at(&record, [0.0, 0.0, 0.0]);
-        assert!(past_corner_ordered(&body, &order, seam, face, far, half).is_err());
+        let origin = vertex_at(&record, [0.0, 0.0, 0.0]);
+        assert_eq!(
+            reason(past_corner_ordered(&body, &order, free, face, origin, half)),
+            "an edge that does not bound the face"
+        );
+        assert_eq!(
+            reason(past_corner_ordered(&body, &order, seam, face, origin, half)),
+            "a vertex that is not an end of the edge"
+        );
         assert_eq!(
             past_corner_ordered(&body, &order, 999, face, v, half).err(),
             Some(Error::Argument)
