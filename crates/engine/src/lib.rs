@@ -600,28 +600,81 @@ impl CopiedModel {
                 }
             }
         }
+        let mut external_feature_bodies: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+        for f in &session.doc.features {
+            if let Some(r) = session.model.result(f.id)
+                && !r.skipped
+                && r.error.is_none()
+            {
+                let before = session.model.state_before(f.id);
+                let mut changed = BTreeSet::new();
+                for selected_i in &selected_sets {
+                    if selected_i.contains(&f.component) {
+                        continue;
+                    }
+                    for b_after in &r.state.bodies {
+                        if !selected_i.contains(&session.doc.model_body_component(b_after)) {
+                            continue;
+                        }
+                        let b_before = before.body(&b_after.name);
+                        if b_before.is_none_or(|prev| {
+                            !prev.body.same(&b_after.body) || session.doc.model_body_component(prev) != session.doc.model_body_component(b_after)
+                        }) {
+                            changed.insert(b_after.name.clone());
+                        }
+                    }
+                    for b_before in &before.bodies {
+                        if selected_i.contains(&session.doc.model_body_component(b_before)) && r.state.body(&b_before.name).is_none() {
+                            changed.insert(b_before.name.clone());
+                        }
+                    }
+                }
+                if !changed.is_empty() {
+                    external_body_names.extend(changed.iter().cloned());
+                    if !owned_all.contains(&f.id) {
+                        external_feature_bodies.insert(f.id, changed);
+                    }
+                }
+            }
+        }
         let mut results: BTreeMap<u64, CopiedFeatureResult> = BTreeMap::new();
         for f in &session.doc.features {
-            if !owned_all.contains(&f.id) {
-                continue;
-            }
             if let Some(r) = session.model.result(f.id) {
-                let created_bodies = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
-                let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
-                let external_after = Self::filter_bodies(&r.state, &external_body_names);
-                let external_before =
-                    if external_body_names.is_empty() { None } else { Self::filter_bodies(&session.model.state_before(f.id), &external_body_names) };
-                results.insert(
-                    f.id,
-                    CopiedFeatureResult {
-                        skipped: r.skipped,
-                        has_error: r.error.is_some(),
-                        created_bodies,
-                        edited_body,
-                        external_after,
-                        external_before,
-                    },
-                );
+                if owned_all.contains(&f.id) {
+                    let created_bodies = r.state.bodies.iter().filter(|b| b.feature == f.id).map(|b| b.name.clone()).collect();
+                    let edited_body = cmd::component_clone::edited_body_live(&session.model, f.id);
+                    let external_after = Self::filter_bodies(&r.state, &external_body_names);
+                    let external_before = if external_body_names.is_empty() {
+                        None
+                    } else {
+                        Self::filter_bodies(&session.model.state_before(f.id), &external_body_names)
+                    };
+                    results.insert(
+                        f.id,
+                        CopiedFeatureResult {
+                            skipped: r.skipped,
+                            has_error: r.error.is_some(),
+                            created_bodies,
+                            edited_body,
+                            external_after,
+                            external_before,
+                        },
+                    );
+                } else if let Some(changed) = external_feature_bodies.get(&f.id) {
+                    let external_after = Self::filter_bodies(&r.state, changed);
+                    let external_before = Self::filter_bodies(&session.model.state_before(f.id), changed);
+                    results.insert(
+                        f.id,
+                        CopiedFeatureResult {
+                            skipped: false,
+                            has_error: false,
+                            created_bodies: Vec::new(),
+                            edited_body: None,
+                            external_after,
+                            external_before,
+                        },
+                    );
+                }
             }
         }
         let state = if slim_bodies.is_empty() { None } else { Some(model_state_with_bodies(slim_bodies)) };

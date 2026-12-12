@@ -572,6 +572,134 @@ pub(crate) fn edited_body_live(model: &solidcraft_doc::Model, id: u64) -> Option
     changed.next().is_none().then_some(name)
 }
 
+#[derive(Clone)]
+enum ExternalBodyChange {
+    Freeze(Box<solidcraft_doc::ModelBody>),
+    Remove(u64),
+}
+
+fn is_external_entry(f: &Feature, selected: &BTreeSet<u64>, body_name: &str, origin: &Source<'_>, source: &Document) -> bool {
+    !f.suppressed
+        && matches!(
+            &f.kind,
+            FeatureKind::BodyTransfer { bodies, from, to, .. }
+                if !selected.contains(from)
+                    && selected.contains(to)
+                    && bodies.iter().any(|b| *b == body_name)
+                    && origin.model.result_is_active(f.id)
+                    && origin
+                        .model
+                        .result_state(f.id)
+                        .is_some_and(|st| st.body(body_name).is_some_and(|entered| source.model_body_component(entered) == *to))
+        )
+}
+
+fn flatten_frozen_faces(by_body: &BTreeMap<String, BTreeMap<String, Option<String>>>) -> BTreeMap<String, Option<String>> {
+    let mut flat = BTreeMap::new();
+    for map in by_body.values() {
+        for (name, mapped) in map {
+            flat.entry(name.clone())
+                .and_modify(|previous| {
+                    if *previous != *mapped {
+                        *previous = None;
+                    }
+                })
+                .or_insert_with(|| mapped.clone());
+        }
+    }
+    flat
+}
+
+#[allow(clippy::too_many_arguments)]
+fn freeze_body_snapshot(
+    scratch: &mut Session,
+    source: &Document,
+    origin: &Source<'_>,
+    base: &solidcraft_doc::ModelBody,
+    new_name: String,
+    into: u64,
+    used_features: &mut BTreeSet<String>,
+    new_ids: &mut Vec<u64>,
+    frozen: &mut Vec<String>,
+    mesh_error: &str,
+) -> Result<BTreeMap<String, Option<String>>> {
+    if base.body.is_mesh() {
+        return Err(bad(CMD, mesh_error));
+    }
+    let offset = source.model_body_offset(base).copied().unwrap_or(solidcraft_doc::IDENTITY);
+    let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
+    let exported = solidcraft_kernel::step_export_with_face_ids(&[&geometry], "SolidCraft independent reassigned body")?;
+    let step: std::sync::Arc<str> = exported.text.into();
+    let imported = solidcraft_kernel::step_import_shared(&step)?;
+    // From another design it is named as what it is there, an imported body, numbered as
+    // the timeline numbers its features ("BodyImport1").
+    let feature_name = if origin.other_design {
+        let name = (1..=MAX_WORK + 1).map(|n| format!("BodyImport{n}")).find(|n| !used_features.contains(n)).unwrap_or_else(|| "BodyImport".into());
+        used_features.insert(name.clone());
+        name
+    } else {
+        unique(&format!("{} Base", base.name), used_features, false)
+    };
+    let id = scratch.doc_mut().add_feature_in(
+        FeatureKind::Import {
+            file: format!("{} independent base", base.name),
+            step,
+            components: Vec::new(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        },
+        Some(&feature_name),
+        into,
+    )?;
+    if let Some(f) = scratch.doc_mut().feature_mut(id) {
+        f.body_names = vec![new_name];
+    }
+    // The writer identifies each source B-rep face, and the reader retains that STEP
+    // entity on each imported face. No face order or display-mesh correspondence is assumed.
+    let written_faces = exported.face_ids.first().map_or(&[][..], Vec::as_slice);
+    let mut read_faces = BTreeMap::new();
+    if let [body] = imported.bodies.as_slice() {
+        for (index, entity) in body.face_origin.iter().enumerate() {
+            // A STEP face split at a seam does not identify just one imported face.
+            read_faces.entry(*entity).and_modify(|previous| *previous = None).or_insert(Some(index));
+        }
+    }
+    let mut destinations = BTreeMap::new();
+    for (index, history) in geometry.history().into_iter().flat_map(|h| &h.faces).enumerate() {
+        if let [solidcraft_kernel::history::FaceOrigin::Face { operand: 0, face }] = history.origins.as_slice() {
+            let mapped = written_faces
+                .get(index)
+                .filter(|entity| **entity != 0)
+                .and_then(|entity| read_faces.get(entity))
+                .copied()
+                .flatten()
+                .map(|index| format!("F{id}:face:{index}"));
+            destinations.entry(*face).and_modify(|previous| *previous = None).or_insert(mapped);
+        }
+    }
+    let mut face_map = BTreeMap::new();
+    for (index, name) in solidcraft_doc::naming::face_names(base).iter().enumerate() {
+        if name.is_empty() {
+            continue;
+        }
+        let mapped = if solidcraft_doc::naming::face_name_exact(base, index) { destinations.get(&index).cloned().flatten() } else { None };
+        face_map
+            .entry(name.clone())
+            .and_modify(|previous| {
+                if *previous != mapped {
+                    *previous = None;
+                }
+            })
+            .or_insert(mapped);
+    }
+    new_ids.push(id);
+    if !frozen.contains(&base.name) {
+        frozen.push(base.name.clone());
+    }
+    Ok(face_map)
+}
+
 fn build_to(
     s: &Session,
     origin: &Source<'_>,
@@ -745,23 +873,56 @@ fn build_to(
             return Err(bad(CMD, "historical body set exceeds copy work limit"));
         }
     }
-    // Body assignment may put externally authored geometry into this graph. Freeze it explicitly.
+    // Body assignment and external features may put externally authored or modified geometry into
+    // this graph. Freeze reassigned baselines and replay external body changes at their timeline
+    // intervals.
     let owned_features: BTreeSet<_> = feats.iter().map(|f| f.id).collect();
-    let mut frozen_faces: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b)) && !owned_features.contains(&b.feature)) {
-        if body.body.is_mesh() {
-            return Err(bad(CMD, "Paste New of a reassigned mesh body is not supported yet"));
+    let owned_indices: Vec<usize> = source.features.iter().enumerate().filter_map(|(i, f)| owned_features.contains(&f.id).then_some(i)).collect();
+    let mut interval_changes: Vec<BTreeMap<String, ExternalBodyChange>> = vec![BTreeMap::new(); feats.len() + 1];
+    let mut first_external_creation_slot: BTreeMap<String, usize> = BTreeMap::new();
+    for (src_idx, f) in source.features.iter().enumerate() {
+        if owned_features.contains(&f.id) || !origin.model.result_is_active(f.id) {
+            continue;
         }
-        let offset = source.model_body_offset(body).copied().unwrap_or(solidcraft_doc::IDENTITY);
+        let slot = owned_indices.partition_point(|&i| i < src_idx);
+        let before = origin.model.state_before(f.id);
+        let Some(after) = origin.model.result_state(f.id) else {
+            continue;
+        };
+        for b_after in &after.bodies {
+            if !selected.contains(&source.model_body_component(b_after)) {
+                continue;
+            }
+            let b_before = before.body(&b_after.name);
+            if b_before.is_none() {
+                first_external_creation_slot.entry(b_after.name.clone()).or_insert(slot);
+            }
+            if b_before.is_none_or(|prev| !prev.body.same(&b_after.body) || source.model_body_component(prev) != source.model_body_component(b_after))
+                && let Some(map) = interval_changes.get_mut(slot)
+            {
+                map.insert(b_after.name.clone(), ExternalBodyChange::Freeze(Box::new(b_after.clone())));
+            }
+        }
+        for b_before in &before.bodies {
+            if selected.contains(&source.model_body_component(b_before))
+                && after.body(&b_before.name).is_none()
+                && let Some(map) = interval_changes.get_mut(slot)
+            {
+                map.insert(b_before.name.clone(), ExternalBodyChange::Remove(source.model_body_component(b_before)));
+            }
+        }
+    }
+    let mut frozen_faces_by_body: BTreeMap<String, BTreeMap<String, Option<String>>> = BTreeMap::new();
+    let mut live_in_scratch: BTreeSet<String> = BTreeSet::new();
+    let mut externally_removed: BTreeSet<String> = BTreeSet::new();
+    let mut initially_frozen: BTreeSet<String> = BTreeSet::new();
+    for body in state.bodies.iter().filter(|b| selected.contains(&source.model_body_component(b)) && !owned_features.contains(&b.feature)) {
         // An external transfer establishes the local baseline in this graph.
         // Freeze AFTER that boundary, then replay it as an identity ownership event.
-        let entry = feats.iter().find(|f| {
-            !f.suppressed
-                && matches!(&f.kind, FeatureKind::BodyTransfer { bodies, from, to, .. }
-            if !selected.contains(from) && bodies.iter().any(|b| *b == body.name)
-                && origin.model.result_is_active(f.id)
-                && origin.model.result_state(f.id).is_some_and(|st| st.body(&body.name).is_some_and(|entered| source.model_body_component(entered) == *to)))
-        });
+        let entry = feats.iter().find(|f| is_external_entry(f, &selected, &body.name, origin, source));
+        if entry.is_none() && first_external_creation_slot.get(&body.name).is_some_and(|&slot| slot > 0) {
+            continue;
+        }
         let before = feats.iter().find_map(|f| {
             let before = origin.model.state_before(f.id);
             let prior = before.body(&body.name)?;
@@ -770,82 +931,152 @@ fn build_to(
             if after.is_none_or(|after| !prior.body.same(&after.body)) { Some(before) } else { None }
         });
         let entered = entry.and_then(|f| origin.model.result_state(f.id));
-        let base = entered.as_ref().and_then(|st| st.body(&body.name)).or_else(|| before.as_ref().and_then(|st| st.body(&body.name))).unwrap_or(body);
-        let baseline_component = source.model_body_component(base);
-        let geometry = solidcraft_kernel::transform_matrix(&base.body, offset)?;
-        let exported = solidcraft_kernel::step_export_with_face_ids(&[&geometry], "SolidCraft independent reassigned body")?;
-        let step: std::sync::Arc<str> = exported.text.into();
-        let imported = solidcraft_kernel::step_import_shared(&step)?;
-        let new_name = unique(&body.name, &mut used_bodies, origin.other_design);
-        bodies.insert(body.name.clone(), new_name.clone());
-        // From another design it is named as what it is there, an imported body, numbered as
-        // the timeline numbers its features ("BodyImport1").
-        let feature_name = if origin.other_design {
-            let name =
-                (1..=MAX_WORK + 1).map(|n| format!("BodyImport{n}")).find(|n| !used_features.contains(n)).unwrap_or_else(|| "BodyImport".into());
-            used_features.insert(name.clone());
-            name
+        let default_base =
+            entered.as_ref().and_then(|st| st.body(&body.name)).or_else(|| before.as_ref().and_then(|st| st.body(&body.name))).unwrap_or(body);
+        let first_substantive_slot = feats
+            .iter()
+            .position(|f| origin.model.result_is_active(f.id) && !is_external_entry(f, &selected, &body.name, origin, source))
+            .unwrap_or(feats.len());
+        let hoisted = interval_changes
+            .get(..=first_substantive_slot)
+            .and_then(|slice| slice.iter().rev().find_map(|map| map.get(&body.name)))
+            .and_then(|ev| match ev {
+                ExternalBodyChange::Freeze(snap)
+                    if entry.is_none_or(|e| matches!(&e.kind, FeatureKind::BodyTransfer { to, .. } if source.model_body_component(snap) == *to)) =>
+                {
+                    Some((**snap).clone())
+                }
+                _ => None,
+            });
+        let base = if let Some(snap) = hoisted {
+            for map in interval_changes.iter_mut().take(first_substantive_slot + 1) {
+                map.remove(&body.name);
+            }
+            snap
         } else {
-            unique(&format!("{} Base", body.name), &mut used_features, false)
+            default_base.clone()
         };
-        let into = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
-        let id = scratch.doc_mut().add_feature_in(
-            FeatureKind::Import {
-                file: format!("{} independent base", body.name),
-                step,
-                components: Vec::new(),
-                skip: Vec::new(),
-                records: None,
-                body_index: None,
-            },
-            Some(&feature_name),
-            into,
+        let baseline_component = source.model_body_component(&base);
+        let into_comp = *components.get(&baseline_component).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
+        let new_name = bodies.entry(body.name.clone()).or_insert_with(|| unique(&body.name, &mut used_bodies, origin.other_design)).clone();
+        let face_map = freeze_body_snapshot(
+            &mut scratch,
+            source,
+            origin,
+            &base,
+            new_name,
+            into_comp,
+            &mut used_features,
+            &mut new_ids,
+            &mut frozen,
+            "Paste New of a reassigned mesh body is not supported yet",
         )?;
-        if let Some(f) = scratch.doc_mut().feature_mut(id) {
-            f.body_names = vec![new_name];
-        }
-        // The writer identifies each source B-rep face, and the reader retains that STEP
-        // entity on each imported face. No face order or display-mesh correspondence is assumed.
-        let written_faces = exported.face_ids.first().map_or(&[][..], Vec::as_slice);
-        let mut read_faces = BTreeMap::new();
-        if let [body] = imported.bodies.as_slice() {
-            for (index, entity) in body.face_origin.iter().enumerate() {
-                // A STEP face split at a seam does not identify just one imported face.
-                read_faces.entry(*entity).and_modify(|previous| *previous = None).or_insert(Some(index));
-            }
-        }
-        let mut destinations = BTreeMap::new();
-        for (index, history) in geometry.history().into_iter().flat_map(|h| &h.faces).enumerate() {
-            if let [solidcraft_kernel::history::FaceOrigin::Face { operand: 0, face }] = history.origins.as_slice() {
-                let mapped = written_faces
-                    .get(index)
-                    .filter(|entity| **entity != 0)
-                    .and_then(|entity| read_faces.get(entity))
-                    .copied()
-                    .flatten()
-                    .map(|index| format!("F{id}:face:{index}"));
-                destinations.entry(*face).and_modify(|previous| *previous = None).or_insert(mapped);
-            }
-        }
-        for (index, name) in solidcraft_doc::naming::face_names(base).iter().enumerate() {
-            if name.is_empty() {
-                continue;
-            }
-            let mapped = if solidcraft_doc::naming::face_name_exact(base, index) { destinations.get(&index).cloned().flatten() } else { None };
-            frozen_faces
-                .entry(name.clone())
-                .and_modify(|previous| {
-                    if *previous != mapped {
-                        *previous = None;
-                    }
-                })
-                .or_insert(mapped);
-        }
-        new_ids.push(id);
-        frozen.push(body.name.clone());
+        frozen_faces_by_body.insert(body.name.clone(), face_map);
+        live_in_scratch.insert(body.name.clone());
+        initially_frozen.insert(body.name.clone());
     }
-    // Allocate all history IDs before rewriting any forward reference.
-    for f in &feats {
+    // Allocate all history IDs before rewriting any forward reference, interleaved with any
+    // external body updates or removals at their timeline intervals.
+    let mut frozen_faces_at_feat: Vec<BTreeMap<String, Option<String>>> = Vec::with_capacity(feats.len());
+    for slot in 0..=feats.len() {
+        let changes = interval_changes.get_mut(slot).map(std::mem::take).unwrap_or_default();
+        for (body_name, change) in changes {
+            match change {
+                ExternalBodyChange::Freeze(snap) => {
+                    let new_name =
+                        bodies.entry(body_name.clone()).or_insert_with(|| unique(&body_name, &mut used_bodies, origin.other_design)).clone();
+                    if bodies.len() > MAX_WORK {
+                        return Err(bad(CMD, "historical body set exceeds copy work limit"));
+                    }
+                    let into_comp = *components
+                        .get(&source.model_body_component(&snap))
+                        .ok_or_else(|| bad(CMD, "externally modified body is outside copied component graph"))?;
+                    if live_in_scratch.contains(&body_name) {
+                        let rem_name = unique(&format!("{body_name} External Update"), &mut used_features, false);
+                        let rem_id = scratch.doc_mut().add_feature_in(
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            Some(&rem_name),
+                            into_comp,
+                        )?;
+                        new_ids.push(rem_id);
+                    }
+                    let face_map = freeze_body_snapshot(
+                        &mut scratch,
+                        source,
+                        origin,
+                        &snap,
+                        new_name,
+                        into_comp,
+                        &mut used_features,
+                        &mut new_ids,
+                        &mut frozen,
+                        "Paste New of a mesh body modified outside the component is not supported yet",
+                    )?;
+                    frozen_faces_by_body.insert(body_name.clone(), face_map);
+                    externally_removed.remove(&body_name);
+                    live_in_scratch.insert(body_name);
+                }
+                ExternalBodyChange::Remove(comp_id) => {
+                    if live_in_scratch.remove(&body_name) {
+                        externally_removed.insert(body_name.clone());
+                        if let Some(new_name) = bodies.get(&body_name).cloned() {
+                            let into_comp = components.get(&comp_id).copied().unwrap_or(root);
+                            let rem_name = unique(&format!("{body_name} External Remove"), &mut used_features, false);
+                            let rem_id = scratch.doc_mut().add_feature_in(
+                                FeatureKind::Remove { bodies: vec![BodyName(new_name)] },
+                                Some(&rem_name),
+                                into_comp,
+                            )?;
+                            new_ids.push(rem_id);
+                        }
+                    }
+                    frozen_faces_by_body.remove(&body_name);
+                }
+            }
+        }
+        let Some(f) = feats.get(slot) else {
+            continue;
+        };
+        // If an owned body was transferred out by an external feature and returns here via an
+        // external-entry BodyTransfer, freeze its re-entry snapshot right before the transfer.
+        if !f.suppressed
+            && let FeatureKind::BodyTransfer { bodies: moved, from, to, .. } = &f.kind
+            && !selected.contains(from)
+            && selected.contains(to)
+            && origin.model.result_is_active(f.id)
+        {
+            for b_name in moved {
+                let b_key = b_name.as_ref();
+                if live_in_scratch.contains(b_key)
+                    && !initially_frozen.contains(b_key)
+                    && let Some(entered_body) = origin.model.result_state(f.id).and_then(|st| st.body(b_key).cloned())
+                {
+                    let new_name = bodies.entry(b_key.to_string()).or_insert_with(|| unique(b_key, &mut used_bodies, origin.other_design)).clone();
+                    let into_comp = *components.get(to).ok_or_else(|| bad(CMD, "reassigned baseline is outside copied component graph"))?;
+                    let rem_name = unique(&format!("{b_key} External Update"), &mut used_features, false);
+                    let rem_id = scratch.doc_mut().add_feature_in(
+                        FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                        Some(&rem_name),
+                        into_comp,
+                    )?;
+                    new_ids.push(rem_id);
+                    let face_map = freeze_body_snapshot(
+                        &mut scratch,
+                        source,
+                        origin,
+                        &entered_body,
+                        new_name,
+                        into_comp,
+                        &mut used_features,
+                        &mut new_ids,
+                        &mut frozen,
+                        "Paste New of a mesh body modified outside the component is not supported yet",
+                    )?;
+                    frozen_faces_by_body.insert(b_key.to_string(), face_map);
+                }
+            }
+        }
+        frozen_faces_at_feat.push(flatten_frozen_faces(&frozen_faces_by_body));
         let name = unique(&f.name, &mut used_features, origin.other_design);
         // A transfer is checked as it is added: it names the copy's components (another design
         // has none of the original ones).
@@ -861,6 +1092,23 @@ fn build_to(
         features.insert(f.id, id);
         names.insert(f.name.clone(), name);
         new_ids.push(id);
+        if origin.model.result_is_active(f.id) {
+            for name in origin.model.created_body_names(f.id).into_iter().flatten() {
+                externally_removed.remove(&name);
+                live_in_scratch.insert(name);
+            }
+            if let Some(after) = origin.model.result_state(f.id) {
+                for b in &after.bodies {
+                    if b.feature == f.id || (selected.contains(&source.model_body_component(b)) && bodies.contains_key(&b.name)) {
+                        externally_removed.remove(&b.name);
+                        live_in_scratch.insert(b.name.clone());
+                    }
+                }
+                if matches!(origin.model, SourceModel::Live(_)) {
+                    live_in_scratch.retain(|n| after.body(n).is_some());
+                }
+            }
+        }
     }
     // Constraint dimensions own independent generated parameters; public user parameters stay shared.
     let mut used_driven: BTreeSet<String> = scratch.doc.driven_params().into_iter().map(|d| d.name).collect();
@@ -934,7 +1182,9 @@ fn build_to(
     let source_roots = source.occurrences.iter().filter(|o| o.component == component).map(|o| o.id).collect();
     // From a design with other units, lengths typed without a unit keep that design's unit.
     let other_units = (origin.other_design && source.units != scratch.doc.units).then(|| (source.units.clone(), source.param_values().0));
-    for old in &feats {
+    let empty_frozen_faces = BTreeMap::new();
+    for (feat_index, old) in feats.iter().enumerate() {
+        let frozen_faces = frozen_faces_at_feat.get(feat_index).unwrap_or(&empty_frozen_faces);
         let mut f = old.clone();
         if let Some((units, values)) = &other_units {
             super::clipboard_foreign::keep_length_units(&mut f.kind, units, values);
@@ -973,7 +1223,7 @@ fn build_to(
             f.profile_frame = None;
         }
         for (name, original) in f.face_names.iter_mut().chain(&mut f.edge_names).zip(old.face_names.iter().chain(&old.edge_names)) {
-            *name = solidcraft_doc::remap_topology_faces(original, &features, &bodies, &frozen_faces)?;
+            *name = solidcraft_doc::remap_topology_faces(original, &features, &bodies, frozen_faces)?;
         }
         transfer_into_copy(&mut f.kind, &components)?;
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
@@ -1113,7 +1363,9 @@ fn build_to(
     let moved_out: Vec<_> = state
         .bodies
         .iter()
-        .filter(|b| owned_features.contains(&b.feature) && !selected.contains(&source.model_body_component(b)))
+        .filter(|b| {
+            owned_features.contains(&b.feature) && !selected.contains(&source.model_body_component(b)) && !externally_removed.contains(&b.name)
+        })
         .filter_map(|b| bodies.get(&b.name).cloned())
         .collect();
     if !moved_out.is_empty() {
