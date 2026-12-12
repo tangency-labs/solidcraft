@@ -26319,6 +26319,34 @@ fn record_pattern_output(names: &mut PatternOutputNames, name: &str, slot: usize
     }
 }
 
+thread_local! {
+    /// How many exact single-edge distance solves the copied-edge check of a patterned fillet or
+    /// chamfer has made on this thread; a test reads it to bound the work.
+    static PATTERN_EDGE_SOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The exact single-edge distance solves the copied-edge check of patterned blends made on this
+/// thread so far.
+pub fn pattern_edge_solves() -> u64 {
+    PATTERN_EDGE_SOLVES.with(std::cell::Cell::get)
+}
+
+/// Add `n` exact single-edge solves to the count.
+fn count_edge_solves(n: usize) {
+    PATTERN_EDGE_SOLVES.with(|c| c.set(c.get().saturating_add(n as u64)));
+}
+
+/// The edge of `body` nearest `point` and its distance, by the kernel's exact single-edge solves,
+/// no mesh. The kernel tries the edges nearest their exact enclosing box first and stops once the
+/// next box is farther than the best distance, so it gives what solving every edge gives, without
+/// solving the far ones. `boxes` are the body's `edge_boxes`, made once per body.
+fn nearest_edge_exact(body: &kernel::Body, boxes: &[kernel::EdgeBox], point: Vec3) -> Result<Option<(usize, f64)>> {
+    let mut solves = 0usize;
+    let found = body.nearest_edge_by_boxes(boxes, point.into(), &mut solves);
+    count_edge_solves(solves);
+    Ok(found?)
+}
+
 /// Apply a replay plan without changing its flattened face instances.
 #[allow(clippy::too_many_arguments)]
 fn replay_planned(
@@ -26934,6 +26962,14 @@ fn replay_planned(
             // The edges the feature blended in this evaluation (found by name), falling back to
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
+            let mut seed_ready = false;
+            let mut has_seed = false;
+            let mut seed_picks = Vec::new();
+            // Preflight every placement against the input topology before any blend can
+            // mutate it. Each target index is built only once for this source evaluation.
+            let mut source_boxes: std::collections::HashMap<usize, Vec<kernel::EdgeBox>> = std::collections::HashMap::new();
+            let mut target_boxes: std::collections::HashMap<usize, cad_geom::vector::BoxIndex> = std::collections::HashMap::new();
+            let mut approved = Vec::new();
             let picks = PickFrames::new(doc, st, own, src);
             // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
             // since (`blend_copies_together`). Its copies' rounds are named after the edges they
@@ -26989,6 +27025,90 @@ fn replay_planned(
                         None => groups.push((ti, vec![i])),
                     }
                 }
+                // Compare against the seed's input edges, not an absolute click tolerance:
+                // interactive picks can be off the edge. Validate the whole copy atomically.
+                // The seed's side (its body, nearest edge, distance and curve per pick) is the
+                // same for every copy: found once per feature, not once per copy.
+                if !seed_ready {
+                    seed_ready = true;
+                    if let Some((_, before, _)) = inputs.history.seed_inputs(vals, src) {
+                        has_seed = true;
+                        for source_pick in &found {
+                            let source_body = blend_target(before, &None, &[*source_pick])?;
+                            let source = &before.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
+                            let boxes = match source_boxes.entry(source_body) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(source.edge_boxes()?),
+                            };
+                            seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
+                                Some((se, sd)) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
+                                None => None,
+                            });
+                        }
+                    }
+                }
+                let mut missing = false;
+                if has_seed {
+                    for (ti, idx) in &groups {
+                        let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
+                        for i in idx {
+                            let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
+                            let Some(Some((source, se, sd, sg))) = seed_picks.get(*i) else {
+                                missing = true;
+                                continue;
+                            };
+                            let boxes = match target_boxes.entry(*ti) {
+                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                                std::collections::hash_map::Entry::Vacant(e) => e.insert(cad_geom::vector::BoxIndex::new(&target.edge_boxes()?)),
+                            };
+                            let mut nearest: Option<(usize, f64)> = None;
+                            for edge in boxes.candidates(copy_pick.into(), sd + 1e-6) {
+                                count_edge_solves(1);
+                                if let Some(hit) = target.closest_to_point(&[], &[edge], copy_pick.into())?
+                                    && nearest.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e))
+                                {
+                                    nearest = Some((edge, hit.distance));
+                                }
+                            }
+                            let Some((ce, cd)) = nearest else {
+                                missing = true;
+                                continue;
+                            };
+                            if cd > sd + 1e-6 {
+                                missing = true;
+                                continue;
+                            }
+                            let cg = kernel::edge_geometry(target, &[ce])?;
+                            let transform = each.get(*i).map_or(m, |(m, _)| m);
+                            // Compare geometric loci, not curve parameters: booleans can move
+                            // a circle's seam or reparameterize a copied intersection curve.
+                            // Endpoints of straight edges still enforce length and direction.
+                            let inverse = crate::mat_inverse(transform).ok_or_else(|| DocError::Invalid("invalid blend copy transform".into()))?;
+                            for fraction in [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0] {
+                                let sp = sg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(transform, p));
+                                let cp = cg.first().and_then(|g| g.at(fraction)).map(|(p, _)| crate::apply_point(&inverse, p));
+                                for (body, edge, point) in [(target, ce, sp), (*source, *se, cp)] {
+                                    let Some(point) = point else {
+                                        missing = true;
+                                        continue;
+                                    };
+                                    count_edge_solves(1);
+                                    let hit = body.closest_to_point(&[], &[edge], point.into())?;
+                                    missing |= !hit.is_some_and(|hit| hit.distance <= 1e-6);
+                                }
+                            }
+                        }
+                    }
+                }
+                if missing {
+                    append_warning(warning, format!("{} copy {} skipped: copied edges do not match", src.name, placement.slot.number));
+                    continue;
+                }
+                approved.push((placement, each, moved_all, groups));
+            }
+            // No mismatched placement reaches a blend, including its radius fit search.
+            for (placement, each, moved_all, groups) in approved {
+                let m = &placement.transform;
                 for (ti, idx) in groups {
                     let moved: Vec<Vec3> = idx.iter().filter_map(|i| moved_all.get(*i).copied()).collect();
                     let m = idx.first().and_then(|i| each.get(*i)).map_or(m, |(m, _)| m);

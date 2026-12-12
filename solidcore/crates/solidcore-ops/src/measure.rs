@@ -570,6 +570,10 @@ pub struct EdgeCurve {
     interval: solidcore::geom::extent1d::Extent1d,
 }
 
+/// A box enclosing an edge, least corner then greatest ([`Body::edge_boxes`]); `None` where the
+/// kernel gives none.
+pub type EdgeBox = Option<([f64; 3], [f64; 3])>;
+
 impl Answer for EdgeCurve {}
 impl Answer for MembersClosest {}
 
@@ -1561,6 +1565,94 @@ impl Body {
         self.closest_to(order, faces, edges, probe, "closest_to_curve")
     }
 
+    /// A box for each record edge that encloses the edge's exact curve over its interval, least
+    /// corner then greatest: the kernel's tight edge box, else its loose one (which also
+    /// encloses). `None` for an edge with no finite box, which a search must treat as anywhere.
+    /// Never a mesh. Made once per body, they serve every [`Body::nearest_edge`] on it.
+    ///
+    /// # Errors
+    /// The kernel's error.
+    pub fn edge_boxes(&self, order: &Order) -> Result<Vec<EdgeBox>> {
+        let edges = order.edges.clone();
+        let boxes = read_body("edge_boxes", self, |k, b| {
+            let request = solidcore::nurbs::b_spline_curve::BoundingBoxRequest {
+                normal: true,
+                pseudo: false,
+                polar: false,
+            };
+            let mut out: Vec<EdgeBox> = Vec::new();
+            for e in &edges {
+                let mut found: EdgeBox = None;
+                for tight in [true, false] {
+                    let Ok(boxes) =
+                        solidcore::query::edge::calculate_bounding_box(k, b, *e, request, tight)
+                    else {
+                        continue;
+                    };
+                    let Some(x) = boxes.normal else { continue };
+                    let (lo, hi) = (array(x.min()), array(x.max()));
+                    let finite = lo.iter().chain(&hi).all(|v| v.is_finite());
+                    if finite && lo.iter().zip(&hi).all(|(a, b)| a <= b) {
+                        found = Some((lo, hi));
+                        break;
+                    }
+                }
+                out.push(found);
+            }
+            Ok(Some(out))
+        })?;
+        Ok(boxes.unwrap_or_default())
+    }
+
+    /// The record edge nearest `p` and its distance, by the exact single-edge solve
+    /// ([`Body::closest_to_point`] over that one edge): the same edge and distance as solving
+    /// every edge, the lowest index among equal distances. `boxes` are [`Body::edge_boxes`] of
+    /// this body. The edges are tried in order of their box's distance to `p`, and the search
+    /// stops at the first edge whose box is farther than the best exact distance found, since
+    /// the edge lies inside its box and so is no nearer than the box. An edge with no box is
+    /// always tried. `solves` is raised by one for each exact single-edge solve made.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for boxes that are not one per edge of this body, or a point that is
+    /// not finite; the kernel's error.
+    pub fn nearest_edge(
+        &self,
+        order: &Order,
+        boxes: &[EdgeBox],
+        p: [f64; 3],
+        solves: &mut usize,
+    ) -> Result<Option<(usize, f64)>> {
+        if boxes.len() != order.edges.len() || !p.iter().all(|v| v.is_finite()) {
+            return Err(Error::Argument);
+        }
+        let mut by_box: Vec<(f64, usize)> = boxes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                (
+                    b.map_or(0.0, |(lo, hi)| {
+                        cad_geom::vector::box_distance_lower_bound(lo, hi, p, 1e-9)
+                    }),
+                    i,
+                )
+            })
+            .collect();
+        by_box.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut best: Option<(usize, f64)> = None;
+        for (near, edge) in by_box {
+            if best.is_some_and(|(_, d)| near > d) {
+                break;
+            }
+            *solves += 1;
+            if let Some(hit) = self.closest_to_point(order, &[], &[edge], p)? {
+                if best.is_none_or(|(e, d)| hit.distance < d || (hit.distance == d && edge < e)) {
+                    best = Some((edge, hit.distance));
+                }
+            }
+        }
+        Ok(best)
+    }
+
     /// The closest points of `p` and record faces `faces` and edges `edges`, as
     /// [`Body::closest_to_curve`] measures them; `from` is `p`.
     ///
@@ -1574,7 +1666,21 @@ impl Body {
         edges: &[usize],
         p: [f64; 3],
     ) -> Result<Option<MembersClosest>> {
-        let probe = q::Probe::Point(point(p)?);
+        let p = point(p)?;
+        if let ([], [edge]) = (faces, edges) {
+            let edge = order::edge(order, *edge)?;
+            return read_body("closest_to_point", self, |k, b| {
+                answer(q::point_to_edge_members(k, b, edge, p))
+            })
+            .map(|c| {
+                c.map(|c| MembersClosest {
+                    distance: c.distance,
+                    from: array(c.on_probe),
+                    to: array(c.on_members),
+                })
+            });
+        }
+        let probe = q::Probe::Point(p);
         self.closest_to(order, faces, edges, probe, "closest_to_point")
     }
 

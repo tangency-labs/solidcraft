@@ -88,6 +88,37 @@ pub fn non_negative_sqrt(x: f64) -> f64 {
     if x <= 0.0 { 0.0 } else { crate::det::sqrt(x) }
 }
 
+/// How far `p` is from the axis-aligned box `lo`..`hi` (0 inside or on it), less `margin` for the
+/// box's own rounding and never below 0: a lower bound on the distance from `p` to anything the box
+/// encloses, for skipping what cannot be nearer than a candidate found so far.
+#[must_use]
+pub fn box_distance_lower_bound(lo: [f64; 3], hi: [f64; 3], p: [f64; 3], margin: f64) -> f64 {
+    let mut sum = 0.0;
+    for ((lo, hi), p) in lo.iter().zip(&hi).zip(&p) {
+        let gap = (lo - p).max(p - hi).max(0.0);
+        sum += gap * gap;
+    }
+    (non_negative_sqrt(sum) - margin).max(0.0)
+}
+
+#[cfg(test)]
+mod box_distance_tests {
+    use super::box_distance_lower_bound;
+
+    #[test]
+    fn a_box_distance_is_zero_inside_and_the_corner_gap_outside_less_the_margin() {
+        let (lo, hi) = ([0.0, 0.0, 0.0], [2.0, 2.0, 2.0]);
+        assert_eq!(box_distance_lower_bound(lo, hi, [1.0, 1.0, 1.0], 1e-9), 0.0);
+        assert_eq!(box_distance_lower_bound(lo, hi, [2.0, 1.0, 1.0], 1e-9), 0.0);
+        assert_eq!(box_distance_lower_bound(lo, hi, [5.0, 1.0, 1.0], 0.0), 3.0);
+        // Past a corner: the gaps on each axis, 3 and 4, make 5.
+        assert_eq!(box_distance_lower_bound(lo, hi, [5.0, 6.0, 1.0], 0.0), 5.0);
+        assert_eq!(box_distance_lower_bound(lo, hi, [5.0, 6.0, 1.0], 0.5), 4.5);
+        // A margin larger than the gap never makes a negative distance.
+        assert_eq!(box_distance_lower_bound(lo, hi, [2.1, 1.0, 1.0], 1.0), 0.0);
+    }
+}
+
 /// `v` divided by `sqrt(len_sq)`, its squared length; `v` itself when that is already 1 to within
 /// [`EFF_ZERO_SQ`].
 #[inline]
@@ -298,4 +329,128 @@ pub fn with_sense_of(v: [f64; 3], like: [f64; 3], zero_sq: f64) -> Option<[f64; 
     let scale = |v: [f64; 3]| scaled(v, 1.0 / v[0].abs().max(v[1].abs()).max(v[2].abs()));
     let anti = parallel_sense(scale(v), scale(like), 0.0, zero_sq).1?;
     Some(if anti { [-v[0], -v[1], -v[2]] } else { v })
+}
+
+/// Reusable conservative spatial index of exact enclosing boxes. Missing or invalid
+/// boxes are always candidates. Indices refer to the original input order.
+#[derive(Debug)]
+pub struct BoxIndex {
+    root: Option<Box<BoxNode>>,
+    unbounded: Vec<usize>,
+}
+
+#[derive(Debug)]
+struct BoxNode {
+    lo: [f64; 3],
+    hi: [f64; 3],
+    children: Option<(Box<BoxNode>, Box<BoxNode>)>,
+    edge: usize,
+}
+
+impl BoxIndex {
+    /// Build once for an immutable set of boxes in O(n log n) work.
+    pub fn new(boxes: &[Option<([f64; 3], [f64; 3])>]) -> Self {
+        let mut finite = Vec::new();
+        let mut unbounded = Vec::new();
+        for (i, bounds) in boxes.iter().enumerate() {
+            match bounds {
+                Some((lo, hi))
+                    if lo
+                        .iter()
+                        .zip(hi)
+                        .all(|(a, b)| a.is_finite() && b.is_finite() && a <= b) =>
+                {
+                    finite.push((i, *lo, *hi));
+                }
+                _ => unbounded.push(i),
+            }
+        }
+        Self {
+            root: BoxNode::build(&mut finite, 0),
+            unbounded,
+        }
+    }
+
+    /// Candidates whose boxes may lie within `allowance` of `point`. Exact
+    /// geometry must decide acceptance; boxes only exclude distant candidates.
+    pub fn candidates(&self, point: [f64; 3], allowance: f64) -> Vec<usize> {
+        let mut out = self.unbounded.clone();
+        if let Some(root) = &self.root {
+            root.query(point, allowance, &mut out);
+        }
+        out
+    }
+}
+
+impl BoxNode {
+    fn build(items: &mut [(usize, [f64; 3], [f64; 3])], depth: usize) -> Option<Box<Self>> {
+        let first = items.first()?;
+        let (mut lo, mut hi) = (first.1, first.2);
+        for (_, a, b) in items.iter() {
+            for (l, v) in lo.iter_mut().zip(a) {
+                *l = l.min(*v);
+            }
+            for (h, v) in hi.iter_mut().zip(b) {
+                *h = h.max(*v);
+            }
+        }
+        let edge = first.0;
+        let children = if items.len() > 1 {
+            let axis = depth % 3;
+            let mid = items.len() / 2;
+            items.select_nth_unstable_by(mid, |a, b| {
+                let (ka, kb) = (a.1.get(axis), b.1.get(axis));
+                ka.zip(kb)
+                    .map_or(std::cmp::Ordering::Equal, |(x, y)| x.total_cmp(y))
+                    .then(a.0.cmp(&b.0))
+            });
+            // Each half is built in turn, so neither needs the other borrowed.
+            let left = Self::build(items.get_mut(..mid)?, depth + 1)?;
+            let right = Self::build(items.get_mut(mid..)?, depth + 1)?;
+            Some((left, right))
+        } else {
+            None
+        };
+        Some(Box::new(Self {
+            lo,
+            hi,
+            children,
+            edge,
+        }))
+    }
+
+    fn query(&self, point: [f64; 3], allowance: f64, out: &mut Vec<usize>) {
+        if box_distance_lower_bound(self.lo, self.hi, point, 1e-9) > allowance {
+            return;
+        }
+        match &self.children {
+            Some((left, right)) => {
+                left.query(point, allowance, out);
+                right.query(point, allowance, out);
+            }
+            None => out.push(self.edge),
+        }
+    }
+}
+
+#[cfg(test)]
+mod box_index_tests {
+    use super::BoxIndex;
+
+    #[test]
+    fn pruning_keeps_boundaries_and_unknown_boxes() {
+        let index = BoxIndex::new(&[
+            Some(([0.0; 3], [1.0; 3])),
+            Some(([10.0; 3], [11.0; 3])),
+            None,
+            Some(([f64::NAN; 3], [1.0; 3])),
+        ]);
+        let mut candidates = index.candidates([2.0, 0.5, 0.5], 1.0);
+        candidates.sort_unstable();
+        assert_eq!(candidates, vec![0, 2, 3]);
+        let mut candidates = index.candidates([10.5; 3], 0.0);
+        candidates.sort_unstable();
+        assert_eq!(candidates, vec![1, 2, 3]);
+        assert!(BoxIndex::new(&[]).candidates([0.0; 3], 1.0).is_empty());
+    }
 }
