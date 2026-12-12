@@ -78,15 +78,16 @@ impl Pull {
 
     /// Whether `p` lies on the plane.
     fn on(&self, p: Point3) -> bool {
-        self.height(p).abs() < self.on_plane
+        self.height(p).abs() <= self.on_plane
     }
 }
 
 /// How a face's surface lies against the pull.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lie {
-    /// A plane along the pull, or a cylinder or cone about an axis along it: the same section
-    /// at every height.
+    /// A plane along the pull, or a cylinder or cone about an axis along it: a wall the pull
+    /// runs along (a cone's section grows or shrinks with height; a plane's and a cylinder's
+    /// stay the same).
     Along,
     /// A plane square to the pull.
     Across,
@@ -241,14 +242,12 @@ pub fn lie(surface: Option<&Analytic>, pull: &Pull) -> Lie {
     }
 }
 
-/// How many of `surfaces` are planes lying in the plane `pull` starts from; none for a pull
-/// with no direction.
+/// How many of `surfaces` are planes lying in the plane `pull` starts from; `None` for a pull
+/// with no direction or a number that is not finite, as [`faces_on_side`] refuses it.
 #[must_use]
-pub fn faces_on_plane(surfaces: &[Option<Analytic>], pull: &Pull) -> usize {
-    let Some(pull) = pull.unit() else {
-        return 0;
-    };
-    surfaces
+pub fn faces_on_plane(surfaces: &[Option<Analytic>], pull: &Pull) -> Option<usize> {
+    let pull = pull.unit()?;
+    let count = surfaces
         .iter()
         .filter(|s| match s {
             Some(Analytic::Plane { normal, point }) => {
@@ -256,7 +255,8 @@ pub fn faces_on_plane(surfaces: &[Option<Analytic>], pull: &Pull) -> usize {
             }
             _ => false,
         })
-        .count()
+        .count();
+    Some(count)
 }
 
 /// Whether two lengths agree within the record's tolerance for tangency.
@@ -361,12 +361,14 @@ fn tangent(a: &Analytic, b: &Analytic) -> bool {
     }
 }
 
-/// Whether planes (`n`, `p`) and (`m`, `q`) are one plane, either normal's sense.
-fn same_plane(n: Vec3, p: Point3, m: Vec3, q: Point3) -> bool {
+/// Whether planes (`n`, `p`) and (`m`, `q`) are one plane, either normal's sense: parallel, and
+/// apart by at most `tol` (mm). The separation is measured between the planes, so it doesn't
+/// grow with their distance from the origin.
+fn same_plane(n: Vec3, p: Point3, m: Vec3, q: Point3, tol: f64) -> bool {
     let (Some(n), Some(m)) = (unit(n), unit(m)) else {
         return false;
     };
-    n.cross(m).length() < SQUARE && near(p.dot(n), q.dot(n))
+    n.cross(m).length() < SQUARE && (q - p).dot(n).abs() <= tol
 }
 
 /// Whether surface `k` of `surfaces` is a full-round end: a cylinder tangent to two parallel
@@ -492,8 +494,8 @@ fn overhangs(k: &mut Kernel, b: &mut Brep, f: FaceId, point: Point3, pull: &Pull
     if outward.dot(p) > -1.0 + SQUARE {
         return Ok(false);
     }
-    let reach = pull.height(at).abs();
-    if reach <= pull.on_plane {
+    // the face must lie on the pull's side of the plane, off it
+    if pull.height(at) <= pull.on_plane {
         return Ok(false);
     }
     let eps = (pull.size * 1e-6).max(1e-6);
@@ -503,9 +505,13 @@ fn overhangs(k: &mut Kernel, b: &mut Brep, f: FaceId, point: Point3, pull: &Pull
     let Some(hits) = answer(face_hits(k, b, ray))? else {
         return Ok(false);
     };
+    // A floor counts wherever the ray meets it between the face and the plane: judged by its
+    // height above the plane, not by its distance from the ray's start (which lies `eps` under
+    // the face, so a floor just under the face is close to it, and one just behind the plane
+    // is still short of the face's own height).
     for h in hits {
-        if h.distance > eps
-            && h.distance < reach - pull.on_plane
+        if h.distance > 0.0
+            && pull.height(h.point) > pull.on_plane
             && normal_at(k, b, h.face, h.point)?.is_some_and(|n| n.dot(p) > 1e-6)
         {
             return Ok(true);
@@ -576,6 +582,9 @@ pub fn faces_on_side(
     };
     let pull = &pull;
     let p = pull.direction;
+    // how far apart two faces may be and still lie on one plane: the record's tangency scale,
+    // from the body's size rather than its place
+    let plane_tol = 1e-7 * pull.size.max(1.0);
     let surfaces: Vec<Option<Analytic>> = faces.iter().map(|f| f.surface).collect();
     let mut out = Vec::new();
     for (i, face) in faces.iter().enumerate() {
@@ -609,7 +618,7 @@ pub fn faces_on_side(
         }
         let plane = match surface {
             Some(&Analytic::Plane { normal, point }) => faces.iter().position(|g| {
-                matches!(g.surface, Some(Analytic::Plane { normal: m, point: q }) if same_plane(normal, point, m, q))
+                matches!(g.surface, Some(Analytic::Plane { normal: m, point: q }) if same_plane(normal, point, m, q, plane_tol))
             }),
             _ => None,
         };
@@ -724,7 +733,21 @@ mod tests {
     fn faces_on_plane_counts_planes_lying_in_it() {
         let on = Some(plane([0.0, 0.0, -1.0], [3.0, 1.0, 0.0]));
         let off = Some(plane([0.0, 0.0, 1.0], [0.0, 0.0, 4.0]));
-        assert_eq!(faces_on_plane(&[on, off], &xy()), 1);
+        assert_eq!(faces_on_plane(&[on, off], &xy()), Some(1));
+        let none = Pull {
+            direction: Vec3::new(0.0, 0.0, 0.0),
+            ..xy()
+        };
+        assert_eq!(faces_on_plane(&[on, off], &none), None, "no direction");
+        // with no tolerance, a face exactly on the plane still lies in it, and an axis exactly
+        // in it still has the plane cut through it
+        let exact = Pull {
+            on_plane: 0.0,
+            ..xy()
+        };
+        assert_eq!(faces_on_plane(&[on, off], &exact), Some(1));
+        let lying = Some(cylinder([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 3.0));
+        assert_eq!(lie(lying.as_ref(), &exact), Lie::CutThroughAxis);
     }
 
     /// Tangency: a cylinder and a plane along its side, a torus and the coaxial cylinder its
@@ -745,17 +768,45 @@ mod tests {
         assert!(tangent(&torus, &side) && tangent(&side, &torus));
         assert!(tangent(&torus, &top) && tangent(&top, &torus));
         assert!(!tangent(&flat, &top));
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let tol = 1e-6;
         assert!(same_plane(
-            Vec3::new(0.0, 0.0, 1.0),
+            z,
             Vec3::new(0.0, 0.0, 6.0),
-            Vec3::new(0.0, 0.0, -1.0),
-            Vec3::new(4.0, 2.0, 6.0)
+            z * -1.0,
+            Vec3::new(4.0, 2.0, 6.0),
+            tol
         ));
         assert!(!same_plane(
-            Vec3::new(0.0, 0.0, 1.0),
+            z,
             Vec3::new(0.0, 0.0, 6.0),
-            Vec3::new(0.0, 0.0, 1.0),
-            Vec3::new(0.0, 0.0, 5.0)
+            z,
+            Vec3::new(0.0, 0.0, 5.0),
+            tol
+        ));
+        // the same two pairs far from the origin: one plane stays one, 1 mm apart stays two, and
+        // 0.05 mm apart is two planes too
+        let far = 1e8;
+        assert!(same_plane(
+            z,
+            Vec3::new(0.0, 0.0, far),
+            z,
+            Vec3::new(3.0, 1.0, far),
+            tol
+        ));
+        assert!(!same_plane(
+            z,
+            Vec3::new(0.0, 0.0, far),
+            z,
+            Vec3::new(0.0, 0.0, far + 1.0),
+            tol
+        ));
+        assert!(!same_plane(
+            z,
+            Vec3::new(0.0, 0.0, 1e6),
+            z,
+            Vec3::new(0.0, 0.0, 1e6 + 0.05),
+            tol
         ));
     }
 

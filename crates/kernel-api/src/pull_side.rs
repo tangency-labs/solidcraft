@@ -22,8 +22,9 @@ pub struct Pull {
 /// How a face's surface lies against the pull.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lie {
-    /// A plane along the pull, or a cylinder or cone about an axis along it: the same section
-    /// at every height.
+    /// A plane along the pull, or a cylinder or cone about an axis along it: a wall the pull
+    /// runs along (a cone's section grows or shrinks with height; a plane's and a cylinder's
+    /// stay the same).
     Along,
     /// A plane square to the pull.
     Across,
