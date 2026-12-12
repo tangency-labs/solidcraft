@@ -5457,3 +5457,36 @@ fn redefining_a_join_with_another_touching_choice_takes_it() {
     // An edit that doesn't name it keeps the feature's own.
     assert_eq!(redefined("one_body", json!({"target": "A", "tools": ["B"], "operation": "join"})), 1);
 }
+
+/// A linked design's feature keeps the design's bodies as B-rep records. `timeline.inspect` leaves
+/// them out, as it leaves out a STEP import's text: in a large assembly they made a reply of
+/// hundreds of MB, and the caller got a closed connection instead of the feature.
+#[test]
+fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
+    use solidcraft_doc::FeatureKind;
+    let dir = std::env::temp_dir().join(format!("solidcraft-inspect-link-records-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Bracket.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    run(&mut part, "solid.cylinder", json!({"radius": 4, "height": 30, "body_name": "Pin"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Bracket"}));
+    let f = s.doc.find_feature("Bracket").unwrap();
+    assert!(matches!(&f.kind, FeatureKind::Import { records: Some(_), .. }), "the linked design is kept as records");
+    let id = f.id;
+
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let def = &inspected["definition"];
+    assert!(def.get("records").is_none(), "the records are left out: {}", def.to_string().len());
+    assert!(def["file"].is_string(), "the rest of the definition stays: {def}");
+    let omitted: Vec<&str> = inspected["omitted"].as_array().unwrap().iter().filter_map(|o| o["field"].as_str()).collect();
+    assert!(omitted.contains(&"records"), "the reply says what it left out: {omitted:?}");
+    assert!(inspected.to_string().len() < 16 * 1024, "{inspected}");
+    // The design keeps them.
+    assert!(matches!(&s.doc.find_feature("Bracket").unwrap().kind, FeatureKind::Import { records: Some(_), .. }));
+    let _ = std::fs::remove_dir_all(&dir);
+}

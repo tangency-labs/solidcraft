@@ -1716,13 +1716,52 @@ pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Opti
 pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<Vec<usize>>>> {
     let rec = Faces::of(body)?;
     let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
+    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
+    Ok(groups_apart(edges, ends, closes))
+}
+
+/// [`closing_groups`] over the picked `edges`, each edge's end vertices from `ends`, and
+/// `closes(a, b, v)` whether the creases of edges `a` and `b` both close at their vertex `v`.
+/// Picks go in different groups only where two of them meet so: where none do (most blends:
+/// a hole's rims, a plate's outline), the answer is `None` without [`groups_of_runs`]' pass
+/// over every pair of picks and of runs.
+fn groups_apart(edges: &[usize], ends: impl Fn(usize) -> Option<[u32; 2]>, closes: impl Fn(usize, usize, u32) -> bool) -> Option<Vec<Vec<usize>>> {
+    if !picks_meet_closing(edges, &ends, &closes) {
+        return None;
+    }
+    groups_of_runs(edges, &ends, &closes)
+}
+
+/// Whether two different edges of `edges` end at one vertex where both their creases close
+/// (`closes`), the only picks [`groups_of_runs`] keeps apart. Each edge is listed at its end
+/// vertices, and only edges listed at the same vertex are asked.
+fn picks_meet_closing(edges: &[usize], ends: &impl Fn(usize) -> Option<[u32; 2]>, closes: &impl Fn(usize, usize, u32) -> bool) -> bool {
+    let mut at: Vec<(u32, usize)> = Vec::new();
+    for &e in edges {
+        if let Some([v, w]) = ends(e) {
+            at.push((v, e));
+            if w != v {
+                at.push((w, e));
+            }
+        }
+    }
+    at.sort_unstable();
+    at.dedup();
+    at.chunk_by(|x, y| x.0 == y.0).any(|meet| meet.iter().enumerate().any(|(k, &(v, a))| meet.iter().skip(k + 1).any(|&(_, b)| closes(a, b, v))))
+}
+
+/// [`closing_groups`]' grouping, every pick asked against every other ([`groups_apart`]).
+fn groups_of_runs(
+    edges: &[usize],
+    ends: &impl Fn(usize) -> Option<[u32; 2]>,
+    closes: &impl Fn(usize, usize, u32) -> bool,
+) -> Option<Vec<Vec<usize>>> {
     let shared = |a: usize, b: usize| -> Vec<u32> {
         match (ends(a), ends(b)) {
             (Some(va), Some(vb)) => va.iter().copied().filter(|v| vb.contains(v)).collect(),
             _ => Vec::new(),
         }
     };
-    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
     // each pick's run: picks the same edge as another, or meeting it where the crease is open
     let mut run: Vec<usize> = (0..edges.len()).collect();
     let find = |run: &Vec<usize>, mut i: usize| {
@@ -1762,9 +1801,9 @@ pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<
     let group: Vec<usize> = roots.iter().map(|root| run_group.iter().find(|(r, _)| r == root).map_or(0, |&(_, g)| g)).collect();
     let count = group.iter().copied().max().map_or(0, |m| m + 1);
     if count < 2 {
-        return Ok(None);
+        return None;
     }
-    Ok(Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect()))
+    Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect())
 }
 
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180° inside the body):
@@ -5048,3 +5087,80 @@ mod tests {
 #[cfg(test)]
 #[path = "curvecorner_tests.rs"]
 mod corner_tests;
+
+#[cfg(test)]
+mod closing_group_tests {
+    use super::{groups_apart, groups_of_runs};
+    use std::cell::Cell;
+
+    /// A small pseudo-random generator, the same numbers on every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Picks of edges with random ends (some closed, some unknown), creases that close at random
+    /// vertices and edges between the same faces at random: the quick answer is the full
+    /// pass's, and both ways part picks into groups often enough to tell.
+    #[test]
+    fn grouping_without_the_pass_over_pairs_gives_the_same_groups() {
+        let mut rng = Lcg(7);
+        let (mut parted, mut quick) = (0, 0);
+        for _ in 0..20_000 {
+            let (n_edges, n_vertices) = (2 + rng.below(9) as usize, 1 + rng.below(6) as u32);
+            let ends: Vec<Option<[u32; 2]>> = (0..n_edges)
+                .map(|_| (rng.below(8) != 0).then(|| [rng.below(n_vertices.into()) as u32, rng.below(n_vertices.into()) as u32]))
+                .collect();
+            let closing: Vec<Vec<bool>> = (0..n_edges).map(|_| (0..n_vertices).map(|_| rng.below(2) == 0).collect()).collect();
+            let same: Vec<Vec<bool>> = (0..n_edges).map(|_| (0..n_edges).map(|_| rng.below(3) != 0).collect()).collect();
+            let edges: Vec<usize> = (0..1 + rng.below(8)).map(|_| rng.below(n_edges as u64) as usize).collect();
+            let end = |e: usize| ends.get(e).copied().flatten();
+            let at = |e: usize, v: u32| closing.get(e).and_then(|c| c.get(v as usize)).copied().unwrap_or(false);
+            // between the same faces both ways round, as `same_faces` is
+            let between = |a: usize, b: usize| same.get(a.min(b)).and_then(|s| s.get(a.max(b))).copied().unwrap_or(false);
+            let closes = |a: usize, b: usize, v: u32| between(a, b) && at(a, v) && at(b, v);
+            let full = groups_of_runs(&edges, &end, &closes);
+            let fast = groups_apart(&edges, end, closes);
+            assert_eq!(fast, full, "edges {edges:?}, ends {ends:?}, closing {closing:?}");
+            parted += usize::from(full.is_some());
+            quick += usize::from(fast.is_none());
+        }
+        assert!(parted > 1000 && quick > 1000, "{parted} parted, {quick} in one group");
+    }
+
+    /// Two halves of a mitre's ellipse, ending at both vertices where their creases close: two
+    /// groups either way.
+    #[test]
+    fn halves_meeting_where_their_creases_close_stay_apart() {
+        let ends = |e: usize| [Some([0, 1]), Some([1, 0])].get(e).copied().flatten();
+        let closes = |_: usize, _: usize, _: u32| true;
+        assert_eq!(groups_apart(&[0, 1], ends, closes), Some(vec![vec![0], vec![1]]));
+        assert_eq!(groups_of_runs(&[0, 1], &ends, &closes), Some(vec![vec![0], vec![1]]));
+    }
+
+    /// 300 picks that meet nowhere (a plate's hole rims): no group, the edges' ends read once
+    /// each and no crease asked, where the full pass reads them for every pair of picks.
+    #[test]
+    fn picks_that_meet_nowhere_skip_the_pass_over_pairs() {
+        let n = 300;
+        let edges: Vec<usize> = (0..n).collect();
+        let (reads, asks) = (Cell::new(0usize), Cell::new(0usize));
+        let ends = |e: usize| {
+            reads.set(reads.get() + 1);
+            let v = u32::try_from(e).ok()? * 2;
+            Some([v, v + 1])
+        };
+        let closes = |_: usize, _: usize, _: u32| {
+            asks.set(asks.get() + 1);
+            true
+        };
+        assert_eq!(groups_apart(&edges, ends, closes), None);
+        assert_eq!((reads.get(), asks.get()), (n, 0));
+        reads.set(0);
+        assert_eq!(groups_of_runs(&edges, &ends, &closes), None);
+        assert!(reads.get() >= n * (n - 1), "{} reads", reads.get());
+    }
+}
