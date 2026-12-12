@@ -977,6 +977,40 @@ fn a_sketch_ellipse_measures_its_true_length() {
     assert!(close(&r["items"][0]["length_mm"], ellipse_perimeter(7.0, 3.0), 1e-6), "{r}");
 }
 
+/// A sketch ellipse's distance to a line is the ellipse's own, not its drawn polyline's (#22981).
+/// The ellipse has semi-axes 500 and 100; the line has unit normal (cos 30°, sin 30°) at offset
+/// 500, so it lies 500 − √(500²·cos²30° + 100²·sin²30°) = 500 − √190000 from it (the ellipse's
+/// support function). The polyline's corners miss the touching point and read up to 0.26 mm far.
+/// Against a face, whose exact distance the ellipse can't give yet, the reply says it is
+/// approximate.
+#[test]
+fn a_sketch_ellipse_measures_its_exact_distance_to_a_line() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e =
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [500, 0], "minor_radius": 100}))["curves"][0].as_str().unwrap().to_string();
+    let (nx, ny) = (3f64.sqrt() / 2.0, 0.5);
+    let (foot, along) = ([500.0 * nx, 500.0 * ny], [-ny * 300.0, nx * 300.0]);
+    let line = run(&mut s, "sketch.line", json!({"points": [[foot[0] - along[0], foot[1] - along[1]], [foot[0] + along[0], foot[1] + along[1]]]}));
+    let line = line["curves"][0].as_str().unwrap_or_else(|| panic!("{line}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": line})]);
+    let want = 500.0 - 190_000f64.sqrt();
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    assert!(r.get("closest_exact").is_none(), "{r}");
+    let from = &r["from"];
+    let (x, y) = (from[0].as_f64().unwrap(), from[1].as_f64().unwrap());
+    assert!((x * x / 250_000.0 + y * y / 10_000.0 - 1.0).abs() < 1e-12, "{r}: the near point lies on the ellipse");
+    // The other way round reads the same.
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": line}), json!({"type": "sketch_curve", "id": e})]);
+    assert!(close(&r["distance_mm"], want, 1e-9), "{r}: want {want}");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [600, -5, -5], "body_name": "Block"}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "face", "body": "Block", "point": [600, 0, 0]})]);
+    assert!(close(&r["distance_mm"], 100.0, 0.5), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
+}
+
 /// #2668: a translated plate with an off-centre bore has a mass centre that moves away
 /// from the removed cylinder. Its volume, surface area and first moments are analytic.
 #[test]

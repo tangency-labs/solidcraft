@@ -17,6 +17,7 @@ use crate::schema::inspect::{
     MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
 };
 use crate::{Result, Sel, Session};
+use cad_geom::ellipse_distance::{Ellipse, Target};
 
 /// Geometry of a picked item, as points or triangles.
 enum Geo {
@@ -74,13 +75,15 @@ struct Item {
     exact: Option<Exact>,
 }
 
-/// A picked item's record edges or faces, whole body, point, or bounded sketch line.
+/// A picked item's record edges or faces, whole body, point, bounded sketch line, or sketch
+/// ellipse.
 enum Exact {
     Edges { body: String, edges: Vec<usize> },
     Faces { body: String, faces: Vec<usize> },
     Body { body: String },
     Point(Vec3),
     Segment { start: Vec3, end: Vec3 },
+    Ellipse(Ellipse),
 }
 
 /// The circle through a polyline's points (all on one within `tol`): a fallback for edges the
@@ -249,7 +252,10 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
             let length = solidcraft_kernel::curves::ellipse_length_in_plane(center.into(), major.into(), (*normal).into(), r).ok()?;
             let pts: Vec<Vec3> = sk.polyline(index).into_iter().map(|p| ss.plane.to_world(p)).collect();
             let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});
-            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact: None });
+            // Its distance to other items is found on the ellipse itself, not on the polyline
+            // drawn through it (#22981).
+            let exact = Ellipse::in_plane(center, major, normal, r).map(Exact::Ellipse);
+            return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact });
         }
         _ => return None,
     };
@@ -674,6 +680,21 @@ fn exact_min(a: &Shape, b: &Shape, anchor: Option<Vec3>, unbounded: (bool, bool)
     }
 }
 
+/// What a sketch ellipse is measured against exactly: a point, a straight line, a whole planar
+/// circle, a datum plane or another ellipse. `None` for anything else.
+fn ellipse_target(item: &Item, unbounded: bool) -> Option<Target> {
+    if let Some(Exact::Ellipse(e)) = &item.exact {
+        return Some(Target::Ellipse(*e));
+    }
+    match item.shape {
+        Shape::Point(p) => Some(Target::Point(p)),
+        Shape::Line { a, b } => Some(Target::Segment(a, b)),
+        Shape::Round { center, axis, radius, planar: true, .. } if item.shape.full() => Some(Target::Circle { center, axis, radius }),
+        Shape::Plane { point, normal } if unbounded => Some(Target::Plane { point, normal }),
+        _ => None,
+    }
+}
+
 /// An item's geometry as triangles for [`TriangleSet::closest`]: a straight edge or axis is one
 /// flat triangle along it, so it is measured as the whole segment, and a point is a triangle with
 /// all three corners at it.
@@ -967,6 +988,27 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             .filter(|(d, p, q)| d.is_finite() && p.is_finite() && q.is_finite())
         {
             out.set_closest(d, p, q);
+        }
+        // A sketch ellipse comes nearest where the ellipse itself does (#22981). Against an item
+        // whose distance from a point it can't give exactly, the answer stays the polyline's and
+        // is marked approximate.
+        let ellipse = |x: &Item| if let Some(Exact::Ellipse(e)) = &x.exact { Some(*e) } else { None };
+        if ellipse(a).is_some() || ellipse(b).is_some() {
+            let found = match (ellipse(a), ellipse(b)) {
+                (Some(e), _) => ellipse_target(b, unbounded(1)).and_then(|t| cad_geom::ellipse_distance::closest(&e, &t)),
+                (None, Some(e)) => {
+                    ellipse_target(a, unbounded(0)).and_then(|t| cad_geom::ellipse_distance::closest(&e, &t)).map(|(d, p, q)| (d, q, p))
+                }
+                (None, None) => None,
+            };
+            match found {
+                Some((d, p, q)) => out.set_closest(d, p, q),
+                None if out.distance_mm.is_some() => {
+                    out.closest_exact = Some(false);
+                    out.closest_note = Some("approximate, from the ellipse's drawn polyline".into());
+                }
+                None => {}
+            }
         }
         if let (Some((p, q)), Some(d)) = (far, max) {
             out.max = Some(d);
