@@ -1664,6 +1664,36 @@ impl ModelState {
     }
 }
 
+/// The joint origins on a face, an edge or a round face that one model state failed to resolve,
+/// by [`OriginFrames`]' key and the digest of what such a lookup reads of the design besides the
+/// model (`joints::lookup_digest`). A failure depends on every body of the state, not only the
+/// component's (a name the component lacks is looked for on all of them), so it is kept with the
+/// state itself: a copy of the state starts with none. Only the joint solves of a capture step
+/// keep them (`joints::keep_failures`): those states are held shared and never changed in place.
+#[derive(Debug, Default)]
+pub(crate) struct OriginFailures(std::sync::Mutex<OriginFailureMap>);
+
+/// [`OriginFailures`]' entries: by the design digest, then by the origin's key.
+type OriginFailureMap = std::collections::HashMap<u64, std::collections::HashMap<(String, u64, Vec<u64>), DocError>>;
+
+impl Clone for OriginFailures {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl OriginFailures {
+    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), scope: u64) -> Option<DocError> {
+        self.0.lock().ok()?.get(&scope)?.get(key).cloned()
+    }
+
+    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), scope: u64, error: DocError) {
+        if let Ok(mut failed) = self.0.lock() {
+            failed.entry(scope).or_default().insert(key, error);
+        }
+    }
+}
+
 /// The frames joint origins on a face, an edge or a round face resolved to, kept so that solving
 /// the joints again (a drive, a drag) does not search the bodies' triangles again for an origin
 /// whose bodies did not change. An entry is keyed by the origin's definition, its component and
@@ -1722,6 +1752,8 @@ pub struct ModelState {
     frame_bodies: std::sync::Weak<std::sync::Mutex<FrameBodies>>,
     /// Joint origins already resolved against bodies of this model (see [`OriginFrames`]).
     pub(crate) origin_frames: OriginFrames,
+    /// Joint origins a capture step failed to resolve against this very model (see [`OriginFailures`]).
+    pub(crate) origin_failures: OriginFailures,
     /// Cosmetic threads (from Thread features and threaded holes).
     pub threads: Vec<ThreadInfo>,
     /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
@@ -1942,6 +1974,7 @@ impl ModelState {
         let ModelState {
             frame_bodies,
             origin_frames,
+            origin_failures: _,
             threads,
             modelled_threads,
             bodies: _,
@@ -1974,6 +2007,7 @@ impl ModelState {
         ModelState {
             frame_bodies: frame_bodies.clone(),
             origin_frames: origin_frames.clone(),
+            origin_failures: OriginFailures::default(),
             threads: threads.clone(),
             modelled_threads: modelled_threads.clone(),
             bodies,
@@ -11031,6 +11065,9 @@ fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints:
     }
     #[cfg(test)]
     cost_tests::count(|c| c.step_joint_solves += 1);
+    // The states a capture step solves on are the evaluation's own, held shared: an origin that
+    // could not be found on one is not looked for again on it by the next evaluation.
+    let _failures = crate::joints::keep_failures();
     let mut sol = crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement);
     let all_resolved = sol.errors.is_empty();
     if !has_base_joints {
