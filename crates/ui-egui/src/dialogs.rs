@@ -1465,13 +1465,19 @@ impl Dialog {
     }
 
     /// A component picked in the browser is not a body selection. A command that takes bodies,
-    /// Move/Copy included, still starts with that component's bodies.
+    /// Move/Copy included, still starts with that component's bodies. New Component takes none
+    /// from the design's own row: that row stands for every body of the design, those of other
+    /// components too, which OK would move into the new component (#31308).
     fn take_component_bodies(app: &SolveApp, d: &mut Dialog) {
         if app.tree.picked_components.is_empty() {
             return;
         }
+        let new_component = matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::NewComponent { .. }));
         let mut names = Vec::new();
         for id in &app.tree.picked_components {
+            if new_component && *id == 0 {
+                continue;
+            }
             for name in crate::browser::bodies_of_component(app, *id) {
                 if !names.contains(&name) {
                     names.push(name);
