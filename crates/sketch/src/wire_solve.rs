@@ -1900,6 +1900,9 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         WireConstraintKind::Coincident { a, b } if a.wire == b.wire && drawn(&a.wire).is_some_and(|w| w.fit.len() <= 3) => {
             return bad(format!("`{}` cannot be joined to itself", a.wire));
         }
+        WireConstraintKind::Midpoint { p, line } if p.wire == *line => {
+            return bad("a line's own end can't be its midpoint: the line would shrink to a point".into());
+        }
         WireConstraintKind::PointOnLine { p, line } if p.wire == *line => return bad("a line's own end is already on it".into()),
         WireConstraintKind::Fix { at, .. } if !in_range3(*at) => return bad("3D point out of range".into()),
         WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } if a == b => {

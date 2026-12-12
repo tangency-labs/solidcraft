@@ -2962,3 +2962,20 @@ fn midpoint_3d_points_endpoints_and_planar_operands_follow_the_line() {
     );
     near((fit(&s, &w, 0) + fit(&s, &w, 1)) * 0.5, Vec3::ZERO);
 }
+
+#[test]
+fn midpoint_3d_rejects_own_end_without_collapsing_the_line() {
+    let mut s = Session::default();
+    sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[2,4,6],[10,12,14]]}))["curves"][0].as_str().unwrap().to_string();
+    let doc = s.doc.to_json();
+    let history = (s.undo.len(), s.redo.len());
+    for end in ["start", "end"] {
+        for p in [json!({"point":format!("{line}.{end}"),"line":line}), json!({"a":line,"b":format!("{line}.{end}")})] {
+            let e = s.execute("sketch.constraint.midpoint", &p).unwrap_err().to_string();
+            assert!(e.contains("a line's own end can't be its midpoint"), "{p}: {e}");
+            assert_eq!(s.doc.to_json(), doc, "{p}");
+            assert_eq!((s.undo.len(), s.redo.len()), history, "{p}");
+        }
+    }
+}
