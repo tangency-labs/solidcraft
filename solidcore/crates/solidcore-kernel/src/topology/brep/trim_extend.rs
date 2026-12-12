@@ -12,8 +12,9 @@
 //! copy of its plane (its domain widened to hold the new trim, its frame and orientation
 //! kept), and the result is checked valid.
 //!
-//! A face on a curved surface grows its trim the same way in the surface's parameter plane, the
-//! surface continued past its box where the new trim needs it ([`curved`]).
+//! A face on a curved surface grows its trim the same way, the plane's straight lines the
+//! surface's geodesics, the surface continued past its box where the new trim needs it
+//! ([`curved`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -23,6 +24,7 @@ use std::collections::BTreeMap;
 
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
+use crate::error::intersect::IntersectFailure;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -245,7 +247,7 @@ fn offset(k: &Kernel, c: &Curve, normal: Vec3, distance: f64, tol: f64) -> Resul
 }
 
 /// The point where the ray from `from` along `along` (unit) for `reach` first meets `curve`,
-/// past `tol` from `from`, and the parameter on `curve` there.
+/// past `tol` from `from`, and the parameter on `curve` there ([`first_crossing`]).
 fn hit(
     k: &Kernel,
     from: Point3,
@@ -254,21 +256,47 @@ fn hit(
     curve: &Curve,
     tol: f64,
 ) -> Result<(Point3, f64)> {
+    let never =
+        || unsupported("a neighbouring edge carried along its tangent never meets the moved edge");
     let ray = Curve::from(create_line_segment(from, from + along * reach)?);
-    let found = intersect_curves(k, &ray, curve, true).map_err(|_| {
-        unsupported("a neighbouring edge carried along its tangent never meets the moved edge")
-    })?;
+    match first_crossing(k, &ray, curve, from, tol) {
+        Ok(Some((p, t, _))) => Ok((p, t)),
+        _ => Err(never()),
+    }
+}
+
+/// The first point where `line` (a curve leaving `from`, on a parameter increasing away from
+/// it) meets `target` past `tol` from `from`: the point, its parameter on `target` and on
+/// `line`; `None` where they do not meet (the intersector's typed empty search). The one
+/// crossing a neighbour carried on meets the moved edge at, on a plane ([`hit`]) and on a curved
+/// surface ([`curved`]).
+pub(super) fn first_crossing(
+    k: &Kernel,
+    line: &Curve,
+    target: &Curve,
+    from: Point3,
+    tol: f64,
+) -> Result<Option<(Point3, f64, f64)>> {
+    let found = match intersect_curves(k, line, target, true) {
+        Ok(found) => found,
+        Err(e)
+            if matches!(
+                e.intersect_failure(),
+                Some(IntersectFailure::NoIntersection)
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     let points = found.points.unwrap_or_default();
-    let mut best: Option<(f64, Point3, f64)> = None;
-    for (p, t) in points.iter().zip(&found.params2) {
-        let d = (*p - from).length();
-        if d > tol && best.is_none_or(|(bd, _, _)| d < bd) {
-            best = Some((d, *p, *t));
+    let mut best: Option<(Point3, f64, f64)> = None;
+    for ((p, t2), t1) in points.iter().zip(&found.params2).zip(&found.params1) {
+        if (*p - from).length() > tol && best.is_none_or(|(_, _, b)| *t1 < b) {
+            best = Some((*p, *t2, *t1));
         }
     }
-    best.map(|(_, p, t)| (p, t)).ok_or_else(|| {
-        unsupported("a neighbouring edge carried along its tangent never meets the moved edge")
-    })
+    Ok(best)
 }
 
 /// Face `f` of `b`, on a plane, with its edge `e` (on
@@ -719,15 +747,21 @@ pub(crate) fn build_into(k: &mut Kernel, nb: &mut Brep, g: Grown) -> Result<Buil
             .evaluate_point(k, edge.interval.evaluate(0.5))?;
         by_ends.insert(ne, (nb.vertex(a)?.point, nb.vertex(z)?.point, middle));
     }
+    // within ten of the tolerance: the face constructor merges vertices and shares curves
+    // within its tolerance, and an edge's curve is within the tolerance of its vertices
     let close = |p: Point3, q: Point3| (p - q).length() <= 10.0 * tol;
-    let mut edges = Vec::new();
+    let mut edges: Vec<(EdgeId, EdgeId)> = Vec::new();
     let mut added = Vec::new();
-    for (from, a, z, curve) in ends {
-        let mut found = None;
-        for (&ne, &(p, q, middle)) in &by_ends {
+    // the edges taken, for a curve the loop runs along twice
+    let mut taken: BTreeMap<EdgeId, (Point3, Point3, Point3)> = BTreeMap::new();
+    let matching = |pool: &BTreeMap<EdgeId, (Point3, Point3, Point3)>,
+                    (a, z, curve): (Point3, Point3, &Curve)|
+     -> Option<EdgeId> {
+        pool.iter().find_map(|(&ne, &(p, q, middle))| {
             if !((close(p, a) && close(q, z)) || (close(p, z) && close(q, a))) {
-                continue;
+                return None;
             }
+            // a middle with no foot on the curve is not on it
             let on = curve.drop_point(
                 k,
                 &curve.natural_interval(),
@@ -736,18 +770,24 @@ pub(crate) fn build_into(k: &mut Kernel, nb: &mut Brep, g: Grown) -> Result<Buil
                 10.0 * tol,
                 None,
                 SolverOperation::Minimize,
-            )?;
-            if on.success && on.distance <= 10.0 * tol {
-                found = Some(ne);
-                break;
+            );
+            on.is_ok_and(|on| on.success && on.distance <= 10.0 * tol)
+                .then_some(ne)
+        })
+    };
+    for (from, a, z, curve) in ends {
+        if let Some(ne) = matching(&by_ends, (a, z, &curve)) {
+            if let Some(v) = by_ends.remove(&ne) {
+                taken.insert(ne, v);
             }
-        }
-        let found =
-            found.ok_or_else(|| unsupported("a curve of the extended trim made no edge"))?;
-        by_ends.remove(&found);
-        match from {
-            Some(old) => edges.push((old, found)),
-            None => added.push(found),
+            match from {
+                Some(old) => edges.push((old, ne)),
+                None => added.push(ne),
+            }
+        } else if matching(&taken, (a, z, &curve)).is_none() {
+            // not the second use of an edge the loop runs along twice (a seam: the
+            // constructor shares the two coincident curves as one edge)
+            return Err(unsupported("a curve of the extended trim made no edge"));
         }
     }
     Ok(Built { face, edges, added })

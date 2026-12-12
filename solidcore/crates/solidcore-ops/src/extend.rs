@@ -26,10 +26,11 @@
 //!
 //! A face on a curved surface that is not its surface's whole box, or whose edge is not all of
 //! one side of it (a trimmed edge), or that has holes, grows its trim within the surface the
-//! same way, in the surface's parameter plane, as the kernel's [`extend_trim_on_surface`]
-//! makes it: the edge moved `distance` outward across the surface (its geodesic offset), its
-//! neighbours carried along their tangents in the parameter plane to meet it, its holes kept,
-//! and the surface continued as asked past the sides of its box the new trim crosses.
+//! same way, the plane's straight lines the surface's geodesics, as the kernel's
+//! [`extend_trim_on_surface`] makes it: the edge moved `distance` outward across the surface
+//! (its geodesic offset), its neighbours carried on along the geodesics leaving their ends
+//! along their tangents to meet it, its holes kept, and the surface continued as asked past
+//! the sides of its box the new trim crosses.
 //!
 //! The edge is a record index ([`Order`]); which edge a pick means is the application's.
 
@@ -283,9 +284,9 @@ fn extension(
 ///   `how`; so is a whole one whose surface's widening is refused. A curved face that is not its
 ///   surface's whole box, has holes, or whose edge is not all of one side of the box (a trimmed
 ///   edge) grows its trim within its surface ([`extend_trim_on_surface`]: the edge moved
-///   `distance` outward across the surface, its neighbours carried along their tangents in the
-///   parameter plane), the surface continued past its box as `how` says where the new trim
-///   crosses it.
+///   `distance` outward across the surface, its neighbours carried on along the geodesics
+///   leaving their ends along their tangents), the surface continued past its box as `how` says
+///   where the new trim crosses it.
 /// - A sheet of several faces that are the pieces of one surface, as the kernel splits a
 ///   surface into faces ([`one_surface`]: a skin through a section with a double knot is two
 ///   faces): the edge all of one side of its face, that side on the side of the surface's whole
@@ -420,6 +421,11 @@ fn trim_grown(
     let made = match extend_trim(k, b, f, picked, distance) {
         Ok(made) => made,
         Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+        Err(SolidError::NotConverged { .. }) => {
+            return Ok(Err(Error::Unsupported(
+                "the moved edge or a corner's geodesic does not settle within a tenth of the body's tolerance",
+            )))
+        }
         Err(e) => return Ok(Err(refused(e))),
     };
     let mut r = made.brep;
@@ -432,8 +438,10 @@ fn trim_grown(
 
 /// [`one_face`] on a curved face trimmed within its surface by its trim
 /// ([`extend_trim_on_surface`]): the edge, on its outer loop, moved `distance` outward across the
-/// surface, its neighbours carried along their tangents in the parameter plane, the surface
-/// continued as `how` says past the sides of its box the new trim crosses.
+/// surface, its neighbours carried on along the geodesics leaving their ends along their
+/// tangents, the surface continued as `how` says past the sides of its box the new trim crosses.
+/// An offset or geodesic not within a tenth of the tolerance is `Unsupported` with its own
+/// reason (not the box route's `NotExact`: no distance is too far for it).
 fn curved_trim_grown(
     k: &mut Kernel,
     b: &Brep,
@@ -453,6 +461,11 @@ fn curved_trim_grown(
     let made = match extend_trim_on_surface(k, b, f, picked, distance, how) {
         Ok(made) => made,
         Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+        Err(SolidError::NotConverged { .. }) => {
+            return Ok(Err(Error::Unsupported(
+                "the moved edge or a corner's geodesic does not settle within a tenth of the body's tolerance",
+            )))
+        }
         Err(e) => return Ok(Err(refused(e))),
     };
     let mut r = made.brep;
@@ -652,6 +665,11 @@ fn side_extended(
         // a distance below the side's resolution is no extension
         Ok(None) => return Ok(Err(Error::NoEffect)),
         Err(e) if e.is_unported() || e.is_cancelled() => return Err(e),
+        Err(SolidError::NotConverged { .. }) => {
+            return Ok(Err(Error::Unsupported(
+                "the moved edge or a corner's geodesic does not settle within a tenth of the body's tolerance",
+            )))
+        }
         Err(e) => return Ok(Err(refused(e))),
     };
     let mut r = made.brep;
