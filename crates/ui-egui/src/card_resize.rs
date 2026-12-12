@@ -171,7 +171,7 @@ pub(crate) enum Border {
         started: bool,
         moved: egui::Vec2,
     },
-    /// A double-click on an edge returns that edge's axes to their automatic size.
+    /// A double-click on the window's header returns it to its automatic size.
     Reset {
         x: bool,
         y: bool,
@@ -182,9 +182,12 @@ impl CardSize {
     /// A free window's eight resize zones (#26058 review): along its outer edge `window`, the
     /// frame drawn round it, each edge and the corners where two meet, so it resizes in every
     /// direction. Read inside the window, after its body; they publish `<handle>:resize:<n|s|w|
-    /// e|nw|ne|sw|se>`.
-    pub fn border(&self, ui: &mut egui::Ui, window: egui::Rect) -> Border {
-        border(ui, self.handle, window)
+    /// e|nw|ne|sw|se>`. `header` is the part of the title band that moves the window (without
+    /// its buttons): it shows the grab hand, and a double-click there returns the window to its
+    /// automatic size (`<handle>:resize:header`). It takes only clicks, so a drag on it still
+    /// moves the window.
+    pub fn border(&self, ui: &mut egui::Ui, window: egui::Rect, header: egui::Rect) -> Border {
+        border(ui, self.handle, window, header)
     }
 
     /// Keep what the border asked for, as [`CardSize::apply`] keeps an edge's drag: `width` is the
@@ -227,7 +230,7 @@ impl CardSize {
     }
 }
 
-fn border(ui: &mut egui::Ui, handle: &str, window: egui::Rect) -> Border {
+fn border(ui: &mut egui::Ui, handle: &str, window: egui::Rect, header: egui::Rect) -> Border {
     let t = solidcraft_theme::Tokens::get();
     let (e, c) = (t.space_6, t.space_6 * 2.0);
     if !window.is_finite() || window.width() < c * 3.0 || window.height() < c * 3.0 {
@@ -250,17 +253,28 @@ fn border(ui: &mut egui::Ui, handle: &str, window: egui::Rect) -> Border {
     ui.scope(|ui| {
         ui.set_clip_rect(w);
         let pointer = ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()));
+        // The header first: the edges' zones along its top and sides win over it.
+        let header = header.intersect(w);
+        if header.is_positive() {
+            crate::scenario::publish_target(&format!("{handle}:resize:header"), header);
+            let response = ui.interact(header, ui.make_persistent_id((handle, "card_header")), egui::Sense::click());
+            if response.hovered() {
+                let down = ui.input(|i| i.pointer.primary_down());
+                ui.ctx().set_cursor_icon(if down { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            }
+            if response.double_clicked() {
+                out = Border::Reset { x: true, y: true };
+            }
+        }
         // egui's hit test gives a point to the zone registered last: a corner over its edges.
         for (name, rect, x, y, cursor) in zones {
             let id = ui.make_persistent_id((handle, "card_border", name));
             crate::scenario::publish_target(&format!("{handle}:resize:{name}"), rect);
-            let response = ui.interact(rect, id, egui::Sense::click_and_drag()).on_hover_cursor(cursor);
+            let response = ui.interact(rect, id, egui::Sense::drag()).on_hover_cursor(cursor);
             if response.dragged() {
                 ui.ctx().set_cursor_icon(cursor);
             }
-            if response.double_clicked() {
-                out = Border::Reset { x: x != 0, y: y != 0 };
-            } else if response.dragged()
+            if response.dragged()
                 && let (Some(origin), Some(at)) = pointer
             {
                 let moved = at - origin;

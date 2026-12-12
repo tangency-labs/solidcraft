@@ -170,16 +170,17 @@ fn the_show_hide_key_acts_on_the_selected_nodes_over_the_graph() {
 }
 
 /// The window's outer edge resizes it every way: the bottom-right corner grows it down and right;
-/// the top-left corner grows it up and left, its bottom-right corner staying put. The graph grows
-/// with it.
+/// the top-left corner grows it up and left, its bottom-right corner staying put. The graph keeps
+/// its zoom and its place on screen: the window shows more of it (#26058 review).
 #[test]
 fn the_window_resizes_by_its_outer_edge_in_every_direction() {
-    let (mut h, plate, _, _) = plate();
+    let (mut h, plate, round, _) = plate();
     pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
     h.frames(3);
     let window = || window_rect_now().expect("the window is drawn");
     let canvas = || solidcraft_ui_registry::rect_of("relations:canvas").unwrap();
-    let (w0, c0) = (window(), canvas());
+    let node = || solidcraft_ui_registry::rect_of(&format!("relations:node:{round}")).unwrap();
+    let (w0, c0, n0) = (window(), canvas(), node());
     let se = solidcraft_ui_registry::handle_at("relations:resize:se").expect("the corner zone is drawn");
     assert!((se.x - w0.right()).abs() < 12.0 && (se.y - w0.bottom()).abs() < 12.0, "on the window's own corner: {se:?} {w0:?}");
     h.step(&json!({"drag": [[se.x, se.y], [se.x + 100.0, se.y + 50.0]], "steps": 6})).unwrap();
@@ -187,6 +188,8 @@ fn the_window_resizes_by_its_outer_edge_in_every_direction() {
     let (w1, c1) = (window(), canvas());
     assert!(c1.width() > c0.width() + 80.0 && c1.height() > c0.height() + 40.0, "{c0:?} → {c1:?}");
     assert!((w1.left() - w0.left()).abs() < 1.0 && (w1.top() - w0.top()).abs() < 1.0, "the top-left stays: {w0:?} → {w1:?}");
+    let n1 = node();
+    assert!((n1.size() - n0.size()).length() < 0.5 && (n1.center() - n0.center()).length() < 1.0, "the graph stays as it was: {n0:?} → {n1:?}");
 
     let nw = solidcraft_ui_registry::handle_at("relations:resize:nw").unwrap();
     h.step(&json!({"drag": [[nw.x, nw.y], [nw.x - 60.0, nw.y - 30.0]], "steps": 6})).unwrap();
@@ -194,6 +197,41 @@ fn the_window_resizes_by_its_outer_edge_in_every_direction() {
     let w2 = window();
     assert!(w2.width() > w1.width() + 40.0 && w2.height() > w1.height() + 20.0, "{w1:?} → {w2:?}");
     assert!((w2.right() - w1.right()).abs() < 2.0 && (w2.bottom() - w1.bottom()).abs() < 2.0, "the bottom-right stays: {w1:?} → {w2:?}");
+    let n2 = node();
+    assert!((n2.size() - n0.size()).length() < 0.5 && (n2.center() - n0.center()).length() < 2.0, "the graph stays as it was: {n0:?} → {n2:?}");
+}
+
+/// The header shows the grab hand and moves the window; a double-click on it takes back the
+/// automatic size, both ways.
+#[test]
+fn the_header_moves_the_window_and_a_double_click_takes_back_its_size() {
+    let (mut h, plate, _, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.frames(3);
+    let window = || window_rect_now().expect("the window is drawn");
+    let w0 = window();
+    let header = solidcraft_ui_registry::handle_at("relations:resize:header").expect("the header is drawn");
+    h.step(&json!({"move": [header.x, header.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.output.cursor_icon, egui::CursorIcon::Grab, "the hand, as over other dialogs' headers");
+
+    let se = solidcraft_ui_registry::handle_at("relations:resize:se").unwrap();
+    h.step(&json!({"drag": [[se.x, se.y], [se.x + 100.0, se.y + 50.0]], "steps": 6})).unwrap();
+    h.frames(3);
+    assert!(window().width() > w0.width() + 80.0, "resized first");
+
+    let header = solidcraft_ui_registry::handle_at("relations:resize:header").unwrap();
+    h.step(&json!({"click": [header.x, header.y], "double": true})).unwrap();
+    h.frames(3);
+    let w1 = window();
+    assert!((w1.size() - w0.size()).length() < 1.0, "back to the automatic size: {w0:?} → {w1:?}");
+
+    let header = solidcraft_ui_registry::handle_at("relations:resize:header").unwrap();
+    h.step(&json!({"drag": [[header.x, header.y], [header.x - 80.0, header.y + 40.0]], "steps": 6})).unwrap();
+    h.frames(3);
+    let w2 = window();
+    assert!((w2.min - (w1.min + vec2(-80.0, 40.0))).length() < 3.0, "the header drag moved it: {w1:?} → {w2:?}");
+    assert!((w2.size() - w1.size()).length() < 1.0, "without resizing it");
 }
 
 fn window_rect_now() -> Option<egui::Rect> {

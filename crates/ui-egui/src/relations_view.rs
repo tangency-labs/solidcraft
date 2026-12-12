@@ -88,6 +88,9 @@ pub struct RelationsView {
     hovered: bool,
     /// Where the window was drawn on the last frame: the model view takes no pointer input there.
     window: Option<Rect>,
+    /// Where the graph was drawn on the last frame: resizing the window leaves the graph's zoom
+    /// and its place on screen alone.
+    canvas: Option<Rect>,
     /// The graph's own drag under way (which button pans or zooms, a CATIA chord), kept apart
     /// from the model view's.
     drag: Drag,
@@ -161,6 +164,7 @@ impl RelationsView {
             boxsel: None,
             hovered: false,
             window: None,
+            canvas: None,
             drag: Drag::default(),
         }
     }
@@ -529,8 +533,20 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
     solidcraft_ui_registry::publish_target("relations:canvas", rect);
     view.hovered = response.contains_pointer();
 
-    let mut cam = view.cam.filter(|_| !view.fit).unwrap_or_else(|| fitted(rect, &g));
+    let kept = view.cam.filter(|_| !view.fit);
+    let mut cam = kept.unwrap_or_else(|| fitted(rect, &g));
     view.fit = false;
+    // A resized window shows more or less of the graph, at the same zoom and where it was on
+    // screen (#26058 review): the camera's scale goes with the canvas height otherwise.
+    if let Some(was) = view.canvas.replace(rect)
+        && kept.is_some()
+        && was.size() != rect.size()
+    {
+        let v = View::of(&cam, was);
+        if v.scale.is_finite() && v.scale > 0.0 {
+            cam = camera(rect, [(rect.center().x - v.pan.x) / v.scale, (v.pan.y - rect.center().y) / v.scale], v.scale);
+        }
+    }
     let mut box_free = true;
     if view.boxsel.is_none() {
         let (free, fit) = navigate(app, ui, rect, &response, &mut cam, &mut view.drag);
@@ -618,6 +634,8 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
 
     // Drawing.
     let p = ui.painter_at(rect);
+    // The model view's background (the user's own gradient too), so the graph reads as a view.
+    solidcraft_viewport_egui::paint_background(&p, rect, t.viewport_top, t.viewport_middle, t.viewport_bottom);
     p.rect_stroke(rect, CornerRadius::same(t.radius_sm), Stroke::new(1.0, t.border), StrokeKind::Inside);
     let hover = response.hover_pos();
     let rect_of = |key: &NodeKey| g.nodes.iter().position(|n| n.key == *key).map(|i| rects[i]);
@@ -741,9 +759,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let (closed, action) =
         ui_kit::Window::new(window_id, "graph", &title).cards(width / t.form_card_width).actions("", tr!("ui.close"), None).show(ctx, true, |ui| {
             canvas(app, ui, &mut view, height);
-            // Its outer edge resizes it every way, as far as it was drawn on the last frame.
+            // Its outer edge resizes it every way, as far as it was drawn on the last frame; its
+            // header, left of the close button, moves it and takes back the automatic size.
             if let Some(window) = view.window {
-                border = SIZE.border(ui, window);
+                let close = t.space_8 + t.form_close_size + t.space_4;
+                let header = egui::Rect::from_min_max(window.min, egui::pos2(window.right() - close, window.top() + ui_kit::header_height()));
+                border = SIZE.border(ui, window, header);
             }
             layer = Some(ui.layer_id());
         });
