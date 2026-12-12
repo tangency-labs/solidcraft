@@ -317,6 +317,8 @@ pub(crate) mod import_report;
 mod module_host;
 mod modules;
 pub mod mouse_gesture;
+#[cfg(test)]
+mod split_face_dialog_tests;
 use solidcraft_ui_kit::nav_bar;
 pub(crate) mod navigation;
 pub use solidcraft_ui_kit::navigation_bar;

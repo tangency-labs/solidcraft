@@ -426,6 +426,75 @@ fn split_face_by_a_3d_spline_across_a_curved_sheet() {
     assert_eq!((wires.clone(), direction.map(|d| d.0)), (vec![w], Some(solidcraft_kernel::api::record::Vec3::Y)));
 }
 
+/// A direction's length does not matter: the spline above swept along [0, 1e-13, 0] makes the
+/// same split as along [0, 1, 0] (300.45 mm² on the near side), and is saved as given.
+#[test]
+fn a_tiny_split_direction_splits_as_its_unit_direction() {
+    let mut s = sheet();
+    let w = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[0, 0, 10], [20, 16, 0], [40, 0, 10]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 8, 15]], "body": "Sheet", "sketch": "Marks", "wires": [w], "direction": [0, 1e-13, 0]}));
+    let a = sheet_faces(&mut s);
+    let near = R * (10.0 * half() + (R * R * half() - 20.0 * 21.0) / 80.0);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!((a[0] - near).abs() <= 2e-3 * near, "{a:?} against {near}");
+    let solidcraft_doc::FeatureKind::SplitFace { direction, .. } = &s.doc.features.last().unwrap().kind else { panic!("a Split Face") };
+    assert_eq!(direction.map(|d| d.0), Some(solidcraft_kernel::api::record::Vec3::new(0.0, 1e-13, 0.0)));
+}
+
+/// A flat sketch's lines are swept along their direction's unit vector too: [0, 0, 1e-13] cuts the
+/// box's top into three pieces like [0, 0, 1] (8 kernel faces), and is saved as given.
+#[test]
+fn a_tiny_split_direction_on_a_flat_sketch_splits_as_its_unit_direction() {
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cuts"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 35]]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -5], [30, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 15, 20]], "body": "B", "sketch": "Cuts", "direction": [0, 0, 1e-13]}));
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 8, "two lines make three pieces of the top");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    let solidcraft_doc::FeatureKind::SplitFace { direction, .. } = &s.doc.features.last().unwrap().kind else { panic!("a Split Face") };
+    assert_eq!(direction.map(|d| d.0), Some(solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 1e-13)));
+}
+
+/// A design that holds a zero direction (the command never saves one) is refused when it is
+/// rebuilt, for a flat sketch and for a 3D curve alike: it does not fall back to the face's normal.
+#[test]
+fn a_saved_zero_split_direction_is_refused_not_replaced_by_the_normal() {
+    let zeroed = |s: &Session| {
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let Some(solidcraft_doc::FeatureKind::SplitFace { direction, .. }) = doc.features.last_mut().map(|f| &mut f.kind) else {
+            panic!("a Split Face")
+        };
+        *direction = Some(solidcraft_doc::Dir(solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0)));
+        let reopened = crate::session_new(doc);
+        let id = reopened.doc.features.last().unwrap().id;
+        reopened.model.result(id).and_then(|r| r.error.clone())
+    };
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cuts"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 15, 20]], "body": "B", "sketch": "Cuts", "direction": [0, 0, 1]}));
+    let flat = zeroed(&s);
+    assert!(flat.as_ref().is_some_and(|e| e.contains("zero")), "{flat:?}");
+
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[5, 15, 20], [35, 15, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 10, 20]], "body": "B", "sketch": "Marks", "direction": [0, 0, 1]}));
+    assert_eq!(faces_volume(&mut s, "B").0, 7);
+    let curve = zeroed(&s);
+    assert!(curve.as_ref().is_some_and(|e| e.contains("zero")), "{curve:?}");
+}
+
 /// The sheet's own cross-section at z = 15 as a 3D arc from edge to edge: swept along the mean
 /// normal of the sheet at it (the default, in the arc's plane), it halves the sheet.
 #[test]
@@ -497,6 +566,40 @@ fn split_face_by_a_3d_line_on_a_placed_body() {
     assert!(close(a[0], 300.0) && close(a[5], 900.0), "{a:?}");
 }
 
+/// A flat sketch and the box it splits in a component turned 90° about Z, the split made at the
+/// top level: the sketch is on the component's XZ plane, whose normal is world X once turned, and
+/// world X is given as the direction. The sketch's lines (x = 10 and x = 30 in the component) cut
+/// the box's 40 × 20 front into 200, 400 and 200 mm², as they do with no direction. The front is
+/// picked where it is shown. The sketch and the direction are read in the body's frame, so the
+/// direction is not taken for one along the sketch's plane.
+#[test]
+fn a_flat_sketch_in_a_turned_component_splits_along_a_world_direction() {
+    let split = |direction: Option<[f64; 3]>| {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Cuts"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, -30], [10, 30]]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, -30], [30, 30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg"}));
+        // The front (y = 0 in the component), picked where it is shown, as faces are: turned 90°
+        // about Z, its point (20, 0, 10) is at (0, 20, 10) in the world.
+        let mut p = json!({"faces": [[0, 20, 10]], "body": "B", "sketch": "Cuts"});
+        if let Some(d) = direction {
+            p["direction"] = json!(d);
+        }
+        run(&mut s, "solid.split_face", p);
+        body_faces(&mut s, "B")
+    };
+    for direction in [None, Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0])] {
+        let a = split(direction);
+        assert_eq!(a.len(), 8, "{direction:?}: {a:?}");
+        assert!(close(a[0], 200.0) && close(a[1], 200.0) && close(a[2], 400.0), "{direction:?}: {a:?}");
+    }
+}
+
 /// The areas of body `b`'s faces, smallest first.
 fn body_faces(s: &mut Session, b: &str) -> Vec<f64> {
     let f = run(s, "model.faces", json!({"body": b}));
@@ -533,6 +636,42 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
 
     // The same placement: nothing is built again.
     s.doc_mut().body_offsets.insert("B".into(), offset);
+    s.doc_mut().body_offsets.insert("Other".into(), solidcraft_doc::rigid(Vec3::new(0.0, 50.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    s.refresh();
+    assert_eq!(s.model.last_recomputed, 0, "an unchanged placement of B reuses the split");
+    let a = body_faces(&mut s, "B");
+    assert!(close(a[0], 240.0) && close(a[5], 960.0), "{a:?}");
+}
+
+/// The same with a flat sketch's line at x = 10 on the root's XY plane: moving only the body 2 mm
+/// along +X puts the line at x = 8 in the body's own frame, so the split is built again there
+/// (240 and 960 mm²), and the design opened afresh gives the same faces. Moving another body leaves
+/// the split as it was.
+#[test]
+fn split_face_by_a_flat_sketch_line_follows_its_body_offset() {
+    use solidcraft_kernel::api::record::Vec3;
+    let mut s = boxed();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cuts"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 15, 20]], "body": "B", "sketch": "Cuts"}));
+    let a = body_faces(&mut s, "B");
+    assert!(close(a[0], 300.0) && close(a[5], 900.0), "{a:?}");
+
+    let offset = solidcraft_doc::rigid(Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("B".into(), offset);
+    s.refresh();
+    assert!(s.model.last_recomputed >= 1, "the split is built again");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let incremental = body_faces(&mut s, "B");
+    assert_eq!(incremental.len(), 7, "{incremental:?}");
+    assert!(close(incremental[0], 240.0) && close(incremental[5], 960.0), "{incremental:?}");
+    let mut fresh = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let fresh = body_faces(&mut fresh, "B");
+    assert_eq!(fresh.len(), incremental.len(), "{fresh:?} against {incremental:?}");
+    assert!(fresh.iter().zip(&incremental).all(|(a, b)| close(*a, *b)), "{fresh:?} against {incremental:?}");
+
     s.doc_mut().body_offsets.insert("Other".into(), solidcraft_doc::rigid(Vec3::new(0.0, 50.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
     s.refresh();
     assert_eq!(s.model.last_recomputed, 0, "an unchanged placement of B reuses the split");

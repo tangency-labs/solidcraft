@@ -8302,13 +8302,13 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 }
             }
         }
-        // Split Face by 3D curves moves the curves (from their sketch's frame) and its direction
-        // (from its own) into the frame the target body is stored in, its offset included: moving
-        // the body, or the sketch's component, relative to this feature splits it again. Without
-        // a named body it splits the one nearest its faces, so every body's placement is read.
-        FeatureKind::SplitFace { body, tool: None, sketch: Some(sid), wires, .. }
-            if !wires.is_empty() || st.is_none_or(|st| sketch_splits_with_wires(st, sid.0)) =>
-        {
+        // Split Face by a sketch, 3D curves and planar curves alike, moves the sketch (from its
+        // own component's frame) and its direction (from this feature's) into the frame the target
+        // body is stored in, its offset included ([`split_face_frames`]): moving the body, or the
+        // sketch's component, relative to this feature splits it again; unchanged placements reuse
+        // it. Without a named body it splits the one nearest its faces, so every body's placement
+        // is read. This feature's own frame is the one everything is hashed relative to.
+        FeatureKind::SplitFace { body, tool: None, sketch: Some(sid), .. } => {
             match (st, body) {
                 (_, Some(name)) => reads.placed_body(st, name),
                 (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
@@ -12054,6 +12054,29 @@ pub(crate) fn point(vals: &BTreeMap<String, Value>, p: &crate::PointExpr) -> Res
     let [x, y, z] = p;
     let v = Vec3::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?, val(vals, z, Kind::Length)?);
     if [v.x, v.y, v.z].iter().all(|c| c.is_finite() && c.abs() < 1e9) { Ok(v) } else { Err(DocError::Invalid("the position is out of range".into())) }
+}
+
+/// A Split Face's saved sweep direction as its unit vector, so its length never matters: none
+/// when it is omitted (the face's normal is used), refused when it has no direction (zero, or not
+/// finite) instead of falling back to the normal.
+fn split_face_direction(direction: &Option<crate::Dir>) -> Result<Option<Vec3>> {
+    let Some(d) = direction else { return Ok(None) };
+    crate::unit_direction(d.0)
+        .map(Some)
+        .ok_or_else(|| DocError::Invalid("Split Face: the direction is zero: give it a direction [x, y, z] that isn't [0, 0, 0]".into()))
+}
+
+/// The placements a Split Face's sketch tool is read with, into the frame its target body `mb`
+/// is stored in (its component's placement and its own offset): the inverse of the body's world
+/// placement, the sketch's own frame (its component's) to the body's, and the split feature's
+/// frame (`consumer`, where its direction is given) to the body's.
+fn split_face_frames(doc: &Document, mb: &ModelBody, ss: &SolvedSketch, consumer: u64) -> Result<(Mat, Mat, Mat)> {
+    let inverse =
+        crate::mat_inverse(&body_world(doc, mb)).ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
+    let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
+    let sketch_to_body = crate::mat_mul(&inverse, &doc.component_transform(owner));
+    let along = crate::mat_mul(&inverse, &doc.component_transform(consumer));
+    Ok((inverse, sketch_to_body, along))
 }
 
 /// A primitive's axis (#18822) or a hole's direction: its components evaluated as unitless
@@ -30642,13 +30665,11 @@ fn eval_feature_kind(
                     // The 3D curves, and the direction (given in this feature's frame), in the
                     // frame the target body is stored in (its component's placement and its own
                     // offset), each curve as its exact segments.
-                    let inverse = crate::mat_inverse(&body_world(doc, &mb))
-                        .ok_or_else(|| DocError::Invalid(format!("the placement of `{}` cannot be inverted", mb.name)))?;
-                    let owner = doc.feature(ss.feature).map(|o| o.component).unwrap_or(0);
-                    let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
-                    let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
+                    let (inverse, sketch_to_body, along) = split_face_frames(doc, &mb, ss, f.component)?;
+                    let ss = path_with_frame(ss, &sketch_to_body, &inverse)?;
                     let picked_wires = split_wires(&ss, wires)?;
-                    kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
+                    let unit = split_face_direction(direction)?;
+                    kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?
                 }
                 (None, Some(sid)) => {
                     let ss = require_sketch(doc, st, sid.0, "sketch")?;
@@ -30669,7 +30690,11 @@ fn eval_feature_kind(
                     if curves.is_empty() {
                         return Err(DocError::Invalid(format!("sketch `{}` has no curves to split with", ss.name)));
                     }
-                    kernel::SplitTool::Curves { plane: ss.plane, curves, along: direction.map(|d| d.0) }
+                    // The sketch's plane and the direction in the body's frame, as for 3D curves.
+                    let (_, sketch_to_body, along) = split_face_frames(doc, &mb, ss, f.component)?;
+                    let plane = placed_plane(&sketch_to_body, &ss.plane)?;
+                    let unit = split_face_direction(direction)?;
+                    kernel::SplitTool::Curves { plane, curves, along: unit.map(|d| crate::apply_vector(&along, d)) }
                 }
                 (None, None) => kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?),
             };
