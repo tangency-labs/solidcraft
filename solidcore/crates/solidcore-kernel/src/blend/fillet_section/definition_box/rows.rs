@@ -46,7 +46,7 @@ use super::super::interval::{cmax, cmin, Ivl};
 use super::super::series::{GnScalar, VSer, MAX_S, V3};
 use super::super::station::{knot, span, Nurbs, Partials};
 use super::super::tay::{TayN, TayScalar};
-use super::super::taylor_model::Tm;
+use super::super::taylor_model::TmN;
 use super::{
     box_st, def_piece_at, definition_partials_naive, leader_parts, partials_on, DefPiece,
     GnDefFace, OP,
@@ -60,6 +60,12 @@ const AT: usize = MAX_S;
 /// The rows' coefficients a leaf holds over itself: orders `0..=AT`, so a box's partials to
 /// total order `MAX_S`.
 const OVER: usize = MAX_S + 1;
+
+/// The coefficients of the Taylor models the rows over a leaf are made on (degree 2): the
+/// rails and the centre share their travel along the leaf to first order, which these keep;
+/// the rest of a coefficient's change over a leaf is in the model's remainder, and a model's
+/// product costs with the square of its length.
+const MODEL: usize = 3;
 
 /// The most halvings of a leaf whose rows are not enclosed (on the round of #13644 every
 /// leaf is proved after one).
@@ -662,10 +668,10 @@ fn prove(
         })
     };
     let delta = (s - Ivl::from(mid)).mag();
-    let tm = |vm: &VSer<Ivl>, vo: &VSer<Ivl>| -> [TayN<Tm, OVER>; 3] {
+    let tm = |vm: &VSer<Ivl>, vo: &VSer<Ivl>| -> [TayN<TmN<MODEL>, OVER>; 3] {
         from_fn(|q| {
             let c: [Ivl; AT] = from_fn(|i| coeff(vm, q, i));
-            centred_tm_n::<OVER>(&c, coeff(vo, q, AT), AT, delta)
+            centred_tm_n(&c, coeff(vo, q, AT), AT, delta)
         })
     };
     let (centre_at, centre_tm) = (at(mc), tm(mc, wc));

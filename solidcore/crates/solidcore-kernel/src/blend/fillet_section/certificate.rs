@@ -184,7 +184,7 @@ use super::station::{
 use super::tay::{
     gn_half_angle, gn_invert, gn_target, tay_sqrt, GnAreaCells, Ring, Tay, TayN, TayScalar, TAY,
 };
-use super::taylor_model::Tm;
+use super::taylor_model::{Tm, TmN};
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Result, SolidError};
 use crate::geom::krawczyk::{contraction_in, k_operator, radii_in};
@@ -2917,15 +2917,21 @@ pub fn centred_tm(mid: &[Ivl], top: Ivl, kk: usize, delta: f64) -> Tay<Tm> {
     centred_tm_n(mid, top, kk, delta)
 }
 
-/// [`centred_tm`] with `N` coefficients, the caller's: those past `kk` are zero.
+/// [`centred_tm`] with `N` coefficients, the caller's (those past `kk` are zero), each a
+/// Taylor model of `D` coefficients (the powers past them bounded into its remainder).
 #[must_use]
-pub fn centred_tm_n<const N: usize>(mid: &[Ivl], top: Ivl, kk: usize, delta: f64) -> TayN<Tm, N> {
-    let mut r = TayN::<Tm, N>::zero();
+pub fn centred_tm_n<const N: usize, const D: usize>(
+    mid: &[Ivl],
+    top: Ivl,
+    kk: usize,
+    delta: f64,
+) -> TayN<TmN<D>, N> {
+    let mut r = TayN::<TmN<D>, N>::zero();
     let dl = Ivl::from(delta);
     let mut coeffs = [IZ; MAX_S + 2];
     for i in 0..N.min(kk + 1) {
         if i == kk {
-            r.set(i, Tm::constant(top));
+            r.set(i, TmN::constant(top));
             continue;
         }
         let mut pow = Ivl::from(1.0);
@@ -2944,7 +2950,7 @@ pub fn centred_tm_n<const N: usize>(mid: &[Ivl], top: Ivl, kk: usize, delta: f64
         if let Some(c) = coeffs.get_mut(j) {
             *c = Ivl::from(binom(kk, i)) * top * pow;
         }
-        r.set(i, Tm::from_poly(coeffs.get(..=j).unwrap_or(&[]), IZ));
+        r.set(i, TmN::from_poly(coeffs.get(..=j).unwrap_or(&[]), IZ));
     }
     r
 }
