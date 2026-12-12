@@ -2577,6 +2577,58 @@ fn shared_session_allows_document_activate_and_close_while_per_tab_refuses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A turn that opened saved designs behind the shown one closes them all by `document` at its end,
+/// the last one opened included: that is the tab the turn is attached to, and closing it was
+/// refused as "an Assistant turn is working on it" while every other tab closed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_closes_every_background_tab_it_opened_including_its_own() {
+    for shared in [false, true] {
+        let (mut app, tools_tx) = app_in_a_turn();
+        let ctx = egui::Context::default();
+        app.agent_chat.running_kind = Some(agents::Kind::Acp);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        let main_id = app.session.document_id.clone();
+        let mut opened = Vec::new();
+        for _ in 0..3 {
+            let mut design = solidcraft_engine::Session::default();
+            design.mark_saved();
+            opened.push(design.document_id.clone());
+            crate::documents::open_tab_behind(&mut app, design).unwrap();
+            // As a design the turn opens behind the shown one: the turn goes on in that tab.
+            let tab = app.docs.slot(app.docs.active + 1).expect("opened tab").tab;
+            crate::agent_chat::rebind_turn_to_background_tab(&mut app, tab);
+        }
+        let turn = app.agent_chat.active_turn().unwrap();
+
+        let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                pump_tools(app);
+                app.poll_control_jobs(&ctx);
+                app.drain_control(&ctx);
+                if let Ok(v) = rx.try_recv() {
+                    return v;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for assistant tool reply");
+                std::thread::yield_now();
+            }
+        };
+        for id in &opened {
+            let params = json!({"document_id": id, "then_activate": main_id});
+            let closed = pump(&mut app, ask(&tools_tx, "engine.execute", json!({"document": id, "command": "document.close", "params": params})));
+            assert_eq!(closed["ok"], true, "shared {shared}: {closed}");
+            assert_eq!(closed["result"]["closed_document_id"], json!(id), "shared {shared}: {closed}");
+        }
+        assert_eq!(app.docs.count(), 1, "shared {shared}");
+        assert_eq!(app.session.document_id, main_id, "shared {shared}");
+        assert_eq!(app.docs.closing_busy, None, "shared {shared}: no confirmation is asked");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "shared {shared}: the turn goes on");
+        assert_eq!(app.agent_chat.target_tab(), Some(app.docs.current_tab()), "shared {shared}: in the tab shown");
+    }
+}
+
 /// With `agent_shared_session` enabled (Part of #23624), `component.edit_in_place` and
 /// `component.finish_edit` execute mid-turn without deferring or cancelling the active turn, and
 /// update the parent assembly's linked component; per-tab mode still defers them until turn end.
@@ -10166,6 +10218,69 @@ fn shared_session_user_browse_while_busy_routes_to_target_tab_and_locks_composer
     crate::documents::close(&mut h.app, 0, true);
     assert!(h.app.agent_chat.turn.is_none(), "closing the target tab must end the busy shared turn");
     assert!(script.calls().iter().any(|c| c == "cancel"));
+}
+
+/// A request that names its `document` runs on that design once allowed, as it does without a
+/// question, even while the turn works on another tab in the background.
+#[test]
+fn an_allowed_request_follows_its_document_not_the_turns_tab() {
+    fn until_reply(app: &mut SolveApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            app.drain_control(ctx);
+            app.now += 1.0;
+            crate::agent_cursor::step(app, ctx);
+            crate::file_load::tick(app, ctx);
+            app.poll_control_jobs(ctx);
+            if let Ok(response) = reply.try_recv() {
+                return response;
+            }
+            assert!(std::time::Instant::now() < deadline, "the allowed request did not finish");
+            std::thread::yield_now();
+        }
+    }
+
+    let mut h = narrow_chat();
+    h.app.home.open = false;
+    h.app.preferences.ai_features = true;
+    h.app.preferences.agent_shared_session = true;
+    h.app.preferences.ai_permissions = agents::Mode::All;
+    h.app.agent_chat.backend = Some(Box::new(Script::default()));
+    h.app.agent_chat.state = Some(State::Ready);
+    let (tx, rx) = channel();
+    h.app.agent_chat.tools_rx = Some(rx);
+    h.app.session.doc_mut().name = "TabZero".into();
+    let mut tab_one = solidcraft_engine_app::session();
+    tab_one.doc_mut().name = "TabOne".into();
+    crate::documents::open_tab_behind(&mut h.app, tab_one).unwrap();
+
+    // The turn works on Tab 0; the user shows Tab 1.
+    let ctx = h.ctx.clone();
+    send(&mut h.app, &ctx, "build on tab zero".into());
+    crate::documents::switch(&mut h.app, 1);
+    assert_eq!(h.app.agent_chat.target_tab(), h.app.docs.slot(0).map(|s| s.tab));
+
+    // Without a question, a request naming Tab 1 runs on Tab 1.
+    let mut step = boxed(0.0);
+    step["document"] = json!("TabOne");
+    let direct = chat_tool(&mut h.app, &tx, &ctx, "engine.execute", step);
+    assert_eq!(direct["ok"], true, "{direct}");
+    assert_eq!(h.app.session.doc.features.len(), 1);
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty());
+
+    // Asked and allowed, the same request goes to the same design.
+    h.app.preferences.ai_permissions = agents::Mode::Ask;
+    let mut step = boxed(20.0);
+    step["document"] = json!("TabOne");
+    let reply = ask(&tx, "engine.execute", step);
+    pump_tools(&mut h.app);
+    assert_eq!(h.app.agent_chat.waiting(), 1, "a modelling command asks");
+    let id = h.app.agent_chat.held[0].id;
+    approve(&mut h.app, id, true);
+    let allowed = until_reply(&mut h.app, &ctx, &reply);
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    assert_eq!(h.app.session.doc.features.len(), 2, "the allowed request runs on the tab its `document` names");
+    assert!(h.app.docs.slot(0).expect("Tab 0 in background").session.doc.features.is_empty(), "the turn's own tab stays untouched");
 }
 
 /// In per-tab mode (`agent_shared_session == false`), `view.next_tab` and `view.previous_tab`
