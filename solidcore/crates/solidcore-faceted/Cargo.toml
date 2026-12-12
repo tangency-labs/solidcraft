@@ -1,0 +1,17 @@
+[package]
+name = "solidcore-faceted"
+description = "solidcore's faceted layer: the facets and profile sweeps of interchange files, and indexed-mesh reduction"
+edition.workspace = true
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+rust-version.workspace = true
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+# A closed mesh's mass properties, which faceted_exchange::mesh re-exports.
+cad-geom = { version = "0.1.0", path = "../cad-geom" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,1 @@
+offset: an offset face's intersection across a revolved profile's crease is one curve, not pieces stopping at it
