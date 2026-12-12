@@ -171,6 +171,11 @@ impl<'a> RowFace<'a> {
 
     /// The leaves of the net's piece `kk` along s, built on the first read.
     fn leaves_of(&mut self, k: &Kernel, net: &Nurbs, kk: usize) -> Result<&[Leaf]> {
+        // a piece the net has (`kk + 1` one of its knots), before anything is sized by it
+        let knots = if self.def.swapped { &net.v } else { &net.u };
+        if kk >= knots.len().saturating_sub(1) {
+            return Ok(&[]);
+        }
         if self.leaves.len() <= kk {
             self.leaves.resize(kk + 1, None);
         }
@@ -319,6 +324,7 @@ pub fn rows_partials(
         if leaf.s.lo > s.hi {
             break;
         }
+        k.check_cancelled(OP)?;
         let (lo, hi) = (cmax(s.lo, leaf.s.lo), cmin(s.hi, leaf.s.hi));
         if !(lo < hi || (point && lo == hi)) {
             continue;
@@ -365,11 +371,17 @@ pub fn rows_partials(
 }
 
 /// `a + b p` where it is a float exactly: the product's rounding error zero (by a fused
-/// multiply-add, exact where that error is a normal float) and the sum's (Knuth's two-sum).
+/// multiply-add) and the sum's (Knuth's two-sum). The fused residual is the product's error
+/// exactly where that error is a float: the exact product is a multiple of `ulp(b) ulp(p)`,
+/// at least the smallest subnormal `2^-1074` where `|b p| >= 2^-968` (for normal `b` and
+/// `p`, `|b p| < 2^(e_b + e_p + 2)` gives `e_b + e_p >= -969`, so that unit
+/// `2^(e_b + e_p - 104)` is at least `2^-1073`; a subnormal factor needs the other past
+/// `2^54`, an ulp of at least 4). Below it the residual may round to zero though the product
+/// was rounded.
 fn exact_image(a: f64, b: f64, p: f64) -> Option<f64> {
     let prod = b * p;
     let zero = b == 0.0 || p == 0.0;
-    let normal = zero || prod.abs() >= f64::MIN_POSITIVE / f64::EPSILON;
+    let normal = zero || prod.abs() >= 4.0 * f64::MIN_POSITIVE / f64::EPSILON;
     if !normal || b.mul_add(p, -prod) != 0.0 {
         return None;
     }
@@ -731,7 +743,13 @@ fn prove(
         let d = middle(c.get(1));
         sum + d * d
     });
+    // (where both are zero, no width of s: the box's extent across the arc halves no leaf)
     let across = crate::geom::vector3d::sqrt(chord) / crate::geom::vector3d::sqrt(speed);
+    let across = if across.is_nan() {
+        f64::INFINITY
+    } else {
+        across
+    };
     // the speed the round moves at along s: the centre's or a rail's about it, the largest
     let rail = |h: &[[Ivl; AT]; 4]| {
         h.iter().take(3).fold(0.0_f64, |sum, c| {
@@ -752,7 +770,7 @@ fn prove(
         term *= delta;
     }
     let resolved = term <= RESOLVED * moves;
-    Ok((finite && !across.is_nan()).then_some(Proved {
+    Ok(finite.then_some(Proved {
         mid,
         centre_at,
         centre_over,

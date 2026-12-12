@@ -2929,7 +2929,7 @@ pub fn centred_tm_n<const N: usize, const D: usize>(
     let mut r = TayN::<TmN<D>, N>::zero();
     let dl = Ivl::from(delta);
     let mut coeffs = [IZ; MAX_S + 2];
-    for i in 0..N.min(kk + 1) {
+    for i in 0..N.min(kk.saturating_add(1)) {
         if i == kk {
             r.set(i, TmN::constant(top));
             continue;
