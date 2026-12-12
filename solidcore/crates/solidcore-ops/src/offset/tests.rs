@@ -13364,3 +13364,98 @@ fn one_sided_thicken_of_planar_rectangle_with_from_points_edges() {
         }
     }
 }
+
+/// A cylinder of radius `r` from `base` for `h` along +x (`along_y` false) or +y (true), framed as
+/// SolidCraft's `solid.cylinder` frames one on an axis: the circle's x the horizontal Z x axis
+/// (+y for an axis along x, -x for one along y), its y the axis x that, and its seam turned
+/// 0.6131 from x (`SEAM_ANGLE`, `crates/kernel-solidcore/src/build.rs`).
+#[allow(clippy::disallowed_methods)] // the cylinder's placement, not ops geometry
+fn lying_cylinder(base: [f64; 3], r: f64, h: f64, along_y: bool) -> Body {
+    let c = make_cylinder([0.0; 3], r, h).unwrap();
+    let (s, k) = det::sin_cos(0.6131_f64);
+    let (ex, ey, n) = if along_y {
+        ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0])
+    } else {
+        ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+    };
+    let row = |a: f64, b: f64| [0, 1, 2].map(|i| a * ex[i] + b * ey[i]);
+    let (x, y) = (row(k, s), row(-s, k));
+    c.transform(&[
+        [x[0], x[1], x[2], 0.0],
+        [y[0], y[1], y[2], 0.0],
+        [n[0], n[1], n[2], 0.0],
+        [base[0], base[1], base[2], 1.0],
+    ])
+    .unwrap();
+    c
+}
+
+/// solidcore#3454, the shell of SolidCraft's `fuzz_seed_158_shell` (#24551), rebuilt from the
+/// issue's five steps: the box 27.5 x 57.5 x 10 less the cylinder r 5 along x about
+/// (y, z) = (0, -2.5) from x = 25 (a notch at the corner, its end wall x = 25), a tower
+/// 7.5 x 22.5 x 25 on top, and the cylinder r 3.75 along y about (x, z) = (27.5, -2.5) for
+/// y in [0, 17.5] joined across the box's end wall and the notch, 6.25 below the bottom. With
+/// its record order and the bottom face (z = 0) by its record index.
+fn crossed_cut_and_join_cylinders() -> (Body, Order, usize) {
+    let unite = |a, b| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let b = make_box([0.0; 3], [27.5, 57.5, 10.0]).unwrap();
+    let b = crate::boolean::boolean(
+        b,
+        lying_cylinder([25.0, 0.0, -2.5], 5.0, 17.5, false),
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let b = unite(b, make_box([12.5, 25.0, 0.0], [7.5, 22.5, 25.0]).unwrap());
+    let b = unite(b, lying_cylinder([27.5, 0.0, -2.5], 3.75, 17.5, true));
+    let o = order(&b);
+    let bottom = face(&b, &o, |bx| {
+        bx.min().z.abs() < 1e-9 && bx.max().z.abs() < 1e-9
+    });
+    (b, o, bottom)
+}
+
+/// The cavity of [`crossed_cut_and_join_cylinders`] shelled `t` inward open at its bottom, by
+/// the mitred construction (`docs/offset-and-shell.md` §5): each piece's faces move `t` into
+/// the material, so the cavity is ((box inset, from the open plane z = 0) u (tower inset)) less
+/// the cut cylinder grown to r 5 + t from x = 25 - t, u the join cylinder shrunk to r 3.75 - t
+/// for y in [t, 17.5 - t]. It lies inside the body, so the shell's volume is the body's less
+/// this one's.
+fn crossed_cylinders_cavity(t: f64) -> Body {
+    let boolean = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let inside = make_box([t, t, 0.0], [27.5 - 2.0 * t, 57.5 - 2.0 * t, 10.0 - t]).unwrap();
+    let tower = make_box(
+        [12.5 + t, 25.0 + t, 1.0],
+        [7.5 - 2.0 * t, 22.5 - 2.0 * t, 24.0 - t],
+    )
+    .unwrap();
+    let q = boolean(inside, tower, crate::BooleanOp::Union);
+    let cut = lying_cylinder([25.0 - t, 0.0, -2.5], 5.0 + t, 20.0, false);
+    let q = boolean(q, cut, crate::BooleanOp::Subtract);
+    let join = lying_cylinder([27.5, t, -2.5], 3.75 - t, 17.5 - 2.0 * t, true);
+    boolean(q, join, crate::BooleanOp::Union)
+}
+
+/// solidcore#3454: past a wall of 1/8 the offset of the edge between the notch's end wall and
+/// the join cylinder, x = 25 - t, z = -2.5 + sqrt((3.75 - t)^2 - (2.5 + t)^2), passes below the
+/// open plane z = 0, and the shell was refused (not a manifold solid at 0.126; at 0.5 "an edge
+/// of its offset closes to nothing", from 0.63 "a gap in its offset's loops cannot be
+/// bridged"). Up to 1/8 it builds. Each wall shells to a valid solid whose volume is the body's
+/// less the mitred cavity's.
+#[test]
+fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_face() {
+    all_fixes();
+    for t in [0.124, 0.126] {
+        let (body, o, bottom) = crossed_cut_and_join_cylinders();
+        let expected = volume(&body) - volume(&crossed_cylinders_cavity(t));
+        shell(&body, &o, &[bottom], -t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "wall {t}: {}", report.text);
+        let v = volume(&body);
+        assert!(rel(v, expected) < 1e-9, "wall {t}: {v} against {expected}");
+    }
+}
