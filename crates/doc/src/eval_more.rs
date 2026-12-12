@@ -629,7 +629,11 @@ fn rib_tool(
     // in `dir` meets the body, so the outline follows the wall down to the floor. Only where the
     // end touches the body; none when the end edge is in the open.
     let end_fill = |tip: Vec2, h: f64, dir: Vec2| -> Vec<Vec2> {
-        let touches = inside(tip, 0.0) || entry(tip - dir * nudge, dir, 2.0 * nudge + tol, 0.0).is_some();
+        // A curve often ends exactly on the wall's top edge, where a ray can slip past, so ask a
+        // hair down the end's edge. The rays meet the body's mesh, whose chords stand a little off a
+        // curved wall: reach past that.
+        let beside = tip + n * nudge.max(tol);
+        let touches = inside(beside, 0.0) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0).is_some();
         if !touches || h <= tol {
             return Vec::new();
         }
