@@ -2018,7 +2018,13 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
     if ndx < 1 || ndx > n {
         return Err(format!("edge {ndx} of a list of {n}"));
     }
-    let base = 2 + 5 * (ndx as usize - 1);
+    // `ndx` is at most the list's declared length, which the file chooses: its field numbers are
+    // worked out without overflow or wrap-around (a `usize` is 32 bits in the browser build).
+    let field = |first: usize, width: usize, k: i64| {
+        usize::try_from(k - 1).ok().and_then(|k| k.checked_mul(width)).and_then(|k| k.checked_add(first)).filter(|at| at.checked_add(4).is_some())
+    };
+    let too_far = || format!("edge {ndx} of a list of {n}");
+    let base = field(2, 5, ndx).ok_or_else(too_far)?;
     let curve = t.i(list, base)?;
     let vertex = |t: &Tr, vl: i64, vi: i64| -> R<V3> {
         if t.de(vl)?.typ != 502 {
@@ -2029,7 +2035,7 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
             return Err(format!("vertex {vi} of a list of {nv}"));
         }
         let x = xf.then(&t.own_xf(vl, 0)?);
-        Ok(x.point(t.pt(vl, 2 + 3 * (vi as usize - 1))?))
+        Ok(x.point(t.pt(vl, field(2, 3, vi).ok_or_else(|| format!("vertex {vi} of a list of {nv}"))?)?))
     };
     let a = vertex(t, t.i(list, base + 1)?, t.i(list, base + 2)?)?;
     let b = vertex(t, t.i(list, base + 3)?, t.i(list, base + 4)?)?;
