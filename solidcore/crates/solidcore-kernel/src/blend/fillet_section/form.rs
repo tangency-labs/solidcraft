@@ -264,8 +264,7 @@ pub fn c1_at(s: &[f64], j: usize, row: &dyn Fn(usize) -> Option<[f64; 4]>) -> bo
     let (Some(a), Some(v), Some(b)) = (row(3 * j - 1), row(3 * j), row(3 * j + 1)) else {
         return false;
     };
-    (0..4).all(|c| {
-        let (a, v, b) = (a[c], v[c], b[c]);
+    a.iter().zip(&v).zip(&b).all(|((&a, &v), &b)| {
         let x = (h2 * a + h1 * b) / (h1 + h2);
         (x - v).abs() <= 8.0 * f64::EPSILON * (v.abs() + a.abs() + b.abs())
     })

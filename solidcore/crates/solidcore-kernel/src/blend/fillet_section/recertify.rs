@@ -48,8 +48,8 @@ use core::cmp::Ordering;
 use super::certificate::{gn_certify_span, gn_certify_span_reusing, NurbsCurve, SpanReuse};
 use super::continuation::{growth, section_degree, section_weight_range};
 use super::section::{
-    c1_spans, certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
-    NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
+    c1_spans, certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law,
+    varying, NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
 };
 use super::series::Trunc;
 use super::station::{as_b_spline, GnStation, Nurbs, STATION_ROUNDING_ULPS, STATION_STEP};
@@ -534,7 +534,7 @@ pub(crate) fn stored_net_distance(
                 w_min = w_min.min(w);
             }
         }
-        if !(w_min > dw) {
+        if w_min.partial_cmp(&dw) != Some(Ordering::Greater) {
             return Err(not_its());
         }
         d += (3.0_f64.sqrt() * dx + reach * dw) / (w_min - dw) * (1.0 + gamma(4));
