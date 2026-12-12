@@ -1,17 +1,26 @@
 ---
 name: solidcraft-modeling
-description: Use when building a new part, enclosure, bracket, plate, flange or any other 3D solid in SolidCraft through its MCP server (tools such as batch, execute, measure, screenshot), or when a SolidCraft session is using many tool calls or tokens.
+description: Use when building a new part, enclosure, bracket, plate, flange or any other 3D solid in SolidCraft through its MCP server (tools such as batch, execute, measure, screenshot).
 ---
 
 # SolidCraft modeling
 
 ## Overview
-Work the part out as numbers first. Then build it in a few large `batch` calls, and check each stage against values you computed yourself. A clean build takes 3-4 build batches, about 10-13 calls with the checks. Command shapes, plane axes, ids, reply sizes and known traps are in `reference.md` next to this file, so you do not need to explore the command catalog.
+Work the part out as numbers first. Then build it in small steps and check each step against values you computed yourself before you build the next one. A correct part matters far more than the number of calls it takes. Command shapes, plane axes, ids, reply sizes and known traps are in `reference.md` next to this file, so you do not need to explore the command catalog.
 
 **Build, check, fix.** Before you build, write down the checks the part must pass with the numbers you expect: critical dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, manufacturability, and that it still rebuilds after a parameter change. Mass only against a weight budget, capacity only for a container: never plan or check by volume. Build, run them, fix what fails and run them again until every one passes; report the results and say plainly what still fails. Never say done without a passing check. Before each command, say what it should change and compare with what it did (`report: true` on `batch`, `delta: true` on `execute`); after each step judge it (a refusal, a failing feature, or a wrong result that succeeded), give the cause in one line and fix that. The loop and the command for each check: "The check loop" in `solidcraft-checking`.
 
-## Python or tool calls
-When you can run Python and the part needs loops, computed positions or NumPy, script it with the `solidcraft` package from PyPI (`pip install solidcraft`): every command and MCP tool is a typed method, and a script costs fewer tokens than the same work as separate tool calls. Call the MCP tools directly when you have no Python, for a few quick changes, or to work in the user's open app. The script follows the same plan and checks as below:
+## Small, checked steps
+1. **Numbers first:** your first output, before any modelling call, is the check list: each thing the finished part must pass, with the number you expect and the tolerance. Add the datums, the key dimensions and the hole coordinates (see "Before the first call").
+2. **Size each step by what you can check, not by how big it is:** one call is one thing whose outcome you can predict as numbers. A sketch and its extrude give a known bounding box; a hole pattern gives a known count and known centres. Send a single command through `execute` with `delta: true`, a group as a `batch` with `report: true`.
+3. **Predict, run, compare, every step:** before the step, write down its result as numbers (body count, bounding box, a hole's diameter and centre). After it, read the report or delta and compare; `expect {bodies, bbox}` on the call checks it for you. No error is not a pass: the dangerous case is a step that succeeded but is wrong, such as a fillet that ate an edge or a cut that went through the wrong face.
+4. **Stop on any surprise:** a refusal, a failing feature, a cut that changed no body, a number that is off, a failed expectation anywhere, including the final re-check. Reconcile it before you build anything on top of it or tell the user anything passed: fix the model, or recompute and show why your prediction was wrong. Never report a pass over a mismatch. A step built on a wrong result hides the error and every later step inherits it. Take `edit.checkpoint` before a risky operation.
+5. **Look at milestones:** take a screenshot after the base shape, after a shell and at the end. Some errors only show in a picture. It does not replace a numeric check.
+6. **Prove it at the end:** run the full check list, then change the key parameters, rebuild, run the checks again, and set them back. A mismatch here is a surprise like any other (step 4).
+7. **Batches and scripts** are only for replaying a design that is already proven, or for edits that are truly independent and trivially predictable, such as several parameter changes at once. Check their result before you go on, and split them when it misses.
+
+## Python
+The `solidcraft` package from PyPI (`pip install solidcraft`) drives every command and MCP tool as a typed method. Use a script to rebuild a design you have already built and checked step by step: other sizes of it, a design kept in a repo, a proven layout repeated with loops or NumPy. Do not write a first build as one script; build it in checked steps first. A script follows the same plan and checks as below:
 
 ```python
 import numpy as np
@@ -34,24 +43,21 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
    - If the design has timeline features, ask before calling `new_design` or `open`, because both discard unsaved work. You can also build into the open design.
 3. The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it. It is a text block at the end of a reply (`[Selected in SolidCraft right now: ...]`), left out when nothing is selected; faces and edges come with the names and indices the tools take.
 4. Write a plan:
-   - the parameters
+   - the parameters and datums
    - the placement: centre the part on the origin so patterns and mirrors can work from the planes
    - every feature, with the world point you will use for each edge or face pick
    - the checks the result must pass, with the numbers you expect (bounding box, hole sizes and positions, walls)
 
 ## Build
-- **Stages:** use one batch per stage:
-  1. parameters, sketch, dimensions, finish and the first feature
-  2. fillets and shell
-  3. holes, cuts and patterns
-- **Failures:** a batch is all-or-nothing. On failure, read `failed.index` and `failed.error`, fix that step only, and send the batch again.
-- **Kept, but failing:** an error with `failing` and no `failed` means every step went through and is kept, but a feature now fails (a parameter change made a wall too thick, for example). Do not send the batch again: fix the feature (`timeline.edit`) or undo. A dry run (`dry_run: true`, `rolled_back: true`) kept nothing: do not undo, change the steps instead.
-- **Risky steps:** put a risky step in a batch of its own, so a failure does not roll back the work around it. This covers booleans between curved faces that touch, and anything you have not done before.
+- **Order:** parameters, then the first sketch and its feature, then fillets and shell, then holes, cuts and patterns. Each feature is its own checked step.
+- **Failures:** a batch is all-or-nothing. On failure, read `failed.index` and `failed.error`, fix that step only, and send it again.
+- **Kept, but failing:** an error with `failing` and no `failed` means every step went through and is kept, but a feature now fails (a parameter change made a wall too thick, for example). Do not send the step again: fix the feature (`timeline.edit`) or undo. A dry run (`dry_run: true`, `rolled_back: true`) kept nothing: do not undo, change the steps instead.
+- **Risky steps:** never group a risky step with others. This covers booleans between curved faces that touch, and anything you have not done before.
 - **Reply size:** in large designs, pass `"verbose": false` to `batch` and `execute`.
-- **Sketch ids are predictable,** so later steps in the same batch can use them:
+- **Sketch ids are predictable,** so the dimensions in a sketch's group can use them:
   - Each sketch counts each kind from 1 (`l1`, `c1`, `a1`, `p1`).
   - Count what the earlier steps of that sketch created. For example, `rectangle.center` makes `l1`-`l6` and `p1`-`p5`.
-  - Do not split a batch just to read ids back.
+  - Compare the reply's `created` ids with your count, and `sketch.solve` dof with 0, before the feature built from the sketch.
 - **Positions that must follow a parameter** come from:
   - sketch dimensions to `"origin"` with expression values (`"w/2 - wall - 6"`)
   - expression fields such as `solid.cylinder base:["w/2-6","d/2-6","wall"]`
@@ -69,7 +75,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
   - A fillet between two curved faces, such as a sphere joined to a cylinder: the shell then fails with `offset: only bodies with planes, cylinders, cones, spheres and tori`. Shell first. The inside corner then stays sharp, so the wall there is thinner than `thickness`.
 
 ## Verify
-- **Each stage:** read the batch's `report` (`report: true`): which bodies each step added, removed or changed, and which features newly fail. A cut or hole that changed no body has missed, even though it reported success. Then run the stage's checks: `measure {}` (about 0.9 KB per body; `{"summary":true}` keeps name, bbox, face count and `closed`) for extents, and the commands of "The check loop" in `solidcraft-checking` for the rest.
+- **Each step:** read its `report` (`report: true` on `batch`) or `delta` (`delta: true` on `execute`): which bodies it added, removed or changed, and which features newly fail. A cut or hole that changed no body has missed, even though it reported success. Then run the step's checks: `measure {}` (about 0.9 KB per body; `{"summary":true}` keeps name, bbox, face count and `closed`) for extents, and the commands of "The check loop" in `solidcraft-checking` for the rest.
 - **Timeline health:** `inspect_design {"measure":false,"sketches":false}` shows each feature's `error` and `warning`.
 - **Parameter test:** run `set_parameter`. Expect `errors: []`, then `measure` again; the COM and bbox should move by the amounts you computed. To try values without keeping them, `check_parameters {"set": {"L": "140 mm"}}` reports the errors and cylinder axes and puts the design back.
 - **Compare proposals:** call `inspect.parameter_variants` through `execute` with named sets of values when several parameters change together. Compare the baseline and each result's regressions (and mass, against a weight budget) before applying a choice. Every variant starts from the open design and leaves it unchanged.
@@ -79,7 +85,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
   - For round holes and bosses, `body_topology {"body":"Body1","faces":"cylinders"}`: one entry per cylinder (`radius`, `origin`, `axis`, `extent` along the axis, the merged faces' `names`), a few lines.
     - Holes of one radius on one axis line, such as blind holes from both sides, merge into one entry whose `extent` spans the material between them. Check their depths with `inspect.holes`.
     - Features that are not round, such as a square hole or a rectangular boss, have no cylinder entry. Check them with the top-view screenshot.
-  - The full `body_topology` is a last resort: it costs 25-45 KB and splits cylinders into half faces.
+  - The full `body_topology` is a last resort: it is 25-45 KB, splits cylinders into half faces, and buries the numbers you are checking.
 - **Final look:** one `screenshot {"source":"model","view":"iso","width":480,"height":320}`. Use `"view":"top"` for features inside walls, which the iso view hides.
   - `width` and `height` apply only to model renders.
   - When the server is bridged, `source` defaults to the whole app window and `view` also turns the user's camera, so pass `"source":"model"` and leave out `view` unless the user wants the camera moved.
@@ -99,6 +105,7 @@ Each body is then written lying on its print face at Z = 0, also after later des
 | Thought | Do instead |
 |---|---|
 | "List all commands first" | `reference.md`, or `list_commands {"filter":"<distinctive word>"}`. The unfiltered list is over 100 KB. |
-| "Inspect the sketch" | `sketch.solve` returns dof and the profile count in under 100 bytes. Run `sketch.inspect` on its own, never inside a big batch. |
+| "Inspect the sketch" | `sketch.solve` returns dof and the profile count. Run `sketch.inspect` in a call of its own. |
+| "Send the whole part in one batch" | A step that does the wrong thing can still succeed, and every later step builds on it unseen. One step, one check. |
 | "new_design for a clean start" | When the server is bridged, ask first. |
 | "It reported ok, so it worked" | Only checks that pass against the numbers you wrote down count. |

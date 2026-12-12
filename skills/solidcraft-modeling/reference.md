@@ -1,5 +1,19 @@
 # SolidCraft command reference for agents
 
+## How to work: small, checked steps
+
+1. **Check list first.** Your first output, before any modelling call, is the list of checks the finished part must pass, each with the number you expect and the tolerance (key sizes, hole count and centres, walls, fits), plus the datums and hole coordinates.
+2. **Size each call by what you can check.** One call is one thing whose result you can predict as numbers: a sketch and its extrude give a known bounding box; a hole pattern gives a known count and known centres.
+3. **Predict, run, compare.** Before each call, write its result as numbers and pass them as `expect`; read the reply's `report` or `delta`. No error is not a pass: a fillet that ate an edge or a cut through the wrong face still succeeds.
+4. **Stop on any surprise.** A refusal, a failing feature, a body that did not change, a failed expectation anywhere, including the final re-check: reconcile it before you build on it or tell the user anything passed. Fix the model, or recompute and show why your prediction was wrong. Never report a pass over a mismatch. Take `edit.checkpoint` before a risky operation.
+5. **Look at milestones.** A screenshot after the base shape, after a shell and at the end catches errors only a picture shows. It never replaces a numeric check.
+6. **Prove it.** Run the whole check list, then change the key parameters, rebuild, check again and set them back.
+7. **Batches and scripts** only replay a design that is already proven, or make edits that are truly independent and easy to predict, such as several parameter changes.
+
+`SKILL.md` next to this file has the same workflow in full (`skill_reference {"skill":"solidcraft-modeling","file":"SKILL.md"}`).
+
+## Command shapes
+
 These are the shapes of the commands a part build needs, so an agent rarely has to call `list_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
 
 - Lengths are in mm.
@@ -105,10 +119,17 @@ Distances are unsigned. Draw the geometry on the correct side first, and the dim
   2. Repeat it with `solid.pattern.circular {"features":["BoltHole"],"axis":"Z","count":"n"}`.
 
   Both the radius and the count follow their parameters.
-- **Parameter changes:** for one change, call `set_parameter {"name":"L","value":"120 mm"}`. For several, use one `batch` of `parameters.change` steps instead of one `set_parameter` call each.
+- **Parameter changes:** for one change, call `set_parameter {"name":"L","value":"120 mm"}`. Several changes that do not depend on each other can go in one `batch` of `parameters.change` steps with `report: true`; check the result against your prediction before going on.
 - **Primitive booleans:** a `solid.box` or `solid.cylinder` cut that touches curved faces of the target can fail with `the exact fallback ... takes planar faces only`. Use a sketch profile and an extrude cut instead, for example a slot sketch rather than a box plus 2 cylinders.
 
-## Worked example: parametric plate with 4 counterbored holes (1 batch)
+## Worked example: parametric plate with 4 counterbored holes
+
+This is the finished, checked build written as one command script, the form in which a proven design is kept and rebuilt. Building it for the first time over MCP, send it in steps and check each against its number before the next:
+1. The four parameters.
+2. `PlateSketch` and its extrude: one body, bbox [-40, -25, 0]..[40, 25, 6], 24000 mm³.
+3. `Corners`: 23871.2 mm³, `4*r²(1-π/4)*T` = 128.8 mm³ less.
+4. `HolePts` and `Hole`: one counterbore at (32, 17), 134.0 mm³ less.
+5. `Holes`: three more, 23335.2 mm³ and 22 faces.
 
 ```json
 {"commands":[
@@ -164,7 +185,9 @@ solidcraft-cli commands --id solid.extrude                      # one command's 
 - **Reply types:** `set_parameter` returns `recomputed` as a number. A batch reply echoes every step.
 - **Boolean warning:** a feature `warning` such as `Boolean retry: temporary coincident-face separation up to 2.050000e0 mm per face` means the kernel nudged faces that coincide. A join flush on a face, such as a cylinder joined onto the floor of a shelled box, or a tapered cut that starts on a face, does not log it. When the volume still matches your number the warning is harmless. When it does not, the retry may have left the geometry wrong, with no error. A standoff built as a joined cylinder with a cut pilot hole, patterned together, reports `tool displacement` (moving a tool by about 2e-4 mm) but its volume agrees with the analytic growth; a boss with its hole as one ring profile (two concentric circles, extrude the ring) builds without a warning at every height tried (3 to 20 mm).
 
-## Reply cost (0.8, plate example)
+## Reply sizes (0.8, plate example)
+
+A large reply buries the numbers a check needs: ask for the narrow one.
 
 | Call | Size |
 |---|---|
