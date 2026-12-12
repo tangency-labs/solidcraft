@@ -2,7 +2,7 @@
 //! meets the design's shown bodies, decided on their exact faces, edges and vertices
 //! (`Body::fire_ray`), never on a display mesh. The running app answers `view.pick` itself
 //! (its pixels need its camera and pick index) and never reaches this command.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -11,7 +11,6 @@ use super::CommandSpec;
 use crate::params::{bad, string_list};
 use crate::schema::view_pick::{ViewPickParams, ViewPickResult};
 use crate::schema::{TypedContract, output_schema_for};
-use crate::view::occurrence_map;
 use crate::{Result, Session};
 
 const PICK_CONTRACT: TypedContract<ViewPickParams> = TypedContract::new();
@@ -297,6 +296,28 @@ fn kept_material_from(
         start = hit_t.max(t_lo) + CROSSING_STEP;
     }
     Ok(None)
+}
+
+/// Body world name → its outermost placement (path, name) and the component it places,
+/// shallower placements first, bounded as the app's pick bounds it.
+fn occurrence_map(s: &Session) -> BTreeMap<String, (Vec<u64>, String, u64)> {
+    let mut out = BTreeMap::new();
+    let mut queue: VecDeque<Vec<u64>> = VecDeque::from([vec![]]);
+    let mut budget = 10_000usize;
+    while let Some(path) = queue.pop_front() {
+        let Ok(children) = s.occurrence_children(&path) else { continue };
+        for placement in children {
+            if budget == 0 {
+                return out;
+            }
+            budget -= 1;
+            for b in &placement.bodies {
+                out.entry(b.world.clone()).or_insert_with(|| (placement.path.clone(), placement.name.clone(), placement.component));
+            }
+            queue.push_back(placement.path.clone());
+        }
+    }
+    out
 }
 
 /// Body name → the name of the component that owns it (the root component names nothing).

@@ -4,7 +4,6 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
@@ -1297,28 +1296,6 @@ pub(crate) fn visible_body_meshes<'a>(
     state: &'a solidcraft_doc::ModelState,
 ) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
     state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
-}
-
-/// Body world name → its outermost placement (path, name) and the component it places,
-/// shallower placements first, bounded as the app's pick bounds it.
-pub(crate) fn occurrence_map(s: &Session) -> BTreeMap<String, (Vec<u64>, String, u64)> {
-    let mut out = BTreeMap::new();
-    let mut queue: VecDeque<Vec<u64>> = VecDeque::from([vec![]]);
-    let mut budget = 10_000usize;
-    while let Some(path) = queue.pop_front() {
-        let Ok(children) = s.occurrence_children(&path) else { continue };
-        for placement in children {
-            if budget == 0 {
-                return out;
-            }
-            budget -= 1;
-            for b in &placement.bodies {
-                out.entry(b.world.clone()).or_insert_with(|| (placement.path.clone(), placement.name.clone(), placement.component));
-            }
-            queue.push_back(placement.path.clone());
-        }
-    }
-    out
 }
 
 fn build_scene(

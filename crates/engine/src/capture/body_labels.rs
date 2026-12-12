@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use cad_values::{Seg2, Vec2};
 use serde::Serialize;
+use solidcraft_geom::Seg2Geom;
 use solidcraft_sketch::{TextStyle, paper_text_in};
 use solidcraft_viewport::MeshVisibility;
 use tiny_skia::{FillRule, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, Transform};
@@ -121,24 +122,19 @@ impl Lettering {
                 return None;
             }
             for outline in run.outlines(font) {
-                let mut first = true;
+                let Some(first) = outline.segs.first() else { continue };
+                let start = first.start();
+                path.move_to(start.x as f32, -start.y as f32);
                 for segment in outline.segs {
-                    let (a, b, bezier) = match segment {
-                        Seg2::Line { a, b } => (a, b, None),
-                        Seg2::Cubic { p0, p1, p2, p3 } => (p0, p3, Some([p1, p2])),
+                    match segment {
+                        Seg2::Line { b, .. } => path.line_to(b.x as f32, -b.y as f32),
+                        Seg2::Cubic { p1, p2, p3, .. } => {
+                            path.cubic_to(p1.x as f32, -p1.y as f32, p2.x as f32, -p2.y as f32, p3.x as f32, -p3.y as f32);
+                        }
                         // TrueType contours are quadratic Béziers, stored as unit-weight
-                        // conics by the text layout. Elevate their degree without changing shape.
-                        Seg2::Conic { a, apex, b, w } if w == 1.0 => (a, b, Some([a + (apex - a) * (2.0 / 3.0), b + (apex - b) * (2.0 / 3.0)])),
+                        // conics by the text layout.
+                        Seg2::Conic { apex, b, w: 1.0, .. } => path.quad_to(apex.x as f32, -apex.y as f32, b.x as f32, -b.y as f32),
                         _ => return None,
-                    };
-                    if first {
-                        path.move_to(a.x as f32, -a.y as f32);
-                        first = false;
-                    }
-                    if let Some([u, v]) = bezier {
-                        path.cubic_to(u.x as f32, -u.y as f32, v.x as f32, -v.y as f32, b.x as f32, -b.y as f32);
-                    } else {
-                        path.line_to(b.x as f32, -b.y as f32);
                     }
                 }
                 path.close();
@@ -280,7 +276,7 @@ fn draw(rgba: &mut [u8], width: u32, height: u32, [x, y]: [i32; 2], area: BoxPix
     let row_bytes = ink.width() as usize * 4;
     for (row, from) in ink.data().chunks_exact(row_bytes).enumerate() {
         let start = (top as usize + row) * stride + left as usize * 4;
-        for (src, dst) in from.chunks_exact(4).zip(rgba[start..start + row_bytes].chunks_exact_mut(4)) {
+        for (src, dst) in from.as_chunks::<4>().0.iter().zip(rgba[start..start + row_bytes].as_chunks_mut::<4>().0) {
             blend(src, dst);
         }
     }
@@ -289,7 +285,7 @@ fn draw(rgba: &mut [u8], width: u32, height: u32, [x, y]: [i32; 2], area: BoxPix
 
 /// tiny-skia supplies premultiplied RGBA. Captures have straight alpha, including the
 /// pixels recovered by transparent snapshots. Blend in premultiplied form before division.
-fn blend(src: &[u8], dst: &mut [u8]) {
+fn blend(src: &[u8; 4], dst: &mut [u8; 4]) {
     let a = u32::from(src[3]);
     if a == 0 {
         return;
