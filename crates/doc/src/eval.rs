@@ -5454,7 +5454,7 @@ fn kept_refused(name: &str, e: &kernel::KernelError, inputs: &[(String, Body, bo
     let failing: Vec<&str> = inputs
         .iter()
         .filter(|(n, _, used_up)| *used_up || n == name)
-        .filter(|(_, b, _)| kernel::failing_check(b).is_ok_and(|c| c.is_some()))
+        .filter(|(_, b, _)| kernel::failing_check(b).is_ok_and(|c| c.failure().is_some()))
         .map(|(n, _, _)| n.as_str())
         .collect();
     let before = match failing.as_slice() {
@@ -23681,7 +23681,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let FeatureKind::Pattern { features, pattern, components, .. } = &f.kind else {
             continue;
         };
-        if !doc.validate_component_pattern(f.id)? {
+        // One that is not a valid pattern of components is not reconciled, and does not keep the
+        // others from being.
+        if !doc.validate_component_pattern(f.id).unwrap_or(false) {
             continue;
         }
         let kind = if !components.is_empty() {
@@ -23704,7 +23706,10 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
             continue;
         }
         let seed = match &kind {
-            ComponentPatternPlan::Direct { components } => components.first().and_then(|id| occurrence_origin(doc, feature_component, *id)),
+            // The first component still placed: one no longer placed is dropped below.
+            ComponentPatternPlan::Direct { components } => {
+                components.iter().find(|id| doc.occurrence_of(**id).is_some()).and_then(|id| occurrence_origin(doc, feature_component, *id))
+            }
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
         let mats = pattern_transforms(doc, &vals, st, feature_component, &pattern, seed)?;
@@ -23721,6 +23726,8 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let mut leftover = std::collections::BTreeSet::new();
         let mut full = Vec::new();
         let mut seen_full = std::collections::HashSet::new();
+        // The pattern's components once those no longer placed are dropped, when some are.
+        let mut still_placed = None;
         // Where each occurrence is in the design, by id (a design's ids are unique). Until the
         // leftovers are removed below, placements are only added, at the end, so a placement kept
         // from before is looked up here: searching the design for each one cost seconds on every
@@ -23747,12 +23754,23 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 made.reserve(placements);
                 // Occurrences are stored per component, then per matrix. Shrink/grow each
                 // component's block on its own so survivors keep their ids when the count changes.
-                let old_per = match components.len() {
+                let listed = components.len();
+                let old_per = match listed {
                     0 => 0,
                     n => previous.len() / n,
                 };
+                let mut placed = Vec::new();
                 for (ci, component) in components.into_iter().enumerate() {
-                    let src = doc.occurrence_of(component).cloned().ok_or_else(|| DocError::Unknown(format!("component {component}")))?;
+                    let start = ci.saturating_mul(old_per);
+                    let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
+                    // A component no longer placed (its seed deleted in a design saved before
+                    // that took its pattern with it) has nothing to copy: its copies go, and the
+                    // design's other patterns are still placed.
+                    let Some(src) = doc.occurrence_of(component).cloned() else {
+                        leftover.extend(block.iter().copied());
+                        continue;
+                    };
+                    placed.push(component);
                     // The first placement is the pattern's seed; keep it by id so later adds of
                     // this reconcile do not change which occurrence we read as the source.
                     let seed = src.id;
@@ -23760,8 +23778,6 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     if seen_full.insert(seed) {
                         full.push(seed);
                     }
-                    let start = ci.saturating_mul(old_per);
-                    let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
                     let mut old = block.iter().copied();
                     // The copies are made in the pattern's component; the seed may sit in a
                     // subassembly placed and turned inside it, as a chained pattern's may.
@@ -23789,6 +23805,14 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                         }
                     }
                     leftover.extend(old);
+                }
+                // A copy in no component's block is not kept either.
+                leftover.extend(previous.get(listed.saturating_mul(old_per)..).unwrap_or(&[]).iter().copied());
+                // The components no longer placed leave the pattern, so the copies stored for it
+                // stay in the blocks of the ones left on the next reconcile. One left with none
+                // keeps its list: it places nothing either way.
+                if !placed.is_empty() && placed.len() < listed {
+                    still_placed = Some(placed);
                 }
             }
             ComponentPatternPlan::Chained { features } => {
@@ -23846,8 +23870,11 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         if !leftover.is_empty() {
             doc.remove_occurrences(&leftover);
         }
-        if let Some(FeatureKind::Pattern { occurrences, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
+        if let Some(FeatureKind::Pattern { occurrences, components, .. }) = doc.feature_mut(feature_id).map(|f| &mut f.kind) {
             *occurrences = made;
+            if let Some(placed) = still_placed {
+                *components = placed;
+            }
         }
         pattern_all_occurrences.insert(feature_id, full);
     }
@@ -35141,9 +35168,9 @@ mod kept_refused_tests {
     fn a_refusal_names_only_the_results_own_inputs_that_failed_the_check() {
         let text = solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE;
         let bad = kernel::step_import(text).unwrap().bodies.remove(0).body;
-        assert!(kernel::failing_check(&bad).unwrap().is_some(), "the block fails the check");
+        assert!(kernel::failing_check(&bad).unwrap().failure().is_some(), "the block fails the check");
         let good = kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
-        assert!(kernel::failing_check(&good).unwrap().is_none(), "the box passes it");
+        assert!(kernel::failing_check(&good).unwrap().passed(), "the box passes it");
         let e = kernel::KernelError::Failed("refused".into());
         let msg = |name: &str, inputs: &[(String, Body, bool)]| kept_refused(name, &e, inputs).to_string();
         // Both moved by one feature: the box's result is not blamed on the block.

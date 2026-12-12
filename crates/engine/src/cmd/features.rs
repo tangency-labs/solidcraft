@@ -4813,6 +4813,20 @@ fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
         .unwrap_or_default()
 }
 
+/// Puts the occurrences a pattern of components placed in its `reply`, and when it placed none
+/// for a reason, that reason as a warning: the copies are placed when the session refreshes,
+/// which keeps the design as it was when they can't be, and says nothing.
+fn placed_occurrences(s: &Session, reply: &mut Value) {
+    let made = pattern_occurrences_of(s, reply);
+    if made.is_empty() {
+        let mut doc = (*s.doc).clone();
+        if let Err(e) = solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
+            append_reply_warning(reply, &format!("no copy was placed: {e}"));
+        }
+    }
+    reply["occurrences"] = json!(made);
+}
+
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
 /// do picked placements that are each their component's first, root-level one (#29369). Other
@@ -4914,7 +4928,7 @@ fn finish_pattern(
             let _ = copy_keeps_appearance(s, &reply, &copied, "pattern");
         }
         if is_comp_pattern {
-            reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
+            placed_occurrences(s, &mut reply);
         }
         if let Some(note) = warning {
             append_reply_warning(&mut reply, &note);
@@ -4975,7 +4989,7 @@ fn finish_pattern(
                 blend_copies_together,
             },
         )?;
-        reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
+        placed_occurrences(s, &mut reply);
         return Ok(reply);
     }
     // Any other placement picked by its path is placed again beside itself, in the component

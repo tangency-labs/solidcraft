@@ -5,6 +5,8 @@ use solidcraft_engine::forms_prototype::BrowserTransform;
 use solidcraft_engine::forms_prototype::validation::BrowserCheck;
 #[cfg(target_arch = "wasm32")]
 use solidcraft_ui_egui::forms_prototype::BrowserPreview;
+#[cfg(target_arch = "wasm32")]
+use solidcraft_ui_egui::preview::BrowserGearPreview;
 
 const MAGIC: &[u8; 4] = b"SCF1";
 const HEADER: usize = 13;
@@ -18,6 +20,8 @@ pub enum Kind {
     Previewed,
     Transform,
     Transformed,
+    Gear,
+    GearPreviewed,
 }
 impl Kind {
     fn byte(self) -> u8 {
@@ -30,6 +34,8 @@ impl Kind {
             Self::Previewed => 5,
             Self::Transform => 6,
             Self::Transformed => 7,
+            Self::Gear => 8,
+            Self::GearPreviewed => 9,
         }
     }
 
@@ -43,8 +49,12 @@ impl Kind {
             Self::Preview => BrowserPreview::MAX_REQUEST,
             #[cfg(target_arch = "wasm32")]
             Self::Previewed => BrowserPreview::MAX_REPLY,
+            #[cfg(target_arch = "wasm32")]
+            Self::Gear => BrowserGearPreview::MAX_REQUEST,
+            #[cfg(target_arch = "wasm32")]
+            Self::GearPreviewed => BrowserGearPreview::MAX_REPLY,
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Preview | Self::Previewed => BrowserCheck::MAX_PAYLOAD,
+            Self::Preview | Self::Previewed | Self::Gear | Self::GearPreviewed => BrowserCheck::MAX_PAYLOAD,
         }
     }
 }
@@ -74,6 +84,8 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
         (Some(5), 1.., false) => Kind::Previewed,
         (Some(6), 1.., false) => Kind::Transform,
         (Some(7), 1.., false) => Kind::Transformed,
+        (Some(8), 1.., false) => Kind::Gear,
+        (Some(9), 1.., false) => Kind::GearPreviewed,
         _ => return Err("invalid Form CAD worker frame"),
     };
     if payload.len() > kind.max_payload() {
@@ -86,7 +98,12 @@ pub fn read(bytes: &[u8]) -> Result<(Kind, u64, &[u8]), &'static str> {
 pub fn frame_bytes(value: wasm_bindgen::JsValue) -> Result<Vec<u8>, &'static str> {
     use wasm_bindgen::JsCast;
     let bytes: js_sys::Uint8Array = value.dyn_into().map_err(|_| "Form CAD worker frame must be bytes")?;
-    let maximum = BrowserPreview::MAX_REPLY.max(BrowserTransform::MAX_REQUEST).max(BrowserTransform::MAX_REPLY).max(BrowserCheck::MAX_PAYLOAD);
+    let maximum = BrowserPreview::MAX_REPLY
+        .max(BrowserTransform::MAX_REQUEST)
+        .max(BrowserTransform::MAX_REPLY)
+        .max(BrowserGearPreview::MAX_REQUEST)
+        .max(BrowserGearPreview::MAX_REPLY)
+        .max(BrowserCheck::MAX_PAYLOAD);
     if bytes.length() as usize > HEADER + maximum {
         return Err("Form CAD worker frame exceeds its transfer limit");
     }
@@ -124,5 +141,21 @@ mod tests {
             oversized.resize(HEADER + limit + 1, 0);
             assert!(read(&oversized).is_err());
         }
+    }
+
+    #[test]
+    fn gear_preview_request_and_reply_check_job_identity_and_transfer_bounds() {
+        for kind in [Kind::Gear, Kind::GearPreviewed] {
+            let bytes = frame(kind, 31, b"gear preview").unwrap();
+            assert_eq!(read(&bytes), Ok((kind, 31, b"gear preview".as_slice())));
+            assert!(read(&frame(kind, 0, b"missing job identity").unwrap()).is_err());
+            assert!(read(&frame(kind, 31, &[]).unwrap()).is_err());
+            assert!(frame(kind, 31, &vec![0; kind.max_payload() + 1]).is_err());
+            let mut oversized = bytes;
+            oversized.resize(HEADER + kind.max_payload() + 1, 0);
+            assert!(read(&oversized).is_err());
+        }
+        assert_ne!(Kind::Gear.byte(), Kind::GearPreviewed.byte());
+        assert_ne!(Kind::Gear.byte(), Kind::Preview.byte());
     }
 }
