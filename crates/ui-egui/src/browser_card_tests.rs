@@ -49,6 +49,7 @@ fn clicked_browser_folders_toggle_visibility_with_v() {
 #[test]
 fn v_on_the_clicked_origin_row_hides_the_origin() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"One"})).unwrap();
     h.settle();
@@ -1388,6 +1389,7 @@ fn row_drag_held_at_the_rows_bottom_edge_scrolls_them() {
 #[test]
 fn eye_drag_from_the_origin_is_its_own_undo_step_and_leaves_an_earlier_show_alone() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"One"})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":false})).unwrap();
     h.app.run("browser.visibility", json!({"items":["One"],"visible":true})).unwrap();

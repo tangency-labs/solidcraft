@@ -8970,7 +8970,46 @@ mod tests {
         assert!(c.origin_shown() && c.session.visibility == a.session.visibility);
     }
 
-    /// The Origin visibility preference on Automatic: the Origin shows until the design has a body, and
+    /// The Origin visibility preference on Automatic hides the Origin as the first sketch starts, once its plane is
+    /// picked, not when it is finished. Cancelling that sketch shows it again; the other settings are not touched.
+    #[test]
+    fn an_automatic_origin_hides_as_the_first_sketch_starts() {
+        let mut a = app();
+        a.preferences.hide_origin = crate::prefs::OriginDisplay::Automatic;
+        a.start("sketch.create");
+        assert!(a.origin_shown() && a.origin_visible(), "choosing the plane still shows it");
+        assert_eq!(crate::viewport::origin_planes(&a).len(), 3);
+        a.dialog = None;
+        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(!a.origin_shown(), "the first sketch hides it as it starts");
+        a.run("sketch.cancel", json!({})).unwrap();
+        assert!(a.origin_shown(), "cancelling it leaves the Origin as it was");
+        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        a.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        assert!(!a.origin_shown());
+        a.run("sketch.finish", json!({})).unwrap();
+        assert!(!a.origin_shown(), "finishing it keeps it hidden");
+        a.run("timeline.roll_to", json!({"position": 0})).unwrap();
+        assert!(a.origin_shown(), "rolled back before the sketch");
+        a.run("timeline.roll_to", json!({})).unwrap();
+        assert!(!a.origin_shown());
+        a.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+        a.run("sketch.cancel", json!({})).unwrap();
+        assert!(!a.origin_shown(), "cancelling a later sketch changes nothing");
+        a.set_origin_shown(true);
+        a.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+        assert!(a.origin_shown(), "the Browser's eye wins");
+        let mut shown = app();
+        shown.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+        shown.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(shown.origin_shown(), "Shown keeps it");
+        let mut hidden = app();
+        hidden.preferences.hide_origin = crate::prefs::OriginDisplay::Hidden;
+        hidden.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(!hidden.origin_shown(), "Hidden keeps it hidden");
+    }
+
+    /// The Origin visibility preference on Automatic: the Origin shows until the design has a body (or a sketch), and
     /// again when the body is undone or rolled back. It saves nothing in the design, the Browser's
     /// eye wins over it, and each design decides by its own bodies.
     #[test]
@@ -8978,10 +9017,6 @@ mod tests {
         let mut a = app();
         a.preferences.hide_origin = crate::prefs::OriginDisplay::Automatic;
         assert!(a.origin_shown(), "an empty design shows it");
-        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
-        a.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
-        a.run("sketch.finish", json!({})).unwrap();
-        assert!(a.origin_shown(), "a sketch is not a body");
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         assert!(!a.origin_shown(), "the first body hides it");
         assert!(crate::viewport::origin_planes(&a).is_empty() && crate::viewport::origin_axes(&a).is_empty());
@@ -8998,7 +9033,7 @@ mod tests {
         assert!(!a.origin_shown(), "editing the first body leaves it hidden");
         crate::dialogs::cancel(&mut a);
         assert!(!a.origin_shown());
-        a.run("timeline.roll_to", json!({"position": 1})).unwrap();
+        a.run("timeline.roll_to", json!({"position": 0})).unwrap();
         assert!(a.origin_shown(), "rolled back before the body");
         a.run("timeline.roll_to", json!({})).unwrap();
         assert!(!a.origin_shown());

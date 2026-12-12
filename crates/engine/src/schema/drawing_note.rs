@@ -126,6 +126,11 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub cap_mm: Option<f64>,
+    /// The width its lines wrap to on paper, in millimetres: 1 to 5000. A line longer than that breaks
+    /// between words; a word wider stands on a line of its own. None: each line is as long as its text.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub wrap_mm: Option<f64>,
     /// Which end of its text sits at its place: `left` (the default: the note starts where it is placed), `centre` or `right`.
     /// Each line of a note with several stands the same way: starting at the place for `left`, centred on it for `centre`, ending at it for `right`.
     #[serde(default, deserialize_with = "align", skip_serializing_if = "Option::is_none")]
@@ -173,6 +178,10 @@ pub struct NoteSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<f64>")]
     pub cap_mm: Option<Option<f64>>,
+    /// The width its lines wrap to, or `null` for lines as long as its text.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    pub wrap_mm: Option<Option<f64>>,
     /// Which end of its text sits at its place: `left`, `centre` or `right`.
     #[serde(default, deserialize_with = "align", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "align_schema")]
