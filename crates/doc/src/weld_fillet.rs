@@ -2141,8 +2141,9 @@ mod tests {
     /// 5817 1.20, ISO 10042 1.13, AWS D1.1 Table 8.1): legs 4.5 at 90°, concave 0.5, build the
     /// throat 4.5 / sqrt 2 - 0.5 = 2.68 under the size 3.18, told once with the band's source in
     /// each family. A throat given keeps itself (the dip goes on the legs), and a dip within the
-    /// band's accuracy (0.1), a flat face or a convex one (0.5 proud) is silent. Never a refusal:
-    /// the weld builds.
+    /// band's accuracy (0.1), a flat face or a convex one (0.5 proud) is silent. A face in two
+    /// halves is told when a half dips (concave beside flat), not when neither does (flat beside
+    /// convex). Never a refusal: the weld builds.
     #[test]
     fn a_concave_face_that_takes_the_throat_below_the_size_is_told() {
         let (part, edge) = tee_of(10.0, 10.0);
@@ -2170,5 +2171,14 @@ mod tests {
         let convex = FilletFace::Convex { height: 0.5 };
         let proud = fillet_weld(&weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), convex)).unwrap().notices;
         assert!(concavities_told(&proud).is_empty(), "{proud:?}");
+        // one half concave, the other flat: the half's dip takes the throat below the size too
+        let mut halves = weld(&part, vec![edge], FilletSize::Legs([4.5, 4.5]), concave);
+        halves.second = Some(FilletFace::Flat);
+        let half = fillet_weld(&halves).unwrap().notices;
+        assert!(matches!(concavities_told(&half).as_slice(), [(1, t, s, _)] if *t < *s - 0.1 && (s - want_size).abs() < 1e-6), "{half:?}");
+        halves.second = Some(convex);
+        halves.face = FilletFace::Flat;
+        let no_dip = fillet_weld(&halves).unwrap().notices;
+        assert!(concavities_told(&no_dip).is_empty(), "{no_dip:?}");
     }
 }
