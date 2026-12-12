@@ -138,20 +138,6 @@ fn setup(i: &Inputs) -> Result<Result<Setup, Output>, HarnessError> {
     }
 }
 
-/// The scene a case's op runs on: the B-rep exactly as [`Runner`]'s Rust side builds it,
-/// and the selected edge use, before the op; `None` when the build fails or selects no
-/// edge use. For certificate tests that must check a premise on the replayed model
-/// rather than on a dump of it (`tests/issue_18325_moved_rows.rs`).
-///
-/// # Errors
-///
-/// A case that does not parse, or the build's harness error.
-pub fn scene(case: &Case) -> Result<Option<(Brep, EdgeuseId)>, HarnessError> {
-    Ok(setup(&case.parse::<Inputs>()?)?
-        .ok()
-        .map(|s| (s.brep, s.eu)))
-}
-
 /// The output of an op body (after the build status), as both sides build it.
 fn output_of(body: &[f64]) -> Output {
     let first = body.first().copied().unwrap_or(f64::NAN);
@@ -385,7 +371,7 @@ fn run_rust(i: &Inputs) -> Result<Output, HarnessError> {
                 // the port's bound on the surface cache tree (`MAX_SUBDIVISION_NODES`),
                 // reached through the face's trimmed surface cache that `EvaluateBinormal`
                 // builds; upstream subdivides on (no fixture reaches it since the bound
-                // became 2^22; plan/findings.md, surface.surface_cache_p3)
+                // became 2^22; finding surface.surface_cache_p3)
                 SolidError::InvalidInput { operation, reason }
                     if operation == SUBDIVIDE_OP && reason.contains("MAX_SUBDIVISION_NODES") =>
                 {

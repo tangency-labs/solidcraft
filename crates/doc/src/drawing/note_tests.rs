@@ -35,10 +35,13 @@ fn noted() -> (Drawing, [u64; 3]) {
         place: ViewPlace::At([150.0, 150.0]),
         settings: ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() },
         reference_shown_percent: 0.0,
+        centre_marks: None,
+        breaks: None,
         label: None,
+        rotation: 0.0,
     })]);
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
-    let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge }];
+    let anchors = [Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
     let mut added = [0; 3];
     for (anchor, id) in anchors.into_iter().zip(&mut added) {
         *id = d.allocate_id(&mut id_source).unwrap();
@@ -48,8 +51,11 @@ fn noted() -> (Drawing, [u64; 3]) {
             at: [40.0, 25.0],
             content: text("Break all edges"),
             cap_mm: None,
+            wrap_mm: None,
             align: None,
             branches: Vec::new(),
+            hardware: None,
+            format: false,
         })]);
     }
     d.validate().unwrap();
@@ -118,7 +124,14 @@ fn edge_branch() -> Value {
 fn a_notes_branches_save_by_name_and_read_back() {
     let (mut d, [_, on_view, on_edge]) = noted();
     let edge = ModelEdge { body: "Bolt".into(), origin_feature: 4, name: "F1:side|F2:head".into(), path: vec![3] };
-    let point = ModelPoint { body: "Bolt".into(), origin_feature: 4, edges: vec!["a".into(), "b".into()], centre: false, path: vec![] };
+    let point = ModelPoint::Body(crate::drawing::dimension::BodyPoint {
+        body: "Bolt".into(),
+        origin_feature: 4,
+        edges: vec!["a".into(), "b".into()],
+        centre: false,
+        end_of_first: None,
+        path: vec![],
+    });
     let at = d.notes.index_of(on_edge).unwrap();
     Arc::make_mut(d.notes.get_mut(at).unwrap()).branches = vec![Branch::Corner(point), Branch::Edge(edge)];
     d.validate().unwrap();
@@ -231,7 +244,7 @@ fn an_anchor_moves_to_a_view() {
     let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
     assert_eq!(Anchor::Sheet(1).on_view(9), Anchor::Sheet(1));
     assert_eq!(Anchor::View(1).on_view(9), Anchor::View(9));
-    assert_eq!(Anchor::Edge { view: 1, edge: edge.clone() }.on_view(9), Anchor::Edge { view: 9, edge });
+    assert_eq!(Anchor::Edge { view: 1, edge: edge.clone(), along: None }.on_view(9), Anchor::Edge { view: 9, edge, along: None });
     assert_eq!(Anchor::Sheet(1).view(), None);
     assert_eq!(Anchor::View(2).view(), Some(2));
 }
@@ -245,7 +258,7 @@ fn a_note_is_on_its_sheet_or_its_views() {
     let second = d.allocate_id(&mut id_source).unwrap();
     d.sheets.insert(0, Arc::new(crate::drawing::Sheet { id: second, name: "Sheet 0".into(), ..(*d.sheets[0]).clone() }));
     let edge = ModelEdge { body: "B".into(), origin_feature: 4, name: "e".into(), path: vec![] };
-    let anchors = [Anchor::Sheet(second), Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge }];
+    let anchors = [Anchor::Sheet(second), Anchor::Sheet(sheet), Anchor::View(view), Anchor::Edge { view, edge, along: None }];
     assert_eq!(anchors.map(|anchor| d.sheet_of(&anchor)), [Some(0), Some(1), Some(1), Some(1)]);
     assert_eq!([Anchor::Sheet(99), Anchor::View(99)].map(|anchor| d.sheet_of(&anchor)), [None, None]);
 }
@@ -257,7 +270,7 @@ fn mutated_note_files_read_or_are_refused() {
     let base = file(&d);
     let values =
         [json!(null), json!(0), json!(-1.5), json!(1e308), json!("x"), json!([]), json!({}), json!([1.0, 2.0]), json!({"sheet": "0000000000001"})];
-    let keys = ["anchor", "at", "content", "cap_mm", "id"];
+    let keys = ["anchor", "at", "content", "cap_mm", "wrap_mm", "id"];
     let pick = |seed: u64, salt: u64, n: usize| (((seed ^ salt).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) as usize) % n;
     for seed in 1..=500u64 {
         let mut v = base.clone();
@@ -292,4 +305,29 @@ fn a_notes_alignment_saves_and_an_older_note_has_none() {
     assert_eq!(Drawing::from_json(&v.to_string()).unwrap().notes.by_id(on_sheet).unwrap().align, Some(HAlign::Centre));
     note(&mut v, &ids::encode(on_sheet))["align"] = json!("middle");
     assert!(Drawing::from_json(&v.to_string()).is_err());
+}
+
+/// A note's wrap width saves when it sets one and reads back; a note with none saves no key, so an
+/// older drawing is the same bytes again; a width outside 1 to 5000 mm, or not a number, is refused
+/// (#25829).
+#[test]
+fn a_notes_wrap_width_saves_and_an_older_note_has_none() {
+    let (mut d, [on_sheet, _, on_edge]) = noted();
+    let at = d.notes.index_of(on_sheet).unwrap();
+    Arc::make_mut(d.notes.get_mut(at).unwrap()).wrap_mm = Some(60.0);
+    let mut v = file(&d);
+    assert_eq!(note(&mut v, &ids::encode(on_sheet))["wrap_mm"], json!(60.0));
+    assert_eq!(note(&mut v, &ids::encode(on_edge)).get("wrap_mm"), None);
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.notes.by_id(on_edge).unwrap().wrap_mm, None);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    let id = ids::encode(on_sheet);
+    let width = |w: Value| refused(&d, |v| note(v, &id)["wrap_mm"] = w);
+    let rule = format!("damaged drawing: note {id}: the width it wraps to is 1 to 5000 mm");
+    assert_eq!([width(json!(1.0)), width(json!(5000.0))], ["read".to_string(), "read".into()]);
+    assert_eq!([width(json!(0.99)), width(json!(5000.5)), width(json!(-60.0))], [rule.clone(), rule.clone(), rule]);
+    for hostile in [json!("60"), json!([60.0]), json!({})] {
+        assert!(width(hostile.clone()).starts_with("damaged drawing: "), "{hostile}");
+    }
 }

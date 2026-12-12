@@ -2,6 +2,7 @@
 //! volume, and the record comes back to an equal body. A body with a sealed void crosses with each region's enclosing shell first,
 //! whatever order its arrays list the shells in (the capi's `PutEnclosingShellsFirst`).
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use solidcore_record::brep as b;
@@ -283,6 +284,27 @@ fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
     assert!(rel(prepared.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
 }
 
+/// A record whose region lists its enclosing shell first, imported keeping that order: the same
+/// body as one whose order SMLib proved, and said to be proven, so its export prepares the form
+/// a saved design rebuilds, without a single containment test (each a ray cast through the
+/// shells, the cost of a STEP part with many voids).
+#[test]
+fn a_record_with_its_enclosing_shell_first_keeps_its_order_proven() {
+    let tests = || super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get);
+    let (record, _, _, _) = crate::Brep::from_arrays(&to_arrays(&sealed_void()).unwrap()).unwrap().to_native_prepared().unwrap();
+    let before = tests();
+    let proved = crate::Brep::from_record(&record, true).unwrap();
+    assert!(tests() > before, "SMLib proves the order of a record it is not told");
+    let before = tests();
+    let kept = crate::Brep::from_record_enclosing_first(&record, true).unwrap();
+    assert_eq!(tests(), before, "no containment test for an order given as proven");
+    assert!(proved.enclosing_shell_order_proven());
+    assert!(kept.enclosing_shell_order_proven());
+    assert_eq!(kept.to_native_ordered().unwrap().0, proved.to_native_ordered().unwrap().0);
+    assert!(rel(kept.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
+    assert!(kept.to_native_prepared().unwrap().2.is_some());
+}
+
 /// Arrays listing the solid region's void shell before the box around it import with the box
 /// first (SMLib takes a region's first shell as its enclosing one), the volume unchanged.
 #[test]
@@ -382,7 +404,7 @@ fn nurbs_weights_far_from_the_origin_compare_within_their_rounding() {
 #[test]
 fn a_drafted_circle_far_from_the_origin_comes_back_as_written() {
     let (big, h, angle) = (0.5, 1000.0, 0.02f64.to_radians());
-    let small = big - h * angle.tan();
+    let small = big - h * angle.det_tan();
     let cyl = make_cylinder([0.0, 0.0, -1600.0], big, h).unwrap();
     let drafted = super::offset::draft(&cyl, &[[big, 0.0, -1100.0]], 1e-5, [0.0, 0.0, -1600.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], angle).unwrap();
     let back = from_arrays(&to_arrays(&drafted).unwrap()).unwrap();
@@ -420,4 +442,571 @@ fn a_hole_cut_a_hair_across_a_torus_seam_comes_back() {
     assert_eq!(counts(&again).unwrap(), counts(&cut).unwrap());
     let v = volume(&again, 1e-9).unwrap();
     assert!(rel(v, want) < 1e-9, "joined: {v} vs {want}");
+}
+
+/// The tool that ends a tooth space in a cutter's curve: a section in the plane z = 40 whose floor
+/// is `arc_deg` degrees of the circle of radius 13.725 about the z axis, with two walls up to 16
+/// from that axis and a top, turned a quarter turn about a line in its plane `cutter_radius` above
+/// the floor. The floor sweeps a torus of which the tube shows only those degrees.
+fn run_out_tool(arc_deg: f64, cutter_radius: f64) -> Body {
+    use std::f64::consts::FRAC_PI_2;
+
+    use crate::sweeps::Curve;
+    let (root, out_to, z) = (13.725_f64, 16.0_f64, 40.0);
+    let half = (0.5 * arc_deg).to_radians();
+    let at = |a: f64| [root * a.det_cos(), root * a.det_sin(), z];
+    let (after, before) = (at(FRAC_PI_2 + half), at(FRAC_PI_2 - half));
+    let (high_before, high_after) = ([before[0], out_to, z], [after[0], out_to, z]);
+    let line = |start, end| Curve::Line { start, end };
+    let profile = [
+        // from the corner after the space to the one before it: clockwise seen from +z
+        Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: [0.0, 0.0, -1.0],
+            reference: [(FRAC_PI_2 + half).det_cos(), (FRAC_PI_2 + half).det_sin(), 0.0],
+            radius: root,
+            start: 0.0,
+            end: 2.0 * half,
+        },
+        line(before, high_before),
+        line(high_before, high_after),
+        line(high_after, after),
+    ];
+    super::sweep::revolve(&profile, [0.0, root + cutter_radius, z], [1.0, 0.0, 0.0], FRAC_PI_2, true).unwrap()
+}
+
+/// What [`a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body`] says of the floor that
+/// comes back, beside the body passing its own check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Floor {
+    /// Nothing more: the arc is near where one reading gives way to another.
+    Any,
+    /// The torus of the arrays' own frame and radii, to rounding.
+    ItsOwnTorus,
+    /// No torus but its own: its exact NURBS form (the arrays that come back name no torus), or the
+    /// torus of the arrays' own frame and radii where the kernel can lay that one on the form.
+    ItsFormOrItsOwnTorus,
+}
+
+/// A torus of which the tube shows a short arc comes back from its arrays as a body that passes its
+/// own check, alone and cut out of a shaft, however short the arc. SMLib's test works a torus back
+/// out of the NURBS form, which a short arc does not fix: a 1.2 degree arc came back 1e-10 to 1e-9
+/// off its form and the check refused it in some places ("Bad Analytic and NURB Evaluate"), and one
+/// under about 0.3 degrees was refused outright ("a NURBS form that is not its analytic surface").
+/// Where the form is off the torus found (1.2 degrees), the face is the torus of the arrays' own
+/// frame and radii, to rounding. Where none is found (0.05 degrees), the face is no torus but its
+/// own: it is its exact form, or the arrays' torus where the kernel can lay that one on so short a
+/// form.
+#[test]
+fn a_torus_showing_a_short_arc_of_its_tube_comes_back_a_valid_body() {
+    use crate::check::CheckLevel;
+    use crate::flat::{FACE_TORUS_AXIS, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS, FACE_TORUS_ORIGIN, FACE_TORUS_REF_DIRECTION};
+    let cases = [
+        (5.0, 25.0, Floor::Any),
+        (2.0, 25.0, Floor::Any),
+        (1.2, 25.0, Floor::ItsOwnTorus),
+        (1.2, 40.0, Floor::ItsOwnTorus),
+        (0.6, 25.0, Floor::Any),
+        (0.3, 25.0, Floor::Any),
+        (0.1, 25.0, Floor::Any),
+        (0.05, 40.0, Floor::ItsFormOrItsOwnTorus),
+    ];
+    for (arc_deg, cutter_radius, floor) in cases {
+        let at = format!("a {arc_deg} degree arc, cutter radius {cutter_radius}");
+        let tool = run_out_tool(arc_deg, cutter_radius);
+        let arrays = to_arrays(&tool).unwrap();
+        let made = &arrays.reals[&FACE_TORUS_MAJOR_RADIUS];
+        assert_eq!(made.len(), 1, "{at}: the floor is one torus");
+        assert!(rel(made[0], 13.725 + cutter_radius) < 1e-12, "{at}: major radius {}", made[0]);
+        let back = from_arrays(&arrays).unwrap();
+        let again = to_arrays(&back).unwrap();
+        // how many tori the arrays that come back name: the floor, or none where it is its form
+        let named = again.reals.get(&FACE_TORUS_MAJOR_RADIUS).map_or(0, Vec::len);
+        if floor == Floor::ItsOwnTorus || (floor == Floor::ItsFormOrItsOwnTorus && named > 0) {
+            for id in [FACE_TORUS_ORIGIN, FACE_TORUS_AXIS, FACE_TORUS_REF_DIRECTION, FACE_TORUS_MAJOR_RADIUS, FACE_TORUS_MINOR_RADIUS] {
+                let (was, is) = (&arrays.reals[&id], &again.reals[&id]);
+                assert_eq!(was.len(), is.len(), "{at}: array {id}");
+                for (a, b) in was.iter().zip(is) {
+                    assert!((a - b).abs() <= 8.0 * f64::EPSILON * (1.0 + a.abs()), "{at}: array {id}: {a} came back {b}");
+                }
+            }
+        }
+        assert!(super::check(&back, CheckLevel::All).unwrap().is_valid(), "{at}: the tool");
+        let shaft = make_cylinder([0.0; 3], 15.75, 60.0).unwrap();
+        let cut = boolean(&shaft, &back, BooleanOp::Subtract).unwrap().unwrap();
+        let cut = from_arrays(&to_arrays(&cut).unwrap()).unwrap();
+        assert!(super::check(&cut, CheckLevel::All).unwrap().is_valid(), "{at}: the shaft cut with it");
+    }
+}
+
+/// Arrays that name a torus a thousandth off its NURBS form do not put that torus on the form: the
+/// body comes back with the torus its form is (major radius 10), as before.
+#[test]
+fn a_torus_named_off_its_form_is_not_put_on_the_form() {
+    use crate::flat::FACE_TORUS_MAJOR_RADIUS;
+    let mut arrays = to_arrays(&make_torus([1.0, -1.0, 0.5], 10.0, 3.0).unwrap()).unwrap();
+    for r in arrays.reals.get_mut(&FACE_TORUS_MAJOR_RADIUS).unwrap() {
+        *r += 1e-3;
+    }
+    let again = to_arrays(&from_arrays(&arrays).unwrap()).unwrap();
+    let radii = &again.reals[&FACE_TORUS_MAJOR_RADIUS];
+    assert!(!radii.is_empty() && radii.iter().all(|r| (r - 10.0).abs() < 1e-9), "{radii:?}");
+}
+
+/// What the record of `body` writes for each face on an implicit offset surface, which it cannot
+/// hold (#21926).
+#[derive(Debug)]
+struct StandIn {
+    /// The face's index.
+    face: usize,
+    /// The tolerance the record states for the face: the face's tolerance on its import.
+    stated: f64,
+    /// The farthest the written spline lies from the face's surface at the same parameters, on a
+    /// 61 x 61 grid over the face's parameter box (at least its distance from the face there).
+    sampled: f64,
+    /// The certified bound of the distance from the offset of the kernel's certified net of it
+    /// within half the stated tolerance, at every parameter; `None` unless that net is the
+    /// spline written, coordinate for coordinate.
+    certified: Option<f64>,
+}
+
+/// Each offset face of `body` and its spline in `body`'s record, read back as the app reads a
+/// record ([`import::arrays`]).
+fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
+    let rec = record(&to_arrays(body).unwrap());
+    let back = from_arrays(&import::arrays(&rec, true).unwrap()).unwrap();
+    let stated: Vec<f64> = super::with_body("face tolerances", &back, |_, b| {
+        let mut t = Vec::new();
+        for &f in b.face_list() {
+            t.push(b.face(f)?.tolerance);
+        }
+        Ok(Some(t))
+    })
+    .unwrap()
+    .unwrap();
+    // each offset face's index, its certified net and bound, and its points on the grid
+    let offsets = super::with_body("offset faces", body, |k, b| {
+        let mut out = Vec::new();
+        for (i, &f) in b.face_list().iter().enumerate() {
+            let face = b.face(f)?;
+            let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else { continue };
+            let Some((net, bound)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
+            let d = face.uv_domain;
+            let mut grid = Vec::new();
+            for a in 0..=60 {
+                for c in 0..=60 {
+                    let at = |lo: f64, hi: f64, n: i32| lo + (hi - lo) * f64::from(n) / 60.0;
+                    let uv = solidcore::Point2::new(at(d.u_min(), d.u_max(), a), at(d.v_min(), d.v_max(), c));
+                    grid.push((uv, s.evaluate_point(k, uv)?));
+                }
+            }
+            out.push((i, net, bound, grid));
+        }
+        Ok(Some(out))
+    })
+    .unwrap()
+    .unwrap();
+    super::with_body("stand-ins", &back, |k, b| {
+        let mut out = Vec::new();
+        for (i, net, bound, grid) in &offsets {
+            let written = b.face(b.face_list()[*i])?.surface.clone().unwrap();
+            let mut sampled: f64 = 0.0;
+            for (uv, p) in grid {
+                sampled = sampled.max((written.evaluate_point(k, *uv)? - *p).length());
+            }
+            let nurb = |s| super::convert::bspline_surface_part(k, s).unwrap().and_then(|p| p.gw_nurb().cloned()).unwrap();
+            let same = super::convert::same_nurbs(&nurb(&written), &nurb(net), 0.0);
+            out.push(StandIn { face: *i, stated: stated[*i], sampled, certified: same.then_some(*bound) });
+        }
+        Ok(Some(out))
+    })
+    .unwrap()
+    .unwrap()
+}
+
+/// The largest edge tolerance `body`'s record writes (EDGE_TOLERANCE is twice the tolerance).
+fn largest_edge_tolerance(body: &Body) -> f64 {
+    to_arrays(body).unwrap().reals[&crate::flat::EDGE_TOLERANCE].iter().fold(0.0, |m: f64, &t| m.max(t / 2.0))
+}
+
+/// #21926: the fin of `examples/regressions/fins_joined_into_their_hub.json` without its trim, a
+/// sheet lofted between two straight sections that twist, thickened 1.2 about itself: six faces,
+/// one of them on an implicit offset surface (the sheet moved back 0.6), every tolerance 1e-5. A
+/// closed shell 0.2 inward (the kernel's, not through the record) keeps that face on it, with its
+/// tolerance of 1e-5, and raises edge tolerances to about 3.2e-5. The record's spline for the
+/// face was fitted to half the largest tolerance and came 1.56e-5 off the face. It is now the
+/// kernel's net of the offset certified within half the face's own tolerance: within the 1e-5 the
+/// record states for the face at every parameter, and so at every point sampled. The thickened
+/// body, whose spline was within its face's tolerance before (1.8e-6 sampled), is the control.
+#[test]
+fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
+    use crate::sweeps::Curve;
+    let line = |start: [f64; 3], end: [f64; 3]| vec![Curve::Line { start, end }];
+    let sheet = super::sweep::loft(
+        &[
+            line([-9.641814145318946, 0.0, -16.68578720333266], [9.641814145300943, 0.0, 6.29554609021679]),
+            line([-12.990381056768296, 30.0, -12.5], [12.9903810567683, 30.0, 2.5]),
+        ],
+        1,
+        false,
+    )
+    .unwrap();
+    let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();
+    // the kernel's shell with no face opened (`SmApiShellBrepFull`, convex edges extended, the
+    // results merged)
+    let shelled = Body::from_kernel(
+        super::run("shell_brep", |k| {
+            use solidcore::offset::offset_executive::p2::{OffsetOptions, ShellOptions};
+            let offset = OffsetOptions { distance: -0.2, extend_convex_edges: true, merge_results: true };
+            let options = ShellOptions { offset, create_offset_solid: true, merge_sheet_side_walls: true };
+            solidcore::offset::thin_features::shell_brep(k, &fin.kernel(), options, &[])
+        })
+        .unwrap(),
+    );
+    let mut written = Vec::new();
+    for (name, body, faces) in [("thickened", &fin, [6, 12, 8]), ("shelled", &shelled, [12, 24, 16])] {
+        assert_eq!(counts(body).unwrap(), faces, "{name}");
+        let stand_ins = offset_stand_ins(body);
+        let [s] = stand_ins.as_slice() else { panic!("{name}: one offset face, not {stand_ins:?}") };
+        assert_eq!((s.face, s.stated), (5, 1e-5), "{name}: {s:?}");
+        assert!(s.sampled <= s.stated, "{name}: the spline is outside the face's tolerance: {s:?}");
+        written.extend(stand_ins.into_iter().map(|s| (name, s)));
+    }
+    let mut thickened_bound = 0.0_f64;
+    for (name, s) in written {
+        let bound = s.certified.unwrap_or_else(|| panic!("{name}: the written spline is not the certified net: {s:?}"));
+        assert!(bound <= s.stated / 2.0, "{name}: {s:?}");
+        if name == "thickened" {
+            thickened_bound = bound;
+        }
+    }
+    // the shell raised edge tolerances past twice the face's: half the largest is past the face's.
+    // The thickened body's edges keep the face's tolerance, plus at most the net's certified bound
+    // where an edge's trim was kept across the swap onto the net (#27699: the trim's
+    // image moves by at most that bound)
+    let largest = largest_edge_tolerance(&shelled);
+    let thickened = largest_edge_tolerance(&fin);
+    assert!(largest > 2.0 * 1e-5, "{largest}");
+    assert!(thickened >= 1e-5 && thickened <= 1e-5 + thickened_bound, "{thickened} (bound {thickened_bound})");
+}
+
+/// A rotated cuboid keeps its geometry when each plane origin moves within its plane.
+/// Once imported, its record must be a fixed point, including the UV trims and domains.
+#[test]
+fn a_planar_body_record_stabilizes_after_one_import() {
+    use crate::Brep;
+    let (s, c) = 0.37_f64.det_sin_cos();
+    let matrix = [[c, s, 0., 0.], [-s, c, 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]];
+    let body = Brep::make_box([1., -2., 3.], [10., 20., 30.]).unwrap().transformed(&matrix).unwrap();
+    let mut rec = body.to_native().unwrap();
+    for f in &mut rec.faces {
+        let b::Surface::Plane { origin, u_axis, v_axis } = &mut f.surface else { panic!("expected a plane") };
+        // O' = O + 2U - 3V, (u',v') = (u-2,v+3): exactly the same affine surface.
+        for i in 0..3 {
+            origin[i] += 2.0 * u_axis[i] - 3.0 * v_axis[i];
+        }
+        f.domain[0] = f.domain[0].map(|t| t - 2.0);
+        f.domain[1] = f.domain[1].map(|t| t + 3.0);
+        for l in &mut f.loops {
+            let b::Loop::Edges { edges } = l else { panic!("expected edges") };
+            for e in edges {
+                match &mut e.pcurve {
+                    b::Curve2::Spline { points, .. } => {
+                        for p in points {
+                            p[0] -= 2.0;
+                            p[1] += 3.0;
+                        }
+                    }
+                    b::Curve2::RationalSpline { homogeneous, .. } => {
+                        for p in homogeneous {
+                            p[0] -= 2.0 * p[2];
+                            p[1] += 3.0 * p[2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let first = Brep::from_record(&rec, true).unwrap().to_native().unwrap();
+    let first_bytes = serde_json::to_vec(&first).unwrap();
+    rec = first;
+    for round in 1..=8 {
+        let back = Brep::from_record(&rec, true).unwrap();
+        let next = back.to_native().unwrap();
+        assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "round {round}: record changed");
+        assert_eq!(back.counts().unwrap(), [6, 12, 8]);
+        let m = back.mass_properties(1e-8).unwrap();
+        assert!(rel(m.volume, 6000.0) < 1e-9);
+        assert!(rel(m.area, 2200.0) < 1e-9);
+        let centroid = [6.0 * c - 8.0 * s, 6.0 * s + 8.0 * c, 18.0];
+        let moments = [650000.0 * c * c + 500000.0 * s * s, 650000.0 * s * s + 500000.0 * c * c, 250000.0];
+        let products = [0.0, 0.0, -150000.0 * c * s];
+        for i in 0..3 {
+            assert!((m.centroid[i] - centroid[i]).abs() < 1e-7);
+            assert!((m.moments[i] - moments[i]).abs() / 650000.0 < 1e-9);
+            assert!((m.products[i] - products[i]).abs() / 650000.0 < 1e-9);
+        }
+        let (lo, hi) = back.bounds().unwrap();
+        let expected_lo = [c - 18.0 * s, s - 2.0 * c, 3.0];
+        let expected_hi = [11.0 * c + 2.0 * s, 11.0 * s + 18.0 * c, 33.0];
+        for i in 0..3 {
+            assert!((lo[i] - expected_lo[i]).abs() < 1e-7);
+            assert!((hi[i] - expected_hi[i]).abs() < 1e-7);
+        }
+        rec = next;
+    }
+}
+
+/// Each use's trim with interior knots, as its direction and the bits of its knots and points,
+/// sorted: what a later boolean must leave as it is.
+fn fitted_trims(rec: &b::Brep) -> Vec<(bool, Vec<u64>)> {
+    let mut out = Vec::new();
+    for f in &rec.faces {
+        for l in &f.loops {
+            let b::Loop::Edges { edges } = l else { continue };
+            for e in edges {
+                let (knots, numbers): (&[f64], Vec<f64>) = match &e.pcurve {
+                    b::Curve2::Spline { knots, points } => (knots, points.iter().flatten().copied().collect()),
+                    b::Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.iter().flatten().copied().collect()),
+                };
+                let n = numbers.len() / if matches!(e.pcurve, b::Curve2::Spline { .. }) { 2 } else { 3 };
+                // order = knots − points; interior knots past the two end runs of `order`
+                if knots.len() > 2 * (knots.len() - n) {
+                    out.push((e.forward, knots.iter().chain(&numbers).map(|x| x.to_bits()).collect()));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A 4 mm block with a Ø8 hole and a square tooth screw-swept five turns through it into the hole's
+/// wall (a modelled thread running out at both faces). The hole's wall meets the thread in helical
+/// edges, whose UV trims have interior knots, on edge uses that run against their edges too. Each
+/// boolean afterwards wrote the body back through the arrays, which reversed those trims about
+/// their domain (a + b − t) on the way out and again into the record, and the reader mapped them
+/// affinely onto the edge even where they already lay on it: three of the thread's trims moved by
+/// an ulp with every later hole, so the check never found those faces unchanged (#11615). Once the
+/// body has come back from its record (the first hole), each hole drilled far from the thread
+/// leaves every one of its trims as it was, bit for bit.
+#[test]
+fn a_threads_trims_come_back_unchanged_from_each_later_hole() {
+    use crate::Brep;
+    use crate::sweeps::{Curve, ScrewSweepOptions};
+    let block = Brep::make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 4.0]).unwrap();
+    let hole = Brep::make_cylinder([0.0, 0.0, -1.0], 4.0, 6.0).unwrap();
+    let corners = [[3.8, 0.0, 0.0], [4.4, 0.0, 0.0], [4.4, 0.0, 0.4], [3.8, 0.0, 0.4]];
+    let tooth: Vec<Curve> = (0..4).map(|i| Curve::Line { start: corners[i], end: corners[(i + 1) % 4] }).collect();
+    let options = ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 1e-4 };
+    let coil = Brep::screw_sweep_with_options(&tooth, [0.0, 0.0, -0.7], [0.0, 0.0, 1.0], 1.0, 5.0, options).unwrap();
+    let drilled = block.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+    let threaded = drilled.boolean(&coil, BooleanOp::Subtract).unwrap().unwrap();
+    let mut rec = threaded.to_native().unwrap();
+    let mut trims = fitted_trims(&rec);
+    assert!(trims.iter().any(|(forward, _)| !forward), "no use against its edge with a fitted trim: {}", trims.len());
+    for (hole, [x, y]) in [[8.0, 8.0], [-8.0, 8.0], [-8.0, -8.0], [8.0, -8.0]].into_iter().enumerate() {
+        let body = Brep::from_record(&rec, true).unwrap();
+        let drill = Brep::make_cylinder([x, y, -1.0], 0.5, 6.0).unwrap();
+        let next = body.boolean(&drill, BooleanOp::Subtract).unwrap().unwrap().to_native().unwrap();
+        assert_eq!(next.faces.len(), rec.faces.len() + 1, "hole {hole}");
+        let now = fitted_trims(&next);
+        if hole > 0 {
+            // Each trim of the body before the hole is still there, every bit of it; the hole adds its own.
+            let gone = trims.iter().filter(|t| !now.contains(t)).count();
+            assert_eq!(gone, 0, "hole {hole}: {gone} of the {} fitted trims before it changed", trims.len());
+        }
+        trims = now;
+        rec = next;
+    }
+}
+
+/// #24663: a frustum 3.6 m from the origin (a countersink's cone, as #22596's holes cut it) comes
+/// back from the arrays the same once it has been read. The reader works the cone back out of its
+/// written NURBS form and keeps it on that form, so the form is written again as it was; made
+/// anew, its net walked by a few ulps on every round trip (35 to 50 of its numbers changed each
+/// time), and SolidCraft, which reads the body back after every feature, met a new cone each time.
+/// The record after the first import is a fixed point, and the frustum keeps its volume,
+/// `pi h / 3 (R^2 + R r + r^2)`.
+#[test]
+fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
+    use crate::Brep;
+    let (r, big, h) = (3.15, 6.5, 3.35);
+    let body = Brep::make_cone([3620.0, 30.0, 5.65], r, big, h).unwrap();
+    let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+    let first_bytes = serde_json::to_vec(&first).unwrap();
+    let counts = Brep::from_record(&first, true).unwrap().counts().unwrap();
+    let want = PI * h / 3.0 * (r * r + r * big + big * big);
+    let mut rec = first;
+    for round in 1..=6 {
+        let back = Brep::from_record(&rec, true).unwrap();
+        let next = back.to_native().unwrap();
+        assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "round {round}: record changed");
+        assert_eq!(back.counts().unwrap(), counts);
+        let v = back.volume(1e-9).unwrap();
+        assert!(rel(v, want) < 1e-9, "round {round}: volume {v} vs {want}");
+        rec = next;
+    }
+}
+
+/// The plane map and the modeled rectangle, independently of line-end reconstruction.
+fn plane_record_parameters(record: &b::Brep) -> Vec<Vec<u64>> {
+    record
+        .faces
+        .iter()
+        .map(|face| {
+            let b::Surface::Plane { origin, u_axis, v_axis } = &face.surface else { panic!("expected a plane") };
+            origin.iter().chain(u_axis).chain(v_axis).chain(face.domain.iter().flatten()).map(|x| x.to_bits()).collect()
+        })
+        .collect()
+}
+
+fn plane_record_geometry(body: &crate::Brep, expected: &serde_json::Value, counts: [usize; 3]) {
+    let mass = body.mass_properties(1e-8).unwrap();
+    let bounds = body.bounds().unwrap();
+    assert_eq!(body.counts().unwrap(), counts);
+    let volume = expected["volume"].as_f64().unwrap_or(0.0);
+    if volume == 0.0 {
+        assert_eq!(mass.volume, 0.0);
+    } else {
+        assert!(rel(mass.volume, volume) < 1e-9);
+    }
+    assert!(rel(mass.area, expected["area"].as_f64().unwrap()) < 1e-9);
+    let scale = expected["length_scale"].as_f64().unwrap();
+    for i in 0..3 {
+        assert!((mass.centroid[i] - expected["centroid"][i].as_f64().unwrap()).abs() <= 1e-9 * scale);
+        assert!((bounds.0[i] - expected["bounds"][0][i].as_f64().unwrap()).abs() <= 1e-9 * scale);
+        assert!((bounds.1[i] - expected["bounds"][1][i].as_f64().unwrap()).abs() <= 1e-9 * scale);
+    }
+}
+
+/// Each stored coefficient is kept, including a rectangle wider than the boundary.
+#[test]
+fn plane_records_keep_both_axes_and_modeled_domains() {
+    let expected: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/plane-record/expected.json")).unwrap();
+    let cases = [
+        ("axis_control", include_str!("../../tests/fixtures/plane-record/axis_control.json")),
+        ("oblique", include_str!("../../tests/fixtures/plane-record/oblique.json")),
+        ("origin_only", include_str!("../../tests/fixtures/plane-record/origin_only.json")),
+    ];
+    for (label, input) in cases {
+        for loose in [false, true] {
+            let mut record: b::Brep = serde_json::from_str(input).unwrap();
+            if loose {
+                record.faces[0].domain = [[-2.0, 18.0], [-3.0, 33.0]];
+            }
+            let parameters = plane_record_parameters(&record);
+            for round in 1..=9 {
+                solidcore_ops::record_check::validate(&record).unwrap();
+                solidcore_ops::record_check::agreement(&record).unwrap();
+                let body = crate::Brep::from_record(&record, true).unwrap();
+                let next = body.to_native().unwrap();
+                plane_record_geometry(&body, &expected[label], [1, 4, 4]);
+                eprintln!("{label} loose={loose} round={round}: {:?}", next.faces[0].domain);
+                assert_eq!(plane_record_parameters(&next), parameters, "{label}, loose={loose}, round={round}");
+                solidcore_ops::record_check::agreement(&next).unwrap();
+                record = next;
+            }
+        }
+    }
+}
+
+/// Rodrigues' rotation about (1,2,3), with analytic cuboid mass and interval bounds.
+#[test]
+fn spatially_rotated_box_keeps_plane_parameters() {
+    let (s, c) = 0.7_f64.det_sin_cos();
+    let k = 1.0 - c;
+    let n = 14.0_f64.sqrt();
+    let a = [1.0 / n, 2.0 / n, 3.0 / n];
+    let mut r = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            r[i][j] = k * a[i] * a[j] + if i == j { c } else { 0.0 };
+        }
+    }
+    r[0][1] -= s * a[2];
+    r[0][2] += s * a[1];
+    r[1][0] += s * a[2];
+    r[1][2] -= s * a[0];
+    r[2][0] -= s * a[1];
+    r[2][1] += s * a[0];
+    let matrix = [[r[0][0], r[1][0], r[2][0], 0.0], [r[0][1], r[1][1], r[2][1], 0.0], [r[0][2], r[1][2], r[2][2], 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let center: [f64; 3] = std::array::from_fn(|i| r[i][0] * 6.0 + r[i][1] * 8.0 + r[i][2] * 18.0);
+    let half: [f64; 3] = std::array::from_fn(|i| r[i][0].abs() * 5.0 + r[i][1].abs() * 10.0 + r[i][2].abs() * 15.0);
+    let lo: [f64; 3] = std::array::from_fn(|i| center[i] - half[i]);
+    let hi: [f64; 3] = std::array::from_fn(|i| center[i] + half[i]);
+    let expected = serde_json::json!({"volume":6000.0,"area":2200.0,"centroid":center,"bounds":[lo,hi],"length_scale":30.0});
+    let body = crate::Brep::make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]).unwrap().transformed(&matrix).unwrap();
+    let mut record = body.to_native().unwrap();
+    let parameters = plane_record_parameters(&record);
+    for round in 1..=9 {
+        let body = crate::Brep::from_record(&record, true).unwrap();
+        let next = body.to_native().unwrap();
+        plane_record_geometry(&body, &expected, [6, 12, 8]);
+        assert_eq!(plane_record_parameters(&next), parameters, "round {round}");
+        solidcore_ops::record_check::agreement(&next).unwrap();
+        record = next;
+    }
+}
+
+/// The first import changes a true scale or skew; its output frame is then idempotent.
+#[test]
+fn changed_plane_axes_settle_after_the_first_import() {
+    let base: b::Brep = serde_json::from_str(include_str!("../../tests/fixtures/plane-record/axis_control.json")).unwrap();
+    let oblique: b::Brep = serde_json::from_str(include_str!("../../tests/fixtures/plane-record/oblique.json")).unwrap();
+    let b::Surface::Plane { origin, u_axis, v_axis } = &oblique.faces[0].surface else { panic!("expected plane") };
+    let (origin, u_axis, v_axis) = (*origin, *u_axis, *v_axis);
+    for skew in [false, true] {
+        let mut u = u_axis;
+        let mut v = v_axis;
+        if skew {
+            for i in 0..3 {
+                v[i] += 1e-6 * u[i];
+            }
+        } else {
+            for x in &mut u {
+                *x *= 1.0 + 1e-9;
+            }
+        }
+        let mut record = base.clone();
+        record.faces[0].surface = b::Surface::Plane { origin, u_axis: u, v_axis: v };
+        let uv = [[0.0, 0.0], [10.0, 0.0], [10.0, 30.0], [0.0, 30.0]];
+        for (vertex, [s, t]) in record.vertices.iter_mut().zip(uv) {
+            vertex.point = std::array::from_fn(|i| origin[i] + s * u[i] + t * v[i]);
+        }
+        for edge in &mut record.edges {
+            edge.curve =
+                b::Curve::Line { start: record.vertices[edge.vertices[0] as usize].point, end: record.vertices[edge.vertices[1] as usize].point };
+        }
+        let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let area = 300.0 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        let centroid: [f64; 3] = std::array::from_fn(|i| origin[i] + 5.0 * u[i] + 15.0 * v[i]);
+        let lo: [f64; 3] = std::array::from_fn(|i| record.vertices.iter().map(|v| v.point[i]).fold(f64::INFINITY, f64::min));
+        let hi: [f64; 3] = std::array::from_fn(|i| record.vertices.iter().map(|v| v.point[i]).fold(f64::NEG_INFINITY, f64::max));
+        let expected = serde_json::json!({"area":area,"centroid":centroid,"bounds":[lo,hi],"length_scale":30.0});
+        let original = plane_record_parameters(&record);
+        let first = crate::Brep::from_record(&record, true).unwrap().to_native().unwrap();
+        let fixed = plane_record_parameters(&first);
+        assert_ne!(fixed, original);
+        record = first;
+        for round in 2..=9 {
+            let body = crate::Brep::from_record(&record, true).unwrap();
+            let next = body.to_native().unwrap();
+            plane_record_geometry(&body, &expected, [1, 4, 4]);
+            assert_eq!(plane_record_parameters(&next), fixed, "skew={skew}, round={round}");
+            solidcore_ops::record_check::agreement(&next).unwrap();
+            record = next;
+        }
+    }
+}
+
+#[test]
+fn plane_y_axis_arrays_are_validated() {
+    let a = to_arrays(&case("box").body).unwrap();
+    let x = a.reals[&crate::flat::FACE_PLANE_REF_DIRECTION].clone();
+    for bad in [Vec::new(), vec![0.0; x.len() - 1], vec![0.0; x.len()], vec![f64::NAN; x.len()], x] {
+        let mut invalid = a.clone();
+        invalid.reals.insert(crate::flat::FACE_PLANE_Y_AXIS, bad);
+        assert!(from_arrays(&invalid).is_err());
+    }
 }

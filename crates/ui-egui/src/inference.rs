@@ -4,13 +4,15 @@
 //! the centre of a circle or arc). A dashed guide and a label show it; placing the point adds
 //! the matching constraint.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec2;
 use egui::Stroke;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{CurveKind, Sketch};
+use solidcraft_kernel::planar as arcs;
 
 use crate::SolveApp;
 use crate::viewport::Proj;
@@ -24,6 +26,8 @@ pub enum Kind {
     Tangent,
     /// The new line passes through the centre of a circle or arc.
     Center,
+    /// The 3-Point Arc's centre lands on an existing sketch point (`curve` is the point's id).
+    ArcCentre,
 }
 
 /// A snap taken from existing geometry: what, to which curve, where the point goes, how far the
@@ -47,7 +51,7 @@ impl Inference {
             Kind::Perpendicular => "\u{22a5}",
             Kind::Extension => "Ext",
             Kind::Tangent => "T",
-            Kind::Center => "Ctr",
+            Kind::Center | Kind::ArcCentre => "Ctr",
         }
     }
 }
@@ -133,7 +137,7 @@ pub fn tangent(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inference>
         }
         // The two tangent points seen from `prev`.
         let base = (prev - o).angle();
-        let half = (r / d).acos();
+        let half = (r / d).det_acos();
         for s in [-1.0, 1.0] {
             let t = o + Vec2::from_angle(base + s * half) * r;
             let on_arc = sk.shape(i).is_none_or(|sh| sh.dist(t) < 1e-6);
@@ -144,6 +148,150 @@ pub fn tangent(sk: &Sketch, prev: Vec2, lp: Vec2, tol: f64) -> Option<Inference>
         }
     }
     keep(best)
+}
+
+/// The two end points of line `c`, `None` for any other curve.
+fn line_ends(sk: &Sketch, c: usize) -> Option<(Vec2, Vec2)> {
+    match sk.curves.get(c)?.kind {
+        CurveKind::Line { a, b } => Some((sk.point(a)?, sk.point(b)?)),
+        _ => None,
+    }
+}
+
+/// The directions the sketch's lines and arcs leave the point `p` in, when it is one of their
+/// ends: (curve id, unit direction along the curve there). Construction curves are left out.
+fn leaving(sk: &Sketch, p: Vec2) -> Vec<(String, Vec2)> {
+    let near = |q: Option<Vec2>| q.is_some_and(|q| q.dist(p) <= 1e-7 * (1.0 + p.len()));
+    let mut out = Vec::new();
+    for (i, c) in sk.curves.iter().enumerate() {
+        if c.construction {
+            continue;
+        }
+        match c.kind {
+            CurveKind::Line { a, b } => {
+                if (near(sk.point(a)) || near(sk.point(b)))
+                    && let Some((a, b)) = line_ends(sk, i)
+                    && let Some(d) = arcs::unit_between(a.into(), b.into()).map(Vec2::from)
+                {
+                    out.push((c.id.clone(), d));
+                }
+            }
+            CurveKind::Arc { .. } => {
+                let Some(o) = sk.center(i) else { continue };
+                let at_end = c.kind.point_ids().into_iter().any(|id| near(sk.point(id)) && sk.point(id).is_some_and(|q| q.dist(o) > 1e-9));
+                if at_end && let Some(d) = arcs::left_normal_between(o.into(), p.into()).map(Vec2::from) {
+                    out.push((c.id.clone(), d));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A 3-Point Arc from `start` to `end` whose third point is near the cursor `lp`: the point that
+/// makes the arc tangent to a line or arc that ends at `start` or at `end` (within `tol` of the
+/// cursor). The arc is the circle through both ends that touches that curve's direction at its
+/// own end, and the point is the nearest point of that circle to the cursor, so the cursor's side
+/// of the chord picks which of its two arcs is drawn (#20719).
+pub fn arc_tangent(sk: &Sketch, start: Vec2, end: Vec2, lp: Vec2, tol: f64) -> Option<Inference> {
+    let mut best: Option<Inference> = None;
+    for (from, other) in [(start, end), (end, start)] {
+        for (curve, dir) in leaving(sk, from) {
+            // The circle through both ends that touches the curve's direction at `from`.
+            let Some((centre, r)) = arcs::tangent_arc_centre(from.into(), other.into(), dir.into()) else { continue };
+            let centre = Vec2::from(centre);
+            let v = lp - centre;
+            let d = v.len();
+            if d <= 1e-12 || !r.is_finite() {
+                continue;
+            }
+            let at = centre + v * (r / d);
+            let off = (d - r).abs();
+            if off < tol && at.dist(start) > tol && at.dist(end) > tol && best.as_ref().is_none_or(|b| off < b.dist) {
+                best = Some(Inference { kind: Kind::Tangent, curve, at, dist: off, guide: (centre, at), arg: None });
+            }
+        }
+    }
+    keep(best)
+}
+
+/// The centre of the 3-Point Arc from `start` to `end` that lies on the perpendicular bisector of
+/// the chord and nearest `p`; None when `start` and `end` coincide.
+fn bisector_centre(start: Vec2, end: Vec2, p: Vec2) -> Option<Vec2> {
+    arcs::bisector_centre(start.into(), end.into(), p.into()).map(Vec2::from)
+}
+
+/// A 3-Point Arc from `start` to `end` whose third point is near the cursor `lp`: when the centre
+/// the cursor gives the arc comes within `tol` of an existing sketch point (or the origin), the
+/// arc whose centre is on that point, or on the nearest point of the chord's perpendicular
+/// bisector. The third point is the nearest point of that circle to the cursor, so the cursor's
+/// side of the chord picks which of its two arcs is drawn. `curve` holds the point's id (#20719).
+pub fn arc_centre(sk: &Sketch, start: Vec2, end: Vec2, lp: Vec2, tol: f64) -> Option<Inference> {
+    let now = crate::tools::preview_circumcentre(start, lp, end)?;
+    let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
+    let origin = ("origin".to_string(), Vec2::new(0.0, 0.0));
+    let mut best: Option<Inference> = None;
+    for (id, p) in sk.points.iter().filter(|p| visible.takes(p)).map(|p| (p.id.clone(), p.pos)).chain(std::iter::once(origin)) {
+        let off = now.dist(p);
+        if off.is_nan() || off >= tol || best.as_ref().is_some_and(|b| off >= b.dist) {
+            continue;
+        }
+        let Some(centre) = bisector_centre(start, end, p) else { continue };
+        let r = centre.dist(start);
+        let v = lp - centre;
+        let d = v.len();
+        if d <= 1e-12 || !r.is_finite() || r <= 1e-9 {
+            continue;
+        }
+        let at = centre + v * (r / d);
+        if at.dist(start) > tol && at.dist(end) > tol {
+            best = Some(Inference { kind: Kind::ArcCentre, curve: id, at, dist: off, guide: (centre, at), arg: None });
+        }
+    }
+    keep(best)
+}
+
+/// The 3-Point Arc `arc` was placed from `start` to `end` through `through`: when its third point
+/// was the tangent snap, add a Tangent constraint with each line or arc that ends at `start` or
+/// `end` and meets the arc there at a tangent; when it was the centre snap, a Coincident
+/// constraint that keeps the arc's centre on the point. One that the sketch already implies or
+/// would conflict with is not kept. The drawing's undo step takes them in.
+pub fn commit_arc(app: &mut SolveApp, arc: &str, start: Vec2, end: Vec2, through: Vec2) {
+    let Some(snap) = current().filter(|i| matches!(i.kind, Kind::Tangent | Kind::ArcCentre) && i.at.dist(through) < 1e-9) else { return };
+    clear();
+    if snap.kind == Kind::ArcCentre {
+        let history = std::mem::take(&mut app.session.undo);
+        let _ =
+            app.session.execute("sketch.constraint.coincident", &json!({"a": format!("{arc}.center"), "b": snap.curve, "if_redundant": "refuse"}));
+        app.session.undo = history;
+        return;
+    }
+    let curves: Vec<String> = {
+        let st = crate::open_meshing::session_world(&app.session);
+        let Some(sk) = app.session.active_sketch.and_then(|s| st.sketch(s)).map(|s| &s.sketch) else { return };
+        let Some(i) = sk.curve_index(arc) else { return };
+        let (Some(centre), Some(r)) = (sk.center(i), sk.radius(i)) else { return };
+        let mut ids: Vec<String> = Vec::new();
+        for p in [start, end] {
+            for (id, dir) in leaving(sk, p) {
+                // Tangent: along the curve is across the arc's radius there.
+                if id != arc
+                    && arcs::is_square_to_radius(centre.into(), p.into(), dir.into())
+                    && (p.dist(centre) - r).abs() <= 1e-6 * r.max(1.0)
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    };
+    let history = std::mem::take(&mut app.session.undo);
+    for id in curves {
+        let _ = app.session.execute("sketch.constraint.tangent", &json!({"a": id, "b": arc, "if_redundant": "refuse"}));
+    }
+    app.session.undo = history;
 }
 
 /// The line from `prev` passes near the centre of a circle or arc (within `tol`).
@@ -251,6 +399,8 @@ pub fn commit(app: &mut SolveApp, line: &str, end: Vec2, end_arg: Option<&str>) 
             Kind::Tangent => ("sketch.constraint.tangent", json!({"a": i.curve, "b": line})),
             Kind::Extension => ("sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": i.curve})),
             Kind::Center => ("sketch.constraint.coincident", json!({"a": format!("{}.center", i.curve), "b": line})),
+            // Only the 3-Point Arc takes this one.
+            Kind::ArcCentre => continue,
         };
         // An inference only adds what the sketch does not already have: one that is already implied
         // (redundant) or would conflict is simply not kept.
@@ -261,7 +411,7 @@ pub fn commit(app: &mut SolveApp, line: &str, end: Vec2, end_arg: Option<&str>) 
 
 /// The dashed guides of all active inferences (while the Line tool is active).
 pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    if app.tool.as_ref().is_none_or(|t| t.cmd != "sketch.line") {
+    if app.tool.as_ref().is_none_or(|t| !matches!(t.cmd, "sketch.line" | "sketch.arc.three_point")) {
         return;
     }
     let items = all();
@@ -322,8 +472,10 @@ pub(crate) struct Tracking {
 }
 
 impl Tracking {
-    fn reference(sk: &Sketch, index: usize) -> Option<Vec2> {
-        if !solidcraft_engine::view::sketch_curve_visible(sk, index) {
+    /// `shown` is [`solidcraft_engine::view::sketch_curves_visible`] of `sk`, found once by the
+    /// caller, so a loop over the curves does not scan the sketch for each.
+    fn reference(sk: &Sketch, index: usize, shown: &[bool]) -> Option<Vec2> {
+        if !shown.get(index).copied().unwrap_or(false) {
             return None;
         }
         match sk.curves.get(index)?.kind {
@@ -339,8 +491,9 @@ impl Tracking {
         let visible = solidcraft_engine::view::SketchPointVisibility::new(sk);
         let mut used = vec![false; sk.points.len()];
         let mut shown = vec![false; sk.points.len()];
+        let shown_curves = solidcraft_engine::view::sketch_curves_visible(sk);
         for (index, curve) in sk.curves.iter().enumerate() {
-            let on = solidcraft_engine::view::sketch_curve_visible(sk, index);
+            let on = shown_curves.get(index).copied().unwrap_or(false);
             for p in curve.kind.point_ids() {
                 if let Some(u) = used.get_mut(p) {
                     *u = true;
@@ -359,7 +512,7 @@ impl Tracking {
 
     fn point_of(sk: &Sketch, reference: &TrackRef) -> Option<Vec2> {
         match reference {
-            TrackRef::Curve(id) => Self::reference(sk, sk.curve_index(id)?),
+            TrackRef::Curve(id) => Self::reference(sk, sk.curve_index(id)?, &solidcraft_engine::view::sketch_curves_visible(sk)),
             TrackRef::Point(id) => {
                 let index = sk.point_index(id)?;
                 Self::point_references(sk).get(index).copied().unwrap_or(false).then(|| sk.point(index)).flatten()
@@ -370,6 +523,7 @@ impl Tracking {
     /// The straight edges whose midpoint guides are live, with those midpoints, so a point placed
     /// on such a guide can stay lined up with it (#13413).
     pub(crate) fn line_midpoints(&self, sk: &Sketch) -> Vec<(String, Vec2)> {
+        let shown = solidcraft_engine::view::sketch_curves_visible(sk);
         [&self.anchor, &self.previous]
             .into_iter()
             .flatten()
@@ -377,7 +531,7 @@ impl Tracking {
                 let TrackRef::Curve(id) = reference else { return None };
                 let index = sk.curve_index(id)?;
                 matches!(sk.curves.get(index)?.kind, CurveKind::Line { .. }).then_some(())?;
-                Some((id.clone(), Self::reference(sk, index)?))
+                Some((id.clone(), Self::reference(sk, index, &shown)?))
             })
             .collect()
     }
@@ -397,13 +551,13 @@ impl Tracking {
 
     /// Where the horizontal through one reference meets the vertical through the other, when
     /// that point is within a few pixels of the cursor and is not either reference itself.
-    pub(crate) fn meeting(&self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Vec2> {
+    pub(crate) fn meeting(&self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Vec2> {
         self.meeting_of(sk, plane, proj, cursor).map(|m| m.at)
     }
 
     /// [`Self::meeting`] with the references it comes from: the one it is plumb with (same x)
     /// and the one it is level with (same y), each as the point a constraint can name (#20859).
-    pub(crate) fn meeting_of(&self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Meeting> {
+    pub(crate) fn meeting_of(&self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2) -> Option<Meeting> {
         let ra = self.anchor.as_ref()?;
         let rb = self.previous.as_ref()?;
         let a = Self::point_of(sk, ra)?;
@@ -457,10 +611,37 @@ impl Tracking {
         end.map(|end| (anchor, end))
     }
 
+    /// The one horizontal or vertical guide that shows at `cursor`, as its reference point and
+    /// whether it is horizontal: None with no guide or with two (#25163). `at` is the sketch
+    /// point under `cursor` and `to` puts a sketch point on screen; the caller rules out the
+    /// crossing of two guides. A guide shows only within a few pixels of the cursor, so pulling
+    /// the cursor onto it is a snap.
+    pub(crate) fn single_guide(
+        &self,
+        sk: &Sketch,
+        proj: &Proj,
+        at: Vec2,
+        cursor: egui::Pos2,
+        to: &impl Fn(Vec2) -> Option<egui::Pos2>,
+    ) -> Option<(Vec2, bool)> {
+        if !at.x.is_finite() || !at.y.is_finite() {
+            return None;
+        }
+        let guide = |reference: &Option<TrackRef>| {
+            let from = reference.as_ref().and_then(|r| Self::point_of(sk, r))?;
+            to(from).filter(|p| proj.rect.contains(*p))?;
+            Self::axis_guide(from, at, cursor, to).map(|(from, end)| (from, end.y == from.y))
+        };
+        match (guide(&self.anchor), guide(&self.previous)) {
+            (Some(one), None) | (None, Some(one)) => Some(one),
+            _ => None,
+        }
+    }
+
     /// Follow the cursor: remember the reference under it and lay out the guides. With
     /// `points`, sketch points are references too (a drawing tool waits for a point);
     /// without, remembered points are let go.
-    fn update(&mut self, sk: &Sketch, plane: &solidcore_record::Plane, proj: &Proj, cursor: egui::Pos2, points: bool) {
+    fn update(&mut self, sk: &Sketch, plane: &cad_values::Plane, proj: &Proj, cursor: egui::Pos2, points: bool) {
         self.guide = None;
         self.remembered_guide = None;
         if !points {
@@ -478,8 +659,9 @@ impl Tracking {
         // Centres and midpoints come first, so a point on one of them names the curve.
         let mut nearest = 8.0;
         let mut nearest_ref = None;
+        let shown = solidcraft_engine::view::sketch_curves_visible(sk);
         for (index, curve) in sk.curves.iter().enumerate() {
-            let Some(p) = Self::reference(sk, index).and_then(to).filter(|p| proj.rect.contains(*p)) else { continue };
+            let Some(p) = Self::reference(sk, index, &shown).and_then(to).filter(|p| proj.rect.contains(*p)) else { continue };
             let distance = cursor.distance(p);
             if distance < nearest {
                 nearest = distance;
@@ -521,7 +703,7 @@ impl Tracking {
             return;
         }
         // Near the crossing, both guides end on that point. Otherwise each reference keeps
-        // its own axis, and a single guide stays visual (it does not move the cursor).
+        // its own axis; a single guide pulls the cursor onto it (`single_guide`, #25163).
         if let Some(meet) = self.meeting(sk, plane, proj, cursor) {
             let span = |from: Vec2| to(from).zip(to(meet)).filter(|(a, b)| a.distance(*b) > 8.0).map(|_| (from, meet));
             self.guide = span(anchor);
@@ -540,7 +722,7 @@ impl Tracking {
 }
 
 /// Visual H/V tracking works before a tool's first click and while simply editing a sketch.
-/// The crossing of the two remembered references is also a snap. A single guide stays visual.
+/// The crossing of the two remembered references is also a snap, and so is a single guide.
 /// Existing snaps, picks and constraints retain their behaviour. While a drawing tool waits for
 /// a point, sketch points (ends, corners, free points) are references too, unless the Sketch
 /// preferences turn that off; idle hovering only wakes centres and midpoints (#9105).
@@ -583,6 +765,7 @@ pub(crate) fn track_and_show(app: &mut SolveApp, painter: &egui::Painter, proj: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn sk() -> Sketch {
         let mut s = Sketch::new();
@@ -593,7 +776,7 @@ mod tests {
 
     #[test]
     fn tracking_has_pixel_tolerance_and_only_spans_reference_to_cursor() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -631,7 +814,7 @@ mod tests {
 
     #[test]
     fn end_points_corners_and_free_points_start_guides_only_while_drawing() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -687,7 +870,7 @@ mod tests {
 
     #[test]
     fn two_recent_references_meet_and_a_third_drops_the_oldest() {
-        use solidcore_record::Plane;
+        use cad_values::Plane;
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.cam.yaw = 0.0;
         app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -758,7 +941,7 @@ mod tests {
         let s = sk();
         let prev = Vec2::new(30.0, 20.0);
         // Tangent points from (30, 20) to the circle at (30, 0) r 5.
-        let half = (5.0f64 / 20.0).acos();
+        let half = (5.0f64 / 20.0).det_acos();
         let t = Vec2::new(30.0, 0.0) + Vec2::from_angle(std::f64::consts::FRAC_PI_2 + half) * 5.0;
         let i = tangent(&s, prev, t + Vec2::new(0.2, 0.1), 0.5).expect("tangent");
         assert_eq!(i.kind, Kind::Tangent);
@@ -927,10 +1110,12 @@ mod tests {
             arg: None,
         });
         let ctx = egui::Context::default();
-        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
             let painter = ui.ctx().layer_painter(egui::LayerId::background());
             show(&app, &painter, &proj);
         });
+        // Nothing is painted: drop the frame's texture changes.
+        output.textures_delta.clear();
         clear();
         let tk = solidcraft_theme::Tokens::view();
         let expected_stroke = Stroke::new(3.5, tk.sel_edge);

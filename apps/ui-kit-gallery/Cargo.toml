@@ -3,13 +3,14 @@ name = "ui-kit-gallery"
 description = "The UI kit's live component gallery: every public component of solidcraft-ui-kit in its real states, with what it is for, how to call it and its rules, and a theme panel; on the desktop and in the browser (docs.solidcraft.io/kit/)"
 version.workspace = true
 edition.workspace = true
-# It shows SolidCraft's interface: the kit, the look and the theme are under the SolidCraft Brand
-# and Interface Licence (crates/ui-kit/LICENSE).
-license-file = "../../crates/ui-kit/LICENSE"
+license.workspace = true
 publish = false
 
 [lints]
 workspace = true
+
+[build-dependencies]
+serde_json = { workspace = true }
 
 [[bin]]
 name = "ui-kit-gallery"
@@ -17,6 +18,7 @@ path = "src/main.rs"
 
 [dependencies]
 solidcraft-ui-kit = { workspace = true }
+solidcraft-ui-intent = { workspace = true }
 solidcraft-theme = { workspace = true }
 # SolidCraft's look: icons, glyphs, IBM Plex faces and the built-in themes the theme panel lists.
 solidcraft-look = { workspace = true }

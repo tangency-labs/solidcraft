@@ -38,7 +38,7 @@ use solidcore::nurbs::knots::{clamped_uniform, MAX_DEGREE};
 use solidcore::nurbs::math::{MatrixType, RealMatrix};
 use solidcore::query::continuity;
 use solidcore::{Point3, SolidError, Vec3};
-use solidcore_record::brep::{check_curve, Budget, Curve, Invalid, Natural};
+use solidcore_record::brep::{check_curve, check_interval, Budget, Curve, Invalid, Natural};
 
 use crate::body::REGULAR_RATIO;
 use crate::continuity::{tooth, CombTooth, MAX_COMB_TEETH, MIN_COMB_TEETH};
@@ -47,11 +47,12 @@ use crate::session::run;
 use crate::sweep::{coord_ok, CURVE_MAX_POINTS};
 use crate::{Error, Result};
 
-/// What an imported cubic Bezier curve on `[0, 1]` stands as in the model: its chord, a curve,
-/// or a curve the B-spline curve check refuses.
-pub use solidcore::curve::hermite_curve::CubicStanding;
+pub use solidcore_record::curve_query::{
+    Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, EllipseClosest, EllipseTarget,
+    PlanePart, PlaneSection,
+};
 
-impl crate::session::Answer for CubicStanding {}
+impl crate::session::Answer for solidcore::curve::hermite_curve::CubicStanding {}
 
 /// [`CubicStanding`] of the cubic Bezier curve through `points` on `[0, 1]`, the curve a profile
 /// cubic is built as: its chord where the whole curve (bounded by the larger distance of its
@@ -69,16 +70,7 @@ pub fn classify_cubic(points: [[f64; 3]; 4]) -> Result<CubicStanding> {
     run("classify_cubic", |k| {
         solidcore::curve::hermite_curve::classify_cubic(k, points.map(point))
     })
-}
-
-/// One piece of an imported cubic Bezier curve ([`cubic_pieces`]): the cubic Bezier curve through
-/// `points` on `[0, 1]` and what it stands as.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CubicPiece {
-    /// Its four control points.
-    pub points: [[f64; 3]; 4],
-    /// What it stands as in the model.
-    pub standing: CubicStanding,
+    .map(solidcore_convert::record_cubic_standing)
 }
 
 impl crate::session::Answer for Vec<CubicPiece> {}
@@ -102,7 +94,7 @@ pub fn cubic_pieces(points: [[f64; 3]; 4]) -> Result<Vec<CubicPiece>> {
             .into_iter()
             .map(|p| CubicPiece {
                 points: p.points.map(|q| [q.x, q.y, q.z]),
-                standing: p.standing,
+                standing: solidcore_convert::record_cubic_standing(p.standing),
             })
             .collect())
     })
@@ -803,19 +795,6 @@ pub fn curve_surface_deviation(
     })?
 }
 
-/// The point of a free curve nearest a given point ([`closest_point`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CurvePoint {
-    /// The curve's parameter there, the record's.
-    pub parameter: f64,
-    /// The curve's point there.
-    pub point: [f64; 3],
-    /// Its distance from the given point: the kernel solve's (not certified). A solution
-    /// within the tolerance of an end is snapped to that end and keeps the solve's distance, so
-    /// it is the distance to `point` within the tolerance.
-    pub distance: f64,
-}
-
 /// The record parameter range [`closest_point`] drops over: a line's segment from its start
 /// (0) to its end (1), a circle's or ellipse's one turn from its frame's x axis, any other
 /// curve's own range; `None` for an unbounded range.
@@ -841,13 +820,55 @@ fn own_range(curve: &Curve) -> Option<[f64; 2]> {
 /// finite and positive, or a curve the record or the kernel's constructors refuse; the kernel's
 /// status otherwise (a traced intersection curve, which has no constructor yet).
 pub fn closest_point(curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Option<CurvePoint>> {
-    if !coord_ok(&p) || !tolerance.is_finite() || tolerance <= 0.0 {
-        return Err(Error::Argument);
-    }
     if check_curve(curve, &mut Budget::input()).is_err() {
         return Err(Error::Argument);
     }
     let range = own_range(curve).ok_or(Error::Argument)?;
+    closest_point_over(curve, range, p, tolerance)
+}
+
+/// [`closest_point`] over a part of the curve, `range` of the record's parameter (an edge's
+/// interval on its curve): the point of that part nearest `p`, an end of it where the nearest
+/// point of the whole curve lies outside it.
+///
+/// # Errors
+/// As [`closest_point`]; [`Error::Argument`] also for a range that is not an edge interval of
+/// the record ([`check_interval`]).
+pub fn closest_point_over(
+    curve: &Curve,
+    range: [f64; 2],
+    p: [f64; 3],
+    tolerance: f64,
+) -> Result<Option<CurvePoint>> {
+    if !coord_ok(&p) || !tolerance.is_finite() || tolerance <= 0.0 {
+        return Err(Error::Argument);
+    }
+    if check_curve(curve, &mut Budget::input()).is_err()
+        || check_interval(&range, curve.natural()).is_err()
+    {
+        return Err(Error::Argument);
+    }
+    // A non-circular ellipse: cad-geom's certified method (Eberly's root where the range holds
+    // its foot, else a certified branch-and-bound over the range), global where the kernel's
+    // drop solves locally on each piece of its curve cache.
+    let non_circular = matches!(curve, Curve::Ellipse { radii, .. } if radii[0] != radii[1]);
+    if let Some(e) = geom_ellipse(curve).filter(|_| non_circular) {
+        use cad_geom::ellipse_distance::{closest_over, Cancelled, Target};
+        return match closest_over(
+            &e,
+            range,
+            &Target::Point(p.into()),
+            &crate::cancel::is_cancelled,
+        ) {
+            Ok(Some(c)) => Ok(Some(CurvePoint {
+                parameter: c.parameter,
+                point: c.on_ellipse.into(),
+                distance: c.distance,
+            })),
+            Ok(None) => Ok(None),
+            Err(Cancelled) => Err(Error::Cancelled),
+        };
+    }
     let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
     run("curve::closest_point", |k| {
         let made = match from_parameters(k, &record, range) {
@@ -878,6 +899,98 @@ pub fn closest_point(curve: &Curve, p: [f64; 3], tolerance: f64) -> Result<Optio
             distance: dropped.distance,
         })))
     })?
+}
+
+/// An ellipse or circle record as cad-geom's ellipse, `origin + radii[0] cos t x + radii[1] sin t
+/// y`: the same parameter. `None` for another curve or one the record's checks refuse.
+fn geom_ellipse(curve: &Curve) -> Option<cad_geom::ellipse_distance::Ellipse> {
+    if check_curve(curve, &mut Budget::input()).is_err() {
+        return None;
+    }
+    let (frame, a, b) = match curve {
+        Curve::Ellipse { frame, radii } => (frame, radii[0], radii[1]),
+        Curve::Circle { frame, radius } => (frame, *radius, *radius),
+        _ => return None,
+    };
+    Some(cad_geom::ellipse_distance::Ellipse::from_frame(
+        frame.origin.into(),
+        frame.x_axis.into(),
+        frame.y_axis.into(),
+        a,
+        b,
+    ))
+}
+
+/// The closest points of `ellipse` (an ellipse or circle record) over `range` of its parameter
+/// (an edge interval, at most one turn) and `target`, with whether they are proved closest
+/// ([`EllipseClosest::certified`], [`EllipseClosest::gap`]): cad-geom's certified method
+/// (`cad_geom::ellipse_distance`). Eberly's root for a point and a closed form for a plane where
+/// the range holds where they come nearest; else a certified Lipschitz branch-and-bound over the
+/// range, the target's nearest point to each point of the ellipse a closed form (a segment, a
+/// circle or arc) or Eberly's (another ellipse). The search asks `cancelled`, and the token over
+/// this thread's ops calls ([`crate::cancel`]), every
+/// [`CANCEL_POLL`](cad_geom::ellipse_distance::CANCEL_POLL) splits.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid ellipse or circle record, a range that is
+/// not an edge interval of it, or a target that is not finite or has no direction where it needs
+/// one (an arc's `angle` outside `(0, 2π]`, its `start` along its normal); [`Error::Cancelled`]
+/// once either says to stop.
+pub fn ellipse_closest(
+    ellipse: &Curve,
+    range: [f64; 2],
+    target: &EllipseTarget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<EllipseClosest> {
+    use cad_geom::ellipse_distance::{closest_over, Cancelled, Target};
+    use cad_geom::UnitVec3;
+    let e = geom_ellipse(ellipse).ok_or(Error::Argument)?;
+    if check_interval(&range, Natural::Periodic).is_err() {
+        return Err(Error::Argument);
+    }
+    let finite = |v: &[f64; 3]| coord_ok(v);
+    let unit = |v: [f64; 3]| UnitVec3::from_unit(v.into()).ok_or(Error::Argument);
+    let target = match target {
+        EllipseTarget::Point { point } if finite(point) => Target::Point((*point).into()),
+        EllipseTarget::Segment { start, end } if finite(start) && finite(end) => {
+            Target::Segment((*start).into(), (*end).into())
+        }
+        EllipseTarget::Arc {
+            center,
+            normal,
+            start,
+            radius,
+            angle,
+        } if finite(center) && finite(start) => Target::arc(
+            (*center).into(),
+            unit(*normal)?,
+            (*start).into(),
+            *radius,
+            *angle,
+        )
+        .ok_or(Error::Argument)?,
+        EllipseTarget::Plane { point, normal } if finite(point) => Target::Plane {
+            point: (*point).into(),
+            normal: unit(*normal)?,
+        },
+        EllipseTarget::Ellipse { curve } => {
+            Target::Ellipse(geom_ellipse(curve).ok_or(Error::Argument)?)
+        }
+        _ => return Err(Error::Argument),
+    };
+    let stop = || cancelled() || crate::cancel::is_cancelled();
+    match closest_over(&e, range, &target, &stop) {
+        Ok(Some(c)) => Ok(EllipseClosest {
+            parameter: c.parameter,
+            on_ellipse: c.on_ellipse.into(),
+            on_target: c.on_target.into(),
+            distance: c.distance,
+            certified: c.certified,
+            gap: c.gap,
+        }),
+        Ok(None) => Err(Error::Argument),
+        Err(Cancelled) => Err(Error::Cancelled),
+    }
 }
 
 /// Point and unit tangent sampled along a free curve at a given arc length
@@ -925,6 +1038,33 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64> {
                 .map_err(crate::error::status),
         )
     })?
+}
+
+/// Exact length of the whole ellipse about `center` that lies in the plane of unit `normal`, its
+/// major axis running to `major_end` and its minor radius `minor_radius`: the frame is
+/// [`cad_geom::frame::ellipse_axes`]'s and the radii its major radius and `minor_radius`,
+/// measured as [`arc_length`] measures an ellipse record over a full turn.
+///
+/// # Errors
+/// [`Error::Argument`] for a `major_end` on `center` (no major direction), a `normal` with no
+/// length, or an ellipse [`arc_length`] refuses.
+pub fn ellipse_length_in_plane(
+    center: [f64; 3],
+    major_end: [f64; 3],
+    normal: [f64; 3],
+    minor_radius: f64,
+) -> Result<f64> {
+    let (x_axis, y_axis, major) =
+        cad_geom::frame::ellipse_axes(center, major_end, normal).ok_or(Error::Argument)?;
+    let ellipse = Curve::Ellipse {
+        frame: solidcore_record::brep::Frame {
+            origin: center,
+            x_axis,
+            y_axis,
+        },
+        radii: [major, minor_radius],
+    };
+    arc_length(&ellipse, Some([0.0, std::f64::consts::TAU]))
 }
 
 /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length from
@@ -1014,20 +1154,6 @@ pub fn samples_at_fractions(
     })?
 }
 
-/// Where two free curves cross ([`crossings`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Crossing {
-    /// The first curve's parameter there, the record's.
-    pub a: f64,
-    /// The second curve's parameter there, the record's.
-    pub b: f64,
-    /// The first curve's point there.
-    pub on_a: [f64; 3],
-    /// The second curve's point there: `on_a` within the tolerance in space; as seen along a
-    /// direction, the point the second curve passes behind or in front of it.
-    pub on_b: [f64; 3],
-}
-
 /// Where curves `a` and `b` cross within `tolerance`, each over the record's own range (as
 /// [`closest_point`] takes it), in order along `a`: in space with `along` `None`, or as seen
 /// along the direction `along` (curves drawn in different planes, crossing in a view). The
@@ -1101,19 +1227,6 @@ pub fn crossings(
     })?
 }
 
-/// The point of a free curve nearest a ray ([`closest_to_ray`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CurveRayPoint {
-    /// The curve's parameter there, the record's.
-    pub parameter: f64,
-    /// The curve's point there.
-    pub point: [f64; 3],
-    /// The ray's point nearest it.
-    pub on_ray: [f64; 3],
-    /// The distance between the two: the kernel solve's (not certified).
-    pub distance: f64,
-}
-
 /// The point of `curve` nearest the ray from `origin` along `direction`, over the record's own
 /// range (as [`closest_point`] takes it): a pick through the view lands on the curve drawn
 /// under the pointer in any view, where the curve point nearest one point of the ray does so
@@ -1168,19 +1281,38 @@ pub fn closest_to_ray(
     })?
 }
 
-/// Isolated intersections of `curve` over the record's parameter `interval` with `plane`,
-/// in curve order and in the plane's local coordinates. The kernel solves the exact curve
-/// against the plane at its model tolerance; contacts at both interval endpoints count.
-/// A curve lying in the plane has no isolated intersections and gives an empty list.
+/// Isolated intersections of `curve` over the record's parameter `interval` with `plane`:
+/// the crossings of [`plane_section`]. A curve lying in the plane has no isolated
+/// intersections and gives an empty list.
 ///
 /// # Errors
-/// [`Error::Argument`] for invalid curve data, a nonfinite or reversed interval, or a plane
-/// that is not finite and orthonormal; the kernel's status otherwise.
+/// Those of [`plane_section`].
 pub fn plane_crossings(
     curve: &Curve,
     interval: [f64; 2],
     plane: &solidcore_record::Plane,
 ) -> Result<Vec<solidcore_record::Vec2>> {
+    Ok(match plane_section(curve, interval, plane)? {
+        PlaneSection::InPlane => Vec::new(),
+        PlaneSection::Meets { points, .. } => points,
+    })
+}
+
+/// Where `curve` over the record's parameter `interval` meets `plane`: whether it lies in
+/// the plane over the whole interval, or else its isolated intersections and the parts of
+/// it lying in the plane. The kernel solves the exact curve against the plane at its model
+/// tolerance ([`api_intersectors::curve_plane_section`]); contacts at both interval
+/// endpoints count. A part's interval is in the record's parameter
+/// ([`solidcore::curve::from_parameters::record_parameter`]).
+///
+/// # Errors
+/// [`Error::Argument`] for invalid curve data, a nonfinite or reversed interval, or a plane
+/// that is not finite and orthonormal; the kernel's status otherwise.
+pub fn plane_section(
+    curve: &Curve,
+    interval: [f64; 2],
+    plane: &solidcore_record::Plane,
+) -> Result<PlaneSection> {
     if !interval.iter().all(|t| t.is_finite())
         || ![plane.origin, plane.x, plane.y]
             .iter()
@@ -1191,22 +1323,45 @@ pub fn plane_crossings(
     }
     let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
     let frame = solidcore_convert::plane(plane);
-    run("curve::plane_crossings", |k| {
+    run("curve::plane_section", |k| {
         let made = match from_parameters(k, &record, interval) {
             Ok(made) => made,
             Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
             Err(e) => return Err(e),
         };
         let found =
-            match api_intersectors::curve_plane_crossings(k, &made.curve, &made.interval, &frame) {
+            match api_intersectors::curve_plane_section(k, &made.curve, &made.interval, &frame) {
                 Ok(found) => found,
                 Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
                 Err(e) => return Err(e),
             };
-        Ok(Ok(found
-            .into_iter()
-            .map(|p| solidcore_record::Vec2::new(p.x, p.y))
-            .collect()))
+        let (points, ranges) = match found {
+            api_intersectors::PlaneSection::InPlane => return Ok(Ok(PlaneSection::InPlane)),
+            api_intersectors::PlaneSection::Meets { points, in_plane } => (points, in_plane),
+        };
+        let mut in_plane = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            let (a, b) = (range.min(), range.max());
+            let (pa, pb) = (
+                made.curve.evaluate_point(k, a)?,
+                made.curve.evaluate_point(k, b)?,
+            );
+            let vec3 = |p: Point3| solidcore_record::Vec3::new(p.x, p.y, p.z);
+            in_plane.push(PlanePart {
+                interval: [
+                    record_parameter(&record, interval, a, pa),
+                    record_parameter(&record, interval, b, pb),
+                ],
+                ends: [vec3(pa), vec3(pb)],
+            });
+        }
+        Ok(Ok(PlaneSection::Meets {
+            points: points
+                .into_iter()
+                .map(|p| solidcore_record::Vec2::new(p.x, p.y))
+                .collect(),
+            in_plane,
+        }))
     })?
 }
 
@@ -1335,6 +1490,152 @@ pub fn stretch_cvs(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// An ellipse in the XY plane, found from its centre, the end of its major axis and the
+    /// plane's normal, is as long as the record ellipse with that frame; equal radii make a
+    /// circle, and a major end on the centre or a normal of no length are refused.
+    #[test]
+    fn an_ellipse_in_a_plane_is_as_long_as_its_record_ellipse() {
+        let (center, normal) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        let len = ellipse_length_in_plane(center, [1.0, 9.0, 3.0], normal, 3.0).unwrap();
+        let record = Curve::Ellipse {
+            frame: solidcore_record::brep::Frame {
+                origin: center,
+                x_axis: [0.0, 1.0, 0.0],
+                y_axis: [-1.0, 0.0, 0.0],
+            },
+            radii: [7.0, 3.0],
+        };
+        let want = arc_length(&record, Some([0.0, std::f64::consts::TAU])).unwrap();
+        assert_eq!(len, want);
+        let circle = ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap();
+        assert!(
+            (circle - 10.0 * std::f64::consts::PI).abs() < 1e-9,
+            "{circle}"
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, center, normal, 3.0),
+            Err(Error::Argument)
+        );
+        assert_eq!(
+            ellipse_length_in_plane(center, [6.0, 2.0, 3.0], [0.0; 3], 3.0),
+            Err(Error::Argument)
+        );
+    }
+
+    /// A line and an arc lying in Z = 0 lie in it over their whole record intervals (the
+    /// arc's in radians). The same line tilted out of the plane crosses it once, at its
+    /// start, and an arc in a parallel plane misses it.
+    #[test]
+    fn plane_section_tells_a_curve_in_the_plane_from_one_that_crosses_it() {
+        use solidcore_record::{Plane, Vec2};
+
+        let flat = Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [40.0, 3.0, 0.0],
+        };
+        assert_eq!(
+            plane_section(&flat, [0.0, 1.0], &Plane::XY),
+            Ok(PlaneSection::InPlane)
+        );
+        let tilted = Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [40.0, 3.0, 1.0],
+        };
+        assert_eq!(
+            plane_section(&tilted, [0.0, 1.0], &Plane::XY),
+            Ok(PlaneSection::Meets {
+                points: vec![Vec2::new(0.0, 0.0)],
+                in_plane: Vec::new(),
+            })
+        );
+        let arc = |z| Curve::Circle {
+            frame: solidcore_record::brep::Frame {
+                origin: [5.0, 0.0, z],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 10.0,
+        };
+        assert_eq!(
+            plane_section(&arc(0.0), [0.3, std::f64::consts::PI], &Plane::XY),
+            Ok(PlaneSection::InPlane)
+        );
+        assert_eq!(
+            plane_section(&arc(1.0), [0.3, std::f64::consts::PI], &Plane::XY),
+            Ok(PlaneSection::Meets {
+                points: Vec::new(),
+                in_plane: Vec::new(),
+            })
+        );
+    }
+
+    /// A curve lying in Z = 0 over part of its length gives that part, with its record
+    /// interval and end points, and no point at the part's ends. A polyline in the plane
+    /// over its first segment, then rising, gives that segment, parameter 0 to 1. A cubic
+    /// spline in the plane over its first and last spans, with a bump above it between,
+    /// gives both spans: its first four and last four control points lie in the plane, and
+    /// a cubic span depends on four.
+    #[test]
+    fn plane_section_gives_the_parts_of_a_curve_lying_in_the_plane() {
+        use solidcore_record::{Plane, Vec3};
+
+        let rises = Curve::Polyline {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [5.0, 0.0, 0.0],
+                [5.0, 0.0, 3.0],
+                [9.0, 0.0, 3.0],
+            ],
+        };
+        assert_eq!(
+            plane_section(&rises, [0.0, 3.0], &Plane::XY),
+            Ok(PlaneSection::Meets {
+                points: Vec::new(),
+                in_plane: vec![PlanePart {
+                    interval: [0.0, 1.0],
+                    ends: [Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 0.0)],
+                }],
+            })
+        );
+
+        let bump = Curve::Spline {
+            knots: vec![
+                0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 6.0, 6.0, 6.0,
+            ],
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [20.0, 0.0, 0.0],
+                [30.0, 0.0, 0.0],
+                [40.0, 0.0, 20.0],
+                [50.0, 0.0, 0.0],
+                [60.0, 0.0, 0.0],
+                [70.0, 0.0, 0.0],
+                [80.0, 0.0, 0.0],
+            ],
+        };
+        let Ok(PlaneSection::Meets { points, in_plane }) =
+            plane_section(&bump, [0.0, 6.0], &Plane::XY)
+        else {
+            panic!("the bump spline does not lie in the plane everywhere");
+        };
+        assert!(points.is_empty(), "{points:?}");
+        let near = |a: Vec3, b: [f64; 3]| {
+            <[f64; 3]>::from(a)
+                .iter()
+                .zip(b)
+                .all(|(x, y)| (x - y).abs() < 1e-9)
+        };
+        let [first, last] = in_plane[..] else {
+            panic!("{in_plane:?}")
+        };
+        assert_eq!(first.interval, [0.0, 1.0]);
+        assert_eq!(last.interval, [5.0, 6.0]);
+        assert!(near(first.ends[0], [0.0, 0.0, 0.0]), "{first:?}");
+        assert!(near(last.ends[1], [80.0, 0.0, 0.0]), "{last:?}");
+        assert!(first.ends[1].z.abs() < 1e-12 && last.ends[0].z.abs() < 1e-12);
+    }
 
     #[test]
     fn piece_plane_crossings_keep_shared_endpoints_once() {
@@ -2800,6 +3101,26 @@ pub fn offset_on_surface(
     side: OffsetSide,
     tolerance: f64,
 ) -> Result<SurfaceOffset> {
+    let range = own_range(curve).ok_or(Error::Argument)?;
+    offset_on_surface_over(curve, range, sheet, distance, side, tolerance)
+}
+
+/// [`offset_on_surface`] of `curve` over `range` of its record parameter only (a part of it: an
+/// edge's interval on its curve). The offset's own parameter runs over the same range.
+///
+/// # Errors
+/// As [`offset_on_surface`]; [`Error::Argument`] also for a range that is not an edge interval
+/// of the record ([`check_interval`]): not finite and increasing, outside a bounded curve's
+/// parameter domain (a polyline's or spline's), or more than one turn of a circle or ellipse. A
+/// line's parameter is unbounded.
+pub fn offset_on_surface_over(
+    curve: &Curve,
+    range: [f64; 2],
+    sheet: &solidcore_record::brep::Brep,
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+) -> Result<SurfaceOffset> {
     use solidcore::curve::geodesic_offset::{geodesic_offset, Side};
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
@@ -2810,7 +3131,9 @@ pub fn offset_on_surface(
     {
         return Err(Error::Argument);
     }
-    let range = own_range(curve).ok_or(Error::Argument)?;
+    if check_interval(&range, curve.natural()).is_err() {
+        return Err(Error::Argument);
+    }
     let record = solidcore_convert::curve(curve).map_err(|_| Error::Argument)?;
     let side = match side {
         OffsetSide::Left => Side::Left,

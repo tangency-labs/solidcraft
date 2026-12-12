@@ -57,9 +57,22 @@ impl Shots {
     /// (another macOS Space) presents no frame: that is said at once rather than after the
     /// deadline (#1677).
     pub fn request(&mut self, ctx: &egui::Context, path: Option<String>, reply: Sender<Value>, turn: Option<Arc<AtomicBool>>, now: f64) {
+        let _ = self.request_token(ctx, path, reply, turn, now);
+    }
+
+    /// Like [`Shots::request`], returning the issued token when the request was queued (or `None`
+    /// if the window was hidden and answered immediately).
+    pub fn request_token(
+        &mut self,
+        ctx: &egui::Context,
+        path: Option<String>,
+        reply: Sender<Value>,
+        turn: Option<Arc<AtomicBool>>,
+        now: f64,
+    ) -> Option<u64> {
         if hidden(ctx) {
             let _ = reply.send(json!({"ok": false, "hidden": true, "error": self.no_frame}));
-            return;
+            return None;
         }
         self.token += 1;
         let token = self.token;
@@ -68,6 +81,41 @@ impl Shots {
         }
         self.queued.push((token, now + 150.0, 0));
         self.pending.push((token, path, reply, now + 8000.0));
+        Some(token)
+    }
+
+    /// Refuse any in-flight screenshot for which `predicate(token)` returns a reply (for example
+    /// when a confined caller's active design changed before capture or collection, #26031).
+    pub fn refuse_matching(&mut self, mut predicate: impl FnMut(u64) -> Option<Value>) {
+        let turns = &mut self.turns;
+        let queued = &mut self.queued;
+        self.pending.retain(|(token, _, reply, _)| {
+            if let Some(response) = predicate(*token) {
+                turns.remove(token);
+                queued.retain(|(waiting, ..)| waiting != token);
+                let _ = reply.send(response);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Refuse any in-flight screenshot belonging to `turn` (for example when its tab moves to the
+    /// background, so the screenshot never captures another tab).
+    pub fn refuse_turn(&mut self, turn: &Arc<AtomicBool>, response: Value) {
+        let turns = &mut self.turns;
+        let queued = &mut self.queued;
+        self.pending.retain(|(token, _, reply, _)| {
+            if turns.get(token).is_some_and(|t| Arc::ptr_eq(t, turn)) {
+                turns.remove(token);
+                queued.retain(|(waiting, ..)| waiting != token);
+                let _ = reply.send(response.clone());
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Each frame: ask egui for the frames that are due, three frames after their request at the

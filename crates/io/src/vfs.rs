@@ -5,6 +5,19 @@
 
 use std::io::{Error, ErrorKind, Result};
 
+/// File metadata returned by [`stat`] / [`design_path_stat`]: whether the path names a regular
+/// file and its modification-time/size stamp (`None` when the platform keeps no times, as on
+/// wasm32).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub is_file: bool,
+    pub stamp: Option<(std::time::SystemTime, u64)>,
+}
+
+/// A file opened for reading at any position: what [`with_reader`] lends.
+pub trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod imp {
     use super::*;
@@ -46,12 +59,30 @@ mod imp {
         touched();
         std::fs::metadata(path).map(|m| m.len())
     }
+    /// `f` with the regular file at `path` open for reading, whatever its size: for reading part
+    /// of a file too large to [`read`], such as a `.zip`'s list of entries.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        check(path)?;
+        touched();
+        let mut file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        Ok(f(&mut file))
+    }
     /// The file's modification time and size (`None`: not there, or the platform keeps no times).
     pub fn stamp(path: &str) -> Option<(std::time::SystemTime, u64)> {
         check(path).ok()?;
         touched();
         let meta = std::fs::metadata(path).ok()?;
         Some((meta.modified().ok()?, meta.len()))
+    }
+    /// Single metadata lookup returning both the regular-file check and modification stamp.
+    pub fn stat(path: &str) -> Result<FileStat> {
+        check(path)?;
+        touched();
+        let meta = std::fs::metadata(path)?;
+        Ok(FileStat { is_file: meta.is_file(), stamp: meta.modified().ok().map(|m| (m, meta.len())) })
     }
     pub fn exists(path: &str) -> bool {
         check(path).is_ok() && {
@@ -91,40 +122,69 @@ mod imp {
         touched();
         std::fs::create_dir_all(path)
     }
-    /// The paths of the regular files directly in a folder, sorted; at most `max` of them.
-    pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
+    /// The entries directly in a folder whose type `keep` takes, with their paths, sorted by path;
+    /// more than `max` of them is an error (`too_many`). A link's type is the link's, never its target's.
+    fn entries_in(dir: &str, max: usize, keep: fn(&std::fs::FileType) -> bool, too_many: &str) -> Result<Vec<(String, std::fs::DirEntry)>> {
         check(dir)?;
         touched();
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
-                out.push(entry.path().to_string_lossy().into_owned());
+            let Some(file_type) = still_there(entry.file_type())? else { continue };
+            if keep(&file_type) {
+                out.push((entry.path().to_string_lossy().into_owned(), entry));
                 if out.len() > max {
-                    return Err(Error::new(ErrorKind::InvalidData, "too many files in the folder"));
+                    return Err(Error::new(ErrorKind::InvalidData, too_many.to_string()));
                 }
             }
         }
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
-    /// The paths of the folders directly in a folder, sorted; at most `max` of them. A link to a
-    /// folder is not one (its file type is the link's), so a listing never leaves `dir`.
-    pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
-        check(dir)?;
-        touched();
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                out.push(entry.path().to_string_lossy().into_owned());
-                if out.len() > max {
-                    return Err(Error::new(ErrorKind::InvalidData, "too many folders in the folder"));
-                }
-            }
+    /// The paths of the regular files directly in a folder, sorted; at most `max` of them.
+    pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
+        Ok(entries_in(dir, max, std::fs::FileType::is_file, "too many files in the folder")?.into_iter().map(|(path, _)| path).collect())
+    }
+    /// [`files_in`] with each file's length and modification time, from the listing itself (on
+    /// Windows the folder read already holds them; elsewhere one `stat` per file, no file opened).
+    pub fn stamped_files_in(dir: &str, max: usize) -> Result<Vec<Stamped>> {
+        let stamped = |(path, entry): (String, std::fs::DirEntry)| {
+            let meta = still_there(entry.metadata()).transpose()?;
+            Some(meta.map(|meta| Stamped { path, len: meta.len(), modified: meta.modified().ok() }))
+        };
+        entries_in(dir, max, std::fs::FileType::is_file, "too many files in the folder")?.into_iter().filter_map(stamped).collect()
+    }
+    /// One entry's details from a folder listing; `None` for an entry removed since the folder was
+    /// read, which is left out, as a listing made a moment later leaves it out. Any other failure is
+    /// the listing's.
+    pub(super) fn still_there<T>(read: Result<T>) -> Result<Option<T>> {
+        match read {
+            Ok(found) => Ok(Some(found)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        out.sort();
-        Ok(out)
+    }
+    /// The paths of the folders directly in a folder, sorted; at most `max` of them. Only real
+    /// folders ([`real_folder`]), so a listing never leaves `dir`.
+    pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
+        Ok(entries_in(dir, max, real_folder, "too many folders in the folder")?.into_iter().map(|(path, _)| path).collect())
+    }
+    /// A real folder: its own type is a folder. A link to a folder (a Windows junction too) is not
+    /// one. Folder listings and the library writes keep this one rule.
+    fn real_folder(t: &std::fs::FileType) -> bool {
+        t.is_dir() && !t.is_symlink()
+    }
+    /// Whether a real folder ([`real_folder`]) is at `path`: `false` when nothing is there yet, an
+    /// error when something else is (a link, a file).
+    pub fn real_dir(path: &str) -> Result<bool> {
+        check_new(path)?;
+        touched();
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if real_folder(&meta.file_type()) => Ok(true),
+            Ok(_) => Err(Error::new(ErrorKind::InvalidInput, format!("{path}: not a folder of its own (a link to a folder is not one)"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -132,11 +192,12 @@ mod imp {
 mod imp {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
 
     use super::*;
 
     thread_local! {
-        static FILES: RefCell<BTreeMap<String, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
+        static FILES: RefCell<BTreeMap<String, Rc<Vec<u8>>>> = const { RefCell::new(BTreeMap::new()) };
         static WRITES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 
@@ -150,10 +211,10 @@ mod imp {
         if bytes.len() > max {
             return Err(Error::new(ErrorKind::InvalidData, "file too large"));
         }
-        Ok(bytes)
+        Ok(bytes.as_ref().clone())
     }
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
-        FILES.with(|f| f.borrow_mut().insert(path.to_string(), bytes.to_vec()));
+        insert(path, bytes.to_vec());
         WRITES.with(|w| {
             let mut w = w.borrow_mut();
             w.retain(|p| p != path);
@@ -164,9 +225,18 @@ mod imp {
     pub fn len(path: &str) -> Result<u64> {
         FILES.with(|f| f.borrow().get(path).map(|b| b.len() as u64)).ok_or_else(|| missing(path))
     }
+    /// `f` with the file's bytes open for reading, to match the native signature.
+    pub fn with_reader<T>(path: &str, f: impl FnOnce(&mut dyn ReadSeek) -> T) -> Result<T> {
+        let bytes = FILES.with(|f| f.borrow().get(path).cloned()).ok_or_else(|| missing(path))?;
+        Ok(f(&mut std::io::Cursor::new(bytes.as_slice())))
+    }
     /// Browser storage keeps no modification times.
     pub fn stamp(_path: &str) -> Option<(std::time::SystemTime, u64)> {
         None
+    }
+    /// Single presence lookup in browser storage (every entry is a regular file with no mtime).
+    pub fn stat(path: &str) -> Result<FileStat> {
+        FILES.with(|f| f.borrow().contains_key(path)).then_some(FileStat { is_file: true, stamp: None }).ok_or_else(|| missing(path))
     }
     pub fn exists(path: &str) -> bool {
         FILES.with(|f| f.borrow().contains_key(path))
@@ -187,11 +257,32 @@ mod imp {
         Ok(())
     }
     pub fn insert(path: &str, bytes: Vec<u8>) {
-        FILES.with(|f| f.borrow_mut().insert(path.to_string(), bytes));
+        FILES.with(|f| f.borrow_mut().insert(path.to_string(), Rc::new(bytes)));
+    }
+    /// The cached version visible when a host write was queued. Holding it keeps its identity
+    /// distinct from later writes without copying the file.
+    pub struct Snapshot(Option<Rc<Vec<u8>>>);
+
+    pub fn snapshot(path: &str) -> Snapshot {
+        Snapshot(FILES.with(|f| f.borrow().get(path).cloned()))
+    }
+    /// A host acknowledgment may publish its bytes if no later operation replaced the cache.
+    pub fn insert_if_unchanged(path: &str, snapshot: Snapshot, bytes: Vec<u8>) {
+        FILES.with(|f| {
+            let mut files = f.borrow_mut();
+            let unchanged = match (files.get(path), snapshot.0.as_ref()) {
+                (None, None) => true,
+                (Some(current), Some(previous)) => Rc::ptr_eq(current, previous),
+                _ => false,
+            };
+            if unchanged {
+                files.insert(path.to_string(), Rc::new(bytes));
+            }
+        });
     }
     pub fn take_writes() -> Vec<(String, Vec<u8>)> {
         let paths = WRITES.with(|w| std::mem::take(&mut *w.borrow_mut()));
-        paths.into_iter().filter_map(|p| FILES.with(|f| f.borrow().get(&p).cloned()).map(|b| (p, b))).collect()
+        paths.into_iter().filter_map(|p| FILES.with(|f| f.borrow().get(&p).map(|b| (p, b.as_ref().clone())))).collect()
     }
     /// The files directly in a folder, sorted; at most `max` of them.
     pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
@@ -202,6 +293,10 @@ mod imp {
             return Err(Error::new(ErrorKind::InvalidData, "too many files in the folder"));
         }
         Ok(out)
+    }
+    /// [`files_in`] with each file's length; browser storage keeps no times.
+    pub fn stamped_files_in(dir: &str, max: usize) -> Result<Vec<Stamped>> {
+        Ok(files_in(dir, max)?.into_iter().map(|path| Stamped { len: len(&path).unwrap_or(0), path, modified: None }).collect())
     }
     /// The folders directly in a folder, sorted; at most `max` of them. A folder here is a path
     /// part that some stored file sits under, so a folder no file sits under is not there.
@@ -217,6 +312,15 @@ mod imp {
         }
         Ok(out.into_iter().collect())
     }
+    /// Whether a folder is at `path`: one some stored file sits under (browser storage has no
+    /// links); a stored file at `path` itself is not one.
+    pub fn real_dir(path: &str) -> Result<bool> {
+        if exists(path) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("{path}: not a folder of its own")));
+        }
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        Ok(FILES.with(|f| f.borrow().keys().any(|p| p.starts_with(&prefix))))
+    }
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
     }
@@ -224,14 +328,24 @@ mod imp {
 
 pub use imp::*;
 
+/// A file in a folder listing, with what tells whether it changed: its length and its
+/// modification time (`None` where none is kept: browser storage, some drives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamped {
+    pub path: String,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
 /// The folders an agent's commands may read, write and delete in (an MCP server's, see
 /// docs/mcp.md). While a scope is active on this thread ([`scoped`]), every file call here
 /// refuses paths outside it; without one (the user's own file dialogs, the CLI) nothing changes.
 ///
 /// Two kinds of folder: those named on purpose (`--allow-path`, the app's own recovery folder),
-/// where everything is reachable, and design folders (the open design's, and those an agent
-/// opened or saved a design in, #7181), which count only when [`design_folder_refusal`] has
-/// nothing against them and never reach hidden files or folders (`.env`, `.git`) inside them.
+/// where everything is reachable, and folders whose descendants must have visible names.
+/// Design folders (the open design's, and those an agent opened or saved a design in, #7181)
+/// count only when [`design_folder_refusal`] has nothing against them. Explicitly approved
+/// folders can also exclude hidden descendants through [`PathScope::without_hidden`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathScope {
     roots: Vec<std::path::PathBuf>,
@@ -241,6 +355,9 @@ pub struct PathScope {
     /// Whether hidden files and folders inside `roots` are out of reach too, as they always are
     /// inside design folders ([`PathScope::without_hidden`]).
     roots_skip_hidden: bool,
+    /// Whether a bridged MCP server without explicit `--allow-path` folders may follow the app's
+    /// open design (and inherit its folder) rather than refusing designs outside `roots` (#26031).
+    follow_open_design: bool,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -276,6 +393,100 @@ fn home_dir() -> Option<std::path::PathBuf> {
     std::env::var_os(var).filter(|h| !h.is_empty()).and_then(|h| canonical(std::path::Path::new(&h)))
 }
 
+/// The Windows system drive letter (`%SystemDrive%`, e.g. `b'C'`), when set.
+fn system_drive() -> Option<u8> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let val = std::env::var_os("SystemDrive")?;
+    let s = val.to_string_lossy();
+    match s.as_bytes() {
+        [d, b':', ..] if d.is_ascii_alphabetic() => Some(d.to_ascii_uppercase()),
+        _ => None,
+    }
+}
+
+/// Drive letter (uppercase ASCII) and normal folder components of a local Windows path
+/// (`D:\Projects\CAD` or `\\?\D:\Projects\CAD`), or `None` for non-Windows paths, UNC/device
+/// paths, or paths with `.` or `..` components.
+fn windows_local_drive_parts(path: &std::path::Path) -> Option<(u8, Vec<String>)> {
+    let text = path.to_str()?;
+    if windows_refusal(text).is_some() {
+        return None;
+    }
+    let norm = text.replace('/', "\\");
+    let body = norm.strip_prefix("\\\\?\\").unwrap_or(&norm);
+    let drive = match body.as_bytes() {
+        [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => d.to_ascii_uppercase(),
+        _ => return None,
+    };
+    let rest = body.get(3..).unwrap_or("");
+    let mut parts = Vec::new();
+    for part in rest.split('\\').filter(|p| !p.is_empty()) {
+        if matches!(part, "." | "..") {
+            return None;
+        }
+        parts.push(part.to_string());
+    }
+    Some((drive, parts))
+}
+
+/// Top-level folder names on a Windows drive that hold OS or user-profile data and must never be
+/// treated as implicit design folders.
+fn windows_system_root_folder(name: &str) -> bool {
+    name.starts_with('$')
+        || [
+            "Boot",
+            "Documents and Settings",
+            "EFI",
+            "MSOCache",
+            "PerfLogs",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "Recovery",
+            "System Volume Information",
+            "Users",
+            "Windows",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+/// Whether `dir` (a resolved path outside `home` and `temp`) is a safe project folder on a
+/// secondary local Windows drive, returning `None` when allowed or the refusal reason otherwise.
+///
+/// Only a local drive different from `home`'s drive (and from `system_drive`, when given)
+/// qualifies, and `dir` must lie at least two folders below the drive root (`D:\Projects\CAD`),
+/// with no hidden, `$`-prefixed, or Windows system top-level folders along the way.
+fn secondary_drive_design_refusal(dir: &std::path::Path, home: Option<&std::path::Path>, system_drive: Option<u8>) -> Option<String> {
+    let Some(home) = home else {
+        return Some("it is not inside your home folder".into());
+    };
+    let Some((home_drive, _)) = windows_local_drive_parts(home) else {
+        return Some("it is not inside your home folder".into());
+    };
+    let Some((drive, parts)) = windows_local_drive_parts(dir) else {
+        return Some("it is not inside your home folder".into());
+    };
+    if drive == home_drive || system_drive.is_some_and(|sys| drive == sys) {
+        return Some("it is not inside your home folder".into());
+    }
+    if parts.is_empty() {
+        return Some("it is a drive or file-system root".into());
+    }
+    if parts.first().is_some_and(|top| windows_system_root_folder(top)) || parts.iter().any(|p| p.starts_with('$')) {
+        return Some("it is inside a system folder".into());
+    }
+    if parts.iter().any(|p| p.starts_with('.') || p.eq_ignore_ascii_case("AppData")) {
+        return Some("it is inside a hidden folder".into());
+    }
+    if parts.len() < 2 {
+        return Some("it is a top-level folder on another drive".into());
+    }
+    None
+}
+
 /// A folder or file name an agent never reaches by default: hidden on Unix (`.ssh`, `.env`),
 /// and on Windows also the per-user `AppData` folder.
 fn hidden(name: &std::ffi::OsStr) -> bool {
@@ -285,8 +496,10 @@ fn hidden(name: &std::ffi::OsStr) -> bool {
 
 /// Why `dir` (an open design's folder) can't be one of an agent's folders by default, or `None`
 /// when it can: it must lie strictly inside the home folder (or the temporary folder) and not
-/// in a hidden folder. So a design saved in home itself, in `/`, on a drive root or in a system
-/// folder never puts `~/.ssh`, `~/.bashrc` or anything else of the user's in reach.
+/// in a hidden folder, or on Windows at least two folders below the root of another local drive
+/// (neither the home drive nor the system drive) outside system and hidden folders. So a design
+/// saved in home itself, in `/`, on a drive root or in a system folder never puts `~/.ssh`,
+/// `~/.bashrc` or OS files in reach.
 pub fn design_folder_refusal(dir: &std::path::Path) -> Option<String> {
     design_folder_refusal_in(dir, home_dir().as_deref(), Some(&temp_dir()))
 }
@@ -294,19 +507,32 @@ pub fn design_folder_refusal(dir: &std::path::Path) -> Option<String> {
 /// [`design_folder_refusal`] with the home and temporary folders given (tests).
 pub fn design_folder_refusal_in(dir: &std::path::Path, home: Option<&std::path::Path>, temp: Option<&std::path::Path>) -> Option<String> {
     let Some(d) = canonical(dir) else { return Some("it doesn't exist".into()) };
+    let home = home.and_then(canonical);
+    let temp = temp.and_then(canonical);
+    design_folder_refusal_resolved(&d, home.as_deref(), temp.as_deref(), system_drive())
+}
+
+fn design_folder_refusal_resolved(
+    d: &std::path::Path,
+    home: Option<&std::path::Path>,
+    temp: Option<&std::path::Path>,
+    sys_drive: Option<u8>,
+) -> Option<String> {
     if d.parent().is_none() {
         return Some("it is a drive or file-system root".into());
     }
-    let home = home.and_then(canonical);
-    if home.as_ref().is_some_and(|h| h.starts_with(&d)) {
+    if home.is_some_and(|h| h.starts_with(d)) {
         return Some("it is your home folder or a folder above it".into());
     }
-    let temp = temp.and_then(canonical).filter(|t| t.parent().is_some());
+    let temp = temp.filter(|t| t.parent().is_some());
     // The closer of the two (a temporary folder may lie inside home, in a hidden folder).
     let Some(base) = [home, temp].into_iter().flatten().filter(|b| d.starts_with(b) && d != *b).max_by_key(|b| b.components().count()) else {
-        return Some("it is not inside your home folder".into());
+        if temp.is_some_and(|t| d == t) {
+            return Some("it is the temporary folder itself".into());
+        }
+        return secondary_drive_design_refusal(d, home, sys_drive);
     };
-    let rel = d.strip_prefix(&base).ok()?;
+    let rel = d.strip_prefix(base).ok()?;
     if rel.components().any(|c| hidden(c.as_os_str())) {
         return Some("it is inside a hidden folder".into());
     }
@@ -383,9 +609,41 @@ impl PathScope {
         self
     }
 
+    /// Whether a bridged server using this scope may follow whichever design is open in the app
+    /// (true only when the caller passed no explicit `--allow-path` folders, #26031).
+    pub fn with_follow_open_design(mut self, allow: bool) -> PathScope {
+        self.follow_open_design = allow;
+        self
+    }
+
+    /// Whether a bridged server using this scope may follow whichever design is open in the app.
+    pub fn follows_open_design(&self) -> bool {
+        self.follow_open_design
+    }
+
     /// The folders named for this scope that were left out, with the reason.
     pub fn rejected(&self) -> &[RejectedRoot] {
         &self.rejected
+    }
+
+    /// Confine access to paths accepted by both scopes, retaining hidden-name restrictions: a
+    /// folder of a scope made [`PathScope::without_hidden`] keeps hidden names out of reach.
+    pub fn intersect(&self, other: &PathScope) -> PathScope {
+        let mut out = PathScope::default();
+        // Whether `s` reaches everything below `root`: a named folder above it, hidden names included.
+        let reaches_all = |s: &PathScope, root: &std::path::Path| !s.roots_skip_hidden && s.roots.iter().any(|r| root.starts_with(r));
+        for root in self.roots.iter().chain(&self.design_roots).chain(&other.roots).chain(&other.design_roots) {
+            if !self.contains(root) || !other.contains(root) {
+                continue;
+            }
+            // All descendants count only when both scopes reach all of them.
+            let explicit = reaches_all(self, root) && reaches_all(other, root);
+            let roots = if explicit { &mut out.roots } else { &mut out.design_roots };
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+        }
+        out
     }
 
     /// Also the folder of the design at `path` (the open design), when
@@ -437,7 +695,7 @@ impl PathScope {
         &self.roots
     }
 
-    /// The design folders that count.
+    /// The folders whose descendants must have visible names.
     pub fn design_roots(&self) -> &[std::path::PathBuf] {
         &self.design_roots
     }
@@ -604,11 +862,17 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
 }
 
 /// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`).
-fn device_name(name: &str) -> bool {
+pub(crate) fn device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
     let numbered =
         |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
+}
+
+/// Public form of [`device_name`] for callers that rename reserved stems (export / split-to-files)
+/// instead of refusing the whole path.
+pub fn is_windows_device_name(name: &str) -> bool {
+    device_name(name)
 }
 
 /// Where a path would lead other than to a file on this computer, judged from its text by Windows
@@ -715,6 +979,12 @@ pub fn allowing_hosts<T>(hosts: &[String], f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The network hosts temporarily allowed on this thread via [`allowing_hosts`], to propagate to
+/// worker threads started for the same action.
+pub fn current_allowed_hosts() -> Vec<String> {
+    ONCE_HOSTS.with(|h| h.borrow().clone())
+}
+
 /// The network host of a path, when it names one (`\\host\share\x` → `host`).
 pub fn network_host(path: &str) -> Option<String> {
     match remote(path) {
@@ -756,6 +1026,15 @@ pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
     check(path)
 }
 
+/// [`check_design_path`] for a file or folder about to be made: judged from its text the same
+/// way, then the agent's scope as a new destination ([`check_new`]), whose folders need not exist.
+pub fn check_new_design_path(path: &str, design: Option<&str>) -> Result<()> {
+    if let Some(why) = design_path_refusal(path, design) {
+        return Err(design_path_error(path, &why));
+    }
+    check_new(path)
+}
+
 /// [`read`] of a path a design names ([`check_design_path`] first).
 pub fn read_design_path(path: &str, design: Option<&str>, max: usize) -> Result<Vec<u8>> {
     check_design_path(path, design)?;
@@ -774,10 +1053,52 @@ pub fn design_path_stamp(path: &str, design: Option<&str>) -> Option<(std::time:
     design_path_refusal(path, design).is_none().then(|| stamp(path)).flatten()
 }
 
+/// [`stat`] of a path a design names; `None` when [`design_path_refusal`] refuses it, which asks
+/// nothing of the disk or the network.
+pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileStat>> {
+    design_path_refusal(path, design).is_none().then(|| stat(path))
+}
+
+/// A font read may also use Windows' installed-font folders. This grant applies
+/// only to font reads, never to general file access or writes.
+fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
+    if let Some(why) = design_path_refusal(path, None) {
+        return Err(design_path_error(path, &why));
+    }
+    match check_design_path(path, None) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // PathScope resolves both roots and the file, so a link or .. cannot
+            // turn the font-folder grant into access to another folder.
+            if !dirs.is_empty() && PathScope::new(dirs).check(path).is_ok() { Ok(()) } else { Err(error) }
+        }
+    }
+}
+
+fn windows_font_dirs() -> Vec<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let env = |key: &str| std::env::var_os(key).map(std::path::PathBuf::from);
+        let mut dirs = vec![env("WINDIR").or_else(|| env("SystemRoot")).unwrap_or_else(|| r"C:\Windows".into()).join("Fonts")];
+        if let Some(local) = env("LOCALAPPDATA") {
+            dirs.push(local.join("Microsoft").join("Windows").join("Fonts"));
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
 /// The checks the layers below ask before reading a file a design names (sketch text's font
-/// files). Done once; every session and agent scope does it.
+/// files), and how the worker threads an evaluation starts keep this thread's scope and the
+/// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
-    solidcraft_doc::sketch::set_font_file_check(|p| check_design_path(&p.to_string_lossy(), None).map_err(|e| e.to_string()));
+    solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), windows_font_dirs()).map_err(|e| e.to_string()));
+    solidcraft_doc::worker_scope::set_carrier(|| {
+        let scope = current_scope();
+        let hosts = current_allowed_hosts();
+        std::sync::Arc::new(move |f: &mut dyn FnMut()| scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f)))
+    });
 }
 
 /// File system calls made on this thread through this module (tests: a refused path made none).
@@ -793,8 +1114,15 @@ fn touched() {
 }
 
 /// Whether a file or folder name looks like a short (8.3) name: a `~` and a digit (`PROGRA~1`).
-fn short_name(name: &str) -> bool {
+pub(crate) fn short_name(name: &str) -> bool {
     name.as_bytes().windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+}
+
+/// Whether `c` is a format character (Unicode category Cf: the bidirectional controls, zero-width
+/// joiners, the byte order mark): it shows nothing, so a name holding one can read as another.
+pub(crate) fn invisible(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    c.general_category() == GeneralCategory::Format
 }
 
 /// `path` spelled with long names, for the folders SolidCraft derives from the environment
@@ -823,6 +1151,50 @@ pub fn long_names(path: &std::path::Path) -> std::path::PathBuf {
         rest.push(name);
         at = parent;
     }
+}
+
+/// Whether two paths name the same file, judged from their text alone. It never asks the disk, so it
+/// suits the window thread, a file on a slow network share and a file that is gone. The paths are
+/// equal as written or once made absolute: redundant separators and `.` don't count, nor on Windows
+/// `/` against `\` or the drive letter's case (#27583). It doesn't guess how symlinks resolve `..`,
+/// and it never lowercases other names, because Windows can host case-sensitive folders. In the
+/// browser the in-memory file names are exact strings. A caller that may touch the disk can
+/// `canonicalize` both paths first.
+pub fn same_path_text(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(a), Ok(b)) = (std::path::absolute(a), std::path::absolute(b)) {
+        return a == b;
+    }
+    false
+}
+
+/// Whether two paths name the same file, asking the disk where that is safe: the one answer for
+/// "is this the open design / the file being moved / the linked file" (#27594). Equal text is the
+/// same file. Natively both paths are then canonicalized, which resolves symlinks and, on a
+/// case-insensitive filesystem, case; nothing is lowercased, because Windows can host
+/// case-sensitive folders. A path [`design_path_refusal`] refuses for the other (a network location
+/// not allowed, other than the host the other path is on, or a device) is never resolved: on
+/// Windows that connects to the host before any "network location" question. When either path
+/// can't be resolved, a file that is gone included, the answer is [`same_path_text`]'s, so a deleted
+/// file still matches its open editing session. In the browser it is [`same_path_text`].
+pub fn same_file(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none();
+        if reachable(a, b)
+            && reachable(b, a)
+            && let (Ok(a), Ok(b)) = (canonicalize(a), canonicalize(b))
+        {
+            return a == b;
+        }
+    }
+    same_path_text(a, b)
 }
 
 /// The temporary folder in the browser. std has none there (`std::env::temp_dir` panics on
@@ -893,6 +1265,26 @@ pub fn current_scope() -> Option<PathScope> {
     SCOPE.with(|s| s.borrow().clone())
 }
 
+/// Thread-local file access rules (`PathScope` and one-action allowed network hosts) captured
+/// from a calling thread so helper threads running parallel reads enforce the exact same rules.
+#[derive(Clone, Default)]
+pub struct ThreadContext {
+    scope: Option<PathScope>,
+    once_hosts: Vec<String>,
+}
+
+impl ThreadContext {
+    /// Capture this thread's active scope and one-action allowed network hosts.
+    pub fn current() -> Self {
+        Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()) }
+    }
+
+    /// Run `f` under this captured context on the current thread.
+    pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
+        scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+    }
+}
+
 /// Refuse `path` if a scope is active and it lies outside. Code that reaches the disk without
 /// going through this module calls it first. In the browser files are the host's, never the
 /// disk, so there is nothing to confine.
@@ -903,6 +1295,34 @@ pub fn check(path: &str) -> Result<()> {
         return Ok(());
     }
     SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check(path)))
+}
+
+/// Read `path` although an agent's scope would refuse it, when it is a file of one of the
+/// `libraries` (folders the machine itself names, such as KiCad's 3D model library) whose
+/// extension is one of `extensions`. `None` when it is not: the caller keeps the scope's refusal.
+///
+/// The path is resolved first, so `..` and links that lead out of a library are not in it; a
+/// network, device or Windows-refused path never is; and only a file with one of the named
+/// extensions is read, so a library folder that is too wide (a variable set to `/`) still opens
+/// nothing but model files. The scope is lifted for this one read only.
+pub fn read_in_library(path: &str, libraries: &[std::path::PathBuf], extensions: &[&str], max: usize) -> Option<Result<Vec<u8>>> {
+    if cfg!(target_arch = "wasm32") || remote(path).is_some() || (cfg!(windows) && windows_refusal(path).is_some()) {
+        return None;
+    }
+    let resolved = resolve(std::path::Path::new(path)).ok()?;
+    // Judged on the resolved path: a link named like a model that leads to another kind of file,
+    // or to a network or device location, is not served.
+    if cfg!(windows) && !local_drive_path(&resolved) {
+        return None;
+    }
+    let extension = resolved.extension().and_then(|e| e.to_str())?;
+    if !extensions.iter().any(|x| x.eq_ignore_ascii_case(extension)) {
+        return None;
+    }
+    if !libraries.iter().filter_map(|l| canonical(l)).any(|l| resolved.starts_with(&l)) {
+        return None;
+    }
+    Some(scoped(None, || read(&resolved.to_string_lossy(), max)))
 }
 
 /// Authorize a destination before creating its missing parents. This grants no additional roots.
@@ -949,6 +1369,51 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A design's link to a network location not allowed is never resolved to see whether it is
+    /// an open design (Edit in Place asks that before the "network location" question), nor the
+    /// file a file command moves or trashes (#27594).
+    #[test]
+    fn same_file_never_resolves_a_refused_network_path() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-net-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = dir.join("assembly.solidcraft").to_string_lossy().into_owned();
+        let calls = super::file_calls();
+        for link in [r"\\server\share\part.solidcraft", "//server/share/part.solidcraft", r"\\.\pipe\part.solidcraft"] {
+            assert!(!super::same_file(&open, link), "{link}");
+            assert!(!super::same_file(link, &open), "{link}");
+        }
+        assert_eq!(super::file_calls(), calls, "a refused path was resolved");
+        // Two paths on the same server (a design opened from it) are still compared.
+        assert!(super::same_file(r"\\files\share\a.solidcraft", r"\\files\share\a.solidcraft"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn same_file_uses_the_filesystem_without_folding_case() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let path = dir.join("design.solidcraft");
+        std::fs::write(&path, b"identity test").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        assert!(super::same_file(&text(&path), &text(&dir.join("other/../design.solidcraft"))));
+        assert!(!super::same_file(&text(&path), &text(&dir.join("other/design.solidcraft"))));
+        #[cfg(windows)]
+        assert!(super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+        #[cfg(unix)]
+        {
+            let link = dir.join("alias.solidcraft");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(super::same_file(&text(&path), &text(&link)));
+            std::fs::write(dir.join("DESIGN.solidcraft"), b"distinct").unwrap();
+            if std::fs::read(&path).unwrap() != b"distinct" {
+                assert!(!super::same_file(&text(&path), &text(&dir.join("DESIGN.solidcraft"))));
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::same_file(&text(&path), &text(&dir.join("./design.solidcraft"))));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn files_round_trip() {
         let dir = std::env::temp_dir().join(format!("solidcraft-vfs-{}", std::process::id()));
@@ -1058,6 +1523,45 @@ mod tests {
         assert_eq!(PathScope::new_strict([missing.clone()]).unwrap_err().len(), 1);
         assert!(PathScope::new_strict([missing.clone(), root.clone()]).is_ok());
         assert!(PathScope::new_strict([]).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A library folder the machine names (KiCad's 3D models) is readable for the files of the
+    /// extensions asked for, through a scope that holds nothing of it; links and `..` that leave
+    /// the library, other extensions, other folders and a scope-free call are not served.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn a_library_file_is_read_through_a_scope_that_does_not_hold_it() {
+        use super::{PathScope, read_in_library, scoped};
+        let base = std::env::temp_dir().join(format!("solidcraft-vfs-library-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, library, out) = (base.join("root"), base.join("library"), base.join("out"));
+        for dir in [&root, &library, &out] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(library.join("a.wrl"), "model").unwrap();
+        std::fs::write(library.join("a.txt"), "text").unwrap();
+        std::fs::write(out.join("b.wrl"), "elsewhere").unwrap();
+        std::os::unix::fs::symlink(out.join("b.wrl"), library.join("link.wrl")).unwrap();
+        std::os::unix::fs::symlink(library.join("a.txt"), library.join("text.wrl")).unwrap();
+        let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
+        let libraries = [library.clone()];
+        let read = |p: &str| read_in_library(p, &libraries, &["wrl", "STEP"], 64);
+        scoped(Some(PathScope::new([root.clone()])), || {
+            let a = s(library.join("a.wrl"));
+            assert!(super::read(&a, 64).is_err(), "the scope refuses it on its own");
+            assert_eq!(read(&a).unwrap().unwrap(), b"model");
+            // The scope is back after the read.
+            assert!(super::read(&a, 64).is_err());
+            for refused in
+                [library.join("a.txt"), out.join("b.wrl"), library.join("link.wrl"), library.join("text.wrl"), library.join("../out/b.wrl")]
+            {
+                assert!(read(&s(refused.clone())).is_none(), "{}", refused.display());
+            }
+            assert!(read_in_library(&s(library.join("a.wrl")), &[], &["wrl"], 64).is_none(), "no library, nothing served");
+            // A file of the library that is too big for the cap is the caller's error, not a refusal.
+            assert!(read_in_library(&a, &libraries, &["wrl"], 2).unwrap().is_err());
+        });
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1415,6 +1919,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn path_scope_intersections_preserve_explicit_and_visible_descendant_permissions() {
+        use super::PathScope;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = (0_u64..)
+            .find_map(|n| {
+                let path = super::temp_dir().join(format!("solidcraft-vfs-intersection-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create fixture {}: {e}", path.display()),
+                }
+            })
+            .unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("project");
+        let nested = root.join("nested");
+        let hidden = root.join(".hidden");
+        let other = base.join("other");
+        let approved = base.join(".settings/AppData/granted");
+        for dir in [&nested.join(".private"), &hidden.join(".private"), &root.join(".other"), &other, &approved.join(".private")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let check = |scope: &PathScope, path: std::path::PathBuf, allowed: bool| {
+            assert_eq!(scope.check(&path.to_string_lossy()).is_ok(), allowed, "{} in {scope:?}", path.display());
+        };
+        let explicit = PathScope::new([root.clone()]);
+        let automatic = PathScope::default().with_design_folder(&root);
+        assert!(!automatic.design_roots().is_empty(), "fixture is an eligible automatic design folder");
+
+        let disjoint = explicit.intersect(&PathScope::new([other.clone()]));
+        check(&disjoint, root.join("new.sc"), false);
+        check(&disjoint, other.join("new.sc"), false);
+
+        let overlap = explicit.intersect(&PathScope::new([nested.clone()]));
+        check(&overlap, nested.join("new.sc"), true);
+        check(&overlap, nested.join(".private/new.sc"), true);
+        check(&overlap, root.join("new.sc"), false);
+
+        let restricted = explicit.intersect(&automatic);
+        check(&restricted, root.join("new.sc"), true);
+        check(&restricted, hidden.join("new.sc"), false);
+        check(&restricted, root.join(".env"), false);
+        let reverse = automatic.intersect(&explicit);
+        check(&reverse, root.join("new.sc"), true);
+        check(&reverse, hidden.join("new.sc"), false);
+
+        let narrow_visible = PathScope::new([nested.clone()]).intersect(&automatic);
+        check(&narrow_visible, nested.join("new.sc"), true);
+        check(&narrow_visible, nested.join(".private/new.sc"), false);
+        check(&narrow_visible, root.join("new.sc"), false);
+
+        // A grant cannot override an automatic caller's hidden-folder refusal.
+        let hidden_grant = PathScope::new([hidden.clone()]).intersect(&automatic);
+        check(&hidden_grant, hidden.join("new.sc"), false);
+
+        // An explicit caller exception survives intersection with a broader approved grant.
+        let exception = PathScope::new([hidden.clone()]).with_design_folder(&root).intersect(&explicit);
+        check(&exception, root.join("new.sc"), true);
+        check(&exception, hidden.join("new.sc"), true);
+        check(&exception, hidden.join(".private/new.sc"), true);
+        check(&exception, root.join(".other/new.sc"), false);
+
+        // Inferred design-folder eligibility must not reject an explicitly approved hidden root.
+        let visible = PathScope::new([approved.clone()]).without_hidden();
+        check(&visible, approved.join("new.sc"), true);
+        check(&visible, approved.join(".private/new.sc"), false);
+        check(&visible, base.join("other/new.sc"), false);
+        let explicit_approved = PathScope::new([approved.clone()]);
+        let approved_intersection = explicit_approved.intersect(&visible);
+        check(&approved_intersection, approved.join("new.sc"), true);
+        check(&approved_intersection, approved.join(".private/new.sc"), false);
+    }
+
+    #[test]
+    fn path_scope_intersection_keeps_hidden_names_out_when_either_scope_does() {
+        use super::PathScope;
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = (0_u64..)
+            .find_map(|n| {
+                let path = super::temp_dir().join(format!("solidcraft-vfs-intersection-hidden-{}-{n}", std::process::id()));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => Some(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("create fixture {}: {e}", path.display()),
+                }
+            })
+            .unwrap();
+        let _cleanup = Cleanup(base.clone());
+        let root = base.join("project");
+        let sub = root.join("sub");
+        for dir in [root.join(".hidden"), sub.join(".private")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let scopes = [
+            ("named", PathScope::new([root.clone()])),
+            ("named, hidden names out", PathScope::new([root.clone()]).without_hidden()),
+            ("design folder", PathScope::default().with_design_folder(&root)),
+            ("named sub, hidden names out", PathScope::new([sub.clone()]).without_hidden()),
+            ("named sub", PathScope::new([sub.clone()])),
+        ];
+        assert!(!scopes[2].1.design_roots().is_empty(), "fixture is an eligible automatic design folder");
+        let paths = [root.join("new.sc"), root.join(".hidden/new.sc"), sub.join("new.sc"), sub.join(".private/new.sc")];
+        let allowed = |scope: &PathScope, path: &std::path::Path| scope.check(&path.to_string_lossy()).is_ok();
+        // A path is in the intersection exactly when both scopes accept it, in either order.
+        for (a_name, a) in &scopes {
+            for (b_name, b) in &scopes {
+                let both = a.intersect(b);
+                for path in &paths {
+                    assert_eq!(allowed(&both, path), allowed(a, path) && allowed(b, path), "{} in {a_name} and {b_name}", path.display());
+                }
+            }
+        }
+        let same_folder = PathScope::new([root.clone()]).intersect(&PathScope::new([root.clone()]).without_hidden());
+        assert!(allowed(&same_folder, &root.join("new.sc")));
+        assert!(!allowed(&same_folder, &root.join(".hidden/new.sc")));
+    }
+
     /// A save follows a symbolic link to the file it points to (#845), so the link's target is
     /// what a scope judges: a link inside an allowed folder that leads out is refused, a chain of
     /// links that stays inside is fine.
@@ -1542,6 +2174,32 @@ mod tests {
         assert!(!NetworkPolicy::default().allows("files.corp"), "empty by default");
     }
 
+    #[test]
+    fn installed_font_folders_grant_only_contained_font_reads() {
+        let root = super::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
+        let fonts = root.join("Fonts");
+        std::fs::create_dir_all(&fonts).unwrap();
+        let font = fonts.join("Bold.ttf");
+        let outside = root.join("Outside.ttf");
+        std::fs::write(&font, b"font").unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        super::scoped(Some(super::PathScope::new([])), || {
+            let dirs = || vec![fonts.clone()];
+            assert!(super::check_font_path(&font.to_string_lossy(), dirs()).is_ok());
+            assert!(super::check(&font.to_string_lossy()).is_err());
+            assert!(super::check_font_path(&outside.to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(&fonts.join("../Outside.ttf").to_string_lossy(), dirs()).is_err());
+            assert!(super::check_font_path(r"\\evil.example\fonts\Bold.ttf", dirs()).is_err());
+            #[cfg(unix)]
+            {
+                let link = fonts.join("Escape.ttf");
+                std::os::unix::fs::symlink(&outside, &link).unwrap();
+                assert!(super::check_font_path(&link.to_string_lossy(), dirs()).is_err());
+            }
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The font file a design's sketch text names follows the same rule.
     #[test]
     fn a_design_font_file_on_a_network_location_is_refused() {
@@ -1550,6 +2208,44 @@ mod tests {
         let e = solidcraft_doc::sketch::font_data(Some(r"\\evil.example\fonts\x.ttf")).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains(r"network location \\evil.example"), "{e}");
         assert_eq!(super::file_calls(), calls);
+    }
+
+    /// Components evaluated side by side on worker threads keep the caller's scope: in an empty
+    /// one, the font file each component's sketch text names is refused on every worker, as it
+    /// is on the calling thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn worker_threads_keep_the_callers_file_scope() {
+        use solidcraft_doc::{Document, FeatureKind, Model, PlaneRef};
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-worker-scope-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let font = dir.join("Outside.ttf");
+        let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../sketch/assets/fonts/liberation-sans/LiberationSans-Regular.ttf");
+        std::fs::copy(&bundled, &font).unwrap();
+        let font = font.to_string_lossy().replace('\\', "/");
+        let mut doc = Document::new("worker scope");
+        for k in 0..4 {
+            let comp = doc.add_component(Some(&format!("C{k}")), 0).unwrap();
+            let json = format!(
+                r#"{{"points": [], "curves": [], "constraints": [], "links": [{{"id": "j1", "kind": "text", "source": {{"type": "text", "text": "A{k}", "at": [0, 0], "height": 6, "angle": 0, "font": "{font}"}}}}]}}"#
+            );
+            let sketch = serde_json::from_str(&json).unwrap();
+            let id =
+                doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some(&format!("Text{k}"))).unwrap();
+            doc.feature_mut(id).unwrap().component = comp;
+        }
+        let said = |m: &Model| m.results.iter().map(|r| format!("{:?} {:?}", r.error, r.warning)).collect::<Vec<_>>();
+        // Unconfined, the font is read.
+        let mut open = Model::new();
+        open.evaluate(&doc);
+        assert!(said(&open).iter().all(|s| !s.contains("font file")), "{:?}", said(&open));
+        // In an empty scope, no worker reads it.
+        let mut confined = Model::new();
+        super::scoped(Some(super::PathScope::default()), || confined.evaluate(&doc));
+        let said = said(&confined);
+        assert_eq!(said.len(), 4, "{said:?}");
+        assert!(said.iter().all(|s| s.contains("font file")), "a worker read a file outside the scope: {said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A directory is not a file either.
@@ -1574,10 +2270,77 @@ mod tests {
         let expected = ((roots.capacity() + design_roots.capacity()) * std::mem::size_of::<std::path::PathBuf>()
             + roots[0].capacity()
             + design_roots[0].capacity()) as u64;
-        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false };
+        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false, follow_open_design: false };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);
         assert_eq!(super::PathScope::default().retained_heap_bytes().unwrap(), 0);
+    }
+
+    /// A file removed between a folder's listing and the read of its details is left out of the
+    /// listing; it doesn't make the whole folder fail as missing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_removed_since_its_folder_was_listed_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = super::imp::still_there(std::fs::symlink_metadata(dir.path().join("gone.json")));
+        assert!(gone.is_ok_and(|meta| meta.is_none()));
+        let held: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "held"));
+        assert!(super::imp::still_there(held).is_err(), "any other failure is the listing's");
+    }
+
+    /// A design saved on a secondary local Windows drive counts as an implicit design folder when
+    /// it sits at least two folders below the drive root, outside system and hidden folders
+    /// (#20326). Judged from resolved path text so every platform runs these checks.
+    #[test]
+    fn secondary_windows_drive_design_folders_count_only_when_safe() {
+        use std::path::Path;
+        let check = |dir: &str, home: Option<&str>, sys: Option<u8>| super::secondary_drive_design_refusal(Path::new(dir), home.map(Path::new), sys);
+        let home = Some(r"\\?\C:\Users\alice");
+        for ok in [r"D:\Projects\CAD", r"\\?\E:\Work\Assembly\Sub", r"e:\work\part_v2", "D:/Projects/CAD/Parts"] {
+            assert_eq!(check(ok, home, Some(b'C')), None, "{ok}");
+        }
+        // Same drive as home or system drive, drive roots, top-level folders, system folders,
+        // hidden folders, non-local paths, Unix paths, and unknown home stay refused.
+        for (dir, h, sys, want_substr) in [
+            (r"C:\Projects\CAD", home, Some(b'C'), "not inside your home folder"),
+            (r"\\?\c:\Projects\CAD", home, Some(b'C'), "not inside your home folder"),
+            (r"C:\Projects\CAD", Some(r"D:\Users\alice"), Some(b'C'), "not inside your home folder"),
+            (r"D:\", home, Some(b'C'), "drive or file-system root"),
+            (r"\\?\E:\", home, Some(b'C'), "drive or file-system root"),
+            (r"D:\Projects", home, Some(b'C'), "top-level folder on another drive"),
+            (r"\\?\E:\CAD", home, Some(b'C'), "top-level folder on another drive"),
+            (r"D:\Windows\System32", home, Some(b'C'), "system folder"),
+            (r"D:\Program Files\App", home, Some(b'C'), "system folder"),
+            (r"D:\Program Files (x86)\App", home, Some(b'C'), "system folder"),
+            (r"D:\ProgramData\Vendor", home, Some(b'C'), "system folder"),
+            (r"D:\Users\bob\Documents", home, Some(b'C'), "system folder"),
+            (r"D:\System Volume Information\x", home, Some(b'C'), "system folder"),
+            (r"D:\$Recycle.Bin\S-1-5-21", home, Some(b'C'), "system folder"),
+            (r"D:\Projects\$temp\CAD", home, Some(b'C'), "system folder"),
+            (r"D:\Recovery\WindowsRE", home, Some(b'C'), "system folder"),
+            (r"D:\Projects\.git\objects", home, Some(b'C'), "hidden folder"),
+            (r"D:\.hidden\CAD", home, Some(b'C'), "hidden folder"),
+            (r"D:\Projects\AppData\CAD", home, Some(b'C'), "hidden folder"),
+            (r"\\server\share\Projects\CAD", home, Some(b'C'), "not inside your home folder"),
+            (r"\\?\UNC\server\share\Projects\CAD", home, Some(b'C'), "not inside your home folder"),
+            (r"D:\PROGRA~1\App", home, Some(b'C'), "not inside your home folder"),
+            (r"D:\Projects\..\Windows\System32", home, Some(b'C'), "not inside your home folder"),
+            (r"D:\Projects\CAD", None, Some(b'C'), "not inside your home folder"),
+            ("/mnt/data/projects/cad", Some("/home/alice"), None, "not inside your home folder"),
+        ] {
+            let err = check(dir, h, sys).unwrap_or_else(|| panic!("expected refusal for {dir}"));
+            assert!(err.contains(want_substr), "{dir}: got `{err}`, expected `{want_substr}`");
+        }
+
+        // A temporary folder located on a secondary drive must still be refused itself, while
+        // strict descendants of temp and regular project folders on that drive stay eligible.
+        let temp = Some(Path::new(r"\\?\D:\Scratch\Temp"));
+        let home_p = home.map(Path::new);
+        let err = super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Scratch\Temp"), home_p, temp, Some(b'C'))
+            .expect("the temporary folder itself on a secondary drive must stay refused");
+        assert!(err.contains("temporary folder"), "{err}");
+        assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Scratch\Temp\project"), home_p, temp, Some(b'C')), None);
+        assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Projects\CAD"), home_p, temp, Some(b'C')), None);
     }
 }

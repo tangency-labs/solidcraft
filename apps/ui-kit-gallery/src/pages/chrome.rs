@@ -95,7 +95,7 @@ pub const RIBBON: Page = Page {
     ],
     what: "The row of command groups under the tabs. It fits the room it has: groups give up buttons one at a time, then collapse to one button, then move into the » menu, and none is dropped.",
     usage: r#"
-let out = ui_kit::ribbon::show(ui, &ui_kit::ribbon::Row { groups, labels: true, accent, exit: false,
+let out = ui_kit::ribbon::show(ui, &ui_kit::ribbon::Row { groups, labels: true, small_icons: false, accent, exit: false,
     reveal: None, more_tip: "More", handles }, rect, &mut |ui, group| false);
 for action in out.actions { if let ui_kit::ribbon::Action::Run { id, .. } = action { run(&id) } }
 "#,
@@ -157,6 +157,7 @@ for action in out.actions { if let ui_kit::ribbon::Action::Run { id, .. } = acti
                 ),
             ],
             labels: true,
+            small_icons: false,
             accent: TabAccent::for_ramp(&t, AccentRamp::Main),
             exit: false,
             reveal: None,
@@ -185,7 +186,7 @@ for action in out.actions { if let ui_kit::ribbon::Action::Run { id, .. } = acti
             state(ui, name, |ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(width, ribbon::GROUP_HEIGHT), egui::Sense::hover());
                 ui.painter().rect_filled(rect, t.radius_sm, t.toolbar);
-                let out = ribbon::show(ui, &row, rect, &mut |_, _| false);
+                let out = ribbon::show(ui, &row, rect, &mut |_| None);
                 for action in out.actions {
                     d.said(format!("{action:?}"));
                 }

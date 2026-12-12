@@ -1,0 +1,42 @@
+{
+  "en": {
+    "section.plane_row": "Section {n}",
+    "section.hatch_lines": "Hatch lines",
+    "This side": "This side"
+  },
+  "ar": {
+    "section.plane_row": "مقطع {n}",
+    "section.hatch_lines": "خطوط التهشير",
+    "This side": "هذا الجانب"
+  },
+  "de": {
+    "section.plane_row": "Schnitt {n}",
+    "section.hatch_lines": "Schraffurlinien",
+    "This side": "Diese Seite"
+  },
+  "he": {
+    "section.plane_row": "חתך {n}",
+    "section.hatch_lines": "קווי קיווקוו",
+    "This side": "הצד הזה"
+  },
+  "ja": {
+    "section.plane_row": "断面 {n}",
+    "section.hatch_lines": "ハッチング線",
+    "This side": "こちら側"
+  },
+  "ko": {
+    "section.plane_row": "단면 {n}",
+    "section.hatch_lines": "해칭 선",
+    "This side": "이쪽"
+  },
+  "vi": {
+    "section.plane_row": "Mặt cắt {n}",
+    "section.hatch_lines": "Đường gạch mặt cắt",
+    "This side": "Phía này"
+  },
+  "zh": {
+    "section.plane_row": "剖面 {n}",
+    "section.hatch_lines": "剖面线",
+    "This side": "这一侧"
+  }
+}

@@ -23,20 +23,24 @@ fn resolved(s: &mut Session, p: &Value) -> Result<Look> {
     let chain = super::appearance_chain::chain(s, p)?;
     let value = chain["steps"].as_array().and_then(|steps| steps.iter().find(|step| !step["look"].is_null())).map(|step| step["look"].clone());
     if let Some(value) = value {
-        return super::appearance_look("appearance.pick_up", &value)?.ok_or_else(|| bad("appearance.pick_up", "target has no look"));
+        return super::appearance_look("appearance.pick_up", &super::held_look_params(value))?
+            .ok_or_else(|| bad("appearance.pick_up", "target has no look"));
     }
     // Imported paint is outside the four-step chain, but remains the display fallback.
     let state = s.model.state();
     let body = p
         .pointer("/target/body")
         .and_then(Value::as_str)
-        .and_then(|name| state.body(name))
+        // A placed copy's name means the body it shows, as the chain takes it (#9740).
+        .and_then(|name| s.own_body_name(name))
+        .and_then(|name| state.body(&name))
         .ok_or_else(|| bad("appearance.pick_up", "target has no resolved look"))?;
-    let displayed = p
-        .pointer("/target/face")
-        .and_then(Value::as_u64)
-        .and_then(|face| usize::try_from(face).ok())
-        .map_or_else(|| s.doc.model_display_look(body), |face| s.doc.model_face_look(body, face));
+    // The chain above accepted the target, so a face given by name finds its index again.
+    let face = match p.pointer("/target/face") {
+        Some(face) => Some(super::appearance_chain::face_index(s, "appearance.pick_up", &body.name, face)?),
+        None => None,
+    };
+    let displayed = face.map_or_else(|| s.doc.model_display_look(body), |face| s.doc.model_face_look(body, face));
     if let Some(look) = displayed {
         return Ok(look);
     }
@@ -79,7 +83,7 @@ pub(in crate::cmd) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     for key in ["appearance", "name", "color", "opacity", "pbr"] {
         params.remove(key);
     }
-    for (key, value) in super::look_json(look).as_object().into_iter().flatten() {
+    for (key, value) in super::held_look_params(super::look_json(look)).as_object().into_iter().flatten() {
         params.insert(key.clone(), value.clone());
     }
     super::appearance(s, &Value::Object(params))

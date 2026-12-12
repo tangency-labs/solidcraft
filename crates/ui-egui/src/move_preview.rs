@@ -12,8 +12,8 @@
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde_json::Value;
-use solidcore_record::Vec3;
 use solidcraft_engine::doc::{Document, IDENTITY, Mat, apply_point, apply_vector, expr::Kind, mat_inverse, mat_mul, rigid};
 use solidcraft_engine::geom::{Aabb3, Mesh};
 
@@ -50,6 +50,9 @@ static CACHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 #[derive(Default)]
 pub(crate) struct MovePreview {
     cached: Option<Cached>,
+    /// Bodies and the one motion in the world [`MovePreview::compute`] shows them moved by next,
+    /// in place of a command's (`compute_world`).
+    world: Option<(Vec<String>, Mat)>,
 }
 
 /// The world meshes of the bodies drawn (the listed bodies, and the bodies of the components
@@ -181,7 +184,7 @@ impl Cached {
         let mut bounds = Aabb3::EMPTY;
         for (mesh, look) in self.meshes.iter().zip(&self.looks) {
             draw(&mut moving, mesh, look, &IDENTITY, colors, self.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint {
+            if !copy && colors.cut_tint && !colors.wireframe {
                 ghost(&mut still, mesh, removed);
             }
         }
@@ -208,79 +211,96 @@ impl MovePreview {
     /// rather than drawn as a layer, more than [`MAX_TRIANGLES`] where the scratch design runs
     /// beside the window.
     pub(crate) fn compute(&mut self, app: &SolveApp, commands: &[(String, Value)], colors: Colors) -> Option<Result<Built, String>> {
-        let [(id, params)] = commands else { return None };
-        let params = match id.as_str() {
-            "solid.move" => params,
-            "timeline.redefine" if params.get("command").and_then(Value::as_str) == Some("solid.move") => {
-                let key = params.get("feature").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|id| id.to_string())))?;
-                // Copies can use a captured placement or legacy local geometry, neither
-                // necessarily where today's source mesh is shown. Evaluate the saved move.
-                if app.session.doc.find_feature(&key).is_some_and(|f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::Move { copy: true, .. }))
+        // How the bodies move: one motion in the world (Align's eased move), or a Move's values.
+        enum Place {
+            World(Mat),
+            Move { translate: Vec3, origin: Option<Vec3>, given_axis: Option<Vec3>, angle: f64, edit: bool },
+        }
+        let (names, bodies, copy, place) = match self.world.take() {
+            Some((bodies, motion)) => (bodies.clone(), bodies, false, Place::World(motion)),
+            None => {
+                let [(id, params)] = commands else { return None };
+                let params = match id.as_str() {
+                    "solid.move" => params,
+                    "timeline.redefine" if params.get("command").and_then(Value::as_str) == Some("solid.move") => {
+                        let key =
+                            params.get("feature").and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_u64().map(|id| id.to_string())))?;
+                        // Copies can use a captured placement or legacy local geometry, neither
+                        // necessarily where today's source mesh is shown. Evaluate the saved move.
+                        if app
+                            .session
+                            .doc
+                            .find_feature(&key)
+                            .is_some_and(|f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::Move { copy: true, .. }))
+                        {
+                            return None;
+                        }
+                        params.get("params")?
+                    }
+                    _ => return None,
+                };
+                // A matrix is the engine's to read (`move_matrix_params`).
+                if params.get("matrix").is_some() {
+                    return None;
+                }
+                let doc = &app.session.doc;
+                let length = |v: &Value| match v {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(e) => doc.eval(e, Kind::Length).ok(),
+                    _ => None,
+                };
+                let translate = match params.get("translate") {
+                    Some(Value::Array(a)) if a.len() == 3 => Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?),
+                    None => Vec3::ZERO,
+                    _ => return None,
+                };
+                let origin = match params.get("origin") {
+                    Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?)),
+                    None => None,
+                    _ => return None,
+                };
+                let given_axis = match params.get("axis") {
+                    Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?)),
+                    None => None,
+                    _ => return None,
+                };
+                let axis = given_axis.unwrap_or(Vec3::Z);
+                let angle = match params.get("angle") {
+                    None | Some(Value::Null) => 0.0,
+                    Some(Value::String(e)) => doc.eval(e, Kind::Angle).ok()?,
+                    Some(Value::Number(n)) => doc.eval(&n.to_string(), Kind::Angle).ok()?,
+                    _ => return None,
+                };
+                if !(translate.is_finite() && axis.is_finite() && angle.is_finite() && origin.is_none_or(|o| o.is_finite()))
+                    || (angle != 0.0 && axis.normalized().is_none())
                 {
                     return None;
                 }
-                params.get("params")?
+                let bodies: Vec<String> = params.get("bodies")?.as_array()?.iter().map(|b| b.as_str().map(str::to_string)).collect::<Option<_>>()?;
+                // The components copied (`occurrences`): their bodies are drawn moved, as copies of them.
+                let components: Vec<Vec<u64>> = match params.get("occurrences") {
+                    None => Vec::new(),
+                    Some(Value::Array(list)) => {
+                        list.iter().map(|path| path.as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()).collect::<Option<_>>()?
+                    }
+                    Some(_) => return None,
+                };
+                if bodies.is_empty() && components.is_empty() {
+                    return None;
+                }
+                let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
+                // Only a copy takes components (the engine refuses them otherwise).
+                if !components.is_empty() && !copy {
+                    return None;
+                }
+                let mut names = bodies.clone();
+                for path in &components {
+                    names.extend(app.session.occurrence_bodies(path, true).ok()?);
+                }
+                let edit = id == "timeline.redefine";
+                (names, bodies, copy, Place::Move { translate, origin, given_axis, angle, edit })
             }
-            _ => return None,
         };
-        // A matrix is the engine's to read (`move_matrix_params`).
-        if params.get("matrix").is_some() {
-            return None;
-        }
-        let doc = &app.session.doc;
-        let length = |v: &Value| match v {
-            Value::Number(n) => n.as_f64(),
-            Value::String(e) => doc.eval(e, Kind::Length).ok(),
-            _ => None,
-        };
-        let translate = match params.get("translate") {
-            Some(Value::Array(a)) if a.len() == 3 => Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?),
-            None => Vec3::ZERO,
-            _ => return None,
-        };
-        let origin = match params.get("origin") {
-            Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(length(&a[0])?, length(&a[1])?, length(&a[2])?)),
-            None => None,
-            _ => return None,
-        };
-        let given_axis = match params.get("axis") {
-            Some(Value::Array(a)) if a.len() == 3 => Some(Vec3::new(a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?)),
-            None => None,
-            _ => return None,
-        };
-        let axis = given_axis.unwrap_or(Vec3::Z);
-        let angle = match params.get("angle") {
-            None | Some(Value::Null) => 0.0,
-            Some(Value::String(e)) => doc.eval(e, Kind::Angle).ok()?,
-            Some(Value::Number(n)) => doc.eval(&n.to_string(), Kind::Angle).ok()?,
-            _ => return None,
-        };
-        if !(translate.is_finite() && axis.is_finite() && angle.is_finite() && origin.is_none_or(|o| o.is_finite()))
-            || (angle != 0.0 && axis.normalized().is_none())
-        {
-            return None;
-        }
-        let bodies: Vec<String> = params.get("bodies")?.as_array()?.iter().map(|b| b.as_str().map(str::to_string)).collect::<Option<_>>()?;
-        // The components copied (`occurrences`): their bodies are drawn moved, as copies of them.
-        let components: Vec<Vec<u64>> = match params.get("occurrences") {
-            None => Vec::new(),
-            Some(Value::Array(list)) => {
-                list.iter().map(|path| path.as_array()?.iter().map(Value::as_u64).collect::<Option<Vec<u64>>>()).collect::<Option<_>>()?
-            }
-            Some(_) => return None,
-        };
-        if bodies.is_empty() && components.is_empty() {
-            return None;
-        }
-        let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
-        // Only a copy takes components (the engine refuses them otherwise).
-        if !components.is_empty() && !copy {
-            return None;
-        }
-        let mut names = bodies.clone();
-        for path in &components {
-            names.extend(app.session.occurrence_bodies(path, true).ok()?);
-        }
         let hidden_edges = app.preferences.show_selected_hidden_edges;
         if self.cached.as_ref().is_none_or(|c| {
             c.revision != app.session.revision || !Arc::ptr_eq(&c.document, &app.session.doc) || c.names != names || c.hidden_edges != hidden_edges
@@ -308,22 +328,28 @@ impl MovePreview {
             });
         }
         let cache = self.cached.as_mut()?;
-        // The move in the world as a body in `frame` takes it: about the given origin and axis,
-        // which are in the world; without an origin, about the frame's origin and, without an
-        // axis too, its Z (`frames::map_local`). A component's copy has the world's frame.
-        let world = |frame: &Mat| {
-            let o = origin.unwrap_or_else(|| apply_point(frame, Vec3::ZERO));
-            let a = given_axis.unwrap_or_else(|| if origin.is_some() { Vec3::Z } else { apply_vector(frame, Vec3::Z) });
-            rigid(translate, o, a, angle)
+        let motions: Vec<Mat> = match place {
+            Place::World(motion) => vec![motion; cache.frames.len()],
+            Place::Move { translate, origin, given_axis, angle, edit } => {
+                // The move in the world as a body in `frame` takes it: about the given origin and
+                // axis, which are in the world; without an origin, about the frame's origin and,
+                // without an axis too, its Z (`frames::map_local`). A component's copy has the
+                // world's frame.
+                let world = |frame: &Mat| {
+                    let o = origin.unwrap_or_else(|| apply_point(frame, Vec3::ZERO));
+                    let a = given_axis.unwrap_or_else(|| if origin.is_some() { Vec3::Z } else { apply_vector(frame, Vec3::Z) });
+                    rigid(translate, o, a, angle)
+                };
+                // A solid.move splits by frame and takes the values into each body's own
+                // (`frames::split_move`), so each body moves as `world` says. An edit takes them
+                // into the first body's frame, and the feature applies that local move to every
+                // body in its own.
+                let first = *cache.frames.first()?;
+                let in_first = mat_mul(&mat_mul(&mat_inverse(&first)?, &world(&first)), &first);
+                let motion = |frame: &Mat| if edit { Some(mat_mul(&mat_mul(frame, &in_first), &mat_inverse(frame)?)) } else { Some(world(frame)) };
+                cache.frames.iter().map(motion).collect::<Option<_>>()?
+            }
         };
-        // A solid.move splits by frame and takes the values into each body's own
-        // (`frames::split_move`), so each body moves as `world` says. An edit takes them into the
-        // first body's frame, and the feature applies that local move to every body in its own.
-        let first = *cache.frames.first()?;
-        let in_first = mat_mul(&mat_mul(&mat_inverse(&first)?, &world(&first)), &first);
-        let edit = id == "timeline.redefine";
-        let motion = |frame: &Mat| if edit { Some(mat_mul(&mat_mul(frame, &in_first), &mat_inverse(frame)?)) } else { Some(world(frame)) };
-        let motions: Vec<Mat> = cache.frames.iter().map(motion).collect::<Option<_>>()?;
         let replaced = if copy { Vec::new() } else { bodies };
         let built = |scene: GpuScene, bounds: Aabb3, layer: Option<Layer>| Built {
             interaction: None,
@@ -335,14 +361,24 @@ impl MovePreview {
             points: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
+            routes: None,
+            evaluated: None,
+            report: None,
             tapered: Vec::new(),
+            grown: None,
+            flange_corners: Vec::new(),
+            flange_faces: Vec::new(),
+            plates: Vec::new(),
+            members: Vec::new(),
             replaced,
             outlines: Vec::new(),
             error: None,
+            warning: None,
             bounds,
             layer,
             joints: Vec::new(),
             plugin_view: None,
+            align_motion: None,
         };
         // One motion for every body that the GPU can take, in a view that draws a layer, of
         // bodies a layer draws as finely as building them does: nothing is built at this change
@@ -365,11 +401,18 @@ impl MovePreview {
         let mut bounds = Aabb3::EMPTY;
         for ((mesh, look), m) in cache.meshes.iter().zip(&cache.looks).zip(&motions) {
             draw(&mut scene, mesh, look, m, colors, cache.hidden_edges, &mut bounds);
-            if !copy && colors.cut_tint {
+            if !copy && colors.cut_tint && !colors.wireframe {
                 ghost(&mut scene, mesh, removed);
             }
         }
         Some(Ok(built(scene, bounds, None)))
+    }
+
+    /// The preview of `bodies` (by their world names) moved by `motion` in the world, as a Move
+    /// shows them: Align's eased move draws its part along the way with it (#21331).
+    pub(crate) fn compute_world(&mut self, app: &SolveApp, bodies: &[String], motion: Mat, colors: Colors) -> Option<Result<Built, String>> {
+        self.world = Some((bodies.to_vec(), motion));
+        self.compute(app, &[], colors)
     }
 }
 
@@ -395,20 +438,29 @@ type Look = ([u8; 4], Vec<[u8; 4]>);
 fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors, hidden_edges: bool, bounds: &mut Aabb3) {
     let body = scene.color(look.0);
     let faces: Vec<_> = look.1.iter().map(|c| scene.color(*c)).collect();
+    // A body with no edge to draw (a sphere, a mesh without edges) keeps its faces, so it never
+    // vanishes: the view's silhouettes are only those of the bodies that stand.
+    let wireframe = colors.wireframe && mesh.edges.iter().enumerate().any(|(ei, e)| e.len() > 1 && mesh.edge_visible(ei));
     for (ti, t) in mesh.triangles.iter().enumerate() {
+        // Wireframe draws no faces; the extent below is still the moved body's.
         let colour = mesh.tri_face.get(ti).and_then(|f| faces.get(*f as usize)).copied().unwrap_or(body);
         for k in t {
             let i = *k as usize;
             if let (Some(p), Some(n)) = (mesh.positions.get(i), mesh.normals.get(i)) {
                 let p = apply_point(m, *p);
                 bounds.add(p);
-                scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                if !wireframe {
+                    scene.tri(p.to_f32(), apply_vector(m, *n).to_f32(), colour);
+                }
             }
         }
     }
-    let edge = scene.color(colors.edge);
+    // In wireframe, the view's own wireframe line colour. The outline below covers a B-rep edge;
+    // a mesh's outline, which is not picked, shows in it.
+    let edge = scene.color(if wireframe { crate::viewport::c4(solidcraft_theme::Tokens::get().text) } else { colors.edge });
     for (ei, e) in mesh.edges.iter().enumerate() {
-        if !mesh.shaded_edge_visible(ei) {
+        // Wireframe shows the smooth edges too, as it does where the body stands.
+        if !(if wireframe { mesh.edge_visible(ei) } else { mesh.shaded_edge_visible(ei) }) {
             continue;
         }
         for w in e.windows(2) {
@@ -423,10 +475,9 @@ mod tests {
     use super::*;
     use crate::{Services, SolveApp};
     use serde_json::json;
-    use solidcraft_engine::Session;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         SolveApp::new(s, Services::default())
     }
@@ -461,7 +512,7 @@ mod tests {
 
     /// A plate and a pin beside it, both at the root.
     fn plate_and_pin() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 10, "body_name": "Plate"})).unwrap();
         s.execute("solid.cylinder", &json!({"radius": 6, "height": 25, "base": [45, 10, 0], "operation": "new", "body_name": "Pin"})).unwrap();
         let mut app = SolveApp::new(s, Services::default());
@@ -616,7 +667,7 @@ mod tests {
         let whole = built(&curves, &cmds);
         assert!(whole.layer.is_none() && !whole.scene.tris.is_empty() && !whole.scene.ghost.is_empty(), "isocurves shown");
         // Two placements of a part, one turned: a turn about each body's own origin differs.
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let part = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -645,7 +696,7 @@ mod tests {
     #[test]
     fn bodies_far_from_the_origin_are_built_where_they_land() {
         let pin_at = |base: [f64; 3]| {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.cylinder", &json!({"radius": 6, "height": 25, "base": base, "operation": "new", "body_name": "Pin"})).unwrap();
             on_gpu(SolveApp::new(s, Services::default()))
         };
@@ -794,6 +845,41 @@ mod tests {
         check(moving.palette.entries(), "a layer");
     }
 
+    /// In wireframe what moves is drawn by its edges alone, with no faces and no ghost, built
+    /// where it lands and as a layer alike, and its extent is the same.
+    #[test]
+    fn a_move_in_wireframe_is_previewed_by_edges_alone() {
+        let cmds = turn_and_move();
+        let shaded = MovePreview::default().compute(&plate_and_pin(), &cmds, colors(&plate_and_pin())).unwrap().unwrap();
+        let mut app = plate_and_pin();
+        app.ui.visual_style = 2;
+        let wire = crate::preview::colors(&app);
+        let built = MovePreview::default().compute(&app, &cmds, wire).unwrap().unwrap();
+        assert!(built.scene.tris.is_empty() && built.scene.ghost.is_empty() && !built.scene.lines.is_empty());
+        assert!(near(built.bounds.min, shaded.bounds.min) && near(built.bounds.max, shaded.bounds.max));
+        let wired = MovePreview::default().compute(&on_gpu(app), &cmds, wire).unwrap().unwrap();
+        assert!(near(wired.bounds.min, shaded.bounds.min) && near(wired.bounds.max, shaded.bounds.max));
+        let (still, moving) = wired.layer.expect("a layer").scenes.expect("its scenes");
+        assert!(moving.tris.is_empty() && still.ghost.is_empty() && !moving.lines.is_empty());
+    }
+
+    /// A sphere has no edge to draw: in wireframe it keeps its faces while it moves, so it never
+    /// vanishes, built where it lands and as a layer alike.
+    #[test]
+    fn a_moved_sphere_shows_in_wireframe() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.sphere", &json!({"radius": 8, "body_name": "Ball"})).unwrap();
+        let mut app = SolveApp::new(s, Services::default());
+        app.ui.visual_style = 2;
+        let wire = crate::preview::colors(&app);
+        let cmds = [("solid.move".to_string(), json!({"bodies": ["Ball"], "translate": ["12 mm", "0 mm", "0 mm"]}))];
+        let built = MovePreview::default().compute(&app, &cmds, wire).unwrap().unwrap();
+        assert!(!built.scene.tris.is_empty() && built.scene.ghost.is_empty());
+        let layer = MovePreview::default().compute(&on_gpu(app), &cmds, wire).unwrap().unwrap().layer.expect("a layer");
+        let (still, moving) = layer.scenes.expect("its scenes");
+        assert!(!moving.tris.is_empty() && still.ghost.is_empty());
+    }
+
     /// The outline of what moves shows its hidden edges dimmed only with Preferences' Show
     /// hidden edges of selected bodies on, as a selected body's do.
     #[test]
@@ -814,7 +900,7 @@ mod tests {
     /// where a given origin is in the world too.
     #[test]
     fn a_turn_about_a_given_origin_is_previewed_where_the_move_puts_it() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [100, 0, 0], "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
@@ -839,7 +925,7 @@ mod tests {
     /// previewed about the world's, it was drawn far from where the feature puts it.
     #[test]
     fn a_placed_body_is_previewed_where_the_feature_puts_it() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         s.execute("occurrence.move", &json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "30 deg", "translate": [130, 20, 20]})).unwrap();
@@ -879,7 +965,7 @@ mod tests {
     /// component itself left where it was, so the preview is not the scratch design's.
     #[test]
     fn a_component_copy_is_previewed_where_the_copy_lands() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
@@ -906,7 +992,7 @@ mod tests {
     /// turns it, not about the origin of the component's frame as a body of it would.
     #[test]
     fn a_turned_component_copy_is_previewed_where_the_copy_lands() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();
         s.execute("component.activate", &json!({"component": "root"})).unwrap();
@@ -928,7 +1014,7 @@ mod tests {
     /// the world vector: drawn with the first body's frame, the other moved along its own axes.
     #[test]
     fn bodies_in_differently_turned_frames_are_previewed_where_the_move_puts_them() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
         let made = s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 15, "body_name": "Peg"})).unwrap();

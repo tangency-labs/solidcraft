@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 const SPANDREL: f64 = 1.0 - PI / 4.0;
@@ -40,14 +41,14 @@ fn rects(parts: &[(f64, f64, f64, f64)]) -> (f64, f64, f64, f64, f64) {
         .iter()
         .map(|&(x0, y0, x1, y1)| {
             let (b, h) = (x1 - x0, y1 - y0);
-            b * h * h * h / 12.0 + b * h * ((y0 + y1) / 2.0 - cy).powi(2)
+            b * h * h * h / 12.0 + b * h * ((y0 + y1) / 2.0 - cy).det_powi(2)
         })
         .sum();
     let iyy = parts
         .iter()
         .map(|&(x0, y0, x1, y1)| {
             let (b, h) = (x1 - x0, y1 - y0);
-            h * b * b * b / 12.0 + b * h * ((x0 + x1) / 2.0 - cx).powi(2)
+            h * b * b * b / 12.0 + b * h * ((x0 + x1) / 2.0 - cx).det_powi(2)
         })
         .sum();
     (a, cx, cy, ixx, iyy)
@@ -80,27 +81,27 @@ fn rounded_bar_loses_four_spandrels() {
     // Fully rounded: a 20 × 20 bar with radius 10 is a circle.
     let s = sec(&profile(serde_json::json!({"kind": "bar", "width": 20, "height": 20, "corner_radius": 10})));
     close(s.area, PI * 100.0, "fully rounded area");
-    close(s.ixx, PI * 10f64.powi(4) / 4.0, "fully rounded Ixx");
+    close(s.ixx, PI * 10f64.det_powi(4) / 4.0, "fully rounded Ixx");
 }
 
 #[test]
 fn round_bar_and_tube() {
     let s = sec(&Profile::RoundBar { diameter: 20.0 });
     close(s.area, PI * 100.0, "bar area");
-    close(s.ixx, PI * 20f64.powi(4) / 64.0, "bar Ixx = π d⁴ / 64");
+    close(s.ixx, PI * 20f64.det_powi(4) / 64.0, "bar Ixx = π d⁴ / 64");
     close(s.iyy, s.ixx, "bar Iyy");
     let s = sec(&Profile::RoundTube { diameter: 42.4, wall: 3.2 });
     let d = 42.4 - 6.4;
-    close(s.area, PI / 4.0 * (42.4f64.powi(2) - d * d), "tube area");
-    close(s.ixx, PI / 64.0 * (42.4f64.powi(4) - d.powi(4)), "tube Ixx = π (D⁴ − d⁴) / 64");
+    close(s.area, PI / 4.0 * (42.4f64.det_powi(2) - d * d), "tube area");
+    close(s.ixx, PI / 64.0 * (42.4f64.det_powi(4) - d.det_powi(4)), "tube Ixx = π (D⁴ − d⁴) / 64");
 }
 
 #[test]
 fn rect_tube_sharp_and_rounded() {
     let s = sec(&profile(serde_json::json!({"kind": "rect_tube", "width": 60, "height": 40, "wall": 3, "outer_radius": 0})));
     close(s.area, 60.0 * 40.0 - 54.0 * 34.0, "sharp area");
-    close(s.ixx, (60.0 * 40f64.powi(3) - 54.0 * 34f64.powi(3)) / 12.0, "sharp Ixx");
-    close(s.iyy, (40.0 * 60f64.powi(3) - 34.0 * 54f64.powi(3)) / 12.0, "sharp Iyy");
+    close(s.ixx, (60.0 * 40f64.det_powi(3) - 54.0 * 34f64.det_powi(3)) / 12.0, "sharp Ixx");
+    close(s.iyy, (40.0 * 60f64.det_powi(3) - 34.0 * 54f64.det_powi(3)) / 12.0, "sharp Iyy");
     // Defaults: outer radius 2 t = 6, inner radius 3.
     let p = profile(serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}));
     assert_eq!(p.filled(), Profile::RectTube { width: 40.0, height: 40.0, wall: 3.0, outer_radius: Some(6.0), inner_radius: Some(3.0) });
@@ -127,7 +128,7 @@ fn angle_root_adds_and_toes_remove_spandrels() {
     let p = profile(serde_json::json!({"kind": "angle", "width": a, "height": b, "thickness": t}));
     let s = sec(&p);
     // Defaults: root radius t, toe radius t / 2.
-    close(s.area, t * (a + b - t) + SPANDREL * t * t - 2.0 * SPANDREL * (t / 2.0).powi(2), "area");
+    close(s.area, t * (a + b - t) + SPANDREL * t * t - 2.0 * SPANDREL * (t / 2.0).det_powi(2), "area");
     // An equal angle is symmetric about its diagonal.
     close(s.centroid[0], s.centroid[1], "centroid on the diagonal");
     close(s.ixx, s.iyy, "Ixx = Iyy");
@@ -145,8 +146,8 @@ fn channel_and_i_beam_sharp_match_rectangles() {
     let (h, b, tw, tf) = (100.0, 50.0, 4.5, 7.0);
     let s = sec(&profile(serde_json::json!({"kind": "i_beam", "height": h, "width": b, "web": tw, "flange": tf, "root_radius": 0})));
     close(s.area, 2.0 * b * tf + (h - 2.0 * tf) * tw, "I area");
-    close(s.ixx, (b * h.powi(3) - (b - tw) * (h - 2.0 * tf).powi(3)) / 12.0, "I Ixx");
-    close(s.iyy, (2.0 * tf * b.powi(3) + (h - 2.0 * tf) * tw.powi(3)) / 12.0, "I Iyy");
+    close(s.ixx, (b * h.det_powi(3) - (b - tw) * (h - 2.0 * tf).det_powi(3)) / 12.0, "I Ixx");
+    close(s.iyy, (2.0 * tf * b.det_powi(3) + (h - 2.0 * tf) * tw.det_powi(3)) / 12.0, "I Iyy");
 }
 
 #[test]
@@ -267,7 +268,7 @@ fn placing_moves_the_anchor_onto_the_point() {
 fn member_axes_are_square_to_the_line_and_keep_up() {
     for d in [Vec3::X, Vec3::new(0.0, -3.0, 0.0), Vec3::new(1.0, 2.0, 3.0), Vec3::Z, Vec3::new(0.0, 0.0, -2.0), Vec3::new(1e-12, 0.0, 1.0)] {
         for angle in [0.0, 0.3, -PI / 2.0] {
-            let (x, y) = member_axes(d, angle).unwrap();
+            let (x, y) = member_axes(d, angle, UpAxis::Z).unwrap();
             let n = d.normalized().unwrap();
             close(x.len(), 1.0, "|x|");
             close(y.len(), 1.0, "|y|");
@@ -276,17 +277,52 @@ fn member_axes_are_square_to_the_line_and_keep_up() {
         }
     }
     // Unturned: a horizontal member's y is world up; a vertical one's x is world X.
-    let (_, y) = member_axes(Vec3::new(1.0, 1.0, 0.0), 0.0).unwrap();
+    let (_, y) = member_axes(Vec3::new(1.0, 1.0, 0.0), 0.0, UpAxis::Z).unwrap();
     close(y.dist(Vec3::Z), 0.0, "horizontal y");
-    let (x, _) = member_axes(Vec3::Z, 0.0).unwrap();
+    let (x, _) = member_axes(Vec3::Z, 0.0, UpAxis::Z).unwrap();
     close(x.dist(Vec3::X), 0.0, "vertical x");
-    let (x, _) = member_axes(Vec3::new(0.0, 0.0, -1.0), 0.0).unwrap();
+    let (x, _) = member_axes(Vec3::new(0.0, 0.0, -1.0), 0.0, UpAxis::Z).unwrap();
     close(x.dist(Vec3::X), 0.0, "downward x");
     // A quarter turn takes x to where y was.
-    let (_, y0) = member_axes(Vec3::X, 0.0).unwrap();
-    let (x1, _) = member_axes(Vec3::X, PI / 2.0).unwrap();
+    let (_, y0) = member_axes(Vec3::X, 0.0, UpAxis::Z).unwrap();
+    let (x1, _) = member_axes(Vec3::X, PI / 2.0, UpAxis::Z).unwrap();
     close(x1.dist(y0), 0.0, "quarter turn");
-    assert!(member_axes(Vec3::ZERO, 0.0).is_none());
+    assert!(member_axes(Vec3::ZERO, 0.0, UpAxis::Z).is_none());
+}
+
+/// A part drawn with Y up (as parts read from other CAD often are) gives its members `up: Y`: a
+/// horizontal member's y is world Y with no `angle`, and a line along Y is the vertical one, its x
+/// world X, while a line along Z is horizontal. Every other up is square and right-handed too.
+#[test]
+fn member_axes_follow_the_up_axis() {
+    let (x, y) = member_axes(Vec3::X, 0.0, UpAxis::Y).unwrap();
+    close(y.dist(Vec3::Y), 0.0, "along X: y up");
+    close(x.dist(-Vec3::Z), 0.0, "along X: x = y × d");
+    let (x, y) = member_axes(Vec3::new(0.0, 0.0, -1.0), 0.0, UpAxis::Y).unwrap();
+    close(y.dist(Vec3::Y), 0.0, "along -Z: y up");
+    close(x.dist(-Vec3::X), 0.0, "along -Z: x = y × d");
+    let (x, y) = member_axes(Vec3::Y, 0.0, UpAxis::Y).unwrap();
+    close(x.dist(Vec3::X), 0.0, "post along Y: x is world X");
+    close(y.dist(-Vec3::Z), 0.0, "post along Y: y = d × x");
+    // Z up is the default: the same axes as before the setting existed.
+    assert_eq!(UpAxis::default(), UpAxis::Z);
+    for up in [UpAxis::X, UpAxis::NegX, UpAxis::Y, UpAxis::NegY, UpAxis::Z, UpAxis::NegZ] {
+        for d in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, -1.0, 1e-12)] {
+            let (x, y) = member_axes(d, 0.4, up).unwrap();
+            close(x.dot(y), 0.0, "x ⟂ y");
+            close(x.cross(y).dist(d.normalized().unwrap()), 0.0, "x × y runs along the line");
+        }
+        // Unturned, a line square to up has its y exactly up.
+        let flat = up.across().cross(up.up());
+        let (_, y) = member_axes(flat, 0.0, up).unwrap();
+        close(y.dist(up.up()), 0.0, "square to up: y up");
+    }
+    // Spelled as a design saves it.
+    let names: Vec<String> = [UpAxis::X, UpAxis::NegX, UpAxis::Y, UpAxis::NegY, UpAxis::Z, UpAxis::NegZ]
+        .iter()
+        .map(|u| serde_json::to_value(u).unwrap().as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(names, UP_AXES);
 }
 
 #[test]
@@ -364,6 +400,28 @@ fn default_radii_shrink_to_fit_thick_sections() {
     );
 }
 
+#[test]
+fn default_radii_too_small_to_round_leave_sharp_corners() {
+    // Each leaves under 0.01 mm of room for a default radius: that radius is a sharp corner, as a
+    // rect tube's default inner radius is, not a radius the profile then refuses.
+    for (j, sharp) in [
+        (serde_json::json!({"kind": "i_beam", "height": 40, "width": 50, "web": 6, "flange": 19.995}), "root"),
+        (serde_json::json!({"kind": "channel", "height": 100, "width": 10, "web": 9.995, "flange": 10}), "root"),
+        (serde_json::json!({"kind": "angle", "width": 50, "height": 2.505, "thickness": 2.5}), "root and toe"),
+        (serde_json::json!({"kind": "angle", "width": 50, "height": 10.005, "thickness": 10, "root_radius": 0}), "toe"),
+    ] {
+        let p = profile(j.clone());
+        let s = p.region().map(|r| section(&r)).unwrap_or_else(|e| panic!("{j}: {e}"));
+        assert!(s.area > 0.0, "{j}");
+        let radii = match p.filled() {
+            Profile::IBeam { root_radius, .. } | Profile::Channel { root_radius, .. } => vec![root_radius],
+            Profile::Angle { root_radius, toe_radius, .. } => vec![root_radius, toe_radius],
+            other => panic!("{other:?}"),
+        };
+        assert!(radii.iter().all(|r| *r == Some(0.0)), "{j}: the {sharp} is sharp, {radii:?}");
+    }
+}
+
 /// The 600 × 400 rectangle `a b c d` (corner points `p0`… from the origin round), a line `e`
 /// standing on `a`'s middle (a T, no corner) and a free point `m` on `d`'s middle, as an
 /// evaluated design: (its state, the sketch's id).
@@ -378,7 +436,7 @@ fn corner_sketch() -> (std::sync::Arc<crate::ModelState>, u64) {
         sk.add_line_pts(p[a], p[b], Some(id)).unwrap();
     }
     let mut doc = crate::Document::default();
-    let plane = crate::PlaneRef::Custom { plane: solidcore_record::Plane::XY };
+    let plane = crate::PlaneRef::Custom { plane: cad_values::Plane::XY };
     let id = doc.add_feature(crate::FeatureKind::Sketch { plane, sketch: sk }, Some("Frame")).unwrap();
     let mut model = crate::Model::new();
     model.evaluate(&doc);
@@ -489,15 +547,15 @@ fn descriptions_round_to_a_tenth_of_a_micron() {
 #[test]
 fn a_line_a_hair_off_vertical_is_vertical() {
     // Rounding noise must not turn a post a quarter turn (#4003 review).
-    let (x0, _) = member_axes(Vec3::Z, 0.0).unwrap();
+    let (x0, _) = member_axes(Vec3::Z, 0.0, UpAxis::Z).unwrap();
     for lean in [1e-8, -1e-8, 1e-12] {
-        let (x, _) = member_axes(Vec3::new(lean, 0.0, 1.0), 0.0).unwrap();
+        let (x, _) = member_axes(Vec3::new(lean, 0.0, 1.0), 0.0, UpAxis::Z).unwrap();
         close(x.dist(x0), 0.0, "near-vertical x");
-        let (x, _) = member_axes(Vec3::new(0.0, lean, 1.0), 0.0).unwrap();
+        let (x, _) = member_axes(Vec3::new(0.0, lean, 1.0), 0.0, UpAxis::Z).unwrap();
         close(x.dist(x0), 0.0, "near-vertical x");
     }
     // A lean you can see is a lean: its y tips toward up.
-    let (_, y) = member_axes(Vec3::new(1e-3, 0.0, 1.0), 0.0).unwrap();
+    let (_, y) = member_axes(Vec3::new(1e-3, 0.0, 1.0), 0.0, UpAxis::Z).unwrap();
     assert!(y.z > 0.0 && y.x < 0.0, "{y:?}");
 }
 
@@ -572,7 +630,7 @@ fn end_caps_close_open_sections_with_the_outside_of_the_profile() {
     // The outside of the profile, rounds and chamfers included: a 40 x 40 extrusion with r 3
     // corners but a 2 x 2 chamfer at the bottom left, and a 6 wide, 5 deep slot in each side,
     // gets the rounded, chamfered square with the slots closed: 1600 - 3 r² (1 - π/4) - 2.
-    use solidcore_record::{Loop2, Seg2, Vec2};
+    use cad_values::{Loop2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, PI};
     let (h, r, w, dp) = (20.0, 3.0, 3.0, 5.0);
     let v = Vec2::new;
@@ -619,8 +677,8 @@ fn a_taper_flange_channel_keeps_its_area_and_moves_material_to_the_web() {
         serde_json::json!({"kind": "channel", "height": h, "width": b, "web": tw, "flange": tf, "root_radius": 0, "flange_slope": slope}),
     ));
     close(s.area, h * tw + 2.0 * (b - tw) * tf, "area");
-    let (t, xm) = (slope.to_radians().tan(), (tw + b) / 2.0);
-    let flange_moment = tf * (b * b - tw * tw) / 2.0 + t * (xm * (b * b - tw * tw) / 2.0 - (b.powi(3) - tw.powi(3)) / 3.0);
+    let (t, xm) = (slope.to_radians().det_tan(), (tw + b) / 2.0);
+    let flange_moment = tf * (b * b - tw * tw) / 2.0 + t * (xm * (b * b - tw * tw) / 2.0 - (b.det_powi(3) - tw.det_powi(3)) / 3.0);
     let cx = (h * tw * tw / 2.0 + 2.0 * flange_moment) / s.area;
     close(s.centroid[0], cx - b / 2.0, "centroid x, nearer the web than a parallel flange's");
     close(s.centroid[1], 0.0, "centroid y");
@@ -675,7 +733,7 @@ fn a_rect_tube_takes_its_inner_radius_apart_from_the_outer() {
     // BS EN 10210-2 corners: 1.5 t outside, 1.0 t inside.
     let (w, t) = (100.0, 5.0);
     let s = sec(&profile(serde_json::json!({"kind": "rect_tube", "width": w, "height": w, "wall": t, "outer_radius": 7.5, "inner_radius": 5})));
-    close(s.area, (w * w - 4.0 * SPANDREL * 56.25) - ((w - 2.0 * t).powi(2) - 4.0 * SPANDREL * 25.0), "area");
+    close(s.area, (w * w - 4.0 * SPANDREL * 56.25) - ((w - 2.0 * t).det_powi(2) - 4.0 * SPANDREL * 25.0), "area");
     for (j, why) in [
         (serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "inner_radius": 18}), "inner_radius"),
         (serde_json::json!({"kind": "rect_tube", "width": 40, "height": 40, "wall": 3, "inner_radius": -2}), "inner_radius"),
@@ -787,4 +845,21 @@ fn mounting_plate_regions_have_exact_areas_and_hole_centres() {
     .unwrap();
     close(r.area(), PI * (3600. - 6. * 25.), "six-hole round plate area");
     assert_eq!(r.holes.len(), 6);
+}
+
+#[test]
+fn a_tapered_flange_changes_by_half_its_length_times_the_slope_tangent() {
+    // No slope: the given thickness at both ends.
+    assert_eq!(tapered_flange_ends(80.0, 14.0, 0.0), (14.0, 14.0));
+    // 45 degrees over an 80 mm inside length: 40 mm thinner at the toe, 40 mm thicker at the root.
+    let (toe, root) = tapered_flange_ends(80.0, 50.0, 45.0);
+    assert!((toe - 10.0).abs() < 1e-12 && (root - 90.0).abs() < 1e-12, "{toe} {root}");
+    // A 5 degree taper flange channel (203 x 89, web 8.9, flange 14.2): the ends are the mean
+    // thickness less and plus 40.05 tan 5°, and they average back to it.
+    let (toe, root) = tapered_flange_ends(89.0 - 8.9, 14.2, 5.0);
+    let change = 40.05 * 5.0_f64.to_radians().det_tan();
+    assert!((toe - (14.2 - change)).abs() < 1e-12 && (root - (14.2 + change)).abs() < 1e-12);
+    assert!(((toe + root) / 2.0 - 14.2).abs() < 1e-12);
+    // A non-finite input gives a non-finite answer, never a panic.
+    assert!(tapered_flange_ends(f64::NAN, 1.0, 5.0).0.is_nan());
 }

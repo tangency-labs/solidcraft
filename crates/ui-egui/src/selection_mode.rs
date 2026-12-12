@@ -6,7 +6,6 @@ use serde_json::json;
 use solidcraft_engine::{PickMode, Sel};
 
 use crate::SolveApp;
-use crate::ui_kit;
 use crate::viewport::Hit;
 
 /// The message id of the mode's name in the selection-mode menus (its icon is in
@@ -30,15 +29,6 @@ pub(crate) fn id(mode: PickMode) -> String {
 /// Switch to `mode` through `select.mode`, as scripts and the control channel do.
 pub(crate) fn set(app: &mut SolveApp, mode: PickMode) {
     let _ = app.run("select.mode", json!({"mode": mode}));
-}
-
-/// A mode's check box, as "Select bodies" in the selection filter and in Preferences: ticked exactly
-/// in that mode; ticking sets it, unticking sets Faces & edges, whichever mode was on.
-pub(crate) fn checkbox(app: &mut SolveApp, ui: &mut egui::Ui, mode: PickMode, label: &str) {
-    let mut on = app.ui.pick_mode == mode;
-    if ui_kit::checkbox(ui, label, &mut on).changed() {
-        set(app, if on { mode } else { PickMode::Faces });
-    }
 }
 
 /// The selection filter's three ways of seeing a mode (#6426, #11553): `face`, `body` or
@@ -70,13 +60,13 @@ pub(crate) fn picks(app: &SolveApp) -> PickMode {
 /// The Solid pick filters of the Selection mode menu: (id, English label).
 pub(crate) const SOLID_FILTERS: [(&str, &str); 3] = [("faces", "Faces"), ("edges", "Edges"), ("vertices", "Vertices")];
 
-/// The Sketch pick filters: (id, message id, indented); curves and points sit under geometry.
-pub(crate) const SKETCH_FILTERS: [(&str, &str, bool); 5] = [
-    ("sketch", "navbar.filter.geometry", false),
-    ("sketch_curves", "navbar.filter.curves", true),
-    ("sketch_points", "navbar.filter.points", true),
-    ("dimensions", "navbar.filter.dimensions", false),
-    ("constraints", "navbar.filter.constraints", false),
+/// The Sketch pick filters, with their short label under Sketch and their standalone label.
+pub(crate) const SKETCH_FILTERS: [(&str, &str, &str); 5] = [
+    ("sketch", "navbar.filter.geometry", "Sketch geometry and profiles"),
+    ("sketch_curves", "navbar.filter.curves", "Sketch curves"),
+    ("sketch_points", "navbar.filter.points", "Sketch points"),
+    ("dimensions", "navbar.filter.dimensions", "Sketch dimensions"),
+    ("constraints", "navbar.filter.constraints", "Sketch constraints"),
 ];
 
 /// How many pick filters are switched off; the Selection mode slot shows a dot while any is.
@@ -117,7 +107,7 @@ pub(crate) fn allowed(app: &SolveApp, h: &Hit) -> bool {
         // Sketch geometry is a sketch's curves, points and profiles only.
         Hit::Plane { .. } | Hit::Axis { .. } | Hit::ConstructionPoint { .. } => mode != PickMode::Sketch,
         Hit::PointCloudPoint { .. } => mode == PickMode::Faces && !off("vertices"),
-        Hit::MemberEnd { .. } | Hit::Centreline { .. } => false,
+        Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } => false,
     }
 }
 

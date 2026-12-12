@@ -16,6 +16,7 @@
 //! the record (`crate::export`). [`arrays`] sends the copies as they are; a boolean's operand goes
 //! through [`arrays_touching`], which gives them back to SMLib shared (`touching`).
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore_record::brep as b;
@@ -52,6 +53,9 @@ pub struct Arrays {
     /// face, so the body built from them takes these faces' sides by turning them over
     /// ([`crate::Brep::from_record`]).
     pub backward: Vec<u32>,
+    /// Preserve certified cylindrical labels on plain or rounded shafts and retained screw
+    /// walls so later cuts and offsets use their written axes and radii.
+    pub(crate) preserve_thread_cylinders: bool,
 }
 
 impl Arrays {
@@ -160,11 +164,37 @@ fn runtime_shells(shells: &[u32], material: bool, joined: &[(u32, u32)]) -> Vec<
     groups.into_iter().map(|(_, members)| members).collect()
 }
 
+/// A solid shaft and its circular end rounds keep the same cylinder label
+/// when a later thread cut uses its axis and radius.
+fn is_round_shaft(body: &b::Brep) -> bool {
+    use b::blend::{BlendDefinition, ExactClassRecord};
+    if !(3..=5).contains(&body.faces.len()) || body.shells.len() != 1 || !matches!(body.regions.as_slice(), [_, material] if !material.void) {
+        return false;
+    }
+    let mut cylindrical = 0;
+    let mut planar = 0;
+    for face in &body.faces {
+        match &face.surface {
+            b::Surface::Cylinder { .. } => cylindrical += 1,
+            b::Surface::Plane { .. } | b::Surface::PlaneThrough { .. } => planar += 1,
+            b::Surface::Blend { definition }
+                if matches!(definition.as_ref(), BlendDefinition::ExactRound(round)
+                    if round.class == ExactClassRecord::Circle && round.order == 1) => {}
+            _ => return false,
+        }
+    }
+    cylindrical == 1 && planar == 2
+}
+
 /// The flat arrays; `analytic`: a plane on any axes goes as SMLib's plane (else, off unit
 /// orthogonal axes, as the bilinear patch it is). The uses in `bare` go without UV trims. The
 /// shells `joined` pairs are one runtime shell on their empty side ([`runtime_shells`]).
 fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, u32, u32)>, joined: &[(u32, u32)]) -> R<Arrays> {
-    let mut a = Arrays { backward: solidcore_ops::backward_sheet_faces(brep), ..Arrays::default() };
+    let mut a = Arrays {
+        backward: solidcore_ops::backward_sheet_faces(brep),
+        preserve_thread_cylinders: brep.faces.iter().any(|face| matches!(face.surface, b::Surface::Sweep { .. })),
+        ..Arrays::default()
+    };
 
     // Regions and shells. Each region gets its own copy of each shell it lists.
     let enclosed_by: HashMap<u32, usize> =
@@ -251,8 +281,11 @@ fn laid_out(brep: &b::Brep, trusted: bool, analytic: bool, bare: &HashSet<(u32, 
         // parameterised on, whose range and trims these are (FACE_NURBS_FORM). A revolution
         // (SMLib has no class for one) is that form alone, a NURBS face. A ball patch is its form
         // too, as a NURBS face's block under its own kind, with its sphere as its definition.
-        let form_is_face =
-            f.nurbs.is_some() && matches!(f.surface, b::Surface::PlacedRevolution { .. } | b::Surface::BallPatch { .. } | b::Surface::Blend { .. });
+        let form_is_face = f.nurbs.is_some()
+            && matches!(
+                f.surface,
+                b::Surface::PlacedRevolution { .. } | b::Surface::BallPatch { .. } | b::Surface::Blend { .. } | b::Surface::Sweep { .. }
+            );
         let spline = match (&f.nurbs, &f.surface) {
             (Some(n), b::Surface::BallPatch { center, radius }) => ball_patch(&mut a, n, *center, *radius, f.domain)?,
             (Some(n), _) if form_is_face => surface(&mut a, n, f.domain, analytic)?,
@@ -466,6 +499,7 @@ fn surface(a: &mut Arrays, s: &b::Surface, domain: [[f64; 2]; 2], analytic_plane
         b::Surface::PlacedRevolution { profile, origin, axis, matrix, forward } => revolution(a, profile, *origin, *axis, matrix, *forward, domain)?,
         b::Surface::BallPatch { .. } => return Err(Unsupported::Invalid("a ball patch without its NURBS form")),
         b::Surface::Blend { .. } => return Err(Unsupported::Invalid("a blend without its NURBS form")),
+        b::Surface::Sweep { .. } => return Err(Unsupported::Invalid("a sweep without its NURBS form")),
     }
     Ok(false)
 }
@@ -476,7 +510,7 @@ fn quarter_param(phi: f64) -> f64 {
     let c = std::f64::consts::FRAC_1_SQRT_2;
     let angle = |s: f64| {
         let (b0, b1, b2) = ((1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s) * c, s * s);
-        (b1 + b2).atan2(b0 + b1)
+        (b1 + b2).det_atan2(b0 + b1)
     };
     let (mut lo, mut hi) = (0.0f64, 1.0f64);
     for _ in 0..64 {
@@ -544,11 +578,11 @@ fn revolution(
         let x0 = sub(*p, centre);
         let y0 = cross(z, x0);
         // Start at the face's first angle.
-        let (s0, c0) = a0.sin_cos();
+        let (s0, c0) = a0.det_sin_cos();
         let (x, y) = (add(scale(x0, c0), scale(y0, s0)), sub(scale(y0, c0), scale(x0, s0)));
         let row = (0..9)
             .map(|k| {
-                let (sk, ck) = (k as f64 * std::f64::consts::FRAC_PI_4).sin_cos();
+                let (sk, ck) = (k as f64 * std::f64::consts::FRAC_PI_4).det_sin_cos();
                 let (f, wk) = if k % 2 == 1 { (1.0 / c, c) } else { (1.0, 1.0) };
                 (place(add(centre, scale(add(scale(x, ck), scale(y, sk)), f))), w * wk)
             })
@@ -597,19 +631,31 @@ fn plane(a: &mut Arrays, origin: [f64; 3], u: [f64; 3], v: [f64; 3], domain: [[f
     if !(lu > 0.0 && ln > 0.0 && lu.is_finite() && ln.is_finite()) {
         return Err(Unsupported::Invalid("plane axes"));
     }
-    let (x, z) = (scale(u, 1.0 / lu), scale(n, 1.0 / ln));
-    let y = cross(z, x);
-    let corners = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]].map(|[s, t]| {
-        let d = add(scale(u, s), scale(v, t));
-        [dot(d, x), dot(d, y)]
-    });
-    let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
-    let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
+    let same_bits = |a: [f64; 3], b: [f64; 3]| a.map(f64::to_bits) == b.map(f64::to_bits);
+    let kept = crate::core::plane_placement(origin, u, v).ok().filter(|p| same_bits(p.x_axis().to_array(), u) && same_bits(p.y_axis().to_array(), v));
+    let (p, range) = if let Some(p) = kept {
+        // Identical coefficients mean identical parameters, including a loose modeled range.
+        (p, [u0, v0, u1, v1])
+    } else {
+        // Keep the historical normal when axes change: canonicalizing a nearly parallel raw
+        // pair can choose an arbitrary perpendicular plane instead of the record's plane.
+        let (x, z) = (scale(u, 1.0 / lu), scale(n, 1.0 / ln));
+        let p = crate::core::plane_placement(origin, x, cross(z, x)).map_err(|_| Unsupported::Invalid("plane axes"))?;
+        let (x, y) = (p.x_axis().to_array(), p.y_axis().to_array());
+        let corners = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]].map(|[s, t]| {
+            let d = add(scale(u, s), scale(v, t));
+            [dot(d, x), dot(d, y)]
+        });
+        let lo = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
+        let hi = |k: usize| corners.iter().map(|c| c[k]).fold(f64::NEG_INFINITY, f64::max);
+        (p, [lo(0), lo(1), hi(0), hi(1)])
+    };
     a.i(flat::FACE_SURFACE_TYPE).push(i64::from(flat::SURFACE_PLANE));
     a.r3(flat::FACE_PLANE_ORIGIN, origin);
-    a.r3(flat::FACE_PLANE_AXIS, z);
-    a.r3(flat::FACE_PLANE_REF_DIRECTION, x);
-    a.r(flat::FACE_RANGE).extend([lo(0), lo(1), hi(0), hi(1)]);
+    a.r3(flat::FACE_PLANE_AXIS, p.z_axis().to_array());
+    a.r3(flat::FACE_PLANE_REF_DIRECTION, p.x_axis().to_array());
+    a.r3(flat::FACE_PLANE_Y_AXIS, p.y_axis().to_array());
+    a.r(flat::FACE_RANGE).extend(range);
     Ok(())
 }
 
@@ -738,7 +784,13 @@ impl crate::Brep {
     /// (`solidcore_ops::blend_definition::adopt`). A net its definition does not certify refuses
     /// the body.
     fn adopt(self, record: &b::Brep) -> crate::Result<crate::Brep> {
-        let faces: Vec<(usize, &solidcore_record::brep::blend::BlendDefinition)> = record
+        self.adopt_unchecked(record, &[])
+    }
+
+    /// [`Self::adopt`], the blend faces `unchecked` names (record indices, sorted) taken as built
+    /// with "Certify geometry" off: unproved and marked ([`crate::core::definition::adopt_unchecked`]).
+    fn adopt_unchecked(self, record: &b::Brep, unchecked: &[usize]) -> crate::Result<crate::Brep> {
+        let all: Vec<(usize, &solidcore_record::brep::blend::BlendDefinition)> = record
             .faces
             .iter()
             .enumerate()
@@ -747,13 +799,36 @@ impl crate::Brep {
                 _ => None,
             })
             .collect();
-        if faces.is_empty() {
+        let sweeps: Vec<(usize, &solidcore_record::brep::sweep::SweepDefinition)> = record
+            .faces
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| match &f.surface {
+                b::Surface::Sweep { definition } => Some((i, definition.as_ref())),
+                _ => None,
+            })
+            .collect();
+        let (marked, faces): (Vec<_>, Vec<_>) = all.into_iter().partition(|(i, _)| unchecked.binary_search(i).is_ok());
+        if faces.is_empty() && marked.is_empty() && sweeps.is_empty() {
             return Ok(self);
         }
         if crate::core::counts(self.core())?[0] != record.faces.len() {
+            // A sweep's definition is only its label: a body whose faces the build changed (a
+            // healed record) goes on without them, as it did before records kept them.
+            if faces.is_empty() && marked.is_empty() {
+                return Ok(self);
+            }
             return Err(crate::Error::Record(Unsupported::Invalid("the body built has another number of faces than its record")));
         }
-        crate::core::definition::adopt(self.core(), &faces)?;
+        if !faces.is_empty() {
+            crate::core::definition::adopt(self.core(), &faces)?;
+        }
+        if !marked.is_empty() {
+            crate::core::definition::adopt_unchecked(self.core(), &marked)?;
+        }
+        if !sweeps.is_empty() {
+            crate::core::definition::adopt_sweeps(self.core(), &sweeps)?;
+        }
         Ok(self)
     }
 
@@ -776,7 +851,11 @@ impl crate::Brep {
     }
 
     pub(crate) fn from_arrays(a: &Arrays) -> crate::Result<crate::Brep> {
-        let (body, proven) = crate::core::from_arrays_with_shell_order(a, false)?;
+        Self::from_arrays_with_shell_order(a, false)
+    }
+
+    fn from_arrays_with_shell_order(a: &Arrays, shell_order_proven: bool) -> crate::Result<crate::Brep> {
+        let (body, proven) = crate::core::from_arrays_with_shell_order(a, shell_order_proven)?;
         Ok(Self { enclosing_shell_order_proven: proven, ..Self::made_core(body) })
     }
 
@@ -791,11 +870,51 @@ impl crate::Brep {
 
     /// The SMLib B-rep of a schema 4 record. `trusted` as in [`arrays`].
     pub fn from_record(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
+        crate::Brep::from_record_unchecked(brep, trusted, &[])
+    }
+
+    /// [`crate::Brep::from_record`] of a record whose blend faces `unchecked` (record face
+    /// indices, sorted) were built with "Certify geometry" off: they are taken with their stated
+    /// bounds and marked, never refused for want of a proof ([`crate::Brep::unchecked_faces`]).
+    pub fn from_record_unchecked(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<crate::Brep> {
         let r = arrays(brep, trusted)
             .map_err(crate::Error::Record)
-            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+            .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a)));
         crate::trace::imported(&r, brep, trusted, false);
         r
+    }
+
+    /// Import round shaft stock with its written cylinder labels, where SMLib
+    /// can certify them on their forms. Other stock uses the ordinary import.
+    pub fn from_round_shaft_record(brep: &b::Brep, trusted: bool, unchecked: &[usize]) -> crate::Result<Option<Self>> {
+        if !is_round_shaft(brep) {
+            return Ok(None);
+        }
+        let r = arrays(brep, trusted).map_err(crate::Error::Record).and_then(|mut a| {
+            a.preserve_thread_cylinders = true;
+            Self::from_arrays(&a).and_then(|body| body.adopt_unchecked(brep, unchecked)).and_then(|body| body.sided(&a))
+        });
+        crate::trace::imported(&r, brep, trusted, false);
+        r.map(Some)
+    }
+
+    /// [`crate::Brep::from_record`] of a record whose regions already list their enclosing shell
+    /// first (a STEP solid with voids, its outer shell certified to face out and each void into
+    /// its cavity; or a moved copy of a body whose order was proven): the order is kept as given,
+    /// not proven again by casting rays (`PutEnclosingShellsFirst`), and the body says it is
+    /// proven. The modelling check still tests that every void lies inside its outer shell.
+    pub fn from_record_enclosing_first(brep: &b::Brep, trusted: bool) -> crate::Result<crate::Brep> {
+        let r = arrays(brep, trusted)
+            .map_err(crate::Error::Record)
+            .and_then(|a| Self::from_arrays_with_shell_order(&a, true).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
+        crate::trace::imported(&r, brep, trusted, false);
+        r
+    }
+
+    /// Whether this body's regions list their enclosing shell first by proof (SMLib's ray test,
+    /// or [`crate::Brep::from_record_enclosing_first`]).
+    pub fn enclosing_shell_order_proven(&self) -> bool {
+        self.enclosing_shell_order_proven
     }
 
     /// [`crate::Brep::from_record`] for a boolean's operand, through [`arrays_touching`]: solids
@@ -816,5 +935,24 @@ impl crate::Brep {
             .and_then(|a| crate::Brep::from_arrays(&a).and_then(|body| body.adopt(brep)).and_then(|body| body.sided(&a)));
         crate::trace::imported(&r, brep, trusted, true);
         r
+    }
+}
+
+impl crate::Brep {
+    /// The faces, in the record order `order` gives (empty: SMLib's own order is the record's),
+    /// that are blends built with "Certify geometry" off: their bounds sampled, not proved.
+    /// Sorted.
+    pub fn unchecked_faces(&self, order: &crate::history::Order) -> crate::Result<Vec<usize>> {
+        let own = self.core().unchecked_faces().map_err(|e| crate::Error::Solidcore(e.to_string()))?;
+        let mut out: Vec<usize> = if order.faces.is_empty() { own } else { own.iter().filter_map(|i| order.faces.get(*i).copied()).collect() };
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Proves the blends built with "Certify geometry" off of this body as imported from its
+    /// record (whose face order it keeps), `faces` of them or every one: each face looked at,
+    /// with what its proof gave (`solidcore_ops::Body::prove_unchecked`). Nothing is refused.
+    pub fn prove_unchecked(&self, faces: Option<&[usize]>) -> crate::Result<Vec<(usize, solidcore_ops::blend_definition::FaceProof)>> {
+        self.core().prove_unchecked(faces).map_err(|e| crate::Error::Solidcore(e.to_string()))
     }
 }

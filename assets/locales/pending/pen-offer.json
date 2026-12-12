@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.pen_offer": "Using a pen? Pencil mode lets the pen select and draw while your fingers move the view.",
+    "ui.pen_offer_turn_on": "Turn on Pencil mode"
+  },
+  "ar": {
+    "ui.pen_offer": "هل تستخدم قلمًا؟ يتيح وضع القلم للقلم التحديد والرسم بينما تحرّك أصابعك العرض.",
+    "ui.pen_offer_turn_on": "تشغيل وضع القلم"
+  },
+  "he": {
+    "ui.pen_offer": "משתמשים בעט? מצב עט מאפשר לעט לבחור ולשרטט בזמן שהאצבעות מזיזות את התצוגה.",
+    "ui.pen_offer_turn_on": "הפעלת מצב עט"
+  },
+  "ja": {
+    "ui.pen_offer": "ペンをお使いですか？ペンモードでは、ペンで選択と描画を行い、指でビューを動かせます。",
+    "ui.pen_offer_turn_on": "ペンモードをオンにする"
+  },
+  "vi": {
+    "ui.pen_offer": "Bạn đang dùng bút? Chế độ bút cho bút chọn và vẽ, còn ngón tay di chuyển khung nhìn.",
+    "ui.pen_offer_turn_on": "Bật chế độ bút"
+  },
+  "zh": {
+    "ui.pen_offer": "在用笔吗？触控笔模式让笔负责选择和绘制，手指用来移动视图。",
+    "ui.pen_offer_turn_on": "开启触控笔模式"
+  },
+  "de": {
+    "ui.pen_offer": "Sie verwenden einen Stift? Im Stiftmodus wählt und zeichnet der Stift, während Ihre Finger die Ansicht bewegen.",
+    "ui.pen_offer_turn_on": "Stiftmodus einschalten"
+  },
+  "ko": {
+    "ui.pen_offer": "펜을 사용하시나요? 펜 모드에서는 펜으로 선택하고 그리며, 손가락으로 뷰를 움직입니다.",
+    "ui.pen_offer_turn_on": "펜 모드 켜기"
+  }
+}

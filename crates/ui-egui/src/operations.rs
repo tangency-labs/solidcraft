@@ -42,7 +42,7 @@ const HELD_MORE: &str = "agent:held:more";
 
 /// A place in a queue with a name, as the catalog orders them.
 fn numbered(number: usize, name: &str) -> String {
-    solidcraft_ui_text::format("operations.numbered", &[("number", &number.to_string()), ("name", name)])
+    tr!("operations.numbered", number = &number.to_string(), name = name)
 }
 
 /// The keys of the waiting agent commands past [`MAX_WAITING_SHOWN`], in the order they run.
@@ -65,6 +65,12 @@ pub struct Row {
     pub steps: Option<(usize, usize)>,
     /// The steps are bytes (a file read or written): the bar says how far in per cent.
     pub percent: bool,
+    /// The count over the bar in place of the steps' own (`3 / 12`), when the work says it
+    /// better: an open's feature and the file it reads ([`overall_text`]).
+    pub text: Option<String>,
+    /// `steps` counts completed units (a batch's checks), not the step under way: the bar says
+    /// `done / total`, including `0 / total`.
+    pub completed: bool,
     /// Waiting for the one before it.
     pub queued: bool,
     /// Done, and waiting for the person to finish what they are doing (or for its design's tab)
@@ -100,12 +106,24 @@ enum Cancel {
     SketchRefresh,
     /// A delete's check.
     DeleteCheck,
+    /// An import's SMLib check of its parts, or the heal of the parts it failed.
+    ImportCheck(u64),
+    /// The SMLib checks of the last features' bodies.
+    FeatureChecks,
+    /// A saved design's signature check.
+    Verify,
+    /// A Thickness analysis measuring beside the window.
+    Thickness,
+    /// A Motion Study step solving beside the window.
+    MotionStudy,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
     Agent,
     /// A save being written: it stops unless the file is already being replaced.
     Save,
+    /// A drawing being read for the Insert SVG/DXF window: its answer is dropped.
+    DrawingRead,
     /// The request held behind the agent's command that has this [`ControlRequest::serial`].
     AgentQueued(u64),
     /// The summary row standing for the waiting requests past [`MAX_WAITING_SHOWN`].
@@ -119,6 +137,8 @@ impl Row {
             label,
             steps: None,
             percent: false,
+            text: None,
+            completed: false,
             queued: false,
             waiting: false,
             cancelling: false,
@@ -148,22 +168,28 @@ impl Row {
     /// The text over the bar: the step it is on of how many (`3 / 12`), queued or cancelling.
     pub fn status(&self) -> Option<String> {
         match self.ended {
-            Some(Outcome::Cancelled) => return Some(solidcraft_ui_text::tr("operations.stopped").to_string()),
-            Some(Outcome::Failed(_)) => return Some(solidcraft_ui_text::tr("operations.failed").to_string()),
+            Some(Outcome::Cancelled) => return Some(tr!("operations.stopped").to_string()),
+            Some(Outcome::Failed(_)) => return Some(tr!("operations.failed").to_string()),
             Some(Outcome::Done) | None => {}
         }
         if self.cancelling {
-            return Some(solidcraft_ui_text::tr("operations.cancelling").to_string());
+            return Some(tr!("operations.cancelling").to_string());
         }
         if self.queued {
-            return Some(solidcraft_ui_text::tr("operations.queued").to_string());
+            return Some(tr!("operations.queued").to_string());
         }
         if self.waiting {
-            return Some(solidcraft_ui_text::tr("operations.waiting").to_string());
+            return Some(tr!("operations.waiting").to_string());
+        }
+        if let Some(text) = &self.text {
+            return Some(text.clone());
         }
         let (done, total) = self.steps.filter(|(_, total)| *total > 1)?;
         if self.percent {
             return Some(format!("{}%", (done.min(total) as f64 * 100.0 / total as f64).floor()));
+        }
+        if self.completed {
+            return Some(format!("{} / {total}", done.min(total)));
         }
         Some(format!("{} / {total}", (done + 1).min(total)))
     }
@@ -184,7 +210,52 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     let mut rows = Vec::new();
     // The bodies of a design just opened, meshed for the view.
     if let Some((done, total)) = crate::open_meshing::progress(app) {
-        rows.push(Row { steps: Some((done, total)), ..Row::new("meshing".into(), solidcraft_ui_text::tr("operations.meshing").to_string()) });
+        rows.push(Row { steps: Some((done, total)), ..Row::new("meshing".into(), tr!("operations.meshing").to_string()) });
+    }
+    // A drawing being read for the Insert SVG/DXF window before its placement window opens.
+    if let Some(read) = &app.insert_read {
+        rows.push(Row {
+            cancelling: read.cancelled,
+            cancel: Some(Cancel::DrawingRead),
+            ..Row::new(format!("insert_read:{}", read.serial), crate::dialogs_insert_drawing::reading_label(&read.name))
+        });
+    }
+    // An import's SMLib check of its parts, then the heal of the parts it failed: both run
+    // beside the window after a large import has shown. One row each, since they are two stages
+    // of one background run (the check's row fades as the heal's appears).
+    for (id, checks) in app.session.model.running_import_checks() {
+        let Some(progress) = checks.progress() else { continue };
+        let Some(run) = checks.run_id() else { continue };
+        rows.push(import_check_row(id, run, progress));
+    }
+    if let Some(check) = app.session.model.running_feature_checks() {
+        rows.push(feature_check_row(check));
+    }
+    if let Some(verifying) = &app.verifying {
+        rows.push(Row {
+            cancel: Some(Cancel::Verify),
+            ..Row::new(format!("verify:{}", verifying.serial), tr!("operations.verify_signature").to_string())
+        });
+    }
+    // A Thickness analysis measuring the shown bodies, one step a body.
+    if let Some(m) = &app.thickness_measuring {
+        rows.push(Row {
+            steps: Some(m.job.steps()),
+            completed: true,
+            cancelling: m.job.progress.is_cancelled(),
+            cancel: Some(Cancel::Thickness),
+            ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
+        });
+    }
+    // A Motion Study step solving: the step of how many, once it has taken long enough to show.
+    if let Some(solve) = crate::motion_study_job::solving(app).filter(|s| s.long()) {
+        rows.push(Row {
+            steps: Some((solve.step as usize, solve.total as usize)),
+            completed: true,
+            cancelling: solve.cancelling(),
+            cancel: Some(Cancel::MotionStudy),
+            ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.study"))
+        });
     }
     if let Some(saving) = &app.saving {
         let command = saving.command();
@@ -202,6 +273,10 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     for file in app.file_load.operations() {
         let key = format!("file:{}", file.serial);
         let label = if file.name.is_empty() { command_name(file.command) } else { format!("{} {}", command_name(file.command), file.name) };
+        let label = match file.importer_status {
+            Some(stage) => format!("{label}: {}", stage.text),
+            None => label,
+        };
         let cancel = if file.waiting {
             Cancel::FileWaiting(file.serial)
         } else if file.queued {
@@ -213,6 +288,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         rows.push(Row {
             steps: file.steps,
             percent: file.percent,
+            text: file.text,
             queued: file.queued,
             waiting: file.waiting,
             cancelling: file.cancelled,
@@ -225,7 +301,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             Some(command) => Some(command),
             None => job.cmds.first().map(|(id, _)| id.as_str()),
         };
-        let label = command.map_or_else(|| solidcraft_ui_text::tr("operations.feature").to_string(), command_name);
+        let label = command.map_or_else(|| tr!("operations.feature").to_string(), command_name);
         rows.push(Row { steps: evaluation_steps(&job.progress), cancel: Some(Cancel::Apply), ..Row::new("apply".into(), label) });
     }
     if let Some(edit) = &app.pending_feature_edit {
@@ -233,7 +309,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         rows.push(Row {
             cancelling,
             cancel: Some(Cancel::FeatureEdit),
-            ..Row::new("feature_edit".into(), solidcraft_ui_text::tr("operations.feature_edit").to_string())
+            ..Row::new("feature_edit".into(), tr!("operations.feature_edit").to_string())
         });
     }
     if let Some(job) = app.sketch_refreshes.get(&app.session.uid) {
@@ -285,6 +361,36 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
     rows
 }
 
+/// The operations panel's row for an import's background check or heal: one stage each, since
+/// they run one after the other, named by the stage and the run's number.
+fn import_check_row(id: u64, run: u64, progress: solidcraft_engine::kernel::ImportCheckProgress) -> Row {
+    let (stage, label) = match progress.stage {
+        solidcraft_engine::kernel::ImportCheckStage::Checking => ("check", tr!("operations.import_check")),
+        solidcraft_engine::kernel::ImportCheckStage::Healing => ("heal", tr!("operations.import_heal")),
+    };
+    Row {
+        // One step: the work inside it is a part's, so the bar's stripe says it is running.
+        steps: (progress.total > 1).then_some((progress.done, progress.total)),
+        cancelling: progress.cancelled,
+        cancel: Some(Cancel::ImportCheck(id)),
+        ..Row::new(format!("import-{stage}:{id}:{run}"), label.to_string())
+    }
+}
+
+/// The operations panel's row for the SMLib checks of the last features' bodies: one row for the
+/// batch, how many feature checks ended of how many started.
+fn feature_check_row(progress: solidcraft_engine::doc::FeatureChecksProgress) -> Row {
+    Row {
+        // One check: the bar's stripe says it is running. The count is completed checks, not
+        // the one under way.
+        steps: (progress.total > 1).then_some((progress.done, progress.total)),
+        completed: true,
+        cancelling: progress.cancelling,
+        cancel: Some(Cancel::FeatureChecks),
+        ..Row::new(format!("feature-check:{}", progress.serial), tr!("operations.feature_check").to_string())
+    }
+}
+
 /// Long work's steps (a file read or written), and whether they are bytes ([`Row::percent`]).
 fn work_steps(progress: &solidcraft_engine::doc::progress::Progress) -> Option<((usize, usize), bool)> {
     progress.work().map(|(stage, done, total)| ((done, total), bytes_stage(stage)))
@@ -305,6 +411,50 @@ fn evaluation_steps(progress: &solidcraft_engine::doc::progress::Progress) -> Op
     (total > 0).then_some((done, total))
 }
 
+/// Steps per feature in [`overall_steps`]: the share of the feature it is on.
+const PER_FEATURE: usize = 1000;
+
+/// How far an evaluation is over all its features, as steps that only grow: the features done
+/// and the share of the current one's long work done. A bar that showed the long work's own
+/// count (a STEP file's bytes, then its parts) went back to the start at each import, and to the
+/// features' count between them. A STEP import's reading (bytes) and converting (parts) are each
+/// half of its feature's share, so the bar doesn't go back between the two either. A total of 0
+/// features (a STEP file opened itself) counts as one feature while there is long work.
+pub(crate) fn overall_steps(features: (usize, usize), work: Option<(&str, usize, usize)>) -> Option<(usize, usize)> {
+    let (done, total) = if features.1 == 0 { (0, 1) } else { features };
+    let share = |d: usize, t: usize, of: usize| (d.min(t) as u128 * of as u128 / t.max(1) as u128) as usize;
+    let within = match work.filter(|(_, d, t)| *t > 0 && d < t) {
+        Some(("reading", d, t)) => share(d, t, PER_FEATURE / 2),
+        Some(("converting", d, t)) => PER_FEATURE / 2 + share(d, t, PER_FEATURE / 2),
+        Some((_, d, t)) => share(d, t, PER_FEATURE),
+        None if features.1 == 0 => return None,
+        None => 0,
+    };
+    Some((done.min(total) * PER_FEATURE + within.min(PER_FEATURE - 1), total * PER_FEATURE))
+}
+
+/// The count over an open's bar: the feature it is on of how many, then how far it is through
+/// the file it reads in MB, or the part it converts (`Feature 12 of 40 · 123.4 / 470.0 MB`).
+pub(crate) fn overall_text(features: (usize, usize), work: Option<(&str, usize, usize)>) -> Option<String> {
+    let (done, total) = features;
+    let count = |key: &str, d: usize, t: usize| solidcraft_ui_text::format(key, &[("done", &(d + 1).min(t).to_string()), ("total", &t.to_string())]);
+    let feature = (total > 0).then(|| count("file_load.step_feature", done, total));
+    let inner = work.filter(|(_, d, t)| *t > 0 && d < t).map(|(stage, d, t)| match stage {
+        s if bytes_stage(s) => format!("{} / {} MB", mb(d), mb(t)),
+        "converting" => count("file_load.step_part", d, t),
+        _ => format!("{} / {t}", (d + 1).min(t)),
+    });
+    match (feature, inner) {
+        (Some(feature), Some(inner)) => Some(format!("{feature} · {inner}")),
+        (feature, inner) => feature.or(inner),
+    }
+}
+
+/// Bytes in MB with one decimal (`123.4`).
+pub(crate) fn mb(bytes: usize) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
+
 /// Cancel the operation `key` names (as [`current`] lists it). Its work stops at its next check
 /// and nothing of it is applied; operations queued behind it go on.
 pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
@@ -320,11 +470,11 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
             let _ = cancel(app, &key);
         }
         // One message for the one action, not the last command's.
-        app.set_status(solidcraft_ui_text::format("operations.more_cancelled", &[("count", &count.to_string())]), false);
+        app.set_status(tr!("operations.more_cancelled", count = &count.to_string()), false);
         return Ok(());
     }
     let row = current(app).into_iter().find(|r| r.key == key).ok_or_else(|| format!("no operation `{key}` is under way"))?;
-    let Some(how) = row.cancel else { return Err(solidcraft_ui_text::format("operations.cannot_cancel", &[("name", &row.label)])) };
+    let Some(how) = row.cancel else { return Err(tr!("operations.cannot_cancel", name = &row.label)) };
     if row.cancelling {
         return Ok(());
     }
@@ -348,6 +498,37 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
                 check.progress.cancel();
             }
         }
+        // It stops at its next check: the import stays as read, nothing it found is kept.
+        Cancel::ImportCheck(id) => {
+            if !app.session.model.cancel_import_check(id) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        Cancel::FeatureChecks => {
+            if !app.session.model.cancel_feature_checks() {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // Dropping the check's answer is the cancel: the worker's read cannot be cut short, and
+        // nothing it finds is applied.
+        Cancel::Verify => {
+            if app.verifying.take().is_none() {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check: the bodies done stay coloured, the rest are measured
+        // when the analysis is run again.
+        Cancel::Thickness => {
+            if !crate::thickness_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        // It stops at its next check: the pose that landed last stays shown.
+        Cancel::MotionStudy => {
+            if !crate::motion_study_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
         Cancel::FeatureEdit => {
             if let Some(edit) = app.pending_feature_edit.as_mut() {
                 edit.cancel();
@@ -355,6 +536,13 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         }
         Cancel::SketchRefresh => crate::sketch_view::cancel_refresh(app),
         Cancel::Agent => app.stop_agent_command(),
+        Cancel::DrawingRead => {
+            if let Some(read) = app.insert_read.as_mut() {
+                read.cancel();
+            }
+            record(&mut app.operations, &row.key, row.label.clone(), Outcome::Cancelled);
+            return Ok(());
+        }
         // It says itself how it ended: a save already replacing the file goes through.
         Cancel::Save => {
             if let Some(saving) = &app.saving {
@@ -367,7 +555,7 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         Cancel::AgentMore => return Ok(()),
     }
     record(&mut app.operations, &row.key, row.label.clone(), Outcome::Cancelled);
-    app.set_status(solidcraft_ui_text::format("operations.cancelled", &[("name", &row.label)]), false);
+    app.set_status(tr!("operations.cancelled", name = &row.label), false);
     Ok(())
 }
 
@@ -433,6 +621,12 @@ fn record(panel: &mut Panel, key: &str, label: String, outcome: Outcome) {
         panel.finished.remove(0);
     }
     panel.finished.push(Finished { key: key.to_string(), label, outcome, at: now });
+}
+
+/// Records how an operation ended, for work that finishes on its own (the tests read of a
+/// drawing): `ui.operations` lists it with the ones it cancelled.
+pub(crate) fn record_ended(app: &mut SolveApp, key: &str, label: String, outcome: Outcome) {
+    record(&mut app.operations, key, label, outcome);
 }
 
 /// A row on screen: what it showed last, and since when it is gone (fading out).
@@ -567,7 +761,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     let more = folded(&rows);
     if !more.is_empty() {
         rows.retain(|r| !more.contains(&r.key));
-        let label = solidcraft_ui_text::format("operations.more_waiting", &[("count", &more.len().to_string())]);
+        let label = tr!("operations.more_waiting", count = &more.len().to_string());
         rows.push(Row { queued: true, agent: true, cancel: Some(Cancel::AgentMore), ..Row::new(HELD_MORE.into(), label) });
     }
     app.operations.update(rows, now);
@@ -652,9 +846,9 @@ fn paint_row(ui: &egui::Ui, painter: &egui::Painter, t: &Tokens, row: &Row, alph
     let response =
         ui.interact(x, egui::Id::unique(("sc_operation_cancel", &row.key)), if row.cancellable() { Sense::click() } else { Sense::hover() });
     let response = response.backing_on_hover_text(if row.cancellable() {
-        solidcraft_ui_text::format("operations.cancel", &[("name", &row.label)])
+        tr!("operations.cancel", name = &row.label)
     } else {
-        solidcraft_ui_text::format("operations.cannot_cancel", &[("name", &row.label)])
+        tr!("operations.cannot_cancel", name = &row.label)
     });
     if row.cancellable() && response.hovered() {
         painter.rect_filled(x, t.radius_sm, fade(t.hover));
@@ -673,7 +867,8 @@ fn paint_row(ui: &egui::Ui, painter: &egui::Painter, t: &Tokens, row: &Row, alph
         ..egui::text::LayoutJob::simple_singleline(row.label.clone(), font, fade(t.text))
     };
     let galley = painter.layout_job(job);
-    painter.galley(pos2(r.left(), r.center().y - galley.size().y * 0.5), galley, fade(t.text));
+    let rise = egui::galley_cap_ink_rise(painter, &galley);
+    painter.galley(pos2(r.left(), r.center().y - galley.size().y * 0.5 - rise), galley, fade(t.text));
     // The bar between them, the step over it.
     let bar = Rect::from_min_max(pos2(r.left() + name_w, r.center().y - 7.0), pos2(x.left() - 6.0, r.center().y + 7.0));
     painter.rect_filled(bar, t.space_3, fade(t.dialog_rule));
@@ -692,9 +887,44 @@ fn paint_row(ui: &egui::Ui, painter: &egui::Painter, t: &Tokens, row: &Row, alph
         None => {}
     }
     if let Some(status) = row.status() {
-        painter.text(bar.center(), Align2::CENTER_CENTER, status, FontId::monospace(t.font_small), fade(t.text));
+        // The text keeps to the bar (#29122): one wider than it would run over the name and the X.
+        let font = FontId::monospace(t.font_small);
+        let room = (bar.width() - 8.0).max(0.0);
+        let fits = |text: &str| painter.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x <= room;
+        let (shown, cut) = status_over_bar(&status, fits);
+        let job = egui::text::LayoutJob {
+            wrap: egui::text::TextWrapping::truncate_at_width(room),
+            ..egui::text::LayoutJob::simple_singleline(shown, font, fade(t.text))
+        };
+        let galley = painter.layout_job(job);
+        let cut = cut || galley.elided;
+        let rise = egui::galley_cap_ink_rise(painter, &galley);
+        let at = Align2::CENTER_CENTER.anchor_size(bar.center(), galley.size()).translate(vec2(0.0, -rise));
+        painter.galley(at.min, galley, fade(t.text));
+        if cut {
+            let _ = ui.interact(bar, egui::Id::unique(("sc_operation_status", &row.key)), Sense::hover()).backing_on_hover_text(status);
+        }
     }
     row.cancellable() && response.clicked()
+}
+
+/// What a row shows over its bar of `status`, and whether that is less than all of it: all of it
+/// when `fits` says so. Otherwise its parts (`Feature 1 of 1 · Part 1019 of 2025`) go from the
+/// front, behind a "…", until the rest fits: the last part is the one that counts up. A last part
+/// that does not fit either is returned as it is, for the painter to cut at the bar's width.
+fn status_over_bar(status: &str, fits: impl Fn(&str) -> bool) -> (String, bool) {
+    if fits(status) {
+        return (status.to_string(), false);
+    }
+    let mut rest = status;
+    while let Some((_, tail)) = rest.split_once(" · ") {
+        let shown = format!("… {tail}");
+        if fits(&shown) {
+            return (shown, true);
+        }
+        rest = tail;
+    }
+    (rest.to_string(), true)
 }
 
 /// `ui.operations`: list the operations under way (`{}`), or cancel one (`{"cancel": key}`).
@@ -716,6 +946,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
                 "label": r.label,
                 "steps": r.steps.map(|(done, total)| json!({"done": done, "total": total})),
                 "percent": r.percent,
+                "text": r.text,
                 "queued": r.queued,
                 "cancelling": r.cancelling,
                 "cancellable": r.cancellable(),
@@ -748,6 +979,61 @@ mod tests {
 
     fn row(key: &str, steps: Option<(usize, usize)>) -> Row {
         Row { steps, cancel: Some(Cancel::Apply), ..Row::new(key.into(), key.into()) }
+    }
+
+    /// An open's bar only moves forward through the STEP files its features read: each file's
+    /// bytes and then its parts fill the share of its feature, and the stale end of the last
+    /// import's count is not counted again.
+    #[test]
+    fn an_opens_bar_only_moves_forward_through_its_imports() {
+        let at = |features, work| {
+            let (d, t) = overall_steps(features, work).unwrap();
+            d as f64 / t as f64
+        };
+        let seen = [
+            at((3, 10), None),
+            at((3, 10), Some(("reading", 10, 100))),
+            at((3, 10), Some(("reading", 99, 100))),
+            at((3, 10), Some(("converting", 0, 8))),
+            at((3, 10), Some(("converting", 7, 8))),
+            at((4, 10), Some(("converting", 8, 8))),
+            at((4, 10), None),
+            at((4, 10), Some(("reading", 1, 100))),
+            at((10, 10), None),
+        ];
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert!(seen[1] > seen[0] && seen[4] < 0.4 && (seen[8] - 1.0).abs() < 1e-9, "{seen:?}");
+        assert_eq!(overall_steps((0, 0), None), None);
+        assert_eq!(overall_steps((0, 0), Some(("reading", 1, 2))), Some((250, 1000)));
+    }
+
+    /// A text wider than its bar keeps the part that counts up (#29122): the parts before it go,
+    /// behind a "…". One that fits is shown whole, and a single part too wide is left to the
+    /// painter, which cuts it at the bar's width.
+    #[test]
+    fn a_status_wider_than_its_bar_keeps_its_last_part() {
+        let within = |room: usize| move |text: &str| text.chars().count() <= room;
+        let open = "Feature 1 of 1 · Part 1019 of 2025";
+        assert_eq!(status_over_bar(open, within(40)), (open.to_string(), false));
+        assert_eq!(status_over_bar(open, within(20)), ("… Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(15)), ("… Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(17)), ("… b · Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar(open, within(5)), ("Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("3 / 12", within(6)), ("3 / 12".to_string(), false));
+        assert_eq!(status_over_bar("", within(0)), (String::new(), false));
+    }
+
+    /// An open's count says the feature it is on and how far the file it reads is.
+    #[test]
+    fn an_opens_count_says_the_feature_and_the_file_read() {
+        crate::i18n::install();
+        assert_eq!(overall_text((2, 5), Some(("reading", 3 << 20, 10 << 20))).as_deref(), Some("Feature 3 of 5 · 3.0 / 10.0 MB"));
+        assert_eq!(overall_text((2, 5), Some(("converting", 3, 9))).as_deref(), Some("Feature 3 of 5 · Part 4 of 9"));
+        assert_eq!(overall_text((2, 5), Some(("reading", 9, 9))).as_deref(), Some("Feature 3 of 5"));
+        assert_eq!(overall_text((0, 0), Some(("reading", 1 << 20, 4 << 20))).as_deref(), Some("1.0 / 4.0 MB"));
+        let mut open = row("open", Some((3500, 10000)));
+        open.text = overall_text((3, 10), Some(("reading", 1 << 20, 4 << 20)));
+        assert_eq!(open.status().as_deref(), Some("Feature 4 of 10 · 1.0 / 4.0 MB"));
     }
 
     /// One that ended done has a full bar even when its work counted no steps; one still running
@@ -784,7 +1070,7 @@ mod tests {
         panel.finished.push(Finished { key: "f".into(), label: "f".into(), outcome: Outcome::Failed("no room".into()), at: 295.0 });
         panel.update(Vec::new(), 295.0 + FADE_MS);
         let failed = |panel: &Panel, at: f64| panel.rows(at).find(|(r, _)| r.key == "f").map(|(r, alpha)| (r.steps, r.status(), alpha));
-        let says = Some(solidcraft_ui_text::tr("operations.failed").to_string());
+        let says = Some(solidcraft_ui_text::tr_by_id("operations.failed").to_string());
         assert_eq!(failed(&panel, 295.0 + FADE_MS + FAILED_MS - 1.0), Some((Some((2, 5)), says, 1.0)), "shown in full while it holds");
         panel.update(Vec::new(), 300.0 + 2.0 * FADE_MS + FAILED_MS);
         assert!(failed(&panel, 300.0 + 2.0 * FADE_MS + FAILED_MS).is_none(), "then gone");
@@ -801,7 +1087,7 @@ mod tests {
         let (b, _) = panel.rows(310.0 + FADE_MS).next().unwrap();
         assert_eq!(
             (b.steps, &b.ended, b.status()),
-            (Some((3, 9)), &Some(Outcome::Cancelled), Some(solidcraft_ui_text::tr("operations.stopped").to_string()))
+            (Some((3, 9)), &Some(Outcome::Cancelled), Some(solidcraft_ui_text::tr_by_id("operations.stopped").to_string()))
         );
         panel.update(Vec::new(), 400.0 + 2.0 * FADE_MS);
         assert!(panel.is_empty());
@@ -821,6 +1107,13 @@ mod tests {
         assert_eq!(row("a", Some((0, 1))).status(), None, "one step: just the bar");
         assert_eq!(row("a", None).fraction(), None);
         assert_eq!(row("a", Some((5, 0))).fraction(), None, "hostile counts");
+        // Completed counts say how many are done, including none.
+        let mut completed = row("a", Some((2, 12)));
+        completed.completed = true;
+        assert_eq!(completed.status().as_deref(), Some("2 / 12"));
+        let mut none = row("a", Some((0, 12)));
+        none.completed = true;
+        assert_eq!(none.status().as_deref(), Some("0 / 12"));
     }
 
     /// A history command computing off the window thread shows as a row with its command's name
@@ -831,6 +1124,9 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 20})).unwrap();
+        // The boxes' own SMLib checks are not the rows this test is about.
+        h.app.session.settle_feature_checks(true);
+        assert!(!h.app.session.model.checking_features());
         let features = h.app.session.doc.features.len();
         h.app.apply_off_thread = Some(std::time::Duration::ZERO);
         h.app.run_heavy("edit.undo", json!({})).unwrap();
@@ -898,7 +1194,7 @@ mod tests {
             .find(|(r, _)| r.key == key)
             .map(|(r, _)| r.clone())
             .expect("its row stays a while");
-        assert_eq!(row.status(), Some(solidcraft_ui_text::tr("operations.failed").to_string()));
+        assert_eq!(row.status(), Some(solidcraft_ui_text::tr_by_id("operations.failed").to_string()));
         // Done within the app's wait (never a row): not listed.
         h.app.apply_off_thread = Some(std::time::Duration::from_secs(60));
         h.app.run_heavy("edit.undo", json!({})).unwrap();
@@ -935,5 +1231,88 @@ mod tests {
         h.frame();
         assert!(h.app.operations.rect.is_none() && crate::scenario::rect_of("operations:panel").is_none());
         drop(release);
+    }
+
+    /// The feature checks' batch shows as one row: its count, the stripe while one check runs,
+    /// and X cancels the batch.
+    #[test]
+    fn a_feature_check_is_an_operation_with_progress_and_cancel() {
+        use solidcraft_engine::doc::FeatureChecksProgress;
+        let row = feature_check_row(FeatureChecksProgress { serial: 9, done: 2, total: 5, cancelling: false });
+        assert_eq!((row.key.as_str(), row.label.as_str()), ("feature-check:9", tr!("operations.feature_check")));
+        assert_eq!(row.steps, Some((2, 5)));
+        assert_eq!(row.status().as_deref(), Some("2 / 5"), "completed checks, not the one under way");
+        assert!(row.cancellable() && !row.cancelling);
+        let one = feature_check_row(FeatureChecksProgress { serial: 9, done: 0, total: 1, cancelling: true });
+        assert_eq!(one.steps, None, "one check: the stripe says it runs");
+        assert!(one.cancelling && !one.cancellable());
+    }
+
+    /// An import's SMLib check of its parts, then the heal of the parts it fails, run beside the
+    /// window after a large import has shown: each is a row of the operations panel with its
+    /// progress and Cancel, and Cancel stops it without keeping what it found.
+    #[test]
+    fn an_imports_check_and_heal_are_operations_with_their_progress_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-check-operation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.step");
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
+        let id =
+            app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).expect("the import").id;
+        // Hold a check running: this file is small, so its check otherwise ends at once.
+        let end = app.session.model.running_import_check_for_tests(id);
+        let row = current(&app).into_iter().find(|r| r.key.starts_with(&format!("import-check:{id}:"))).expect("the check is an operation");
+        let key = row.key.clone();
+        assert_eq!(row.label, tr!("operations.import_check"));
+        assert!(row.cancellable() && row.fraction().is_none(), "one part at a time: the bar's stripe says it runs");
+        // Cancel stops it: the row says so, its X is done, and nothing it found is kept.
+        control(&mut app, &json!({"cancel": key.clone()})).unwrap();
+        let row = current(&app).into_iter().find(|r| r.key == key).expect("still running");
+        assert!(row.cancelling && !row.cancellable(), "cancelling: {row:?}");
+        let finished = control(&mut app, &json!({})).unwrap()["finished"].clone();
+        assert!(finished.as_array().unwrap().iter().any(|f| f["key"] == key && f["outcome"] == "cancelled"), "{finished}");
+        // It ends: no row, and the import stays as read.
+        end(Vec::new());
+        assert!(current(&app).iter().all(|r| !r.key.starts_with("import-check:")), "gone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A running batch of feature checks is an operation the window cancels; settling marks the
+    /// features stale and takes the row away.
+    #[test]
+    fn a_running_feature_check_is_cancelled_from_the_panel() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::from_secs(2));
+        let progress = h.app.session.model.running_feature_checks().expect("the check is an operation");
+        let key = format!("feature-check:{}", progress.serial);
+        let row = current(&h.app).into_iter().find(|r| r.key == key).expect("the check's row");
+        assert_eq!(row.label, tr!("operations.feature_check"));
+        assert!(row.cancellable() && row.fraction().is_none());
+        control(&mut h.app, &json!({"cancel": key.clone()})).unwrap();
+        assert!(h.app.session.model.running_feature_checks().expect("still running").cancelling);
+        h.app.session.settle_feature_checks(true);
+        assert!(!h.app.session.model.checking_features());
+        assert!(h.app.session.model.is_stale(), "the feature is checked again");
+        assert!(current(&h.app).iter().all(|r| r.key != key), "the row goes");
+        drop(end);
+    }
+
+    /// The two stages are two rows: the check with its parts, the heal with its own (one item at a
+    /// time is the stripe), each named by the run's number so a later check of the same import is
+    /// a new operation.
+    #[test]
+    fn an_imports_check_and_heal_rows_name_their_stage() {
+        use solidcraft_engine::kernel::{ImportCheckProgress, ImportCheckStage};
+        let checking = import_check_row(7, 3, ImportCheckProgress { stage: ImportCheckStage::Checking, done: 3, total: 100, cancelled: false });
+        assert_eq!((checking.key.as_str(), checking.label.as_str()), ("import-check:7:3", tr!("operations.import_check")));
+        assert_eq!(checking.steps, Some((3, 100)));
+        assert!(!checking.cancelling && checking.cancellable());
+        let healing = import_check_row(7, 3, ImportCheckProgress { stage: ImportCheckStage::Healing, done: 0, total: 1, cancelled: true });
+        assert_eq!((healing.key.as_str(), healing.label.as_str()), ("import-heal:7:3", tr!("operations.import_heal")));
+        assert_eq!(healing.steps, None, "one item: the stripe says it runs");
+        assert!(healing.cancelling && !healing.cancellable());
     }
 }

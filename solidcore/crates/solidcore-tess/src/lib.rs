@@ -19,6 +19,10 @@
 //! - [`preview`]: a bounded coarse mesh of a decoded body;
 //! - [`eval`]: the plan evaluator's basis, partials and parameters, for clients that evaluate a
 //!   plan's forms themselves.
+//! - [`ray`]: bounded ray proofs against a record's faces, which face a ray meets first,
+//!   certified (picking on the drawn faces);
+//! - [`weld_symbol`]: a welding symbol's contour mark and V groove depth, the kernel's
+//!   (`solidcraft_feature_weld::weld_symbol`) on the record's plane types.
 //!
 //! A display mesh decides nothing a model depends on: it is drawn, never measured.
 //!
@@ -29,7 +33,8 @@ mod curve;
 pub mod eval;
 #[cfg(test)]
 mod fixtures;
-mod hash;
+// The mesher's map hasher, cad-geom's (it came from `simplify`'s welding index, which is cad-geom's).
+use cad_geom::hash;
 mod iso;
 mod mesh;
 // SolidCraft's mesher, moved here (RFC 0003, item 1.1) and kept in SolidCraft's formatting so it
@@ -40,8 +45,12 @@ mod par;
 mod plan;
 mod pole;
 pub mod preview;
+// Moved from SolidCraft's kernel services and kept in SolidCraft's formatting, as `mesher` is.
+#[rustfmt::skip]
+pub mod ray;
 mod ring;
-pub mod simplify;
+/// Display levels of detail of a large mesh: cad-geom's ([`cad_geom::simplify`]), under its old path.
+pub use cad_geom::simplify;
 mod spec;
 mod stats;
 mod tolerance;
@@ -51,7 +60,13 @@ pub use curve::curve_points;
 pub use iso::MAX_ISOPARMS;
 pub use iso::isoparms;
 pub use mesh::Mesh;
+pub use mesh::MeshBufferLimits;
+pub use mesh::faceted;
 pub use mesher::MAX_ANGLE_BOUNDARY;
+pub use mesher::guided::DisplayGuide;
+pub use mesher::guided::DisplayGuidePoint;
+pub use mesher::guided::GuidedMesh;
+pub use mesher::guided::mesh_with_guides;
 pub use mesher::plan;
 pub use par::guarded;
 pub use plan::FacePlan;
@@ -62,8 +77,10 @@ pub use pole::PoleRule;
 pub use spec::MAX_MESH_MIN_ANGLE;
 pub use spec::MESH_MIN_ANGLE;
 pub use spec::MeshSpec;
+pub use spec::PlanarFaces;
 pub use spec::WeldedMesh;
 pub use spec::mesh;
+pub use spec::mesh_with_planar;
 pub use stats::Cap;
 pub use stats::CappedEdge;
 pub use stats::EdgeCap;
@@ -80,6 +97,8 @@ pub use tolerance::MeshTolerance;
 /// client that builds or reads a plan names them through this crate, not the kernel's.
 pub use solidcore::eval::plan::EvalCurve;
 pub use solidcore::eval::plan::EvalSurface;
+pub use solidcore::eval::plan::SurfaceJet;
+pub use solidcore::eval::plan::nurbs_derivs;
 /// The vector conversions between the record and the evaluator that plan surfaces are built with.
 pub use solidcore_convert::record_vec3;
 pub use solidcore_convert::vec3;
@@ -235,14 +254,6 @@ pub(crate) fn eval_message(e: solidcore::eval::EvalError) -> String {
         | solidcore::eval::EvalError::Degenerate(what)
         | solidcore::eval::EvalError::OffRange(what) => what,
     }
-}
-
-/// An empty `Vec` with room for `n` items, or `None` where that much cannot be reserved (where
-/// `Vec::with_capacity` would panic).
-pub(crate) fn with_room<T>(n: usize) -> Option<Vec<T>> {
-    let mut v = Vec::new();
-    v.try_reserve(n).ok()?;
-    Some(v)
 }
 
 #[cfg(test)]

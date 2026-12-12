@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "section.plane_copy_hint": "يبقى هذا المقطع في موضعه عند تعديل مستوى الإنشاء أو حذفه."
+  },
+  "de": {
+    "section.plane_copy_hint": "Der Schnitt bleibt an seiner Position, wenn die Konstruktionsebene bearbeitet oder gelöscht wird."
+  },
+  "en": {
+    "section.plane_copy_hint": "Editing or deleting the construction plane leaves this cut in place."
+  },
+  "he": {
+    "section.plane_copy_hint": "עריכה או מחיקה של מישור העזר משאירה את החתך במקומו."
+  },
+  "ja": {
+    "section.plane_copy_hint": "構築平面を編集または削除しても、この断面の位置は変わりません。"
+  },
+  "ko": {
+    "section.plane_copy_hint": "구성 평면을 편집하거나 삭제해도 이 단면의 위치는 그대로 유지됩니다."
+  },
+  "vi": {
+    "section.plane_copy_hint": "Việc chỉnh sửa hoặc xóa mặt phẳng dựng sẽ giữ nguyên vị trí của mặt cắt này."
+  },
+  "zh": {
+    "section.plane_copy_hint": "编辑或删除构造平面后，此剖切位置保持不变。"
+  }
+}

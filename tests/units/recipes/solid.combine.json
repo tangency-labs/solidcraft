@@ -1,0 +1,264 @@
+[
+  {
+    "call": {
+      "command": "solid.combine",
+      "params": {
+        "offset": "$V",
+        "operation": "cut",
+        "target": "A",
+        "tools": [
+          "T"
+        ]
+      }
+    },
+    "field": ".offset",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 69.85,
+        "text": 69.85,
+        "unit": 69.85
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            "3 in",
+            "-1 in",
+            "-1 in"
+          ],
+          "height": "3 in",
+          "length": "2 in",
+          "width": "6 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.combine",
+      "params": {
+        "offset": "0.1 in",
+        "offset_faces": [
+          [
+            76.2,
+            "$V",
+            0
+          ]
+        ],
+        "operation": "cut",
+        "target": "A",
+        "tools": [
+          "T"
+        ]
+      }
+    },
+    "field": ".offset_faces<ToolFaces>[]<FaceRef>",
+    "note": "pick on tool T's x = 3 in face",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 73.66,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.combine): invalid parameters for `solid.combine`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            "3 in",
+            "-1 in",
+            "-1 in"
+          ],
+          "height": "3 in",
+          "length": "2 in",
+          "width": "6 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.combine",
+      "params": {
+        "offset": "0.1 in",
+        "offset_faces": [
+          {
+            "point": [
+              76.2,
+              "$V",
+              0
+            ]
+          }
+        ],
+        "operation": "cut",
+        "target": "A",
+        "tools": [
+          "T"
+        ]
+      }
+    },
+    "field": ".offset_faces<ToolFaces>[]<FaceRef>.point",
+    "note": "pick on tool T's x = 3 in face",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 73.66,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.combine): invalid parameters for `solid.combine`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            "3 in",
+            "-1 in",
+            "-1 in"
+          ],
+          "height": "3 in",
+          "length": "2 in",
+          "width": "6 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.combine",
+      "params": {
+        "offset": "0.1 in",
+        "offset_edges": "round",
+        "offset_radius": "$V",
+        "operation": "cut",
+        "target": "A",
+        "tools": [
+          "T"
+        ]
+      }
+    },
+    "field": ".offset_radius",
+    "note": "reads the area of the concave rounded face (model.faces index 6 of A), linear in the radius",
+    "read": {
+      "path": "faces.6.area",
+      "query": {
+        "command": "model.faces",
+        "params": {
+          "body": "A"
+        }
+      }
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 548.386,
+        "text": 548.386,
+        "unit": 548.386
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "T",
+          "corner": [
+            "3 in",
+            "3 in",
+            "-1 in"
+          ],
+          "height": "3 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -11,7 +11,7 @@ use super::reflection;
 use super::{BuildLimits, Bvh, BvhBuilder, Ray, TraceError, Triangle, WorkBudget};
 use crate::ProductScene;
 use crate::job::{self, Admission, CancelToken, ErrorCode, ImageRequest, JobError, Phase, Progress, RaytraceOptions, TaskPoll};
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_color::srgb::encode8;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
@@ -113,7 +113,7 @@ pub(crate) fn certification_bytes(scene: &ProductScene, options: &RaytraceOption
     let bytes = if options.path.is_some() {
         super::glass_mesh::Task::required_bytes(scene, options)?
     } else {
-        super::legacy_certificates::Task::required_bytes(scene, options).map_err(error)?
+        super::legacy_certificates::Task::required_bytes(scene, options)?
     };
     bytes.checked_add(std::mem::size_of::<CertifiedOptics>() as u64).ok_or_else(|| error(TraceError::MemoryLimit))
 }
@@ -154,10 +154,10 @@ pub(crate) fn certify_for_request(
         general.push(task);
         return Ok(Some(CertifiedOptics { legacy: None, general, work_used: work.used() }));
     }
-    let mut task = super::legacy_certificates::Task::new(scene, request, options).map_err(error)?;
+    let mut task = super::legacy_certificates::Task::new(scene, request, options)?;
     let mut work = WorkBudget::new(options.budget.limits().max_work_units).map_err(error)?;
     while !task.ready() {
-        task.step(scene, options, &mut work, cancel).map_err(legacy_error)?;
+        task.step(scene, options, &mut work, cancel).map_err(|e| super::legacy_certificates::naming(legacy_error(e), task.checking(options)))?;
     }
     // The ordinary image continuation charges the same final proof store.
     work.tick(cancel).map_err(error)?;
@@ -240,6 +240,7 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
     }
     let camera_sampling = options.camera_sampling()?;
     options.budget.validate_image(width, height, camera_sampling)?;
+    options.budget.validate_camera_samples(width, height, options)?;
     if let Some(lens) = options.lens {
         lens.validate_camera(&request.camera)?;
     }
@@ -285,13 +286,14 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
         if body.opacity != 1.0 || body.faces.iter().any(|f| f.opacity != 1.0) {
             return Err(JobError::new(ErrorCode::InvalidScene, format!("raytrace requires opaque body and face appearances: {}", body.name)));
         }
-        let has_coat = body.surface.is_some_and(|surface| surface.clear_coat().is_some())
-            || body.faces.iter().any(|face| face.surface.is_some_and(|surface| surface.clear_coat().is_some()));
+        // The selected transports shade a single layer about the shading normal.
+        let layered = |surface: OpaqueSurface| surface.clear_coat().is_some() || surface.has_flakes();
+        let has_coat = body.surface.is_some_and(layered) || body.faces.iter().any(|face| face.surface.is_some_and(layered));
         let selected_transport = options.reflections.as_ref().is_some_and(|r| r.bodies.iter().any(|entry| entry.body == body.name))
             || options.anisotropic_faces.iter().flatten().any(|entry| entry.body_index == index)
             || options.dielectrics.iter().any(|entry| entry.body_index == index);
         if has_coat && selected_transport {
-            return Err(invalid("CPU reflection, anisotropy and dielectric overrides do not support clear-coat transport"));
+            return Err(invalid("CPU reflection, anisotropy and dielectric overrides do not support clear-coat transport or paint flakes"));
         }
     }
     if let Some(reflections) = &options.reflections {
@@ -481,6 +483,7 @@ fn admit_layout_with_workers(scene: &ProductScene, request: &ImageRequest, optio
         return Err(error(TraceError::MemoryLimit));
     }
     a.cpu_workers = Some(workers);
+    a.estimated_work_units = Some(options.budget.estimate_work(width, height, a.triangles, options, 0)?.estimated_work_units);
     Ok(a)
 }
 
@@ -837,7 +840,7 @@ impl ImageTask {
                     return Err(error(TraceError::MemoryLimit));
                 }
                 cancel.check()?;
-                preparation.push(super::legacy_certificates::Task::new(&scene, &request, &options).map_err(error)?);
+                preparation.push(super::legacy_certificates::Task::new(&scene, &request, &options)?);
                 [None; MAX_OVERRIDES]
             };
             optical.try_reserve_exact(1).map_err(|_| error(TraceError::AllocationFailed))?;
@@ -1409,7 +1412,8 @@ impl ImageTask {
                     optical.certificates = proof.into_legacy()?;
                     optical.preparation = Vec::new();
                 } else {
-                    task.step(&self.scene, &self.options, &mut self.work, &self.cancel).map_err(legacy_error)?;
+                    task.step(&self.scene, &self.options, &mut self.work, &self.cancel)
+                        .map_err(|e| super::legacy_certificates::naming(legacy_error(e), task.checking(&self.options)))?;
                 }
             } else if self.progressive.as_ref().is_some_and(|p| !p.film.ready()) {
                 self.progressive
@@ -1593,7 +1597,7 @@ fn resolved_surface_hit<'a>(
         shared.surface = changed.surface;
         shared.shading_normal = changed.shading_normal;
     }
-    Ok(shared)
+    shared.on_flake().map_err(error)
 }
 fn unaged_surface_hit<'a>(
     scene: &PreparedScene<'a>,

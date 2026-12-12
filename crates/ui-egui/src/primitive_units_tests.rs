@@ -4,6 +4,7 @@
 //! places the box by its corner or centre, the Cylinder and Cone dialogs by their base and the
 //! Sphere and Torus dialogs by their centre, typed or picked.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 
@@ -46,7 +47,7 @@ fn fields(h: &Harness) -> Vec<(&'static str, String)> {
 /// ("Section size"), not the command's parameter name.
 fn assert_shown(h: &Harness, fields: &[(&str, String)]) {
     for (key, text) in fields {
-        let label = solidcraft_ui_text::tr(crate::dialogs::primitive_label(key));
+        let label = solidcraft_ui_text::tr_by_id(crate::dialogs::primitive_label(key));
         assert!(label.starts_with(char::is_uppercase) && !label.contains('_'), "the {key} row is labelled {label:?}");
         let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
         assert!(
@@ -64,6 +65,16 @@ fn type_into(h: &mut Harness, key: &str, text: &str) {
 }
 
 fn ok(h: &mut Harness) {
+    // The preview computes off the window thread and the window's height changes while it says
+    // so: wait for it, as a person does, so the click lands where OK now is.
+    for _ in 0..3000 {
+        if !h.app.preview.busy && h.app.applying.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.frames(2);
     h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
     h.frames(2);
     assert!(h.app.dialog.is_none(), "OK closes the dialog: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
@@ -295,7 +306,7 @@ fn a_saved_design_that_keeps_a_radius_opens_and_edits_it_as_made() {
     h.frames(2);
     let before = volume(&mut h.app.session);
     let pi = std::f64::consts::PI;
-    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.powi(3);
+    let ball_volume = 4.0 / 3.0 * pi * 254.0_f64.det_powi(3);
     assert!((before - (pi * 25.0 * 10.0 + ball_volume)).abs() < 1e-3 * before, "{before}");
     let [pin, ball] = [0, 1].map(|i| h.app.session.doc.features[i].id);
     for (id, want, kept) in
@@ -394,13 +405,15 @@ fn a_size_switched_between_diameter_and_radius_keeps_its_unit_and_its_text() {
 fn editing_a_coil_reopens_its_dialog_filled_in_and_ok_redefines_it() {
     // #3862: Edit Feature on a coil opens the Coil dialog with every setting it was made with,
     // not the command line; OK changes what was edited and keeps the rest.
+    use cad_values::Vec3;
     use solidcraft_engine::doc::{CoilSection, FeatureKind};
+    use solidcraft_engine::geom::prelude::*;
     let mut h = design("mm");
     h.app
         .run(
             "solid.coil",
             json!({"diameter": 40, "revolutions": 4, "pitch": 8, "section_size": 3, "section_position": "outside",
-                   "clockwise": true, "start_angle": "30 deg", "base": [5, 0, 0], "operation": "new"}),
+                   "clockwise": true, "reversed": true, "start_angle": "30 deg", "base": [5, 0, 0], "axis": [1, 2, 3], "operation": "new"}),
         )
         .unwrap();
     let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
@@ -420,7 +433,12 @@ fn editing_a_coil_reopens_its_dialog_filled_in_and_ok_redefines_it() {
     ok(&mut h);
     assert_eq!(h.app.session.doc.features.len(), 1, "OK redefines the coil instead of adding one");
     match h.app.session.doc.feature(id).map(|f| &f.kind) {
-        Some(FeatureKind::Coil { base, pitch, turns, section, position, clockwise, start_angle, .. }) => {
+        Some(FeatureKind::Coil { base, axis, reversed, pitch, turns, section, position, clockwise, start_angle, .. }) => {
+            assert!(*reversed);
+            assert!(
+                solidcraft_engine::doc::literal_dir(axis).is_some_and(|a| a.dist(Vec3::new(1.0, 2.0, 3.0).normalized().unwrap()) < 1e-9),
+                "{axis:?}"
+            );
             assert_eq!((pitch.to_string(), turns.to_string()), ("10".to_string(), "4".to_string()));
             assert_eq!((*section, *position, *clockwise), (CoilSection::Square, 1, true));
             assert_eq!(start_angle.as_ref().map(|a| a.to_string()).as_deref(), Some("30 deg"));
@@ -430,17 +448,208 @@ fn editing_a_coil_reopens_its_dialog_filled_in_and_ok_redefines_it() {
     }
 }
 
+#[test]
+fn editing_a_coil_keeps_an_explicit_axis_origin_expression() {
+    let mut h = design("mm");
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[6,1]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("parameters.add", json!({"name":"axis_x","expression":"30 mm"})).unwrap();
+    let made = h
+        .app
+        .run("solid.coil", json!({"axis":{"origin":["axis_x",0,0],"dir":[0,0,1]},"diameter":20,"section_size":1,"revolutions":1,"pitch":8}))
+        .unwrap();
+    let id = made["feature"].as_u64().unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: sketch }, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None }];
+    h.app.edit_feature(id);
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.inputs.iter().all(|input| input.items.is_empty()));
+    type_into(&mut h, "pitch", "10");
+    ok(&mut h);
+    match &h.app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Coil { axis_ref: Some(solidcraft_engine::doc::AxisRef::Line { origin, .. }), .. } => {
+            assert_eq!(origin[0].to_string(), "axis_x");
+        }
+        other => panic!("expected explicit coil axis: {other:?}"),
+    }
+}
+
+#[test]
+fn editing_a_coil_preserves_its_axis_reference_and_reverse_option() {
+    let mut h = design("mm");
+    let spin = h.app.run("construct.axis.two_points", json!({"a":{"point":[30,0,0]},"b":{"point":[30,0,10]},"name":"Spin"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("parameters.add", json!({"name":"offset","expression":"40 mm"})).unwrap();
+    let reply = h
+        .app
+        .run(
+            "solid.coil",
+            json!({
+                "axis":"Spin","base":["offset",0,0],"diameter":20,"section_size":1,"revolutions":1,"pitch":8,"reversed":true
+            }),
+        )
+        .unwrap();
+    let id = reply["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: "Spin".into(), feature: Some(spin) }]);
+    assert_eq!(d.extra["reversed"], true);
+    assert_eq!(d.extra["axis"], spin.to_string());
+    type_into(&mut h, "pitch", "10");
+    ok(&mut h);
+    match &h.app.session.doc.feature(id).unwrap().kind {
+        solidcraft_engine::doc::FeatureKind::Coil { base, axis_ref, reversed, .. } => {
+            assert_eq!(base[0].as_str(), "offset");
+            assert!(matches!(axis_ref, Some(solidcraft_engine::doc::AxisRef::Construction { feature }) if *feature == spin));
+            assert!(*reversed);
+        }
+        other => panic!("expected coil: {other:?}"),
+    }
+}
+
+#[test]
+fn editing_a_coil_keeps_its_explicit_world_axis_and_saved_base() {
+    let mut h = design("mm");
+    h.app.run("parameters.add", json!({"name":"offset","expression":"15 mm"})).unwrap();
+    let world = json!({"type":"world","axis":"Z"});
+    let feature = h
+        .app
+        .run(
+            "solid.coil",
+            json!({
+                "axis":world,"base":["offset",0,0],"diameter":20,"section_size":1,"revolutions":1,"pitch":8
+            }),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.edit_feature(feature);
+    let mut d = h.app.dialog.take().unwrap();
+    let command = |d: &crate::dialogs::Dialog| crate::dialogs::apply_commands(&h.app, d).unwrap()[0].1["params"].clone();
+    assert_eq!(command(&d)["axis"], world);
+    assert_eq!(command(&d)["base"], json!(["offset", 0.0, 0.0]));
+
+    d.active = 1;
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Y".into(), feature: None });
+    assert_eq!(command(&d)["axis"], json!({"type":"world","axis":"Y"}));
+    assert_eq!(command(&d)["base"], json!([0.0, 0.0, 0.0]));
+}
+
+#[test]
+fn editing_a_coil_keeps_a_saved_sketch_coordinate_axis() {
+    use solidcraft_engine::doc::{AxisRef, FeatureKind};
+
+    for (axis, world) in [("x", "Y"), ("y", "Z")] {
+        let mut h = design("mm");
+        let sketch = h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[10,2],"p1":[12,4]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let id = h.app.run("solid.coil", json!({"sketch":sketch,"axis":world,"revolutions":1,"pitch":8})).unwrap()["feature"].as_u64().unwrap();
+        match &mut h.app.session.doc_mut().feature_mut(id).unwrap().kind {
+            FeatureKind::Coil { axis_ref, .. } => *axis_ref = Some(AxisRef::SketchAxis { axis: axis.into() }),
+            other => panic!("expected a coil: {other:?}"),
+        }
+        h.app.session.refresh();
+
+        h.app.edit_feature(id);
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::Axis { name: axis.into(), feature: None }]);
+        let commands = apply_commands(&h.app, d).unwrap();
+        assert_eq!(commands[0].1["params"]["axis"], json!({"type":"sketch_axis","axis":axis}));
+        type_into(&mut h, "pitch", "10");
+        ok(&mut h);
+        assert!(matches!(
+            &h.app.session.doc.feature(id).unwrap().kind,
+            FeatureKind::Coil { axis_ref: Some(AxisRef::SketchAxis { axis: stored }), pitch, .. }
+            if stored == axis && pitch.as_str() == "10"
+        ));
+    }
+}
+
+#[test]
+fn editing_a_coil_keeps_its_sketch_axis_when_the_profile_owner_changes() {
+    use solidcraft_engine::Sel;
+
+    let mut h = design("mm");
+    let mut add_sketch = |axis_x| {
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[axis_x,0],[axis_x,10]],"construction":true})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[20,-1],"p1":[22,1]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        sketch
+    };
+    let original = add_sketch(0);
+    let replacement = add_sketch(5);
+    let id = h.app.run("solid.coil", json!({"sketch":original,"axis":"l1","revolutions":1,"pitch":8})).unwrap()["feature"].as_u64().unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let params = |d: &crate::dialogs::Dialog| -> serde_json::Value { apply_commands(&h.app, d).unwrap()[0].1["params"].clone() };
+    assert_eq!(params(&d)["axis"], json!({"curve":"l1"}));
+    assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { sketch: Some(original), id: "l1".into() }]);
+
+    d.active = 0;
+    d.pick(&h.app.session, Sel::Profile { sketch: replacement, index: 0 });
+    assert_eq!(params(&d)["sketch"], replacement);
+    assert_eq!(params(&d)["axis"], json!({"sketch":original,"curve":"l1"}));
+
+    d.active = 1;
+    d.pick(&h.app.session, Sel::SketchCurve { sketch: Some(replacement), id: "l1".into() });
+    assert_eq!(params(&d)["axis"], "l1");
+}
+
+#[test]
+fn editing_a_coil_can_replace_a_deleted_sketch_axis() {
+    let mut h = design("mm");
+    let sketch = h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[30,0],[30,10]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let saved_axis = json!({"sketch":sketch,"curve":"l1"});
+    let id = h.app.run("solid.coil", json!({"axis":saved_axis,"diameter":20,"section_size":1,"revolutions":1,"pitch":8})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[1].items, vec![solidcraft_engine::Sel::SketchCurve { id: "l1".into(), sketch: Some(sketch) }]);
+
+    h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
+    h.app.run("sketch.delete", json!({"entities":["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert_eq!(crate::scenario::count_of("dialog:selection:Axis:filled"), Some(0.0));
+    assert!(h.widget(&saved_axis.to_string()).is_none());
+    let mut d = h.app.dialog.take().expect("Edit Coil opens with a broken axis");
+    assert!(d.inputs[1].items.is_empty());
+    assert_eq!(d.extra["axis"], saved_axis);
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], saved_axis);
+
+    d.active = 1;
+    d.pick(&h.app.session, solidcraft_engine::Sel::Axis { name: "Z".into(), feature: None });
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["params"]["axis"], json!({"type":"world","axis":"Z"}));
+    h.app.dialog = Some(d);
+    h.frames(2);
+    ok(&mut h);
+    assert!(matches!(
+        &h.app.session.doc.feature(id).unwrap().kind,
+        solidcraft_engine::doc::FeatureKind::Coil {
+            axis_ref: Some(solidcraft_engine::doc::AxisRef::World { axis }), ..
+        } if axis == "Z"
+    ));
+}
+
 /// #3271: cover secondary and optional lengths as well as each tool's primary canvas value.
 #[test]
 fn operation_length_defaults_follow_every_design_unit() {
     const CASES: &[(&str, &[&str])] = &[
-        ("solid.extrude", &["10", "10", "", "", "2", "1"]),
+        ("solid.extrude", &["10", "10", "", "", "", "2", "1"]),
         ("solid.chamfer", &["1", "1"]),
         ("solid.shell", &["2"]),
-        ("solid.hole", &["5", "10", "9", "3", "10", ""]),
+        ("solid.hole", &["5", "10", "9", "3", "10", "", "", "10", "3"]),
         ("solid.rib", &["2", ""]),
         ("solid.web", &["2", ""]),
-        ("solid.emboss", &["1"]),
+        ("solid.emboss", &["1", "", ""]),
         ("solid.offset_face", &["2"]),
         ("solid.pattern.rectangular", &["20", "20", "100", "100"]),
         ("solid.pattern.path", &["20", ""]),
@@ -455,13 +664,14 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("surface.thicken", &["2"]),
         ("surface.extend", &["10"]),
         ("surface.stitch", &[""]),
-        ("sheet.flange", &["10", "", "20", ""]),
+        ("sheet.flange", &["10", "", "20", "", "", "", "", "", ""]),
         ("sheet.hem", &["5", ""]),
         ("sheet.fold", &[""]),
         ("plastic.boss", &["6", "10", "3", "", "", "1", "3", "1"]),
         ("plastic.lip", &["1.5", "2", ""]),
         ("plastic.snap_fit", &["10", "1.5", "5", "1", "2", ""]),
-        ("plastic.rest", &["10", "15", "2", ""]),
+        // Round diameter and rectangular width retain separate drafts across shape changes.
+        ("plastic.rest", &["10", "10", "15", "2", ""]),
         ("joint.create", &["0", "0", "0"]),
         ("joint.gear", &["10", "20"]),
         ("joint.rack_pinion", &["10", ""]),
@@ -469,7 +679,8 @@ fn operation_length_defaults_follow_every_design_unit() {
         ("joint.cam", &["5"]),
         ("sketch.offset", &["2", "2"]),
         ("sketch.move", &["0", "0"]),
-        ("sketch.pattern.rectangular", &["20", "20"]),
+        // Spacing and Spacing 2, then the Extent of each direction (#23878).
+        ("sketch.pattern.rectangular", &["20", "20", "40", "40"]),
         ("sketch.fillet", &["2", "2"]),
         ("sketch.chamfer.two_distance", &["2", "2"]),
     ];
@@ -478,7 +689,19 @@ fn operation_length_defaults_follow_every_design_unit() {
         for &(command, numbers) in CASES {
             let mut d = crate::dialogs::Dialog::for_command(&h.app, command).unwrap_or_else(|| panic!("no dialog for {command}"));
             let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
-            let expected: Vec<_> = numbers.iter().map(|n| if n.is_empty() { String::new() } else { format!("{n} {units}") }).collect();
+            let mut expected: Vec<_> = numbers.iter().map(|n| if n.is_empty() { String::new() } else { format!("{n} {units}") }).collect();
+            // Both Extrude distances start at 10 mm, snapped to a round number of the unit (#7407).
+            if command == "solid.extrude" {
+                let d = match units {
+                    "mm" => "10 mm",
+                    "cm" => "1 cm",
+                    "m" => "0.01 m",
+                    "in" => "0.5 in",
+                    _ => "0.02 ft",
+                };
+                expected[0] = d.to_string();
+                expected[1] = d.to_string();
+            }
             assert_eq!(values, expected, "{command} in {units}");
         }
         // The Solid Fillet's radius is the size the tool ships with (2 mm), shown in the
@@ -500,14 +723,15 @@ fn operation_length_defaults_keep_the_fillet_radius_at_the_shipped_size() {
     assert_eq!(values, vec!["0.07874 in".to_string(), "0.07874 in".to_string()], "a new Solid Fillet in an inch design");
 }
 
-/// #12418: only the Solid Fillet's radius changes. Every other operation keeps the number the
-/// design's unit reads, and the preference brings the old Fillet default back.
+/// #12418: only the Solid Fillet's radius changes that way. Every other operation keeps the number
+/// the design's unit reads, except the Extrude distance, which starts at 10 mm snapped to a round
+/// inch number (#7407). The preference brings the old Fillet default back.
 #[test]
 fn operation_length_defaults_keep_every_other_operation_on_the_design_unit() {
     let h = design("in");
     let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.extrude").unwrap_or_else(|| panic!("no dialog for solid.extrude"));
     let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
-    assert_eq!(values[0], "10 in", "a new Extrude in an inch design");
+    assert_eq!(values[0], "0.5 in", "a new Extrude in an inch design starts at 10 mm, snapped");
 
     let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.chamfer").unwrap_or_else(|| panic!("no dialog for solid.chamfer"));
     let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
@@ -521,27 +745,28 @@ fn operation_length_defaults_keep_every_other_operation_on_the_design_unit() {
     assert_eq!(values, vec!["2 in".to_string(), "2 in".to_string()], "the preference keeps the old Fillet default");
 }
 
-/// A new Extrude's distance (`extrude_start`): 10 in the design's unit by default, as before; the
-/// last new extrude's distance or a typed length when asked for; and 10 again where that value
-/// isn't a usable length. The remembered distance is kept with the preferences.
+/// A new Extrude's distance (`extrude_start`): 10 mm by default, shown in the design's unit
+/// snapped to a round number of it (#7407); the last new extrude's distance or a typed length
+/// when asked for; and the 10 mm again where that value isn't a usable length. The remembered
+/// distance is kept with the preferences.
 #[test]
-fn new_extrude_starts_at_ten_unless_the_preference_asks_for_the_last_or_a_typed_distance() {
+fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typed_distance() {
     let opened = |h: &Harness| match crate::dialogs::Dialog::for_command(&h.app, "solid.extrude").map(|d| d.kind) {
         Some(Kind::Extrude { distance, .. }) => distance,
         _ => panic!("no dialog for solid.extrude"),
     };
     let mut h = design("in");
     assert_eq!(h.app.preferences.extrude_start, crate::prefs::ExtrudeStart::Fixed);
-    assert_eq!(opened(&h), "10 in", "the default is unchanged");
+    assert_eq!(opened(&h), "0.5 in", "the default is 10 mm, snapped to a round inch number");
     // Fixed ignores whatever was applied or typed.
     h.call("ui.prefs", json!({"extrude_custom_distance": "25 mm", "extrude_last_distance": "7 mm"}));
-    assert_eq!(opened(&h), "10 in");
+    assert_eq!(opened(&h), "0.5 in");
     h.call("ui.prefs", json!({"extrude_start": "custom"}));
     assert_eq!(opened(&h), "25 mm");
     h.call("ui.prefs", json!({"extrude_custom_distance": "nonsense"}));
-    assert_eq!(opened(&h), "10 in", "a custom value that isn't a length gives the fixed 10");
+    assert_eq!(opened(&h), "0.5 in", "a custom value that isn't a length gives the fixed 10 mm");
     h.call("ui.prefs", json!({"extrude_start": "last_used", "extrude_last_distance": ""}));
-    assert_eq!(opened(&h), "10 in", "no extrude applied yet");
+    assert_eq!(opened(&h), "0.5 in", "no extrude applied yet");
     h.call("ui.prefs", json!({"extrude_last_distance": "7 mm"}));
     assert_eq!(opened(&h), "7 mm");
     let mut other = design("in");
@@ -703,6 +928,103 @@ fn cone_dialog_makes_a_cone_and_edits_it_into_a_frustum() {
     assert_eq!(params["operation"], json!("cut"));
 }
 
+/// The Wedge dialog (#28992) shows its seven sizes in the design's units with a right-triangular
+/// wedge by default, builds the exact wedge, edits it in place into a general prismatoid, picks a
+/// corner point, and sends the chosen operation.
+#[test]
+fn wedge_dialog_makes_a_wedge_and_edits_it_into_a_prismatoid() {
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let sizes: &[(&str, &str)] =
+        &[("length", "20"), ("width", "20"), ("height", "20"), ("top_x_min", "0"), ("top_x_max", "20"), ("top_z_min", "0"), ("top_z_max", "0")];
+    let mut h = design("mm");
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let shown = fields(&h);
+    let want: Vec<(&str, String)> = sizes.iter().map(|(k, v)| (*k, format!("{v} mm"))).collect();
+    assert_eq!(shown, want);
+    assert_shown(&h, &shown);
+    ok(&mut h);
+    let made = volume(&mut h.app.session);
+    let before = bare_volume("mm", "solid.wedge", sizes);
+    assert!((made - before).abs() < 1e-6 * before, "{made} mm³, the bare numbers made {before} mm³");
+    assert!((made - 4000.0).abs() < 1e-6, "default wedge volume: {made}");
+    let got = size(&mut h.app.session);
+    assert!(got.iter().all(|g| (g - 20.0).abs() < 1e-6), "{got:?}");
+
+    // Edit refills all seven fields and updates the wedge in place into a 6-face prismatoid.
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    h.app.edit_feature(id);
+    h.frames(3);
+    let refilled = fields(&h);
+    assert_eq!(refilled, want);
+    assert_shown(&h, &refilled);
+    type_into(&mut h, "top_x_min", "5");
+    type_into(&mut h, "top_x_max", "15");
+    type_into(&mut h, "top_z_max", "10");
+    h.frames(2);
+    ok(&mut h);
+    // Prismatoid volume: dy / 6 * (A0 + 4*Am + A1) = 20 / 6 * (20*20 + (20+10)*(20+10) + 10*10)
+    let expected = 20.0 / 6.0 * (400.0 + 900.0 + 100.0);
+    let got = volume(&mut h.app.session);
+    assert!((got - expected).abs() < 1e-6 * expected, "{got} vs {expected}");
+    assert_eq!(h.app.session.doc.features.len(), 1, "the edit changed the wedge in place");
+
+    // Picking a vertex fills Corner X/Y/Z and sends `corner`; operation choice reaches the command.
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let mut d = h.app.dialog.take().unwrap();
+    d.pick(&h.app.session, Sel::Vertex { body: "Wedge1".into(), point: Vec3::new(10.0, 20.0, 30.0) });
+    if let Kind::Primitive { operation, .. } = &mut d.kind {
+        *operation = 2;
+    }
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_shown(&h, &[("X", "10 mm".into()), ("Y", "20 mm".into()), ("Z", "30 mm".into())]);
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(params["corner"], json!(["10 mm", "20 mm", "30 mm"]));
+    assert_eq!(params["operation"], json!("cut"));
+}
+
+/// A Wedge started in an inch design shows and submits inches, and a pre-selected planar face
+/// places its `corner` on that face (never `center`).
+#[test]
+fn wedge_dialog_follows_design_units_and_preselected_face() {
+    use cad_values::Vec3;
+    let mut h = design("in");
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let shown = fields(&h);
+    assert_eq!(
+        shown,
+        vec![
+            ("length", "20 in".into()),
+            ("width", "20 in".into()),
+            ("height", "20 in".into()),
+            ("top_x_min", "0 in".into()),
+            ("top_x_max", "20 in".into()),
+            ("top_z_min", "0 in".into()),
+            ("top_z_max", "0 in".into()),
+        ]
+    );
+    ok(&mut h);
+    let expected_mm3 = 4000.0 * 25.4_f64.det_powi(3);
+    let got = volume(&mut h.app.session);
+    assert!((got - expected_mm3).abs() < 1e-6 * expected_mm3, "{got} vs {expected_mm3}");
+
+    // Pre-selected top face of a 40x40x10 mm box places the wedge standing on z = 10.
+    let mut h = design("mm");
+    h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "body_name": "Base"})).unwrap();
+    h.frames(2);
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 20.0, 10.0)).expect("top face");
+    h.app.session.selection = vec![face];
+    h.app.start("solid.wedge");
+    h.frames(3);
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert!(params.get("center").is_none(), "wedge takes corner, never center: {params}");
+    assert_eq!(params["corner"], json!([10.0, 10.0, 10.0]));
+}
+
 /// The bounding boxes of the design's bodies, in order: (min, max) in mm.
 fn bounds(s: &mut Session) -> Vec<([f64; 3], [f64; 3])> {
     let r = s.execute("inspect.measure", &json!({})).unwrap();
@@ -748,6 +1070,14 @@ fn the_box_dialog_places_the_box_by_its_corner_or_its_centre() {
     type_into(&mut h, "Z", "2 * 5 mm");
     h.frames(2);
     assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["0 mm", "0 mm", "0 mm"]));
+    type_into(&mut h, "X", "50");
+    choose(&mut h, "Placement", "Corner");
+    assert_eq!(sent(&h)["corner"], json!(["10", "-5 mm", "2 * 5 mm"]));
+    choose(&mut h, "Placement", "Center");
+    assert_eq!(sent(&h)["center"], json!(["50", "0 mm", "0 mm"]));
+    choose(&mut h, "Placement", "Corner");
     ok(&mut h);
     let made = bounds(&mut h.app.session);
     assert_near(made[0].0, [10.0, -5.0, 10.0]);
@@ -862,7 +1192,7 @@ fn the_cylinder_dialog_takes_its_base_point() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     // The box made here overlaps Base, which the window would join or cut (#6901): this test is
@@ -902,7 +1232,7 @@ fn a_point_picked_in_the_box_dialog_becomes_its_corner_or_centre() {
 
 #[test]
 fn a_point_picked_in_the_box_dialog_reads_in_the_design_unit() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("in");
     h.app.preferences.auto_operation = false;
@@ -1030,7 +1360,7 @@ fn editing_a_sphere_torus_or_cone_shows_its_placement_and_keeps_it() {
 
 #[test]
 fn a_point_picked_in_the_sphere_or_torus_dialog_becomes_its_centre() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = design("mm");
     h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Base"})).unwrap();
@@ -1101,6 +1431,32 @@ fn a_point_selected_in_the_open_sketch_still_places_the_sphere_when_the_sketch_e
 }
 
 #[test]
+fn a_point_selected_in_a_reopened_sketch_places_box_sphere_torus_and_wedge() {
+    // Reopening an earlier sketch sets a restore marker, so finishing it clears the selection;
+    // the selected sketch point is kept to place the started primitive.
+    use solidcraft_engine::Sel;
+    for (cmd, key, want) in [
+        ("solid.sphere", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.torus", "center", json!([12.0, 7.0, 20.0])),
+        ("solid.box", "corner", json!([2.0, -3.0, 10.0])),
+        ("solid.wedge", "corner", json!([2.0, -3.0, 10.0])),
+    ] {
+        let mut h = design("mm");
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.point", json!({"point": [12, 7], "id": "m"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0]})).unwrap();
+        h.app.edit_sketch(sketch);
+        assert_eq!(h.app.session.active_sketch, Some(sketch));
+        h.app.session.selection = vec![Sel::SketchPoint { id: "m".into() }];
+        h.app.start(cmd);
+        h.frames(3);
+        assert!(h.app.session.active_sketch.is_none(), "{cmd} ends the reopened sketch");
+        assert_eq!(sent(&h)[key], want, "{cmd}");
+    }
+}
+
+#[test]
 fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
     // #11230: the Point input wakes snap points (a hole's centre, an edge's middle, a face's
     // centre), and a snapped point fills the placement fields.
@@ -1109,7 +1465,7 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
         h.app.start(cmd);
         h.frames(3);
         assert!(crate::snap_wake::wanted(&h.app), "{cmd}");
-        let point = solidcore_record::Vec3::new(5.0, 7.5, 0.0);
+        let point = cad_values::Vec3::new(5.0, 7.5, 0.0);
         let hit = crate::viewport::Hit::Vertex { body: String::new(), point };
         let sel = h.app.dialog.as_ref().and_then(|d| d.active_input()).and_then(|i| i.accepts(&hit, None, |_, _| false));
         let Some(sel) = sel else { panic!("{cmd}: the snap point is not taken") };
@@ -1120,6 +1476,186 @@ fn the_point_input_of_the_box_sphere_and_torus_takes_snap_points() {
         // Off in Preferences, nothing wakes.
         h.app.preferences.snap_points = false;
         assert!(!crate::snap_wake::wanted(&h.app), "{cmd}");
+    }
+}
+
+/// Whether the open dialog's Body Name row can be typed in (#20776): it is always there for a
+/// feature that can make a body, greyed out unless the operation is New Body.
+fn shows_body_name(h: &Harness) -> bool {
+    let label = tr!("ui.body_name");
+    h.output
+        .accesskit_update
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label) && !n.is_disabled())
+}
+
+/// The `body_name` the open dialog's OK sends, if any.
+fn sent_body_name(h: &Harness) -> Option<String> {
+    // A refusal (a Cut with nothing to cut) sends nothing, so no name either.
+    let (cmd, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).ok()?.into_iter().next()?;
+    // An edit is a `timeline.redefine` with the feature's parameters under `params`.
+    let params = if cmd == "timeline.redefine" { params.get("params")?.clone() } else { params };
+    params.get("body_name").and_then(Value::as_str).map(str::to_string)
+}
+
+#[test]
+fn the_body_name_row_shows_for_new_body_only_and_a_typed_name_names_the_body() {
+    for (cmd, _) in PRIMITIVES {
+        let mut h = design("mm");
+        h.app.start(cmd);
+        h.frames(3);
+        assert!(shows_body_name(&h), "{cmd}: New Body shows Body Name");
+        assert_eq!(sent_body_name(&h), None, "{cmd}: empty sends no body_name");
+        for operation in [1, 2] {
+            if let Some(Kind::Primitive { operation: op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                *op = operation;
+            }
+            h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("Ignored"));
+            h.frames(2);
+            assert!(!shows_body_name(&h), "{cmd}: operation {operation} greys Body Name out");
+            assert_eq!(sent_body_name(&h), None, "{cmd}: operation {operation} sends no body_name");
+        }
+        if let Some(Kind::Primitive { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            *operation = 0;
+        }
+        h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("  Lid "));
+        h.frames(2);
+        assert!(shows_body_name(&h), "{cmd}: back to New Body shows it again");
+        assert_eq!(sent_body_name(&h).as_deref(), Some("Lid"), "{cmd}: a typed name is sent");
+    }
+    let mut h = design("mm");
+    h.app.start("solid.box");
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().extra.insert("body_name".into(), json!("Lid"));
+    h.frames(2);
+    ok(&mut h);
+    assert!(h.app.session.world_state().unwrap().body("Lid").is_some(), "the box's body is named Lid");
+}
+
+#[test]
+fn editing_a_primitive_shows_the_name_its_body_was_given() {
+    let mut h = design("mm");
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Frame"})).unwrap();
+    h.frames(2);
+    let id = h.app.session.doc.features[0].id;
+    h.app.edit_feature(id);
+    h.frames(3);
+    assert!(shows_body_name(&h));
+    assert_eq!(sent_body_name(&h).as_deref(), Some("Frame"));
+}
+
+/// #20674: the Coil dialog sizes the coil by revolutions and pitch (as before), height and pitch,
+/// or height and revolutions; the command gets exactly the chosen pair. A height is the centre
+/// line's or, chosen beside it, the coil's end to end (#20736).
+#[test]
+fn coil_dialog_sizes_by_any_two_of_height_pitch_and_revolutions() {
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    let sent = |h: &Harness| {
+        let cmds = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        cmds.into_iter().find(|(id, _)| id == "solid.coil").map(|(_, p)| p).unwrap()
+    };
+    let shows = |h: &Harness, label: &str| {
+        let label = solidcraft_ui_text::tr_by_id(label);
+        h.output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, n)| n.role() == egui::accesskit::Role::TextInput && n.label() == Some(label))
+    };
+    // Untouched: today's pair.
+    let keys = |p: &serde_json::Value| {
+        let mut keys: Vec<_> = p.as_object().unwrap().keys().filter(|k| matches!(k.as_str(), "height" | "pitch" | "revolutions")).cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&sent(&h)), ["pitch", "revolutions"]);
+    assert!(shows(&h, "ui.revolutions") && shows(&h, "ui.pitch") && !shows(&h, "ui.coil_path_height"));
+    // Height and pitch, picked in the Size by dropdown: the Height field starts at 20.
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    let p = sent(&h);
+    assert_eq!(keys(&p), ["height", "pitch"]);
+    assert!(shows(&h, "ui.coil_path_height") && shows(&h, "ui.pitch") && !shows(&h, "ui.revolutions"));
+    assert!(p.get("size_by").is_none() && p.get("coil_height").is_none());
+    // Back to the default pair: no height is sent.
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_revolutions_pitch");
+    assert_eq!(keys(&sent(&h)), ["pitch", "revolutions"]);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    ok(&mut h);
+    let by_height = volume(&mut h.app.session);
+    // 20 high at pitch 8 is 2.5 turns.
+    let mut reference = design("mm");
+    reference.app.run("solid.coil", json!({"diameter": 40, "revolutions": 2.5, "pitch": 8, "section_size": 3, "operation": "new"})).unwrap();
+    let expected = volume(&mut reference.app.session);
+    assert!((by_height - expected).abs() <= expected * 1e-6, "{by_height} vs {expected}");
+    // Height and revolutions.
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_revolutions");
+    let p = sent(&h);
+    assert_eq!(keys(&p), ["height", "revolutions"]);
+    assert!(shows(&h, "ui.coil_path_height") && shows(&h, "ui.revolutions") && !shows(&h, "ui.pitch"));
+    ok(&mut h);
+    // 20 high in 4 turns is a pitch of 5.
+    let mut reference = design("mm");
+    reference.app.run("solid.coil", json!({"diameter": 40, "revolutions": 4, "pitch": 5, "section_size": 3, "operation": "new"})).unwrap();
+    let (got, expected) = (volume(&mut h.app.session), volume(&mut reference.app.session));
+    assert!((got - expected).abs() <= expected * 1e-6, "{got} vs {expected}");
+    // #20736: the height measured end to end. The choice is sent only when it is Overall, and the
+    // coil then reaches 20 from end to end: its centre line is 17, a 3 mm section short.
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    assert!(sent(&h).get("height_measure").is_none(), "the centre line is the default");
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(sent(&h)["height_measure"], "overall");
+    assert!(shows(&h, "ui.coil_overall_height") && !shows(&h, "ui.coil_path_height"));
+    ok(&mut h);
+    let m = h.app.run("inspect.measure", json!({})).unwrap();
+    let span = m["bodies"][0]["bbox"]["max"][2].as_f64().unwrap_or(f64::NAN) - m["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+    assert!((span - 20.0).abs() < 0.02, "{span}");
+}
+
+/// Combine's offset and rounding radius are lengths in the design's unit, as every other
+/// length field: in an inch design they are converted when the dialog applies (a bare 0.1 is
+/// 0.1 in, not 0.1 mm). Left empty, the radius stays empty, so the command leaves it out.
+#[test]
+fn combine_offset_and_radius_follow_the_design_unit() {
+    let h = design("in");
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.combine").unwrap_or_else(|| panic!("no dialog for solid.combine"));
+    if let crate::dialogs::Kind::Combine { operation, offset, radius, round_edges, .. } = &mut d.kind {
+        *operation = 2;
+        *offset = "0.1".into();
+        *round_edges = true;
+        *radius = String::new();
+    }
+    let values: Vec<_> = crate::length_input::fields(&h.app.session.doc, &mut d.kind).into_iter().map(|v| v.clone()).collect();
+    assert_eq!(values, vec!["0.1".to_string()], "the offset only, the empty radius left out");
+    let mm = crate::length_input::eval(&h.app.session.doc, &values[0], solidcraft_engine::doc::expr::Kind::Length).unwrap();
+    assert!((mm - 2.54).abs() < 1e-9, "0.1 in an inch design: {mm} mm");
+    if let crate::dialogs::Kind::Combine { radius, .. } = &mut d.kind {
+        *radius = "0.05".into();
+    }
+    assert_eq!(crate::length_input::fields(&h.app.session.doc, &mut d.kind).len(), 2, "a typed radius is converted too");
+}
+
+/// Only a plain zero stands for no offset: an expression that is zero now, such as a
+/// parameter, is kept so the cut follows it when it changes.
+#[test]
+fn combine_offset_of_a_parameter_at_zero_is_kept() {
+    for zero in ["0", "0 mm", "0.0in", "(0) in", " 0 "] {
+        assert!(crate::dialogs::literal_zero(zero), "{zero}");
+    }
+    for kept in ["gap", "gap * 0", "0.1 mm", "", "1 - 1"] {
+        assert!(!crate::dialogs::literal_zero(kept), "{kept}");
     }
 }
 

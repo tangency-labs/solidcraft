@@ -106,7 +106,7 @@ fn batch_of(language: Locale, names: &[String], more: bool) -> String {
     if more {
         list.push_str(", …");
     }
-    language.format("ui.agent_tool.batch_of", &[("names", &list)])
+    tr!(language, "ui.agent_tool.batch_of", names = &list)
 }
 
 /// A title an approval or permission card carries (`batch: solid.fillet, solid.chamfer (+2)`,
@@ -129,6 +129,7 @@ mod tests {
     use super::*;
 
     fn english() -> Locale {
+        solidcraft_engine_app::install();
         crate::i18n::install();
         Locale::for_language("en")
     }
@@ -190,7 +191,7 @@ mod tests {
             assert_ne!(english().text(&message), message, "{message} is not in the catalog");
         }
         for (_, command) in TOOL_COMMANDS {
-            assert!(solidcraft_engine::find_command(command).is_some(), "{command} is no command");
+            assert!(solidcraft_engine_app::find_command(command).is_some(), "{command} is no command");
         }
         assert_eq!(name_in(english(), "mcp__solidcraft-app__undo"), "Undo");
     }

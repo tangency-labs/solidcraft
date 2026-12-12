@@ -18,7 +18,7 @@ use solidcraft_engine::doc::{Document, TimelineGroup};
 
 use crate::SolveApp;
 use crate::timeline_fold::{Folder, History, Strip};
-use crate::ui_kit::HistoryGroupChip;
+use crate::ui_kit::{HistoryGroupChip, Status};
 
 /// The key that remembers a folder was opened or folded in its design (the History beside the
 /// browser uses it too; `history_folds`).
@@ -91,11 +91,16 @@ impl Folders {
     /// The deepest folder whose run holds the slot between features `slot - 1` and `slot`, as a
     /// dropped feature joins it. A slot at a folder's edge is outside it, except the first slot
     /// of a folder in `past` (open, dropped on its chip or after it), so a folder of one feature
-    /// takes drops too (#18471).
-    pub(crate) fn at_slot(&self, slot: usize, past: &[u64]) -> Option<u64> {
+    /// takes drops too (#18471), and the last slot of a folder in `within` (open, dropped in its
+    /// tray right of its last feature), so a feature can go last in a folder (#24332).
+    pub(crate) fn at_slot(&self, slot: usize, past: &[u64], within: &[u64]) -> Option<u64> {
         let mut level = &self.spans;
         let mut found = None;
-        while let Some(span) = level.iter().find(|s| slot < s.end && (s.start < slot || (s.start == slot && past.contains(&s.id)))) {
+        let holds = |s: &&Span| {
+            (slot < s.end && (s.start < slot || (s.start == slot && past.contains(&s.id))))
+                || (s.start < slot && slot == s.end && within.contains(&s.id))
+        };
+        while let Some(span) = level.iter().find(holds) {
             found = Some(span.id);
             level = &span.children;
         }
@@ -186,6 +191,28 @@ fn build(
     out
 }
 
+/// The joints in `folder` and in the folders inside it, at any depth: the ones whose marks a
+/// folded folder carries (#27039).
+pub(crate) fn joints_within(doc: &Document, folder: u64) -> Vec<u64> {
+    let mut folders = vec![folder];
+    let mut out = Vec::new();
+    // A folder is visited once, so a parent cycle in a damaged design cannot loop.
+    let mut seen = HashSet::new();
+    while let Some(id) = folders.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        for group in &doc.timeline_groups {
+            if group.id == id {
+                out.extend(group.joints.iter().copied());
+            } else if group.parent == Some(id) {
+                folders.push(group.id);
+            }
+        }
+    }
+    out
+}
+
 /// Each folder's own joints, in the design's joint order; ids no joint has any more are left out.
 fn folder_joints(doc: &Document) -> HashMap<u64, Vec<u64>> {
     let folder_of: HashMap<u64, u64> = doc.timeline_groups.iter().flat_map(|g| g.joints.iter().map(move |j| (*j, g.id))).collect();
@@ -250,6 +277,8 @@ pub(crate) fn folder_chip(
     };
     let joints = count.saturating_sub(folder.end - folder.start);
     let state = history.inside(folder.start, folder.end, folder.open);
+    // A joint inside in error marks it as a feature inside does (#27039).
+    let (joint_status, joint_tip) = crate::dialogs_assembly::worst_joint_status(app, &joints_within(&app.session.doc, folder.id));
     let picked = app.tree.picked_timeline_groups.contains(&folder.id)
         || (!folder.open && history.folders.joints.get(&folder.id).is_some_and(|j| j.iter().any(|j| app.tree.picked_joints.contains(j))));
     let icon = crate::timeline::folder_kind_icon(app, folder.id).unwrap_or("feature_group");
@@ -261,12 +290,15 @@ pub(crate) fn folder_chip(
         selected: state.selected || picked,
         hovered: state.hovered,
         dim: history.view.index(folder.start) >= strip.marker && folder.start < folder.end,
-        error: state.error,
-        warning: state.warning,
+        error: state.error || joint_status == Some(Status::Error),
+        warning: state.warning || joint_status == Some(Status::Warning),
         accent: strip.accent,
     };
     let rect = egui::Rect::from_min_size(at, chip.size(p));
     let response = ui.interact(rect, ui.scope_id().with(("feature_folder", folder.id)), egui::Sense::click());
+    if let Some(status) = joint_status {
+        crate::scenario::publish_handle(&format!("timeline-folder-joint-status:{}:{name}", status.icon()), rect.center());
+    }
     crate::scenario::publish_target(&format!("timeline-folder-chip:{name}"), rect);
     chip.paint(p, rect, response.hover_pos());
     let features = folder.end - folder.start;
@@ -275,11 +307,21 @@ pub(crate) fn folder_chip(
         _ => format!("{} and {}", counted(features, "feature"), counted(joints, "joint")),
     };
     let tip = if folder.open { "click to fold them" } else { "click to show each one" };
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(format!("{name}: {what}, {tip}"));
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    // A failed feature inside outranks a joint's warning: the tip then names no joint.
+    let joint_tip = joint_tip.filter(|_| !(state.error && joint_status == Some(Status::Warning)));
+    let response = match joint_tip {
+        // The joint in error first, then what the folder holds.
+        Some(mut why) => {
+            why.tail = format!("{name}: {what}, {tip}");
+            response.backing_on_hover_status(&why)
+        }
+        None => response.backing_on_hover_text(format!("{name}: {what}, {tip}")),
+    };
     if response.clicked() {
         set_open(app, folder.id, !folder.open);
     }
-    crate::ui_kit::Menu::context(&response, |ui| folder_menu(app, ui, folder, &history.view, rect.left_bottom()));
+    folder_menu(app, &response, folder, &history.view, rect.left_bottom());
     rect.width()
 }
 
@@ -288,41 +330,53 @@ fn counted(n: usize, thing: &str) -> String {
     if n == 1 { format!("1 {thing}") } else { format!("{n} {thing}s") }
 }
 
-fn folder_menu(app: &mut SolveApp, ui: &mut egui::Ui, folder: &Folder, view: &crate::timeline_fold::View, at: egui::Pos2) {
-    let fold = if folder.open { "Fold Features" } else { "Show Each Feature" };
-    if crate::ui_kit::menu::button(ui, fold, "list").clicked() {
-        set_open(app, folder.id, !folder.open);
-        ui.close();
+fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, view: &crate::timeline_fold::View, at: egui::Pos2) {
+    if !crate::ui_kit::Menu::context_active(response) {
+        return;
     }
-    if crate::ui_kit::menu::button(ui, "Rename", "rename").clicked() {
-        crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::TimelineGroup(folder.id), at);
-        ui.close();
-    }
-    crate::timeline::edit_holes_item(app, ui, folder.id);
-    if crate::ui_kit::menu::button(ui, "Ungroup", "feature_group").backing_on_hover_text("Keep its features and folders in the history").clicked() {
-        app.tree.picked_timeline_groups.retain(|g| *g != folder.id);
-        let _ = app.run("timeline.ungroup", json!({ "group": folder.id }));
-        ui.close();
-    }
-    ui.separator();
-    if crate::ui_kit::menu::button(ui, "Select Features", "select").clicked() {
-        let features = &app.session.doc.features;
-        let items: Vec<_> = view
-            .indices(folder.start, folder.end)
-            .into_iter()
-            .filter_map(|i| features.get(i))
-            .map(|f| json!({"type": "feature", "id": f.id}))
-            .collect();
-        app.tree.picked_joints.clear();
-        app.tree.picked_timeline_groups.clear();
-        let _ = app.run("select.set", json!({ "items": items }));
-        ui.close();
-    }
-    if crate::ui_kit::menu::button(ui, "Roll History Marker Here", "rollback").clicked() {
-        let end = view.index(folder.end);
-        let position = if end >= app.session.doc.features.len() { json!({}) } else { json!({ "position": end }) };
-        let _ = app.run_heavy("timeline.roll_to", position);
-        ui.close();
+    use crate::ui_kit::Item;
+    let mut items = vec![
+        Item::action("fold", if folder.open { "Fold Features" } else { "Show Each Feature" }, "list"),
+        Item::action("rename", "Rename", "rename"),
+    ];
+    items.extend(crate::timeline::edit_holes_item(app, folder.id));
+    let mut ungroup = Item::action("ungroup", "Ungroup", "feature_group");
+    ungroup.tip = Some("Keep its features and folders in the history".into());
+    items.extend([
+        ungroup,
+        Item::sep(),
+        Item::action("select", "Select Features", "select"),
+        Item::action("roll", "Roll History Marker Here", "rollback"),
+    ]);
+    if let Some(picked) = crate::ui_kit::Menu::context_items(response, &items) {
+        match picked.id.as_str() {
+            "fold" => set_open(app, folder.id, !folder.open),
+            "rename" => crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::TimelineGroup(folder.id), at),
+            "ungroup" => {
+                app.tree.picked_timeline_groups.retain(|g| *g != folder.id);
+                let _ = app.run("timeline.ungroup", json!({"group":folder.id}));
+            }
+            "select" => {
+                let features = &app.session.doc.features;
+                let items: Vec<_> = view
+                    .indices(folder.start, folder.end)
+                    .into_iter()
+                    .filter_map(|i| features.get(i))
+                    .map(|f| json!({"type":"feature","id":f.id}))
+                    .collect();
+                app.tree.picked_joints.clear();
+                app.tree.picked_timeline_groups.clear();
+                let _ = app.run("select.set", json!({"items":items}));
+            }
+            "roll" => {
+                let end = view.index(folder.end);
+                let position = if end >= app.session.doc.features.len() { json!({}) } else { json!({"position":end}) };
+                let _ = app.run_heavy("timeline.roll_to", position);
+            }
+            _ => {
+                crate::timeline::run_holes_item(app, &picked);
+            }
+        }
     }
 }
 
@@ -331,9 +385,19 @@ fn folder_menu(app: &mut SolveApp, ui: &mut egui::Ui, folder: &Folder, view: &cr
 /// folders), so a feature dropped between an open folder's features joins it.
 /// `active`: the drop lands before the history marker, which sits at `marker_slot`; crossing it
 /// rolls the feature back or forward in the same step. `past`: the open folders whose chip the
-/// drop is on or right of.
-pub(crate) fn drop_feature(app: &mut SolveApp, folders: &Folders, id: u64, slot: usize, active: bool, marker_slot: usize, past: &[u64]) {
-    let target = folders.at_slot(slot, past);
+/// drop is on or right of; `within`: those whose tray's right edge the drop is left of.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn drop_feature(
+    app: &mut SolveApp,
+    folders: &Folders,
+    id: u64,
+    slot: usize,
+    active: bool,
+    marker_slot: usize,
+    past: &[u64],
+    within: &[u64],
+) {
+    let target = folders.at_slot(slot, past, within);
     let from = app.session.doc.feature_index(id).unwrap_or(0);
     let home = app.session.doc.timeline_groups.iter().find(|g| g.features.contains(&id)).map(|g| g.id);
     if home == target {
@@ -402,7 +466,7 @@ mod tests {
         use solidcraft_engine::Session;
         let run = |s: &mut Session, command: &str, params: serde_json::Value| s.execute(command, &params).unwrap();
         // Outer holds a plate and Inner, placed twice: the file nests Inner in Outer.
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         run(&mut s, "component.create", json!({"name": "Outer"}));
         run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 5, "body_name": "Plate"}));
         run(&mut s, "component.create", json!({"name": "Inner"}));
@@ -414,7 +478,7 @@ mod tests {
         let path = dir.join("nested.step").to_string_lossy().to_string();
         run(&mut s, "file.export", json!({"path": path}));
 
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         let folder = run(&mut s, "file.insert_step", json!({"path": path, "folder": true}))["group"].as_u64().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         // One rigid group holds the plate and both Inner placements; the folder holds the feature.

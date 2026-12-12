@@ -22,12 +22,19 @@ metres. `units` (`mm`, `cm`, `m`, `in`, `ft`) says what it is; the default is mi
 every other import, and metres for an E57 file. Lidar and SLAM maps are usually in metres. The unit can be changed afterwards (Browser › Point Clouds › Edit Point Cloud,
 or `pointcloud.edit` with `units`): the points are scaled from the unit they came in as.
 
+Many scanners, phone scanning apps and photogrammetry tools write their files with Y up, so such
+a scan comes in lying on its back in SolidCraft, which is Z up. `up: y` on insert, or **Up axis**
+› Y in the Edit Point Cloud card (`pointcloud.edit` with `up`), turns the points a quarter turn
+about X so the file's Y is the design's Z. The turn is in the cloud's own frame: its placement is
+kept, and `up: z` puts the points back as the file has them. A cloud centred on insert is centred
+after the turn.
+
 ## Reloading
 
 A cloud remembers where its file was (`source`, the absolute path it was inserted from), so a
 file that changed can be read again: **Reload from file** in the Edit Point Cloud card, or
 `pointcloud.reload`. The points, colours, segments, triangles and properties are replaced; the
-name, placement, units, point size and colouring are kept, and so are the filters on properties
+name, placement, units, up axis, point size and colouring are kept, and so are the filters on properties
 the file still has. A filter on a set of named values goes when the file no longer names them.
 Colouring by a property the file no longer has goes back to the file's colours. The file is read
 under the limit the cloud was inserted with (`max_points`), so the same file reads as the very
@@ -159,16 +166,53 @@ What the numbers do and do not say:
   cannot tell them apart from a real difference in shape. The result is a sampled geometric
   comparison, not a check of conformity to a specification.
 
+## Tracing a scan in a sketch
+
+A sketch can be drawn over a scan with the ordinary sketch tools (#14352). Turn on **Snap to
+point clouds** in the Sketch Palette, under Snap, while a sketch is open in a design with a point cloud (or `ui.prefs`
+`sketch_snap_to_point_clouds`). It is off by default and kept for the next sketch.
+
+While a sketch tool places a point, a shown sample of a cloud near the cursor takes the snap
+(**Scan**). The point goes where the sample projects straight onto the sketch plane, along the
+plane's normal. It does not go where the cursor's ray meets the plane, which depends on the
+view. The view shows the sample itself as a ring and a dashed line from it to the point. A label
+says how far the sample lies off the sketch plane: the point is a projection, not a measurement
+on the plane.
+
+- **What can snap.** Only samples the view shows: a hidden cloud, a sample a filter hides and a
+  sample a section cuts away take no snap. A sample behind a body is hidden by it. A sample takes
+  the snap within a few pixels of the cursor, as a point cloud is picked. Of several samples in one
+  cloud, those on the front surface count, a back wall behind them does not; of those, the nearest
+  to the cursor wins, then the nearest to the eye, then the lower point index. Between two clouds,
+  the sample nearer the cursor on screen wins, as when the cursor hovers a cloud. The same view and
+  cursor give the same sample every time.
+- **What comes first.** The sketch's own points, the model's vertices and the sketch's curve
+  crossings and line midpoints win over a sample, so a traced outline still closes on its own
+  points. A line end on a sample stays there: the Line tool's horizontal and vertical snap does not
+  move it off the sample. A typed length or angle still wins.
+- **Only while drawing.** Placing a dimension's text and pasting at the cursor take no sample.
+- **No link to the cloud.** The point keeps plain sketch coordinates, as a point typed in would.
+  Nothing records which sample it came from. Moving the cloud, changing its units or up axis,
+  reloading it or deleting it leaves the sketch as it is. Undo, redo, saving and opening keep the
+  point where it was placed. To follow a moved scan, trace it again.
+
+Scripts and agents get the projection without the UI: `view.pick` with `sketch` (a sketch id)
+gives each point-cloud hit `sketch_point`, where it projects onto that sketch in sketch
+coordinates (mm), and `off_plane`, its signed distance from the plane along the normal (mm),
+computed as the snap computes them for its sample. The sample can differ: between two clouds
+`view.pick` ranks hits by depth, nearest the eye first, while the snap takes the sample nearer the
+cursor on screen. The headless engine and the running app answer `view.pick` the same way.
+
 ## Commands
 
-- `pointcloud.insert` — `path`; `name?`, `units?`, `max_points?`, `center?` (move the middle of
+- `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of
   its base to the origin), `point_size?` (pixels), `color_by?` (`file`, `single`, `height` or a
   property's name), `color?` (`[r, g, b]` 0…1; alone it means `single`, `null` means `file`),
   `color_range?` (`[low, high]`, or `null` for the automatic range; `height_range` is the same),
   `filters?` (`[{"property": …, "range": [low, high]}` or `{"property": …, "values": [whole
   numbers]}]`, or `null` for none).
 - `pointcloud.edit` — `cloud` (id or name); `name?`, `visible?`, `point_size?`, `color_by?`,
-  `color?`, `color_range?`, `filters?`, `units?`, `matrix?` (a rigid placement, as
+  `color?`, `color_range?`, `filters?`, `units?`, `up?`, `matrix?` (a rigid placement, as
   `occurrence.move` takes it).
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
@@ -176,6 +220,9 @@ What the numbers do and do not say:
   `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
+- `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud
+  points; `sketch?` adds each hit's `sketch_point` and `off_plane` on that sketch (see
+  [Tracing a scan in a sketch](#tracing-a-scan-in-a-sketch)).
 - `doc.open` opens a point cloud file as a new design holding it; dropping one on the window
   adds it to the open design.
 

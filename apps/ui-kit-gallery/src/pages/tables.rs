@@ -11,6 +11,10 @@ pub const TABLE: Page = Page {
     group: Group::Tables,
     items: &[
         "table_custom",
+        "table_fitted",
+        "TableDensity",
+        "compact_table_row_height",
+        "settings_mouse_mapping",
         "Column",
         "Table",
         "TableRow",
@@ -49,6 +53,21 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
         "Don't delete a row without a bin in the row itself.",
     ],
     demo: |ui, d| {
+        state(ui, solidcraft_ui_text::tr_by_id("prefs.navigation"), |ui| {
+            // These three bindings are shared by the app's default mouse presets.
+            let bindings =
+                [("prefs.wheel", "prefs.zoom_toward_cursor"), ("prefs.left_click", "prefs.select"), ("prefs.right_click", "prefs.context_menu")]
+                    .map(|(input, action)| (vec![solidcraft_ui_text::tr_by_id(input).to_owned()], solidcraft_ui_text::tr_by_id(action).to_owned()));
+            ui_kit::settings_mouse_mapping(ui, &bindings, |_| {});
+        });
+        ui_kit::table_custom(ui, "gallery_card", &[ui_kit::Column::new("Name", 1.0).flex()], "Empty", |ui, card| {
+            card.headers(ui, |_, _| false);
+            for name in ["Width", "Height"] {
+                card.row(ui, name, name == "Height", |row| {
+                    row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell));
+                });
+            }
+        });
         state(ui, "Editable, sortable (click Name)", |ui| {
             let columns =
                 [ui_kit::Column::new("Name", 1.0), ui_kit::Column::new("Expression", 1.5).flex(), ui_kit::Column::new("Delete", 0.3).icon_only()];
@@ -94,9 +113,9 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
             ("gallery_cell_selection", "ui.table.gallery.cell_selection", "Cell selection", ui_kit::SelectionMode::Cell),
             ("gallery_range_selection", "ui.table.gallery.range_selection", "Range selection", ui_kit::SelectionMode::Range),
         ] {
-            // The standalone gallery embeds the folded English catalogue. Keep the specimen
-            // name readable while these two new messages are still in a pending catalogue.
-            let translated = solidcraft_ui_text::tr(label);
+            // The gallery build includes pending messages. Keep the fallback for hosts that
+            // draw this page with only the folded English catalogue installed.
+            let translated = solidcraft_ui_text::tr_by_id(label);
             state(ui, if translated == label { fallback } else { translated }, |ui| {
                 let state_id = ui.make_persistent_id((id, "selection"));
                 let mut selection = ui.data_mut(|data| data.get_temp::<ui_kit::CellSelection>(state_id)).unwrap_or_else(|| ui_kit::CellSelection {
@@ -124,6 +143,84 @@ ui_kit::table_custom(ui, "params", &columns, "No parameters yet", |ui, table| {
                 ui.data_mut(|data| data.insert_temp(state_id, selection));
             });
         }
+        state(ui, "Compact (opt-in dense rows)", |ui| {
+            let columns = [
+                ui_kit::Column::new("Pin", 0.6),
+                ui_kit::Column::new("Name", 1.2).flex(),
+                ui_kit::Column::new("Type", 0.9),
+                ui_kit::Column::new("Delete", 0.3).icon_only(),
+            ];
+            let open_id = ui.make_persistent_id("gallery_compact_group");
+            let mut open = ui.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(true);
+            let pins_id = ui.make_persistent_id("gallery_compact_pins");
+            let mut pins = ui
+                .data(|data| data.get_temp::<Vec<(usize, String, usize)>>(pins_id))
+                .unwrap_or_else(|| vec![(1, "PA0".into(), 0), (2, "PA1".into(), 1), (3, "VDD".into(), 2), (4, "GND".into(), 2)]);
+            let selected_id = ui.make_persistent_id("gallery_compact_selected");
+            let mut selected = ui.data(|data| data.get_temp::<usize>(selected_id)).unwrap_or(0);
+            if !pins.is_empty() {
+                selected = selected.min(pins.len() - 1);
+            }
+            let mut remove = None;
+            let mut add = false;
+            ui_kit::table_custom(ui, "gallery_compact", &columns, "No pins yet", |ui, table| {
+                table.compact();
+                table.headers(ui, |_, _| false);
+                table.group(ui, "bank_a", "Bank A", pins.len(), &mut open);
+                if open {
+                    for (i, (pin, name, kind)) in pins.iter_mut().enumerate() {
+                        let invalid = name.trim().is_empty();
+                        let response = table.row(ui, &format!("pin{pin}"), i == selected, |row| {
+                            row.cell(|ui| ui_kit::text(ui, &pin.to_string(), ui_kit::Text::MonoCell));
+                            row.cell(|ui| {
+                                if ui_kit::cell_editor(ui, ui.scope_id().with(("compact", *pin)), name, "Pin name", invalid).gained_focus() {
+                                    selected = i;
+                                }
+                            });
+                            row.cell(|ui| {
+                                if ui_kit::dropdown(ui, &format!("compact_type_{pin}"), kind, &["Input", "Output", "Power"]).clicked() {
+                                    selected = i;
+                                }
+                            });
+                            row.cell(|ui| {
+                                if ui_kit::bin_button(ui, "Delete").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                        if response.clicked() {
+                            selected = i;
+                        }
+                    }
+                }
+                add = table.add_prompt(ui, "Add pin", "Add a pin").clicked();
+            });
+            if let Some(i) = remove
+                && i < pins.len()
+            {
+                let (pin, name, _) = pins.remove(i);
+                d.said(format!("deleted pin {pin} ({name})"));
+                if i < selected {
+                    selected = selected.saturating_sub(1);
+                }
+                if !pins.is_empty() {
+                    selected = selected.min(pins.len() - 1);
+                }
+            }
+            if add {
+                let next_pin = pins.iter().map(|(pin, _, _)| *pin).max().unwrap_or(0).saturating_add(1);
+                let name = format!("PA{}", next_pin.saturating_sub(1));
+                d.said(format!("added pin {next_pin} ({name})"));
+                pins.push((next_pin, name, 0));
+                selected = pins.len() - 1;
+                open = true;
+            }
+            ui.data_mut(|data| {
+                data.insert_temp(open_id, open);
+                data.insert_temp(pins_id, pins);
+                data.insert_temp(selected_id, selected);
+            });
+        });
         state(ui, "Empty", |ui| {
             ui_kit::table_custom(ui, "gallery_empty", &[ui_kit::Column::new("Name", 1.0).flex()], "No configurations yet", |ui, table| {
                 table.headers(ui, |_, _| false);
@@ -328,31 +425,93 @@ pub const REPORTS: Page = Page {
     id: "reports",
     title: "Report list",
     group: Group::Tables,
-    items: &["report_list", "report_header", "list_frame", "empty_box", "path_chip", "report_divider"],
-    what: "A bounded scrolling list of reports (crash reports, check results) with a header per report, a path chip and an empty state.",
+    items: &["report_list", "report_header", "report_card", "list_frame", "empty_box", "path_chip", "report_divider"],
+    what: "Shared tables for comparable results, and individual diagnostic cards with quiet actions for crash reports.",
     usage: r#"
-ui_kit::report_list(ui, "reports", 160.0, |ui| {
-    ui_kit::report_header(ui, "Internal error", 3, "2026-10-18 21:04", "Report", |ui| { ui_kit::bin_button(ui, "Delete"); });
+let columns = [ui_kit::Column::new("Report", 1.0).flex(), ui_kit::Column::new("Actions", 0.0).icon_only()];
+ui_kit::report_list(ui, "reports", 160.0, &columns, "No reports.", |ui, table| {
+    ui_kit::report_header(ui, table, "r1", "2026-10-18 21:04 · Internal error ×3", |ui| { ui_kit::bin_button(ui, "Delete"); });
     ui_kit::text(ui, "solid.fillet · replayable", ui_kit::Text::MonoNote("r1"));
 });
+let summary = ui_kit::ReportCardSummary { title: "Fillet stopped unexpectedly", subtitle: "24 Nov, 09:30 · replayable", icon: "warning", ink: Tokens::get().form_error };
+let fields = [("version", "Version", "0.49.0 · abc1234"), ("command", "Command", "solid.fillet"), ("system", "System", "Windows · x86_64")];
+let details = ui_kit::ReportCardDetails { fields: &fields, code: "index out of bounds\nblends.rs:418" };
+ui_kit::report_card(ui, "crash", summary, details, &mut expanded, "Copy path", |action, response| { /* handle response.clicked() */ });
 ui_kit::empty_box(ui, "none", "No crash reports.");
 "#,
     dos: &["Say plainly in the empty box that there is nothing, and why that is good."],
     donts: &["Don't let a long list grow the dialog: give `report_list` a height."],
     demo: |ui, _| {
-        state(ui, "With reports", |ui| {
+        state(ui, "Crash report cards", |ui| {
             ui_kit::path_chip(ui, "~/.local/share/solidcraft/reports", |ui| {
                 ui_kit::button(ui, "Copy path", ui_kit::Button::Small);
             });
-            ui_kit::report_list(ui, "gallery_reports", 140.0, |ui| {
-                ui_kit::report_header(ui, "Internal error", 3, "2026-10-18 21:04:12", "Report", |ui| {
-                    ui_kit::bin_button(ui, "Delete");
-                });
-                ui_kit::text(ui, "solid.fillet · replayable", ui_kit::Text::MonoNote("r1"));
-                ui_kit::report_divider(ui, "gallery_reports");
-                ui_kit::report_header(ui, "Panic", 1, "2026-10-17 09:12:40", "Report", |ui| {
-                    ui_kit::bin_button(ui, "Delete");
-                });
+            ui.spacing_mut().item_spacing.y = Tokens::get().space_8;
+            let t = Tokens::get();
+            for (index, (key, title, subtitle, icon, ink, command, code)) in [
+                (
+                    "crash1",
+                    "Fillet stopped unexpectedly",
+                    "24 Nov, 09:30 · happened 3 times · replayable",
+                    "warning",
+                    t.form_error,
+                    "solid.fillet",
+                    "index out of bounds: the len is 4 but the index is 4\nblends.rs:418",
+                ),
+                (
+                    "crash2",
+                    "SolidCraft closed unexpectedly",
+                    "23 Nov, 18:14 · while running Shell",
+                    "stop",
+                    t.warning,
+                    "solid.shell",
+                    "The previous SolidCraft session did not close cleanly",
+                ),
+                (
+                    "crash3",
+                    "Sketch offset failed, your design was restored",
+                    "23 Nov, 16:02 · nothing was lost",
+                    "shield",
+                    t.form_success,
+                    "sketch.offset",
+                    "The kernel could not rebuild the offset",
+                ),
+                (
+                    "crash4",
+                    "Extrude stopped unexpectedly",
+                    "22 Nov, 11:32 · replayable",
+                    "warning",
+                    t.form_error,
+                    "solid.extrude",
+                    "An internal error occurred while rebuilding Extrude2\nextrude.rs:205",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let id = ui.make_persistent_id(("crash_card", key));
+                let mut expanded = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(index == 0);
+                let fields = [("version", "Version", "0.49.0 · abc1234"), ("command", "Command", command), ("system", "System", "Windows · x86_64")];
+                ui_kit::report_card(
+                    ui,
+                    key,
+                    ui_kit::ReportCardSummary { title, subtitle, icon, ink },
+                    ui_kit::ReportCardDetails { fields: &fields, code },
+                    &mut expanded,
+                    solidcraft_ui_text::tr_by_id("crash.copy_path"),
+                    |_, _| {},
+                );
+                ui.data_mut(|data| data.insert_temp(id, expanded));
+            }
+        });
+        state(ui, "Result table", |ui| {
+            let columns = [ui_kit::Column::new("Report", 1.0).flex(), ui_kit::Column::new("Actions", 0.0).icon_only()];
+            ui_kit::report_list(ui, "gallery_results", 140.0, &columns, "No reports.", |ui, table| {
+                for (key, title) in [("check1", "No interference"), ("check2", "Everything is fully constrained")] {
+                    ui_kit::report_header(ui, table, key, title, |ui| {
+                        ui_kit::StageBar::icon_action(ui, "copy", "Copy");
+                    });
+                }
             });
         });
         state(ui, "Empty", |ui| {

@@ -6,7 +6,7 @@
 //! native executive comparisons, extended to thirteen cases. Scales and
 //! QP/attempt counts are compared to native in `blend_setback::scale::tests`.
 //! Merged-head coordinate/snapshot failures are recorded in the two
-//! `plan/findings/blend.fillet_corner--2344-main-refresh-*` findings.
+//! finding `blend.fillet_corner--2344-main-refresh-*` findings.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -633,10 +633,11 @@ fn eased_asked_setback_is_the_setback_fill() {
 }
 
 /// A setback asked for that does not fit on the corner's edges (20, the upright edge's
-/// length) is refused by the overlap check (#3145) before the corner is built, naming the
-/// setback that fits (20 less a thousand of the edge's tolerances); one that stops short of
-/// where the rails cross (0), or whose rails cross behind their ends (5), is refused with
-/// its reason (the fork's `SM_FILERR_CORNER_UNSUPPORTED`, this port's 9).
+/// length) is refused by the overlap check (#3145; at this Setback once the far corners are
+/// placed, #13649) before its fill is built, naming the setback that fits (20 less a thousand of the edge's tolerances); one that stops short of
+/// where the rails cross (0), or that ends at their crossing (5: the rails would cross at
+/// their ends, with no corner region between them), is refused as not reaching past it (the
+/// fork's `SM_FILERR_CORNER_UNSUPPORTED`, this port's 9).
 #[test]
 fn asked_setback_that_does_not_fit_is_refused() {
     let mut k = all_fixes();
@@ -665,7 +666,7 @@ fn asked_setback_that_does_not_fit_is_refused() {
         Some(&asked(0.0, 0.0)),
     );
     assert_eq!(r.code, 9);
-    assert_eq!(r.comment, "Fillet Error: a setback of 0 stops short of where the rails of the rounds beside an edge cross it, 5 from the vertex");
+    assert_eq!(r.comment, "Fillet Error: a setback of 0 does not reach past where the rails of the rounds beside an edge cross it, 5 from the vertex");
     let r = blend_box(
         &mut k,
         [60.0, 40.0, 20.0],
@@ -674,7 +675,7 @@ fn asked_setback_that_does_not_fit_is_refused() {
         Some(&asked(5.0, 0.0)),
     );
     assert_eq!(r.code, 9);
-    assert_eq!(r.comment, "SmBlendSetback: two rounds' rails on a face cross behind their ends (no corner region between them)");
+    assert_eq!(r.comment, "Fillet Error: a setback of 5 does not reach past where the rails of the rounds beside an edge cross it, 5 from the vertex");
 }
 
 /// Rounds r 2, 3, 4 at a corner set back 4.25 on request: past the rails' crossings but too
