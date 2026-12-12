@@ -4908,24 +4908,19 @@ impl Session {
             }
         }
         for (id, sketch) in updated {
-            // The copies the pattern no longer makes: a thin wall that followed them lets them go,
-            // as when the pattern itself is edited (#30887).
-            let gone: Vec<String> = self.doc.sketch(id).map_or_else(
-                |_| Vec::new(),
-                |old| {
-                    old.patterns
-                        .iter()
-                        .flat_map(|p| p.instances.iter().flat_map(|i| i.curves.iter()))
-                        .filter(|c| sketch.curve_index(c).is_none())
-                        .cloned()
-                        .collect()
-                },
-            );
+            // A thin wall follows the copies the pattern makes now, as when the pattern itself is
+            // edited (#30887).
+            let followed = self
+                .doc
+                .features
+                .iter()
+                .any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == id));
+            let before = if followed { self.doc.sketch(id).map(|old| old.patterns.clone()).unwrap_or_default() } else { Vec::new() };
+            let after = followed.then(|| sketch.clone());
             // design-only: a parameter edit rewrites the design's pattern-quantity sketches.
             *self.doc_mut().sketch_mut(id)? = sketch;
-            if !gone.is_empty() {
-                let gone: std::collections::HashSet<&str> = gone.iter().map(String::as_str).collect();
-                forget_thin_curves(&mut self.doc_mut().features, id, &gone);
+            if let Some(after) = after {
+                follow_thin_copies(&mut self.doc_mut().features, id, &before, &after);
             }
         }
         self.sketch_finish_pending = false;
@@ -7883,18 +7878,48 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *view_frame == b.view_frame
 }
 
-/// The thin extrudes on sketch `sketch` stop following the curves in `gone`, copies a pattern no
-/// longer makes, instead of failing on an unknown curve (#30887). A wall that would follow none
-/// keeps its curves, and its error names the one missing.
-pub(crate) fn forget_thin_curves(features: &mut [solidcraft_doc::Feature], sketch: u64, gone: &std::collections::HashSet<&str>) {
+/// The thin extrudes on sketch `sketch` follow its patterns' copies when a pattern makes a
+/// different number of them (#30887): `before` is the patterns as they were, `after` the sketch
+/// now. A wall that ran along every copy of a pattern's curve (or along that curve itself, when
+/// the pattern had no copies) runs along each copy made now as well; the copies no longer made
+/// leave it, instead of failing on an unknown curve. A wall that would follow none keeps its
+/// curves, and its error names the one missing.
+pub(crate) fn follow_thin_copies(
+    features: &mut [solidcraft_doc::Feature],
+    sketch: u64,
+    before: &[solidcraft_sketch::SketchPattern],
+    after: &solidcraft_sketch::Sketch,
+) {
     for f in features {
-        if let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind
-            && on.0 == sketch
-        {
-            let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
-            if !kept.is_empty() {
-                thin.curves = kept;
+        let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
+        if on.0 != sketch {
+            continue;
+        }
+        let mut curves = thin.curves.clone();
+        for old in before {
+            let Some(new) = after.patterns.iter().find(|p| p.id == old.id) else { continue };
+            // The pattern's own curves, in the order each copy lists its copies of them.
+            let seeds: Vec<&String> = old.entities.iter().filter(|id| after.curve_index(id).is_some()).collect();
+            let slots = old.instances.iter().chain(&new.instances).map(|i| i.curves.len()).max().unwrap_or(0);
+            for slot in 0..slots {
+                let followed = if old.instances.is_empty() {
+                    seeds.get(slot).is_some_and(|seed| thin.curves.contains(seed))
+                } else {
+                    old.instances.iter().all(|i| i.curves.get(slot).is_some_and(|c| thin.curves.contains(c)))
+                };
+                if followed {
+                    for c in new.instances.iter().filter_map(|i| i.curves.get(slot)) {
+                        if !curves.contains(c) {
+                            curves.push(c.clone());
+                        }
+                    }
+                }
             }
+        }
+        let copied = |c: &String| before.iter().any(|p| p.instances.iter().any(|i| i.curves.contains(c)));
+        let kept: Vec<String> = curves.into_iter().filter(|c| after.curve_index(c).is_some() || !copied(c)).collect();
+        if !kept.is_empty() {
+            thin.curves = kept;
         }
     }
 }

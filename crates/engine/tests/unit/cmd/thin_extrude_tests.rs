@@ -863,6 +863,11 @@ fn a_pattern_that_makes_fewer_copies_leaves_the_thin_extrude_building() {
     run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count2": 2}));
     run(&mut s, "sketch.finish", json!({}));
     close(volume(&mut s), 2.0 * 20.0 * 2.0 * 10.0);
+    // Raised again, the wall runs along the copies the pattern makes again.
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"pattern": pattern, "count2": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    close(volume(&mut s), 4.0 * 20.0 * 2.0 * 10.0);
 }
 
 #[test]
@@ -873,7 +878,8 @@ fn a_pattern_quantity_a_parameter_lowers_leaves_the_thin_extrude_building() {
     run(&mut s, "parameters.add", json!({"name": "rows", "expression": "4", "unit": ""}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
     let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
-    let seed = line["curves"][0].as_str().unwrap_or_default().to_string();
+    let seed = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    assert!(!seed.is_empty(), "{line}");
     run(&mut s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": "rows", "spacing2": 10}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Outline", "thin": true, "thickness": 2, "distance": 10}));
@@ -882,7 +888,8 @@ fn a_pattern_quantity_a_parameter_lowers_leaves_the_thin_extrude_building() {
     run(&mut s, "parameters.change", json!({"name": "rows", "expression": "2"}));
     assert_eq!(errors(&s), Vec::<String>::new());
     close(volume(&mut s), 2.0 * 20.0 * 2.0 * 10.0);
-    // Raised again, the wall still builds.
+    // Raised again, the wall runs along all four rows again.
     run(&mut s, "parameters.change", json!({"name": "rows", "expression": "4"}));
     assert_eq!(errors(&s), Vec::<String>::new());
+    close(volume(&mut s), 4.0 * 20.0 * 2.0 * 10.0);
 }
