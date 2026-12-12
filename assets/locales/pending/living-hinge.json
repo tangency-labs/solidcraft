@@ -110,6 +110,9 @@
     "ui.living_hinge.report_band": "Quer zur Biegung {width}",
     "ui.living_hinge.report_slow": "{slots} Schlitze: mehr als {limit} zu schneiden dauert eine Weile"
   },
+  "fr": {
+    "cmd.solid_living_hinge": "Charnière souple"
+  },
   "he": {
     "cmd.solid_living_hinge": "ציר גמיש",
     "ui.living_hinge_title": "ציר גמיש",
