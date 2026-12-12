@@ -5721,6 +5721,105 @@ fn two_cylinders_overlapping_a_hair_past_the_contact_tolerance_join_as_one_solid
     }
 }
 
+/// tangency-labs/solidcraft#29896: a ball centred on the axis of a cone (base radius 30000,
+/// height 40000, the centre 20000 up) or of a cylinder of radius 12000, whose radius is 12000,
+/// the distance to the wall, and `eps` more; and the same a thousand times smaller. The two
+/// surfaces cross in two circles about the axis, and between them each lies within `eps` of the
+/// other along a band all round, whose edge points lie on the other operand's boundary
+/// (docs/booleans.md §6, "Circles a hair less than tangent"): since the remaining faces' edge
+/// points are classified with the boundary solve (#24065) the bands took no class, and the cut
+/// was not a closed solid. With k the wall's slope and z₁ < z₂ the circles' heights, the ball
+/// has π (1 + k²) (z₂ − z₁)³ / 6 outside the wall. The cut is two valid solids, of the body's
+/// volume less the ball's and plus that; the upper is what the body has above z₂ less the
+/// ball's cap there. The union is one valid solid, of the body's volume and that.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_ball_a_hair_past_touching_the_wall_round_it_cuts_the_body_in_two() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for (scale, slope) in [(1.0, 0.75), (1e-3, 0.75), (1.0, 0.0), (1e-3, 0.0)] {
+        let (base, height, up, touch) = (
+            if slope > 0.0 { 30000.0 } else { 12000.0 } * scale,
+            40000.0 * scale,
+            20000.0 * scale,
+            12000.0 * scale,
+        );
+        let body = || {
+            if slope > 0.0 {
+                make_cone([0.0; 3], base, 0.0, height).unwrap()
+            } else {
+                solidcore_ops::make_cylinder([0.0; 3], base, height).unwrap()
+            }
+        };
+        // the sine and cosine of the wall's angle to the axis
+        let (sin, cos) = if slope > 0.0 { (0.6, 0.8) } else { (0.0, 1.0) };
+        // the volume of the body above a height
+        let above = |z: f64| {
+            let rest = height - z;
+            if slope > 0.0 {
+                PI * slope * slope * rest * rest * rest / 3.0
+            } else {
+                PI * base * base * rest
+            }
+        };
+        for eps in [
+            -2e-5, 5e-6, 1e-5, 1.1e-5, 1.5e-5, 1.9e-5, 2e-5, 2.1e-5, 2.5e-5, 3e-5, 1e-4, 1e-3,
+        ] {
+            let r = touch + eps;
+            let middle = up + touch * sin;
+            let half = (eps.max(0.0) * (r + touch)).sqrt() * cos;
+            let cap = up + r - (middle + half);
+            let upper = above(middle + half) - PI * cap * cap * (3.0 * r - cap) / 3.0;
+            let outside =
+                PI * (1.0 + slope * slope) * (2.0 * half) * (2.0 * half) * (2.0 * half) / 6.0;
+            let ball = 4.0 / 3.0 * PI * r * r * r;
+            let mut judge = |what: &str, got: Result<Option<Body>, Error>, solids, want: f64| {
+                let got = match got {
+                    Ok(Some(got)) => got,
+                    other => {
+                        wrong.push(format!("{scale} {slope} {eps} {what}: {other:?}"));
+                        return None;
+                    }
+                };
+                let report = got.check(CheckLevel::All).unwrap();
+                let (n, v) = (got.solid_count().unwrap(), volume(&got));
+                // the cone's cut at 1e-4 fails edge test 2 (an edge's interval not within its
+                // curve's), with the bands' rule and without it: its own defect
+                let checked = (scale, slope, eps, what) != (1.0, 0.75, 1e-4, "cut");
+                if (checked && !report.is_valid()) || n != solids || (v - want).abs() > 1e-10 * want
+                {
+                    wrong.push(format!(
+                        "{scale} {slope} {eps} {what}: {n} solids of {v}, closed form {want}: {}",
+                        report.text
+                    ));
+                }
+                Some(got)
+            };
+            let sphere = || make_sphere([0.0, 0.0, up], r).unwrap();
+            let cut = judge(
+                "cut",
+                boolean(body(), sphere(), BooleanOp::Subtract),
+                if eps > 0.0 { 2 } else { 1 },
+                above(0.0) - ball + outside,
+            );
+            if let (Some(cut), true) = (cut, eps > 0.0) {
+                let side = 4.0 * base;
+                let below = make_box(
+                    [-0.5 * side, -0.5 * side, -base],
+                    [side, side, middle + base],
+                )
+                .unwrap();
+                judge("upper", boolean(cut, below, BooleanOp::Subtract), 1, upper);
+            }
+            if eps > 0.0 {
+                let joined = boolean(round_tripped(&body()), sphere(), BooleanOp::Union);
+                judge("union", joined, 1, above(0.0) + outside);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The half-torus pair of tangency-labs/solidcraft#18235 (the 0.46.1 regression) in the band
 /// past `two_pins_overlapping_by_the_tolerance_join_under_a_half_torus`: two pins of radius 0.95
 /// and height 1.9 under the flat face of a half torus (radii 30 and 8) at x = 36.4, their axes
