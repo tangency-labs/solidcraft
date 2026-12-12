@@ -14,6 +14,7 @@ use solidcraft_engine::{
     doc::{IDENTITY, Mat, ModelState},
     sketch::Wire,
 };
+use solidcraft_feature_ink::faces::{self as ink_faces, FaceHit};
 use solidcraft_kernel::{affine, points};
 
 use crate::ui_kit::BackingTooltipExt;
@@ -56,6 +57,19 @@ pub(crate) fn select_mode(app: &mut SolveApp, mode: Mode) -> bool {
     true
 }
 
+/// The face the brush keeps, as a selection to highlight, while Draw on faces is on. It is not
+/// in the model selection, so Delete and other commands never act on it.
+pub(crate) fn kept_face_highlight(app: &SolveApp) -> Option<Sel> {
+    let tool = app.tool.as_ref().filter(|tool| tool.kind == Kind::Brush3d)?;
+    let face = tool.brush.kept(app.preferences.brush_draw_on_faces)?;
+    Some(Sel::Face { body: face.body, index: face.face, point: tool.brush.face_point? })
+}
+
+/// Whether the brush shows its kept face's hint: a face was kept and Draw on faces is on.
+pub(crate) fn shows_kept_face(app: &SolveApp) -> bool {
+    kept_face_highlight(app).is_some()
+}
+
 pub(crate) fn editing(app: &SolveApp) -> bool {
     crate::workspace::focused_sketch(app).is_some_and(|sketch| {
         app.ink_sketches.get(&app.session.uid) == Some(&sketch)
@@ -69,6 +83,39 @@ pub(crate) struct Brush {
     erase: Option<Erase>,
     stroke: Option<Freehand>,
     depth: Option<Depth>,
+    /// The face that was selected when the brush started. While Draw on faces is on, every
+    /// stroke lies on it; the brush keeps it for itself, so the model selection stays clear.
+    face: Option<BrushFace>,
+    /// Where the kept face was picked, for its highlight.
+    face_point: Option<Vec3>,
+}
+
+/// A body face that strokes lie on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BrushFace {
+    body: String,
+    face: usize,
+}
+
+impl Brush {
+    /// Keep a face picked before the brush started, so strokes lie on it.
+    pub(crate) fn keep_face(&mut self, selection: &[Sel]) -> bool {
+        let [Sel::Face { body, index, point }] = selection else { return false };
+        self.face = Some(BrushFace { body: body.clone(), face: *index });
+        self.face_point = Some(*point);
+        true
+    }
+
+    /// The kept face, while Draw on faces is on. Off, every stroke lies on the sheet facing the
+    /// view, as it did before faces; the face stays kept for when it is turned back on.
+    fn kept(&self, on_faces: bool) -> Option<BrushFace> {
+        self.face.clone().filter(|_| on_faces)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_face(&self) -> bool {
+        self.face.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -122,6 +169,13 @@ struct Freehand {
     spacing: f32,
     diameter: f64,
     color: Option<[u8; 3]>,
+    /// The face the stroke lies on: the face picked before the brush started, or the face under
+    /// the pointer when the stroke started, with Draw on faces on.
+    face: Option<BrushFace>,
+    /// The stroke started on a face with Draw on faces and Follow curvature on and no face kept:
+    /// each sample lies on the model under it, so the stroke follows curved faces and runs on
+    /// from face to face.
+    on_model: bool,
 }
 
 pub(crate) fn ink_color(rgb: Option<[u8; 3]>) -> Color32 {
@@ -179,6 +233,39 @@ pub(crate) fn palette(app: &mut SolveApp, ui: &mut Ui) {
             select_mode(app, mode);
         }
         None => {}
+    }
+    let mut on_faces = app.preferences.brush_draw_on_faces;
+    let response =
+        crate::ui_kit::checkbox(ui, tr!("sketch.brush_3d.on_faces"), &mut on_faces).backing_on_hover_text(tr!("sketch.brush_3d.on_faces_help"));
+    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+    crate::scenario::publish_handle("brush_3d:on_faces", response.rect.center());
+    if response.changed() {
+        app.preferences.brush_draw_on_faces = on_faces;
+    }
+    // Follow curvature refines Draw on faces, so it is available only while that is on.
+    let mut follow = app.preferences.brush_follow_curvature;
+    let response = ui
+        .add_enabled_ui(app.preferences.brush_draw_on_faces, |ui| {
+            crate::ui_kit::checkbox(ui, tr!("sketch.brush_3d.follow_curvature"), &mut follow)
+                .backing_on_hover_text(tr!("sketch.brush_3d.follow_curvature_help"))
+        })
+        .inner;
+    crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+    crate::scenario::publish_handle("brush_3d:follow_curvature", response.rect.center());
+    if response.changed() {
+        app.preferences.brush_follow_curvature = follow;
+    }
+}
+
+/// The brush panel's Done: puts the brush down and, when the brush opened its own sketch for
+/// the strokes, finishes that sketch too. The strokes are kept, and the sketch panel does not
+/// take the brush panel's place.
+pub(crate) fn done(app: &mut SolveApp) {
+    // Only a sketch the brush created: a sketch the brush was started in stays open.
+    let own_sketch = crate::workspace::focused_sketch(app).is_some_and(|sketch| app.brush_sketches.get(&app.session.uid) == Some(&sketch));
+    crate::tools::finish(app);
+    if own_sketch {
+        app.finish_sketch();
     }
 }
 
@@ -345,6 +432,8 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     }
     let diameter = app.ink_diameter;
     let color = app.ink_color;
+    let on_faces = app.preferences.brush_draw_on_faces;
+    let follow = on_faces && app.preferences.brush_follow_curvature;
     if tool.brush.mode == Mode::PickColor {
         if let Some((color, diameter)) = sample_style(app, ui, proj, inside) {
             app.ink_color = Some(color);
@@ -373,21 +462,38 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     for event in events {
         let starts = matches!(event, Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. }
             if brush_can_start(app, proj, inside, pos));
+        // The face under the press itself. Hovering a face leaves its depth behind after the
+        // pointer leaves it; a stroke started past it takes that depth but does not lie on it.
+        let pressed_face = match &event {
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } if starts && on_faces => {
+                match depth_at(app, proj, *pos, ui.ctx(), None) {
+                    Some(Hit::Face { body, index, .. }) => Some(BrushFace { body, face: index }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         let Some(tool) = app.tool.as_mut().filter(|tool| tool.kind == Kind::Brush3d) else { break };
         match event {
             Event::PointerButton { pos, .. } if starts => {
                 let origin = tool.brush.depth.as_ref().map_or(proj.cam.target, Depth::point);
                 let (x, y, _) = proj.cam.basis();
                 let plane = Plane { origin, x, y };
+                // A kept face wins. Otherwise a stroke that starts on a face follows the model
+                // with Follow curvature on, or keeps to that face with it off.
+                let started_on = pressed_face;
+                let kept = tool.brush.kept(on_faces);
+                let on_model = kept.is_none() && follow && started_on.is_some();
+                let face = kept.or(started_on.filter(|_| !follow));
                 tool.brush.depth.get_or_insert(Depth::Point(origin));
-                tool.brush.stroke = Some(Freehand { plane, view: *proj, points: vec![pos], tip: pos, spacing: 4.0, diameter, color });
+                tool.brush.stroke = Some(Freehand { plane, view: *proj, points: vec![pos], tip: pos, spacing: 4.0, diameter, color, face, on_model });
             }
             Event::PointerMoved(pos) if let Some(stroke) = &mut tool.brush.stroke => stroke.sample(pos, stroke.spacing),
             Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } if let Some(mut stroke) = tool.brush.stroke.take() => {
                 let spacing = if stroke.points.len() == 1 { 3.0 } else { 1.0 };
                 stroke.sample(pos, spacing);
                 if stroke.points.len() >= 2 {
-                    commit_stroke(app, stroke);
+                    commit_stroke(app, stroke, ui.ctx());
                 }
             }
             Event::PointerGone => tool.brush.stroke = None,
@@ -396,7 +502,44 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
     }
 }
 
-fn commit_stroke(app: &mut SolveApp, mut stroke: Freehand) {
+fn commit_stroke(app: &mut SolveApp, mut stroke: Freehand, ctx: &egui::Context) {
+    let on_faces = match stroke.face.clone() {
+        Some(face) => Some(stroke.on_face(app, &face)),
+        None if stroke.on_model => Some(Some(stroke.on_model(app, ctx))),
+        None => None,
+    };
+    if let Some(runs) = on_faces {
+        // One stroke for each run of samples on the model, so a stroke never joins two faces
+        // across empty space.
+        let Some(runs) = runs else {
+            app.set_status(tr!("sketch.brush_3d.face_lost"), true);
+            return;
+        };
+        let strokes: Vec<_> = runs.into_iter().filter_map(|run| Some((*run.first()?, stroke.params(run)?))).collect();
+        if strokes.is_empty() {
+            // The face is there, but too little of the stroke crosses it to draw.
+            app.set_status(tr!("sketch.brush_3d.face_missed"), true);
+            return;
+        }
+        for (first, params) in strokes {
+            match app.run(COMMAND, params) {
+                Ok(reply) => {
+                    // The next stroke in empty space starts at this depth once the stroke is in the
+                    // sketch: not for a reply that waits for the agent's turn to end.
+                    let added = reply["curves"].as_array().is_some_and(|curves| !curves.is_empty()) && reply.get("queued").is_none();
+                    if added && let Some(tool) = app.tool.as_mut() {
+                        tool.brush.depth = Some(Depth::Point(first));
+                    }
+                    app.set_tool_hint(crate::tools::hint(COMMAND));
+                }
+                Err(error) => {
+                    app.set_status(error, true);
+                    return;
+                }
+            }
+        }
+        return;
+    }
     if let Some(depth) = app.tool.as_mut().and_then(|tool| tool.brush.depth.take()) {
         let Some(origin) = depth.resolve(app) else {
             app.set_status(tr!("sketch.brush_3d.depth_lost"), true);
@@ -514,14 +657,87 @@ impl Freehand {
     fn finish(self) -> Option<serde_json::Value> {
         let points: Vec<_> = self
             .points
-            .into_iter()
-            .filter_map(|pos| {
+            .iter()
+            .filter_map(|&pos| {
                 let (origin, direction) = self.view.ray(pos);
                 points::line_plane_point(&self.plane, origin, direction)
             })
             .collect();
+        self.params(points)
+    }
+
+    /// Where each sample meets `face`, lifted off it by half the stroke's diameter toward the
+    /// viewer, so the stroke lies on the face and is not hidden in it, in runs of samples that
+    /// meet it ([`ink_faces::lifted_runs`]). A sample that misses a flat face uses the face's
+    /// plane. A sample that misses a curved face ends a run. `None` when the face is gone.
+    fn on_face(&self, app: &SolveApp, face: &BrushFace) -> Option<Vec<Vec<Vec3>>> {
+        let world = crate::open_meshing::shown_world(app);
+        let body = &world.body(&face.body)?.body;
+        let mesh = body.is_mesh();
+        if !mesh && face.face >= body.face_count() {
+            return None;
+        }
+        let plane = if mesh { None } else { body.planar_face(face.face) };
+        let rays: Vec<_> = self.points.iter().map(|&pos| self.view.ray(pos)).collect();
+        let hits: Vec<_> = rays
+            .iter()
+            .zip(body.fire_rays(&rays))
+            .map(|(&(origin, direction), hit)| {
+                let hit = hit.ok().flatten().filter(|hit| mesh || hit.face == face.face);
+                match (&plane, hit) {
+                    // A flat face: the exact point on its plane, behind anything in front of it.
+                    (Some(plane), _) => ink_faces::plane_hit(plane, origin, direction).map(|(point, normal)| FaceHit { point, normal, body: 0 }),
+                    (None, Some(hit)) => Some(FaceHit { point: hit.point, normal: hit.normal, body: 0 }),
+                    (None, None) => None,
+                }
+            })
+            .collect();
+        Some(self.lifted(&rays, &hits))
+    }
+
+    /// Where each sample meets the model under it: the body the pointer picks there, hit by an
+    /// exact ray, lifted off its face as [`Freehand::on_face`] does. A sample over no body ends a
+    /// run; no runs when no sample meets the model.
+    fn on_model(&self, app: &SolveApp, ctx: &egui::Context) -> Vec<Vec<Vec3>> {
+        let world = crate::open_meshing::shown_world(app);
+        let section = viewport::section_planes(app);
+        let rays: Vec<_> = self.points.iter().map(|&pos| self.view.ray(pos)).collect();
+        // The pick (on the display mesh) only names the body under each sample; the point and
+        // the normal come from the body's exact faces.
+        let picked: Vec<Option<String>> = self
+            .points
+            .iter()
+            .map(|&pos| match crate::view_pick::brush_face(app, &world, &self.view, pos, &section, ctx) {
+                Some(Some(Hit::Face { body, .. })) => Some(body),
+                _ => None,
+            })
+            .collect();
+        let mut hits = vec![None; rays.len()];
+        let names: BTreeSet<&String> = picked.iter().flatten().collect();
+        for (index, name) in names.into_iter().enumerate() {
+            let Some(shown) = world.body(name) else { continue };
+            let samples: Vec<usize> = picked.iter().enumerate().filter(|(_, body)| body.as_ref() == Some(name)).map(|(i, _)| i).collect();
+            let these: Vec<_> = samples.iter().filter_map(|&i| rays.get(i).copied()).collect();
+            for (&i, hit) in samples.iter().zip(shown.body.fire_rays(&these)) {
+                if let (Some(slot), Ok(Some(hit))) = (hits.get_mut(i), hit) {
+                    *slot = Some(FaceHit { point: hit.point, normal: hit.normal, body: index });
+                }
+            }
+        }
+        self.lifted(&rays, &hits)
+    }
+
+    /// Each hit lifted by half the stroke's diameter toward the viewer, in runs of samples that
+    /// meet the model ([`ink_faces::lifted_runs`]).
+    fn lifted(&self, rays: &[(Vec3, Vec3)], hits: &[Option<FaceHit>]) -> Vec<Vec<Vec3>> {
+        let directions: Vec<_> = rays.iter().map(|&(_, direction)| direction).collect();
+        ink_faces::lifted_runs(&directions, hits, self.diameter * 0.5)
+    }
+
+    /// The command's parameters for the stroke through `points`.
+    fn params(&self, points: Vec<Vec3>) -> Option<serde_json::Value> {
         // Keep the visible shape while avoiding redundant spline spans.
-        let points_per_mm = ink_width_at(&self.view, render_width(&self.view, 1.0, 0.0), self.plane.origin);
+        let points_per_mm = ink_width_at(&self.view, render_width(&self.view, 1.0, 0.0), points.first().copied().unwrap_or(self.plane.origin));
         let tolerance = 0.75 / f64::from(points_per_mm.max(1e-6));
         let points = points::simplify_polyline(&points, tolerance, 1e-9);
         (points.len() >= 2).then(|| {
@@ -1188,6 +1404,7 @@ pub(crate) fn move_input(app: &mut SolveApp, ui: &Ui, proj: &Proj, response: &Re
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+    use cad_geom::det::DetMath;
 
     fn projection(h: &mut Harness, target: [f64; 3]) -> Proj {
         h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
@@ -1214,6 +1431,287 @@ mod tests {
             input(&mut h.app, ui, proj, true, false);
         })
         .drop_without_applying_deltas();
+    }
+
+    /// A 20 x 20 x 10 box seen from the iso view, its top face at z = 10 tilted to the screen,
+    /// with Draw on faces turned on.
+    fn box_view(h: &mut Harness) -> Proj {
+        h.app.preferences.brush_draw_on_faces = true;
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"iso"}})).unwrap();
+        h.step(&json!({"call":"ui.camera","params":{"target":[10, 10, 10],"distance":120}})).unwrap();
+        viewport::projection(&h.app, h.app.viewport.rect.unwrap())
+    }
+
+    /// Drags the brush across the box's top face, from x = `from` to x = `to` along y = 10.
+    fn stroke_across_top(h: &mut Harness, proj: &Proj, from: f64, to: f64) -> Vec<Vec3> {
+        let screen = |x: f64, y: f64| proj.to_screen(Vec3::new(x, y, 10.0)).unwrap();
+        let (start, end) = (screen(from, 10.0), screen(to, 10.0));
+        let events = vec![button(start, true), Event::PointerMoved(screen((from + to) / 2.0, 6.0)), Event::PointerMoved(end), button(end, false)];
+        brush_frame(h, proj, events);
+        let sketch = h.app.session.active_sketch.unwrap();
+        let wires = &h.app.session.doc.sketch(sketch).unwrap().wires;
+        assert_eq!(wires.len(), 1);
+        wires[0].fit.clone()
+    }
+
+    #[test]
+    fn a_stroke_started_on_a_tilted_face_lies_just_above_it() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        h.app.start(COMMAND);
+        let start = proj.to_screen(Vec3::new(4.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(depth_hover(&mut h.app, &proj, Some(start), &h.ctx), Some(Hit::Face { .. })));
+        let fit = stroke_across_top(&mut h, &proj, 4.0, 16.0);
+        // Half the 1 mm brush above the face, so the face does not hide the stroke.
+        assert!(fit.iter().all(|p| (p.z - 10.5).abs() < 1e-6), "{fit:?}");
+        let end = fit[fit.len() - 1];
+        assert!((end.x - 16.0).abs() < 1e-4 && (end.y - 10.0).abs() < 1e-4, "{end:?}");
+    }
+
+    #[test]
+    fn draw_on_faces_off_keeps_strokes_on_the_sheet_facing_the_view() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        h.app.preferences.brush_draw_on_faces = false;
+        h.app.start(COMMAND);
+        let start = proj.to_screen(Vec3::new(4.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(depth_hover(&mut h.app, &proj, Some(start), &h.ctx), Some(Hit::Face { .. })));
+        let fit = stroke_across_top(&mut h, &proj, 4.0, 16.0);
+        assert!((fit[0].z - 10.0).abs() < 1e-4, "{fit:?}");
+        assert!((fit[fit.len() - 1].z - 10.0).abs() > 0.1, "the sheet faces the view, not the face: {fit:?}");
+    }
+
+    /// Draw on faces and Follow curvature are modes of the brush kept for the next time, across
+    /// restarts too, as saved preferences that no Preferences page shows.
+    #[test]
+    fn draw_on_faces_and_follow_curvature_are_kept_for_the_next_time() {
+        let defaults = crate::prefs::Prefs::default();
+        assert!(!defaults.brush_draw_on_faces, "strokes lie on the sheet facing the view by default, as before faces");
+        assert!(!defaults.brush_follow_curvature, "Follow curvature is off by default");
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        h.app.start(COMMAND);
+        h.settle();
+        let at = crate::scenario::handle_at("brush_3d:on_faces").expect("the panel shows Draw on faces");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.brush_draw_on_faces, "the panel's checkbox sets the kept value");
+        h.settle();
+        let at = crate::scenario::handle_at("brush_3d:follow_curvature").expect("the panel shows Follow curvature");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.brush_follow_curvature, "the panel's checkbox sets the kept value");
+        h.call("ui.prefs", json!({"brush_draw_on_faces": false, "brush_follow_curvature": false}));
+        assert!(!h.app.preferences.brush_draw_on_faces && !h.app.preferences.brush_follow_curvature, "set through the control channel");
+    }
+
+    #[test]
+    fn a_face_picked_before_the_brush_is_kept_by_the_brush_and_takes_every_stroke() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        let face = top_face(&h, &proj);
+        h.app.session.selection = vec![face.clone()];
+        h.app.start(COMMAND);
+        // The brush keeps the face for itself and highlights it: the model selection is clear,
+        // so Delete or another command does not act on the face.
+        assert!(h.app.session.selection.is_empty());
+        assert!(h.app.tool.as_ref().is_some_and(|tool| tool.brush.kept_face()));
+        assert_eq!(kept_face_highlight(&h.app), Some(face.clone()));
+        assert!(h.app.highlighted().contains(&face));
+        let hint = h.app.status.as_ref().map(|(text, ..)| text.clone());
+        assert_eq!(hint.as_deref(), Some(tr!("sketch.hint.brush_3d_face")));
+        // Started past the face's edge, with no depth hovered: the stroke still lies on the face's plane.
+        let fit = stroke_across_top(&mut h, &proj, 30.0, 12.0);
+        assert!(fit.iter().all(|p| (p.z - 10.5).abs() < 1e-6), "{fit:?}");
+    }
+
+    /// The box's top face under the middle of its top, as a selection.
+    fn top_face(h: &Harness, proj: &Proj) -> Sel {
+        let start = proj.to_screen(Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let Some(Hit::Face { body, index, point }) = depth_at(&h.app, proj, start, &h.ctx, None) else { panic!("the top face is under the pointer") };
+        Sel::Face { body, index, point }
+    }
+
+    #[test]
+    fn with_draw_on_faces_off_a_kept_face_waits_and_strokes_face_the_view() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        h.app.session.selection = vec![top_face(&h, &proj)];
+        h.app.preferences.brush_draw_on_faces = false;
+        h.app.start(COMMAND);
+        assert!(h.app.session.selection.is_empty(), "the face leaves the model selection, as before faces");
+        assert_eq!(kept_face_highlight(&h.app), None, "no face highlight while Draw on faces is off");
+        let hint = h.app.status.as_ref().map(|(text, ..)| text.clone());
+        assert_eq!(hint, Some(crate::tools::hint(COMMAND)));
+        let fit = stroke_across_top(&mut h, &proj, 30.0, 12.0);
+        assert!(fit.iter().any(|p| (p.z - 10.5).abs() > 0.1), "on the sheet facing the view: {fit:?}");
+        // Turned back on, the kept face takes the next stroke.
+        h.app.preferences.brush_draw_on_faces = true;
+        assert!(kept_face_highlight(&h.app).is_some());
+        let screen = |x: f64| proj.to_screen(Vec3::new(x, 4.0, 10.0)).unwrap();
+        brush_frame(
+            &mut h,
+            &proj,
+            vec![button(screen(30.0), true), Event::PointerMoved(screen(20.0)), Event::PointerMoved(screen(12.0)), button(screen(12.0), false)],
+        );
+        let sketch = h.app.session.active_sketch.unwrap();
+        let wires = &h.app.session.doc.sketch(sketch).unwrap().wires;
+        assert_eq!(wires.len(), 2);
+        assert!(wires[1].fit.iter().all(|p| (p.z - 10.5).abs() < 1e-6), "{:?}", wires[1].fit);
+    }
+
+    #[test]
+    fn a_stroke_that_misses_a_kept_curved_face_says_so_and_keeps_the_depth() {
+        let mut h = Harness::new();
+        let (proj, facing) = cylinder_view(&mut h);
+        let side = Vec3::new(10.0 * facing.det_cos(), 10.0 * facing.det_sin(), 10.0);
+        let Some(Hit::Face { body, index, point }) = depth_at(&h.app, &proj, proj.to_screen(side).unwrap(), &h.ctx, None) else {
+            panic!("the side that faces the view is under the pointer")
+        };
+        h.app.session.selection = vec![Sel::Face { body, index, point }];
+        h.app.start(COMMAND);
+        let kept = Vec3::new(1.0, 2.0, 3.0);
+        h.app.tool.as_mut().unwrap().brush.depth = Some(Depth::Point(kept));
+        // A drag well clear of the cylinder: the face is still there, the stroke misses it.
+        let (a, b) =
+            (proj.rect.center() + egui::vec2(-proj.rect.width() * 0.4, 0.0), proj.rect.center() + egui::vec2(-proj.rect.width() * 0.3, 20.0));
+        brush_frame(&mut h, &proj, vec![button(a, true), Event::PointerMoved(b), button(b, false)]);
+        let sketch = h.app.session.active_sketch.unwrap();
+        assert!(h.app.session.doc.sketch(sketch).unwrap().wires.is_empty());
+        let status = h.app.status.as_ref().map(|(text, ..)| text.clone());
+        assert_eq!(status.as_deref(), Some(tr!("sketch.brush_3d.face_missed")), "not the deleted-face message");
+        let depth = h.app.tool.as_ref().and_then(|tool| tool.brush.depth.clone());
+        assert!(matches!(depth, Some(Depth::Point(point)) if point == kept), "{depth:?}");
+    }
+
+    #[test]
+    fn a_stroke_across_a_gap_between_two_bodies_is_two_strokes() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [30, 0, 0]})).unwrap();
+        h.app.preferences.brush_follow_curvature = true;
+        h.app.start(COMMAND);
+        let path: Vec<_> = (0..=20).map(|i| proj.to_screen(Vec3::new(5.0 + 2.0 * f64::from(i), 10.0, 10.0)).unwrap()).collect();
+        let mut events = vec![button(path[0], true)];
+        events.extend(path.iter().skip(1).map(|&pos| Event::PointerMoved(pos)));
+        events.push(button(path[path.len() - 1], false));
+        brush_frame(&mut h, &proj, events);
+        let sketch = h.app.session.active_sketch.unwrap();
+        let wires = &h.app.session.doc.sketch(sketch).unwrap().wires;
+        assert_eq!(wires.len(), 2, "one stroke on each box, none across the gap: {:?}", wires.iter().map(|w| &w.fit).collect::<Vec<_>>());
+        // The first box's points, its side wall's half a brush out from it at x = 20.5; the second
+        // box's points on its top. Nothing between.
+        assert!(wires[0].fit.iter().all(|p| p.x <= 20.5 + 1e-6), "{:?}", wires[0].fit);
+        assert!(wires[1].fit.iter().all(|p| p.x >= 30.0 - 1e-6 && (p.z - 10.5).abs() < 1e-6), "{:?}", wires[1].fit);
+    }
+
+    /// A cylinder of radius 10 and height 20 on the XY plane, seen from the iso view, and the
+    /// angle round its axis of the side that faces the view.
+    fn cylinder_view(h: &mut Harness) -> (Proj, f64) {
+        h.app.preferences.brush_draw_on_faces = true;
+        h.app.run("solid.cylinder", json!({"radius": 10, "height": 20})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"iso"}})).unwrap();
+        h.step(&json!({"call":"ui.camera","params":{"target":[0, 0, 10],"distance":120}})).unwrap();
+        let proj = viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let (_, toward_scene) = proj.ray(proj.rect.center());
+        (proj, (-toward_scene.y).det_atan2(-toward_scene.x))
+    }
+
+    /// Drags the brush through `path` (world points) and returns the one stroke's fit points.
+    fn stroke_through(h: &mut Harness, proj: &Proj, path: &[Vec3]) -> Vec<Vec3> {
+        let screen: Vec<_> = path.iter().map(|&p| proj.to_screen(p).unwrap()).collect();
+        let (first, last) = (screen[0], screen[screen.len() - 1]);
+        let mut events = vec![button(first, true)];
+        events.extend(screen.iter().skip(1).map(|&pos| Event::PointerMoved(pos)));
+        events.push(button(last, false));
+        brush_frame(h, proj, events);
+        let sketch = h.app.session.active_sketch.unwrap();
+        let wires = &h.app.session.doc.sketch(sketch).unwrap().wires;
+        assert_eq!(wires.len(), 1);
+        wires[0].fit.clone()
+    }
+
+    #[test]
+    fn a_stroke_on_a_curved_face_follows_the_curve() {
+        let mut h = Harness::new();
+        let (proj, facing) = cylinder_view(&mut h);
+        h.app.preferences.brush_follow_curvature = true;
+        h.app.start(COMMAND);
+        let side = |angle: f64, z: f64| Vec3::new(10.0 * angle.det_cos(), 10.0 * angle.det_sin(), z);
+        let path: Vec<_> = (0..=12).map(|i| side(facing - 0.6 + 0.1 * f64::from(i), 10.0 + 4.0 * (f64::from(i) * 0.5).det_sin())).collect();
+        assert!(matches!(depth_hover(&mut h.app, &proj, proj.to_screen(path[0]), &h.ctx), Some(Hit::Face { .. })));
+        let fit = stroke_through(&mut h, &proj, &path);
+        // Every point half the 1 mm brush off the curved face, out along its radius.
+        let radius = |p: &Vec3| p.x.det_hypot(p.y);
+        assert!(fit.len() > 2 && fit.iter().all(|p| (radius(p) - 10.5).abs() < 1e-6), "{fit:?}");
+    }
+
+    /// A stroke from the middle of the cylinder's top, out over the rim and down the side that
+    /// faces the view, drawn with Follow curvature set to `follow`: its fit points.
+    fn stroke_over_the_rim(follow: bool) -> Vec<Vec3> {
+        let mut h = Harness::new();
+        let (proj, facing) = cylinder_view(&mut h);
+        h.app.preferences.brush_follow_curvature = follow;
+        h.app.start(COMMAND);
+        let (c, s) = (facing.det_cos(), facing.det_sin());
+        let mut path: Vec<_> = (0..=8).map(|i| Vec3::new(c * f64::from(i), s * f64::from(i), 20.0)).collect();
+        path.extend((1..=8).map(|i| Vec3::new(10.0 * c, 10.0 * s, 20.0 - 1.5 * f64::from(i))));
+        assert!(matches!(depth_hover(&mut h.app, &proj, proj.to_screen(path[0]), &h.ctx), Some(Hit::Face { .. })));
+        stroke_through(&mut h, &proj, &path)
+    }
+
+    #[test]
+    fn follow_curvature_runs_a_stroke_on_from_a_flat_face_onto_a_curved_one() {
+        let fit = stroke_over_the_rim(true);
+        let (first, last) = (fit[0], fit[fit.len() - 1]);
+        assert!((first.z - 20.5).abs() < 1e-6, "the stroke starts half the brush above the top: {fit:?}");
+        assert!((last.x.det_hypot(last.y) - 10.5).abs() < 1e-6, "and ends half the brush off the side: {fit:?}");
+        assert!(fit.iter().all(|p| p.z <= 20.5 + 1e-6 && p.x.det_hypot(p.y) <= 10.5 + 1e-6), "no point leaves the cylinder: {fit:?}");
+    }
+
+    #[test]
+    fn without_follow_curvature_a_stroke_keeps_to_the_face_it_starts_on() {
+        let fit = stroke_over_the_rim(false);
+        // The flat top's plane, half the brush above it, past the rim too.
+        assert!(fit.iter().all(|p| (p.z - 20.5).abs() < 1e-6), "{fit:?}");
+        let last = fit[fit.len() - 1];
+        assert!(last.x.det_hypot(last.y) > 10.5, "the stroke runs on past the rim on the top's plane: {fit:?}");
+    }
+
+    #[test]
+    fn done_keeps_the_strokes_and_closes_the_brush_sketch() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        h.app.start(COMMAND);
+        let sketch = h.app.session.active_sketch.expect("the brush opens a sketch for its strokes");
+        let start = proj.to_screen(Vec3::new(4.0, 10.0, 10.0)).unwrap();
+        assert!(matches!(depth_hover(&mut h.app, &proj, Some(start), &h.ctx), Some(Hit::Face { .. })));
+        stroke_across_top(&mut h, &proj, 4.0, 16.0);
+        done(&mut h.app);
+        assert!(h.app.tool.is_none());
+        assert!(h.app.session.active_sketch.is_none(), "Done finishes the brush's sketch, so the sketch panel does not open");
+        assert_eq!(h.app.session.doc.sketch(sketch).unwrap().wires.len(), 1, "the stroke is kept");
+    }
+
+    #[test]
+    fn done_leaves_a_sketch_the_brush_was_started_in_open() {
+        let mut h = Harness::new();
+        let proj = box_view(&mut h);
+        let sketch = h.app.run("sketch.create3d", json!({"name": "Mine"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.start(COMMAND);
+        assert_eq!(h.app.session.active_sketch, Some(sketch), "the brush draws in the open sketch");
+        stroke_across_top(&mut h, &proj, 4.0, 16.0);
+        done(&mut h.app);
+        assert!(h.app.tool.is_none());
+        assert_eq!(h.app.session.active_sketch, Some(sketch), "the sketch the brush was started in stays open");
+        // Started again in a sketch it created, Done finishes that one, also after a restart.
+        h.app.finish_sketch();
+        h.app.start(COMMAND);
+        let own = h.app.session.active_sketch.unwrap();
+        crate::tools::finish(&mut h.app);
+        h.app.start(COMMAND);
+        assert_eq!(h.app.session.active_sketch, Some(own));
+        done(&mut h.app);
+        assert!(h.app.session.active_sketch.is_none());
     }
 
     #[test]
