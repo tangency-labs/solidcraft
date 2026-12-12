@@ -146,7 +146,15 @@ pub fn delete_fillet_chain(
     let (copy, input) = body.copy_with_order(order)?;
     let selected = each_once(&input.faces, faces)?;
     let mut brep = copy.into_inner();
+    // the faces beside the selected ones: a cap across a round's end that the removal leaves
+    // with no area goes with the round
+    let mut beside = HashSet::new();
     let made = crate::session::run_on("delete_fillet_chain", &[("brep", body)], |k| {
+        for &f in &selected {
+            for e in face4::edges(&brep, f, None, false, None)? {
+                beside.extend(edge::faces(&brep, e, None)?);
+            }
+        }
         let expect = Expect::under(k, &mut brep, Proof::default(), Contract::Closed)?;
         let editing = brep.editing_enabled();
         brep.set_editing_enabled(true);
@@ -165,7 +173,8 @@ pub fn delete_fillet_chain(
     let Some(made) = made else { return Ok(None) };
     let (record, output) = Body::new(made).to_record()?;
     // Both orders describe the very same copy, before and after the edit. Only the selected
-    // faces may have gone; every remaining face must be one that was there before.
+    // faces, and faces beside them, may have gone; every remaining face must be one that was
+    // there before.
     let mut originals = input.record_faces();
     for face in selected {
         originals.remove(&face);
@@ -176,7 +185,7 @@ pub fn delete_fillet_chain(
         .map(|f| originals.remove(f).map(|i| i as usize))
         .collect::<Option<Vec<_>>>()
         .ok_or(Error::Exception)?;
-    if !originals.is_empty() {
+    if originals.keys().any(|f| !beside.contains(f)) {
         return Err(Error::Exception);
     }
     // More than one record edge can represent one kernel edge where solids touch. Its

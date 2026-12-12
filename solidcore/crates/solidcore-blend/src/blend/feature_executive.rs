@@ -108,7 +108,7 @@ use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
-use crate::math::Point3;
+use crate::math::{Point3, Vec3};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p3::{
     FaceBreps, FaceIntersectOptions, FaceIntersection, IntersectObjects,
@@ -288,6 +288,151 @@ impl FeatureLoop {
     }
 }
 
+/// Not upstream: a face along a loop that the base patch closes with a flat cap in a plane
+/// instead of extending it. A round removed from the middle of a tangent chain leaves the next
+/// round running smoothly into the gap at one of its ends, where its extension only touches
+/// the others; the cap across the round's end, in the plane of that end, closes the gap there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndCap {
+    /// The face along the loop that is capped rather than extended.
+    pub face: FaceId,
+    /// The centre of the round's end section, in the cap's plane.
+    pub origin: Point3,
+    /// The cap plane's unit normal.
+    pub normal: Vec3,
+    /// The radius of the round's end section: the cap is open within that circle, so the
+    /// section's arc along the loop bounds the piece of the cap the patch keeps.
+    pub radius: f64,
+}
+
+/// Not upstream: a round's surface as [`round_section`] reads it, from its frame (an origin and
+/// the frame's x and y axes, its axis their cross product).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RoundSurface {
+    /// Radius `radius` about the axis through `origin`.
+    Cylinder {
+        /// A point of the axis.
+        origin: Point3,
+        /// The frame's x axis.
+        x_axis: Vec3,
+        /// The frame's y axis.
+        y_axis: Vec3,
+        /// The radius.
+        radius: f64,
+    },
+    /// Circles of `minor_radius` about the spine, the circle of `major_radius` about `centre`
+    /// square to the axis.
+    Torus {
+        /// The centre of the spine.
+        centre: Point3,
+        /// The frame's x axis.
+        x_axis: Vec3,
+        /// The frame's y axis.
+        y_axis: Vec3,
+        /// The spine's radius.
+        major_radius: f64,
+        /// The sections' radius (its sign ignored).
+        minor_radius: f64,
+    },
+}
+
+/// Not upstream: one of a round's sections, a circle square to its run: its centre, the unit
+/// normal of its plane and its radius. A cylinder's sections are the circles of its radius about
+/// its axis, square to it; a torus's the circles of its minor radius about its spine, in the
+/// planes through its axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundSection {
+    /// The circle's centre.
+    pub centre: Point3,
+    /// The unit normal of its plane.
+    pub normal: Vec3,
+    /// Its radius.
+    pub radius: f64,
+}
+
+impl RoundSection {
+    /// Whether the two sections lie in one plane within `tol`.
+    #[must_use]
+    pub fn same_plane(&self, other: &Self, tol: f64) -> bool {
+        self.normal.cross(other.normal).length() <= tol
+            && (other.centre - self.centre).dot(self.normal).abs() <= tol
+    }
+
+    /// The cap across the round's end at this section, closing face `face`.
+    #[must_use]
+    pub fn cap(&self, face: FaceId) -> EndCap {
+        EndCap {
+            face,
+            origin: self.centre,
+            normal: self.normal,
+            radius: self.radius,
+        }
+    }
+}
+
+/// Not upstream: the tolerance an edge's points are tested on a round's section with, ten times
+/// the larger of the body's and the edge's.
+#[must_use]
+pub fn round_section_tolerance(body: f64, edge: f64) -> f64 {
+    10.0 * body.max(edge)
+}
+
+/// Not upstream: the section of `surface` that every one of `points` lies on within `tol`;
+/// `None` when they are not on one of its sections (or the frame has no axis).
+#[must_use]
+pub fn round_section(surface: &RoundSurface, points: &[Point3], tol: f64) -> Option<RoundSection> {
+    let first = *points.first()?;
+    match *surface {
+        RoundSurface::Cylinder {
+            origin,
+            x_axis,
+            y_axis,
+            radius,
+        } => {
+            let z = x_axis.cross(y_axis).unitize().ok()?;
+            let station = (first - origin).dot(z);
+            points
+                .iter()
+                .all(|&q| {
+                    let along = (q - origin).dot(z);
+                    let off = (q - origin) - z * along;
+                    (along - station).abs() <= tol && (off.length() - radius).abs() <= tol
+                })
+                .then_some(RoundSection {
+                    centre: origin + z * station,
+                    normal: z,
+                    radius,
+                })
+        }
+        RoundSurface::Torus {
+            centre,
+            x_axis,
+            y_axis,
+            major_radius,
+            minor_radius,
+        } => {
+            let z = x_axis.cross(y_axis).unitize().ok()?;
+            let flat = (first - centre) - z * (first - centre).dot(z);
+            let out = flat.unitize().ok()?;
+            let normal = z.cross(out).unitize().ok()?;
+            let spine = centre + out * major_radius;
+            let minor = minor_radius.abs();
+            points
+                .iter()
+                .all(|&q| {
+                    (q - centre).dot(normal).abs() <= tol
+                        && (q - centre).dot(out) > 0.0
+                        && ((q - spine).length() - minor).abs() <= tol
+                })
+                .then_some(RoundSection {
+                    centre: spine,
+                    normal,
+                    radius: minor,
+                })
+        }
+    }
+}
+
 /// A feature: connected faces of a B-rep bounded by feature loops (`SmFeature`).
 #[derive(Debug, Default)]
 #[allow(clippy::struct_excessive_bools)] // upstream's SmFeature flags
@@ -319,6 +464,9 @@ pub struct Feature {
     pub trimmed_crossing_base_patches: bool,
     /// `m_bUseBPatchForF`.
     pub use_b_patch_for_f: bool,
+    /// Not upstream: the faces of the base along the loops capped, not extended, by the base
+    /// patch ([`EndCap`]).
+    pub end_caps: Vec<EndCap>,
 }
 
 impl Feature {
@@ -511,6 +659,14 @@ impl<'a> FeatureExecutive<'a> {
     pub fn set_base_ext_dist(&mut self, ext_distance: f64) {
         for f in &mut self.features {
             f.set_base_ext_dist(ext_distance);
+        }
+    }
+
+    /// Not upstream: every feature's base patch caps `caps`' faces instead of extending them
+    /// ([`EndCap`]).
+    pub fn set_end_caps(&mut self, caps: &[EndCap]) {
+        for f in &mut self.features {
+            f.end_caps = caps.to_vec();
         }
     }
 
@@ -1552,8 +1708,14 @@ fn build_patch(
         crate::topology::brep::p2::set_tolerance(k, &mut patch, tol, true, true)?;
         let save_patch = patch.editing_enabled();
         patch.set_editing_enabled(true);
+        // the caps name faces of the base: only a patch built from the base takes them
+        let caps = if base_is_source {
+            feature.end_caps.clone()
+        } else {
+            Vec::new()
+        };
         let src = side_brep_mut(base, feature, source)?;
-        let r = rebuild_brep(k, &mut patch, &edges, rebuild_type, ext_dist, src);
+        let r = rebuild_brep(k, &mut patch, &edges, rebuild_type, ext_dist, &caps, src);
         patch.set_editing_enabled(save_patch);
         // SER_MSG(.., "Could not build patch for void"): the patch is deleted
         match r {
@@ -2332,6 +2494,7 @@ fn rebuild_brep(
     loop_edges: &[EdgeId],
     rebuild_type: RebuildBrepType,
     ext_dist: f64,
+    caps: &[EndCap],
     source: &mut Brep,
 ) -> Result<Option<f64>> {
     // If rebuilding from surface, use the InnerLoop method if possible
@@ -2354,7 +2517,7 @@ fn rebuild_brep(
             Ok(None)
         }
         RebuildBrepType::ExtendSurface => {
-            ext_surface_rebuild(k, patch, source, loop_edges, ext_dist).map(Some)
+            ext_surface_rebuild(k, patch, source, loop_edges, ext_dist, caps).map(Some)
         }
         RebuildBrepType::None | RebuildBrepType::FromOtherBrep => Ok(None),
     }
@@ -2396,6 +2559,54 @@ fn planar_cap_rebuild(k: &mut Kernel, patch: &mut Brep, loop_curves: &[LoopCurve
     Ok(())
 }
 
+/// Two unit directions square to each other in `cap`'s plane.
+fn cap_axes(cap: &EndCap) -> Result<(Vec3, Vec3)> {
+    let n = cap.normal.unitize()?;
+    // across from the axis the normal is least along
+    let least = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
+        Vec3::X
+    } else if n.y.abs() <= n.z.abs() {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let u = n.cross(least).unitize()?;
+    Ok((u, n.cross(u)))
+}
+
+/// The whole circle of `cap`'s round section.
+fn cap_section(k: &Kernel, cap: &EndCap) -> Result<Curve> {
+    let (u, v) = cap_axes(cap)?;
+    let circle = crate::curve::ellipse::Ellipse::new_circle(
+        k,
+        cap.origin,
+        u,
+        v,
+        // the ellipse's domain is in degrees
+        Extent1d::from_min_max(0.0, 360.0),
+        cap.radius,
+        &crate::curve::ellipse::EllipseOptions::default(),
+    )?;
+    Ok(Curve::from(circle))
+}
+
+/// The four sides of the square `reach` either way of `cap`'s origin in its plane.
+fn cap_square(cap: &EndCap, reach: f64) -> Result<Vec<Curve>> {
+    let (u, v) = cap_axes(cap)?;
+    let corner = |a: f64, b: f64| cap.origin + u * (a * reach) + v * (b * reach);
+    let corners = [
+        corner(-1.0, -1.0),
+        corner(1.0, -1.0),
+        corner(1.0, 1.0),
+        corner(-1.0, 1.0),
+    ];
+    Ok(corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| Curve::from(crate::curve::line::Line::from_points(a, b, 3)))
+        .collect())
+}
+
 /// The requested extension, or twice the loop's box size for the automatic distance.
 fn extension_distance(k: &Kernel, source: &Brep, loop_edges: &[EdgeId], requested: f64) -> f64 {
     if requested < 0.0 {
@@ -2420,6 +2631,7 @@ fn ext_surface_rebuild(
     source: &mut Brep,
     loop_edges: &[EdgeId],
     ext_dist: f64,
+    caps: &[EndCap],
 ) -> Result<f64> {
     let tol = source.tolerance();
     let mut faces: Vec<FaceId> = Vec::new();
@@ -2440,6 +2652,14 @@ fn ext_surface_rebuild(
 
     // Set the distance to extend surfaces
     let ext = extension_distance(k, source, loop_edges, ext_dist);
+    // not upstream: a cap reaches as far round its centre as the extensions reach past the loop
+    let cap_reach = {
+        let mut bounds = Extent3d::new();
+        for &e in loop_edges {
+            bounds = edge_box(k, source, e).union(&bounds);
+        }
+        ext + bounds.max_length()
+    };
 
     for (&face, &pe) in faces.iter().zip(&face_loop_edge) {
         // make a brep for the new face
@@ -2455,7 +2675,16 @@ fn ext_surface_rebuild(
             .filter(|e| outer_edges.contains(e))
             .collect();
 
-        if common.is_empty() {
+        if let Some(cap) = caps.iter().find(|c| c.face == face) {
+            // not upstream: a flat cap in the plane across the face's end, square round its
+            // centre, in place of the face's extension; the trim cuts it to the loop
+            planar_face(k, &mut face_brep, &cap_square(cap, cap_reach)?, tol)?;
+            let mut section = new_brep(k)?;
+            crate::topology::brep::p2::set_tolerance(k, &mut section, tol, true, true)?;
+            section.set_editing_enabled(true);
+            planar_face(k, &mut section, &[cap_section(k, cap)?], tol)?;
+            face_brep = manifold_xor(k, face_brep, section)?;
+        } else if common.is_empty() {
             // Get an edge on this face that is part of crLoopEdges: `pe`, the first loop
             // edge the face was collected from
 

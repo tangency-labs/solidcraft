@@ -136,6 +136,36 @@ impl Cylinder {
         (pts.iter().all(|p| on(*p)) && (self.height(b) - h).abs() <= tol)
             .then(|| (self.centre_at(a), mid - (a + b) * 0.5))
     }
+
+    /// The section of the cylinder by the plane through `a` and `b` with normal `n`, from `a`
+    /// to `b` (both on the cylinder and the plane), exactly: an elliptic arc as a rational
+    /// quadratic (t from 0 to 1). `None` for a ruling, a circle's half or more, or a plane along
+    /// the axis.
+    #[must_use]
+    pub fn plane_section(
+        &self,
+        n: Vec3,
+        a: Vec3,
+        b: Vec3,
+        tol: f64,
+    ) -> Option<super::cone_gap::ConicArc> {
+        if self.runs_along_axis(a, b, tol) {
+            return None;
+        }
+        let off = |p: Vec3| {
+            let w = p - self.origin;
+            w - self.axis * w.dot(self.axis)
+        };
+        super::cone_gap::conic_arc(
+            |p| off(p).dot(off(p)) - self.radius * self.radius,
+            |p| off(p) * 2.0,
+            |p, t| self.on_wall(p, t),
+            n,
+            a,
+            b,
+            tol,
+        )
+    }
 }
 
 /// The line where planes `n1·x = d1` and `n2·x = d2` (unit normals) meet: a point and its unit
@@ -551,6 +581,34 @@ mod tests {
             c.round_side(&pts, at(0.0, 5.0), at(90.0, 6.0), 1e-9)
                 .is_none(),
             "b off the height"
+        );
+    }
+
+    #[test]
+    fn a_slanted_plane_cuts_the_cylinder_in_an_exact_elliptic_arc() {
+        let c = cylinder();
+        // The plane z = x tilts 45 degrees to the axis: its section is an ellipse.
+        let n = Vec3::new(1.0, 0.0, -1.0) * (1.0 / det::sqrt(2.0));
+        let (a, b) = (Vec3::new(2.0, 0.0, 2.0), Vec3::new(0.0, 2.0, 0.0));
+        let arc = c.plane_section(n, a, b, 1e-9).expect("an elliptic arc");
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            let basis = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let mut h = [0.0; 4];
+            for (row, bw) in arc.iter().zip(basis) {
+                for (x, r) in h.iter_mut().zip(row) {
+                    *x += bw * r;
+                }
+            }
+            let p = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+            assert!(c.on_wall(p, 1e-9), "{p:?} off the wall");
+            assert!((p.x - p.z).abs() <= 1e-9, "{p:?} off the plane");
+            assert!(p.x >= -1e-9 && p.y >= -1e-9, "{p:?} on the far side");
+        }
+        assert!(
+            c.plane_section(n, Vec3::new(2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 5.0), 1e-9)
+                .is_none(),
+            "a ruling"
         );
     }
 }
