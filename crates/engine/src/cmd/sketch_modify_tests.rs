@@ -3850,6 +3850,34 @@ fn centerline_is_left_out_of_profiles() {
     let _ = l;
 }
 
+// A radius-10, height-20 cylinder sector: V = π r² h × 150/360.
+#[test]
+fn revolve_centerline_boundary_closes_only_for_its_axis() {
+    for line_type in ["sketch.centerline", "sketch.construction"] {
+        for qualified in [false, true] {
+            let mut s = new_sketch();
+            let sketch_id = s.active_sketch.unwrap();
+            let outline = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]], "closed": true}));
+            let axis = ids(&outline["curves"])[3].clone();
+            run(&mut s, line_type, json!({"curves": [axis], "value": true}));
+            assert!(profiles(&s).is_empty());
+            run(&mut s, "sketch.finish", json!({}));
+            let error = s.execute("solid.extrude", &json!({"sketch": sketch_id, "distance": 5})).unwrap_err().to_string();
+            assert!(error.contains("no closed profiles"), "{error}");
+            // A coincident origin axis must not promote an unselected construction line.
+            assert!(s.execute("solid.revolve", &json!({"sketch": sketch_id, "axis": "y", "angle": "150 deg"})).is_err());
+            let axis_param = if qualified { json!({"sketch": sketch_id, "curve": axis}) } else { json!(axis) };
+            run(&mut s, "solid.revolve", json!({"sketch": sketch_id, "axis": axis_param, "angle": "150 deg"}));
+            let expected = std::f64::consts::PI * 10.0 * 10.0 * 20.0 * 150.0 / 360.0;
+            let measured = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((measured - expected).abs() < expected * 1e-6, "{line_type}: {measured} != {expected}");
+            assert!(s.model.state().sketch(sketch_id).unwrap().profiles.is_empty());
+            let error = s.execute("solid.extrude", &json!({"sketch": sketch_id, "distance": 5})).unwrap_err().to_string();
+            assert!(error.contains("no closed profiles"), "{error}");
+        }
+    }
+}
+
 #[test]
 fn free_form_profiles_extrude_exactly() {
     let pi = std::f64::consts::PI;
