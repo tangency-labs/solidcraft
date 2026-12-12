@@ -3424,7 +3424,7 @@ struct FeetAhead<'a, 'l> {
 }
 
 impl<'a, 'l> FeetAhead<'a, 'l> {
-    fn new(k: &'a Kernel, fc: &FeetCtx<'a, 'l>, which: Vec<usize>) -> Self {
+    fn new<'c: 'a>(k: &'a Kernel, fc: &FeetCtx<'c, 'l>, which: Vec<usize>) -> Self {
         // a blend by its definition caches the stations it solves in its own copy, one
         // for the span: its models are taken in the level's order, not ahead
         let on =
