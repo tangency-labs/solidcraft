@@ -4646,6 +4646,229 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
     );
 }
 
+#[test]
+fn revolve_near_axis_profile_stays_valid_solid() {
+    use solidcore_ops::session;
+
+    // Exact revolved volume of [[r, -90], [95, -20], [120, 0], [r, 0]] about Z:
+    // two outer frustums (heights 70 and 20) minus the inner bore cylinder (height 90).
+    let expected_volume = |r: f64| {
+        (PI * 70.0 / 3.0) * (r * r + 95.0 * r + 95.0 * 95.0)
+            + (PI * 20.0 / 3.0) * (95.0 * 95.0 + 95.0 * 120.0 + 120.0 * 120.0)
+            - PI * r * r * 90.0
+    };
+    let four_line_profile = |r: f64| -> Vec<Curve> {
+        let p = [
+            [r, 0.0, -90.0],
+            [95.0, 0.0, -20.0],
+            [120.0, 0.0, 0.0],
+            [r, 0.0, 0.0],
+        ];
+        (0..4)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 4],
+            })
+            .collect()
+    };
+
+    // With all opt-in fixes enabled, every radius from 1e-2 down to 0 (straddling the
+    // sub-tolerance circle-collapse boundary around tol / (4 * sqrt(2)) ≈ 1.768e-6) must
+    // yield one valid manifold solid with the exact Pappus volume (#31024).
+    rig_fixes();
+    for r in [
+        1e-2, 1e-3, 1e-4, 1e-5, 2e-6, 1.768e-6, 1.767e-6, 1.7e-6, 1e-6, 7e-7, 6e-7, 5e-7, 1e-7,
+        1e-9, 0.0,
+    ] {
+        let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
+            .unwrap_or_else(|e| panic!("revolve failed for r={r:e}: {e:?}"));
+        let rep = body.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "revolve invalid for r={r:e}: {}", rep.text);
+        assert!(body.is_manifold_solid().unwrap(), "r={r:e} not manifold");
+        assert_eq!(body.solid_count().unwrap(), 1, "r={r:e} solid count");
+        let vol = body.volume(1e-7).unwrap();
+        let want = expected_volume(r);
+        assert!(
+            rel(vol, want) < 1e-6,
+            "r={r:e}: volume {vol} != expected {want}"
+        );
+    }
+
+    // A closed 3-line triangle with a single vertex inside the collapse band (no vertical
+    // axis edge and no planar cap) must also snap both slanted cones cleanly to the axis.
+    for r in [1e-4, 1e-6, 5e-7, 0.0] {
+        let p = [[r, 0.0, 0.0], [20.0, 0.0, -10.0], [20.0, 0.0, 10.0]];
+        let tri: Vec<Curve> = (0..3)
+            .map(|i| Curve::Line {
+                start: p[i],
+                end: p[(i + 1) % 3],
+            })
+            .collect();
+        let body = revolve(&tri, [0.0; 3], Z, TAU, true)
+            .unwrap_or_else(|e| panic!("triangle revolve failed for r={r:e}: {e:?}"));
+        let rep = body.check(CheckLevel::All).unwrap();
+        assert!(
+            rep.is_valid(),
+            "triangle revolve invalid for r={r:e}: {}",
+            rep.text
+        );
+        assert!(
+            body.is_manifold_solid().unwrap(),
+            "tri r={r:e} not manifold"
+        );
+        assert_eq!(body.solid_count().unwrap(), 1, "tri r={r:e} solid count");
+        // Cylinder of radius 20, height 20 minus two frustums of height 10 from r to 20.
+        let frustum = (PI * 10.0 / 3.0) * (r * r + 20.0 * r + 20.0 * 20.0);
+        let want = PI * 20.0 * 20.0 * 20.0 - 2.0 * frustum;
+        let vol = body.volume(1e-7).unwrap();
+        assert!(
+            rel(vol, want) < 1e-5,
+            "tri r={r:e}: volume {vol} != expected {want}"
+        );
+    }
+
+    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes
+    // (larger near-axis radii such as r = 1e-3 without `keep_exact_pcurves` are tracked
+    // separately in #31024).
+    session::set_thread_fixes([]).unwrap();
+    for r in [1.7e-6, 1e-6, 5e-7, 0.0] {
+        let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
+            .unwrap_or_else(|e| panic!("no-fixes revolve failed for r={r:e}: {e:?}"));
+        let rep = body.check(CheckLevel::All).unwrap();
+        assert!(
+            rep.is_valid(),
+            "no-fixes revolve invalid for r={r:e}: {}",
+            rep.text
+        );
+        assert!(body.is_manifold_solid().unwrap());
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let vol = body.volume(1e-7).unwrap();
+        let want = expected_volume(r);
+        assert!(
+            rel(vol, want) < 1e-6,
+            "no-fixes r={r:e}: volume {vol} != expected {want}"
+        );
+    }
+}
+
+/// #31025: circular rims of round holes extruded through a planar plate must be bounded
+/// against their coaxial cylinder walls in closed form (`0` bisection pieces) rather than
+/// falling through to ~2,460-piece bisection per rim.
+#[test]
+fn extruded_round_hole_rims_bound_against_cylinder_walls_in_zero_pieces() {
+    use solidcore::curve::curve::p2::CurveKind;
+    use solidcore::query::curve_surface_gap::curve_face_gap_bound_within_counted;
+    use solidcore::topology::{edge, edgeuse::p3::fit_tolerance};
+    use solidcore_ops::session;
+
+    rig_fixes();
+
+    let plate = |w: f64, h: f64, n: usize| {
+        let mut curves = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [w, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [w, 0.0, 0.0],
+                end: [w, h, 0.0],
+            },
+            Curve::Line {
+                start: [w, h, 0.0],
+                end: [0.0, h, 0.0],
+            },
+            Curve::Line {
+                start: [0.0, h, 0.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let (dx, dy) = (w / (n as f64 + 1.0), h / (n as f64 + 1.0));
+        for i in 1..=n {
+            for j in 1..=n {
+                curves.push(Curve::Arc {
+                    center: [i as f64 * dx, j as f64 * dy, 0.0],
+                    axis: [0.0, 0.0, -1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 3.0,
+                    start: 0.0,
+                    end: TAU,
+                });
+            }
+        }
+        curves
+    };
+
+    for (w, h, n) in [
+        (600.0, 300.0, 1usize),
+        (600.0, 300.0, 3),
+        (600.0, 300.0, 10),
+    ] {
+        let profile = plate(w, h, n);
+        let body = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "{w}x{h} {n}x{n}: {}", chk.text);
+        let holes = n * n;
+        assert_eq!(body.counts().unwrap()[0], 6 + holes);
+        let want = w * h * 10.0 - (holes as f64) * PI * 9.0 * 10.0;
+        let vol = body.volume(1e-8).unwrap();
+        assert!(
+            (vol - want).abs() <= 1e-6 * want,
+            "{w}x{h} {n}x{n}: vol={vol} != want={want}"
+        );
+        // Every circular rim edge against its coaxial Cone face must prove its gap in 0 pieces.
+        let mut checked_cone_rims = 0usize;
+        session::with_body("rims", &body, |k, brep| {
+            for e in brep.edge_list().to_vec() {
+                let rec = brep.edge(e)?.clone();
+                let Some(CurveKind::Ellipse(circle)) =
+                    rec.curve.as_ref().map(solidcore::curve::curve::Curve::kind)
+                else {
+                    continue;
+                };
+                let fit = fit_tolerance(k, brep, e)?;
+                for f in edge::faces(brep, e, None)? {
+                    let is_cone = brep.face(f)?.surface.as_ref().is_some_and(|s| {
+                        matches!(s.kind(), solidcore::surface::surface::SurfaceKind::Cone(_))
+                    });
+                    if !is_cone {
+                        continue;
+                    }
+                    let (gap, pieces) = curve_face_gap_bound_within_counted(
+                        k,
+                        brep,
+                        f,
+                        circle.base(),
+                        [rec.interval.min(), rec.interval.max()],
+                        1e-3 * fit,
+                        [rec.tolerance, f64::INFINITY],
+                    )?;
+                    assert_eq!(
+                        pieces, 0,
+                        "{w}x{h} {n}x{n}: rim {e:?} against cone {f:?} fell back to {pieces} bisection pieces (gap={gap:?})"
+                    );
+                    assert!(
+                        gap.is_some_and(|g| g <= rec.tolerance),
+                        "{w}x{h} {n}x{n}: rim {e:?} gap {gap:?} exceeded tol {}",
+                        rec.tolerance
+                    );
+                    checked_cone_rims += 1;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(checked_cone_rims, 2 * holes);
+    }
+}
+
 /// #31030: uncapped linear sweeps orient every wall along `t x d`, regardless of whether
 /// `linear_sweep_arc_is_cylinder` is enabled, which direction the arc or circle is swept,
 /// or which curve of a multi-curve loop is listed first.

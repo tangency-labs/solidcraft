@@ -38,8 +38,11 @@ pub const SWEEP_DOC: &str = "joint: id|name; from, to: its value the sweep runs 
      (\"mesh\": distances between the tessellations), gap_tolerance_mm (how far those can be off: 0 when every face is flat), \
      pairs (checked), touching_at_start: [[a, b]] (pairs already touching at `from`, such as parts joined face to face or a door \
      on its frame: these stop it only once they pass into each other deeper than they start), touching_parts (where their \
-     bodies sit), budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
-     less refined than `refine`) | \"intersections\" | \"work\" | null, applied. The parts are tested at the samples and through the bisection; the motion is on a copy (closed loops \
+     bodies sit), turning_in_place: [[a, b]] (pairs of touching_at_start with bodies that only turned about their own axis of \
+     revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn cannot take them further into \
+     each other), budget_s, budget_exceeded, budget_ran_out: \"time\" | \"samples\" | \"bisections\" (a contact reported \
+     less refined than `refine`) | \"intersections\" | \"work\" | null (with any stop, time, samples, intersections or work can also \
+     mean a pair touching at the start was not checked exactly and may go in before it), applied. The parts are tested at the samples and through the bisection; the motion is on a copy (closed loops \
      follow, contact sets do not stop it)";
 
 pub const FIND_LIMITS_DOC: &str = "joint: id|name; index? (one value; default every value); refine?, step?, occurrences?, \
@@ -111,6 +114,9 @@ struct Swept {
     nearest: BTreeMap<String, Nearest>,
     touching: Vec<[String; 2]>,
     touching_parts: Vec<[PartPlace; 2]>,
+    /// Pairs of `touching` with bodies left unmeasured at every sample, as one only turned about
+    /// its own axis of revolution.
+    turning: Vec<[String; 2]>,
     /// The budget that ran out (`time`, `samples`, `bisections`, `intersections`, `work`).
     ran_out: Option<&'static str>,
     /// Pairs of parts passing into each other at the start deeper than a touch: (a, b, mm).
@@ -251,6 +257,7 @@ pub(super) fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
         pairs: r.pairs,
         touching_at_start: r.touching,
         touching_parts: r.touching_parts,
+        turning_in_place: r.turning,
         budget_s,
         budget_exceeded: r.ran_out.is_some(),
         budget_ran_out: r.ran_out,
@@ -420,6 +427,19 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     };
     // A pair of bodies' own margin: flat faces against flat faces are exact.
     let margin = |i: usize| touch.max(2.0 * resting.pair_chord(i));
+    // A pair of bodies one of which only turns about its own axis of revolution (a shaft in its
+    // bearing) stands as it started, so it is not measured: measuring two round parts sliding on
+    // each other at every sample used up the work cap within a few degrees. For each such pair,
+    // whether it was left out at every sample so far.
+    let start_doc = t.doc.clone();
+    let left_out: std::cell::RefCell<BTreeMap<usize, bool>> = std::cell::RefCell::default();
+    let unchanged = |i: usize, doc: &Document| {
+        let turned = resting.turned_in_place(i, &start_doc, doc, touch);
+        let mut seen = left_out.borrow_mut();
+        let every = seen.entry(i).or_insert(turned);
+        *every &= turned;
+        turned
+    };
     // Parts already passing into each other, deeper than a touch: the deepest of their bodies.
     let mut overlapping: BTreeMap<(MemberKey, MemberKey), (String, String, f64)> = BTreeMap::new();
     for (i, depth) in rest_depth.iter().enumerate() {
@@ -496,8 +516,9 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         if !resting.has_pairs() {
             return Ok(None);
         }
-        let depths = resting.depths(t, work, budget)?;
-        let deeper = depths.iter().enumerate().find(|(i, d)| **d > rest_depth.get(*i).copied().unwrap_or(0.0) + margin(*i)).map(|(i, _)| i);
+        let depths = resting.depths_but(t, work, budget, |i| unchanged(i, &t.doc))?;
+        let deeper =
+            depths.iter().enumerate().find(|(i, d)| d.is_some_and(|d| d > rest_depth.get(*i).copied().unwrap_or(0.0) + margin(*i))).map(|(i, _)| i);
         let Some((i, (a, b))) = deeper.and_then(|i| resting.members(i).map(|m| (i, m))) else { return Ok(None) };
         // Where: the nearest points of those bodies (passing into each other, at no gap).
         let at = resting.only(i).gaps(t, touch, work, budget)?.into_iter().next().map_or((Vec3::ZERO, Vec3::ZERO), |g| g.at);
@@ -520,24 +541,35 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // before the step was found; the step lies among the samples let go, where the last clear one
     // kept can be far short of it). Otherwise the stop, a placement found clear within that step,
     // with the budget that left it short of `refine`, if one did.
-    // Set when an intersection failed (or the cap on them ran out) before a pair's step was found:
-    // that pair's onset is unknown, so another pair's stop is reported as cut short.
-    let exact_failed = std::cell::Cell::new(false);
+    // Set, with why, when a pair's onset is left unknown although its volume grew: an intersection
+    // failed (or the cap on them ran out) before its step was found ("intersections"), or its step
+    // lies among the samples let go ("samples"). Another pair's stop is then reported as cut short.
+    let exact_failed: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+    let unknown = |why: &'static str| {
+        if exact_failed.get().is_none() {
+            exact_failed.set(Some(why));
+        }
+    };
+    // Why a search over the resting pairs did not check every one: the deadline (`by_time`, which
+    // stopped it before a pair) or an onset left unknown. Either comes before a chosen onset's own
+    // status, since the pair not checked could go in before it; with no onset, the stop (or the
+    // sweep's end) was not checked against every pair.
+    let cut_short = |by_time: bool| if by_time { Some("time") } else { exact_failed.get() };
     let mut booleans = MAX_EXACT_BOOLEANS;
     let mut exact_onset = |t: &mut Session, i: usize, steps: &[(Arc<Document>, f64)], gap: Option<usize>| -> Result<Option<Onset>> {
         let (Some((a, b)), Some(first), Some(last)) = (resting.members(i), steps.first(), steps.last()) else { return Ok(None) };
-        if resting.pair_chord(i) <= 0.0 {
+        // As it started: its exact volume is the same at both ends.
+        if resting.pair_chord(i) <= 0.0 || resting.turned_in_place(i, &first.0, &last.0, touch) {
             return Ok(None);
         }
         let pair = resting.only(i);
-        let mut shared = |doc: &Document| {
-            let volume = pair.shared_volume(doc, &a.0, &b.0, &mut booleans, MAX_EXACT_BOOLEANS).ok();
-            if volume.is_none() {
-                exact_failed.set(true);
-            }
-            volume
+        let mut shared = |doc: &Document| pair.shared_volume(doc, &a.0, &b.0, &mut booleans, MAX_EXACT_BOOLEANS).ok();
+        // A failure before the step is found leaves this pair's onset unknown (`exact_failed`); one
+        // in the halving below only leaves it short, after a placement known clear.
+        let (Some(at_start), Some(at_end)) = (shared(&first.0), shared(&last.0)) else {
+            unknown("intersections");
+            return Ok(None);
         };
-        let (Some(at_start), Some(at_end)) = (shared(&first.0), shared(&last.0)) else { return Ok(None) };
         let size = resting.pair_size(i);
         let deeper = at_start + 1e-6 * size * size * size;
         if at_end <= deeper {
@@ -551,10 +583,14 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             match steps.get(mid).and_then(|(doc, _)| shared(doc)) {
                 Some(v) if v > deeper => above = mid,
                 Some(_) => below = mid,
-                None => return Ok(None),
+                None => {
+                    unknown("intersections");
+                    return Ok(None);
+                }
             }
         }
         if gap == Some(below) {
+            unknown("samples");
             return Ok(None);
         }
         let (Some(mut lo), Some(mut hi)) = (clear(below), clear(above)) else { return Ok(None) };
@@ -641,40 +677,62 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                     ran = Some("bisections");
                 }
                 // The pair the meshes caught is not always the first to go in: of the pairs
-                // touching at the start, the one whose exact onset comes first stops it.
-                // The caught pair is searched first, so the cap on intersections serves it before
-                // the others.
+                // touching at the start, the one whose exact onset comes first stops it, also when
+                // the meshes caught a pair that was not touching. Searched: the caught pair first
+                // (the cap on intersections serves it), then each other pair whose parts moved
+                // relative to each other (`pair_moved`, from their placements: parts fixed to each
+                // other need no intersection). Pairs whose faces are all flat need none either
+                // (`exact_onset`), so they never count as cut off. A deadline that leaves the
+                // search undone, or cuts it short, is reported: the meshes' stop then stands
+                // unrefined, or another pair may go in first.
                 let mut onset: Option<(usize, Onset)> = None;
-                exact_failed.set(false);
-                if let Some(caught) = resting_pair
-                    && lo_v != from
-                    && !out_of_time()
-                {
+                exact_failed.set(None);
+                let mut cut_by_time = false;
+                if lo_v != from && keep_steps {
                     let (placements, gap) = reached_steps(&early, &late, let_go, (lo_doc.clone(), lo_v));
-                    for j in std::iter::once(caught).chain((0..rest_depth.len()).filter(|&j| j != caught)) {
-                        if out_of_time() {
-                            exact_failed.set(true);
-                            break;
-                        }
-                        if let Some(o) = exact_onset(&mut t, j, &placements, gap)?
-                            && onset.as_ref().is_none_or(|(_, first)| (o.1 - first.1) * sign < 0.0)
-                        {
-                            onset = Some((j, o));
+                    let start = placements.first().map(|(doc, _)| doc.clone());
+                    let moved = |j: usize| start.as_ref().is_none_or(|start| resting.pair_moved(j, start, &lo_doc));
+                    let candidates: Vec<usize> = resting_pair
+                        .into_iter()
+                        .chain((0..rest_depth.len()).filter(|&j| Some(j) != resting_pair && moved(j)))
+                        .filter(|&j| resting.pair_chord(j) > 0.0)
+                        .collect();
+                    if !candidates.is_empty() && out_of_time() {
+                        cut_by_time = true;
+                    } else if !candidates.is_empty() {
+                        for j in candidates {
+                            if out_of_time() {
+                                cut_by_time = true;
+                                break;
+                            }
+                            if let Some(o) = exact_onset(&mut t, j, &placements, gap)?
+                                && onset.as_ref().is_none_or(|(_, first)| (o.1 - first.1) * sign < 0.0)
+                            {
+                                onset = Some((j, o));
+                            }
                         }
                     }
                 }
+                // The meshes' bracket not halved to `refine` ("bisections") says less than a pair
+                // left unchecked, and nothing once an exact onset has replaced that bracket.
+                let open = ran.is_none() || ran == Some("bisections");
                 if let Some((j, (doc, v, short))) = onset {
                     (lo_doc, lo_v, refined_to) = (doc, v, Some(v));
-                    if ran.is_none() {
-                        ran = short.or(exact_failed.get().then_some(if out_of_time() { "time" } else { "intersections" }));
+                    if open {
+                        ran = cut_short(cut_by_time).or(short);
                     }
-                    // That pair, and where it touches there. Where that can't be measured, the pair
-                    // the meshes caught and its point stand, so the name and point always agree.
+                    // That pair, and where it is nearest there: with no cutoff and a work count of
+                    // its own (one pair, within the budget), so it is found even when the sweep's
+                    // work ran out.
                     t.doc = lo_doc.clone();
-                    let gap = resting.only(j).gaps(&t, touch, &mut work, budget).ok().and_then(|g| g.into_iter().next());
-                    if let (Some(g), Some((a, b)), Some(bodies)) = (gap, resting.members(j), resting.pair_bodies(j)) {
-                        (hit.a, hit.b, hit.bodies, hit.at) = (a, b, bodies, g.at);
+                    if let (Some((a, b)), Some(bodies)) = (resting.members(j), resting.pair_bodies(j)) {
+                        (hit.a, hit.b, hit.bodies) = (a, b, bodies);
+                        if let Some(g) = resting.only(j).gaps(&t, f64::INFINITY, &mut 0, budget).ok().and_then(|g| g.into_iter().next()) {
+                            hit.at = g.at;
+                        }
                     }
+                } else if open && let Some(why) = cut_short(cut_by_time) {
+                    ran = Some(why);
                 }
                 t.doc = lo_doc.clone();
                 let at = (hit.at.0 + hit.at.1) * 0.5;
@@ -719,23 +777,28 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // A sweep the meshes found clear to its end (or to a limit or a loop) may still have gone into
     // a part it touched at the start by less than their margin all the way: a fine screw turned a
     // whole turn. The exact volume where it ended tells.
-    if keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop)))) && !out_of_time() {
+    // Only pairs their meshes, too, find deeper there than at the start are checked, so most sweeps
+    // make no intersection here. (A pin turned in its bore can look deeper by up to its chord; its
+    // exact volume is the same, which stops nothing.) A flat pair needs no intersection. A deadline
+    // or work cap that leaves a pair unchecked is reported: the sweep's end was not checked against
+    // every pair.
+    let checks_end = keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop))));
+    let depths = if checks_end { within(resting.depths_but(&t, &mut work, budget, |i| unchanged(i, &t.doc)), &mut ran)? } else { None };
+    if let Some(depths) = depths {
         let end = (t.doc.clone(), reached(&t));
         let (placements, gap) = reached_steps(&early, &late, let_go, end);
-        // Only pairs their meshes, too, find deeper there than at the start, so most sweeps make no
-        // intersection here. (A pin turned in its bore can look deeper by up to its chord; its exact
-        // volume is the same, which stops nothing.)
-        let depths = resting.depths(&t, &mut work, budget).unwrap_or_default();
+        let candidates: Vec<usize> = (0..rest_depth.len())
+            .filter(|&i| {
+                depths.get(i).copied().flatten().is_some_and(|d| d > rest_depth.get(i).copied().unwrap_or(0.0) + touch) && resting.pair_chord(i) > 0.0
+            })
+            .collect();
         // Of those, the one whose exact onset comes first in the sweep's direction stops it.
         let mut onset: Option<(usize, Onset)> = None;
-        exact_failed.set(false);
-        for i in 0..rest_depth.len() {
-            let start_depth = rest_depth.get(i).copied().unwrap_or(0.0);
-            if depths.get(i).is_none_or(|d| *d <= start_depth + touch) {
-                continue;
-            }
+        exact_failed.set(None);
+        let mut cut_by_time = false;
+        for i in candidates {
             if out_of_time() {
-                exact_failed.set(true);
+                cut_by_time = true;
                 break;
             }
             if let Some(o) = exact_onset(&mut t, i, &placements, gap)?
@@ -748,9 +811,11 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             && let (Some((a, b)), Some(bodies)) = (resting.members(i), resting.pair_bodies(i))
         {
             t.doc = doc;
+            // Where that pair is nearest: with no cutoff and a work count of its own (one pair,
+            // within the budget), so it is found even when the sweep's work ran out.
             let at = resting
                 .only(i)
-                .gaps(&t, touch, &mut work, budget)
+                .gaps(&t, f64::INFINITY, &mut 0, budget)
                 .ok()
                 .and_then(|g| g.into_iter().next())
                 .map_or(Vec3::ZERO, |g| (g.at.0 + g.at.1) * 0.5);
@@ -758,8 +823,10 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             stop = Some((v, Stop::Contact { a: a.1, b: b.1, at: [at.x, at.y, at.z], a_part: Box::new(a_part), b_part: Box::new(b_part) }));
             refined_to = Some(v);
             if ran.is_none() {
-                ran = short.or(exact_failed.get().then_some(if out_of_time() { "time" } else { "intersections" }));
+                ran = cut_short(cut_by_time).or(short);
             }
+        } else if ran.is_none() {
+            ran = cut_short(cut_by_time);
         }
     }
     // Samples the meshes found clear past where the exact volume stops it are not clear.
@@ -767,12 +834,19 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         samples.retain(|x| (x.value - end) * sign <= 1e-9);
     }
     let pairs = geometry.pair_count() + resting.pair_count();
+    let mut turning: Vec<[String; 2]> = Vec::new();
+    for (a, b) in left_out.into_inner().into_iter().filter(|(_, every)| *every).filter_map(|(i, _)| resting.members(i)) {
+        if !turning.iter().any(|[x, y]| (*x == a.1 && *y == b.1) || (*x == b.1 && *y == a.1)) {
+            turning.push([a.1, b.1]);
+        }
+    }
     Ok(Swept {
         stop,
         samples,
         nearest,
         touching: touching_names,
         touching_parts,
+        turning,
         ran_out: ran,
         overlapping: overlapping.into_values().collect(),
         pairs,
@@ -803,6 +877,7 @@ fn unchecked(from: f64, ran: Option<&'static str>, geometry: &ContactGeometry, d
         nearest: BTreeMap::new(),
         touching: Vec::new(),
         touching_parts: Vec::new(),
+        turning: Vec::new(),
         ran_out: ran,
         overlapping: Vec::new(),
         pairs: geometry.pair_count(),
