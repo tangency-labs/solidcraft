@@ -409,10 +409,12 @@ and each corner a bend. The first line's angle to the sheet sets the first bend,
 turns set which way each later bend goes, so a jog is just a path that turns back. Changing the
 sketch changes the flap. It is one feature in the timeline and part of the same sheet. Lines
 that run straight on from each other count as one; a line that does not turn from the sheet is
-refused, and so is a line too short for its bend. Arcs are not supported yet.
+refused, and so is a line too short for its bend. Arcs are not supported yet. `curves` names the
+lines by their sketch ids: two lines drawn with one `sketch.line` call in an empty sketch are `l1`
+and `l2`.
 
 ```json
-{"command":"sheet.path_flange","params":{"edge":[1,0,20],"sketch":"Path","curves":["p1","p2"]}}
+{"command":"sheet.path_flange","params":{"edge":[1,0,20],"sketch":"Path","curves":["l1","l2"]}}
 ```
 
 **Tab** (`sheet.tab`) adds a flat piece of material to a sheet in its own plane: a mounting ear,
