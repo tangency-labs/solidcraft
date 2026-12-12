@@ -1,1 +1,0 @@
-split: smooth 3D pole-end imprints, straighten pole UV dog-legs, and preserve closed-surface pole vertices during imprinting and corner placement, so splits meeting a closed surface near a pole build (#29959)

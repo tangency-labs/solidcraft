@@ -1089,6 +1089,10 @@ pub fn button(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: 
     Some(rect)
 }
 
+/// How often the Update card shows how far the download is. Each time draws the whole window: on
+/// the software renderer ten times a second took every core for as long as it lasted (#30323).
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The Update card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.open {
@@ -1180,7 +1184,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
                     ui_kit::text(ui, &tr!("update.downloading", done = &mb(done), total = &mb(total)), ui_kit::Text::Report("downloading", false));
                     ui_kit::progress(ui, "download", done as f32 / total as f32);
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    ui.ctx().request_repaint_after(PROGRESS_EVERY);
                 }
                 (State::Restart, ..) => {
                     ui_kit::text(ui, &tr!("update.installed", version = release.version()), ui_kit::Text::Report("installed", false));

@@ -3514,7 +3514,7 @@ fn plane_face_gap_bound(
     use crate::surface::surface::SurfaceKind;
     // (not upstream, tangency-labs/solidcraft#23213: a cone's or cylinder's in closed form)
     if let SurfaceKind::Cone(cone) = surface.kind() {
-        return Ok(cone_residual::cone_curve_gap_bound(cone, cn, range));
+        return cone_residual::cone_curve_gap_bound(k, cone, cn, range);
     }
     if !matches!(
         surface.kind(),

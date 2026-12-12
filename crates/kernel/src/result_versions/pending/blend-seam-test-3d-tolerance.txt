@@ -1,1 +1,0 @@
-blend: a point is on a surface's seam only where the surface closes within the 3D tolerance itself, not that tolerance mapped to parameter units, so an open patch near a collapsed pole no longer reads as closed (#25811)

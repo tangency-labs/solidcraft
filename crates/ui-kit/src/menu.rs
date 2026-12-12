@@ -115,6 +115,22 @@ pub struct MenuNumber {
     pub suffix: String,
 }
 
+/// An action bound to the module instance that supplied the displayed menu row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MenuActivation {
+    pub node: solidcraft_ui_intent::NodeId,
+    pub instance: solidcraft_ui_intent::InstanceEpoch,
+}
+
+impl MenuActivation {
+    pub fn post(&self, sink: &solidcraft_ui_intent::IntentSink) {
+        use solidcraft_ui_intent::{Act, Intent, Phase};
+        if let Err(error) = sink.post(Intent { node: self.node.clone(), instance: self.instance.clone(), act: Act::Activate, phase: Phase::Commit }) {
+            log::warn!("Menu action {}: {error}", self.node);
+        }
+    }
+}
+
 /// One menu entry: a command id (run with `params` when given, else started like a toolbar
 /// click) or a `ui.*` action. `-` is a separator, `#…` a section heading.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -157,6 +173,8 @@ pub struct Item {
     pub detail: Option<Box<ItemDetail>>,
     #[serde(skip)]
     pub widget_id: Option<egui::Id>,
+    #[serde(skip)]
+    pub activation: Option<Arc<MenuActivation>>,
 }
 
 /// What makes an [`Item`] a large row, as the workspace menu draws its workspaces: the icon on a
@@ -201,6 +219,7 @@ impl Default for Item {
             lazy_children: false,
             detail: None,
             widget_id: None,
+            activation: None,
         }
     }
 }

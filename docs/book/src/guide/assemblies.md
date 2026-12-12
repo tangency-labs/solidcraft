@@ -319,7 +319,10 @@ the exact faces and edges; the meshes only rule out pairs that are too far apart
 left are checked in parallel. `inspect.interference` remains for the overlaps alone: it clears
 pairs whose meshes stay apart without intersecting them, intersects the rest in parallel, and
 returns after `budget_s` seconds (default 240) at most, listing the pairs it had no time for as
-not checked.
+not checked. `against: "*"` checks `bodies` against every other body. Each overlap
+says whether it is meant to be there (`intent`): `unintended`, or `intended:` and why, when a
+Combine takes both bodies, a screw sits in its tapped hole, or the pair was declared with a reason
+(`exclude_pairs: [["Bush", "Housing", "press fit"]]`, kept for the session).
 
 In the Interference window, **Copy as CSV** under the results puts the overlapping, too close and
 unchecked pairs on the clipboard, with volume, distance and location in millimetres.

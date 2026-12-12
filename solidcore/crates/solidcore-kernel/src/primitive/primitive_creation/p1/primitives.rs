@@ -1585,7 +1585,8 @@ impl PrimitiveCreation {
                         && distance * frame.z_axis().cross(sweep_dir).length() <= brep.tolerance()
                     {
                         square_to_sweep(&mut frame, curve, radius, sweep_dir, arc_zero(k, curve)?)?;
-                        if sweep_dir.dot(frame.z_axis()) < 0.0 {
+                        let against = sweep_dir.dot(frame.z_axis()) < 0.0;
+                        if against {
                             frame.rotate_about_axis_at_point(
                                 180.0 * core::f64::consts::PI / 180.0,
                                 frame.origin(),
@@ -1603,6 +1604,13 @@ impl PrimitiveCreation {
                             let alone = was_empty
                                 && one_solid_as_built(brep, &frame, &[radius, radius, distance]);
                             let side = cone_face(k, brep, &cylinder, domain)?;
+                            if !cap_ends && against {
+                                // Flipping the frame for a sweep against the arc's normal leaves
+                                // the cylinder's normal pointing radially outward (-(t x d)).
+                                // Reverse the face on uncapped sweeps so every wall follows
+                                // t x d regardless of curve type or listing order (#31030).
+                                crate::topology::face::p1::swap_uv(k, brep, side)?;
+                            }
                             if alone {
                                 single_cylinder = Some(side);
                             }
@@ -1617,11 +1625,15 @@ impl PrimitiveCreation {
                         && distance * frame.z_axis().cross(sweep_dir).length() <= brep.tolerance()
                     {
                         square_to_sweep(&mut frame, curve, radius, sweep_dir, arc_zero(k, curve)?)?;
+                        let against = sweep_dir.dot(frame.z_axis()) < 0.0;
                         if let Some(cylinder) =
                             arc_sweep_cylinder(k, frame, radius, (start, end), sweep_dir, distance)?
                         {
                             let domain = cylinder.rev.base().natural_uv_domain();
-                            cone_face(k, brep, &cylinder, domain)?;
+                            let side = cone_face(k, brep, &cylinder, domain)?;
+                            if !cap_ends && against {
+                                crate::topology::face::p1::swap_uv(k, brep, side)?;
+                            }
                             continue;
                         }
                     }
