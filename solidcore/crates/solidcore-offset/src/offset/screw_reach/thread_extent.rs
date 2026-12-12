@@ -14,6 +14,7 @@ use solidcore_kernel::blend::fillet_section::interval::Ivl;
 pub(super) struct ThreadExtent {
     pub origin: Vec3,
     pub axis: Vec3,
+    pub transverse: [[Ivl; 3]; 2],
     pub radius: f64,
     pub height: Ivl,
 }
@@ -44,6 +45,9 @@ fn radial_range(x: Ivl, y: Ivl) -> Ivl {
 
 impl ThreadExtent {
     fn transverse(&self, [x, y, z]: [Ivl; 3]) -> [Ivl; 2] {
+        if ![Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].contains(&self.axis) {
+            return self.transverse.map(|e| dot([x, y, z], e));
+        }
         if self.axis.x != 0.0 {
             [y, z]
         } else if self.axis.y != 0.0 {
