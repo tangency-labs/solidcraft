@@ -152,8 +152,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.hole" | "sheet.hardware" => {
             &[("position", Pick), ("references", Picks), ("direction", PrimitiveAxis), ("body", Body), ("targets", Body), ("participants", Body)]
         }
-        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
-        "solid.scale" => &[("origin", Moved), ("bodies", Body)],
+        // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot; a
+        // vertex, face or edge it grows about, in the frame of the body picked, where it is looked for.
+        "solid.scale" => &[("origin", Moved), ("about", Picks), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
         // Split Face finds its faces where they are shown, and its plane in the frame of the faces
         // picked. Its tool face's point goes into that frame too: the split cuts with the tool's

@@ -2610,3 +2610,44 @@ fn scale_of_a_moved_part_takes_an_object_origin() {
         assert!(near(lo, Vec3::new(37.0, 0.0, 0.0)) && near(hi, Vec3::new(97.0, 40.0, 20.0)), "{origin}: {lo:?} {hi:?}");
     }
 }
+
+/// Scale about a corner or the top face of a part's 40 x 30 x 10 block, picked where the part is
+/// shown, with the part, the root or another component active, the moves captured or not: the
+/// block doubles about the corner (40, 30, 10) or the face's centre (20, 15, 10) of its own frame,
+/// as it does in the part left where it was. The pick stayed in the world and was looked for in
+/// the block's own frame, so the block grew about some other point of the part.
+#[test]
+fn scale_about_a_pick_on_a_moved_and_turned_part_is_about_that_pick() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    };
+    let cases = [
+        ("vertex", Vec3::new(40.0, 30.0, 10.0), (Vec3::new(-40.0, -30.0, -10.0), Vec3::new(40.0, 30.0, 10.0))),
+        ("face", Vec3::new(20.0, 15.0, 10.0), (Vec3::new(-20.0, -15.0, -10.0), Vec3::new(60.0, 45.0, 10.0))),
+    ];
+    for (key, at, want) in cases {
+        let (mut flat, frame) = turned_part(block, false, (Active::Part, true));
+        run(&mut flat, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": {key: shown(&frame, at.x, at.y, at.z)}}));
+        let got = own_bounds(&flat, "Block");
+        assert!(near(got.0, want.0) && near(got.1, want.1), "{key} in place: {got:?}, want {want:?}");
+        for placing in PLACINGS {
+            let (mut s, frame) = turned_part(block, true, placing);
+            run(&mut s, "solid.scale", json!({"bodies": ["Block"], "factor": 2, "about": {key: shown(&frame, at.x, at.y, at.z)}}));
+            let got = own_bounds(&s, "Block");
+            assert!(near(got.0, want.0) && near(got.1, want.1), "{key}, {placing:?}: {got:?}, want {want:?}");
+            // Edit Feature gives the pick back as it was saved: tripled about the same point, the
+            // block spans -2 at to 3 (40, 30, 10) - 2 at.
+            let definition = run(&mut s, "timeline.inspect", json!({"feature": "Scale1"}))["definition"].clone();
+            let saved = definition["about"]["at"].clone();
+            assert!(saved.get("type").is_some(), "{definition}");
+            run(
+                &mut s,
+                "timeline.redefine",
+                json!({"feature": "Scale1", "command": "solid.scale", "params": {"bodies": ["Block"], "factor": 3, "about": saved}}),
+            );
+            let got = own_bounds(&s, "Block");
+            let want = (at * -2.0, Vec3::new(120.0, 90.0, 30.0) - at * 2.0);
+            assert!(near(got.0, want.0) && near(got.1, want.1), "{key}, {placing:?}, edited: {got:?}, want {want:?}");
+        }
+    }
+}
