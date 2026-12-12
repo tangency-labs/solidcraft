@@ -133,7 +133,7 @@
 
 pub mod edge_form;
 
-use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
 use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError};
 use crate::geom::a_object;
@@ -657,24 +657,9 @@ pub fn is_closed(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(v0 == v1)
 }
 
-/// `new SmBSplineCurve(*SM_CAST_PTR(SmBSplineCurve, pCurve))`: the copy constructor of
-/// the `SmBSplineCurve` part of a curve of a B-spline-derived kind (a slicing copy),
-/// `None` for other kinds (the cast is null).
-fn bspline_slice(curve: &Curve) -> Option<Curve> {
-    let base = match curve.kind() {
-        CurveKind::BSpline(c) => c.clone(),
-        CurveKind::Line(c) => c.base.clone(),
-        CurveKind::Ellipse(c) => c.base().clone(),
-        CurveKind::Hyperbola(c) => c.base().clone(),
-        CurveKind::Parabola(c) => c.base().clone(),
-        _ => return None,
-    };
-    Some(Curve::from(base))
-}
-
-/// `CreateTrimmedNURBSCurve`: a B-spline copy of the edge's curve (its
-/// `SmBSplineCurve` part) trimmed to the edge interval; `None` when the edge has no
-/// B-spline curve (`NERN`) or the trim fails.
+/// A B-spline copy of the edge's curve (the B-spline base of a line, conic or B-spline
+/// curve, with its NURB built if it was still lazy) trimmed to the edge interval; `None`
+/// when the edge has no B-spline base or the trim fails.
 pub fn create_trimmed_nurbs_curve(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<Curve>> {
     let Some(c) = b.edge(e)?.curve.as_ref() else {
         return Ok(None);
@@ -688,9 +673,15 @@ pub(crate) fn create_trimmed_nurbs_curve_in_interval(
     c: &Curve,
     mut ivl: Extent1d,
 ) -> Result<Option<Curve>> {
-    let Some(mut copy) = bspline_slice(c) else {
-        return Ok(None);
+    let base = match crate::curve::from_parameters::b_spline_part(k, c) {
+        Ok(Some(base)) => base.into_owned(),
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            failed(err)?;
+            return Ok(None);
+        }
     };
+    let mut copy = Curve::from(base);
     let status = copy.trim(k, &mut ivl, TrimMode::Notify);
     trimmed_nurbs_result(status, copy)
 }
@@ -4229,5 +4220,39 @@ mod tests {
         assert_eq!(dydx[1], 1.0);
         assert_eq!(dydx[0], 0.0);
         assert!((dydx[2] - 2.0 * PI).abs() < 1e-15);
+    }
+
+    /// #30902: `create_trimmed_nurbs_curve` must build the lazy NURB of a `Line::from_points`
+    /// edge instead of cloning an empty B-spline base and returning `None`.
+    #[test]
+    fn create_trimmed_nurbs_curve_materialises_lazy_line_nurb() {
+        use crate::curve::line::Line;
+
+        let k = Kernel::default();
+        let p0 = Point3::new(1.0, 2.0, 3.0);
+        let p1 = Point3::new(11.0, 2.0, 3.0);
+        let line = Line::from_points(p0, p1, 3);
+        assert!(line.base().gw_nurb().is_none());
+
+        let (mut b, e, _, _) = wire();
+        b.edge_mut(e).unwrap().curve = Some(C::from(line));
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(0.0, 1.0);
+
+        let full = create_trimmed_nurbs_curve(&k, &b, e)
+            .unwrap()
+            .expect("full trimmed NURBS curve for Line::from_points");
+        let ivl = full.natural_interval();
+        assert!(full.evaluate_point(&k, ivl.min()).unwrap().distance(p0) < 1e-12);
+        assert!(full.evaluate_point(&k, ivl.max()).unwrap().distance(p1) < 1e-12);
+
+        b.edge_mut(e).unwrap().interval = Extent1d::from_min_max(0.25, 0.75);
+        let sub = create_trimmed_nurbs_curve(&k, &b, e)
+            .unwrap()
+            .expect("sub-interval trimmed NURBS curve for Line::from_points");
+        let sub_ivl = sub.natural_interval();
+        let q0 = Point3::new(3.5, 2.0, 3.0);
+        let q1 = Point3::new(8.5, 2.0, 3.0);
+        assert!(sub.evaluate_point(&k, sub_ivl.min()).unwrap().distance(q0) < 1e-12);
+        assert!(sub.evaluate_point(&k, sub_ivl.max()).unwrap().distance(q1) < 1e-12);
     }
 }
