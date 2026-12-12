@@ -15467,6 +15467,8 @@ fn production_assistant_reopens_where_it_may_dock_after_its_former_tab_group_mov
         .unwrap();
     h.frames(2);
     assert_eq!(h.app.panel_runtime().unwrap().layout().layout().section(&group).unwrap().location.zone(), Zone::Bottom);
+    let column = h.app.panel_runtime().unwrap().layout().layout().instance(&id("assistant")).unwrap().memory.column.clone();
+    assert!(column.is_some());
     h.app.status = None;
     crate::agent_chat::toggle(&mut h.app);
     h.frames(2);
@@ -15474,6 +15476,7 @@ fn production_assistant_reopens_where_it_may_dock_after_its_former_tab_group_mov
     let zone = layout.containing(&id("assistant")).map(|section| section.location.zone());
     assert!(matches!(zone, Ok(Zone::Left | Zone::Right)), "the Assistant reopens docked at a side, got {zone:?}; status {:?}", h.app.status);
     assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no refusal is shown: {:?}", h.app.status);
+    assert_eq!(layout.containing(&id("assistant")).unwrap().column, column, "it returns to its own remembered column");
 }
 
 #[test]

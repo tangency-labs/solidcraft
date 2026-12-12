@@ -993,6 +993,19 @@ fn place(
     reservations: &Reservations<'_>,
     new_column_width: Option<f32>,
 ) -> PanelResult<()> {
+    place_remembered(layout, id, destination, reservations, new_column_width, false)
+}
+
+/// `remembered`: a new section takes the instance's placement memory (column, collapse,
+/// weight) even under a fresh identity, as a reopened panel does.
+fn place_remembered(
+    layout: &mut Layout,
+    id: &InstanceId,
+    destination: Destination,
+    reservations: &Reservations<'_>,
+    new_column_width: Option<f32>,
+    remembered: bool,
+) -> PanelResult<()> {
     match destination {
         Destination::NewSection { section, index, mut location, mut size } => {
             fresh_section(layout, id, &section)?;
@@ -1028,7 +1041,7 @@ fn place(
             let memory = layout
                 .instance(id)
                 .ok()
-                .filter(|p| p.memory.section == section && p.memory.location.zone() == location.zone())
+                .filter(|p| (remembered || p.memory.section == section) && p.memory.location.zone() == location.zone())
                 .map(|p| p.memory.clone());
             let zone = location.zone();
             let mut created_column = false;
@@ -1166,7 +1179,8 @@ fn place(
 
 /// A closed panel rejoins its remembered group. That group may have moved since, keeping its
 /// identity, to a zone this panel may not occupy: the panel then opens alone at its own
-/// remembered location, which validation keeps in an allowed zone.
+/// remembered location, which validation keeps in an allowed zone, and keeps its remembered
+/// column under the new identity.
 fn reopen_destination(layout: &Layout, registry: &PanelRegistry, reservations: &Reservations<'_>, p: &PanelInstance) -> PanelResult<Destination> {
     let section = match layout.section(&p.memory.section) {
         Ok(s) if registry.get(&p.kind)?.allowed_zones.contains(&s.location.zone()) => {
@@ -1240,13 +1254,14 @@ fn apply(
                 }
                 let p = existing.clone();
                 let restore_collapsed = destination.is_none() && layout.section(&p.memory.section).is_err();
+                let remembered = destination.is_none();
                 let mut destination = match destination {
                     Some(destination) => destination,
                     None => reopen_destination(layout, registry, reservations, &p)?,
                 };
                 inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
                 let created = !matches!(&destination, Destination::JoinTab { .. });
-                place(layout, &instance, destination, reservations, None)?;
+                place_remembered(layout, &instance, destination, reservations, None, remembered)?;
                 if created {
                     let section = layout.containing(&instance)?.id.clone();
                     let section = section_mut(layout, &section)?;
@@ -1370,7 +1385,7 @@ fn apply(
             if !p.requested_open {
                 let mut destination = reopen_destination(layout, registry, reservations, &p)?;
                 inherit_native_preference(&mut destination, p.memory.location.zone(), p.memory.preferred_extent, p.memory.extent_priority)?;
-                place(layout, &instance, destination, reservations, None)?;
+                place_remembered(layout, &instance, destination, reservations, None, true)?;
                 if let Some(entry) = layout.instances.iter_mut().find(|p| p.id == instance) {
                     entry.requested_open = true;
                 }
