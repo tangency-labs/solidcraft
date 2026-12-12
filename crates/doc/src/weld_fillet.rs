@@ -282,9 +282,11 @@ pub enum FilletRefusal {
         "intermittent lengths are built where two faces meet along one stretch for now; these faces meet along {joints} stretches: weld each stretch on its own"
     )]
     RowOnSeveralJoints { joints: usize },
-    /// Every edge of the weld opens past [`MAX_TUBE_FILLET_DEGREES`] all along: no fillet weld runs
-    /// there (#24180 W20).
-    #[error("every picked edge opens past 135°, where a fillet weld ends: this joint needs a groove weld there (AWS D1.1:2025 Table 10.6 detail A)")]
+    /// None of the weld lies within [`MAX_TUBE_FILLET_DEGREES`]: no fillet weld runs there
+    /// (#24180 W20).
+    #[error(
+        "the weld lies wholly where its faces open past 135°, where a fillet weld ends: a groove weld is needed there (AWS D1.1:2025 Table 10.6 detail A)"
+    )]
     PastFilletAngle,
     #[error(transparent)]
     Profile(#[from] profiles::ProfileRefused),
