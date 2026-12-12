@@ -18,14 +18,18 @@
 //! A cut whose walls cross a joint is read the same way in the sheet as a whole ([`Folded`]):
 //! each point in whichever piece of the flat holds its fiber (a panel, a tab, or a bend's zone,
 //! unwrapped round its axis), its outline drawn in the flat, one curve across tangent lines and
-//! seams. Refused: walls that don't run through the thickness from face to face (a rounded or
-//! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
-//! the sheet's outline, and walls whose shapes in the flat overlap.
+//! seams. Where such a folded sheet's walls reach its outline (#21602, #24897), each open piece of
+//! the outline is closed along the outline of the flat, round the hole's side. Refused: walls that
+//! don't run through the thickness from face to face (a rounded or chamfered face edge, a drill
+//! point, a recess, a cut that stops inside a bend), walls that reach the sheet's outline on a
+//! single panel at a slant, on a roll, laid out flat, or at a slant to every flat panel, and walls
+//! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
+use cad_geom::vector::angle_between;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
@@ -987,11 +991,17 @@ fn outline_distance(g: &Region2, p: Vec2) -> f64 {
 /// it or parallel to it), distinguishing prism/extrude notches across bends from genuinely
 /// slanted 3D cuts across a bend edge.
 fn walls_aligned(now: &Body, walls: &[usize], panel_normals: &[Vec3]) -> bool {
+    // How far (radians) a direction may be off square or parallel to a panel's normal.
+    const ALIGN_TOL: f64 = 1e-4;
     if panel_normals.is_empty() {
         return false;
     }
-    const ALIGN_TOL: f64 = 1e-4;
-    let aligned = |u: Vec3| panel_normals.iter().any(|&pn| u.dot(pn).abs() <= ALIGN_TOL || u.dot(pn).abs() >= 1.0 - ALIGN_TOL);
+    let aligned = |u: Vec3| {
+        panel_normals.iter().any(|pn| {
+            angle_between([u.x, u.y, u.z], [pn.x, pn.y, pn.z], 1e-24)
+                .is_some_and(|a| a <= ALIGN_TOL || a >= PI - ALIGN_TOL || (a - FRAC_PI_2).abs() <= ALIGN_TOL)
+        })
+    };
     walls.iter().all(|&f| match face_surface(now, f) {
         Some(FaceSurface::Plane { normal, .. }) => aligned(normal.vec()),
         Some(FaceSurface::Cylinder { axis, .. }) => aligned(axis.vec()),
@@ -1037,7 +1047,8 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
     }
     let mut used = vec![false; pieces.len()];
     let (mut loops, mut junctions) = (Vec::new(), Vec::new());
-    let mut open_chains: Vec<(Vec<Seg2>, Vec<Vec2>)> = Vec::new();
+    // Each open path: its segments, its junctions and a point of the hole beside it.
+    let mut open_chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)> = Vec::new();
 
     // Open paths starting at degree-1 endpoints (ending at another degree-1 endpoint).
     if let Some(sheet_pieces) = sheet_outline {
@@ -1051,10 +1062,10 @@ fn assemble(r: &Reader, pieces: Vec<Piece>, around: f64, sheet_outline: Option<&
             };
             let (cycle, _) = walk_chain(start_piece, start_node, &ends, &mut used, &broken)?;
             if let Some((mut segs, mut chain_juncs)) = cycle_to_segs(r, &pieces, &cycle, false, around, &broken)? {
-                orient_open_chain(r, &pieces, &cycle, &mut segs, around, &broken)?;
+                let probe = orient_open_chain(r, &pieces, &cycle, &mut segs, &broken)?;
                 chain_juncs.extend(segs.first().map(Seg2::start));
                 chain_juncs.extend(segs.last().map(Seg2::end));
-                open_chains.push((segs, chain_juncs));
+                open_chains.push((segs, chain_juncs, probe));
             }
         }
         if !open_chains.is_empty() {
@@ -1236,101 +1247,56 @@ fn cycle_to_segs(
     Ok(Some((segs, junctions)))
 }
 
-/// Orient an open cut chain so the removed material (hole) lies on the LEFT of the chain,
-/// matching CCW boundary loops of the sheet region when walked forward.
+/// Orients an open chain of the outline so that the hole lies on its left, as a boundary loop
+/// run counter-clockwise has its material, and gives a point of the hole beside it: a point of
+/// the chain's walls moved a step into the hole, read in the flat, from the point that moves the
+/// farthest there (a wall square to the sheet moves the whole step).
 fn orient_open_chain(
     r: &Reader,
     pieces: &[Piece],
     cycle: &[(usize, bool)],
     segs: &mut Vec<Seg2>,
-    around: f64,
     broken: &dyn Fn() -> String,
-) -> Result<(), String> {
-    let mut best: Option<(f64, Vec3, Vec3, Vec2)> = None;
+) -> Result<Vec2, String> {
+    let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
+    let mut best: Option<(f64, Vec2)> = None;
     for &(k, _) in cycle {
         let Piece(pts, _, wall) = nth(pieces, k, "outline piece")?;
-        let Some(f) = wall else { continue };
-        let idxs = [pts.len() / 2, pts.len() / 4, (3 * pts.len()) / 4];
-        for idx in idxs {
+        let Some(f) = *wall else { continue };
+        for idx in [pts.len() / 2, pts.len() / 4, (3 * pts.len()) / 4] {
             let Some(&pt) = pts.get(idx) else { continue };
-            let Some((on_p, n)) = r.onto(f, pt, r.tol * 10.0) else { continue };
-            let Some(d) = r.slab.depth(on_p) else { continue };
-            let n_tan = n - d.deeper * n.dot(d.deeper);
-            let len = n_tan.len();
-            if len > 1e-9 && best.as_ref().is_none_or(|b| len > b.0) {
-                best = Some((len, on_p, n_tan * (1.0 / len), d.at));
+            let Some((on, n)) = r.onto(f, pt, r.tol * 10.0) else { continue };
+            let (Some(from), Some(to)) = (r.slab.depth(on), r.slab.depth(on + n * h)) else { continue };
+            let moved = from.at.dist(to.at);
+            if best.is_none_or(|(m, _)| moved > m) {
+                best = Some((moved, to.at));
             }
         }
     }
-    let Some((_, on_p, u_hole, mut a2)) = best else { return Err(broken()) };
-    if r.slab.angular() {
-        a2.y += ((around - a2.y) / TAU).round() * TAU;
-    }
-    let h = (r.step * 0.05).max(r.tol * 100.0).min(0.05);
-    let mut b2 = r.slab.depth(on_p + u_hole * h).ok_or_else(broken)?.at;
-    if r.slab.angular() {
-        b2.y += ((a2.y - b2.y) / TAU).round() * TAU;
-    }
-    let Some((t2, _)) = segs
+    let Some((moved, probe)) = best.filter(|(m, _)| *m > h * 1e-3) else { return Err(broken()) };
+    // The side the probe lies on, from the chain's nearest segment: the turn from a short chord
+    // of it round its closest point to the probe.
+    let nearest = segs
         .iter()
-        .filter_map(|s| {
-            let tp = s.closest_param(a2).clamp(0.0, 1.0);
-            let q = s.point_at(tp);
-            let tan = (s.point_at((tp + 1e-3).min(1.0)) - s.point_at((tp - 1e-3).max(0.0))).normalized()?;
-            Some((tan, q.dist(a2)))
-        })
-        .min_by(|x, y| x.1.total_cmp(&y.1))
-    else {
+        .map(|s| (s, s.closest_param(probe).clamp(0.0, 1.0)))
+        .min_by(|(s, t), (z, u)| s.point_at(*t).dist(probe).total_cmp(&z.point_at(*u).dist(probe)));
+    let Some((s, t)) = nearest else { return Err(broken()) };
+    let turn = Loop2::polygon(&[s.point_at((t - 1e-3).max(0.0)), s.point_at((t + 1e-3).min(1.0)), probe]).signed_area();
+    if turn.abs() <= moved * 1e-12 {
         return Err(broken());
-    };
-    if t2.cross(b2 - a2) < 0.0 {
+    }
+    if turn < 0.0 {
         *segs = segs.iter().rev().map(Seg2::reversed).collect();
     }
-    Ok(())
+    Ok(probe)
 }
 
-/// Sub-segment of `seg` on `[t0, t1]` within `[0.0, 1.0]`.
+/// The part of `seg` from parameter `t0` to `t1`, none when that is no length.
 fn trim_seg(seg: &Seg2, t0: f64, t1: f64) -> Option<Seg2> {
     if !(t1 - t0 > 1e-12) {
         return None;
     }
-    if t0 <= 1e-12 && t1 >= 1.0 - 1e-12 {
-        return Some(*seg);
-    }
-    let out = match *seg {
-        Seg2::Line { .. } => Seg2::Line { a: seg.point_at(t0), b: seg.point_at(t1) },
-        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + t0 * sweep, sweep: (t1 - t0) * sweep },
-        Seg2::Cubic { p0, p1, p2, p3 } => {
-            let split4 = |pts: [Vec2; 4], t: f64| -> ([Vec2; 4], [Vec2; 4]) {
-                let lerp = |u: Vec2, v: Vec2| u + (v - u) * t;
-                let (q0, q1, q2) = (lerp(pts[0], pts[1]), lerp(pts[1], pts[2]), lerp(pts[2], pts[3]));
-                let (r0, r1) = (lerp(q0, q1), lerp(q1, q2));
-                let s = lerp(r0, r1);
-                ([pts[0], q0, r0, s], [s, r1, q2, pts[3]])
-            };
-            let left = split4([p0, p1, p2, p3], t1).0;
-            let [a, b, c, d] = split4(left, (t0 / t1).clamp(0.0, 1.0)).1;
-            Seg2::Cubic { p0: a, p1: b, p2: c, p3: d }
-        }
-        Seg2::Conic { a, apex, b, w } => {
-            let split_conic = |pa: Vec2, pw_a: f64, pb: Vec2, pw_b: f64, pc: Vec2, pw_c: f64, t: f64| {
-                let u = 1.0 - t;
-                let mix = |p: Vec2, wp: f64, q: Vec2, wq: f64| ((p * (wp * u) + q * (wq * t)), wp * u + wq * t);
-                let (q0, wq0) = mix(pa, pw_a, pb, pw_b);
-                let (q1, wq1) = mix(pb, pw_b, pc, pw_c);
-                let (r, wr) = mix(q0, wq0, q1, wq1);
-                ((pa, pw_a, q0 / wq0, wq0, r / wr, wr), (r / wr, wr, q1 / wq1, wq1, pc, pw_c))
-            };
-            let (l, _) = split_conic(a, 1.0, apex, w, b, 1.0, t1);
-            let (_, r) = split_conic(l.0, l.1, l.2, l.3, l.4, l.5, (t0 / t1).clamp(0.0, 1.0));
-            let s = (r.1 * r.5).sqrt();
-            Seg2::Conic { a: r.0, apex: r.2, b: r.4, w: if s > 1e-12 { r.3 / s } else { 1.0 } }
-        }
-        Seg2::Bezier { .. } => {
-            let pts: Vec<Vec2> = (0..=8).map(|k| seg.point_at(t0 + (t1 - t0) * k as f64 / 8.0)).collect();
-            return curve_through(&pts).into_iter().next();
-        }
-    };
+    let out = seg.part(t0, t1);
     (out.length() > 1e-12).then_some(out)
 }
 
@@ -1383,11 +1349,13 @@ fn extract_boundary_arc(loop_segs: &[Seg2], (si, t0): (usize, f64), (ei, t1): (u
 }
 
 /// Close open chains ending on the sheet's outer boundary by walking forward along the
-/// boundary loops of `sheet_pieces`.
+/// boundary loops of `sheet_pieces`. Each chain comes with a point of the hole beside it, which
+/// the outline it closes must hold: else the chain was closed round the material, and the cut is
+/// refused.
 fn close_open_chains(
     r: &Reader,
     sheet_pieces: &[(Carrier<'_>, Region2)],
-    mut chains: Vec<(Vec<Seg2>, Vec<Vec2>)>,
+    mut chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)>,
     broken: &dyn Fn() -> String,
 ) -> Result<(Vec<Loop2>, Vec<Vec2>), String> {
     let raw: Vec<Region2> = sheet_pieces.iter().map(|(_, reg)| reg.clone()).filter(|reg| !reg.outer.segs.is_empty()).collect();
@@ -1439,7 +1407,7 @@ fn close_open_chains(
 
     let mut per_loop: Vec<Vec<Hit>> = vec![Vec::new(); b_loops.len()];
     let mut junctions = Vec::new();
-    for (ci, (segs, juncs)) in chains.iter_mut().enumerate() {
+    for (ci, (segs, juncs, _)) in chains.iter_mut().enumerate() {
         let (Some(p0), Some(p1)) = (segs.first().map(Seg2::start), segs.last().map(Seg2::end)) else {
             return Err(broken());
         };
@@ -1498,7 +1466,11 @@ fn close_open_chains(
                 break;
             }
         }
-        loops.push(Loop2 { segs: loop_segs });
+        let closed = Loop2 { segs: loop_segs };
+        if !chains.get(start).is_some_and(|c| closed.contains(c.2)) {
+            return Err(broken());
+        }
+        loops.push(closed);
     }
     Ok((loops, junctions))
 }
