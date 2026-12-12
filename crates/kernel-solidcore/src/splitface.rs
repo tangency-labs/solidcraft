@@ -803,9 +803,20 @@ pub(crate) fn split_any(body: &Body, faces: &[usize], tool: &SplitTool) -> Resul
     split(body, faces, tool).map(|(b, map, _)| (b, map))
 }
 
+/// [`split_any`], `None` where the tool misses every listed face instead of that refusal; a tool
+/// that stops inside the faces, and every other failure, is still an error.
+pub(crate) fn split_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>)>> {
+    split_or_none(body, faces, tool).map(|s| s.map(|(b, map, _)| (b, map)))
+}
+
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
+    split_or_none(body, faces, tool)?.ok_or_else(|| invalid("the tool does not cross the selected faces"))
+}
+
+/// [`split`], `None` where the tool misses every listed face.
+fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -817,9 +828,8 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
     }
     let reach = reach_of(body);
     let tools = smlib_tools(&cutters(tool, &reach)?, &reach)?;
-    let missed = || invalid("the tool does not cross the selected faces");
     if tools.is_empty() {
-        return Err(missed());
+        return Ok(None);
     }
     guard(NAME, || {
         let (sb, ob) = tagged(NAME, body)?;
@@ -829,10 +839,12 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .collect::<Option<_>>()
             .ok_or_else(|| failed(NAME, "a listed face is not in SMLib's body"))?;
         let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
-        let (r, made) = sb
+        let Some((r, made)) = sb
             .split_faces(&at, &refs)
             .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool) } else { failed(NAME, e) })?
-            .ok_or_else(missed)?;
+        else {
+            return Ok(None);
+        };
         let (out, h) = brought_back(NAME, body, &ob, &r)?;
         let map = h
             .faces
@@ -841,7 +853,7 @@ fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<us
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
         let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
-        Ok((out, map, made))
+        Ok(Some((out, map, made)))
     })
 }
 
