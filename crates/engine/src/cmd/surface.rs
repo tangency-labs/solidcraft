@@ -4210,6 +4210,45 @@ mod tests {
         }
     }
 
+    /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
+    /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
+    /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
+    /// bottom sewn to the floor from x = 0 to 15. Tangent gives the same; reopening too.
+    #[test]
+    fn extend_a_wall_along_part_of_the_floor_s_edge() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "FA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "FA", "body_name": "Sheet"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "W"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]], "ids": ["w"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "W", "curves": ["w"], "distance": 10, "body_name": "B"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "B"], "allow_open": true}));
+        assert!((area(&s, "Sheet") - 500.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        for mode in ["natural", "tangent"] {
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 20, 5]], "distance": 5, "mode": mode}));
+            assert!((area(&s, "Sheet") - 550.0).abs() < 1e-6, "{mode}: {}", area(&s, "Sheet"));
+            let st = s.world_state().unwrap();
+            assert_eq!(st.bodies.len(), 1, "{mode}");
+            let body = &st.body("Sheet").unwrap().body;
+            assert_eq!((body.face_count(), body.edge_count()), (2, 8), "{mode}");
+            let r = body.record();
+            let at = |v: u32| r.vertices.get(v as usize).map(|x| x.point);
+            let is = |p: Option<[f64; 3]>, q: [f64; 3]| p.is_some_and(|p| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-6));
+            let (a, z) = ([0.0, 20.0, 0.0], [15.0, 20.0, 0.0]);
+            let sewn = r.edges.iter().any(|e| {
+                let (p, q) = (at(e.vertices[0]), at(e.vertices[1]));
+                e.uses.len() == 2 && ((is(p, a) && is(q, z)) || (is(p, z) && is(q, a)))
+            });
+            assert!(sewn, "{mode}: the wall's bottom is sewn to the floor from x = 0 to 15");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "Sheet") - 550.0).abs() < 1e-6, "{mode}");
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
     /// Extend up to a whole body: the sheet 0…10 × 0…10 extended in x under two blocks made one
     /// body, whose near faces are at x = 15 (y up to 5) and x = 18 (y from 5): it stops on both,
     /// 5 · 15 + 5 · 18 = 165. A face of the same body alone takes its one plane: 150. Reopening

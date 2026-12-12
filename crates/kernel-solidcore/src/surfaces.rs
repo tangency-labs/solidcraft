@@ -1418,6 +1418,38 @@ pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<Face
     Ok((body.record().clone(), faces))
 }
 
+/// [`sheet_of`] sewn, each piece's edges first split where another piece's vertex lies inside
+/// them (within the sewing tolerance), as [`stitch`] splits them: a side sewn along part of a
+/// longer edge of another piece (Surface Extend's side lengthened along part of the edge of the
+/// face next to it, #30988).
+pub(crate) fn sheet_of_split(pieces: Vec<(Brep, Vec<FaceProv>)>, operands: &[&Body]) -> Result<Body> {
+    let counts = record::counts(operands);
+    let (c, faces) = split_joined(&pieces)?;
+    let (body, sewn) = stitch_joined(&c.brep, faces)?;
+    Ok(record::attach(body, &counts, sewn, &[]))
+}
+
+/// [`sewn`] with [`sheet_of_split`]'s splits.
+pub(crate) fn sewn_split(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<FaceProv>)> {
+    let (c, faces) = split_joined(&pieces)?;
+    let (body, faces) = stitch_joined(&c.brep, faces)?;
+    let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
+    Ok((body.record().clone(), faces))
+}
+
+/// The pieces joined into one record, each edge split where another piece's vertex lies inside
+/// it within the tolerance [`stitch_joined`] sews at ([`without_t_junctions`]), and the history
+/// of each face (`None` where that can't be told).
+fn split_joined(pieces: &[(Brep, Vec<FaceProv>)]) -> Result<(Canonical, Option<Vec<FaceProv>>)> {
+    let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
+    let (parts, offsets) = Parts::joined(&records)?;
+    let c = parts.canonical()?;
+    let tol = c.brep.tolerance * 10.0;
+    let c = without_t_junctions(c, &offsets, tol)?;
+    let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
+    Ok((c, faces))
+}
+
 /// A surface extruded from chains of sketch segments on `plane`: each chain (open, or closed such
 /// as a profile's boundary) moved straight from `start` to `end` along the plane normal (offsets in
 /// mm). The walls it sweeps form one surface body with no caps. Its history has no operands:

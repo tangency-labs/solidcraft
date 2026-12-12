@@ -45,19 +45,20 @@ use solidcore::topology::brep::p3::{
 };
 use solidcore::topology::brep::p4::stitch_faces;
 use solidcore::topology::brep::p5::{
-    find_and_set_infinite_region, remove_topological_edges_and_vertices,
+    find_and_set_infinite_region, remove_topological_edges_and_vertices, remove_topological_joins,
 };
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId};
+use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
 
 use crate::body::{finish, finish_under, Body, Contract, Expect, Proof};
 use crate::error::status;
+use crate::history::{self, History, Made};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::session::{run_on, run_taking};
+use crate::session::{run_on, run_taking, with_body};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
@@ -569,6 +570,57 @@ pub fn merge_faces_with(
     )?
 }
 
+/// Most vertices one [`join_edges_at`] takes.
+const MAX_JOINS: usize = 4096;
+
+/// A copy of `body` with the two edges at each record vertex `vertices` names (`order`: the
+/// record's) joined into one edge, the vertex taken out: only where those two edges alone meet
+/// there and run on as one curve, and joining them grows no tolerance (the kernel's
+/// `remove_topological_joins`, `SmBrep::RemoveTopologicalEdgesAndVertices` on those vertices
+/// alone). Every other face, edge and vertex stays as it is, and so does `body`. With the
+/// result's history in its record order: each face the one it was, a joined edge from both
+/// edges.
+///
+/// For an application that sews a face along part of a longer edge: Surface Extend's side
+/// lengthened along part of the edge of the face next to it (tangency-labs/solidcraft#30988)
+/// joins that face's two edges where the side used to end, before the side is sewn to it again.
+///
+/// # Errors
+/// [`Error::Argument`] for no vertices, more than [`MAX_JOINS`] or an index past the vertices;
+/// [`Error::Unsupported`] where a vertex is not joined (more than two edges meet there, they
+/// turn there, or joining them would grow a tolerance); the kernel's.
+pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(Body, History)> {
+    if vertices.is_empty() || vertices.len() > MAX_JOINS {
+        return Err(Error::Argument);
+    }
+    let (result, mapped) = body.copy_with_order(order)?;
+    let mut picked: Vec<VertexId> = Vec::with_capacity(vertices.len());
+    for &i in vertices {
+        let v = order::vertex(&mapped, i)?;
+        if !picked.contains(&v) {
+            picked.push(v);
+        }
+    }
+    let history = history::recorded(&result, &mapped, Made::Plain, || {
+        let joined = with_body("join_edges_at", &result, |k, b| joined_at(k, b, &picked))?;
+        if joined {
+            Ok(())
+        } else {
+            Err(Error::Unsupported(
+                "joining two edges at a vertex where they turn, or where more than two edges meet",
+            ))
+        }
+    })?;
+    Ok((result, history))
+}
+
+/// [`join_edges_at`]'s edit: the edges at each of `vertices` joined; whether every one was.
+fn joined_at(k: &mut Kernel, b: &mut Brep, vertices: &[VertexId]) -> solidcore::Result<bool> {
+    remove_topological_joins(k, b, &[], vertices)?;
+    b.refresh_cached_topology();
+    Ok(vertices.iter().all(|&v| b.vertex(v).is_err()))
+}
+
 /// The edges at `indices` in `b`'s native edge list, each once, in the order first named;
 /// `None` for an index past the list.
 fn native_edges(b: &Brep, indices: &[usize]) -> Option<Vec<EdgeId>> {
@@ -1059,5 +1111,43 @@ mod tests {
             (merged_volume - volume).abs() <= 2.0 * accuracy * volume,
             "{merged_volume} != {volume}"
         );
+    }
+
+    /// A square sheet's corner, where its two edges turn, is no join: refused, the sheet as it
+    /// was (one face, four edges, four vertices). No vertex, or one past the list, is a bad ask.
+    #[test]
+    fn a_corner_where_the_edges_turn_is_not_joined() {
+        all_fixes();
+        let mut k = Kernel::default();
+        let p = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            solidcore::Vec3::new(1.0, 0.0, 0.0),
+            solidcore::Vec3::new(0.0, 1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        let (b, _) =
+            solidcore::topology::brep::sheet::sheet_on(&mut k, Surface::from(p), 1e-6).unwrap();
+        let order = Order {
+            split_edges: 0,
+            faces: b.face_list().to_vec(),
+            edges: b.edge_list().to_vec(),
+            vertices: b.vertex_list().to_vec(),
+        };
+        let sheet = Body::new(b);
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
+        assert!(matches!(
+            join_edges_at(&sheet, &order, &[0]),
+            Err(Error::Unsupported(_))
+        ));
+        assert_eq!(
+            join_edges_at(&sheet, &order, &[]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(
+            join_edges_at(&sheet, &order, &[99]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
     }
 }
