@@ -432,6 +432,7 @@ impl LocaleNames for Locale {
                     solidcraft_engine::doc::ProfileFallbackKind::SidedShared => {
                         tr!(self, "diagnostic.profile_sided_shared", sketch = &sketch, sides = &sides, shared = &shared, total = &total)
                     }
+                    solidcraft_engine::doc::ProfileFallbackKind::Gone => tr!(self, "diagnostic.profile_gone", sketch = &sketch, curves = curves),
                 };
                 out.push_str(note.before);
                 out.push_str(&message);
@@ -1265,6 +1266,31 @@ mod tests {
     }
 
     #[test]
+    fn a_left_out_loop_note_translates_keeping_its_curves_and_sketch() {
+        install();
+        let gone = concat!(
+            "no profile of Holes is bounded by exactly `c1`, `c2` any more ",
+            "(each of those curves deleted or made construction); leaving it out of the feature",
+        );
+        assert_eq!(Locale::for_language("en").diagnostic(gone), gone);
+        for language in ["ar", "ca", "de", "es", "eu", "he", "it", "ja", "ko", "lv", "pl", "tr", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(gone);
+            assert_ne!(translated, gone, "{language}");
+            for part in ["`c1`", "`c2`", "Holes"] {
+                assert!(translated.contains(part), "{language} misses {part}: {translated}");
+            }
+        }
+        // Joined after another note, both are translated.
+        let joined = format!(
+            "{}; {gone}",
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves"
+        );
+        let translated = Locale::for_language("zh").diagnostic(&joined);
+        assert!(translated.contains("已不在其上") && translated.contains("`c2`"), "{translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
+    }
+
+    #[test]
     fn lost_projections_diagnostic_translates_with_the_sketch_and_projections_as_given() {
         install();
         let lost = |link: &str, body: &str, curve: &str| solidcraft_engine::doc::LostProjection {
@@ -1556,7 +1582,7 @@ mod tests {
             ("nb", "Flens", "Zebraanalyse", "Bevegelsesanalyse"),
             ("zh", "法兰", "斑马纹分析", "运动研究"),
             ("ja", "フランジ", "ゼブラ解析", "モーション スタディ"),
-            ("de", "Flansch", "Zebra-Analyse", "Bewegungsuntersuchung"),
+            ("de", "Flansch", "Zebrastreifen", "Bewegungsuntersuchung"),
             ("ko", "플랜지", "얼룩말줄무늬 분석", "운동 연구"),
             ("pl", "Kołnierz", "Analiza zebry", "Badanie ruchu"),
             ("ru", "Фланец", "Зебра-анализ", "Исследование движения"),

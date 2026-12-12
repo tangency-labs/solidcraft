@@ -18,7 +18,9 @@ class IconExportTest(unittest.TestCase):
     def test_the_export_tests_load_when_selected_by_dotted_name(self):
         # Discovery runs them from tests/tools; a dotted name from the repository root must work too.
         root = pathlib.Path(__file__).resolve().parents[2]
-        result = subprocess.run([sys.executable, '-B', '-m', 'unittest',
+        # -s keeps a `tests` package installed for the user from shadowing the repository's (which
+        # has no __init__.py): a regular package later on sys.path wins over a namespace package.
+        result = subprocess.run([sys.executable, '-B', '-s', '-m', 'unittest',
                                  'tests.tools.test_icon_export.IconExportTest.test_inventory_includes_nested_and_helper_icon_uses'],
                                 cwd=root, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)

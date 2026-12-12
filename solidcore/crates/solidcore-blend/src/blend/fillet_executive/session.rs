@@ -1670,6 +1670,8 @@ pub(super) struct SessionSplitCorners<'a> {
     pub(super) executive: &'a FilletExecutive<FilletObject>,
     pub(super) corners: &'a mut [FilletCorner],
     pub(super) this: Option<(FilletCornerId, &'a mut FilletCorner)>,
+    /// The session's extended surfaces, as [`SessionRollOver`] holds them.
+    pub(super) extended: Option<&'a crate::blend::fillet_corner::p3::FilletExecutiveData>,
 }
 
 /// `GetFilletCornerOfVertex(vertex)` of the live executive (`None`: `NULL`).
@@ -1695,7 +1697,8 @@ impl SplitCorners for SessionSplitCorners<'_> {
         CornerLookup {
             table: Some(&*self.corners),
             this: self.this.as_ref().map(|(id, c)| (Some(*id), &**c)),
-            exec: None,
+            // only the extended surfaces: the corners are the table's
+            exec: self.extended,
         }
     }
     fn corner_mut(&mut self, id: FilletCornerId) -> Result<&mut FilletCorner> {
@@ -6231,7 +6234,7 @@ impl FaceStitchAccess<FilletObject> for SessionObjects<'_> {
         body: FilletObject,
         tolerance: f64,
     ) -> Result<StitchAttempt> {
-        self.stitch_intermediate(k, body, tolerance, &mut DefaultStitchCallback::new())
+        self.stitch_intermediate(k, body, tolerance, true, &mut DefaultStitchCallback::new())
     }
     fn stitch_body_keeping_fillet_edges(
         &mut self,
@@ -6257,12 +6260,25 @@ impl FaceStitchAccess<FilletObject> for SessionObjects<'_> {
             k,
             body,
             tolerance,
+            true,
             &mut FilletPatchStitchCallback { patch_faces },
         )
     }
 }
 
 impl SessionObjects<'_> {
+    /// Stitch the intermediate body for surface-surface filleting (no corner
+    /// end-caps; keeps laminar sliver removal enabled so sub-tolerance fillet
+    /// faces fail as degenerate).
+    pub(super) fn stitch_surface_body(
+        &mut self,
+        k: &mut Kernel,
+        body: FilletObject,
+        tolerance: f64,
+    ) -> Result<StitchAttempt> {
+        self.stitch_intermediate(k, body, tolerance, false, &mut DefaultStitchCallback::new())
+    }
+
     /// `m_pFilletBrep->StitchFaces(...)` of the intermediate body with `callback`'s
     /// keep/delete choice for the glued pairs.
     fn stitch_intermediate<C: StitchCallback>(
@@ -6270,6 +6286,7 @@ impl SessionObjects<'_> {
         k: &mut Kernel,
         body: FilletObject,
         tolerance: f64,
+        preserve_solid_end_caps: bool,
         callback: &mut C,
     ) -> Result<StitchAttempt> {
         if body != FilletObject::IntermediateBrep {
@@ -6320,16 +6337,87 @@ impl SessionObjects<'_> {
                     &crate::topology::brep::p9::issue_curve_identity,
                 ),
             };
-            StitchAttempt::from_stitch(crate::topology::brep::p4::stitch_faces_with_callback(
-                k,
-                body,
-                tolerance,
-                None,
-                false,
-                Some(identity),
-                Some(&mut edits),
-                callback,
-            ))
+            let mut lockit = crate::topology::brep::p1::LockBrepBox::new(k, body)?;
+            let body = lockit.brep();
+            let mut stitch = crate::heal::stitch::p1::Stitch::new(callback, tolerance, true, true);
+            stitch.query_identity = Some(identity);
+            stitch.edits = Some(&mut edits);
+            stitch.fast_edge_compare = true;
+            stitch.ignore_problems = true;
+            stitch.squeeze_small_edges = true;
+            stitch.making_manifold_solid = true;
+            let res = if preserve_solid_end_caps {
+                // Every face built into the solid-fillet intermediate B-rep
+                // (fillet faces, corner patches, and concave end-caps) is
+                // intentional geometry whose edges are mapped back by
+                // `set_fillet_brep_edge_map`; a shallow concave end-cap can be
+                // thinner than `zone_tol3d(tol / 2)` without being degenerate,
+                // so never drop lamina faces here.
+                stitch.remove_laminar_slivers = false;
+                // Stitch matching endpoints and full edges before splitting
+                // lamina edges against nearby vertices. On a shallow concave
+                // end-cap, the crease corner vertex can lie within vertex+edge
+                // tolerance of the opposite fillet arc; gluing the fillet face
+                // and end-cap along that arc first makes it manifold so the
+                // second pass leaves it intact while still splitting T-junctions
+                // on remaining lamina edges.
+                stitch.split_edges_with_vertices = false;
+                match stitch.do_stitching(
+                    k,
+                    body,
+                    None,
+                    None,
+                    crate::heal::stitch::p2::MinGapRequest::default(),
+                ) {
+                    Ok(first) if first.lamina_edges == 0 => Ok(first),
+                    Ok(first) => {
+                        stitch.split_edges_with_vertices = true;
+                        stitch
+                            .do_stitching(
+                                k,
+                                body,
+                                None,
+                                None,
+                                crate::heal::stitch::p2::MinGapRequest::default(),
+                            )
+                            .map(|second| crate::heal::stitch::p2::Stitching {
+                                stitched_edges: first.stitched_edges + second.stitched_edges,
+                                lamina_edges: second.lamina_edges,
+                                max_vertex_gap: first.max_vertex_gap.max(second.max_vertex_gap),
+                                max_edge_gap: first.max_edge_gap.max(second.max_edge_gap),
+                                min_unstitched_vert_gap: second.min_unstitched_vert_gap,
+                                min_unstitched_edge_gap: second.min_unstitched_edge_gap,
+                            })
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                stitch.remove_laminar_slivers = true;
+                stitch.do_stitching(
+                    k,
+                    body,
+                    None,
+                    None,
+                    crate::heal::stitch::p2::MinGapRequest::default(),
+                )
+            };
+            match res {
+                Ok(done) => Ok(StitchAttempt {
+                    status: None,
+                    stitched: done.stitched_edges,
+                    lamina: done.lamina_edges,
+                    max_vertex_gap: done.max_vertex_gap,
+                    max_edge_gap: done.max_edge_gap,
+                }),
+                Err(error) if error.is_unported_or_cancelled() => Err(error),
+                Err(error) => Ok(StitchAttempt {
+                    status: Some(error),
+                    stitched: 0,
+                    lamina: 0,
+                    max_vertex_gap: 0.0,
+                    max_edge_gap: 0.0,
+                }),
+            }
         })?
     }
 }
@@ -6977,6 +7065,10 @@ impl SessionObjects<'_> {
 struct SessionRollOver<'a> {
     corners: &'a mut [FilletCorner],
     executive: &'a FilletExecutive<FilletObject>,
+    /// Not upstream (#29742): the session's extended surfaces of the original faces, for the
+    /// corners the rollover's recovery reads (an End's rail end found again on its end
+    /// face's surface continued past its side edge); `None` where no corner is read.
+    extended: Option<&'a crate::blend::fillet_corner::p3::FilletExecutiveData>,
 }
 
 impl SessionRollOver<'_> {
@@ -7072,6 +7164,7 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
             executive: self.executive,
             corners: self.corners,
             this: None,
+            extended: self.extended,
         })
     }
 }
@@ -7103,9 +7196,17 @@ impl RailClassificationAccess<FilletObject> for SessionObjects<'_> {
             .get_mut(id.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("rollover solver is not live"))?;
+        // the recovery finds an End's rail end again on its end face continued (#29742)
+        let extended = (!self.extended_surfaces.is_empty()).then(|| {
+            crate::blend::fillet_corner::p3::FilletExecutiveData {
+                extended_surfaces_map: self.extended_surfaces.clone(),
+                ..Default::default()
+            }
+        });
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: extended.as_ref(),
         };
         let mut actual_adjusted = Vec::new();
         let result = crate::blend::fillet_solver::p1::RetainedRailOwnership::with_context(
@@ -7388,6 +7489,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: None,
         };
         FilletSolver::rails_fit_their_faces_judged_with_ops(
             live_solver_ops(solver),
@@ -7417,6 +7519,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: None,
         };
         let runs = FilletSolver::mixed_end_runs_with_ops(
             live_solver_ops(solver),
@@ -7479,6 +7582,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: None,
         };
         let (fit, past_corner) = FilletSolver::end_sections_fit_their_faces_with_ops(
             live_solver_ops(solver),
@@ -12657,6 +12761,7 @@ mod rails_fit_seam_tests {
             let mut context = SessionRollOver {
                 corners: &mut objects.corners,
                 executive: &s.executive,
+                extended: None,
             };
             let (fit, crossings) = FilletSolver::rails_fit_their_faces_with_crossings_with_ops(
                 live_solver_ops(live),

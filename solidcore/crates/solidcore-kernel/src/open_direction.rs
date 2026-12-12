@@ -32,15 +32,30 @@ pub enum Bound {
     Closed,
 }
 
+/// How many different plane normals a lump may have for [`open_direction`] to try its edges: it
+/// tries the pairs of them, each against all, so the work grows with the cube of the count. Past
+/// it the lump is not called open.
+const MAX_NORMALS: usize = 128;
+
 /// A unit direction leaving a lump bounded by `bounds` without crossing any of them, or `None`
 /// where the lump closes round. `tol` bounds the sine of an angle: a direction within it of a
-/// plane runs along the plane, which does not close it. No bounds at all are open.
+/// plane runs along the plane, which does not close it. No bounds at all are open. Planes with
+/// the same normal (within `tol`) count once; a lump with more than [`MAX_NORMALS`] different
+/// ones gives `None`, as one that closes round.
 pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
-    let mut normals = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
     let mut axes = Vec::new();
     for b in bounds {
         match *b {
-            Bound::Plane { n } => normals.push(n.normalized()?),
+            Bound::Plane { n } => {
+                let n = n.normalized()?;
+                if !normals.iter().any(|m| (n - *m).len() <= tol) {
+                    if normals.len() == MAX_NORMALS {
+                        return None;
+                    }
+                    normals.push(n);
+                }
+            }
             Bound::Axis { a } => axes.push(a.normalized()?),
             Bound::Closed => return None,
         }
@@ -75,6 +90,7 @@ pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::{open_direction, Bound};
+    use crate::math::det::{cos, sin};
     use crate::math::Vec3;
 
     fn plane(x: f64, y: f64, z: f64) -> Bound {
@@ -160,5 +176,51 @@ mod tests {
         assert_eq!(open_direction(&sides, 1e-9), None);
         sides.remove(0);
         assert!(open_direction(&sides, 1e-9).is_some());
+    }
+
+    /// A boss whose faces are cut into thousands of coplanar facets has few distinct normals:
+    /// the answer is the box's, and it comes at once.
+    #[test]
+    fn a_boss_of_many_coplanar_facets_is_as_quick_as_a_box() {
+        let faces = [
+            plane(1.0, 0.0, 0.0),
+            plane(-1.0, 0.0, 0.0),
+            plane(0.0, 1.0, 0.0),
+            plane(0.0, -1.0, 0.0),
+            plane(0.0, 0.0, 1.0),
+            plane(0.0, 0.0, -1.0),
+        ];
+        let many = |skip: Option<usize>| -> Vec<Bound> {
+            faces
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != skip)
+                .flat_map(|(_, b)| std::iter::repeat_n(*b, 300))
+                .collect()
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(open_direction(&many(None), 1e-9), None);
+        assert!(open_direction(&many(Some(4)), 1e-9).is_some_and(|d| d.z > 0.5));
+        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
+    }
+
+    /// A round boss of a thousand sides is more faces than a lump this test is asked of has: past
+    /// the cap it is not called open, however quickly that is found out.
+    #[test]
+    fn a_boss_of_more_distinct_faces_than_the_cap_is_not_called_open() {
+        let sides = |n: usize| -> Vec<Bound> {
+            (0..n)
+                .map(|i| {
+                    let t = std::f64::consts::TAU * i as f64 / n as f64;
+                    plane(cos(t), sin(t), 0.0)
+                })
+                .chain([plane(0.0, 0.0, -1.0)])
+                .collect()
+        };
+        // short of its top it is open upward while the sides are few
+        assert!(open_direction(&sides(24), 1e-9).is_some());
+        let start = std::time::Instant::now();
+        assert_eq!(open_direction(&sides(1000), 1e-9), None);
+        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
     }
 }

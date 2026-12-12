@@ -265,18 +265,27 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
             [pick] => {
-                let code = crate::failure::code_for(&e);
-                match concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))? {
-                    Some(b) => Ok((b, Vec::new())),
-                    None => Err(crate::failure::remember(e, code)),
-                }
+                or_refused(e, || concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn)))
+                    .map(|b| (b, Vec::new()))
             }
-            _ if loop_may_carry(&e) => concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn))?
-                .map(|b| (b, Vec::new()))
-                .ok_or(e),
+            _ if loop_may_carry(&e) => {
+                or_refused(e, || concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn)))
+                    .map(|b| (b, Vec::new()))
+            }
             _ => Err(e),
         },
         Err(e) => Err(e),
+    }
+}
+
+/// What `instead` builds after a blend failed with `e`, or, where it builds nothing, `e` with
+/// the code it had before (`instead`'s own calls that fail replace the kernel's record of the
+/// last failure, so `e` would lose its code). A failure of `instead` itself is its own.
+fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) -> Result<T> {
+    let code = crate::failure::code_for(&e);
+    match instead()? {
+        Some(built) => Ok(built),
+        None => Err(crate::failure::remember(e, code)),
     }
 }
 
@@ -1199,16 +1208,16 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
     match chamfer(body, edges, distance) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
-        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
+        Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if let [pick] = edges
                 && let Some(b) = concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?
             {
-                return Ok(b);
+                return Ok(Some(b));
             }
             // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
             // walls' rims, clipped there
-            filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))?.ok_or(e)
-        }
+            filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))
+        }),
         plain => plain,
     }
 }
@@ -1237,21 +1246,23 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 ChamferSide::Distance(d2) => d1.max(d2),
                 ChamferSide::Angle(_) => d1,
             };
-            if let [pick] = edges {
-                // Deliberate: where the first face cannot be told, SMLib's refusal stands.
-                let Some(first) = first_face_normal(body, *pick, flip) else { return Err(e) };
-                if let Some(b) =
-                    concave_overflow_round(body, *pick, reach, |carried| crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first))?
-                {
-                    return Ok(b);
+            or_refused(e, || {
+                if let [pick] = edges {
+                    // Deliberate: where the first face cannot be told, SMLib's refusal stands.
+                    let Some(first) = first_face_normal(body, *pick, flip) else { return Ok(None) };
+                    if let Some(b) = concave_overflow_round(body, *pick, reach, |carried| {
+                        crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first)
+                    })? {
+                        return Ok(Some(b));
+                    }
                 }
-            }
-            // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
-            // walls' rims, clipped there. The walls and the floor carried on lie on the same
-            // surfaces, so each edge's first face on `body` is found there by its own normal
-            // ([`first_directions`]); where it cannot be told, SMLib's refusal stands.
-            let Some(firsts) = first_directions(body, edges, flip, true) else { return Err(e) };
-            filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))?.ok_or(e)
+                // (#2695) a concave chamfer whose leg stands proud of the outside surface past
+                // the walls' rims, clipped there. The walls and the floor carried on lie on the
+                // same surfaces, so each edge's first face on `body` is found there by its own
+                // normal ([`first_directions`]); where it cannot be told, SMLib's refusal stands.
+                let Some(firsts) = first_directions(body, edges, flip, true) else { return Ok(None) };
+                filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))
+            })
         }
         plain => plain,
     }
@@ -1705,13 +1716,52 @@ pub(crate) fn split_crease_flips(body: &Body, operands: &[&Body]) -> Result<Opti
 pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<Vec<usize>>>> {
     let rec = Faces::of(body)?;
     let ends = |e: usize| rec.rec.edges.get(e).map(|x| x.vertices);
+    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
+    Ok(groups_apart(edges, ends, closes))
+}
+
+/// [`closing_groups`] over the picked `edges`, each edge's end vertices from `ends`, and
+/// `closes(a, b, v)` whether the creases of edges `a` and `b` both close at their vertex `v`.
+/// Picks go in different groups only where two of them meet so: where none do (most blends:
+/// a hole's rims, a plate's outline), the answer is `None` without [`groups_of_runs`]' pass
+/// over every pair of picks and of runs.
+fn groups_apart(edges: &[usize], ends: impl Fn(usize) -> Option<[u32; 2]>, closes: impl Fn(usize, usize, u32) -> bool) -> Option<Vec<Vec<usize>>> {
+    if !picks_meet_closing(edges, &ends, &closes) {
+        return None;
+    }
+    groups_of_runs(edges, &ends, &closes)
+}
+
+/// Whether two different edges of `edges` end at one vertex where both their creases close
+/// (`closes`), the only picks [`groups_of_runs`] keeps apart. Each edge is listed at its end
+/// vertices, and only edges listed at the same vertex are asked.
+fn picks_meet_closing(edges: &[usize], ends: &impl Fn(usize) -> Option<[u32; 2]>, closes: &impl Fn(usize, usize, u32) -> bool) -> bool {
+    let mut at: Vec<(u32, usize)> = Vec::new();
+    for &e in edges {
+        if let Some([v, w]) = ends(e) {
+            at.push((v, e));
+            if w != v {
+                at.push((w, e));
+            }
+        }
+    }
+    at.sort_unstable();
+    at.dedup();
+    at.chunk_by(|x, y| x.0 == y.0).any(|meet| meet.iter().enumerate().any(|(k, &(v, a))| meet.iter().skip(k + 1).any(|&(_, b)| closes(a, b, v))))
+}
+
+/// [`closing_groups`]' grouping, every pick asked against every other ([`groups_apart`]).
+fn groups_of_runs(
+    edges: &[usize],
+    ends: &impl Fn(usize) -> Option<[u32; 2]>,
+    closes: &impl Fn(usize, usize, u32) -> bool,
+) -> Option<Vec<Vec<usize>>> {
     let shared = |a: usize, b: usize| -> Vec<u32> {
         match (ends(a), ends(b)) {
             (Some(va), Some(vb)) => va.iter().copied().filter(|v| vb.contains(v)).collect(),
             _ => Vec::new(),
         }
     };
-    let closes = |a: usize, b: usize, v: u32| same_faces(&rec, a, b) && closes_at(&rec, a, v) && closes_at(&rec, b, v);
     // each pick's run: picks the same edge as another, or meeting it where the crease is open
     let mut run: Vec<usize> = (0..edges.len()).collect();
     let find = |run: &Vec<usize>, mut i: usize| {
@@ -1751,9 +1801,9 @@ pub(crate) fn closing_groups(body: &Body, edges: &[usize]) -> Result<Option<Vec<
     let group: Vec<usize> = roots.iter().map(|root| run_group.iter().find(|(r, _)| r == root).map_or(0, |&(_, g)| g)).collect();
     let count = group.iter().copied().max().map_or(0, |m| m + 1);
     if count < 2 {
-        return Ok(None);
+        return None;
     }
-    Ok(Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect()))
+    Some((0..count).map(|g| (0..edges.len()).filter(|&i| group.get(i) == Some(&g)).collect()).collect())
 }
 
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180° inside the body):
@@ -1822,6 +1872,32 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    /// A blend refused (code kind 6) whose fallback fails a call of its own (kind 7) on the way
+    /// to building nothing keeps its own code, not the fallback's (#24567's review: a round of
+    /// several seams refused as too large, tried again as a loop carried on); a fallback that
+    /// builds gives its body, and one that fails gives its own error with its own code.
+    #[test]
+    fn a_blend_refused_after_its_fallback_failed_keeps_its_own_code() {
+        use crate::failure::{clear, code_for, error_code, remember};
+        use solidcore_ops::{ErrorClass, FailureCode};
+        clear();
+        let code = |kind: u16, operation: &'static str| error_code(FailureCode { call: "blend", kind, operation, class: ErrorClass::Refusal });
+        let (refusal, fallback) = (code(6, "blend::together"), code(7, "blend::carried"));
+        let refused = || remember(KernelError::TooLarge("the round is too large".into()), Some(refusal.clone()));
+        let failing_on_the_way = || {
+            let _ = remember(KernelError::Failed("the carried round failed".into()), Some(fallback.clone()));
+            Ok(None::<u8>)
+        };
+        let e = or_refused(refused(), failing_on_the_way).unwrap_err();
+        assert_eq!(e, KernelError::TooLarge("the round is too large".into()));
+        assert_eq!(code_for(&e), Some(refusal.clone()));
+        assert_eq!(or_refused(refused(), || Ok(Some(3_u8))), Ok(3));
+        let own = || Err::<Option<u8>, _>(remember(KernelError::Failed("the carried round failed".into()), Some(fallback.clone())));
+        let e = or_refused(refused(), own).unwrap_err();
+        assert_eq!((code_for(&e), e), (Some(fallback.clone()), KernelError::Failed("the carried round failed".into())));
+        clear();
+    }
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
     fn boss_on_rounded_plate() -> Body {
@@ -3266,7 +3342,8 @@ mod tests {
     /// build gives its volume. Past the face (chord 8 and 10, G2 7, 8 and 8.5) SMLib refuses them
     /// and they are built: one shell, inside the body's box, growing with the size, and each G2
     /// round a valid solid. (G2 8 was refused while a boolean of the build failed on its face,
-    /// #15417; it builds since the curved-strip drop reads a curve's end on the edge it leaves.)
+    /// #15417; it builds since the curved-strip drop reads a curve's end on the edge it leaves.
+    /// G2 6, 7.5 and 9 are the next test's.)
     #[test]
     fn concave_chord_and_g2_rounds_run_on_past_where_their_face_turns_into_a_round() {
         let body = boss_on_rounded_plate();
@@ -3291,8 +3368,9 @@ mod tests {
         let smlib = added(&fillet_g2(&body, &[BOSS_EDGE], 5.0).unwrap());
         let carried = concave_overflow_round(&body, BOSS_EDGE, 5.0, |c| crate::blend_smlib::fillet_g2(c, &[BOSS_EDGE], 5.0)).unwrap().unwrap();
         assert!((added(&carried) - smlib).abs() < 1e-6, "G2: carried on {}, SMLib {smlib}", added(&carried));
-        // 7, 8 and 8.5 build carried on, on Linux and Windows alike (9 builds on Windows only: a
-        // boolean of the build on the G2 face goes either way there)
+        // 7, 8 and 8.5 build carried on, on Linux and Windows alike (9 too, since the boolean drops
+        // the crossing of the G2 face and the boss traced inside their contact band, #15417: the
+        // next test's)
         let mut last = smlib;
         for r in [7.0, 8.0, 8.5] {
             assert!(matches!(crate::blend_smlib::fillet_g2(&body, &[BOSS_EDGE], r), Err(KernelError::TooLarge(_))), "SMLib refuses G2 {r}");
@@ -3302,6 +3380,64 @@ mod tests {
             assert!(valid.ok(), "G2 {r}: {valid:?}");
             last = added(&round);
         }
+    }
+
+    /// #15417: the G2 round of the boss's base edge, whose contact line on the plate's front face
+    /// runs past x 32.5 where the face's top edge turns into the r16 corner's arc, builds at each
+    /// half millimetre from 5 to 9: one shell, the body's 13 faces and the round's, inside the
+    /// body's box, a valid solid with its face history, its material growing with the radius.
+    /// On Linux x64 joining the material the carried-on build adds to the body failed at G2 6,
+    /// 7.5 and 9, and those radii were refused: the round's face leaves the boss's cylinder at
+    /// third order, the union traced a crossing of the two inside the band where they lie within
+    /// the tolerance of each other, and kept a sliver between it and the contact edge (edges of
+    /// three faces). The boolean now drops that crossing
+    /// (`solidcore-kernel`'s `topology_intersector::curved_strip`), and the join builds.
+    /// At G2 5.5 and 6 the step before it, cutting the added material at the face's outline,
+    /// failed too (at 5.5 on main as well, which then cut the blended body back instead and kept
+    /// no history). The material's top face ends in a cusp between its outline and the round's
+    /// contact arc: the relation of an edge to the other body read a curve its own split had
+    /// trimmed, and the cusp's two edges, within the tolerance of each other for 0.085 mm, were
+    /// given a second meeting point. Both are fixed in the boolean (`topology_intersector`'s
+    /// `iir_edge_brep_into`, `curve_class::shared_vertex_run`).
+    ///
+    /// Each body's volume is the one measured for it before, to 1e-6 of it: at 5 by SMLib's own
+    /// build on the face as it is (a build independent of the recipe), at 7, 8 and 8.5 by the
+    /// join, and at 5.5, 6, 6.5, 7.5 and 9 by the recipe's route that cuts the blended body back
+    /// to the face's outline instead of joining (which never meets the contact line; it gave the
+    /// same volume to 1e-6 as the join and SMLib where both built, at 5, 7, 8 and 8.5).
+    #[test]
+    fn a_g2_round_at_the_boss_foot_builds_at_each_half_millimetre_from_5_to_9() {
+        // (the radius, and the body's volume with the round, MEASURED on Linux x64)
+        const BUILT: [(f64, f64); 9] = [
+            (5.0, 47684.964368),
+            (5.5, 47710.021241),
+            (6.0, 47736.097267),
+            (6.5, 47763.074630),
+            (7.0, 47790.849515),
+            (7.5, 47819.329982),
+            (8.0, 47848.434240),
+            (8.5, 47878.089258),
+            (9.0, 47908.229616),
+        ];
+        let body = boss_on_rounded_plate();
+        let before = crate::measure(&body).unwrap();
+        let mut volumes = Vec::new();
+        let mut without_history = Vec::new();
+        for (r, want) in BUILT {
+            let round = fillet_g2(&body, &[BOSS_EDGE], r).unwrap_or_else(|e| panic!("G2 {r}: {e}"));
+            let m = crate::measure(&round).unwrap();
+            assert_eq!((m.shells, m.faces), (1, before.faces + 1), "G2 {r}");
+            assert!(m.bbox.min.dist(before.bbox.min) < 1e-9 && m.bbox.max.dist(before.bbox.max) < 1e-9, "G2 {r}: {:?}", m.bbox);
+            let valid = crate::validity(&round);
+            assert!(valid.ok(), "G2 {r}: {valid:?}");
+            assert!((m.volume - want).abs() <= 1e-6 * want, "G2 {r}: {}, measured before {want}", m.volume);
+            if round.history().is_none() {
+                without_history.push(r);
+            }
+            volumes.push(m.volume);
+        }
+        assert!(without_history.is_empty(), "no face history at G2 {without_history:?}");
+        assert!(volumes.windows(2).all(|w| matches!(w, [a, b] if b > a)), "{volumes:?}");
     }
 
     /// A search where every candidate is refused as too large keeps the smallest size it tried
@@ -4951,3 +5087,80 @@ mod tests {
 #[cfg(test)]
 #[path = "curvecorner_tests.rs"]
 mod corner_tests;
+
+#[cfg(test)]
+mod closing_group_tests {
+    use super::{groups_apart, groups_of_runs};
+    use std::cell::Cell;
+
+    /// A small pseudo-random generator, the same numbers on every run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) % n
+        }
+    }
+
+    /// Picks of edges with random ends (some closed, some unknown), creases that close at random
+    /// vertices and edges between the same faces at random: the quick answer is the full
+    /// pass's, and both ways part picks into groups often enough to tell.
+    #[test]
+    fn grouping_without_the_pass_over_pairs_gives_the_same_groups() {
+        let mut rng = Lcg(7);
+        let (mut parted, mut quick) = (0, 0);
+        for _ in 0..20_000 {
+            let (n_edges, n_vertices) = (2 + rng.below(9) as usize, 1 + rng.below(6) as u32);
+            let ends: Vec<Option<[u32; 2]>> = (0..n_edges)
+                .map(|_| (rng.below(8) != 0).then(|| [rng.below(n_vertices.into()) as u32, rng.below(n_vertices.into()) as u32]))
+                .collect();
+            let closing: Vec<Vec<bool>> = (0..n_edges).map(|_| (0..n_vertices).map(|_| rng.below(2) == 0).collect()).collect();
+            let same: Vec<Vec<bool>> = (0..n_edges).map(|_| (0..n_edges).map(|_| rng.below(3) != 0).collect()).collect();
+            let edges: Vec<usize> = (0..1 + rng.below(8)).map(|_| rng.below(n_edges as u64) as usize).collect();
+            let end = |e: usize| ends.get(e).copied().flatten();
+            let at = |e: usize, v: u32| closing.get(e).and_then(|c| c.get(v as usize)).copied().unwrap_or(false);
+            // between the same faces both ways round, as `same_faces` is
+            let between = |a: usize, b: usize| same.get(a.min(b)).and_then(|s| s.get(a.max(b))).copied().unwrap_or(false);
+            let closes = |a: usize, b: usize, v: u32| between(a, b) && at(a, v) && at(b, v);
+            let full = groups_of_runs(&edges, &end, &closes);
+            let fast = groups_apart(&edges, end, closes);
+            assert_eq!(fast, full, "edges {edges:?}, ends {ends:?}, closing {closing:?}");
+            parted += usize::from(full.is_some());
+            quick += usize::from(fast.is_none());
+        }
+        assert!(parted > 1000 && quick > 1000, "{parted} parted, {quick} in one group");
+    }
+
+    /// Two halves of a mitre's ellipse, ending at both vertices where their creases close: two
+    /// groups either way.
+    #[test]
+    fn halves_meeting_where_their_creases_close_stay_apart() {
+        let ends = |e: usize| [Some([0, 1]), Some([1, 0])].get(e).copied().flatten();
+        let closes = |_: usize, _: usize, _: u32| true;
+        assert_eq!(groups_apart(&[0, 1], ends, closes), Some(vec![vec![0], vec![1]]));
+        assert_eq!(groups_of_runs(&[0, 1], &ends, &closes), Some(vec![vec![0], vec![1]]));
+    }
+
+    /// 300 picks that meet nowhere (a plate's hole rims): no group, the edges' ends read once
+    /// each and no crease asked, where the full pass reads them for every pair of picks.
+    #[test]
+    fn picks_that_meet_nowhere_skip_the_pass_over_pairs() {
+        let n = 300;
+        let edges: Vec<usize> = (0..n).collect();
+        let (reads, asks) = (Cell::new(0usize), Cell::new(0usize));
+        let ends = |e: usize| {
+            reads.set(reads.get() + 1);
+            let v = u32::try_from(e).ok()? * 2;
+            Some([v, v + 1])
+        };
+        let closes = |_: usize, _: usize, _: u32| {
+            asks.set(asks.get() + 1);
+            true
+        };
+        assert_eq!(groups_apart(&edges, ends, closes), None);
+        assert_eq!((reads.get(), asks.get()), (n, 0));
+        reads.set(0);
+        assert_eq!(groups_of_runs(&edges, &ends, &closes), None);
+        assert!(reads.get() >= n * (n - 1), "{} reads", reads.get());
+    }
+}
