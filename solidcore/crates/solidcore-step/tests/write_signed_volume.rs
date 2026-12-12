@@ -1836,8 +1836,10 @@ fn cylinder_cross_hole_reads_back_with_kernel_trims() {
     drill.transform(&[[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 20.0, 1.0]]).unwrap();
     let part = boolean(post, drill, BooleanOp::Subtract).unwrap().unwrap();
     assert!(part.check(CheckLevel::All).unwrap().is_valid());
-    // Integral of the two cylinders' overlapping cross sections; see the derivation
-    // in the change's report. One ppm allows the geometric integration's error.
+    // At x, the cylinders overlap in a rectangle with sides
+    // 2 sqrt(15^2 - x^2) and 2 sqrt(4^2 - x^2), for -4 <= x <= 4.
+    // Remaining volume = 9000 pi - integral[-4,4] 4 sqrt(225-x^2) sqrt(16-x^2) dx
+    // = 26779.895418 mm^3. One ppm allows the geometric integration's error.
     let expected = 26_779.895_418;
     let tolerance = expected * 1e-6;
     assert!((part.volume(1e-9).unwrap() - expected).abs() < tolerance);
