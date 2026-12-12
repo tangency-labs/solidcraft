@@ -7804,6 +7804,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             app.last_fillet_radius = radius;
         }
     }
+    // The weld just made tells what its builder said of it (#24180 W19): in the panel kept open
+    // for the next bead, or on the status line when the dialog closes.
+    if applied && matches!(d.kind, Kind::Weld(_)) {
+        crate::dialogs_weld::applied(app, &mut d, apply_again);
+    }
     // Cancel while computing: the result goes (its worker stops at its next feature).
     if cancel && !applied && app.applying.take().is_some() {
         crate::operations::ended(app, "apply", crate::operations::Outcome::Cancelled);
