@@ -289,3 +289,77 @@ fn the_dimensions_are_drawn_between_the_facing_edge_points() {
         assert!(lo.dist(v(7.0, 0.0)) < 1e-12 && hi.dist(v(10.0, 0.0)) < 1e-12, "{p0:?} {p1:?}");
     }
 }
+
+/// #26202: a dimension can take either circle, or both, to its far edge: the side that faces
+/// away from the other circle. Both far edges are the overall extent of the two.
+#[test]
+fn far_edges_of_two_circles_measure_past_their_centres() {
+    use TwoCircles::*;
+    // Centres 20 apart, radii 5 and 3.
+    for (far_a, far_b, edges, value) in
+        [(true, true, Overall, 28.0), (true, false, FarA, 22.0), (false, true, FarB, 18.0), (false, false, Apart, 12.0)]
+    {
+        assert_eq!(TwoCircles::picked(20.0, 5.0, 3.0, far_a, far_b), edges);
+        assert_eq!((edges.far_a(), edges.far_b()), (far_a, far_b));
+        assert!((edges.gap(20.0, 5.0, 3.0) - value).abs() < 1e-12, "{edges:?}");
+        assert!((edges.centres_apart(value, 5.0, 3.0) - 20.0).abs() < 1e-12, "{edges:?}");
+    }
+    // Driven, an overall extent of 30 puts the free circle's centre 30 − 5 − 3 = 22 away.
+    let (mut sk, a, b, cb) = two_circles(5.0, 20.0, 3.0);
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::CircleCircleDistance { a, b, value: 28.0, circles: Overall }, None).unwrap();
+    assert!((measured(&sk, k) - 28.0).abs() < 1e-9);
+    sk.constraints[k].kind.set_value(30.0);
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0, "{rep:?}");
+    assert!(sk.points[cb].pos.dist(v(22.0, 0.0)) < 1e-7, "{:?}", sk.points[cb].pos);
+    // Drawn from the far edge of each circle: x = −5 to x = 25.
+    let Some(DimFrame::Linear { p0, p1, .. }) = dim_frame(&sk, &sk.constraints[k].kind.clone()) else { panic!("no frame") };
+    assert!(p0.dist(v(-5.0, 0.0)) < 1e-7 && p1.dist(v(25.0, 0.0)) < 1e-7, "{p0:?} {p1:?}");
+    // Saved by name, and only when set.
+    let saved = serde_json::to_string(&sk.constraints[k].kind).unwrap();
+    assert!(saved.contains("\"overall\""), "{saved}");
+}
+
+/// #26202: the side of a circle a click is on, from another circle or from a line.
+/// A driven far-edge dimension still reads the distance between its edge points after the
+/// circles move one inside the other (radii 1 and 10): 3 with centres 12 apart, 7 with
+/// centres 2 apart, in both orders.
+#[test]
+fn a_far_edge_dimension_reads_a_distance_after_the_circles_nest() {
+    for small_first in [true, false] {
+        let (mut sk, a, b, cb) = two_circles(1.0, 12.0, 10.0);
+        let k = sk.constraints.len();
+        let kind = if small_first {
+            ConstraintKind::CircleCircleDistance { a, b, value: 3.0, circles: TwoCircles::FarA }
+        } else {
+            ConstraintKind::CircleCircleDistance { a: b, b: a, value: 3.0, circles: TwoCircles::FarB }
+        };
+        sk.add_constraint(kind, None).unwrap();
+        assert!((measured(&sk, k) - 3.0).abs() < 1e-9, "{small_first}");
+        sk.points[cb].pos = v(2.0, 0.0);
+        assert!((measured(&sk, k) - 7.0).abs() < 1e-9, "{small_first}: {}", measured(&sk, k));
+    }
+}
+
+#[test]
+fn a_click_on_the_half_facing_away_is_the_far_side() {
+    let (sk, a, b, _) = two_circles(5.0, 20.0, 3.0);
+    assert!(picked_far_side(&sk, a, b, v(-5.0, 0.0)));
+    assert!(!picked_far_side(&sk, a, b, v(5.0, 0.0)));
+    assert!(picked_far_side(&sk, b, a, v(23.0, 0.0)));
+    assert!(!picked_far_side(&sk, b, a, v(17.0, 0.0)));
+    // A click on the side, square to the other circle, or a hair past it, keeps the near edge.
+    assert!(!picked_far_side(&sk, a, b, v(0.0, -5.0)));
+    assert!(!picked_far_side(&sk, a, b, v(-0.1, -5.0)));
+    // Not for the same circle twice, nor between concentric ones.
+    assert!(!picked_far_side(&sk, a, a, v(-5.0, 0.0)));
+    let mut sk = Sketch::new();
+    let (a, _) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
+    let (b, _) = circle(&mut sk, v(0.0, 0.0), 8.0, true);
+    assert!(!picked_far_side(&sk, a, b, v(-5.0, 0.0)));
+    // From a line along x, the far side of a circle above it is its upper half.
+    let l = sk.add_line(v(-20.0, -10.0), v(20.0, -10.0), None, None, None).unwrap();
+    assert!(picked_far_side(&sk, a, l, v(0.0, 5.0)));
+    assert!(!picked_far_side(&sk, a, l, v(0.0, -5.0)));
+}

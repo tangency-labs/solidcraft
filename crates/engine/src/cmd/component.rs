@@ -327,7 +327,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<OccurrenceAlignResult>)
         .params(
             "occurrence?, occurrences?, path?, paths?: placements to move together; from | from_face | from_plane; to | to_face | to_plane; \
-             flip?: bool; capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
+             flip?: bool; coaxial?: bool (two circle_center sides: onto the target's axis, keeping the place along it); capture?: bool (default true); move_grounded?: bool (default false). Moves only the chosen occurrence placements in \
              world coordinates without changing shared component geometry; a placement inside a component placed more than once moves in \
              every placement of it, and the reply's `shared` lists those paths",
         ),
@@ -481,10 +481,19 @@ pub(crate) fn follow_expressed_moves(s: &mut Session) -> bool {
     let mut moved_any = false;
     let shifts = s.doc.expressed_move_shifts();
     if !shifts.is_empty() {
-        let before: Vec<(u64, Mat)> = shifts
+        // Each moved placement by its id, from one look through the design (the first with an id,
+        // as a search finds it): a parameter can move every placement.
+        let mut at: HashMap<u64, usize> = HashMap::with_capacity(s.doc.occurrences.len());
+        for (i, o) in s.doc.occurrences.iter().enumerate() {
+            at.entry(o.id).or_insert(i);
+        }
+        let before: Vec<(usize, Mat)> = shifts
             .iter()
             .filter(|x| x.shift != Vec3::ZERO)
-            .filter_map(|x| s.doc.occurrences.iter().find(|o| o.id == x.occurrence).map(|o| (o.id, o.transform)))
+            .filter_map(|x| {
+                let i = *at.get(&x.occurrence)?;
+                s.doc.occurrences.get(i).map(|o| (i, o.transform))
+            })
             .collect();
         for shift in shifts.iter().filter(|x| x.shift != Vec3::ZERO) {
             if let Some(m) = s.pending_moves.get_mut(&shift.occurrence) {
@@ -495,9 +504,10 @@ pub(crate) fn follow_expressed_moves(s: &mut Session) -> bool {
                 *m = solidcraft_doc::mat_mul(&translation(shift.shift), m);
             }
         }
-        s.doc_mut().apply_expressed_shifts(&shifts);
-        for (id, prev) in before {
-            if let Some(o) = s.doc_mut().occurrences.iter_mut().find(|o| o.id == id) {
+        let doc = s.doc_mut();
+        doc.apply_expressed_shifts(&shifts);
+        for (i, prev) in before {
+            if let Some(o) = doc.occurrences.get_mut(i) {
                 let next = o.transform;
                 o.adjust_base_for_direct_move(&prev, &next);
             }
@@ -1223,11 +1233,15 @@ pub(super) fn copy_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.doc_mut().add_occurrence(comp, parent, m)?;
     // A copy of a flexible occurrence of a linked subassembly is flexible too, in the same pose.
     super::component_link::copied_occurrence(s, src.id, id)?;
-    // What the source placement hides, the copy hides (#25107).
-    let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
-    let to = [s.doc.first_path(parent), vec![id]].concat();
-    let (before, hidden) = (s.placed_body_names(), s.visibility.hidden_bodies.clone());
-    s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
+    // What the source placement hides, the copy hides (#25107). Naming every placed body is
+    // only worth it when something is hidden; otherwise every copy paid for the whole design.
+    if !s.visibility.hidden_bodies.is_empty() {
+        let from = [s.doc.first_path(src.parent), vec![src.id]].concat();
+        let to = [s.doc.first_path(parent), vec![id]].concat();
+        let before = s.placed_body_names();
+        let hidden = s.visibility.hidden_bodies.clone();
+        s.hide_copied_bodies(&before, &hidden, (&from, &to), |b| Some(b.to_string()), Some);
+    }
     reply(CopyResult { occurrence: id, component: comp, param_warnings: Vec::new() })
 }
 

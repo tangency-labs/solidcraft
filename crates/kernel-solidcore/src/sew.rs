@@ -395,16 +395,21 @@ fn ruled_pcurve(e: &PartEdge, degree: usize, knots: &[f64], rows: [&[[f64; 3]]; 
             None
         }
         b::Curve::Line { start, end } => {
+            // The nearest corner within the tolerance, not the first: a row shorter than the
+            // tolerance (a bend's side face at a tiny angle) has both its corners near each end
+            // of it, and a ruling then seemed to run along the face, not across it (#29826).
             let corner = |p: &[f64; 3]| -> Option<[f64; 2]> {
+                let mut best: Option<(f64, [f64; 2])> = None;
                 for (v, row) in [0.0, 1.0].into_iter().zip(rows) {
-                    if row.first().is_some_and(|q| near(p, q)) {
-                        return Some([0.0, v]);
-                    }
-                    if row.last().is_some_and(|q| near(p, q)) {
-                        return Some([n, v]);
+                    for (u, q) in [(0.0, row.first()), (n, row.last())] {
+                        let Some(q) = q.filter(|q| near(p, q)) else { continue };
+                        let d = v3(*p).dist(v3(*q));
+                        if best.is_none_or(|(b, _)| d < b) {
+                            best = Some((d, [u, v]));
+                        }
                     }
                 }
-                None
+                best.map(|(_, c)| c)
             };
             let (s, z) = (corner(start)?, corner(end)?);
             (s[0] == z[0] && s[1] != z[1]).then(|| Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![s, z] })
@@ -2422,6 +2427,31 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// #29826: a ruled face narrower than the sew tolerance along one row (a bend's side face at
+    /// 0.01°: 8.7e-5 mm wide at the bottom, 1.4e-4 mm at the top, tolerance 1.2e-4 mm). Each end
+    /// of the ruling at its far side is within the tolerance of both bottom corners: it is placed
+    /// at the nearest one, so it runs across the face, from (n, 0) to (n, 1), and the ruling at
+    /// the near side from (0, 0) to (0, 1).
+    #[test]
+    fn a_ruling_of_a_face_narrower_than_the_tolerance_lies_at_its_nearest_corners() {
+        let tol = 1.2155207633411819e-4;
+        let (x, y0) = (138.125979, -133.390452083);
+        let row = |z: f64, width: f64| -> Vec<[f64; 3]> { (0..=7).map(|i| [x, y0 - width * f64::from(i) / 7.0, z]).collect() };
+        let (bottom, top) = (row(0.0, 8.726e-5), row(0.3, 1.3962e-4));
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let n = 1.0;
+        let edge =
+            |start: [f64; 3], end: [f64; 3]| PartEdge { curve: b::Curve::Line { start, end }, nurbs: None, interval: [0.0, 1.0], vertices: [0, 1] };
+        let ends = |c: Curve2| match c {
+            Curve2::Spline { points, .. } => (points[0], points[points.len() - 1]),
+            other => panic!("not a spline: {other:?}"),
+        };
+        let far = ruled_pcurve(&edge(bottom[7], top[7]), 7, &knots, [&bottom, &top], tol).map(ends);
+        assert_eq!(far, Some(([n, 0.0], [n, 1.0])));
+        let near = ruled_pcurve(&edge(top[0], bottom[0]), 7, &knots, [&bottom, &top], tol).map(ends);
+        assert_eq!(near, Some(([0.0, 1.0], [0.0, 0.0])));
     }
 
     fn make_test_part_edge(v0: u32, v1: u32) -> PartEdge {

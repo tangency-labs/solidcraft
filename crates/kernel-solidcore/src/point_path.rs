@@ -448,3 +448,30 @@ fn spline_spans(knots: &[f64], ctrl: &[HPoint], t0: f64, t1: f64) -> Result<Vec<
 /// A rational Bézier span in space (a [`PathSeg::Bezier`]): the kernel interface's one type,
 /// with its maths in `cad-geom`.
 pub use solidcraft_kernel_api::SpaceBezier;
+
+/// The record curves of path segments, each with its interval, in order.
+///
+/// # Errors
+/// A segment [`record_curve`] refuses.
+pub fn record_curves(segs: &[PathSeg]) -> Result<Vec<(brep::Curve, [f64; 2])>> {
+    segs.iter().map(record_curve).collect()
+}
+
+/// The record curve of one path segment and its interval. An arc segment goes to the datum
+/// constructions' `arc_curve`, which takes its radius.
+pub(crate) fn record_curve(seg: &PathSeg) -> Result<(brep::Curve, [f64; 2])> {
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    match seg {
+        PathSeg::Line { a, b } => Ok((brep::Curve::Line { start: arr(*a), end: arr(*b) }, [0.0, 1.0])),
+        PathSeg::Bezier(z) => {
+            let n = z.ctrl().len().checked_sub(1).ok_or_else(|| KernelError::Invalid("a Bezier span has no control points".into()))?;
+            let knots = std::iter::repeat_n(0.0, n + 1).chain(std::iter::repeat_n(1.0, n + 1)).collect();
+            let homogeneous = z.ctrl().iter().map(|h| [h.x, h.y, h.z, h.w]).collect();
+            Ok((brep::Curve::RationalSpline { knots, homogeneous }, [0.0, 1.0]))
+        }
+        PathSeg::Curve { plane, seg } => {
+            sketch_record_curve(plane, seg).ok_or_else(|| KernelError::Invalid("a sketch segment has numbers that are not finite".into()))
+        }
+        PathSeg::Arc { .. } => Err(KernelError::Invalid("an arc segment: give the arc to arc_curve, which takes its radius".into())),
+    }
+}

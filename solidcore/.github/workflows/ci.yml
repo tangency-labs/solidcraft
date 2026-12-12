@@ -253,7 +253,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> bin"
-      - run: cargo publish -p solidcore-failure -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore-deform -p solidcore-forms -p solidcore-develop -p solidcore-threads -p solidcore-local -p solidcore-meshfit -p solidcore --locked --dry-run
+      - run: cargo publish -p solidcore-failure -p solidcore-kernel -p solidcore-sweep -p solidcore-blend -p solidcore-offset -p solidcore-deform -p solidcore-forms -p solidcore-hlr -p solidcore-develop -p solidcore-threads -p solidcore-local -p solidcore-meshfit -p solidcore --locked --dry-run
 
   deny:
     needs: changes
