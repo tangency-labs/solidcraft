@@ -366,38 +366,54 @@ fn a_region_by_two_arcs_crossing_almost_tangentially_extrudes() {
     assert!((v - 1_733_713.898_7).abs() < 1e-3, "{v}");
 }
 
-/// #31100: a 100 x 80 rectangle with a circle of radius 10 and a 16-sided polygon on the same
+/// #31100: a 100 x 80 rectangle with a circle of radius 10 and a regular polygon on the same
 /// centre whose corners lie a few nanometres off the circle. The circle's inside is split into
-/// the polygon and sixteen circle segments, each a hole of the rectangle's region, so the holes
-/// share edges, and the extrude failed ("SMLib failed (status 1005)"). The pieces inside the
-/// circle are one hole: the plate builds with one round hole, as it does with the corners
-/// exactly on the circle, 5 mm thick: 100 x 80 x 5 - pi 10^2 x 5.
+/// the polygon and the circle segments beyond its sides, each a hole of the rectangle's region, so
+/// the holes share edges, and the extrude failed ("SMLib failed (status 1005)", or 1001, or an
+/// index out of range). The pieces inside the circle are one hole: the plate builds with one round
+/// hole, as it does with the corners exactly on the circle, 5 mm thick: 100 x 80 x 5 - pi 10^2 x 5.
+/// With the corners 100 nm out (radius 10.0001) they are past the join tolerance and the hole is
+/// the circle and the polygon together: 16 arcs between 16 corner caps of two short sides each,
+/// of area R r sin(phi) - r^2 phi, phi = pi/16 - acos(R cos(pi/16) / r) (as in the sketch test).
 #[test]
 fn a_hole_drawn_as_a_circle_with_a_polygon_a_hair_off_it_extrudes_as_one_hole() {
-    for radius in [10.0, 10.000003, 9.999997, 10.00001] {
+    let r = 10.0;
+    let pi = std::f64::consts::PI;
+    for (sides, radius) in
+        [(16u32, 10.0), (16, 10.000003), (16, 9.999997), (16, 10.000001), (16, 10.00001), (4, 10.000003), (8, 9.999997), (16, 10.0001)]
+    {
+        let case = format!("{sides} sides, radius {radius}");
         let mut s = crate::session();
         s.set_validation(solidcraft_kernel::Validation::EachStep);
         let script = json!({"commands": [
             {"command": "sketch.create", "params": {"plane": "XY"}},
             {"command": "sketch.rectangle.center", "params": {"center": [0, 0], "corner": [50, 40]}},
             {"command": "sketch.circle.center", "params": {"center": [0, 0], "radius": 10}},
-            {"command": "sketch.polygon.inscribed", "params": {"center": [0, 0], "radius": radius, "sides": 16}},
+            {"command": "sketch.polygon.inscribed", "params": {"center": [0, 0], "radius": radius, "sides": sides}},
             {"command": "sketch.finish", "params": {}},
             {"command": "solid.extrude", "params": {"sketch": 1, "distance": "5", "profiles": [0], "direction": "positive", "operation": "new", "exact_regions": true}},
         ]});
         let ran = s.run_script(&script);
-        assert!(ran.is_ok(), "polygon radius {radius}: {ran:?}");
+        assert!(ran.is_ok(), "{case}: {ran:?}");
         let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
-        assert!(errors.is_empty(), "polygon radius {radius}: {errors:?}");
-        let v = volume(&s, "Body1");
-        let want = 100.0 * 80.0 * 5.0 - std::f64::consts::PI * 100.0 * 5.0;
-        assert!((v - want).abs() < 1e-6, "polygon radius {radius}: {v} against {want}");
+        assert!(errors.is_empty(), "{case}: {errors:?}");
         let body = s.model.state().body("Body1").unwrap().body.clone();
-        assert!(body.validity().is_empty(), "polygon radius {radius}: {:?}", body.validity());
-        // A plate with one round hole: the box's 6 faces and the hole's wall; its 12 edges, the
-        // hole's two rims and the wall's seam; its 8 corners and a vertex on each rim.
+        assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
         let counts = (body.face_count(), body.edge_count(), body.vertex_count());
-        assert_eq!(counts, (7, 15, 10), "polygon radius {radius}: faces, edges, vertices");
+        let (hole, want_counts) = if radius > 10.00005 {
+            let n = f64::from(sides);
+            let phi = pi / n - (radius * (pi / n).cos() / r).acos();
+            // The box's 6 faces and 48 hole walls; 12 + 2 x 48 rim edges + 48 wall edges; 8 + 2 x 48 corners.
+            (pi * r * r + n * (radius * r * phi.sin() - r * r * phi), (54, 156, 104))
+        } else {
+            // A plate with one round hole: the box's 6 faces and the hole's wall; its 12 edges, the
+            // hole's two rims and the wall's seam; its 8 corners and a vertex on each rim.
+            (pi * r * r, (7, 15, 10))
+        };
+        let v = volume(&s, "Body1");
+        let want = 100.0 * 80.0 * 5.0 - hole * 5.0;
+        assert!((v - want).abs() < 1e-6, "{case}: {v} against {want}");
+        assert_eq!(counts, want_counts, "{case}: faces, edges, vertices");
     }
 }
 
