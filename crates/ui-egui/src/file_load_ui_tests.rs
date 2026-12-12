@@ -1201,6 +1201,119 @@ fn an_opened_design_comes_up_at_the_home_view() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A design saved with a Home view of its own (Set Current View as Home) opens at that view, as
+/// its designer set it for whoever opens it next: not at the iso view, and not framed again
+/// (#28968). Both the window's open and a synchronous one (the control channel's).
+#[test]
+fn an_opened_design_comes_up_at_its_own_home_view() {
+    let dir = scratch("own-home-view");
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let fov = solidcraft_viewport::Camera::default().fov;
+    let camera = json!({"target": [12.0, -7.0, 4.0], "yaw": 2.2, "pitch": -0.45, "distance": 333.0, "fov": fov, "roll": 0.0});
+    s.execute("view.set_home", &json!({"camera": camera})).unwrap();
+    let home = solidcraft_engine::view::home_view(&s).unwrap();
+    let path = dir.join("own-home.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+    // A second file for the synchronous open: the first is still open in its tab then, and an open
+    // of it would only show that tab.
+    let second = dir.join("own-home-2.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": second})).unwrap();
+    let third = dir.join("own-home-3.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": third})).unwrap();
+    let at_home = |cam: &solidcraft_viewport::Camera| {
+        (cam.yaw - home.yaw).abs() < 1e-9
+            && (cam.pitch - home.pitch).abs() < 1e-9
+            && (cam.roll - home.roll).abs() < 1e-9
+            && (cam.distance - home.distance).abs() < 1e-6
+            && (cam.target - home.target).len() < 1e-6
+    };
+
+    let mut w = Win::new();
+    w.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+    w.app.open_path_async(&path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while w.app.file_load.busy() || crate::open_meshing::active(&w.app) {
+        w.frame(vec![]);
+        assert!(std::time::Instant::now() < deadline, "the open finishes");
+        std::thread::yield_now();
+    }
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    assert!(at_home(&w.app.cam), "opened at its Home view: {:?} vs {home:?}", w.app.cam);
+
+    crate::documents::new_design(&mut w.app);
+    w.frame(vec![]);
+    w.app.cam.set_view(solidcraft_viewport::StandardView::Front);
+    w.app.open_path(&second);
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &second)), "the second file is shown");
+    assert!(at_home(&w.app.cam), "a synchronous open too: {:?} vs {home:?}", w.app.cam);
+
+    // Opened while the person is in a dialog: in a tab behind, at its Home view once it is shown.
+    w.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    w.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    w.app.finish_sketch();
+    w.app.cam.set_view(solidcraft_viewport::StandardView::Top);
+    let (started, release) = hold_next(&mut w);
+    crate::file_load::begin(&mut w.app, &third, false);
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("solid.extrude");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "Extrude opened while the file opens");
+    let (tabs, active) = (w.app.docs.count(), w.app.docs.active);
+    release.send(()).unwrap();
+    frames_until(&mut w, "the open lands", |app| app.file_load.idle());
+    assert_eq!((w.app.docs.count(), w.app.docs.active), (tabs + 1, active), "in a new tab, behind");
+    crate::dialogs::cancel(&mut w.app);
+    crate::documents::switch(&mut w.app, active + 1);
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, &third)), "the third file is shown");
+    assert!(at_home(&w.app.cam), "a design opened behind too: {:?} vs {home:?}", w.app.cam);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Home view set where Y is up, opened where Z is up, shows the picture it was set with: the
+/// same screen right, up and back, target and distance, in the opener's own up axis, which stays
+/// theirs. It is not turned to the iso view by the change of up axis (#28968).
+#[test]
+fn a_home_view_set_with_another_up_axis_opens_as_it_was_seen() {
+    use solidcraft_viewport::UpAxis;
+    let dir = scratch("home-other-up");
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let fov = solidcraft_viewport::Camera::default().fov;
+    let camera = json!({"target": [3.0, 4.0, 5.0], "yaw": 0.7, "pitch": 0.25, "distance": 250.0, "fov": fov, "roll": 0.0, "up": "y"});
+    s.execute("view.set_home", &json!({"camera": camera})).unwrap();
+    let home = solidcraft_engine::view::home_view(&s).unwrap();
+    assert_eq!(home.up, UpAxis::Y);
+    let path = dir.join("y-up-home.solidcraft").to_string_lossy().to_string();
+    s.execute("file.save", &json!({"path": path})).unwrap();
+
+    let mut w = Win::new();
+    assert_eq!(w.app.ui.up_axis, UpAxis::Z, "opened where Z is up");
+    w.app.open_path(&path);
+    for _ in 0..4 {
+        w.frame(vec![]);
+    }
+    let cam = w.app.cam;
+    assert_eq!((cam.up, w.app.ui.up_axis), (UpAxis::Z, UpAxis::Z), "the opener's up axis stays theirs");
+    let ((right, up, back), (home_right, home_up, home_back)) = (cam.basis(), home.basis());
+    assert!(
+        (right - home_right).len() < 1e-9 && (up - home_up).len() < 1e-9 && (back - home_back).len() < 1e-9,
+        "seen as it was set: {cam:?} vs {home:?}"
+    );
+    assert!((cam.target - home.target).len() < 1e-9 && (cam.distance - home.distance).abs() < 1e-9, "{cam:?} vs {home:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A design a newer SolidCraft saved opens in the window: the status line says so without a
 /// dialog, Messages names what wasn't read, and editing that feature says why it can't be edited.
 #[test]
