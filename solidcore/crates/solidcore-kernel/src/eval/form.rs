@@ -173,7 +173,6 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
 /// starts inside a quarter and ends past the fourth quarter line on from it), the first and the
 /// last are cut to the arc's ends, so the form does not run past one turn.
 pub fn curve(c: &Curve, interval: [f64; 2]) -> Option<(Curve, [f64; 2])> {
-    let axes = |f: &Frame| [f.origin, f.x_axis, f.y_axis];
     let rational = |(c, on): (forms::RationalCurve, [f64; 2])| {
         (
             Curve::RationalSpline {
@@ -189,12 +188,83 @@ pub fn curve(c: &Curve, interval: [f64; 2]) -> Option<(Curve, [f64; 2])> {
             Some((Curve::Spline { knots, points }, interval))
         }
         Curve::Circle { frame, radius } => {
-            forms::conic(&axes(frame), [*radius; 2], interval).map(rational)
+            conic_on(frame, [*radius; 2], interval, 0.0).map(rational)
+        }
+        Curve::Ellipse { frame, radii } => conic_on(frame, *radii, interval, 0.0).map(rational),
+        _ => None,
+    }
+}
+
+/// [`curve`] for an edge the read holds to `tolerance` (mm): a whole turn whose start lies
+/// within the angle that tolerance makes over the conic's largest radius of a quarter line is
+/// parameterized exactly from that line, as [`conic_on`] does for a rounding hair ([`curve`]).
+/// The edge's ends may lie off the quarter line by as much as its tolerance covers, and a form
+/// cut to such a hair takes its control points a hair apart (`SmBSplineCurve` test #15).
+pub fn curve_within_tolerance(
+    c: &Curve,
+    interval: [f64; 2],
+    tolerance: f64,
+) -> Option<(Curve, [f64; 2])> {
+    let rational = |(c, on): (forms::RationalCurve, [f64; 2])| {
+        (
+            Curve::RationalSpline {
+                knots: c.knots,
+                homogeneous: c.homogeneous,
+            },
+            on,
+        )
+    };
+    let r = match c {
+        Curve::Circle { radius, .. } => radius.abs(),
+        Curve::Ellipse { radii, .. } => radii[0].abs().max(radii[1].abs()),
+        _ => return None,
+    };
+    match c {
+        Curve::Circle { frame, radius } => {
+            conic_on(frame, [*radius; 2], interval, tolerance / r).map(rational)
         }
         Curve::Ellipse { frame, radii } => {
-            forms::conic(&axes(frame), *radii, interval).map(rational)
+            conic_on(frame, *radii, interval, tolerance / r).map(rational)
         }
         _ => None,
+    }
+}
+
+/// The conic on `frame` over `t`, snapped to its quarter line ([`whole_turn_on_line`]) by
+/// `extra` of an angle on top of the position's last place, and built by [`forms::conic`].
+fn conic_on(
+    frame: &Frame,
+    [rx, ry]: [f64; 2],
+    t: [f64; 2],
+    extra: f64,
+) -> Option<(forms::RationalCurve, [f64; 2])> {
+    let scale = v3(frame.origin).len() / rx.abs().max(ry.abs());
+    forms::conic(
+        &[frame.origin, frame.x_axis, frame.y_axis],
+        [rx, ry],
+        whole_turn_on_line(t, scale, extra),
+    )
+}
+
+/// A whole turn whose start lies a rounding hair off a quarter line, parameterized exactly from
+/// that line; another interval as it is. A whole turn that starts off the line takes a fifth
+/// quarter only a hair long, whose control points coincide (`SmBSplineCurve` test #15), and a
+/// hair is what an angle measured from coordinates far from the origin carries: a few units of
+/// the position's last place over the conic's largest radius (`scale`, position over radius, so
+/// the snap moves an end no more than that position hair). An edge form adds its tolerance's
+/// angle ([`curve_within_tolerance`], `extra`). A seam really off the line by more than that
+/// — a whole turn whose seam circle's own form needs its fifth quarter — keeps it. An
+/// interval that is not a finite range of at most a turn is left as it is, for [`forms::conic`]
+/// to refuse as [`curve`] did before the snap was here.
+fn whole_turn_on_line([a0, a1]: [f64; 2], scale: f64, extra: f64) -> [f64; 2] {
+    if !valid_angles([a0, a1]) || a1 - a0 < TAU * (1.0 - TURN_ROUNDING) {
+        return [a0, a1];
+    }
+    let line = (a0 / FRAC_PI_2).round() * FRAC_PI_2;
+    if (a0 - line).abs() <= 64.0 * f64::EPSILON * (1.0 + scale) + extra {
+        [line, line + TAU]
+    } else {
+        [a0, a1]
     }
 }
 
@@ -820,8 +890,9 @@ fn revolution_frame(
 
 /// An edge's label and NURBS form: a circle about the axis of one of `frames` (the cylinder,
 /// cone, sphere and torus faces it bounds) is labelled on that frame ([`on_frame`]), so its form
-/// lies on that face's quarter grid; a circle or ellipse then has its form ([`curve`]). The label
-/// with its interval, and the form with its own; `None` for an arc of more than one turn.
+/// lies on that face's quarter grid; a circle or ellipse then has its form
+/// ([`curve_within_tolerance`]). The label with its interval, and the form with its own; `None`
+/// for an arc of more than one turn.
 pub fn edge<'a>(
     c: &Curve,
     interval: [f64; 2],
@@ -847,7 +918,11 @@ pub fn edge_on<'a>(
         .or_else(|| tori.iter().find_map(|t| on_tube(c, interval, t, tol)))
         .unwrap_or_else(|| (c.clone(), interval));
     let form = match label {
-        Curve::Circle { .. } | Curve::Ellipse { .. } => Some(curve(&label, iv)?),
+        // The tolerance reach: an edge the read holds to `tol` takes its whole turn's form from
+        // the quarter line its start lies within `tol / r` of ([`curve_within_tolerance`]).
+        Curve::Circle { .. } | Curve::Ellipse { .. } => {
+            Some(curve_within_tolerance(&label, iv, tol)?)
+        }
         _ => None,
     };
     Some((label, iv, form))
@@ -1569,3 +1644,7 @@ fn ixm<T>(a: &mut [T; 2], d: usize) -> &mut T {
         y
     }
 }
+
+#[cfg(test)]
+#[path = "form_tests.rs"]
+mod tests;
