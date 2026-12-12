@@ -5326,23 +5326,39 @@ fn pattern_of_a_delete_face_follows_its_faces_after_an_edit() {
 /// A 40 x 40 x 10 box centred on the Z axis, `Block` (made by `BlockBox`), whose +X face is
 /// deleted without healing (`DeleteFace1`) and replaced by a cap standing 2 out of it: the 40 x 10
 /// opening extruded 2 along x with a 45 deg taper inwards, to a 36 x 6 end, its own base deleted
-/// without healing, stitched into the box (`Stitch1`). The cap's volume, by the prismatoid rule,
-/// is 2 / 6 * (400 + 216 + 4 * 38 * 8) = 1832 / 3; no face of it lies in the plane of a face of
-/// the box. Block is a closed solid of 16000 + 1832 / 3.
+/// without healing, stitched into the box (`Stitch1`). No face of the cap lies in the plane of a
+/// face of the box. Block is a closed solid of 16000 + [`CAP`].
 fn block_with_a_cap_stitched_on() -> Session {
+    block_with_a_cap(2.0, None)
+}
+
+/// [`block_with_a_cap_stitched_on`] with a cap `depth` out of the box, and the Stitch's result
+/// named `result` when given.
+fn block_with_a_cap(depth: f64, result: Option<&str>) -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
     run(&mut s, "face.delete", json!({"faces": [[20, 0, 5]], "heal": false, "name": "DeleteFace1"}));
     run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 20, "name": "Opening"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 10]}));
     run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Opening", "distance": 2, "taper": -45, "operation": "new", "body_name": "Cap"}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Opening", "distance": depth, "taper": -45, "operation": "new", "body_name": "Cap"}));
     run(&mut s, "face.delete", json!({"faces": [[20, 0, 5]], "body": "Cap", "heal": false}));
-    run(&mut s, "surface.stitch", json!({"bodies": ["Block", "Cap"], "name": "Stitch1"}));
+    let mut stitch = json!({"bodies": ["Block", "Cap"], "name": "Stitch1"});
+    if let Some(name) = result {
+        stitch["body_name"] = json!(name);
+    }
+    run(&mut s, "surface.stitch", stitch);
     s
 }
 
-/// The volume of the cap [`block_with_a_cap_stitched_on`] stitches on.
+/// The volume of a cap `d` deep, by the prismatoid rule: its ends are 40 x 10 and
+/// (40 - 2d) x (10 - 2d), its middle (40 - d) x (10 - d).
+fn cap(d: f64) -> f64 {
+    d / 6.0 * (400.0 + (40.0 - 2.0 * d) * (10.0 - 2.0 * d) + 4.0 * (40.0 - d) * (10.0 - d))
+}
+
+/// The volume of the cap [`block_with_a_cap_stitched_on`] stitches on: 2 / 6 * (400 + 216 +
+/// 4 * 38 * 8) = 1832 / 3.
 const CAP: f64 = 1832.0 / 3.0;
 
 /// The volume of `Block`, and whether it is a closed solid, the only body.
@@ -5404,6 +5420,77 @@ fn pattern_of_a_box_with_a_stitched_cap_sews_the_copy_into_the_copied_box() {
     let want = 2.0 * (16000.0 + CAP);
     let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
     assert!(rel(v, want) < 1e-6, "{v} vs {want}");
+}
+
+/// The volume of body `name`, and whether it is a closed solid.
+fn closed_body(s: &Session, name: &str) -> (f64, bool) {
+    let st = s.model.state();
+    let Some(b) = st.body(name) else { return (f64::NAN, false) };
+    (b.measure().map_or(f64::NAN, |m| m.volume), !b.body.is_surface())
+}
+
+/// #31010: the copies of a Stitch that named its result (`Joined`) are sewn into that result, not
+/// into a body made later under the name of a body it sewed in. A 5 x 5 x 5 box named `Block`,
+/// made after `Block` was sewn into `Joined`, is left as it is (125), and Joined with a cap 4 deep
+/// on either side is one closed solid of 16000 + 2 * 2656 / 3, by a mirror across YZ or a circular
+/// pattern of 2 about Z. Before, the copies were sewn into the small Block, which they left open.
+/// The result is found the same way once it is renamed, whether the Stitch named it or not.
+#[test]
+fn copies_of_a_stitch_sew_into_its_result_not_a_later_body_of_a_sewn_name() {
+    let features = json!(["DeleteFace1", "Stitch1"]);
+    let mirror = json!({"features": features, "plane": "YZ"});
+    let circular = json!({"features": features, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2});
+    let want = 16000.0 + 2.0 * cap(4.0);
+    assert!(rel(want, 17770.0 + 2.0 / 3.0) < 1e-12);
+    // (the Stitch's result name, a rename of the result after it, the copy)
+    let cases = [
+        (Some("Joined"), None, ("solid.mirror", mirror.clone())),
+        (Some("Joined"), None, ("solid.pattern.circular", circular.clone())),
+        (Some("Joined"), Some("Shell"), ("solid.mirror", mirror.clone())),
+        (None, Some("Shell"), ("solid.mirror", mirror.clone())),
+        (None, Some("Shell"), ("solid.pattern.circular", circular)),
+    ];
+    for (named, renamed, (copy, params)) in cases {
+        let case = format!("{named:?} renamed {renamed:?}, {copy}");
+        let mut s = block_with_a_cap(4.0, named);
+        let mut result = named.unwrap_or("Block").to_string();
+        if let Some(new) = renamed {
+            run(&mut s, "body.rename", json!({"body": result, "name": new}));
+            result = new.to_string();
+        }
+        let later = named.is_some();
+        if later {
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"}));
+        }
+        let (v, closed) = closed_body(&s, &result);
+        assert!(closed && rel(v, 16000.0 + cap(4.0)) < 1e-6, "{case}: the source makes {v} (closed: {closed})");
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{case}: {r}");
+        let (v, closed) = closed_body(&s, &result);
+        assert!(closed && rel(v, want) < 1e-6, "{case}: {result} is {v} vs {want} (closed: {closed})");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], if later { 2 } else { 1 }, "{case}: {m}");
+        if later {
+            let (v, closed) = closed_body(&s, "Block");
+            assert!(closed && rel(v, 125.0) < 1e-9, "{case}: the later Block is {v} (closed: {closed})");
+        }
+    }
+}
+
+/// #31010: the pattern window marks each copy of a Stitch at the middle of the Stitch's result,
+/// found as the copies find it: a Stitch that named its result `Joined` is marked there, not at a
+/// box made later under the name of the body it sewed in (`Block`, at x = 100..105). Joined, with
+/// its cap 4 deep, spans x = -20..24: its middle is at x = 2, so the copies 60 and 120 along x are
+/// marked at x = 62 and 122; the Delete Face's at its face, x = 80 and 140.
+#[test]
+fn pattern_markers_of_a_stitch_that_named_its_result_mark_that_result() {
+    let mut s = block_with_a_cap(4.0, Some("Joined"));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"}));
+    let params = json!({"features": ["DeleteFace1", "Stitch1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 60});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &params).unwrap();
+    let mut at: Vec<[i64; 3]> = markers.iter().map(|m| m.positions[0]).map(|p| [p.x, p.y, p.z].map(|c| (c * 1000.0).round() as i64)).collect();
+    at.sort_unstable();
+    assert_eq!(at, [[62000, 0, 5000], [80000, 0, 5000], [122000, 0, 5000], [140000, 0, 5000]], "{markers:?}");
 }
 
 /// #31010: the other surface features of the issue are still refused by a mirror and a pattern,

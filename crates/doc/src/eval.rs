@@ -25512,8 +25512,8 @@ fn pattern_tool_positions(
         FeatureKind::OffsetFace { faces, .. } | FeatureKind::Draft { faces, .. } | FeatureKind::DeleteFace { faces, .. } => {
             Ok(centre(&crate::plain(faces)))
         }
-        // The bodies a Stitch sewed in are part of its first body now: that body's middle.
-        FeatureKind::Stitch { bodies, form_seam: None, .. } => match bodies.first().and_then(|n| st.body(n)) {
+        // The bodies a Stitch sewed in are part of its result now: that body's middle.
+        FeatureKind::Stitch { form_seam: None, .. } => match stitch_result(doc, st, src).and_then(|i| st.bodies.get(i)) {
             Some(b) => Ok(vec![(single, [b.body.exact_bounds()?.center(); 2])]),
             None => Ok(Vec::new()),
         },
@@ -27089,16 +27089,11 @@ fn replay_planned(
                     Ok(b)
                 })
                 .collect::<Result<_>>()?;
-            // The body the Stitch sewed them into: its first, or the body it made under a new name.
-            let into = match st.body(first) {
-                Some(_) => first.0.clone(),
-                None => st
-                    .bodies
-                    .iter()
-                    .find(|b| b.feature == src.id)
-                    .map(|b| b.name.clone())
-                    .ok_or_else(|| DocError::Unknown(format!("body `{first}`")))?,
-            };
+            // The body the Stitch left its result in.
+            let into = stitch_result(doc, st, src)
+                .and_then(|i| st.bodies.get(i))
+                .map(|b| b.name.clone())
+                .ok_or_else(|| DocError::Unknown(format!("the body {} sewed `{first}` into", src.name)))?;
             let at = kept_in(doc, st, own, src);
             let per_instance = instance_targets(st, f.id, std::slice::from_ref(&into), mats);
             let mut sewn: Vec<String> = Vec::new();
@@ -27606,6 +27601,23 @@ fn kept_in(doc: &Document, st: &ModelState, own: u64, src: &Feature) -> Option<M
     }
 }
 
+/// The body Stitch `src` left its result in, in `st`, found by what made it rather than by name
+/// alone. Under a name the Stitch gave it, the result is the one body the Stitch made (its creator
+/// is the Stitch). Otherwise the result is its first body, which keeps its name and the feature
+/// that made it, earlier in the timeline than the Stitch. A body made later and named as a body
+/// the Stitch sewed in (a new `Block` once `Block` is sewn into `Joined`) is neither. A rename
+/// changes a body's name in the Stitch's list too, never the feature that made it.
+fn stitch_result(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> {
+    let FeatureKind::Stitch { bodies, .. } = &src.kind else { return None };
+    if src.body_names.first().is_some_and(|n| !n.trim().is_empty()) {
+        return st.bodies.iter().position(|b| b.feature == src.id);
+    }
+    let first = bodies.first()?;
+    let at = doc.features.iter().position(|g| g.id == src.id)?;
+    let earlier = |feature: u64| doc.features.iter().position(|g| g.id == feature).is_some_and(|i| i < at);
+    st.bodies.iter().position(|b| b.name == first.0 && earlier(b.feature))
+}
+
 /// The body `src`'s picks are kept in the frame of: the body it names; else, by box from its
 /// first pick, the nearest of the bodies holding it (its own component's first), else of all.
 fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> {
@@ -27616,8 +27628,8 @@ fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> 
         FeatureKind::OffsetFace { faces, body, .. } => (body.as_deref(), faces.first().map(|q| q.0)),
         FeatureKind::TransformFace { face, body, .. } => (Some(body.as_ref()), Some(face.0)),
         FeatureKind::Draft { faces, body, .. } | FeatureKind::DeleteFace { faces, body, .. } => (body.as_deref(), faces.first().map(|q| q.0)),
-        // A Stitch sews into its first body.
-        FeatureKind::Stitch { bodies, .. } => (bodies.first().map(|n| &**n), None),
+        // A Stitch's copies are sewn into its result.
+        FeatureKind::Stitch { .. } => return stitch_result(doc, st, src),
         FeatureKind::Hole { position, points: None, .. } => (
             match src.participants.as_slice() {
                 [one] if one != "*" => Some(one.as_str()),
