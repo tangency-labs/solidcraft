@@ -19279,6 +19279,73 @@ fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
     }
 }
 
+/// #31223: the base rim of a pointed cone (an acute wedge of 56.3°) takes a two-distance fillet
+/// with unequal setbacks. There the offsets' meeting point lies past one face (for 2 / 1 mm the
+/// offset from the cone's side is (1 - 2 cos w) / sin w = -0.131 mm), and the step refused it
+/// ("these setbacks put the offset intersection outside the faces' wedge"); lifting only that
+/// refusal built the wrong conic (1552.43 mm³ against 1543.88 for 2 / 1 mm), because the
+/// section's weight was taken from a normal that pointed out of the wedge.
+///
+/// The expected volume is derived as in `two_distance_fillet_of_a_cone_rim_revolves_the_conic`:
+/// the unit-setback circular arc of the wedge, stretched by the two setbacks along the sides,
+/// integrated by Green's theorem and turned by Pappus. Equal setbacks (a positive offset on both
+/// faces, built before the change too) are checked the same way.
+#[test]
+fn two_distance_fillet_of_a_pointed_cone_rim_takes_unequal_setbacks() {
+    all_fixes();
+    let (radius, top, height) = (10.0, 0.0, 15.0);
+    for (a, b) in [(2.0, 1.0), (1.0, 2.0), (2.0, 2.0)] {
+        let body = make_cone([0.0; 3], radius, top, height).unwrap();
+        let edge = edge_at(&body, [0.0, radius, 0.0]);
+        fillet_two_distances(&body, &[edge], [a, b], false)
+            .unwrap_or_else(|e| panic!("setbacks {a} / {b}: {e}"));
+        let side = (top - radius, height);
+        let length = side.0.hypot(side.1);
+        let (u1, u2) = ((-1.0, 0.0), (side.0 / length, side.1 / length));
+        let wedge = (u1.0 * u2.0 + u1.1 * u2.1).acos();
+        assert!(wedge < 0.99 * PI / 3.0, "an acute wedge: {wedge}");
+        let r = (wedge / 2.0).tan();
+        let centre = (radius + u1.0, r);
+        let start = (radius + u1.0 - centre.0, -centre.1);
+        let end = (radius + u2.0 - centre.0, u2.1 - centre.1);
+        let (t0, mut t1) = (start.1.atan2(start.0), end.1.atan2(end.0));
+        while t1 < t0 {
+            t1 += 2.0 * PI;
+        }
+        if t1 - t0 > PI {
+            t1 -= 2.0 * PI;
+        }
+        let det_basis = u1.0 * u2.1 - u1.1 * u2.0;
+        // the first distance runs along the cone's side, the second along the base
+        let (on_base, on_side) = (b, a);
+        let mut boundary = vec![(radius, 0.0), (radius - on_base, 0.0)];
+        let samples = 20_000;
+        for i in 0..=samples {
+            let t = t0 + (t1 - t0) * f64::from(i) / f64::from(samples);
+            let (x, z) = (centre.0 + r * t.cos() - radius, centre.1 + r * t.sin());
+            let s1 = (x * u2.1 - z * u2.0) / det_basis;
+            let s2 = (u1.0 * z - u1.1 * x) / det_basis;
+            boundary.push((
+                radius + on_base * s1 * u1.0 + on_side * s2 * u2.0,
+                on_base * s1 * u1.1 + on_side * s2 * u2.1,
+            ));
+        }
+        let mut moment = 0.0;
+        for (i, p) in boundary.iter().enumerate() {
+            let q = boundary[(i + 1) % boundary.len()];
+            moment += (p.0 * p.0 + p.0 * q.0 + q.0 * q.0) / 6.0 * (q.1 - p.1);
+        }
+        let cone = PI * height / 3.0 * (radius * radius + radius * top + top * top);
+        let volume = cone - 2.0 * PI * moment.abs();
+        let got = body.volume(1e-10).unwrap();
+        eprintln!("pointed cone rim {a} / {b}: volume {got:.9} mm³, expected {volume:.9}");
+        assert!((got - volume).abs() < 1e-4, "{a} / {b}: {got} vs {volume}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [0.0, radius - on_base, 0.0]);
+        edge_at(&body, [0.0, radius + on_side * u2.0, on_side * u2.1]);
+    }
+}
+
 /// #15243 review: a two-distance (conic) fillet's face carries no stored blend definition yet,
 /// on a cylinder's rim (as on `main`) and on a cone's (new here): the kernel's exact rounds
 /// (`ExactRound`) hold a circular section or a chamfer's chord, and none holds a conic's weight.
