@@ -71,16 +71,20 @@ const MODEL: usize = 3;
 /// leaf is proved after one).
 pub const MAX_DEPTH: u32 = 6;
 
-/// How much wider than a box a leaf it is read on may be before the box halves it
+/// How much longer than a box a leaf it is read on may be before the box halves it
 /// ([`RowFace::sharpen`]). A box's partials hold the term of order `MAX_S` from the leaf's
 /// range at the box's distance from the leaf's middle, up to the leaf's half width, not the
 /// box's: on a leaf at most this many times the box, that term shrinks with the box at
 /// order `MAX_S` as the box is cut, which a fixed leaf does not. The box's size is its
-/// wider side, s or t: a box narrow in s alone (a cell along a line of constant s) is cut
-/// along t, where a finer leaf does not narrow it. On the rooted pipe of #13644, 4 spent
-/// most of `enclose_volume`'s time proving leaves and 64 most of it on cells (2101 and
-/// 27603 cells against 5151 at 16).
-const SHARPEN: f64 = 16.0;
+/// larger extent on the round, along the spine or across the arc, as a width of s
+/// ([`Proved::across`] turns a width of t into one): a box narrow in s alone (a cell along
+/// a line of constant s) is cut along t, where a finer leaf does not narrow it, and the
+/// widths of s and t as numbers do not compare (a round of radius 0.1 whose leader runs
+/// over a few units had its leaves never halved, whatever the cell). On `wr698`'s rooted
+/// pipe (radius 2) `enclose_volume(1e-3)` evaluates 3 477 cells on 52 leaves' proofs at 16,
+/// 2 743 on 80 at 8 and 2 407 on 124 at 4; the area of the round of radius 0.1 on
+/// `Fillet/bottle.smb`'s edge 8 takes 69 408 cells at 16 and 53 342 at 8.
+const SHARPEN: f64 = 8.0;
 
 /// The most halvings of a leaf, those for its proof and those a box asks for together.
 pub const MAX_SHARPEN: u32 = 16;
@@ -110,6 +114,9 @@ struct Proved {
     at: Rows<AT>,
     /// The rows' coefficients over the leaf, about the centre.
     over: Rows<OVER>,
+    /// The width of s the arc's chord is as long as, at `s_m`: the chord over the speed of
+    /// the centre along s (infinite where the centre stands still).
+    across: f64,
 }
 
 /// A part of s inside one piece of the net and one of the leader.
@@ -166,15 +173,16 @@ impl<'a> RowFace<'a> {
     }
 
     /// The leaves of the net's piece `kk` that meet `s` halved while they are wider than
-    /// [`SHARPEN`] times `size` (a box's wider side; none for a point or a box of a few
-    /// roundings, [`ROUNDED_ULPS`]), both halves proved, at most [`MAX_SHARPEN`] halvings
-    /// deep; a leaf whose half is not proved is kept whole and not halved again.
-    fn sharpen(&mut self, k: &Kernel, net: &Nurbs, kk: usize, s: Ivl, size: f64) -> Result<()> {
+    /// [`SHARPEN`] times the size of the box `s` by a width `dt` of t (its larger extent as
+    /// a width of s on that leaf; none for a point or a box of a few roundings,
+    /// [`ROUNDED_ULPS`]), both halves proved, at most [`MAX_SHARPEN`] halvings deep; a leaf
+    /// whose half is not proved is kept whole and not halved again.
+    fn sharpen(&mut self, k: &Kernel, net: &Nurbs, kk: usize, s: Ivl, dt: f64) -> Result<()> {
         let rounded = ROUNDED_ULPS * f64::EPSILON * cmax(1.0, cmax(s.lo.abs(), s.hi.abs()));
-        if size.is_nan() || size <= rounded {
+        let ds = s.hi - s.lo;
+        if ds.is_nan() || dt.is_nan() || (ds <= rounded && dt <= rounded) {
             return Ok(());
         }
-        let limit = SHARPEN * size;
         let mut i = first_meeting(self.leaves_of(k, net, kk)?, s);
         let mut piece = None;
         while let Some(leaf) = self
@@ -193,6 +201,12 @@ impl<'a> RowFace<'a> {
             }
             k.check_cancelled(OP)?;
             let (lo, hi, m) = (leaf.s.lo, leaf.s.hi, leaf.s.mid());
+            // the box's extent across the arc as a width of s on this leaf
+            let across = match &leaf.rows {
+                Some(rows) if dt > rounded => dt * rows.across,
+                _ => 0.0,
+            };
+            let limit = SHARPEN * cmax(ds, across);
             let halve = leaf.rows.is_some()
                 && !leaf.firm
                 && leaf.depth < MAX_SHARPEN
@@ -275,7 +289,7 @@ pub fn rows_partials(
     let (b, swapped) = (f.def.b, f.def.swapped);
     let (s, t) = st_of(&f.def, u.lo, u.hi, v.lo, v.hi)?;
     let point = s.lo == s.hi;
-    f.sharpen(k, net, kk, s, cmax(s.hi - s.lo, t.hi - t.lo))?;
+    f.sharpen(k, net, kk, s, t.hi - t.lo)?;
     let leaves = f.leaves_of(k, net, kk)?;
     let mut out: Option<Partials<Ivl>> = None;
     // the parts of s on a leaf not proved, with the leader's piece, enclosed directly below
@@ -688,12 +702,25 @@ fn prove(
         && centre_over.iter().flatten().all(|x| x.is_finite())
         && at.iter().flatten().flatten().all(|x| x.is_finite())
         && over.iter().flatten().flatten().all(|x| x.is_finite());
-    Ok(finite.then_some(Proved {
+    // the arc's chord (its end rows' difference) and the centre's speed, at the middle
+    let middle = |c: Option<&Ivl>| c.map_or(f64::NAN, |x| x.mid());
+    let [h0, _, h2] = &at;
+    let chord = h0.iter().zip(h2).take(3).fold(0.0_f64, |sum, (a, b)| {
+        let d = middle(b.first()) - middle(a.first());
+        sum + d * d
+    });
+    let speed = centre_at.iter().fold(0.0_f64, |sum, c| {
+        let d = middle(c.get(1));
+        sum + d * d
+    });
+    let across = crate::geom::vector3d::sqrt(chord) / crate::geom::vector3d::sqrt(speed);
+    Ok((finite && !across.is_nan()).then_some(Proved {
         mid,
         centre_at,
         centre_over,
         at,
         over,
+        across,
     }))
 }
 
