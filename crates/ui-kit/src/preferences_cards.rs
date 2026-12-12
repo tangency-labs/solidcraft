@@ -5,8 +5,8 @@
 use super::{metrics::dimension, preferences::centred_text};
 use crate::BackingTooltipExt as _;
 use egui::{Color32, FontId, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use solidcraft_ui_intent::form::{FigureMark, PictureOption};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::form::{FigureMark, PictureOption};
 
 /// How a card or tile looks in a state. Kept separate from painting so the state rules can be tested.
 #[derive(Clone, Copy, Debug, PartialEq)]
