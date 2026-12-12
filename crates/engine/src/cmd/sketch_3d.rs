@@ -723,9 +723,10 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
         return Ok(None);
     }
     // Another sketch's point or curve comes as `{sketch, point}` or `{sketch, curve}`, as the
-    // Coincident tool keeps a pick in another sketch (#30282). Off the sketch's plane it is
-    // included where it is in space, so the points really meet; on the plane it is projected, as
-    // Project does (see `include_off_plane_or_project`).
+    // Coincident tool keeps a pick in another sketch (#30282). It, or a model vertex, is included
+    // where it is in space when it is off the sketch's plane, so the points really meet; on the
+    // plane it is projected, as Project does (see `include_off_plane_or_project`). A model edge
+    // is always included at its height.
     let pick = |key| p.get(key).filter(|v| v.is_string() || super::sketch_project::model_ref(v));
     let (Some(a), Some(b)) = (pick("a"), pick("b")) else { return Ok(None) };
     let id = sketch_store::target(s, p, cmd)?;

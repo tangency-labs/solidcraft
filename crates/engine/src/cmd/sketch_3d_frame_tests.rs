@@ -2183,10 +2183,11 @@ fn coincident_3d_accepts_model_picks_and_keeps_them_linked() {
     assert!(error.to_string().contains("give two points"), "{error}");
     assert_eq!(s.doc.to_json(), before);
 
-    // A vertex is projected to the sketch plane, as for the planar Coincident command.
+    // A vertex off the sketch plane is met where it is (#30282 follow-up): the start is on the
+    // corner, (0, 0, 10). Before, it went to the corner's shadow, (0, 0, 0), 10 mm away.
     let result = run(&mut s, "sketch.constraint.coincident", json!({"a": vertex, "b": format!("{line}.start")}));
     assert!(result["constraint"].is_string(), "{result}");
-    near(fit(&s, &line, 0), Vec3::new(0.0, 0.0, 0.0));
+    near(fit(&s, &line, 0), Vec3::new(0.0, 0.0, 10.0));
 
     // The edge pick keeps its true height. The reverse operand order works too.
     run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": edge}));
@@ -2196,6 +2197,8 @@ fn coincident_3d_accepts_model_picks_and_keeps_them_linked() {
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
     let end = solved_fit(&s, sketch, &line, 1);
     near(end, Vec3::new(end.x, 0.0, 25.0));
+    // The corner rises with the box, and the start with it.
+    near(solved_fit(&s, sketch, &line, 0), Vec3::new(0.0, 0.0, 25.0));
 }
 
 #[test]
@@ -2206,10 +2209,75 @@ fn coincident_3d_accepts_a_model_vertex_and_the_whole_3d_line() {
     let line = run(&mut s, "sketch.line3d", json!({"points": [[1, 1, 12], [30, 2, 15]]}))["curves"][0].as_str().unwrap().to_string();
     let result = run(&mut s, "sketch.constraint.coincident", json!({"a": {"body": "Body1", "vertex": [0, 0, 10]}, "b": line}));
     assert!(result["constraint"].is_string(), "{result}");
+    // The line runs through the corner itself, (0, 0, 10), not its shadow on the plane.
+    let corner = Vec3::new(0.0, 0.0, 10.0);
     let start = fit(&s, &line, 0);
     let direction = fit(&s, &line, 1) - start;
     assert!(direction.len() > 1.0);
-    assert!(start.cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
+    assert!((start - corner).cross(direction).len() / direction.len() < 1e-7, "{start:?}, {direction:?}");
+}
+
+/// 3D Coincident with each kind of picked point off the sketch plane meets it: the 3D distance
+/// between the drawn point and the picked one is 0 (#30282 follow-up). A model vertex and
+/// another sketch's point used to land on their shadow on the plane; a point held on a model
+/// edge was already held on the edge at its height.
+#[test]
+fn coincident_3d_meets_every_off_plane_pick_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    let flat = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    // (50, 12) on XZ is 50 mm along X and 12 mm off the XY plane.
+    let other = run(&mut s, "sketch.line", json!({"points": [[45, 0], [50, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let source = {
+        let st = s.model.state();
+        let ss = st.sketch(flat).unwrap();
+        let end = ss.sketch.resolve_point(&format!("{other}.end")).unwrap();
+        ss.plane.to_world(ss.sketch.point(end).unwrap())
+    };
+    assert!(source.z.abs() > 11.0, "the other sketch's point is off the XY plane: {source:?}");
+    sketch_3d_on_xy(&mut s);
+    // Lines apart from each other, so none is joined to another.
+    let line = |s: &mut Session, k: f64| {
+        run(s, "sketch.line3d", json!({"points": [[1.0 + k * 7.0, 1, 12], [30.0 + k * 7.0, 2, 15.0 + k * 9.0]]}))["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let picks = [
+        ("model vertex", json!({"body": "Body1", "vertex": [40, 20, 10]}), Vec3::new(40.0, 20.0, 10.0)),
+        ("model edge", json!({"body": "Body1", "edge": [40, 10, 10]}), Vec3::ZERO),
+        ("other sketch's point", json!({"sketch": flat, "point": format!("{other}.end")}), source),
+    ];
+    for (k, (what, pick, at)) in picks.into_iter().enumerate() {
+        let w = line(&mut s, k as f64);
+        let result = s.execute("sketch.constraint.coincident", &json!({"a": pick, "b": format!("{w}.start")}));
+        let result = result.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(result["constraint"].is_string(), "{what}: {result}");
+        let start = fit(&s, &w, 0);
+        if what == "model edge" {
+            // The whole edge is the operand: the start is on the edge x = 40, z = 10.
+            assert!((start.x - 40.0).abs() < 1e-7 && (start.z - 10.0).abs() < 1e-7, "{what}: {start:?}");
+        } else {
+            assert!(start.dist(at) < 1e-7, "{what}: the drawn point at {start:?}, the pick at {at:?}");
+        }
+    }
+}
+
+/// On the sketch plane a model vertex is its own projection, so 3D Coincident projects it as
+/// before: a flat point, nothing included in 3D, and the drawn point on it.
+#[test]
+fn coincident_3d_projects_a_vertex_on_the_sketch_plane() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    let sketch = sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[1, 1, 12], [30, 2, 15]]}))["curves"][0].as_str().unwrap().to_string();
+    let result = run(&mut s, "sketch.constraint.coincident", json!({"a": {"body": "Body1", "vertex": [40, 20, 0]}, "b": format!("{line}.start")}));
+    assert!(result["constraint"].is_string(), "{result}");
+    near(fit(&s, &line, 0), Vec3::new(40.0, 20.0, 0.0));
+    let sk = s.doc.sketch(sketch).unwrap();
+    assert!(sk.wires.iter().all(|w| w.link.is_none()), "nothing is included in 3D: {:?}", sk.wires);
+    assert_eq!(sk.points.iter().filter(|p| p.link.is_some()).count(), 1, "one projected point");
 }
 
 /// #29215: a corner included with Include 3D Geometry is a fixed 3D point, and a 3D line's end
