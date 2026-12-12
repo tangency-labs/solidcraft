@@ -1,0 +1,1 @@
+make: a primitive, sweep or revolve stitch keeps a vertex on a closed face's pole when gluing (#31120)
