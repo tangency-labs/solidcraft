@@ -1,8 +1,9 @@
 //! Target Bodies: the bodies a feature's Join, Cut or Intersect changes, in one pick input that
 //! every window with an operation shares ([`operation`]).
 //!
-//! - The box shows the bodies OK stores, as soon as they are known ([`sync`]): the body the
-//!   profiles come from, and for an Extrude's Join To Object the bodies its sides run to.
+//! - The box shows the bodies OK stores, as soon as they are known ([`sync`]): for a Join, the
+//!   body the profiles come from, and for an Extrude's Join To Object the bodies its sides run
+//!   to. A Cut or Intersect starts at All.
 //! - A body picked or taken out by hand, or an edited feature's stored targets, are kept as
 //!   chosen. Cleared, the box says All: every body the feature meets, hidden or not, at each
 //!   rebuild (`all_bodies_touched`).
@@ -155,10 +156,12 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
 /// ([`TO_PICKS`]).
 /// - Nothing picked to make the material from yet: none (All), until a face or profile says
 ///   which body.
-/// - A face or a sketch on a shown body's face: that body, for Join, Cut and Intersect alike;
-///   an Extrude's Join To Object adds the bodies its sides run to (#6424, #24929), each once.
-/// - Otherwise none: All, every body the feature meets, hidden or not. Hidden bodies get no
-///   rule of their own: visibility is no part of the design.
+/// - A Join from a face or a sketch on a shown body's face: that body; an Extrude's Join To
+///   Object adds the bodies its sides run to (#6424, #24929), each once.
+/// - Otherwise none: All, every body the feature meets, hidden or not. A Cut or Intersect from
+///   a sketch on a body's face goes through every body it meets, as it always did (T-6296): the
+///   face only says where the sketch is, not which bodies to cut. Hidden bodies get no rule of
+///   their own: visibility is no part of the design.
 fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [Option<String>; 2]) {
     if d.inputs.first().is_none_or(|i| i.items.is_empty()) {
         return (Vec::new(), [None, None]);
@@ -168,18 +171,18 @@ fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [
     if edited.is_some_and(|f| !f.participants.is_empty()) || d.extra.get("participants").and_then(Value::as_array).is_some_and(|p| !p.is_empty()) {
         return (Vec::new(), [None, None]);
     }
-    if let Some(body) = profile_body(s, d) {
+    if operation == crate::op_auto::JOIN
+        && let Some(body) = profile_body(s, d)
+    {
         let mut wanted = vec![body];
         let mut to = [None, None];
-        if operation == crate::op_auto::JOIN {
-            for (side, pick) in to_picks(d).iter().enumerate() {
-                if let Some(body) = pick.as_ref().and_then(|pick| to_pick_body(s, d, pick, side == 1))
-                    && !wanted.contains(&body)
-                    && let Some(slot) = to.get_mut(side)
-                {
-                    wanted.push(body.clone());
-                    *slot = Some(body);
-                }
+        for (side, pick) in to_picks(d).iter().enumerate() {
+            if let Some(body) = pick.as_ref().and_then(|pick| to_pick_body(s, d, pick, side == 1))
+                && !wanted.contains(&body)
+                && let Some(slot) = to.get_mut(side)
+            {
+                wanted.push(body.clone());
+                *slot = Some(body);
             }
         }
         return (wanted, to);

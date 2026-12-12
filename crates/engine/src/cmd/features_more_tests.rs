@@ -288,6 +288,36 @@ fn a_sketch_on_a_turned_sub_components_face_cuts_and_joins_it_from_the_top_level
     }
 }
 
+/// A Cut with no bodies named (the Extrude window's All, `all_bodies_touched`) from a sketch on a
+/// part's face cuts every body of that part it meets and never another part's
+/// ([T-6296](https://tickets.solidcraft.io/t/6296)). Part A holds A1 (x 0..10) and A2 (x 20..30),
+/// part B holds B1 (x 40..50), all 10 mm cubes. A 46 x 6 rectangle on A1's top face, cut 4 mm
+/// down, takes 8 x 6 x 4 = 192 mm3 from A1 and 10 x 6 x 4 = 240 from A2, with part A active or
+/// the top level; B1 keeps its 1000 mm3 though the cut runs through it.
+#[test]
+fn a_cut_at_all_from_a_parts_face_cuts_that_part_and_no_other() {
+    for top_level in [false, true] {
+        let mut s = Session::default();
+        let a = run(&mut s, "component.create", json!({"name":"A"}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A1"}));
+        run(&mut s, "solid.box", json!({"corner":[20,0,0],"length":10,"width":10,"height":10,"body_name":"A2"}));
+        run(&mut s, "component.activate", json!({"component":0}));
+        run(&mut s, "component.create", json!({"name":"B"}));
+        run(&mut s, "solid.box", json!({"corner":[40,0,0],"length":10,"width":10,"height":10,"body_name":"B1"}));
+        run(&mut s, "component.activate", json!({"component": if top_level { json!(0) } else { a["component"].clone() }}));
+        sketch_on_face(&mut s, cad_values::Vec3::new(5.0, 5.0, 10.0), |s, _, plane| {
+            let p0 = plane.to_local(cad_values::Vec3::new(2.0, 2.0, 10.0));
+            let p1 = plane.to_local(cad_values::Vec3::new(48.0, 8.0, 10.0));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]}));
+        });
+        run(&mut s, "solid.extrude", json!({"distance": -4, "operation": "cut", "all_bodies_touched": true}));
+        for (name, want) in [("A1", 808.0), ("A2", 760.0), ("B1", 1000.0)] {
+            let got = body_volume(&s, name);
+            assert!((got - want).abs() < 1e-6, "top level {top_level}: {name} is {got} mm3, not {want}");
+        }
+    }
+}
+
 /// #5679: a revolve from the top level, from a profile on the turned part's top face, joins or
 /// cuts that part. A 6 x 1 rectangle turned about its long edge, which lies on the face, is a
 /// cylinder of radius 1 half above the face and half in the part: a Join adds 3π, a Cut takes it.
