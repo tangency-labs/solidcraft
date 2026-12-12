@@ -13711,11 +13711,11 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
 
-pub(crate) fn w23_sheet_of(s: &Session) -> String {
+pub(crate) fn sheet_of(s: &Session) -> String {
     solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
 }
 
-pub(crate) fn w23_id_of(reply: &Value) -> u64 {
+pub(crate) fn id_of(reply: &Value) -> u64 {
     solidcraft_doc::ids::decode(reply["table"].as_str().unwrap()).unwrap()
 }
 

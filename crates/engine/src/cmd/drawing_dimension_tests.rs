@@ -5285,7 +5285,7 @@ fn skew_parallel_and_hostile_intersection_picks_behave_strictly() {
 }
 
 #[test]
-fn w23_repair_refuses_missing_occurrence_and_preserves_sheet() {
+fn repair_refuses_missing_occurrence_without_changing_the_sheet() {
     for deferred in [false, true] {
         let (mut s, named) = crate::tests::w23_assembly_sheet();
         let first = named["first_holder"];
@@ -5297,10 +5297,10 @@ fn w23_repair_refuses_missing_occurrence_and_preserves_sheet() {
         assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]));
         let open = s.open_drawing;
         assert!(open.is_some());
-        let sheet = crate::tests::w23_sheet_of(&s);
+        let sheet = crate::tests::sheet_of(&s);
         let top =
             exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
-        let list = crate::tests::w23_id_of(&w23_add_parts_list(&mut s, json!(sheet)));
+        let list = crate::tests::id_of(&w23_add_parts_list(&mut s, json!(sheet)));
         let balloons = [(first, [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
             let reply = exec(
                 &mut s,
@@ -5392,7 +5392,7 @@ fn w23_repair_refuses_missing_occurrence_and_preserves_sheet() {
 }
 
 #[test]
-fn w23_repair_edge_inside_surviving_occurrence() {
+fn repair_retargets_an_edge_inside_the_surviving_occurrence() {
     let (mut s, _) = crate::tests::w23_assembly_sheet();
     let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let occurrence = exec(&mut s, "component.create", json!({"name": "RepairCoupon"}))["occurrence"].clone();
@@ -5403,7 +5403,7 @@ fn w23_repair_edge_inside_surviving_occurrence() {
     );
     exec(&mut s, "component.activate", json!({"component": "root"}));
     exec(&mut s, "drawing.create", json!({}));
-    let sheet = crate::tests::w23_sheet_of(&s);
+    let sheet = crate::tests::sheet_of(&s);
     let drawing = ids::encode(s.drawing("test").unwrap().id);
     let view = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
     let added = exec(
@@ -5436,7 +5436,7 @@ fn w23_repair_edge_inside_surviving_occurrence() {
 }
 
 #[test]
-fn w23_repair_undo_redo_preserves_occurrence() {
+fn undoing_and_redoing_dimension_repair_preserves_the_occurrence() {
     let (mut s, _) = crate::tests::w23_assembly_sheet();
     let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     let occurrence = exec(&mut s, "component.create", json!({"name": "RepairCoupon"}))["occurrence"].clone();
@@ -5447,7 +5447,7 @@ fn w23_repair_undo_redo_preserves_occurrence() {
     );
     exec(&mut s, "component.activate", json!({"component": "root"}));
     exec(&mut s, "drawing.create", json!({}));
-    let sheet = crate::tests::w23_sheet_of(&s);
+    let sheet = crate::tests::sheet_of(&s);
     let drawing = ids::encode(s.drawing("test").unwrap().id);
     let view = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
     let added = exec(
@@ -5493,7 +5493,7 @@ fn w23_repair_undo_redo_preserves_occurrence() {
 }
 
 #[test]
-fn w23_repaired_dimension_survives_save_reopen_and_svg_export() {
+fn repaired_dimension_survives_save_reopen_and_svg_export() {
     let (mut s, _) = crate::tests::w23_assembly_sheet();
     // Keep the explicitly named design stable across the first Save As.
     s.doc_mut().name = "W23 Repair Roundtrip".into();
@@ -5507,7 +5507,7 @@ fn w23_repaired_dimension_survives_save_reopen_and_svg_export() {
     );
     exec(&mut s, "component.activate", json!({"component": "root"}));
     exec(&mut s, "drawing.create", json!({}));
-    let sheet = crate::tests::w23_sheet_of(&s);
+    let sheet = crate::tests::sheet_of(&s);
     let drawing = ids::encode(s.drawing("test").unwrap().id);
     let view = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
     let added = exec(
@@ -5698,14 +5698,14 @@ fn w23_same_svg(a: &str, b: &str) -> bool {
 }
 
 #[test]
-fn w23_svg_comparison_accepts_ids_and_independent_order() {
+fn svg_comparison_accepts_renumbered_ids_and_independent_order() {
     let a = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><path id="a" d="M0 0H5V5H0Z"/><path id="b" d="M0 0H2V2H0Z"/></defs><use href="#a" x="2"/><use href="#b" x="20"/></svg>"##;
     let b = r##"<svg height="40" width="40" xmlns="http://www.w3.org/2000/svg"><defs><path id="y" d="M0 0H2V2H0Z"/><path d="M0 0H5V5H0Z" id="x"/></defs><use x="20" href="#y"/><use x="2" href="#x"/></svg>"##;
     assert!(w23_same_svg(a, b));
 }
 
 #[test]
-fn w23_svg_comparison_rejects_drawing_changes() {
+fn svg_comparison_rejects_drawing_changes() {
     let a = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><path d="M0 0H20V20H0Z" fill="red"/><path d="M5 5H25V25H5Z" fill="blue"/></svg>"##;
     for changed in [
         a.replace("H20", "H21"),
