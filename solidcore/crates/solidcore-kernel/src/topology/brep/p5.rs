@@ -852,7 +852,7 @@ pub(crate) fn delete_topological_vertex_joining(
     require_editing(editing_enabled)?;
     crate::error::ignore_status(notify_pre_edit(k, b, Some(env)))?;
     let vertex = vertex.ok_or_else(|| named(TopologyFailure::NoVertexGiven))?;
-    let join = prepare_vertex_join(k, b, vertex, edge)?;
+    let join = prepare_vertex_join(k, b, vertex, edge, false)?;
     apply_vertex_join(k, b, vertex, join, env)
 }
 
@@ -864,11 +864,17 @@ struct VertexJoin {
     interval: Extent1d,
 }
 
+///
+/// `between_curves` (#30988): the two edges may meet at different parameters of their curves
+/// ([`vertex::is_topological_vertex_between_curves`]). Where they do, the deleted edge's far
+/// parameter is not one of the surviving curve's, so the surviving curve is not extended to it
+/// and the two curves' copies are joined.
 fn prepare_vertex_join(
     k: &Kernel,
     b: &Brep,
     vertex: VertexId,
     edge: Option<EdgeId>,
+    between_curves: bool,
 ) -> Result<VertexJoin> {
     let edges = vertex::edges(b, vertex, None)?;
     let [first, last] = edges.as_slice() else {
@@ -913,12 +919,27 @@ fn prepare_vertex_join(
     );
     let survivor_interval = b.edge(survivor)?.interval;
     let deleted_interval = b.edge(deleted)?.interval;
+    // Not upstream (#30988): the surviving curve is read at the deleted edge's parameters,
+    // which are its own only where both edges meet at one parameter.
+    let one_parameter = !between_curves || {
+        let at_vertex = |join_end: bool, interval: Extent1d| {
+            if join_end {
+                interval.max()
+            } else {
+                interval.min()
+            }
+        };
+        crate::geom::tol::are_same(
+            at_vertex(join_deleted, deleted_interval),
+            at_vertex(join_survivor, survivor_interval),
+        )
+    };
     // Curves in separate arena records are distinct owned values. Equal owner
     // metadata does not prove native pointer identity. Shared native geometry
     // cannot currently be represented by these slots; do not guess aliasing from
     // that metadata. Coincidence classification still handles equal geometry.
     let mut same_geometry = false;
-    if !same_geometry {
+    if one_parameter {
         let delete_curve = edge_curve_with_tolerance(b, deleted)?;
         let survive_curve = edge_curve_with_tolerance(b, survivor)?;
         let deleted_range = delete_curve.natural_interval();
@@ -1089,9 +1110,12 @@ fn join_vertex_without_growth(
     k: &mut Kernel,
     b: &mut Brep,
     vertex: VertexId,
+    between_curves: bool,
     env: &mut EditNotifyEnv<'_>,
 ) -> Result<bool> {
-    let Some(join) = crate::error::ignored(prepare_vertex_join(k, b, vertex, None))? else {
+    let Some(join) =
+        crate::error::ignored(prepare_vertex_join(k, b, vertex, None, between_curves))?
+    else {
         return Ok(true);
     };
     let budget = b.edge(join.survivor)?.tolerance;
@@ -2802,7 +2826,7 @@ pub fn remove_topological_with_notifications(
             remove_topological_with_notifications(k, b, keep_edges, keep_vertices, Some(env))
         });
     };
-    remove_topological_in(k, b, keep_edges, keep_vertices, None, env).map(drop)
+    remove_topological_in(k, b, keep_edges, keep_vertices, None, false, env).map(drop)
 }
 
 /// Removes only the named redundant joins and their vertices. A local extension
@@ -2812,6 +2836,35 @@ pub fn remove_topological_joins(
     b: &mut Brep,
     edges: &[EdgeId],
     vertices: &[VertexId],
+) -> Result<()> {
+    remove_named_joins(k, b, edges, vertices, false)
+}
+
+/// Not upstream (#30988): [`remove_topological_joins`] of the named `vertices` alone, where
+/// two edges other than lines may also meet at different parameters of their curves, their
+/// tangents agreeing there ([`vertex::is_topological_vertex_between_curves`]): two pieces of
+/// one arc sewn from two sheets, each curve held its own way. Their curves' copies are joined
+/// into the surviving edge's curve. As there, a join that would grow a tolerance leaves the
+/// B-rep as it was.
+///
+/// # Errors
+///
+/// As [`remove_topological_joins`].
+pub fn remove_topological_joins_between_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    vertices: &[VertexId],
+) -> Result<()> {
+    remove_named_joins(k, b, &[], vertices, true)
+}
+
+/// [`remove_topological_joins`], the vertices tested as `between_curves` says.
+fn remove_named_joins(
+    k: &mut Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    vertices: &[VertexId],
+    between_curves: bool,
 ) -> Result<()> {
     if edges.is_empty() && vertices.is_empty() {
         return Ok(());
@@ -2824,7 +2877,15 @@ pub fn remove_topological_joins(
     b.with_rollback_untouched(
         |b| {
             let fits = plain_edit(k, b, |k, b, env| {
-                remove_topological_in(k, b, None, None, Some((edges, vertices)), env)
+                remove_topological_in(
+                    k,
+                    b,
+                    None,
+                    None,
+                    Some((edges, vertices)),
+                    between_curves,
+                    env,
+                )
             })?;
             Ok(fits
                 && edge_budgets
@@ -2845,6 +2906,7 @@ fn remove_topological_in(
     keep_edges: Option<&[EdgeId]>,
     keep_vertices: Option<&[VertexId]>,
     joins: Option<(&[EdgeId], &[VertexId])>,
+    between_curves: bool,
     env: &mut EditNotifyEnv<'_>,
 ) -> Result<bool> {
     let previous = set_editing_enabled(b, true);
@@ -2966,10 +3028,14 @@ fn remove_topological_in(
             if keep_vertices.is_some_and(|keep| keep.contains(&vertex)) {
                 continue;
             }
-            if crate::error::ignored(vertex::is_topological_vertex(k, b, vertex))?.unwrap_or(false)
-            {
+            let topological = if between_curves {
+                vertex::is_topological_vertex_between_curves(k, b, vertex)
+            } else {
+                vertex::is_topological_vertex(k, b, vertex)
+            };
+            if crate::error::ignored(topological)?.unwrap_or(false) {
                 if joins.is_some() {
-                    if !join_vertex_without_growth(k, b, vertex, env)? {
+                    if !join_vertex_without_growth(k, b, vertex, between_curves, env)? {
                         return Ok(false);
                     }
                 } else if let Some(survivor) = crate::error::ignored(

@@ -45,7 +45,8 @@ use solidcore::topology::brep::p3::{
 };
 use solidcore::topology::brep::p4::stitch_faces;
 use solidcore::topology::brep::p5::{
-    find_and_set_infinite_region, remove_topological_edges_and_vertices, remove_topological_joins,
+    find_and_set_infinite_region, remove_topological_edges_and_vertices,
+    remove_topological_joins_between_curves,
 };
 use solidcore::topology::brep::validation::{validate_and_update_tolerances, CheckLevel};
 use solidcore::topology::edgeuse::p1::edge_is_lamina;
@@ -575,14 +576,16 @@ pub const MAX_JOINS: usize = 4096;
 
 /// A copy of `body` with the two edges at each record vertex `vertices` names (`order`: the
 /// record's) joined into one edge, the vertex taken out, where the kernel finds the vertex
-/// redundant (`IsTopologicalVertex`): only those two edges meet there, it marks no pole or seam,
-/// and the edges run on into each other there. Two straight edges must lie in one line, to the
-/// kernel's angle tolerance (`tol::ANG_TOL_DEG`); two other edges must end there at the same
-/// parameter of their curves with their tangents within that angle, so pieces of one curve split
-/// at a point join, and a line running on tangent into an arc joins only where those parameters
-/// happen to agree. Joining grows no
-/// tolerance (the kernel's `remove_topological_joins`, `SmBrep::RemoveTopologicalEdgesAndVertices`
-/// on those vertices alone). Every other face, edge and vertex stays as it is, and so does
+/// redundant (`IsTopologicalVertex`, but for its parameter test): only those two edges meet
+/// there, it marks no pole or seam, and the edges run on into each other there. Two straight
+/// edges must lie in one line, to the kernel's angle tolerance (`tol::ANG_TOL_DEG`); two other
+/// edges must leave the vertex with their tangents within that angle, whether or not they end
+/// there at the same parameter of their curves: two pieces of one arc sewn from two sheets, each
+/// curve held its own way, join (two other curves tangent there are joined where the kernel can
+/// join their copies). Joining
+/// grows no tolerance (the kernel's `remove_topological_joins_between_curves`,
+/// `SmBrep::RemoveTopologicalEdgesAndVertices` on those vertices alone, joining the two curves'
+/// copies where their parameters differ). Every other face, edge and vertex stays as it is, and so does
 /// `body`. With the result's history in its record order: each face the one it was, a joined
 /// edge from both edges.
 ///
@@ -621,7 +624,7 @@ pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(
 
 /// [`join_edges_at`]'s edit: the edges at each of `vertices` joined; whether every one was.
 fn joined_at(k: &mut Kernel, b: &mut Brep, vertices: &[VertexId]) -> solidcore::Result<bool> {
-    remove_topological_joins(k, b, &[], vertices)?;
+    remove_topological_joins_between_curves(k, b, vertices)?;
     b.refresh_cached_topology();
     Ok(vertices.iter().all(|&v| b.vertex(v).is_err()))
 }
