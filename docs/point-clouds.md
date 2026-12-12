@@ -203,6 +203,36 @@ computed as the snap computes them for its sample. The sample can differ: betwee
 `view.pick` ranks hits by depth, nearest the eye first, while the snap takes the sample nearer the
 cursor on screen. The headless engine and the running app answer `view.pick` the same way.
 
+## Selecting samples
+
+The Edit Point Cloud card can select some of its cloud's samples with a brush (#14351), for tools
+that work on part of a scan. Under **Select Samples**, turn on **Brush**: a drag over the view
+then paints. **Brush Size** is the brush's radius on screen, and **Mode** says whether a stroke
+adds the samples under it (**Add**) or takes them out (**Subtract**). **Selected** counts the
+selected samples, and **Clear** empties the selection.
+
+While the brush is on, it owns the left button: a drag paints instead of selecting or drawing a
+selection box, and the view still orbits, pans and zooms as usual. The brush shows as a circle
+around the pointer, with a ring on each sample a stroke there would take. The ring also marks the
+ends of a PLY file's segments and triangles, which are not drawn as dots. The selected samples are
+highlighted.
+
+- **What a stroke takes.** Only samples the view shows under the brush: a sample a filter hides or
+  a section cuts away is not taken, nor one a body hides. Of the scan under each few pixels of the
+  brush, the front surface is taken and a back wall behind it is not. A drag paints dabs half a
+  radius apart, so a quick stroke leaves no gaps.
+- **One cloud.** The selection holds samples of one cloud. Painting another cloud starts a new
+  selection.
+- **Not saved.** The selection is the session's alone. The design, undo and the cloud's file don't
+  record it. It belongs to the samples it was made on: moving the cloud, or changing its colours,
+  filters, units or up axis, keeps it. Reloading the cloud or deleting it drops it. Undo back to
+  the same samples finds it again.
+
+Scripts and agents use `ui.cloudSelection` in the running app (see
+[the control protocol](control-protocol.md)). It reads the selection's cloud and count, and paints
+a stroke at window points as `ui.worldToScreen` gives them. It also clears the selection and lists
+the selected sample numbers a page at a time, so no answer carries millions of samples.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of

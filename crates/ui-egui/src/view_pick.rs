@@ -302,6 +302,33 @@ pub(crate) fn brush_face(
     Some(hit.map(|hit| crate::viewport::Hit::Face { body: hit.body, index: hit.face, point: o + d * hit.t }))
 }
 
+/// How deep the shown faces lie under points of the view: what a pick sees, worked out once for
+/// many points (a cloud brush asks it for every screen cell it covers).
+pub(crate) struct FaceDepth<'a> {
+    app: &'a SolveApp,
+    world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
+    bounds: std::sync::Arc<Vec<(String, solidcraft_engine::geom::Aabb3)>>,
+    active: Option<crate::viewport::ActiveBodyNames>,
+    section: &'a [SectionPlane],
+}
+
+impl<'a> FaceDepth<'a> {
+    pub(crate) fn new(app: &'a SolveApp, section: &'a [SectionPlane]) -> Self {
+        let world = crate::open_meshing::shown_world(app);
+        let bounds = crate::viewport::body_bounds(app, &world);
+        FaceDepth { app, world, bounds, active: crate::viewport::active_body_names(app), section }
+    }
+    /// How far along the ray through `pos` the nearest face the section keeps lies, `None` where
+    /// no face does; no answer yet while a body's pick index builds, when `feedback` is given.
+    pub(crate) fn at(&self, proj: &crate::viewport::Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Option<Option<f64>> {
+        let (o, d) = proj.ray(pos);
+        let input = Input { raw: &Value::Null, pixel: Some(pos), o, d };
+        let replaced = self.app.preview.effective_replaced();
+        let cands = face_candidates(self.app, &self.world, &self.bounds, &input, &self.active, replaced, false, feedback)?;
+        Some(cands.into_iter().filter(|c| section_keeps(self.section, c.point)).map(|c| c.t).min_by(f64::total_cmp))
+    }
+}
+
 /// The nearest face of every pickable body along the ray, nearest first. Bodies the
 /// viewport hides, ghosts (unless asked for) or stands in for with a preview are skipped,
 /// exactly as the mouse picker skips them.

@@ -46,6 +46,7 @@ mod brush_3d;
 pub mod canvas;
 mod card_resize;
 pub mod cli_link;
+mod cloud_brush;
 #[cfg(test)]
 mod colour_tokens_tests;
 #[cfg(test)]
