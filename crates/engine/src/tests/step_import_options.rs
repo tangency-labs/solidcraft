@@ -611,3 +611,72 @@ fn an_indexed_step_body_keeps_its_named_root_component() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A hand-written unit box. One face has a zero-support control row at u=0.
+#[test]
+fn step_box_with_zero_support_control_row_is_closed() {
+    let mut entities = Vec::new();
+    let mut add = |body: String| {
+        entities.push(body);
+        entities.len()
+    };
+    let corners = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.], [0., 0., 1.], [1., 0., 1.], [1., 1., 1.], [0., 1., 1.]];
+    let mut points = Vec::new();
+    let mut vertices = Vec::new();
+    for [x, y, z] in corners {
+        let p = add(format!("CARTESIAN_POINT('',({x},{y},{z}))"));
+        points.push(p);
+        vertices.push(add(format!("VERTEX_POINT('',#{p})")));
+    }
+    let ghost = add("CARTESIAN_POINT('',(99.,99.,99.))".into());
+    let mut edges = std::collections::HashMap::new();
+    let mut faces = Vec::new();
+    for (fi, cycle) in [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]].iter().enumerate() {
+        let mut uses = Vec::new();
+        for j in 0..4 {
+            let a = cycle[j];
+            let b = cycle[(j + 1) % 4];
+            let key = (a.min(b), a.max(b));
+            let (edge, forward) = if let Some(&(edge, start)) = edges.get(&key) {
+                (edge, start == a)
+            } else {
+                let d = [corners[b][0] - corners[a][0], corners[b][1] - corners[a][1], corners[b][2] - corners[a][2]];
+                let dir = add(format!("DIRECTION('',({},{},{}))", d[0], d[1], d[2]));
+                let v = add(format!("VECTOR('',#{dir},1.)"));
+                let line = add(format!("LINE('',#{},#{v})", points[a]));
+                let e = add(format!("EDGE_CURVE('',#{},#{},#{line},.T.)", vertices[a], vertices[b]));
+                edges.insert(key, (e, a));
+                (e, true)
+            };
+            uses.push(add(format!("ORIENTED_EDGE('',*,*,#{edge},.{}.)", if forward { "T" } else { "F" })));
+        }
+        let list = |ids: &[usize]| ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+        let lp = add(format!("EDGE_LOOP('',({}))", list(&uses)));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        // Each square is S(u,v)=(1-u)(1-v)P0+u(1-v)P1+uvP2+(1-u)vP3.
+        let [a, b, c, d] = cycle.map(|i| points[i]);
+        let net = if fi == 1 { format!("(#{ghost},#{ghost}),(#{a},#{d}),(#{b},#{c})") } else { format!("(#{a},#{d}),(#{b},#{c})") };
+        let m = if fi == 1 { 3 } else { 2 };
+        let surf = add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,({m},2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)"));
+        faces.push(add(format!("ADVANCED_FACE('',(#{bound}),#{surf},.T.)")));
+    }
+    let refs = faces.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+    let shell = add(format!("CLOSED_SHELL('',({refs}))"));
+    add(format!("MANIFOLD_SOLID_BREP('UnitBox',#{shell})"));
+    let data = entities.iter().enumerate().map(|(i, e)| format!("#{}={e};", i + 1)).collect::<Vec<_>>().join("\n");
+    let text = format!("ISO-10303-21;HEADER;FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));ENDSEC;DATA;{data}ENDSEC;END-ISO-10303-21;");
+    let dir = std::env::temp_dir().join(format!("solidcraft-zero-support-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("box.step");
+    let imported = solidcraft_kernel::step_import(&text).unwrap();
+    assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+    assert_eq!(imported.bodies.len(), 1);
+    assert!(imported.bodies[0].closed);
+    assert_eq!(imported.bodies[0].file_faces, 6);
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path":path.to_string_lossy()}));
+    assert_eq!(r["created_bodies"].as_array().unwrap().len(), 1, "{r}");
+    assert!((total_volume(&mut s) - 1.).abs() < 1e-10);
+    std::fs::remove_dir_all(dir).unwrap();
+}
