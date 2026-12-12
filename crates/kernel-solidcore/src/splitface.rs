@@ -893,13 +893,15 @@ fn new_lines(split: &Body, h: &History) -> Result<Vec<Vec<Vec3>>> {
 }
 
 /// Split a body into the parts on either side of a tool: a plane, another face's surface
-/// (extended; a face of a surface body joined tangentially to others: their smooth sheet as it
-/// is, and where that does not cut the body into closed solids, the whole sheet as it is), or
-/// one sketch line swept along its direction. Every part is closed with the piece of the
-/// tool's surface inside the body; parts on the tool's back come first, each side's in
-/// face order. A body the tool misses comes back whole, and so does one it only nicks: a face
-/// that ends inside the body leaves no part that is a closed solid. Each part's history is over
-/// `[body]`: its faces the body's (or pieces of them), the section new.
+/// (extended: a spline face past its edges as a plane's or a cylinder's, #15508; a face of a
+/// surface body joined tangentially to others: their smooth sheet as it is, and where that does
+/// not cut the body into closed solids, the whole sheet as it is), or one sketch line swept
+/// along its direction. Every part is closed with the piece of the tool's surface inside the
+/// body; parts on the tool's back come first, each side's in face order. A body the tool misses
+/// comes back whole, and so does one it only nicks: a tool that ends inside the body as it is
+/// (a smooth sheet of several faces), or even extended, leaves no part that is a closed solid
+/// (#17192). Each part's history is over `[body]`: its faces the body's (or pieces of them), the
+/// section new.
 pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     let _span = solidcraft_profile::span("kernel", "split_body");
     body.require_brep(SPLIT_BODY)?;
@@ -927,10 +929,69 @@ pub fn split_body(body: &Body, tool: &SplitTool) -> Result<Vec<Body>> {
     // belongs to is, across any crease between its faces (#17250): a loft between two spline
     // curves meets itself at creases under a degree, and its picked face alone stops short.
     let whole = whole_sheet(sheet, *face)?;
-    if whole.len() == smooth.len() || closed_solids(&parts)? {
+    if closed_solids(&parts)? {
+        return Ok(parts);
+    }
+    if whole.len() == smooth.len() {
+        // A spline face alone, which ends inside the body: its surface extended (#15508).
+        if smooth.len() == 1
+            && let Ok(Some(extended)) = spline_extended(body, sheet, *face)
+        {
+            return Ok(extended);
+        }
         return Ok(parts);
     }
     split_by_sheet(body, sheet, *face, &whole)
+}
+
+/// Points sampled along an edge of a spline tool face to tell whether it comes into the body's
+/// box ([`spline_extended`]).
+const EDGE_SAMPLES: u32 = 32;
+
+/// [`split_body`] by the B-spline face `face` of `sheet`, its surface extended (#15508). A plane,
+/// a cylinder or a cone runs on past its face ([`Patch::bounded`]), but a spline's surface ends
+/// with its knot box, which for an extruded or lofted face is the face as drawn
+/// ([`face_patch`]). Here the face's edges that come into the body's box are extended naturally
+/// (the surface itself continued, as Surface › Extend does) by the box's diagonal, and the body
+/// is split by the extended face. `None` when the face is no spline, no edge comes into the box,
+/// or the extended face still does not cut the body into closed solids.
+fn spline_extended(body: &Body, sheet: &Body, face: usize) -> Result<Option<Vec<Body>>> {
+    let Some(f) = sheet.record().faces.get(face) else { return Ok(None) };
+    if !matches!(f.surface, Surface::Spline { .. } | Surface::RationalSpline { .. }) {
+        return Ok(None);
+    }
+    let one = crate::surfaces::face_sheet(sheet, face)?;
+    let b = body.outline_bounds();
+    let tol = (b.diagonal() * 1e-6).max(1e-9);
+    let inside = |p: &Vec3| {
+        [(p.x, b.min.x, b.max.x), (p.y, b.min.y, b.max.y), (p.z, b.min.z, b.max.z)].iter().all(|(x, lo, hi)| *x >= lo - tol && *x <= hi + tol)
+    };
+    let mut at = Vec::new();
+    for e in one.record().edges.iter().filter(|e| e.uses.len() == 1) {
+        let c = CurveEval::new(e.parameters()).map_err(|err| failed(SPLIT_BODY, err))?;
+        let [t0, t1] = e.interval;
+        let along = |s: f64| c.point(t0 + (t1 - t0) * s);
+        if (0..=EDGE_SAMPLES).filter_map(|k| along(f64::from(k) / f64::from(EDGE_SAMPLES))).any(|p| inside(&p))
+            && let Some(mid) = along(0.5)
+        {
+            at.push(mid);
+        }
+    }
+    if at.is_empty() {
+        return Ok(None);
+    }
+    let opts = crate::ExtendOptions {
+        mode: crate::ExtendMode::Natural,
+        limit: crate::ExtendLimit::Distance(b.diagonal() + 1.0),
+        neighbours: true,
+        angle: 0.0,
+    };
+    let extended = crate::extend_surface(&one, &at, &opts)?;
+    if extended.face_count() != 1 {
+        return Ok(None);
+    }
+    let parts = split_by(body, &SplitTool::Face { body: &extended, face: 0 })?;
+    Ok(closed_solids(&parts)?.then_some(parts))
 }
 
 /// Split a body with faces of another body exactly as they are, bounded where they end and never
@@ -1432,19 +1493,25 @@ mod tests {
         assert_eq!(nicked.len(), 1, "{info:?}");
     }
 
-    /// A face that ends inside the body only nicks it: Split Body leaves the body whole, never a
-    /// lamina and a body with a slit, neither of them closed (#17192). One span alone runs over
-    /// x -3…3 and ends inside the cube 0…10.
+    /// A face that ends inside the body never leaves a lamina and a body with a slit, neither of
+    /// them closed (#17192): one span alone runs over x -3…3 and ends inside the cube 0…10, and
+    /// Split Body cuts with its surface extended (#15508), the cubic y = 5 − 3t² + 2t³
+    /// (x = −3 + 6t) continued until it leaves the cube through y = 10. The part under it is
+    /// 10 ∫ clamp(y, 0, 10) dx over x 0…10.
     #[test]
-    fn a_face_that_ends_inside_the_body_leaves_it_whole() {
+    fn a_face_that_ends_inside_the_body_splits_with_its_surface_extended() {
         let sheet = spans(&[[5.0, 5.0, 4.0, 4.0]]);
         assert_eq!(sheet.face_count(), 1);
         let cube = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
         let parts = split_body(&cube, &SplitTool::Face { body: &sheet, face: 0 }).unwrap();
         let info: Vec<_> = parts.iter().map(|b| (measure(b).unwrap().volume, b.face_count())).collect();
-        assert_eq!(parts.len(), 1, "{info:?}");
-        assert!(rel(measure(&parts[0]).unwrap().volume, 1000.0) < 1e-9, "{info:?}");
-        assert_eq!(parts[0].face_count(), 6, "{info:?}");
+        assert!(closed_solids(&parts).unwrap() && parts.len() == 2, "{info:?}");
+        let y = |t: f64| 5.0 - 3.0 * t * t + 2.0 * t * t * t;
+        let (n, t0, t1) = (200_000, 0.5, 13.0 / 6.0);
+        let h = (t1 - t0) / n as f64;
+        let under = (0..n).map(|i| y(t0 + (i as f64 + 0.5) * h).clamp(0.0, 10.0)).sum::<f64>() * h * 6.0 * 10.0;
+        let v = volumes(&parts);
+        assert!(rel(v[1], under) < 1e-6 && rel(v[0] + v[1], 1000.0) < 1e-9, "{v:?} vs {under}");
     }
 
     /// A single-face open sheet that crosses the body cuts it through into closed solids (#18891).
@@ -1579,6 +1646,58 @@ mod tests {
         // The part under the sheet is the smaller: 485.725 of 1000.
         assert!(rel(v[0], under) < 1e-6 && rel(v[1], 1000.0 - under) < 1e-6, "{v:?} vs {under}");
         assert!(closed_solids(&parts).unwrap(), "{v:?}");
+    }
+
+    /// A box split by one cubic Bézier face, poles (−10, 10) (10, 25) (30, 0) (50, 20) extruded,
+    /// that ends inside the box (#15508): its surface is extended past its edges, as a plane's or
+    /// a cylinder's is. The curve's x is linear in t (x = −10 + 60 t), so the area under it is
+    /// exact: over x 0…40 it is 4825/9 mm². So is a loft's. A face that misses the box still
+    /// splits nothing.
+    #[test]
+    fn a_spline_face_ending_inside_the_body_splits_with_its_surface_extended() {
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let curve = vec![Seg2::Cubic { p0: p(-10.0, 10.0), p1: p(10.0, 25.0), p2: p(30.0, 0.0), p3: p(50.0, 20.0) }];
+        let split = |lo: Vec3, hi: Vec3, start: f64, end: f64| {
+            let block = box_solid(lo, hi).unwrap();
+            let sheet = crate::extrude_sheet(&Plane::XY, std::slice::from_ref(&curve), start, end).unwrap();
+            assert_eq!(sheet.face_count(), 1);
+            let parts = split_body(&block, &SplitTool::Face { body: &sheet, face: 0 }).unwrap();
+            let closed = closed_solids(&parts).unwrap();
+            (volumes(&parts), closed)
+        };
+        // The face's height z 5…15 inside the box's 0…20: extended up and down.
+        let (v, closed) = split(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0), 5.0, 15.0);
+        let under = 4825.0 / 9.0 * 20.0;
+        assert!(closed && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], under) < 1e-9 && rel(v[1], 24000.0 - under) < 1e-9, "{v:?} vs {under}");
+        // The box x −20…60 past both ends of the curve: extended along it, the cubic continued.
+        // Past x = 0 it leaves through y = 0, past x = 50 through y = 30; the part under it is
+        // ∫ clamp(y, 0, 30) dx over x −20…60, times the height.
+        let y = |t: f64| {
+            let s = 1.0 - t;
+            10.0 * s * s * s + 75.0 * s * s * t + 20.0 * t * t * t
+        };
+        let n = 200_000;
+        let h = (7.0 / 6.0 + 1.0 / 6.0) / n as f64;
+        let under = (0..n).map(|i| y(-1.0 / 6.0 + (i as f64 + 0.5) * h).clamp(0.0, 30.0)).sum::<f64>() * h * 60.0 * 20.0;
+        let (v, closed) = split(Vec3::new(-20.0, 0.0, 0.0), Vec3::new(60.0, 30.0, 20.0), -5.0, 25.0);
+        assert!(closed && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], under) < 1e-6 && rel(v[0] + v[1], 48000.0) < 1e-9, "{v:?} vs {under}");
+        // A loft between that cubic at z = 5 and one with poles (−10, 15) (10, 5) (30, 20) (50, 10)
+        // at z = 15, the original report's kind of sheet: ruled, so extended in z it stays
+        // straight, and the part under it is the middle section's area (poles' y averaged:
+        // 12.5, 15, 10, 15) times the height, 93250/9 mm³, as the loft drawn over z −5…25 cuts.
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let second = vec![Seg2::Cubic { p0: p(-10.0, 15.0), p1: p(10.0, 5.0), p2: p(30.0, 20.0), p3: p(50.0, 10.0) }];
+        let loft = crate::loft_sheet(&[(Plane::XY.offset(5.0), curve.clone()), (Plane::XY.offset(15.0), second)]).unwrap();
+        assert_eq!(loft.face_count(), 1);
+        let parts = split_body(&block, &SplitTool::Face { body: &loft, face: 0 }).unwrap();
+        let v = volumes(&parts);
+        assert!(closed_solids(&parts).unwrap() && v.len() == 2, "{v:?}");
+        assert!(rel(v[0], 93250.0 / 9.0) < 1e-9 && rel(v[1], 24000.0 - 93250.0 / 9.0) < 1e-9, "{v:?}");
+        // A box the face's surface never reaches: whole.
+        let (v, closed) = split(Vec3::new(0.0, 100.0, 0.0), Vec3::new(40.0, 130.0, 20.0), 5.0, 15.0);
+        assert!(!closed && v.len() == 1 && rel(v[0], 24000.0) < 1e-9, "{v:?}");
     }
 
     fn volumes(parts: &[Body]) -> Vec<f64> {

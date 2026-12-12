@@ -95,6 +95,28 @@ fn extrude_to_a_cylinder_follows_it() {
     assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 2e-3, "{} vs {want}", b["volume_mm3"]);
 }
 
+/// A post extruded up to a spline sheet that is lower than the post (#15508): the sheet, one
+/// cubic Bézier with poles (−10, 10) (10, 25) (30, 0) (50, 20) extruded over z 5…15, is extended
+/// past its top edge, as a plane's or a cylinder's face is, and the post (x 15…25, z 10…20, from
+/// y = −10) ends on it. Its x is linear in t (x = −10 + 60 t), so the volume is exact:
+/// 10 ∫ (y + 10) dx over x 15…25 = 166625/72 mm³.
+#[test]
+fn extrude_to_a_spline_sheet_shorter_than_the_profile_follows_it_extended() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[-10, 10], [10, 25], [30, 0], [50, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "start_offset": 5, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 10], "p1": [25, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [20, 13.125, 10], "body_name": "Post"}));
+    let b = body(&mut s, "Post");
+    let want = 166625.0 / 72.0;
+    assert!(b["closed"].as_bool().unwrap_or(false), "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 1e-9, "{} vs {want}", b["volume_mm3"]);
+}
+
 /// A round post extruded up to a sphere (r 15 at z 40): it stops on the sphere's underside.
 #[test]
 fn extrude_to_a_sphere_follows_it() {
