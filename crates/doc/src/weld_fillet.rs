@@ -1492,11 +1492,9 @@ mod tests {
 
     /// [`a_fillet_weld_round_a_branch_of_the_mains_diameter_stops_at_135_degrees`] built: the bead
     /// between the stops, the tubes unchanged. The kernel builds it on the joint as two
-    /// half-ellipses (solidcore's `blend_bead_section` test of a tube on a tube of its diameter);
-    /// on this part's joint, split in five, the bead is not certified, and at 2 mm legs the beads
-    /// joined at the vertices between the stops are refused by the boolean (#24180 W80).
+    /// half-ellipses (solidcore's `blend_bead_section` test of a tube on a tube of its diameter),
+    /// and here on this part's joint, split in five (certified since #24180 W80's first fix).
     #[test]
-    #[ignore = "#24180 W80: the bead round a branch of the main's diameter is not certified, and its beads joined along a joint split in five are refused"]
     fn a_fillet_weld_round_a_branch_of_the_mains_diameter_builds_short_of_its_sides() {
         let (part, picks) = branch_on_main(20.0, Vec3::new(1.0, 0.0, 0.0));
         let before = part.record().clone();
@@ -1552,7 +1550,6 @@ mod tests {
 
     /// A 36 mm branch square on a 40 mm main (largest angle 154°, so stopped at 135°), throat 1.5.
     #[test]
-    #[ignore = "#24180 W80: the bead round a 36 mm branch on a 40 mm main is not certified"]
     fn a_fillet_weld_round_a_36_mm_branch_on_40_builds() {
         branch_builds(18.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(1.5));
     }
@@ -1566,14 +1563,12 @@ mod tests {
 
     /// A 20 mm branch square on a 40 mm main at throat 3 (it builds at 1.5).
     #[test]
-    #[ignore = "#24180 W80: the bead round a 20 mm branch on a 40 mm main at throat 3 is not certified"]
     fn a_fillet_weld_of_throat_3_round_a_20_mm_branch_on_40_builds() {
         branch_builds(10.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Throat(3.0));
     }
 
     /// A 20 mm branch square on a 40 mm main at legs of 4.
     #[test]
-    #[ignore = "#24180 W80: the bead round a 20 mm branch on a 40 mm main at legs of 4 is not built"]
     fn a_fillet_weld_of_legs_4_round_a_20_mm_branch_on_40_builds() {
         branch_builds(10.0, Vec3::new(1.0, 0.0, 0.0), FilletSize::Legs([4.0, 4.0]));
     }
@@ -1636,7 +1631,6 @@ mod tests {
     /// sides, so the bead stops past 135, told once with the toe zone (solidcore-ops' test of a
     /// weld round a branch tube builds it on the kernel's own tubes).
     #[test]
-    #[ignore = "#24180 W80: the bead between a 38 mm branch and a 40 mm main is refused by the boolean that joins it"]
     fn a_fillet_weld_between_a_main_tube_and_a_38_mm_branch_stops_at_135_degrees() {
         let (near, same) = apart_weld(19.0, 60.0, FilletSize::Legs([2.0, 2.0]));
         assert!(same, "a part changed");
