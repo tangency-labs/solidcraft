@@ -1147,6 +1147,9 @@ pub struct VisibilityState {
     /// Joints whose glyphs are hidden, by id. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_joints: Vec<u64>,
+    /// Welds whose symbols are hidden, by graphic id. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_weld_symbols: Vec<u64>,
     /// Whether the Origin folder is hidden. Present when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -1218,6 +1221,7 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_sketches: v.hidden_sketches.clone(),
             shown_sketches: v.shown_sketches.clone(),
             hidden_joints: v.hidden_joints.clone(),
+            hidden_weld_symbols: v.hidden_weld_symbols.clone(),
             origin_hidden: v.origin_hidden,
             shown_component_origins: v.shown_component_origins.clone(),
             hidden_profiles: v.hidden_profiles.clone(),

@@ -341,6 +341,7 @@ fn the_visibility_reply_type_matches_the_design_s() {
         hidden_sketches: vec![4],
         shown_sketches: vec![5],
         hidden_joints: vec![6],
+        hidden_weld_symbols: vec![10],
         origin_hidden: Some(true),
         shown_component_origins: vec![vec![3]],
         hidden_profiles: vec![7],

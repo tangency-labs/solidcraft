@@ -84,8 +84,10 @@ mod tests {
         let mut doc = crate::Document::new("Noted");
         doc.notes.push(note(1));
         let json = serde_json::to_string(&doc).unwrap();
-        assert!(!json.contains("hidden"));
         let saved = serde_json::to_value(&doc.notes[0]).unwrap();
+        // The note's own saved fields, not the whole file: a design's other fields may carry the
+        // word "hidden" (a pending format name, `format_pending`) without a hidden note being written.
+        assert!(saved.get("hidden").is_none(), "a shown note saves as before");
         assert!(saved.get("component").is_none() && saved.get("plane").is_none(), "a root note on no plane saves as before");
         assert!(serde_json::from_str::<crate::Document>(&json).unwrap().notes[0].text.starts_with("Check"));
     }
