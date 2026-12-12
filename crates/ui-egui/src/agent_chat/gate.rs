@@ -458,6 +458,12 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
     }
+    if id == "inspect.parameter_variants"
+        && let Some(export) = params.get("export").filter(|v| !v.is_null())
+    {
+        let files = names_a_file("file.export", export).unwrap_or_else(|| "export the selected variant".into());
+        return Verdict::Ask(format!("{id}: {files}"));
+    }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
     }
@@ -657,6 +663,11 @@ mod tests {
         assert_eq!(tool_key("engine.execute", &json!({"command": "document.close", "params": {}})), "document.close");
         let close_batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "document.close", "params": {}}]});
         assert!(matches!(request("engine.batch", &close_batch, 0), Verdict::Ask(a) if a.contains("document.close")));
+        assert!(matches!(
+            exec("inspect.parameter_variants", json!({"export": {"variant": "Wide", "paths": ["wide.stl", "wide.3mf"]}})),
+            Verdict::Ask(a) if a.contains("wide.stl") && a.contains("wide.3mf")
+        ));
+        assert_eq!(exec("inspect.parameter_variants", json!({"variants": []})), Verdict::Run { change: false });
         // Any command given a file, whatever its area.
         assert!(matches!(exec("sketch.create", json!({"file": "a.dxf"})), Verdict::Ask(_)));
         let batch = json!({"commands": [{"command": "solid.box", "params": {}}, {"command": "file.save", "params": {"path": "/etc/x"}}]});
