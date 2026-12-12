@@ -3432,4 +3432,29 @@ mod tests {
             assert_eq!(typed.surface_failure(), Some(&failure));
         }
     }
+
+    /// tangency-labs/solidcore#3689: `new_bounded` keeps its semi-angle in degrees, and a top
+    /// radius of 0 on a nearly flat cone came out below zero (a radius of 100 falling over
+    /// 0.1: about -7e-12, past the cone check's -1e-12). The top is not below zero now, and
+    /// within the module's end-radius tolerance of 0. Where no double angle gives the
+    /// requested top (a radius of 1e6 falling to 1e-6 over 1e-6, one step of the angle
+    /// moving the top by hundreds), the angle stays as `atan2` gives it.
+    #[test]
+    fn issue_3689_a_top_on_the_axis_is_not_below_zero_and_an_unreachable_top_keeps_its_angle() {
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let cone = |bot: f64, top: f64, h: f64| {
+            Cone::new_bounded(o, x, y, bot, top, 0.0, 360.0, h, false, false, false)
+        };
+        for h in [0.1, 1.0] {
+            let top = cone(100.0, 0.0, h).top_radius();
+            assert!(
+                (0.0..=crate::math::EFF_ZERO_SQRT * 101.0).contains(&top),
+                "height {h}: top radius {top}"
+            );
+        }
+        let steep = cone(1e6, 1e-6, 1e-6);
+        let atan2 = det::atan2(1e-6 - 1e6, 1e-6) * 180.0 / PI;
+        assert_eq!(steep.semi_angle_deg().to_bits(), atan2.to_bits());
+    }
 }
