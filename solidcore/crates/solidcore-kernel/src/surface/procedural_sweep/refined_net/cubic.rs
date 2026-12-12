@@ -131,8 +131,16 @@ impl Arc {
     }
 
     fn correction(&self, r: Ivl) -> Ivl {
-        let k = r - self.middle;
-        self.numerator_error(k, k / self.ell(r))
+        let one = Ivl::from(1.0);
+        let two = Ivl::from(2.0);
+        let ell = self.ell(r);
+        let q = (r - self.middle) / ell;
+        let q2 = q.square();
+        let approximation =
+            q * (two + (Ivl::from(4.0) / Ivl::from(3.0) + self.adjustment) * q2) / (one + q2);
+        // Evaluate the point error with the full certified atan series. The
+        // truncated range series is used only to bound the intervening arc.
+        self.weight(r, ell) * (two * atan(q) - approximation)
     }
 
     fn tight_bound(&self, endpoints: [Ivl; 2]) -> Option<f64> {
