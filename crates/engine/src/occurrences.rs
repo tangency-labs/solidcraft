@@ -1515,8 +1515,8 @@ impl Session {
         cache.as_ref().is_some_and(|c| c.bodies.contains(name))
     }
 
-    /// The names (as shown in the world) of the bodies that features from `marker` on remove,
-    /// leaving out the bodies `sketch` is built on.
+    /// The names (as shown in the world) of the bodies that features from `marker` on remove
+    /// without a later feature building them again, leaving out the bodies `sketch` is built on.
     fn removed_later_bodies(&self, sketch: u64, marker: usize) -> std::collections::BTreeSet<String> {
         let none = std::collections::BTreeSet::new();
         let Some(FeatureKind::Sketch { plane, sketch: made }) = self.doc.feature(sketch).map(|f| &f.kind) else { return none };
@@ -1546,6 +1546,15 @@ impl Session {
         for feature in self.doc.features.iter().skip(marker).filter(|f| !f.suppressed) {
             if let FeatureKind::Remove { bodies } = &feature.kind {
                 removed.extend(bodies.iter().filter(|b| !kept.contains(b.0.as_str()) && shown.body(&b.0).is_some()).map(|b| b.0.clone()));
+            } else {
+                // A feature that builds a body again after a Remove took it away — Remove
+                // History's base import does, right after its Remove — leaves the body in the
+                // design at the end of the timeline, so it is not removed later and stays shown.
+                for name in &feature.body_names {
+                    if !name.is_empty() {
+                        removed.remove(name);
+                    }
+                }
             }
         }
         if removed.is_empty() || self.doc.occurrences.is_empty() {

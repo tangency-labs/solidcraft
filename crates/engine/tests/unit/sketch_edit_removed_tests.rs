@@ -161,3 +161,33 @@ fn a_link_reads_the_bodies_of_its_sources() {
     assert_eq!(LinkSource::Intersection { a: Box::new(edge), b: Box::new(face) }.bodies(), ["A", "B"]);
     assert!(LinkSource::Origin.bodies().is_empty());
 }
+
+/// Remove History leaves a `Remove` feature and, right after it, a base import that builds the
+/// same body again: at the end of the timeline the body is there, so editing a sketch before the
+/// `Remove` must not hide it (#1167 only hides a body the end of the timeline does not have).
+#[test]
+fn a_body_the_base_import_of_remove_history_builds_again_is_not_hidden() {
+    let mut s = crate::session();
+    block(&mut s, "Kept", 0.0);
+    block(&mut s, "Gone", 20.0);
+    // A feature both bodies share, so Remove History keeps it and adds a Remove feature.
+    run(&mut s, "solid.move", json!({"bodies": ["Kept", "Gone"], "translate": [0, 0, 5]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // A feature only Gone's history has, after the shared one: removable, so a Remove goes in.
+    run(&mut s, "solid.fillet", json!({"body": "Gone", "edges": [[30, 5, 10]], "radius": 1}));
+    let out = run(&mut s, "body.remove_history", json!({"body": "Gone"}));
+    assert!(out["remove"].is_string(), "a Remove feature was added: {out}");
+    assert!(s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Remove { .. })));
+    run(&mut s, "timeline.roll_to", json!({"feature": "Edited"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Edited"}));
+    // The rolled-back history still has the body, and the base import builds it again at the end.
+    assert!(s.model.state().body("Gone").is_some());
+    assert!(!s.body_removed_later("Gone"), "the base import builds Gone again at the end of the timeline");
+    assert!(s.body_visible("Gone"));
+    let gone = inspected(&mut s, "Gone");
+    assert_eq!(gone["visible"], json!(true), "{gone}");
+    assert!(gone.get("removed_later").is_none(), "{gone}");
+    run(&mut s, "sketch.finish", json!({}));
+}
