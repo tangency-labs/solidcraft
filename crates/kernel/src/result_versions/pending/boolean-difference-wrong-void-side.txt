@@ -1,0 +1,1 @@
+boolean: cutting a torus whose top circle touches a cylinder's top line keeps both cut pieces solid (#30925)

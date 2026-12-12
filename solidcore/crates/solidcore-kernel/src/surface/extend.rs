@@ -317,6 +317,26 @@ impl Surface {
         how: Continuity,
         distance: f64,
     ) -> Result<Option<Extended>> {
+        self.extended_by_distance_from(k, dom, at, side, how, distance, None)
+    }
+
+    /// [`Surface::extended_by_distance_at`] with the bound of a procedural blend's extension
+    /// measured on `from`: the surface as it stood before the sides of this side's direction
+    /// grew ([`Surface::extended_sides`] extends the two sides of a direction in turn). Its
+    /// net is this surface's over its own box, bit for bit, so its bound holds there; the
+    /// bound past this side grows from it ([`blend::blend_extended`]), not from the bound the
+    /// opposite side's extension proved, which already grew once. `None`: this surface.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn extended_by_distance_from(
+        &self,
+        k: &Kernel,
+        dom: &Extent2d,
+        at: &Extent2d,
+        side: BoxSide,
+        how: Continuity,
+        distance: f64,
+        from: Option<&Surface>,
+    ) -> Result<Option<Extended>> {
         if !(distance.is_finite() && distance > 0.0) {
             return Err(SolidError::invalid_input(
                 OP,
@@ -324,10 +344,14 @@ impl Surface {
             ));
         }
         if let SurfaceKind::OffsetSurface(o) = self.kind() {
-            return offset_extended(k, o, dom, at, side, how, distance);
+            return offset_extended(k, o, dom, at, side, how, distance, from);
         }
         if let SurfaceKind::ProceduralBlend(pb) = self.kind() {
-            return blend::blend_extended(k, pb, dom, at, side, distance);
+            let from = match from.map(Surface::kind) {
+                Some(SurfaceKind::ProceduralBlend(source)) => source,
+                _ => pb,
+            };
+            return blend::blend_extended(k, pb, from, dom, at, side, distance);
         }
         let analytic = AnalyticSupport::of(self).is_some();
         let form = crate::blend::fillet_section::station::as_b_spline(k, self)?.ok_or(
@@ -622,7 +646,9 @@ fn turn_across(k: &Kernel, source: &Local, at: &Extent2d, side: BoxSide) -> Resu
 /// source's box (0, or the base's own for the Ruled product form), the extension's
 /// construction bound, and the length across the side measured on the base (the offset's own
 /// length across differs from it by the offset's curvature term, which this does not
-/// measure).
+/// measure). `from`, the offset as it stood before this direction's sides grew, is measured
+/// on its base, as the offset is.
+#[allow(clippy::too_many_arguments)]
 fn offset_extended(
     k: &Kernel,
     o: &OffsetSurface,
@@ -631,10 +657,15 @@ fn offset_extended(
     side: BoxSide,
     how: Continuity,
     distance: f64,
+    from: Option<&Surface>,
 ) -> Result<Option<Extended>> {
+    let from = from.map(|f| match f.kind() {
+        SurfaceKind::OffsetSurface(fo) => fo.base_surface(),
+        _ => f,
+    });
     let Some(base) = o
         .base_surface()
-        .extended_by_distance_at(k, dom, at, side, how, distance)?
+        .extended_by_distance_from(k, dom, at, side, how, distance, from)?
     else {
         return Ok(None);
     };

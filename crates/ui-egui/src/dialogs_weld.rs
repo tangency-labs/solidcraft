@@ -2,7 +2,7 @@
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind},
-    weld_panel::{Face, Picks, WeldPanelEvent, WeldPanelState},
+    weld_panel::{Picks, WeldPanelEvent, WeldPanelState},
 };
 use serde_json::{Value, json};
 
@@ -60,6 +60,19 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
             size.insert(key.into(), json!(value));
         }
     }
+    // each half's height and the second half's face (W23): only while the switch is on, on a
+    // fillet, and a height only for a half that is not flat (a flat half's draft is kept, unsent)
+    let halves = p.different_halves && p.weld_type == crate::weld_panel::WeldType::Fillet;
+    if halves {
+        use crate::weld_panel::Face;
+        if p.face != Face::Flat {
+            size.insert("h".into(), json!(p.first_height()));
+        }
+        if p.face2 != Face::Flat {
+            size.insert("h2".into(), json!(p.second_height()));
+        }
+    }
+    let face = crate::weld_panel::symbol::face_name;
     let ends = ["square", "tapered", "rounded"].get(p.ends).copied();
     let spot_look = ["marks", "ball", "marks_ball", "marks_pin", "pin", "dent"].get(p.spot_look).copied();
     let root = ["as_welded", "melt_through", "backing_run"].get(p.root).copied().unwrap_or("as_welded");
@@ -73,7 +86,8 @@ pub fn params(state: &WeldDialog) -> Result<Value, String> {
         "tack_mode":tack_mode,
         "root_gap":(!p.root_gap.trim().is_empty()).then_some(&p.root_gap),
         "add_fillet":p.add_fillet,
-        "face":match p.face {Face::Flat=>"flat",Face::Convex=>"convex",Face::Concave=>"concave"},
+        "face":face(p.face),
+        "face2":halves.then(|| face(p.face2)),
         "size_by_leg":p.size_by_leg,
         "blend_toes":p.blend_toes,
         "sheet_picked":p.sheet_picked,
