@@ -460,8 +460,36 @@ pub fn weld_among_within(
     ends: [End; 2],
     stops: &[Option<f64>],
 ) -> Result<(Body, Vec<PlacedStop>)> {
+    weld_among_along(parts, joints, sagitta, spans, ends, stops, &[])
+}
+
+/// [`weld_among_within`] with each placed joint's bead only within stretches of its own
+/// (#24180 W10: a row of lengths laid over several joints meeting end to end, [`chain`]):
+/// `own_stretches` is one per placed joint, or empty; each its stretches, fractions of each of its
+/// kernel joints alike as `spans` are, in order and not overlapping (`None`: the whole joint;
+/// empty: none of it). Where a joint also stops, it is built where both allow.
+///
+/// # Errors
+/// Those of [`weld_among_within`]; [`Error::Argument`] for `own_stretches` neither empty nor one per
+/// placed joint, or a stretch's end not finite.
+pub fn weld_among_along(
+    parts: &[(&Body, &Order)],
+    joints: &[Placed],
+    sagitta: f64,
+    spans: &[[f64; 2]],
+    ends: [End; 2],
+    stops: &[Option<f64>],
+    own_stretches: &[Option<Vec<[f64; 2]>>],
+) -> Result<(Body, Vec<PlacedStop>)> {
     if !(stops.is_empty() || stops.len() == joints.len())
         || !stops.iter().flatten().all(|a| a.is_finite())
+        || !(own_stretches.is_empty() || own_stretches.len() == joints.len())
+        || !own_stretches
+            .iter()
+            .flatten()
+            .flatten()
+            .flatten()
+            .all(|v| v.is_finite())
     {
         return Err(Error::Argument);
     }
@@ -568,6 +596,20 @@ pub fn weld_among_within(
                 within.push(Some(found.iter().map(|s| s.span).collect()));
             }
         }
+        // each kernel joint's own stretches, its placed joint's, within its stops' where both
+        if !own_stretches.is_empty() {
+            within = origin
+                .iter()
+                .enumerate()
+                .map(|(i, &index)| {
+                    let own = own_stretches.get(index).cloned().flatten();
+                    match (within.get(i).cloned().flatten(), own) {
+                        (Some(stop), Some(own)) => Some(overlap(&stop, &own)),
+                        (stop, own) => stop.or(own),
+                    }
+                })
+                .collect();
+        }
         let bead = match beads_among_within(
             k,
             &mut refs,
@@ -585,6 +627,142 @@ pub fn weld_among_within(
         Ok(finish_under(k, bead, Expect::SOLID, Contract::Closed)?
             .map(|(bead, proof)| (Body::held(bead, proof), told)))
     })?
+}
+
+/// Where two lists of stretches, each in order and not overlapping, both lie, in order.
+fn overlap(a: &[[f64; 2]], b: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for &[a0, a1] in a {
+        for &[b0, b1] in b {
+            let (from, to) = (a0.max(b0), a1.min(b1));
+            if from < to {
+                out.push([from, to]);
+            }
+        }
+    }
+    out.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    out
+}
+
+/// Joints meeting end to end as one path ([`chain`], #24180 W10).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chain {
+    /// Each joint's index in the call's lists, in the path's order, and whether the path runs
+    /// against the joint's own direction (from its end to its start).
+    pub order: Vec<(usize, bool)>,
+    /// The path's length, its joints' together.
+    pub length: f64,
+    /// The path's start and end; the same point where it closes.
+    pub ends: [[f64; 3]; 2],
+}
+
+/// The path joints with ends `ends` (each its start first) and lengths `lengths` make, each
+/// meeting the next end to end within `reach`, through the first joint in its own direction.
+/// `None` where they make no one path (a gap, a branch) or a length is not finite and positive.
+pub fn chain(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> Option<Chain> {
+    if ends.is_empty()
+        || ends.len() != lengths.len()
+        || !lengths.iter().all(|l| l.is_finite() && *l > 0.0)
+    {
+        return None;
+    }
+    let near = |p: [f64; 3], q: [f64; 3]| {
+        let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= reach * reach
+    };
+    // a joint's end where the path leaves it (`out`), else where it enters it
+    let tip =
+        |(j, back): (usize, bool), out: bool| ends.get(j).map(|e| e[usize::from(back != out)]);
+    let mut order = vec![(0, false)];
+    loop {
+        let used: Vec<usize> = order.iter().map(|o| o.0).collect();
+        // on from the path's end, then back from its start (a closed path has come round)
+        let end = tip(*order.last()?, true)?;
+        let start = tip(*order.first()?, false)?;
+        let free = |p: [f64; 3]| {
+            (0..ends.len()).filter(|j| !used.contains(j)).find_map(|j| {
+                let e = ends.get(j)?;
+                (near(e[0], p) || near(e[1], p)).then_some((j, e))
+            })
+        };
+        if let Some((j, e)) = free(end) {
+            order.push((j, !near(e[0], end)));
+        } else if let Some((j, e)) = free(start) {
+            order.insert(0, (j, !near(e[1], start)));
+        } else {
+            break;
+        }
+    }
+    let ends = [tip(*order.first()?, false)?, tip(*order.last()?, true)?];
+    (order.len() == lengths.len()).then(|| Chain {
+        length: lengths.iter().sum(),
+        ends,
+        order,
+    })
+}
+
+/// The shortest piece of a joint [`chain_stretches`] keeps (mm): a length ending at a corner
+/// reaches the next joint by no more than rounding.
+const LEAST_PIECE: f64 = 1e-3;
+
+/// Each joint's share of `spans`, fractions of `chain`'s path from its start, in order: as
+/// fractions of the joint from its own start, in order, one list per joint in the call's order
+/// (empty where no span reaches it), for [`weld_among_along`]'s `along`; `lengths` as
+/// [`chain`]'s.
+pub fn chain_stretches(
+    chain: &Chain,
+    lengths: &[f64],
+    spans: &[[f64; 2]],
+) -> Vec<Option<Vec<[f64; 2]>>> {
+    let mut out = vec![Some(Vec::new()); lengths.len()];
+    let mut from = 0.0;
+    for &(i, back) in &chain.order {
+        let Some(&l) = lengths.get(i) else { continue };
+        let mut mine: Vec<[f64; 2]> = spans
+            .iter()
+            .filter_map(|&[a, b]| {
+                let a = (a * chain.length - from).max(0.0);
+                let b = (b * chain.length - from).min(l);
+                let own = if back {
+                    [1.0 - b / l, 1.0 - a / l]
+                } else {
+                    [a / l, b / l]
+                };
+                (b - a > LEAST_PIECE).then_some(own)
+            })
+            .collect();
+        if back {
+            mine.reverse();
+        }
+        if let Some(slot) = out.get_mut(i) {
+            *slot = Some(mine);
+        }
+        from += l;
+    }
+    out
+}
+
+/// The point `at` (a fraction of `chain`'s path from its start) on the path, `ends` and
+/// `lengths` as [`chain`]'s (shortcut: on the chord between the ends of the joint it falls on,
+/// curved or not; upgrade when the Weld panel shows lengths on curved joints).
+pub fn chain_point(chain: &Chain, ends: &[[[f64; 3]; 2]], lengths: &[f64], at: f64) -> [f64; 3] {
+    let mut left = at * chain.length;
+    for &(i, back) in &chain.order {
+        let (Some(e), Some(&l)) = (ends.get(i), lengths.get(i)) else {
+            continue;
+        };
+        let [a, b] = if back { [e[1], e[0]] } else { *e };
+        if left <= l {
+            let t = (left / l).clamp(0.0, 1.0);
+            return [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ];
+        }
+        left -= l;
+    }
+    chain.ends[1]
 }
 
 /// The kernel's beads for `joints` among `copies` (`refs`, their B-reps), as [`weld_among`] builds

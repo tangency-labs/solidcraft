@@ -1550,7 +1550,8 @@ fn fillet_side(
                 .collect();
             notices.extend(lowered);
             notices.extend(f.length.map(|length| WeldNotice::PathLength { length }));
-            if s.extent.is_some() {
+            // (a row over corners has no straight run for the From/To arrows, #24180 W10)
+            if s.extent.is_some() && !f.chained {
                 notices.extend(f.run.map(|ends| WeldNotice::PathRun { ends }));
             }
             if let Some(run) = f.run.filter(|_| s.spans.is_some()) {
@@ -1691,14 +1692,14 @@ fn fillet_apart(
     let mut told = Vec::new();
     let laid = crate::weld_fillet::row_spans(row, run_length(joint.path), 1, &mut told)?;
     let ends = [Vec3::from(a), Vec3::from(b)];
-    let (laid, chosen, run, _) = crate::weld_fillet::from_start(start, &pair, laid, ends)?;
+    let (laid, chosen, run, turned) = crate::weld_fillet::from_start(start, &pair, laid, ends)?;
     let mut notices: Vec<WeldNotice> = told.into_iter().map(WeldNotice::Fillet).chain([path]).collect();
     let run = run.map(|p| [p.x, p.y, p.z]);
     if s.extent.is_some() {
         notices.push(WeldNotice::PathRun { ends: run });
     }
     if s.spans.is_some() {
-        notices.push(sections_told(run, crate::weld_fillet::placed_sections(&laid, ends), second));
+        notices.push(sections_told(run, crate::weld_fillet::placed_sections(&laid, ends, run_length(joint.path), turned), second));
     }
     let mut bodies = Vec::new();
     // (the gap builder shapes no ends: a length's own shapes are not drawn here either)
@@ -1766,7 +1767,7 @@ fn extent_on(s: &WeldSettings, parts: &[(&str, &Body)], order: &[usize], ends: [
         notices.push(WeldNotice::PathRun { ends: from });
     }
     if s.spans.is_some() {
-        notices.push(sections_told(from, crate::weld_fillet::placed_sections(&laid, ends), false));
+        notices.push(sections_told(from, crate::weld_fillet::placed_sections(&laid, ends, run, turned), false));
     }
     if s.spans.is_some() {
         notices.extend(told.into_iter().map(WeldNotice::Fillet));
@@ -3229,6 +3230,13 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
             })
             .collect::<Result<_>>()?
     };
+    // the spots numbered in the order placed; the ones left out are not built (pg2-4)
+    let skipped = left_out(s);
+    let told = instances_told(&places.iter().map(|&(_, at)| [at, at]).collect::<Vec<_>>(), &skipped);
+    let places: Vec<(usize, [f64; 3])> = places.into_iter().zip(1u32..).filter(|(_, n)| !skipped.contains(n)).map(|(p, _)| p).collect();
+    if places.is_empty() && told.is_some() {
+        return Err(WeldBuildRefusal::Picks("every spot is left out: untick one in Instances to skip"));
+    }
     let named_sheets = named(&[&points, &area]);
     let picked_below = named_sheets.iter().any(|&i| i != top);
     let d = size(s, "d")?;
@@ -3329,6 +3337,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     if built.bodies.is_empty() {
         return Err(WeldBuildRefusal::Picks("a spot weld needs a place on the top sheet in `point`"));
     }
+    built.notices.extend(told);
     Ok(built)
 }
 
@@ -3809,12 +3818,45 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         _ => TackPlacement::Pitch { length, pitch: size(s, "e")? },
     };
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    // the tacks numbered in the order laid, over every joint; the ones left out are not built
+    let skipped = left_out(s);
+    let mut places = Vec::new();
     for joint in &joints {
         let t = tack_weld(&TackJoint::found(pair, joint)?, &placement)?;
-        built.bodies.extend(t.bodies);
+        for (body, place) in t.bodies.into_iter().zip(t.places) {
+            places.push(place);
+            if !skipped.contains(&u32::try_from(places.len()).unwrap_or(u32::MAX)) {
+                built.bodies.push(body);
+            }
+        }
         built.notices.extend(t.notices.into_iter().map(WeldNotice::Tack));
     }
+    if built.bodies.is_empty() && !places.is_empty() {
+        return Err(WeldBuildRefusal::Picks("every tack is left out: untick one in Instances to skip"));
+    }
+    built.notices.extend(instances_told(&places, &skipped));
     Ok(built)
+}
+
+/// The numbers of a tack or spot weld's tacks or spots left out (pg2-4: the Weld panel's
+/// Instances to skip), counted from 1 in the order laid.
+fn left_out(s: &WeldSettings) -> Vec<u32> {
+    s.sections.iter().filter(|e| e.skip && !e.other_side).map(|e| e.number).collect()
+}
+
+/// A tack or spot weld's tacks or spots at `places` (each its two ends; a spot's centre twice),
+/// numbered in that order, for the Weld panel to show and leave out (pg2-4); none for no place.
+fn instances_told(places: &[[[f64; 3]; 2]], skipped: &[u32]) -> Option<WeldNotice> {
+    let (first, last) = (places.first()?, places.last()?);
+    let sections = places
+        .iter()
+        .zip(1u32..)
+        .map(|(&ends, number)| {
+            let skip = skipped.contains(&number);
+            crate::weld_fillet::PlacedSection { number, ends, skip, other_side: false, along: [0.0; 2] }
+        })
+        .collect();
+    Some(WeldNotice::Sections { run: [first[0], last[1]], sections })
 }
 
 /// How many layers a surfacing weld is built in (n; one where none is given, twenty at most).

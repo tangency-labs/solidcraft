@@ -506,6 +506,11 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
 /// From/To (6a): the part of its path the weld covers, a start after the path's start and a
 /// length. Only the types whose bead it cuts have it (English for now, as the rest of the panel).
 fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
+    // tacks and spots: only which ones to leave out (pg2-4)
+    if state.instances_built() {
+        group_titled(host, "instances", "Instances", |sink| skip_row(sink, state));
+        return;
+    }
     if !state.extent_built() {
         return;
     }
@@ -514,7 +519,7 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
         if let Some(path) = &path {
             render(sink, [Field::value("path_length", "Path length", path)]);
         }
-        render(sink, [Field::toggle("extent", "Part of the path (From/To)", &mut state.extent)]);
+        render(sink, [Field::toggle("extent", "From/To length", &mut state.extent)]);
         if state.extent {
             render(
                 sink,
@@ -643,6 +648,11 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
             state.sections.clear();
         }
     }
+    skip_row(sink, state);
+}
+
+/// The Instances to skip field: while active, each length (tack, spot) has a checkbox in the view.
+fn skip_row(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
     let skipped = section_numbers(state.sections.iter().filter(|e| e.skip));
     let text = match (skipped.is_empty(), state.skipping) {
         (false, _) => skipped.as_str(),
@@ -659,7 +669,7 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                 text,
                 active: state.skipping,
                 filled: !skipped.is_empty(),
-                tip: "Click, then tick in the view the lengths to leave out",
+                tip: "Click, then tick in the view the ones to leave out",
                 clear_tip: "Skip none",
                 handles: ["weld:section skip", "weld:section skip clear"],
                 pick: &mut pick,

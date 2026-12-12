@@ -1138,6 +1138,8 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
         has(&closed, "all_around") && has(&closed, "all_around_hint") && !has(&closed, "side") && !has(&closed, "ends") && !has(&closed, "last_end"),
         "{closed:?}"
     );
+    // #24180 W10: the ring takes From/To and intermittent lengths
+    assert!(has(&closed, "extent") && has(&closed, "spans"), "{closed:?}");
     // the side set in the symbol editor is kept; the editor says the ring has no other side
     assert_eq!((state.side, state.both_sides), (1, false));
     assert!(super::sections::symbol_form::not_built(&state).iter().any(|said| said.contains("no other side")));
@@ -1149,6 +1151,15 @@ fn weld_fillet_all_around_is_offered_and_a_closed_run_has_no_side_or_ends() {
     // another weld type has no such mark in the panel
     state.pick_type(WeldType::Butt);
     assert!(!has(&shown(&mut state), "all_around"));
+    // pg2-4: tacks and spots take Instances to skip alone, no From/To or intermittent rows; a
+    // skip does not carry over from another type
+    state.section_mut(false, 2).skip = true;
+    for kind in [WeldType::Tack, WeldType::Spot] {
+        state.pick_type(kind);
+        let ids = shown(&mut state);
+        assert!(has(&ids, "section_skip") && !has(&ids, "spans") && !has(&ids, "extent"), "{kind:?}: {ids:?}");
+        assert!(state.sections.is_empty(), "{kind:?}");
+    }
 }
 
 /// 6a: the Length section shows the path's length its preview told, with or without From/To, and
@@ -1240,7 +1251,7 @@ fn weld_section_box_steps_edits_lists_and_goes_back_to_the_row() {
     };
     let text = |shown: &[(String, String)], id: &str| shown.iter().find(|(key, _)| key == id).map(|(_, text)| text.clone());
     let at = |x: f64| [x, 0.0, 0.0];
-    let placed = |number, a, b| PlacedSection { number, ends: [at(a), at(b)], skip: false, other_side: false };
+    let placed = |number, a, b| PlacedSection { number, ends: [at(a), at(b)], skip: false, other_side: false, along: [a, b] };
     let row = vec![placed(1, 0.0, 10.0), placed(2, 40.0, 50.0), placed(3, 80.0, 90.0)];
     let mut state = WeldPanelState { spans: true, section_runs: vec![([at(0.0), at(100.0)], row)], ..Default::default() };
 
