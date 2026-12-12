@@ -1,0 +1,42 @@
+Package: solidcraft
+Architecture: arm64
+Version: 0.61.0-1
+Priority: optional
+Section: graphics
+Maintainer: SolidCraft contributors <https://github.com/bherbruck/solidcraft>
+Installed-Size: 401883
+Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
+Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
+Filename: pool/v0.61.0/solidcraft-0.61.0-linux-aarch64.deb
+Size: 141702652
+MD5sum: 3f9b47a9675b9463497109ff2b643949
+SHA1: cd286e65df4246c8bbf8140f99ce90ae1477ee2a
+SHA256: bcd38e9e3de1592b4da1166e07705e1c22d568492de88bb557d98fb1483d19d3
+SHA512: 86a009f15d2eda1d1f952f52beeb6ca48f14f3937af557aa0c6f95a418ae9283d10a411dd894dc17d96583e6b61726a0e990537c1432413f0cf518a345f11ed0
+Homepage: https://docs.solidcraft.io/
+Description: Open-source, independent parametric 3D CAD
+ Sketches with a constraint solver, a parametric feature timeline, components and
+ joints, sheet metal; STEP, IGES, 3MF, STL and OBJ. Includes solidcraft-cli, a
+ headless command runner and MCP server for AI agents.
+
+Package: solidcraft
+Architecture: arm64
+Version: 0.62.0-1
+Priority: optional
+Section: graphics
+Maintainer: Tangency Labs <contact@tangencylabs.io>
+Installed-Size: 444883
+Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libvulkan1 | libegl1
+Recommends: mesa-vulkan-drivers, libegl-mesa0, xdg-desktop-portal
+Filename: pool/v0.62.0/solidcraft-0.62.0-linux-aarch64.deb
+Size: 155161304
+MD5sum: 5ab917a725dd132b500ef04191d6c867
+SHA1: 48fa94723cdb6856d1257f8da91cdf601631c749
+SHA256: 5f87a3cb354f6d6c5f78ee51ee96a1543b871830ffcf119ea12aeeb63099030a
+SHA512: f9cc3ba573afd2fbad8044efdc5f53a40589b26421c02dcbe825ce2e9b5630d4d12e7754a5af966e20c119fcfb4dc71866df60ad0e7258874dc6ba78f1e1aa38
+Homepage: https://solidcraft.io/
+Description: Open-source, independent parametric 3D CAD
+ Sketches with a constraint solver, a parametric feature timeline, components and
+ joints, sheet metal; STEP, IGES, 3MF, STL and OBJ. Includes solidcraft-cli, a
+ headless command runner and MCP server for AI agents.
+
