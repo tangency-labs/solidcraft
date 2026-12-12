@@ -162,6 +162,17 @@ fn listing_key(protocol: Protocol, base_url: &str, with_key: bool, allow_insecur
     Some((protocol, url, with_key, allow_insecure_http))
 }
 
+/// Models already listed for an added API endpoint, if any.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) fn cached_endpoint_models<'a>(app: &'a SolveApp, entry: &agents::Entry) -> Option<&'a [acp::ModelInfo]> {
+    let protocol = entry.kind.protocol()?;
+    let key = listing_key(protocol, &entry.base_url, entry.key, entry.allow_insecure_http)?;
+    match app.agent_chat.settings.endpoint_models.get(&key) {
+        Some(Ok(models)) if !models.is_empty() => Some(models.as_slice()),
+        _ => None,
+    }
+}
+
 /// The models listed for `key`, and the note for under them: still listing, or why it could not.
 fn listed_for<'a>(
     listings: &'a std::collections::HashMap<ListingKey, Result<Vec<acp::ModelInfo>, String>>,
@@ -776,6 +787,12 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui_kit::settings_form(ui, label_width, |ui| {
             ui_kit::row(ui, tr!("ui.assistant"), |ui| {
                 ui_kit::checkbox(ui, tr!("ui.agent_chat_own_window"), &mut app.preferences.agent_chat_popped);
+            });
+            ui_kit::row(ui, "", |ui| {
+                let response = ui_kit::checkbox(ui, tr!("ui.agent_legacy_header_controls"), &mut app.preferences.agent_legacy_header_controls)
+                    .backing_on_hover_text(tr!("ui.agent_legacy_header_controls_note"));
+                solidcraft_ui_registry::publish_target("prefs:agent_legacy_header_controls", response.rect);
+                solidcraft_ui_registry::publish_handle("prefs:agent_legacy_header_controls", response.rect.center());
             });
             ui_kit::row(ui, tr!("ui.agent_chat_tabs"), |ui| {
                 let was = app.preferences.agent_shared_session;

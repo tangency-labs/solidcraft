@@ -78,6 +78,22 @@ pub enum PanelAction {
         id: String,
         value: String,
     },
+    /// Choose a model (and optionally thinking effort) from the composer quick selector,
+    /// switching harnesses automatically when needed.
+    SelectComposerModel {
+        agent_id: String,
+        model_id: String,
+        effort: Option<(String, String)>,
+    },
+    /// Toggle an Anthropic binary option (Fast mode, Ultracode) from the composer model popover.
+    SetComposerConfigToggle {
+        agent_id: String,
+        option_id: String,
+        value: String,
+    },
+    /// Queue background model/config probes for configured harnesses missing cached metadata.
+    #[cfg(not(target_arch = "wasm32"))]
+    ProbeMissingAgents,
     /// Open the picker for a pill in the message, which goes at this character of the message box
     /// (its end when not given).
     StartPick {
@@ -167,6 +183,15 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::SetServiceTier(tier) => super::set_service_tier(app, tier),
         PanelAction::SetConfigOption { id, value } => set_config_option(app, &id, &value),
+        PanelAction::SelectComposerModel { agent_id, model_id, effort } => {
+            let eff = effort.as_ref().map(|(id, val)| (id.as_str(), val.as_str()));
+            super::select_composer_model(app, ctx, &agent_id, &model_id, eff);
+        }
+        PanelAction::SetComposerConfigToggle { agent_id, option_id, value } => {
+            super::set_composer_config_toggle(app, &agent_id, &option_id, &value);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::ProbeMissingAgents => super::probe_missing_agents(app),
         PanelAction::StartPick { at } => start_pick(app, at),
         PanelAction::AttachDropped(paths) => attach_dropped(app, paths.into_iter()),
         PanelAction::ChooseAttachment => {
@@ -288,6 +313,10 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
+    /// Show the classic top-of-panel harness/model/config dropdown strip (`agent_legacy_header_controls`).
+    pub legacy_header_controls: bool,
+    /// Cross-harness models and thinking effort choices for the composer quick selector.
+    pub composer_models: super::ComposerModelCatalog,
 }
 
 impl PanelView {
@@ -326,6 +355,8 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            legacy_header_controls: app.preferences.agent_legacy_header_controls,
+            composer_models: super::composer_model_catalog(app),
         }
     }
 }
@@ -1229,7 +1260,11 @@ fn content(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow: Flow
     let _ = (chat, view, flow, prefs);
     #[cfg(not(target_arch = "wasm32"))]
     if !view.shared {
-        ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+        if view.legacy_header_controls {
+            ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+        } else if has_top_status_controls(chat, view) {
+            ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1352,7 +1387,7 @@ fn top_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state
     // everything above the composer: there is no conversation to show until it is done.
     let needs_auth = state == State::NeedsAuth;
     let t = Tokens::get();
-    let composer = view.composer_height.unwrap_or(48.0 + t.control_height * 3.0 + t.space_8 * 2.0 + t.space_6 * 3.0);
+    let composer = view.composer_height.unwrap_or(48.0 + t.control_height * 4.0 + t.space_8 * 2.0 + t.space_6 * 3.0);
     let picker_max =
         if shared || needs_auth { (ui.available_height() - composer - ui.spacing().item_spacing.y).max(0.0) } else { ui.available_height() / 3.0 };
     // A card that waits for Allow or Deny is the last item of the conversation: the area above
@@ -1374,7 +1409,11 @@ fn top_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state
         solidcraft_ui_registry::publish_rect("agent_chat:providers", ui.clip_rect());
         if shared {
             new_chat_confirmation(chat, ui);
-            ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+            if view.legacy_header_controls {
+                ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+            } else if has_top_status_controls(chat, view) {
+                ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
+            }
         }
         picker(chat, view, ui);
         if needs_auth {
@@ -1414,12 +1453,13 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
     let compact_setup = no_agent && ui.available_height() < 400.0;
     // Enter sends (queues while the agent works); Ctrl/Cmd+Enter sends now; Esc stops. They are
     // read before the field sees them so no newline is typed.
+    let menu_open = ui_kit::Menu::any_open(ui.ctx());
     let focused = ui.memory(|m| m.has_focus(input_id()));
     let (steer, esc) = if focused {
         ui.input_mut(|i| {
             (
                 input_enabled && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
-                busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                !menu_open && busy && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
             )
         })
     } else {
@@ -1466,17 +1506,14 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                 // A message waits for files still being read.
                 let reading = !chat.loading.is_empty();
                 let min_row_h = Tokens::get().control_height + Tokens::get().space_2;
+                let row_gap = Tokens::get().space_4;
                 let gap = ui.spacing().item_spacing.x;
                 let avail_w = ui.available_width().max(0.0);
-                let right_w_id = egui::Id::unique("sc_agent_chat_composer_right_w");
-                let right_w = if busy || compact_setup {
-                    ui.ctx().data(|d| d.get_temp::<f32>(right_w_id)).unwrap_or(min_row_h).max(min_row_h)
-                } else {
-                    min_row_h
-                };
-                let text_w = (avail_w - min_row_h - right_w - 2.0 * gap).max(40.0);
                 let row_top = ui.cursor().min;
-                let text_rect = egui::Rect::from_min_size(egui::pos2(row_top.x + min_row_h + gap, row_top.y), vec2(text_w, edit_max));
+                // Two-row composer layout: full-width growing text editor on the top row,
+                // with `+`, the inline cross-harness model/effort selector, and Send/Stop
+                // anchored cleanly along the bottom row.
+                let text_rect = egui::Rect::from_min_size(row_top, vec2(avail_w.max(40.0), edit_max));
                 let text_child = ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::LEFT)), |ui| {
                     let r = ui
                         .add_enabled_ui(input_enabled, |ui| {
@@ -1509,10 +1546,8 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                     }
                     enter = input_enabled && r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
                 });
-                let row_h = text_child.response.rect.height().clamp(min_row_h, edit_max);
-                // Centered on a single line (row_h == min_row_h) and anchored to the bottom row
-                // as the input grows upward so `+` and send stay fixed in place.
-                let btn_y = row_top.y + (row_h - min_row_h);
+                let text_h = text_child.response.rect.height().clamp(min_row_h, edit_max);
+                let btn_y = row_top.y + text_h + row_gap;
                 let left_rect = egui::Rect::from_min_size(egui::pos2(row_top.x, btn_y), vec2(min_row_h, min_row_h));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
                     ui.add_enabled_ui(input_enabled, |ui| add_menu(chat, view, ui));
@@ -1548,10 +1583,17 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         }
                     }
                 });
-                if busy || compact_setup {
-                    ui.ctx().data_mut(|d| d.insert_temp(right_w_id, right_child.response.rect.width().max(min_row_h)));
+                let right_used = right_child.response.rect.width().max(min_row_h);
+                let model_x = row_top.x + min_row_h + gap;
+                let model_max_w = (avail_w - min_row_h - right_used - 2.0 * gap).max(0.0);
+                let show_model_picker = !view.agents.is_empty() || !view.composer_models.entries.is_empty();
+                if show_model_picker && model_max_w >= 48.0 {
+                    let model_rect = egui::Rect::from_min_size(egui::pos2(model_x, btn_y), vec2(model_max_w, min_row_h));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(model_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+                        composer_model_button(chat, view, ui, input_enabled);
+                    });
                 }
-                ui.advance_cursor_after_rect(egui::Rect::from_min_size(row_top, vec2(avail_w, row_h)));
+                ui.advance_cursor_after_rect(egui::Rect::from_min_size(row_top, vec2(avail_w, text_h + row_gap + min_row_h)));
                 if no_agent && !compact_setup {
                     ui.horizontal_wrapped(|ui| {
                         let hint = ui_kit::text(ui, tr!("ui.agent_chat_setup_to_send"), ui_kit::Text::Hint("setup_to_send"));
@@ -1648,6 +1690,247 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
         chat.actions.push(PanelAction::StartPick { at: caret(ui.ctx()) });
     }
     ComposerOutcome { height: composer.inner, send_clicked, stop_clicked, enter, steer, esc, no_agent, locked: !input_enabled }
+}
+
+/// Compact right-hand summary for a harness options submenu row (e.g. `Auto · Fast`).
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_harness_options_summary(opts: &super::ComposerHarnessOptions) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(mode) = opts.selects.iter().find(|s| s.is_mode)
+        && !mode.current_label.is_empty()
+    {
+        parts.push(mode.current_label.as_str());
+    }
+    for tg in &opts.toggles {
+        if tg.enabled {
+            let short = match tg.kind {
+                super::ComposerToggleKind::FastMode => "Fast",
+                super::ComposerToggleKind::Ultracode => "Ultra",
+                super::ComposerToggleKind::Generic => tg.label.as_str(),
+            };
+            parts.push(short);
+        }
+    }
+    for sel in opts.selects.iter().filter(|s| !s.is_mode) {
+        if !sel.current_label.is_empty()
+            && !sel.current_value.trim().eq_ignore_ascii_case("default")
+            && !sel.current_label.trim().eq_ignore_ascii_case("default")
+        {
+            parts.push(sel.current_label.as_str());
+        }
+    }
+    parts.join(" · ")
+}
+
+/// Builds the per-harness options submenu (binary toggles as checked `keep_open` items, plus
+/// multi-choice selectors such as Mode, Session Mode, Agent, or Speed).
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_harness_options_item(opts: &super::ComposerHarnessOptions) -> ui_kit::Item {
+    let mut children = vec![ui_kit::Item::heading(&opts.label)];
+    for toggle in &opts.toggles {
+        let next_val = if toggle.enabled { &toggle.off_value } else { &toggle.on_value };
+        let mut item = ui_kit::Item::action(&format!("composer_toggle:{}:{}", toggle.agent_id, toggle.option_id), &toggle.label, "")
+            .checked(toggle.enabled)
+            .keep_open(true)
+            .with(serde_json::json!({
+                "kind": "option",
+                "agent_id": toggle.agent_id,
+                "option_id": toggle.option_id,
+                "value": next_val,
+            }))
+            .alias(&format!("agent_chat:composer_toggle:{}:{}", toggle.agent_id, toggle.option_id));
+        if !toggle.description.is_empty() {
+            item.tip = Some(compact_text(&toggle.description, 240));
+        }
+        children.push(item);
+    }
+    let mut had_above = !opts.toggles.is_empty();
+    for select in &opts.selects {
+        if had_above {
+            children.push(ui_kit::Item::sep());
+        }
+        had_above = true;
+        children.push(ui_kit::Item::heading(&select.label));
+        let mut prev_group: Option<&str> = None;
+        for choice in &select.choices {
+            if let Some(group) = choice.group.as_deref()
+                && prev_group != Some(group)
+            {
+                children.push(ui_kit::Item::heading(group));
+                prev_group = Some(group);
+            }
+            let selected = select.current_value == choice.value;
+            let mut item =
+                ui_kit::Item::action(&format!("composer_option:{}:{}:{}", opts.agent_id, select.option_id, choice.value), &choice.label, "")
+                    .checked(selected)
+                    .keep_open(true)
+                    .with(serde_json::json!({
+                        "kind": "option",
+                        "agent_id": opts.agent_id,
+                        "option_id": select.option_id,
+                        "value": choice.value,
+                    }))
+                    .alias(&format!("agent_chat:composer_option:{}:{}:{}", opts.agent_id, select.option_id, choice.value));
+            if select.is_mode {
+                item = item.alias(&format!("agent_chat:composer_mode:{}:{}", opts.agent_id, choice.value));
+            }
+            if !choice.description.is_empty() {
+                item.tip = Some(compact_text(&choice.description, 240));
+            }
+            children.push(item);
+        }
+    }
+    let summary = composer_harness_options_summary(opts);
+    let mut row = ui_kit::Item::submenu(&format!("composer_options:{}", opts.agent_id), &opts.label, "settings", children)
+        .alias(&format!("agent_chat:composer_options_row:{}", opts.agent_id));
+    if !summary.is_empty() {
+        row = row.key(&summary);
+    }
+    row
+}
+
+/// Builds the declarative `ui_kit::Item` tree for the cross-harness composer model menu.
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_model_menu_items(catalog: &super::ComposerModelCatalog) -> Vec<ui_kit::Item> {
+    if catalog.entries.is_empty() {
+        let note = if catalog.probing { tr!("ui.agent_chat_models_listing") } else { tr!("ui.ai_visible_models_empty") };
+        return vec![ui_kit::Item::heading(tr!("ui.ai_model")), ui_kit::Item::action("composer_models_empty", note, "").on(false)];
+    }
+
+    let mut items = Vec::new();
+    let mut prev_agent_id: Option<&str> = None;
+    for (idx, entry) in catalog.entries.iter().enumerate() {
+        if prev_agent_id != Some(entry.agent_id.as_str()) {
+            if let Some(prev) = prev_agent_id {
+                if let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == prev) {
+                    items.push(composer_harness_options_item(opts));
+                }
+                items.push(ui_kit::Item::sep());
+            }
+            items.push(ui_kit::Item::heading(&entry.agent_name));
+            prev_agent_id = Some(entry.agent_id.as_str());
+        }
+
+        let model_params = serde_json::json!({
+            "kind": "model",
+            "agent_id": entry.agent_id,
+            "model_id": entry.model_id,
+        });
+        let row_id = format!("composer_model:{idx}");
+        let row_alias = format!("agent_chat:composer_model_row:{idx}");
+
+        let row = if let Some(effort_opt_id) = entry.effort_option_id.as_ref().filter(|_| !entry.effort_choices.is_empty()) {
+            let mut effort_children = vec![ui_kit::Item::heading(tr!("ui.ai_reasoning_effort"))];
+            for choice in &entry.effort_choices {
+                let selected = entry.current_effort_value.as_deref() == Some(choice.value.as_str());
+                let child = ui_kit::Item::action(&format!("composer_effort:{idx}:{}", choice.value), &choice.label, "")
+                    .checked(selected)
+                    .with(serde_json::json!({
+                        "kind": "model",
+                        "agent_id": entry.agent_id,
+                        "model_id": entry.model_id,
+                        "effort_opt_id": effort_opt_id,
+                        "effort_val": choice.value,
+                    }))
+                    .alias(&format!("agent_chat:composer_effort:{}", choice.value));
+                effort_children.push(child);
+            }
+            let mut row =
+                ui_kit::Item::submenu(&row_id, &entry.model_label, "", effort_children).checked(entry.active).with(model_params).alias(&row_alias);
+            row.submenu_action = true;
+            if let Some(eff) = entry.current_effort_label.as_deref() {
+                row = row.key(eff);
+            }
+            row
+        } else {
+            let mut row = ui_kit::Item::action(&row_id, &entry.model_label, "").checked(entry.active).with(model_params).alias(&row_alias);
+            let mut tip_parts = vec![format!("{} · {}", entry.agent_name, entry.model_id)];
+            if !entry.description.is_empty() {
+                tip_parts.push(compact_text(&entry.description, 240));
+            }
+            row.tip = Some(tip_parts.join("\n"));
+            row
+        };
+        items.push(row);
+    }
+
+    if let Some(last) = prev_agent_id
+        && let Some(opts) = catalog.harness_options.iter().find(|o| o.agent_id == last)
+    {
+        items.push(composer_harness_options_item(opts));
+    }
+    if catalog.probing {
+        items.push(ui_kit::Item::sep());
+        items.push(ui_kit::Item::action("composer_models_probing", tr!("ui.agent_chat_models_listing"), "").on(false));
+    }
+    items
+}
+
+/// Decodes a picked `ui_kit::Item` from [`composer_model_menu_items`] into a [`PanelAction`].
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_model_action_from_item(item: &ui_kit::Item) -> Option<PanelAction> {
+    let params = item.params.as_ref()?;
+    match params.get("kind")?.as_str()? {
+        "model" => {
+            let agent_id = params.get("agent_id")?.as_str()?.to_owned();
+            let model_id = params.get("model_id")?.as_str()?.to_owned();
+            let effort = match (params.get("effort_opt_id").and_then(Value::as_str), params.get("effort_val").and_then(Value::as_str)) {
+                (Some(opt), Some(val)) => Some((opt.to_owned(), val.to_owned())),
+                _ => None,
+            };
+            Some(PanelAction::SelectComposerModel { agent_id, model_id, effort })
+        }
+        "option" => Some(PanelAction::SetComposerConfigToggle {
+            agent_id: params.get("agent_id")?.as_str()?.to_owned(),
+            option_id: params.get("option_id")?.as_str()?.to_owned(),
+            value: params.get("value")?.as_str()?.to_owned(),
+        }),
+        _ => None,
+    }
+}
+
+/// Compact inline Model + Effort trigger placed immediately to the right of `+` in the composer.
+/// Backed by the shared `ui_kit::button` and `ui_kit::Menu::button_items_output` popup.
+#[cfg(not(target_arch = "wasm32"))]
+fn composer_model_button(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, enabled: bool) {
+    let catalog = &view.composer_models;
+    let model_text = if catalog.current_model_label.is_empty() { tr!("ui.ai_model").to_string() } else { catalog.current_model_label.clone() };
+    let effort_text = catalog.current_effort_label.as_deref().unwrap_or("");
+    let button_label = if effort_text.is_empty() { model_text.clone() } else { format!("{model_text} · {effort_text}") };
+    let tip = if catalog.current_agent_name.is_empty() {
+        tr!("ui.agent_chat_model_tip").to_string()
+    } else if effort_text.is_empty() {
+        format!("{} · {}\n{}", catalog.current_agent_name, model_text, tr!("ui.agent_chat_model_tip"))
+    } else {
+        format!("{} · {} ({})\n{}", catalog.current_agent_name, model_text, effort_text, tr!("ui.agent_chat_model_tip"))
+    };
+
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            ui_kit::button(ui, &button_label, ui_kit::Button::Normal).backing_on_hover_text(tip)
+        })
+        .inner;
+    solidcraft_ui_registry::publish_rect("agent_chat:composer_model", response.rect);
+    solidcraft_ui_registry::publish_handle("agent_chat:composer_model", response.rect.center());
+
+    let was_open = ui_kit::Menu::response_is_open(&response);
+    let items = composer_model_menu_items(catalog);
+    let output = ui_kit::Menu::button_items_output(&response, &items);
+    if !was_open && output.open && catalog.has_missing_metadata && !catalog.probing {
+        chat.actions.push(PanelAction::ProbeMissingAgents);
+    }
+    if output.open
+        && !output.sizing
+        && let Some(rect) = output.rect
+    {
+        solidcraft_ui_registry::publish_rect("agent_chat:composer_model_popover", rect);
+    }
+    if let Some(picked) = output.picked
+        && let Some(action) = composer_model_action_from_item(&picked)
+    {
+        chat.actions.push(action);
+    }
 }
 
 /// Compact human-readable token count (`850`, `12.4k`, `200k`, `1.2M`).
@@ -1904,8 +2187,44 @@ fn finish_composer(chat: &mut AgentChat, outcome: ComposerOutcome) {
     }
 }
 
-/// The header's second row: the agent this conversation uses (a compact switcher), the agent's
-/// own mode when it has modes, and the state of its login.
+/// Whether any connection / warning / auth status control needs to appear above the transcript.
+/// Harness, model, effort, mode, and harness-specific options live in the composer model selector.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_top_status_controls(chat: &AgentChat, view: &PanelView) -> bool {
+    let starting = chat.state() == State::Starting;
+    view.model_warning.is_some() || starting || !chat.state().running() || (chat.state().shows_auth_status() && chat.auth_status.is_some())
+}
+
+/// Compact top-of-panel status controls shown only when disconnected, connecting, warning, or authenticating.
+#[cfg(not(target_arch = "wasm32"))]
+fn top_status_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
+    let t = Tokens::get();
+    if let Some(warning) = &view.model_warning {
+        ui.add(egui::Label::new(RichText::new(warning).color(t.warning).size(t.font_small)).wrap());
+    }
+    let starting = chat.state() == State::Starting;
+    if starting || !chat.state().running() {
+        ui.horizontal(|ui| {
+            let b = if starting {
+                ui_kit::button(ui, tr!("ui.agent_chat_stop"), ui_kit::Button::Normal).backing_on_hover_text(tr!("ui.agent_chat_stop_tip"))
+            } else {
+                let label = if chat.state() == State::Failed { "ui.agent_chat_retry" } else { "ui.agent_chat_connect" };
+                ui_kit::button(ui, tr_by_id(label), ui_kit::Button::Normal)
+            };
+            solidcraft_ui_registry::publish_handle("agent_chat:connect", b.rect.center());
+            if b.clicked() {
+                chat.actions.push(if starting { PanelAction::Disconnect } else { PanelAction::Connect });
+            }
+        });
+    }
+    if chat.state().shows_auth_status()
+        && let Some(a) = &chat.auth_status
+    {
+        ui.label(RichText::new(a).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_small));
+    }
+}
+
+/// Classic top switcher strip kept behind `agent_legacy_header_controls` (`false` by default).
 #[cfg(not(target_arch = "wasm32"))]
 fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
     let t = Tokens::get();
@@ -2522,6 +2841,412 @@ mod config_ui_tests {
         assert!(solidcraft_ui_registry::handle_at("agent_chat:mode").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:provider").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model").is_none());
+    }
+
+    #[test]
+    fn composer_model_catalog_aggregates_harnesses_and_respects_visible_models() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            kind: agents::Kind::Acp,
+            command: "claude --acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "codex".into(),
+            name: "Codex".into(),
+            kind: agents::Kind::Acp,
+            command: "codex --acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agent_model_cache.insert(
+            "claude".into(),
+            vec![
+                agents::CachedAgentModel { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() },
+                agents::CachedAgentModel { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: String::new() },
+            ],
+        );
+        app.preferences.agent_config_cache.insert(
+            "claude".into(),
+            vec![
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: "Session permission mode".into(),
+                    category: "mode".into(),
+                    current_value: "auto".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "default".into(), name: "Manual".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "acceptEdits".into(), name: "Accept edits".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "plan".into(), name: "Plan".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                    ],
+                },
+                option("effort", "thought_level", &[("default", "Default", None), ("low", "Low", None), ("high", "High", None)]),
+                acp::ConfigOption {
+                    id: "fast".into(),
+                    name: "Fast mode".into(),
+                    description: "Faster responses on supported models".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "ultracode".into(),
+                    name: "Ultracode".into(),
+                    description: "Dynamic workflows on every task, at any effort level".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+            ],
+        );
+        app.preferences.agent_model_cache.insert(
+            "codex".into(),
+            vec![
+                agents::CachedAgentModel { id: "gpt-5.4".into(), name: "GPT-5.4".into(), description: String::new() },
+                agents::CachedAgentModel { id: "gpt-5.4-mini".into(), name: "GPT-5.4 Mini".into(), description: String::new() },
+            ],
+        );
+        app.preferences.agent_config_cache.insert(
+            "codex".into(),
+            vec![
+                option("reasoning_effort", "thought_level", &[("medium", "Medium", None), ("xhigh", "Extra High", None)]),
+                acp::ConfigOption {
+                    id: "fast-mode".into(),
+                    name: "Fast mode".into(),
+                    description: "Priority speed".into(),
+                    category: "speed".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: String::new(),
+                    category: "mode".into(),
+                    current_value: "auto".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "read-only".into(), name: "Read Only".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                    ],
+                },
+            ],
+        );
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "openai".into(),
+            name: "OpenAI".into(),
+            kind: agents::Kind::Api,
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-5.4".into(),
+            openai_responses: true,
+            ..Default::default()
+        });
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            kind: agents::Kind::Acp,
+            command: "opencode acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agent_visible_models.insert("codex".into(), vec!["gpt-5.4".into()]);
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "claude".into();
+        app.agent_chat.model = "claude-opus-4-6".into();
+        app.agent_chat.models = vec![
+            acp::ModelInfo { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() },
+            acp::ModelInfo { id: "claude-sonnet-4-6".into(), name: "Claude Sonnet 4.6".into(), description: String::new() },
+        ];
+        app.agent_chat.config_options = Some(vec![
+            acp::ConfigOption {
+                id: "mode".into(),
+                name: "Mode".into(),
+                description: "Session permission mode".into(),
+                category: "mode".into(),
+                current_value: "auto".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Manual".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "acceptEdits".into(), name: "Accept edits".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "plan".into(), name: "Plan".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "effort".into(),
+                name: "Effort".into(),
+                description: String::new(),
+                category: "thought_level".into(),
+                current_value: "high".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "low".into(), name: "Low".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "high".into(), name: "High".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "fast".into(),
+                name: "Fast mode".into(),
+                description: "Faster responses on supported models".into(),
+                category: "model_config".into(),
+                current_value: "off".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "ultracode".into(),
+                name: "Ultracode".into(),
+                description: "Dynamic workflows on every task, at any effort level".into(),
+                category: "model_config".into(),
+                current_value: "off".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                ],
+            },
+            acp::ConfigOption {
+                id: "agent".into(),
+                name: "Agent".into(),
+                description: "Sub-agent preset".into(),
+                category: "model_config".into(),
+                current_value: "default".into(),
+                options: vec![
+                    acp::ConfigChoice { value: "default".into(), name: "Default".into(), description: String::new(), group: None },
+                    acp::ConfigChoice { value: "reviewer".into(), name: "CAD Reviewer".into(), description: String::new(), group: None },
+                ],
+            },
+        ]);
+
+        let catalog = super::composer_model_catalog(&app);
+        assert_eq!(catalog.current_agent_id, "claude");
+        assert_eq!(catalog.current_model_label, "Claude Opus 4.6");
+        assert_eq!(catalog.current_effort_label.as_deref(), Some("High"));
+        // "Default" is hidden from ACP effort choices when explicit levels exist.
+        assert_eq!(catalog.entries[0].effort_choices.iter().map(|c| c.value.as_str()).collect::<Vec<_>>(), ["low", "high"]);
+        // Claude (2) + Codex filtered (1) + OpenAI API (1) + OpenCode fallback (1) = 5 entries.
+        assert_eq!(catalog.entries.len(), 5);
+        assert!(catalog.entries[0].active);
+        assert_eq!(catalog.entries[2].agent_id, "codex");
+        assert_eq!(catalog.entries[2].model_id, "gpt-5.4");
+        assert_eq!(catalog.entries[2].effort_choices.len(), 2);
+        assert_eq!(catalog.entries[4].agent_id, "opencode");
+        assert_eq!(catalog.entries[4].model_id, "");
+        assert_eq!(catalog.entries[4].model_label, "OpenCode");
+        // Options submenus are generated for ALL harnesses that expose non-model/non-effort options.
+        assert_eq!(catalog.harness_options.iter().map(|o| o.agent_id.as_str()).collect::<Vec<_>>(), ["claude", "codex", "openai"]);
+        let claude_opts = &catalog.harness_options[0];
+        assert_eq!(claude_opts.toggles.iter().map(|t| t.option_id.as_str()).collect::<Vec<_>>(), ["fast", "ultracode"]);
+        assert_eq!(claude_opts.selects.iter().map(|s| s.option_id.as_str()).collect::<Vec<_>>(), ["mode", "agent"]);
+        assert_eq!(claude_opts.selects[0].current_label, "Auto");
+        assert_eq!(claude_opts.selects[0].choices.len(), 4);
+        let codex_opts = &catalog.harness_options[1];
+        assert_eq!(codex_opts.toggles.iter().map(|t| t.option_id.as_str()).collect::<Vec<_>>(), ["fast-mode"]);
+        assert_eq!(codex_opts.selects.iter().map(|s| s.option_id.as_str()).collect::<Vec<_>>(), ["mode"]);
+        let openai_opts = &catalog.harness_options[2];
+        assert!(openai_opts.toggles.is_empty());
+        assert_eq!(openai_opts.selects.len(), 1);
+        assert_eq!(openai_opts.selects[0].option_id, super::API_SERVICE_TIER_OPTION_ID);
+        assert_eq!(openai_opts.selects[0].choices.len(), 3);
+    }
+
+    #[test]
+    fn composer_two_row_layout_and_model_effort_popover_dispatch() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.detection = Some(discover::Detection::default());
+        app.agent_chat.picking = Some(false);
+        app.agent_chat.state = Some(State::Ready);
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            kind: agents::Kind::Acp,
+            command: "claude --acp".into(),
+            ..Default::default()
+        });
+        app.preferences.agent_model_cache.insert(
+            "claude".into(),
+            vec![agents::CachedAgentModel { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() }],
+        );
+        app.preferences.agent_config_cache.insert(
+            "claude".into(),
+            vec![
+                acp::ConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    description: "Session permission mode".into(),
+                    category: "mode".into(),
+                    current_value: "auto".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "default".into(), name: "Manual".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "acceptEdits".into(), name: "Accept edits".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "plan".into(), name: "Plan".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "auto".into(), name: "Auto".into(), description: String::new(), group: None },
+                    ],
+                },
+                option("effort", "thought_level", &[("default", "Default", None), ("low", "Low", None), ("high", "High", None)]),
+                acp::ConfigOption {
+                    id: "fast".into(),
+                    name: "Fast mode".into(),
+                    description: "Faster responses on supported models".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+                acp::ConfigOption {
+                    id: "ultracode".into(),
+                    name: "Ultracode".into(),
+                    description: "Dynamic workflows on every task, at any effort level".into(),
+                    category: "model_config".into(),
+                    current_value: "off".into(),
+                    options: vec![
+                        acp::ConfigChoice { value: "on".into(), name: "On".into(), description: String::new(), group: None },
+                        acp::ConfigChoice { value: "off".into(), name: "Off".into(), description: String::new(), group: None },
+                    ],
+                },
+            ],
+        );
+        app.agent_chat.running_id = "claude".into();
+        app.agent_chat.model = "claude-opus-4-6".into();
+        app.agent_chat.models = vec![acp::ModelInfo { id: "claude-opus-4-6".into(), name: "Claude Opus 4.6".into(), description: String::new() }];
+
+        let view = PanelView::of(&mut app, &ctx);
+        assert!(!has_top_status_controls(&app.agent_chat, &view), "connected healthy panel hides top dropdown strip");
+
+        // Assert directly on the declarative ui_kit::Item tree built for the menu.
+        let items = composer_model_menu_items(&view.composer_models);
+        assert!(items.first().is_some_and(|it| it.is_heading() && it.label == "Claude Code"), "harness name is a menu heading");
+        let model_item = items.iter().find(|it| it.id == "composer_model:0").expect("model row item");
+        assert_eq!(model_item.checked, Some(true));
+        assert!(model_item.submenu_action, "model row can be clicked directly or hovered for effort");
+        assert_eq!(model_item.shortcut, "", "Default effort is hidden from the model row shortcut");
+        assert!(!model_item.children.iter().any(|c| c.id.ends_with(":default")), "Default effort is omitted from effort choices");
+        assert_eq!(
+            composer_model_action_from_item(model_item),
+            Some(PanelAction::SelectComposerModel { agent_id: "claude".into(), model_id: "claude-opus-4-6".into(), effort: None })
+        );
+        let high_effort = model_item.children.iter().find(|c| c.id == "composer_effort:0:high").expect("high effort item");
+        assert_eq!(high_effort.checked, Some(false));
+        assert_eq!(
+            composer_model_action_from_item(high_effort),
+            Some(PanelAction::SelectComposerModel {
+                agent_id: "claude".into(),
+                model_id: "claude-opus-4-6".into(),
+                effort: Some(("effort".into(), "high".into())),
+            })
+        );
+        let opts_item = items.iter().find(|it| it.id == "composer_options:claude").expect("claude options submenu");
+        assert_eq!(opts_item.icon, "settings");
+        assert_eq!(opts_item.shortcut, "Auto");
+        let fast_item = opts_item.children.iter().find(|c| c.id == "composer_toggle:claude:fast").expect("fast mode item");
+        assert_eq!(fast_item.checked, Some(false));
+        assert!(fast_item.keep_open, "toggles keep the menu open");
+        assert_eq!(
+            composer_model_action_from_item(fast_item),
+            Some(PanelAction::SetComposerConfigToggle { agent_id: "claude".into(), option_id: "fast".into(), value: "on".into() })
+        );
+        let ultra_item = opts_item.children.iter().find(|c| c.id == "composer_toggle:claude:ultracode").expect("ultracode item");
+        assert_eq!(ultra_item.checked, Some(false));
+        assert!(ultra_item.keep_open);
+        let plan_item = opts_item.children.iter().find(|c| c.id == "composer_option:claude:mode:plan").expect("plan mode item");
+        assert_eq!(plan_item.checked, Some(false));
+        assert!(plan_item.keep_open);
+        assert_eq!(
+            composer_model_action_from_item(plan_item),
+            Some(PanelAction::SetComposerConfigToggle { agent_id: "claude".into(), option_id: "mode".into(), value: "plan".into() })
+        );
+
+        let prefs = AgentPanelPrefs { popped: false, window: None };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 720.0));
+        let run_frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
+            solidcraft_ui_registry::clear_handles();
+            let view = PanelView::of(app, &ctx);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                ui.set_width(420.0);
+                ui_kit::scope(ui, |ui| composer(&mut app.agent_chat, &view, ui, State::Ready, &prefs));
+            });
+            out.textures_delta.clear();
+        };
+
+        for _ in 0..2 {
+            run_frame(&mut app, vec![]);
+        }
+        let input_rect = solidcraft_ui_registry::rect_of("agent_chat:input").expect("composer input");
+        let model_rect = solidcraft_ui_registry::rect_of("agent_chat:composer_model").expect("composer model button");
+        let send_rect = solidcraft_ui_registry::rect_of("agent_chat:send").expect("composer send button");
+        let box_rect = solidcraft_ui_registry::rect_of("agent_chat:composer_box").expect("composer box");
+        let min_row_h = Tokens::get().control_height + Tokens::get().space_2;
+        assert!(box_rect.height() >= min_row_h * 2.0, "two-row composer box must be at least 2x row height: {box_rect:?}");
+        assert!(model_rect.top() >= input_rect.bottom(), "model button sits on bottom row below text input");
+        assert!((model_rect.center().y - send_rect.center().y).abs() < 4.0, "model button aligns with send button on bottom row");
+        assert!(!model_rect.intersects(send_rect), "model button never overlaps send");
+
+        // Open the shared ui_kit::Menu by clicking the composer model button.
+        let btn_pos = model_rect.center();
+        for pressed in [true, false] {
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(btn_pos),
+                    egui::Event::PointerButton { pos: btn_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+            );
+        }
+        run_frame(&mut app, vec![]);
+        assert!(ui_kit::Menu::any_open(&ctx), "clicking the model button opens the shared ui_kit::Menu");
+        let row_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_model_row:0").expect("model row in menu");
+        let opts_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_options_row:claude").expect("claude options row in menu");
+        assert!(opts_pos.y > row_pos.y, "Claude Code options submenu sits below Anthropic models");
+
+        // Open the Claude Code options submenu, toggle Fast mode, and confirm keep_open leaves the menu open.
+        run_frame(&mut app, vec![egui::Event::PointerMoved(pos2(opts_pos.x - 10.0, opts_pos.y))]);
+        run_frame(&mut app, vec![egui::Event::PointerMoved(opts_pos)]);
+        run_frame(&mut app, vec![]);
+        let fast_pos = solidcraft_ui_registry::handle_at("agent_chat:composer_toggle:claude:fast").expect("fast mode in options submenu");
+        for pressed in [true, false] {
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(fast_pos),
+                    egui::Event::PointerButton { pos: fast_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+            );
+        }
+        assert_eq!(
+            app.agent_chat.actions,
+            [PanelAction::SetComposerConfigToggle { agent_id: "claude".into(), option_id: "fast".into(), value: "on".into() }]
+        );
+        app.agent_chat.actions.clear();
+        assert!(ui_kit::Menu::any_open(&ctx), "toggling a keep_open option leaves the menu open");
+
+        // Click the model row directly (submenu_action = true) and confirm it selects the model and closes the menu.
+        for pressed in [true, false] {
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(row_pos),
+                    egui::Event::PointerButton { pos: row_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ],
+            );
+        }
+        assert_eq!(
+            app.agent_chat.actions,
+            [PanelAction::SelectComposerModel { agent_id: "claude".into(), model_id: "claude-opus-4-6".into(), effort: None }]
+        );
+        assert!(!ui_kit::Menu::any_open(&ctx), "picking a model closes the menu");
     }
 }
 
@@ -4312,6 +5037,8 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
+            legacy_header_controls: false,
+            composer_models: Default::default(),
         }
     }
 

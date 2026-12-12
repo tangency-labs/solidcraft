@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.agent_legacy_header_controls": "Show harness and model dropdowns at top of Assistant",
+    "ui.agent_legacy_header_controls_note": "Keep the classic top-of-panel harness, model, effort, and option dropdown strip visible alongside the bottom composer selector."
+  },
+  "fr": {
+    "ui.agent_legacy_header_controls": "Afficher les menus de harnais et modèle en haut de l’Assistant",
+    "ui.agent_legacy_header_controls_note": "Conserver l’ancien bandeau supérieur des menus déroulants (harnais, modèle, raisonnement et options) en plus du sélecteur de la zone de saisie."
+  },
+  "de": {
+    "ui.agent_legacy_header_controls": "Agenten- und Modell-Auswahl oben im Assistenten anzeigen",
+    "ui.agent_legacy_header_controls_note": "Die klassische obere Leiste mit Agenten-, Modell-, Denkaufwand- und Optionsmenüs zusätzlich zur Auswahl im Eingabefeld beibehalten."
+  },
+  "ko": {
+    "ui.agent_legacy_header_controls": "어시스턴트 상단에 에이전트 및 모델 드롭다운 표시",
+    "ui.agent_legacy_header_controls_note": "하단 입력창 모델 선택기와 함께 기존 상단 에이전트, 모델, 추론 수준 및 옵션 드롭다운 바를 계속 표시합니다."
+  },
+  "ar": {
+    "ui.agent_legacy_header_controls": "إظهار قوائم الوكيل والنموذج أعلى لوحة المساعد",
+    "ui.agent_legacy_header_controls_note": "الاحتفاظ بشريط القوائم المنسدلة الكلاسيكي في أعلى اللوحة (الوكيل والنموذج ومستوى التفكير والخيارات) بجانب محدد حقل الإدخال."
+  },
+  "he": {
+    "ui.agent_legacy_header_controls": "הצגת תפריטי הסוכן והמודל בראש חלונית העוזר",
+    "ui.agent_legacy_header_controls_note": "שמירה על סרגל התפריטים הקלאסי בראש החלונית (סוכן, מודל, רמת חשיבה ואפשרויות) בנוסף לבורר שבאזור ההודעה."
+  },
+  "ja": {
+    "ui.agent_legacy_header_controls": "アシスタント上部にエージェントとモデルのドロップダウンを表示",
+    "ui.agent_legacy_header_controls_note": "下部コンポーザーのモデル選択に加えて、従来のパネル上部のエージェント・モデル・推論レベル・オプション欄を表示し続けます。"
+  },
+  "vi": {
+    "ui.agent_legacy_header_controls": "Hiển thị danh sách tác nhân và mô hình ở đầu Trợ lý",
+    "ui.agent_legacy_header_controls_note": "Giữ lại thanh chọn cổ điển ở đầu bảng điều khiển (tác nhân, mô hình, mức suy luận và tùy chọn) bên cạnh bộ chọn ở khung nhập."
+  },
+  "zh": {
+    "ui.agent_legacy_header_controls": "在助手顶部显示代理与模型下拉菜单",
+    "ui.agent_legacy_header_controls_note": "在保留底部输入框模型选择器的同时，继续显示顶部传统的代理、模型、推理强度与选项下拉栏。"
+  }
+}
