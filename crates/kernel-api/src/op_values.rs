@@ -412,7 +412,7 @@ impl RadiusSpline {
 
     /// The radius at position `t`.
     pub fn eval(&self, t: f64) -> f64 {
-        use cad_nurbs::basis::{Side, local_basis};
+        use solidcore_nurbs::basis::{Side, local_basis};
         let t = t.clamp(0.0, 1.0);
         // At the end of the domain the closing span's left limit holds.
         let side = if t >= 1.0 { Side::Left } else { Side::Right };
@@ -994,7 +994,7 @@ pub struct PatchReport {
     /// of the loop's corners, of the k-th derivative of the linkage curves' height above the
     /// neighbour (1/mmᵏ⁻¹): the normal curvature (k = 2), its rate of change
     /// (3) and that rate's (4) (the general fill's `Achieved::jumps`).
-    pub jumps: [f64; cad_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
+    pub jumps: [f64; solidcore_nurbs::form_fill::linkage::MAX_CONTINUITY + 1],
     /// The farthest point from the surface.
     pub point_gap: f64,
 }
