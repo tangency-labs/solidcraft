@@ -1,0 +1,1 @@
+make: a drafted extrusion on a sketch plane off XY keeps plane and cone walls instead of spline walls
