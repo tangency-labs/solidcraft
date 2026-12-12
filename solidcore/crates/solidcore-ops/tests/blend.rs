@@ -19346,6 +19346,118 @@ fn two_distance_fillet_of_a_pointed_cone_rim_takes_unequal_setbacks() {
     }
 }
 
+/// #31223: a straight edge of 50° between two planes takes a two-distance fillet with unequal
+/// setbacks (the straight-spine path of the same conic section). The prism is the triangle
+/// (0, 0), (30, 0), 30 (cos 50°, sin 50°) extruded 10 along z, filleted on its edge at the
+/// origin. For 2 / 1 mm the offset from one face is (1 - 2 cos 50°) / sin 50° = -0.373 mm, so
+/// the step refused it before.
+///
+/// The removed section is derived without the kernel: the unit-setback circular arc of the
+/// wedge (radius tan 25°, tangent to both sides at distance 1), stretched along the two sides by
+/// the setbacks, integrated by Green's theorem; the volume is the prism's less that area times
+/// the length. The face each setback runs along is the one the new edges are found on, and the
+/// volume is checked for that order.
+#[test]
+fn two_distance_fillet_of_an_acute_straight_edge_takes_unequal_setbacks() {
+    all_fixes();
+    let (side, length) = (30.0, 10.0);
+    let wedge = 50.0_f64.to_radians();
+    let (u1, u2) = ([1.0, 0.0], [wedge.cos(), wedge.sin()]);
+    let p = [
+        [0.0, 0.0],
+        [side * u1[0], side * u1[1]],
+        [side * u2[0], side * u2[1]],
+    ];
+    let profile: Vec<Curve> = (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    let original = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        length,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let prism = 0.5 * side * side * wedge.sin() * length;
+    assert!((original.volume(1e-10).unwrap() - prism).abs() < 1e-9);
+    // the removed area for setbacks `a` along u1 and `b` along u2
+    let removed = |a: f64, b: f64| {
+        let r = (wedge / 2.0).tan();
+        let centre = (1.0, r);
+        let (t0, mut t1) = (
+            (-centre.1).atan2(0.0),
+            (u2[1] - centre.1).atan2(u2[0] - centre.0),
+        );
+        while t1 < t0 {
+            t1 += 2.0 * PI;
+        }
+        if t1 - t0 > PI {
+            t1 -= 2.0 * PI;
+        }
+        let det_basis = u1[0] * u2[1] - u1[1] * u2[0];
+        let mut boundary = vec![(0.0, 0.0), (a * u1[0], a * u1[1])];
+        let samples = 20_000;
+        for i in 0..=samples {
+            let t = t0 + (t1 - t0) * f64::from(i) / f64::from(samples);
+            let (x, y) = (centre.0 + r * t.cos(), centre.1 + r * t.sin());
+            let s1 = (x * u2[1] - y * u2[0]) / det_basis;
+            let s2 = (u1[0] * y - u1[1] * x) / det_basis;
+            boundary.push((
+                a * s1 * u1[0] + b * s2 * u2[0],
+                a * s1 * u1[1] + b * s2 * u2[1],
+            ));
+        }
+        let mut area = 0.0;
+        for (i, p) in boundary.iter().enumerate() {
+            let q = boundary[(i + 1) % boundary.len()];
+            area += p.0 * q.1 - q.0 * p.1;
+        }
+        0.5 * area.abs()
+    };
+    // whether `b` has an edge through `at` (as `edge_at` finds one, without its panic)
+    let has_edge = |b: &Body, at: [f64; 3]| {
+        let (k, brep) = kernel_copy(b);
+        let q = Vec3::new(at[0], at[1], at[2]);
+        brep.edge_list().iter().any(|&e| {
+            edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance
+                < 1e-9
+        })
+    };
+    for (d1, d2) in [(2.0, 1.0), (1.0, 2.0), (2.0, 2.0)] {
+        let body = original.copy().unwrap();
+        let edge = edge_at(&body, [0.0, 0.0, 0.5 * length]);
+        fillet_two_distances(&body, &[edge], [d1, d2], false)
+            .unwrap_or_else(|e| panic!("setbacks {d1} / {d2}: {e}"));
+        // which face the first distance ran along: the new edge on u1 is at d1 or at d2
+        let (a, b) = if has_edge(&body, [d1, 0.0, 0.5 * length]) {
+            (d1, d2)
+        } else {
+            (d2, d1)
+        };
+        edge_at(&body, [a * u1[0], a * u1[1], 0.5 * length]);
+        edge_at(&body, [b * u2[0], b * u2[1], 0.5 * length]);
+        let volume = prism - removed(a, b) * length;
+        let got = body.volume(1e-10).unwrap();
+        eprintln!("acute straight edge {d1} / {d2}: volume {got:.9} mm³, expected {volume:.9}");
+        assert!(
+            (got - volume).abs() < 1e-4,
+            "{d1} / {d2}: {got} vs {volume}"
+        );
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
 /// #15243 review: a two-distance (conic) fillet's face carries no stored blend definition yet,
 /// on a cylinder's rim (as on `main`) and on a cone's (new here): the kernel's exact rounds
 /// (`ExactRound`) hold a circular section or a chamfer's chord, and none holds a conic's weight.
