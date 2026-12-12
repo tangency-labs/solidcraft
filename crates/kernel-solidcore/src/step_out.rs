@@ -24,6 +24,10 @@ pub struct ExportBody<'a> {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
+    /// PRODUCT.id; empty uses the product name.
+    pub part_number: String,
+    /// PRODUCT_DEFINITION_FORMATION.id.
+    pub revision: String,
     pub name: String,
     pub bodies: Vec<ExportBody<'a>>,
     /// (child product index, rigid placement in this product, column-major 4×4, occurrence name).
@@ -33,6 +37,9 @@ pub struct ExportProduct<'a> {
 /// Header fields.
 #[derive(Clone, Debug, Default)]
 pub struct StepHeader {
+    /// Part number and revision for a single-part export.
+    pub part_number: String,
+    pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
     /// FILE_NAME time stamp (ISO 8601), empty when unknown.
@@ -62,6 +69,8 @@ pub struct StepExport {
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
     product::Header {
+        part_number: h.part_number.clone(),
+        revision: h.revision.clone(),
         file_name: h.file_name.clone(),
         time_stamp: h.time_stamp.clone(),
         author: h.author.clone(),
@@ -109,7 +118,13 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
     }
     let list: Vec<product::ExportProduct> = products
         .iter()
-        .map(|p| product::ExportProduct { name: p.name.clone(), bodies: p.bodies.iter().map(export_body).collect(), children: p.children.clone() })
+        .map(|p| product::ExportProduct {
+            part_number: p.part_number.clone(),
+            revision: p.revision.clone(),
+            name: p.name.clone(),
+            bodies: p.bodies.iter().map(export_body).collect(),
+            children: p.children.clone(),
+        })
         .collect();
     product::products(&list, root, &product_header(header)).map_err(kernel_error)
 }
@@ -299,11 +314,19 @@ mod tests {
         let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 5.0, 1.0]];
         let products = vec![
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root Ä".into(),
                 bodies: vec![ExportBody { name: "Base".into(), body: &bx, color: Some([1.0, 0.0, 0.0]) }],
                 children: vec![(1, shift, "Pin:1".into()), (1, rot90, "Pin:2".into())],
             },
-            ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Pin".into(),
+                bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }],
+                children: vec![],
+            },
         ];
         let text = step_export_products(&products, 0, &StepHeader { file_name: "a.step".into(), ..Default::default() }).unwrap();
         step_validate(&text).unwrap();
@@ -325,6 +348,8 @@ mod tests {
         assert!(m[2].centroid.dist(solidcore_record::Vec3::new(50.0, 0.0, 4.0)) < 1e-3, "{:?}", m[2].centroid);
         // Recursion and bad placements are errors.
         let cyc = vec![ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "A".into(),
             bodies: vec![ExportBody { name: "B".into(), body: &bx, color: None }],
             children: vec![(0, shift, String::new())],
@@ -332,8 +357,20 @@ mod tests {
         assert!(step_export_products(&cyc, 0, &StepHeader::default()).is_err());
         let scaled = [[2.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]];
         let bad = vec![
-            ExportProduct { name: "A".into(), bodies: vec![], children: vec![(1, scaled, String::new())] },
-            ExportProduct { name: "B".into(), bodies: vec![ExportBody { name: "B".into(), body: &bx, color: None }], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "A".into(),
+                bodies: vec![],
+                children: vec![(1, scaled, String::new())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "B".into(),
+                bodies: vec![ExportBody { name: "B".into(), body: &bx, color: None }],
+                children: vec![],
+            },
         ];
         assert!(step_export_products(&bad, 0, &StepHeader::default()).is_err());
     }
@@ -1203,4 +1240,19 @@ mod tests {
             assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn step_single_part_metadata_roundtrip() {
+    let body = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    let text = step_export_bodies(
+        &[ExportBody { name: "P".into(), body: &body, color: None }],
+        &StepHeader { part_number: "PN-P-001".into(), revision: "B".into(), ..Default::default() },
+    )
+    .unwrap();
+    assert!(text.contains("PRODUCT('PN-P-001','P'"));
+    let imported = crate::step_import(&text).unwrap();
+    assert_eq!(imported.tree[0].metadata.part_number, "PN-P-001");
+    assert_eq!(imported.tree[0].metadata.revision, "B");
 }

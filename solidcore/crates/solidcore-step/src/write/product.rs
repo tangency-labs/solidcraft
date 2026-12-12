@@ -57,6 +57,10 @@ pub struct ExportBody<'a> {
 
 /// A part or assembly: its own bodies and placed child products.
 pub struct ExportProduct<'a> {
+    /// PRODUCT.id; empty uses the product name.
+    pub part_number: String,
+    /// PRODUCT_DEFINITION_FORMATION.id.
+    pub revision: String,
     /// The product's name; `Part` when blank.
     pub name: String,
     /// The product's own bodies, in its frame.
@@ -84,6 +88,9 @@ pub struct Exported {
 /// Header fields. Each is written as given; an empty field is written as an empty string.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
+    /// Part number and revision for a single-part export.
+    pub part_number: String,
+    pub revision: String,
     /// FILE_NAME name (the file's own name).
     pub file_name: String,
     /// FILE_NAME time stamp (ISO 8601), empty when unknown.
@@ -337,9 +344,9 @@ pub fn products_with_face_names(
     let mut vertex_ids: Vec<Vec<Vec<u64>>> = products.iter().map(|_| Vec::new()).collect();
     for &(pi, p) in &reached {
         let name = product_name(p);
-        let prod = w.add_distinct("PRODUCT", &[s(&name), s(&name), s(""), refs(&[pctx])]);
+        let prod = w.add_distinct("PRODUCT", &[s(if p.part_number.is_empty() { &name } else { &p.part_number }), s(&name), s(""), refs(&[pctx])]);
         product_ids.push(prod);
-        let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(""), s(""), r(prod)]);
+        let pdf = w.add_distinct("PRODUCT_DEFINITION_FORMATION", &[s(&p.revision), s(""), r(prod)]);
         let d = w.add_distinct("PRODUCT_DEFINITION", &[s("design"), s(""), r(pdf), r(pdctx)]);
         let pds = w.add_distinct("PRODUCT_DEFINITION_SHAPE", &[s(""), s(""), r(d)]);
         let mut items = vec![origin];
@@ -618,7 +625,7 @@ pub fn bodies_with_face_ids(bodies: Vec<ExportBody<'_>>, header: &Header) -> Res
 pub fn bodies_with_face_names(bodies: Vec<ExportBody<'_>>, header: &Header, face_name: impl Fn(usize, usize) -> String) -> Result<Exported> {
     let name =
         if header.file_name.is_empty() { "Part".to_string() } else { strip_suffix(strip_suffix(&header.file_name, ".step"), ".stp").to_string() };
-    let p = ExportProduct { name, bodies, children: Vec::new() };
+    let p = ExportProduct { part_number: header.part_number.clone(), revision: header.revision.clone(), name, bodies, children: Vec::new() };
     products_with_face_names(&[p], 0, header, |_, body, face| face_name(body, face))
 }
 
@@ -711,11 +718,19 @@ mod tests {
         let bx = solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap();
         let (record, _) = bx.to_record().unwrap();
         let part = ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Part".into(),
             bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
             children: vec![],
         };
-        let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![(1, m, String::new())] };
+        let root = ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Root".into(),
+            bodies: vec![],
+            children: vec![(1, m, String::new())],
+        };
         products(&[root, part], 0, &Header::default())
     }
 
@@ -761,8 +776,10 @@ mod tests {
     fn a_body_the_root_does_not_reach_is_nothing_to_export() {
         let bx = solidcore_ops::make_box([0.0; 3], [1.0, 2.0, 3.0]).unwrap();
         let (record, _) = bx.to_record().unwrap();
-        let root = ExportProduct { name: "Root".into(), bodies: vec![], children: vec![] };
+        let root = ExportProduct { part_number: String::new(), revision: String::new(), name: "Root".into(), bodies: vec![], children: vec![] };
         let stray = ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Stray".into(),
             bodies: vec![ExportBody { name: "B".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
             children: vec![],
@@ -784,6 +801,8 @@ mod tests {
         assert!(text.contains("FILE_DESCRIPTION((''),'2;1');\nFILE_NAME('','',(''),(''),'','','');\n"), "{text}");
         assert!(!text.contains("SolidCraft"), "{text}");
         let header = Header {
+            part_number: String::new(),
+            revision: String::new(),
             file_name: "f.step".into(),
             time_stamp: "2026-11-12T00:00:00".into(),
             author: "a".into(),
@@ -812,11 +831,19 @@ mod tests {
         let on = |name: &str, layer: &str| ExportBody { layer: layer.into(), ..body(name, &record) };
         let list = [
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![on("A", "Panels"), on("B", "Frame/Rails"), on("C", ""), on("D", "  ")],
                 children: vec![(1, IDENTITY, String::new())],
             },
-            ExportProduct { name: "Child".into(), bodies: vec![on("E", "Panels")], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Child".into(),
+                bodies: vec![on("E", "Panels")],
+                children: vec![],
+            },
         ];
         let text = products(&list, 0, &Header::default()).unwrap();
         let ex = p21::parse(&text).unwrap();
@@ -848,11 +875,19 @@ mod tests {
         faces.reverse();
         let list = [
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![body("Air", &record), body("Steel", &record)],
                 children: vec![(1, IDENTITY, String::new())],
             },
-            ExportProduct { name: "Insert".into(), bodies: vec![body("Magnet", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Insert".into(),
+                bodies: vec![body("Magnet", &record)],
+                children: vec![],
+            },
         ];
         let header = Header::default();
         let original = products_with_face_ids(&list, 0, &header).unwrap();
@@ -880,13 +915,27 @@ mod tests {
         faces.reverse();
         let order: Vec<_> = faces.iter().map(|face| face.face as usize).collect();
         let list = [
-            ExportProduct { name: "Unused".into(), bodies: vec![body("Unused", &record)], children: vec![] },
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Unused".into(),
+                bodies: vec![body("Unused", &record)],
+                children: vec![],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![body("First", &record), body("Second", &record)],
                 children: vec![(2, IDENTITY, String::new())],
             },
-            ExportProduct { name: "Child".into(), bodies: vec![body("Third", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Child".into(),
+                bodies: vec![body("Third", &record)],
+                children: vec![],
+            },
         ];
         let written = products_with_face_ids(&list, 1, &Header::default()).unwrap();
         assert_eq!(written.text, products(&list, 1, &Header::default()).unwrap());
@@ -909,8 +958,20 @@ mod tests {
     fn edge_ids_name_the_edge_curve_of_each_record_edge() {
         let record = box_record();
         let list = [
-            ExportProduct { name: "Unused".into(), bodies: vec![body("Unused", &record)], children: vec![] },
-            ExportProduct { name: "Root".into(), bodies: vec![body("First", &record), body("Second", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Unused".into(),
+                bodies: vec![body("Unused", &record)],
+                children: vec![],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Root".into(),
+                bodies: vec![body("First", &record), body("Second", &record)],
+                children: vec![],
+            },
         ];
         let written = products_with_face_ids(&list, 1, &Header::default()).unwrap();
         assert_eq!(written.edge_ids.iter().map(Vec::len).collect::<Vec<_>>(), vec![0, 2]);
@@ -939,7 +1000,13 @@ mod tests {
     #[test]
     fn vertex_ids_name_the_vertex_point_of_each_record_vertex() {
         let record = box_record();
-        let list = [ExportProduct { name: "Root".into(), bodies: vec![body("First", &record), body("Second", &record)], children: vec![] }];
+        let list = [ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Root".into(),
+            bodies: vec![body("First", &record), body("Second", &record)],
+            children: vec![],
+        }];
         let written = products_with_face_ids(&list, 0, &Header::default()).unwrap();
         assert_eq!(written.vertex_ids.iter().map(Vec::len).collect::<Vec<_>>(), vec![2]);
         let ex = p21::parse(&written.text).unwrap();
@@ -1022,6 +1089,8 @@ mod tests {
             .map(|i| {
                 let last = i + 1 == levels;
                 ExportProduct {
+                    part_number: String::new(),
+                    revision: String::new(),
                     name: format!("P{i}"),
                     bodies: if last { vec![body("B", record)] } else { vec![] },
                     children: if last { vec![] } else { vec![(i + 1, IDENTITY, String::new()), (i + 1, IDENTITY, String::new())] },
@@ -1058,17 +1127,31 @@ mod tests {
         let record = box_record();
         let tree = |m: usize| -> Vec<ExportProduct<'_>> {
             let mut list = vec![ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root".into(),
                 bodies: vec![],
                 children: vec![(1, IDENTITY, String::new()), (31, IDENTITY, String::new())],
             }];
             for i in 1..=30 {
                 let children = if i == 30 { vec![] } else { vec![(i + 1, IDENTITY, String::new())] };
-                list.push(ExportProduct { name: format!("X{i}"), bodies: if i == 30 { vec![body("B", &record)] } else { vec![] }, children });
+                list.push(ExportProduct {
+                    part_number: String::new(),
+                    revision: String::new(),
+                    name: format!("X{i}"),
+                    bodies: if i == 30 { vec![body("B", &record)] } else { vec![] },
+                    children,
+                });
             }
             for j in 0..m {
                 let next = if j + 1 == m { 1 } else { 32 + j };
-                list.push(ExportProduct { name: format!("Y{j}"), bodies: vec![], children: vec![(next, IDENTITY, String::new())] });
+                list.push(ExportProduct {
+                    part_number: String::new(),
+                    revision: String::new(),
+                    name: format!("Y{j}"),
+                    bodies: vec![],
+                    children: vec![(next, IDENTITY, String::new())],
+                });
             }
             list
         };
@@ -1099,8 +1182,20 @@ mod tests {
     fn an_unnamed_occurrence_of_a_blank_product_is_named_part() {
         let record = box_record();
         let list = [
-            ExportProduct { name: "Root".into(), bodies: vec![], children: vec![(1, IDENTITY, String::new())] },
-            ExportProduct { name: " ".into(), bodies: vec![body("B", &record)], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Root".into(),
+                bodies: vec![],
+                children: vec![(1, IDENTITY, String::new())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: " ".into(),
+                bodies: vec![body("B", &record)],
+                children: vec![],
+            },
         ];
         let text = products(&list, 0, &Header::default()).unwrap();
         assert!(text.contains("PRODUCT('Part','Part'"), "{text}");
