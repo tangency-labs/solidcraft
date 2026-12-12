@@ -257,7 +257,7 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
         for (id, next, local_delta) in updates {
             let doc_transform = s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.transform).unwrap_or(IDENTITY);
             let prior_uncaptured = s.uncaptured_moves().get(&id).copied();
-            s.pending_moves.insert(id, next);
+            s.set_pending_move(id, next);
             let step = crate::occurrences::captured_move_from_delta(id, solidcraft_doc::MoveSpace::Local, &local_delta, None);
             s.record_pending_move(id, doc_transform, prior_uncaptured, None, next, step);
         }

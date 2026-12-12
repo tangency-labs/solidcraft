@@ -1338,6 +1338,25 @@ fn moves_not_captured_onto_a_views_placement_are_ones_own() {
     assert!((min_x(&mut s, "B1") - 30.0).abs() < 1e-6, "B where the user moved it: {}", min_x(&mut s, "B1"));
 }
 
+/// With a view shown, an Align of B not captured is the user's move, also once a model refresh
+/// replays it from where the design has B and so puts it exactly where the view shows B: a sketch
+/// on B's face is made and captures the align (#31065).
+#[test]
+fn an_align_not_captured_onto_a_views_placement_is_ones_own() {
+    let mut s = spread_pair();
+    let b = occ(&s, "B");
+    run(&mut s, "occurrence.align", json!({"occurrence": b, "from": [40, 0, 0], "to": [50, 0, 0], "capture": false}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 100, 0], "body_name": "Refresh"}));
+    assert!((min_x(&mut s, "B1") - 30.0).abs() < 1e-6, "premise: the refresh replays the align from the design: {}", min_x(&mut s, "B1"));
+    let design_x = |s: &Session| s.doc.occurrences.iter().find(|o| o.id == b).map_or(f64::NAN, |o| o.transform[3][0]);
+    run(&mut s, "sketch.create", json!({"plane": {"face": [50, 10, 10]}}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!((design_x(&s) - 10.0).abs() < 1e-6, "the align is captured: {}", design_x(&s));
+    assert!(!s.moved_uncaptured(), "nothing left uncaptured");
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!((design_x(&s) - 10.0).abs() < 1e-6 && (min_x(&mut s, "B1") - 30.0).abs() < 1e-6, "B where the align put it: {}", min_x(&mut s, "B1"));
+}
+
 /// With A active and shown apart, a sketch on a face of B (which the view leaves alone) with
 /// `activate_part` is made in B: A is not where the sketch is made, so it is not refused, and
 /// nothing is captured (#31065).
