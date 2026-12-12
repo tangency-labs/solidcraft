@@ -380,6 +380,114 @@ pub fn line_plane_deviation(
     Some((d.dot(n).abs(), (line_point - plane_point).dot(n).abs()))
 }
 
+/// Gives the ends of section `pieces` that lie within `gap` of each other one shared point, in
+/// place: two faces find the vertex they share each from its own edge, and an edge held as an
+/// approximation of the curve the faces meet in (a spline for their circle) crosses the plane a
+/// little off it, so each face's foot of that crossing on its own meridian lands elsewhere along
+/// it. The ends near the first end of a run (in the pieces' order) move to one point: an arc's
+/// end when one is there (an arc keeps to its circle), else the point where the first two lines
+/// there that are not parallel meet, when that is within `gap` of the run (both lines are exact,
+/// so where they meet is the vertex), else that first end. Arc ends and circles never move, nor
+/// does a line end whose other end is the point (no line shrinks to nothing). Nothing moves for
+/// a `gap` that is not finite and positive, or a piece with a number that is not finite.
+pub fn weld_piece_ends(pieces: &mut [AxialPiece], gap: f64) {
+    let finite = |p: &Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    let all_finite = pieces.iter().all(|piece| match piece {
+        AxialPiece::Line { start, end } => finite(start) && finite(end),
+        AxialPiece::Arc { centre, start, end } => finite(centre) && finite(start) && finite(end),
+        AxialPiece::Circle { centre, radius } => finite(centre) && radius.is_finite(),
+    });
+    if !(gap.is_finite() && gap > 0.0 && all_finite) {
+        return;
+    }
+    // Every end: (piece, which end, where, on an arc).
+    let mut ends: Vec<(usize, bool, Point3, bool)> = Vec::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        match *piece {
+            AxialPiece::Line { start, end } => {
+                ends.extend([(i, false, start, false), (i, true, end, false)]);
+            }
+            AxialPiece::Arc { start, end, .. } => {
+                ends.extend([(i, false, start, true), (i, true, end, true)]);
+            }
+            AxialPiece::Circle { .. } => {}
+        }
+    }
+    let mut taken = vec![false; ends.len()];
+    for first in 0..ends.len() {
+        if taken.get(first).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(&(_, _, seed, _)) = ends.get(first) else {
+            continue;
+        };
+        let run: Vec<usize> = (first..ends.len())
+            .filter(|&k| {
+                !taken.get(k).copied().unwrap_or(true)
+                    && ends.get(k).is_some_and(|e| e.2.distance(seed) <= gap)
+            })
+            .collect();
+        for &k in &run {
+            if let Some(t) = taken.get_mut(k) {
+                *t = true;
+            }
+        }
+        if run.len() < 2 {
+            continue;
+        }
+        let arc_end = run
+            .iter()
+            .filter_map(|&k| ends.get(k))
+            .find(|e| e.3)
+            .map(|e| e.2);
+        let lines: Vec<(Point3, Vec3)> = run
+            .iter()
+            .filter_map(|&k| match ends.get(k).and_then(|e| pieces.get(e.0)) {
+                Some(AxialPiece::Line { start, end }) => Some((*start, *end - *start)),
+                _ => None,
+            })
+            .collect();
+        let target = arc_end
+            .or_else(|| {
+                lines.iter().enumerate().find_map(|(n, &(p, d))| {
+                    lines
+                        .iter()
+                        .skip(n + 1)
+                        .find_map(|&(q, e)| lines_meet(p, d, q, e))
+                        .filter(|m| m.distance(seed) <= gap)
+                })
+            })
+            .unwrap_or(seed);
+        for &k in &run {
+            let Some(&(i, at_end, _, false)) = ends.get(k) else {
+                continue;
+            };
+            if let Some(AxialPiece::Line { start, end }) = pieces.get_mut(i) {
+                let (moved, other) = if at_end { (end, *start) } else { (start, *end) };
+                if other != target {
+                    *moved = target;
+                }
+            }
+        }
+    }
+}
+
+/// Where the line through `p` along `d` meets the one through `q` along `e`: the middle of their
+/// nearest points; `None` when they are parallel (or a direction has no length).
+fn lines_meet(p: Point3, d: Vec3, q: Point3, e: Vec3) -> Option<Point3> {
+    let (a, b, c) = (d.dot(d), d.dot(e), e.dot(e));
+    let w = p - q;
+    let (dw, ew) = (d.dot(w), e.dot(w));
+    let denom = a * c - b * b;
+    if !(denom.is_finite() && denom > 1e-12 * a * c) {
+        return None;
+    }
+    let s = (b * ew - c * dw) / denom;
+    let t = (a * ew - b * dw) / denom;
+    let m = ((p + d * s) + (q + e * t)) * 0.5;
+    (m.x.is_finite() && m.y.is_finite() && m.z.is_finite()).then_some(m)
+}
+
 /// The range `(lowest, highest)` of the speed across a plane of `points` on it, under the screw
 /// motion about the line through `axis_point` along `axis_dir` that rises `pitch` per turn: per
 /// radian of turn a point `r` from `axis_point` moves `k × r + (pitch / 2π) k` (`k` the unit

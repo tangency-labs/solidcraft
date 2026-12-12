@@ -1,0 +1,161 @@
+//! Context-menu actions for the selection, model geometry, sketches, notes and drawings.
+
+use crate::SolveApp;
+use crate::context_menu::{id_of, restore_picked, strs};
+use crate::ui_kit::Item;
+use egui::Pos2;
+use serde_json::{Value, json};
+use solidcraft_engine::Sel;
+use solidcraft_engine::geom::MeshGeom;
+
+pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String], at: Pos2) -> bool {
+    match item.id.as_str() {
+        "ui.addNoteHere" => {
+            let at = p.get("anchor").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect::<Vec<_>>());
+            if let Some([x, y, z]) = at.as_deref() {
+                crate::model_notes::start_at(app, [*x, *y, *z]);
+            }
+        }
+        "ui.editNote" => {
+            if let Some(note) = id_of(p, "note") {
+                crate::model_notes::edit(app, note);
+            }
+        }
+        "ui.hideNote" => {
+            if let Some(note) = id_of(p, "note") {
+                crate::model_notes::hide(app, note);
+            }
+        }
+        "ui.deleteNote" => {
+            if let Some(note) = id_of(p, "note") {
+                crate::model_notes::delete(app, note);
+            }
+        }
+        "ui.editAnnotation" => {
+            if let Some(id) = id_of(p, "annotation") {
+                crate::model_gdt::edit(app, id);
+            }
+        }
+        "ui.deleteAnnotation" => {
+            if let Some(id) = id_of(p, "annotation") {
+                crate::model_gdt::delete(app, id);
+            }
+        }
+        "ui.annotateOnPlane" => {
+            if let Some(plane) = id_of(p, "plane") {
+                crate::model_gdt::annotate_on(app, plane);
+            }
+        }
+        "ui.deleteAnnotationPlane" => {
+            if let Some(plane) = id_of(p, "plane")
+                && let Err(why) = app.run("annotation.plane.delete", json!({ "plane": plane }))
+            {
+                app.set_status(why, true);
+            }
+        }
+        "ui.deletePlaneDimension" => {
+            if let (Some(plane), Some(dimension)) = (id_of(p, "plane"), p.get("dimension").and_then(|d| d.as_str()))
+                && let Err(why) = app.run("sketch.delete", json!({ "sketch": plane, "entities": [dimension] }))
+            {
+                app.set_status(why, true);
+            }
+        }
+        "ui.selectOther" => {
+            // The list picks instead of the right-click.
+            restore_picked(app, at);
+            let held = app.menu.opened.filter(|(opened, _)| *opened == at).map(|(_, held)| held).unwrap_or_default();
+            crate::select_other::open(app, at, held);
+        }
+        "ui.delete" => delete(app),
+        "ui.removeTubes" => {
+            crate::dialogs_frame::remove_picked(app);
+        }
+        "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
+        "ui.togglePlacementDiameter" => {
+            if !crate::dim_view::toggle_radial_placement(app)
+                && let Some(t) = app.tool.as_mut()
+            {
+                crate::sketch_dims::toggle_radial(t);
+            }
+        }
+        "ui.horizontalConstraint" | "ui.verticalConstraint" => {
+            let selection = app.session.selection.clone();
+            let keep_midpoints = selection.iter().any(|s| matches!(s, Sel::SketchMidpoint { .. }));
+            if app.run("sketch.constraint.horizontal_vertical", p.clone()).is_ok() && keep_midpoints {
+                let _ = app.run("select.set", json!({"items": selection}));
+            }
+        }
+        "ui.drawingEdit" => {
+            if let Some(object) = p.get("object").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_workspace::edit(app, object, at);
+            }
+        }
+        "ui.drawingHideBody" => {
+            if let Some(view) = p.get("view").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode)
+                && let Ok(body) =
+                    serde_json::from_value::<solidcraft_engine::doc::drawing_view::HiddenBody>(json!({"path": p["path"], "body": p["body"]}))
+                && let Err(error) = crate::drawing_workspace::hide_body_in_view(app, view, body)
+            {
+                app.set_status(error, true);
+            }
+        }
+        "drawing.view.projected.planned" if item.params.is_some() => {
+            if let Some(parent) = p.get("parent").and_then(Value::as_str).and_then(solidcraft_engine::doc::ids::decode) {
+                crate::drawing_workspace::start_projected(app, parent);
+            }
+        }
+        "ui.finishSketch" => app.finish_sketch(),
+        "ui.cancelSketch" => app.cancel_sketch(),
+        "ui.pasteInPlace" => drop(crate::edit_clipboard::paste_sketch(app, None, crate::edit_clipboard::SketchPaste::InPlace)),
+        "ui.editEquationCurve" => {
+            if let Some(id) = p.get("curve").and_then(Value::as_str) {
+                crate::sketch_modify_ui::edit_equation(app, id);
+            }
+        }
+        "ui.editSketchPattern" => {
+            if let Some(id) = p.get("pattern").and_then(Value::as_str) {
+                crate::sketch_modify_ui::edit_pattern(app, id);
+            }
+        }
+        "ui.deleteFeatures" | "ui.deleteAfterMarker" => {
+            let ids: Vec<u64> = p.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
+            if !ids.is_empty() {
+                crate::timeline::delete_features(app, ids);
+            }
+        }
+        "ui.tangentChain" => tangent_chain(app),
+        "ui.clear" => drop(app.run("select.clear", json!({}))),
+        // One command for the whole selection: all fixed unless all already are.
+        "ui.fix" => drop(app.run("sketch.constraint.fix", json!({ "entities": strs(p, "entities") }))),
+        "form.refined_weld.remove" if item.params.is_some() => drop(app.run_heavy(&item.id, p.clone())),
+        _ => return false,
+    }
+    true
+}
+
+/// Delete what is selected: sketch entities, features, and bodies (a Remove feature).
+pub fn delete(app: &mut SolveApp) {
+    crate::delete::delete_selection(app);
+}
+
+/// Add the edges that continue the selected edges smoothly to the selection.
+fn tangent_chain(app: &mut SolveApp) {
+    let st = crate::open_meshing::session_world(&app.session);
+    let mut out: Vec<Sel> = Vec::new();
+    for s in &app.session.selection {
+        let Sel::Edge { body, index, .. } = s else { continue };
+        let Some(b) = st.body(body) else { continue };
+        let m = b.mesh();
+        for i in m.tangent_chain(*index, solidcraft_engine::geom::TANGENT_CHAIN) {
+            let Some(e) = m.edges.get(i) else { continue };
+            let Some(mid) = e.get(e.len() / 2).copied() else { continue };
+            let x = Sel::Edge { body: body.clone(), index: i, point: mid };
+            if !out.iter().any(|y| matches!(y, Sel::Edge { body: bb, index: ii, .. } if bb == body && *ii == i)) {
+                out.push(x);
+            }
+        }
+    }
+    if !out.is_empty() {
+        let _ = app.run("select.set", json!({ "items": out }));
+    }
+}

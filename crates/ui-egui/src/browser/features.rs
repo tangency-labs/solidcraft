@@ -787,6 +787,14 @@ fn feature_row(
     // A body transfer says what it moves and from where to where (#26732).
     let state_tip = sketch_state.map(crate::sketch_state::SketchState::text).or(transfer_tip);
     let ink = is_sketch.then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &Tokens::get())).flatten();
+    // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
+    // Scripts and the rename box keep the name alone.
+    let marked = (is_sketch && app.preferences.sketch_state_marks)
+        .then(|| {
+            crate::sketch_state::SketchState::marked(app.session.model.state().sketch(id).map(crate::sketch_state::SketchState::of), true, &label)
+        })
+        .flatten();
+    let shift = marked.as_ref().map_or(0, |shown| shown.len().saturating_sub(label.len()));
     // A cut feature has a dashed outline until Paste moves it.
     let cut = app.cut.features.contains(&id);
     let r = node_row(
@@ -799,11 +807,18 @@ fn feature_row(
             icon,
             icon_ink: ink,
             tip: state_tip.as_deref(),
-            label: &label,
+            label: marked.as_deref().unwrap_or(&label),
+            handle: marked.is_some().then_some(label.as_str()),
             name: true,
             rename: true,
             selected,
-            emphasis: app.tree.search.hits().filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id))).and_then(|h| h.span(&label)),
+            emphasis: app
+                .tree
+                .search
+                .hits()
+                .filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id)))
+                .and_then(|h| h.span(&label))
+                .map(|span| span.start + shift..span.end + shift),
             dim: dim || (!is_sketch && eye == Some(false)),
             cut,
             action,
@@ -816,7 +831,7 @@ fn feature_row(
     if r.eye && is_sketch {
         crate::browser::set_sketch_visible(app, id, !visible);
     } else if r.eye && is_construction {
-        let _ = app.run("browser.visibility", json!({ "items": [&label], "visible": !visible }));
+        let _ = app.run("browser.visibility", json!({ "items": [id], "visible": !visible }));
     } else if r.eye {
         let mut p = json!({"visible": !visible, "features": [id]});
         if !path.is_empty() {
@@ -899,7 +914,12 @@ fn drag_marker(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, slots: 
     if !resp.dragged() && !resp.drag_stopped() {
         return;
     }
-    let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) else { return };
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
+    // Held near the rows' top or bottom edge, the drag scrolls them (#30727).
+    if resp.dragged() && crate::ui_kit::in_held_drag_reach(ui, pointer) {
+        crate::ui_kit::held_drag_scroll(ui, pointer, true);
+    }
+    let y = pointer.y;
     let Some(&(slot_y, position)) = slots.iter().min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs())) else { return };
     if resp.dragged() && position != marker {
         let accent = solidcraft_theme::TabAccent::current(ui.ctx()).color;
@@ -939,6 +959,14 @@ fn drag_rows(
         return;
     }
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    // Held near the rows' top or bottom edge, the drag scrolls them, so the rows can be dropped
+    // where they were out of view (#30727).
+    if !released
+        && let Some(p) = ui.ctx().pointer_latest_pos()
+        && crate::ui_kit::in_held_drag_reach(ui, p)
+    {
+        crate::ui_kit::held_drag_scroll(ui, p, true);
+    }
     // Only over the History's rows: let go anywhere else, nothing moves.
     let reach = crate::ui_kit::TREE_ROW_HEIGHT;
     let (top, bottom) = drops.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), drop| (top.min(drop.y), bottom.max(drop.y)));
@@ -1895,6 +1923,28 @@ mod tests {
         assert!(h.app.tree.reveal.is_none(), "the body row was drawn and scrolled to");
     }
 
+    /// With the default settings (rows start open), the History's Find in Browser also opens rows
+    /// the user closed, as the 3D view's Find in Browser does (#30594).
+    #[test]
+    fn history_find_in_browser_opens_collapsed_rows_with_the_default_settings() {
+        let mut h = Harness::new();
+        assert!(!h.app.preferences.browser_rows_start_closed);
+        let assembly = h.app.run("component.create", json!({"name":"Assembly"})).unwrap()["occurrence"].as_u64().unwrap();
+        let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+        let feature = h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Plate"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+        let path = [assembly, part];
+        let rows = [occurrence_key(&path[..1]), occurrence_key(&path), format!("{}/bodies", occurrence_key(&path))];
+        h.app.run("browser.collapse_all", json!({})).unwrap();
+        h.frames(2);
+        assert!(!row_open(&h.app, &rows[0]), "Collapse All closed the placement");
+        crate::timeline::find_in_browser(&mut h.app, &[feature]);
+        assert!(rows.iter().all(|key| row_open(&h.app, key)), "{rows:?}");
+        assert_eq!(h.app.session.selection, [Sel::Body { name: "Plate".into() }]);
+        h.frames(2);
+        assert!(h.app.tree.reveal.is_none(), "the body row was drawn and scrolled to");
+    }
+
     #[test]
     fn browser_find_reveals_a_placed_body_whose_row_is_off_screen() {
         let mut h = Harness::new();
@@ -2278,6 +2328,52 @@ mod tests {
 
     fn fold_of(label: &str) -> Option<bool> {
         drawn_rows().into_iter().find(|(l, ..)| l == label).and_then(|(.., open)| open)
+    }
+
+    /// With `sketch_state_marks` on, an under constrained sketch's row reads `(-) Name` in the
+    /// browser's history and in its Sketches folder, as the History's chip does; its handles,
+    /// search and rename keep the name. A fully constrained sketch keeps its name alone.
+    #[test]
+    fn sketch_state_marks_go_before_under_constrained_sketch_names() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Loose"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance":10,"name":"Pad","body_name":"Plate"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XZ","name":"Empty"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
+        h.app.preferences.history_sketches = crate::prefs::HistorySketches::UnderFeature;
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "fold:Pad"}})).unwrap();
+        h.frames(2);
+        assert_eq!(count("Loose"), 1, "marks off: the name alone");
+        assert_eq!(count("(-) Loose"), 0);
+
+        assert!(h.call("ui.prefs", json!({"sketch_state_marks": true}))["error"].is_null());
+        h.frames(3);
+        assert_eq!(count("(-) Loose"), 1, "under constrained: (-) before the name");
+        assert_eq!(count("Loose"), 0);
+        assert_eq!(count("Empty"), 1, "nothing drawn: no mark");
+        assert!(crate::scenario::handle_at("row:Loose").is_some(), "the row's handle keeps the name");
+        let doc = &h.app.session.doc;
+        let state = h
+            .app
+            .session
+            .model
+            .state()
+            .sketches
+            .iter()
+            .find(|ss| doc.feature(ss.feature).is_some_and(|f| f.name == "Loose"))
+            .map(|ss| crate::sketch_state::SketchState::of(ss));
+        assert!(matches!(state, Some(crate::sketch_state::SketchState::Under(_))), "{state:?}");
+        assert_eq!(crate::sketch_state::SketchState::Full.mark(), None);
+        assert_eq!(crate::sketch_state::SketchState::Conflict.mark(), Some("(+)"));
+        assert_eq!(crate::sketch_state::SketchState::marked(state, false, "Loose"), None, "off: no mark");
+
+        h.app.preferences.sketch_state_icons = false;
+        h.frames(2);
+        assert_eq!(count("(-) Loose"), 1, "the marks don't need the state icons");
     }
 
     /// History in the browser: no timeline; with Sketches: Under their feature a sketch sits

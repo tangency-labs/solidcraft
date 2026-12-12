@@ -45,6 +45,8 @@ const LAST_REPORT: &str = "last_import_report";
 /// The start of a plugin command's ribbon button id: `plugin_entry:<plugin id>:<entry name>`.
 pub(crate) const RIBBON_PREFIX: &str = "plugin_entry:";
 pub(crate) const RIBBON_GROUP_PREFIX: &str = "plugin_group:";
+/// How long a plugin dialog's preview runs before the dialog says it is being made (#29076).
+const PREVIEW_WORKING_MS: f64 = 500.0;
 
 /// The menu's state, and the open entry dialog.
 #[derive(Default)]
@@ -765,6 +767,17 @@ fn refresh_conditions(fields: &mut [(Field, Input)]) -> bool {
     refresh_with_memory(fields, None)
 }
 
+fn fields_with_preview_font(fields: &[(Field, Input)], key: &str, name: &str) -> Option<Vec<(Field, Input)>> {
+    let index = fields.iter().position(|(field, input)| {
+        field.key == key && field.font && field.enabled && field.visible && matches!(input, Input::Text(text) if text != name)
+    })?;
+    let mut preview = fields.to_vec();
+    let (field, input) = preview.get_mut(index)?;
+    field.edited = true;
+    *input = Input::Text(name.to_owned());
+    refresh_conditions(&mut preview).then_some(preview)
+}
+
 /// Apply saved scalars in dependency order so choices validate against the restored controllers.
 fn refresh_with_memory(fields: &mut [(Field, Input)], remembered: Option<&Value>) -> bool {
     let mut order: Vec<(usize, usize)> = fields.iter().enumerate().map(|(i, (f, _))| (f.order, i)).collect();
@@ -965,12 +978,14 @@ pub(crate) fn command_title(plugin: &Listed, entry: &solidcraft_engine::plugin::
         .unwrap_or_else(|| standalone_ribbon_title(plugin, entry))
 }
 
-// Standalone ribbon buttons retain their existing label and hover-name fallback.
+// Standalone ribbon buttons retain their existing label and hover-name fallback, with the
+// schema's title before the bare entry id (#29501), so a button never shows a raw id when its
+// entry has a title.
 fn standalone_ribbon_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
     match slot_name(entry, "menu") {
         Some(name) => name,
         None if plugin.entries.len() == 1 => plugin.name.clone(),
-        None => entry.name.clone(),
+        None => schema_text(entry, "title").map_or_else(|| entry.name.clone(), str::to_owned),
     }
 }
 
@@ -1031,9 +1046,11 @@ pub(crate) fn entry_shows_in_model_group(entry: &solidcraft_engine::plugin::Entr
 
 /// Whether the Plugins menu and the Model tab's Plugins group list `entry`. An entry that only a
 /// docked panel of the plugin runs (a panel helper) stays out, unless it also declares a `menu` or
-/// `ribbon` slot (#22060). It remains a `<plugin>.<entry>` command for panels, scripts and MCP.
+/// `ribbon` slot (#22060). An entry that declares `"host_ui": false` (#30268) always stays out (the
+/// manifest allows it no slots). Either remains a `<plugin>.<entry>` command for panels, scripts and MCP.
 fn listed_in_menus(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> bool {
-    !plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some()
+    entry.host_ui != Some(false)
+        && (!plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some())
 }
 
 /// Whether the user has `plugin` turned on in Preferences › Plugins (read live, so turning it off
@@ -1096,6 +1113,9 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
         }
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
+            if entry.host_ui == Some(false) {
+                continue;
+            }
             if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
                 continue;
             }
@@ -1503,6 +1523,7 @@ pub(crate) struct EntryDialog {
     pub(crate) session: u64,
     pub(crate) entry: String,
     pub(crate) label: String,
+    submit_label: Option<String>,
     /// The command's icon ([`command_icon`]), in the window's header.
     pub(crate) icon: String,
     pub(crate) read: bool,
@@ -1511,6 +1532,7 @@ pub(crate) struct EntryDialog {
     /// The entry's schema says `"x-solidcraft-preview": false`: its result is not in the design,
     /// so the dialog has no Preview box and runs nothing until Run.
     pub(crate) no_preview: bool,
+    font_preview: Option<(String, String)>,
     /// The fields, or `None` when the schema needs the agent or the CLI.
     pub(crate) fields: Option<Vec<(Field, Input)>>,
     pub(crate) running: Option<Running>,
@@ -1547,6 +1569,10 @@ pub(crate) struct EntryDialog {
     pub(crate) picks_cleared: bool,
     /// The dialog's Preview box: the host draws what Run would change while the fields are filled.
     pub(crate) preview: bool,
+    /// The entry has no settings and its schema says `"x-solidcraft-dialog": false`: its button ran
+    /// it straight away, and this dialog is never drawn. Its reply is taken as a panel action's
+    /// is: a failure goes to the status bar and the dialog closes either way.
+    pub(crate) quiet: bool,
     pub(crate) form_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
     pub(crate) changed: bool,
     /// A stale Apply finished revalidation; only then ask the person to Apply again.
@@ -1555,6 +1581,7 @@ pub(crate) struct EntryDialog {
     picker_fields: Vec<String>,
     prefill_extra: Option<Value>,
     validation: std::sync::Mutex<Validation>,
+    preview_validation: std::sync::Mutex<Validation>,
     #[cfg(test)]
     validation_gate: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
     /// Its first result has been shown: later previews leave the user's camera alone.
@@ -1763,8 +1790,15 @@ pub(crate) struct Running {
     source_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
 }
 
-/// Open the dialog of entry `e` of listed plugin `p`.
+/// Open the dialog of entry `e` of listed plugin `p`, as its button or menu item does. An entry
+/// with no settings whose schema says `"x-solidcraft-dialog": false` runs straight away instead.
 pub(crate) fn open_entry(app: &mut SolveApp, p: usize, e: usize) {
+    open_entry_as(app, p, e, true);
+}
+
+/// `pressed`: the person pressed the entry's button, so an entry that opts out of its dialog runs.
+/// A form a plugin or script asks to open always opens.
+fn open_entry_as(app: &mut SolveApp, p: usize, e: usize, pressed: bool) {
     let Some(plugin) = app.plugin_menu.listed.get(p).cloned() else { return };
     let Some(entry) = plugin.entries.get(e) else { return };
     if !shown(app, &plugin) {
@@ -1774,7 +1808,7 @@ pub(crate) fn open_entry(app: &mut SolveApp, p: usize, e: usize) {
         pick_entry_file(app, &plugin, &entry.name, None);
         return;
     }
-    open_entry_at(app, p, e, None);
+    open_entry_at(app, p, e, None, pressed);
 }
 
 fn pick_entry_file(app: &mut SolveApp, plugin: &Listed, entry_name: &str, dialog: Option<u64>) {
@@ -1793,7 +1827,7 @@ fn pick_entry_file(app: &mut SolveApp, plugin: &Listed, entry_name: &str, dialog
         }
         let Some(p) = app.plugin_menu.listed.iter().position(|p| p.id == plugin_id) else { return };
         let Some(e) = app.plugin_menu.listed.get(p).and_then(|p| p.entries.iter().position(|e| e.name == entry_name)) else { return };
-        open_entry_at(app, p, e, Some(path));
+        open_entry_at(app, p, e, Some(path), false);
     });
 }
 
@@ -1822,11 +1856,11 @@ pub(crate) fn offer_import(app: &mut SolveApp, path: &str) -> bool {
     if !asks {
         return false;
     }
-    open_entry_at(app, p, e, Some(path.into()));
+    open_entry_at(app, p, e, Some(path.into()), false);
     true
 }
 
-fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>) {
+fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>, pressed: bool) {
     let Some(plugin) = app.plugin_menu.listed.get(p).cloned() else { return };
     let Some(entry) = plugin.entries.get(e) else { return };
     if !shown(app, &plugin) {
@@ -1854,6 +1888,15 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         // Condition evaluation uses its own indices and never changes these field positions.
         fields.sort_by_key(|(field, _)| order.iter().position(|key| key == &field.key).unwrap_or(usize::MAX));
     }
+    // A command with no settings can leave its dialog out (#27019): its button runs it, as a
+    // panel's button runs its entry. The dialog is still made, unseen, to carry the run and its
+    // reply through the usual queue, undo step and checks.
+    let quiet = pressed
+        && source.is_none()
+        && entry.kind == solidcraft_engine::plugin::EntryKind::Command
+        && !entry.dialog_hook
+        && entry.input_schema.get("x-solidcraft-dialog") == Some(&Value::Bool(false))
+        && fields.as_ref().is_some_and(Vec::is_empty);
     let opens = (entry.kind == solidcraft_engine::plugin::EntryKind::Importer).then(|| entry.extensions.clone());
     let saved = if opens.is_some() { remembered(app, &plugin.id, &entry.name).cloned() } else { None };
     if let Some(saved) = &saved
@@ -1888,11 +1931,13 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
     app.plugin_menu.dialogs.push(EntryDialog {
         id,
         label: command_title(&plugin, entry),
+        submit_label: entry.submit_label().map(str::to_owned),
         icon: command_icon(&plugin, entry).to_owned(),
         entry: entry.name.clone(),
         read: entry.effect == solidcraft_engine::plugin::Effect::Read,
         job: entry.job,
         no_preview,
+        font_preview: None,
         fields,
         plugin,
         session: app.session.uid,
@@ -1916,17 +1961,26 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         replace_existing: false,
         picked_on: prefilled.then(|| app.session.doc.clone()),
         picks_cleared: false,
-        preview: !no_preview,
+        preview: !no_preview && !quiet,
+        quiet,
         form_guard: None,
         changed: false,
         revalidated: false,
         picker_fields: Vec::new(),
         prefill_extra: None,
         validation: Default::default(),
+        preview_validation: Default::default(),
         #[cfg(test)]
         validation_gate: None,
         preview_drawn: false,
     });
+    if quiet {
+        if let Err(error) = run_dialog(app, id) {
+            app.plugin_menu.dialogs.retain(|d| d.id != id);
+            app.set_status(error, true);
+        }
+        return;
+    }
     if let Some(source) = source {
         select_file(app, id, source);
     }
@@ -1986,7 +2040,7 @@ fn open_form_with_guard(
     if app.plugin_menu.dialogs.iter().any(|d| d.plugin.id == plugin_id && d.entry == entry_name && d.session == app.session.uid) {
         return Err(tr!(app, "ui.plugin_edit_already_open").into());
     }
-    open_entry(app, p, e);
+    open_entry_as(app, p, e, false);
     let changed = guard.document_id != app.session.document_id || guard.revision != app.session.design_revision();
     let Some(dialog) = app.plugin_menu.dialogs.last_mut() else { return Err(tr!(app, "ui.plugin_edit_unknown").into()) };
     dialog.form_guard = Some(guard);
@@ -2188,6 +2242,15 @@ impl EntryDialog {
             return Default::default();
         }
         let Some(fields) = &self.fields else { return Default::default() };
+        self.errors_for_fields(app, fields, &self.validation)
+    }
+
+    fn errors_for_fields(
+        &self,
+        app: &SolveApp,
+        fields: &[(Field, Input)],
+        validation: &std::sync::Mutex<Validation>,
+    ) -> std::collections::BTreeMap<String, String> {
         let schema = self.plugin.entries.iter().find(|e| e.name == self.entry).map(|e| &e.input_schema).unwrap_or(&Value::Null);
         let mut values =
             Value::Object(fields.iter().filter(|(f, _)| sends_field(f)).filter_map(|(f, i)| input_value(f, i).map(|v| (f.key.clone(), v))).collect());
@@ -2197,7 +2260,7 @@ impl EntryDialog {
                 _ => values = extra.clone(),
             }
         }
-        let checked = self.validation.lock().ok().and_then(|mut validation| {
+        let checked = validation.lock().ok().and_then(|mut validation| {
             validation.errors(
                 app,
                 schema,
@@ -2605,6 +2668,10 @@ impl EntryDialog {
 
     /// The parameters to run with, or why Run is off (in words for the dialog).
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
+        self.ready_with_font_preview(app, None)
+    }
+
+    fn ready_with_font_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>) -> Result<Value, String> {
         if self.session != app.session.uid {
             return Err(tr!(app, "ui.plugin_dialog_other_design").into());
         }
@@ -2626,8 +2693,19 @@ impl EntryDialog {
             return Err(self.error.clone().unwrap_or_default());
         }
         let Some(fields) = &self.fields else { return Err(tr!(app, "ui.plugin_dialog_unsupported").into()) };
+        let preview = font_preview.and_then(|(key, name)| fields_with_preview_font(fields, key, name));
+        if font_preview.is_some()
+            && preview.is_none()
+            && let Ok(mut validation) = self.preview_validation.lock()
+        {
+            validation.running = None;
+        }
+        let (fields, validation) = match &preview {
+            Some(fields) => (fields, &self.preview_validation),
+            None => (fields, &self.validation),
+        };
         if self.form_guard.is_some()
-            && let Some(error) = self.field_errors(app).values().next()
+            && let Some(error) = self.errors_for_fields(app, fields, validation).values().next()
         {
             return Err(error.clone());
         }
@@ -2707,12 +2785,13 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     }
     let dialog = match picking(app) {
         Some(id) => app.plugin_menu.dialogs.iter().find(|d| d.id == id),
-        None => app.plugin_menu.dialogs.iter().rev().find(|d| d.session == app.session.uid),
+        // An unseen run of an entry that skips its dialog leaves the preview to the form shown.
+        None => app.plugin_menu.dialogs.iter().rev().find(|d| d.session == app.session.uid && !d.quiet),
     }?;
     if dialog.read || dialog.job || dialog.no_preview || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
         return None;
     }
-    let params = dialog.ready(app).ok()?;
+    let params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
     let run = json!({"path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params});
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
 }
@@ -3001,6 +3080,9 @@ fn is_host_wire_field(field: &str) -> bool {
 
 fn poll_dialog(app: &mut SolveApp, id: u64) {
     let Some(at) = app.plugin_menu.dialogs.iter().position(|d| d.id == id) else { return };
+    // An unseen run's design was closed: nothing is left to show its reply on, as for a panel's.
+    let session = app.plugin_menu.dialogs[at].session;
+    let closed = app.plugin_menu.dialogs[at].quiet && crate::documents::render_owner(app, session).is_none();
     let dialog = &mut app.plugin_menu.dialogs[at];
     let Some(running) = &mut dialog.running else { return };
     let reply = match running.received.take() {
@@ -3016,13 +3098,27 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
         dialog.running = None;
         let error = reply["error"].as_str().unwrap_or_default();
         let error = error.strip_prefix("plugin: ").unwrap_or(error);
-        dialog.error = Some(tr!("ui.plugin_dialog_failed", error = error));
+        let failed = tr!("ui.plugin_dialog_failed", error = error);
+        if !dialog.quiet {
+            dialog.error = Some(failed);
+            return;
+        }
+        // No dialog to say it in: a refusal or failure is said as a panel action's is.
+        app.plugin_menu.dialogs.remove(at);
+        match panel_refusal_reason(&reply) {
+            Some(reason) => app.set_localized_status(reason, false),
+            None => app.set_status(failed, true),
+        }
         return;
     }
     // A successful entry can request forms containing picks from its own design. Hold
     // both those requests and validation replies until that same session is active.
     if dialog.session != app.session.uid {
-        running.received = Some(reply);
+        if closed {
+            app.plugin_menu.dialogs.remove(at);
+        } else {
+            running.received = Some(reply);
+        }
         return;
     }
     let source_guard = running.source_guard.clone();
@@ -3055,6 +3151,12 @@ fn poll_dialog(app: &mut SolveApp, id: u64) {
             done = std::format!("{done} · {}", crate::i18n::tr_diagnostic(&note));
         }
         app.set_localized_status(done, false);
+        return;
+    }
+    if dialog.read && dialog.quiet {
+        // A read with no dialog shows its result where the plugin puts it, such as its panel.
+        app.plugin_menu.dialogs.remove(at);
+        open_requested_forms(app, &reply, source_guard);
         return;
     }
     if dialog.read {
@@ -3118,6 +3220,11 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Redefine Sketch Plane's card sits there too, outside `app.dialog`.
     let mut dock_free = (app.dialog.is_none() || picking(app).is_some()) && app.tree.redefine.is_none();
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
+        // An entry that left its dialog out runs unseen and takes no room.
+        if dialog.quiet {
+            app.plugin_menu.dialogs.push(dialog);
+            continue;
+        }
         let id = dialog.id;
         let docked = std::mem::take(&mut dock_free);
         let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog, docked);
@@ -3191,6 +3298,11 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     {
         validation.running = None;
     }
+    if (!dialog.preview || dialog.font_preview.is_none() || dialog.session != app.session.uid)
+        && let Ok(mut validation) = dialog.preview_validation.lock()
+    {
+        validation.running = None;
+    }
     if let Some(guard) = &dialog.form_guard
         && dialog.session == app.session.uid
     {
@@ -3208,6 +3320,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     if dialog.running.as_ref().is_some_and(|running| running.received.is_none())
         || dialog.file_job.is_some()
         || dialog.validation.lock().ok().is_some_and(|v| v.running.is_some())
+        || dialog.preview_validation.lock().ok().is_some_and(|v| v.running.is_some())
         || dialog.hook.as_ref().is_some_and(|h| h.pending.is_some())
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -3225,8 +3338,9 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     } else {
         "ui.plugin_dialog_run"
     };
-    let (run_label, close_label) =
-        (app.tr_by_id(run_key).to_owned(), (if dialog.read { tr!(app, "ui.close") } else { tr!(app, "ui.cancel") }).to_owned());
+    let run_label =
+        dialog.submit_label.as_deref().filter(|_| run_key == "ui.plugin_dialog_run").map_or_else(|| app.tr_by_id(run_key).to_owned(), str::to_owned);
+    let close_label = (if dialog.read { tr!(app, "ui.close") } else { tr!(app, "ui.cancel") }).to_owned();
     let mut browse = None;
     let mut choose_file = false;
     // This dialog's picker, when the viewport picks into its fields: drawn here, then put back.
@@ -3471,6 +3585,7 @@ fn body(
         render(ui, [ToolField::error_status("preview_failed", &tr!("ui.plugin_dialog_preview_failed", error = error))]);
     }
     let mut browse = None;
+    dialog.font_preview = None;
     match dialog.fields.as_mut() {
         None => {
             render(ui, [ToolField::warning("unsupported", tr!(app, "ui.plugin_dialog_unsupported"))]);
@@ -3530,7 +3645,10 @@ fn body(
                             let (index, target) = if let Some(index) = slot { (index, &mut *picker) } else { (pick_index, &mut idle) };
                             selection_row(app, ui, id, index, field, items, target, claim);
                         } else {
-                            let (browsed, edited) = form_fields::field_row(app, ui, plugin, field, input);
+                            let (browsed, edited, highlighted) = form_fields::field_row(app, ui, plugin, field, input);
+                            if let Some(font) = highlighted {
+                                dialog.font_preview = Some((field.key.clone(), font));
+                            }
                             row_edited |= edited;
                             if browsed {
                                 browse = Some(field.key.clone());
@@ -3573,6 +3691,11 @@ fn body(
     // Preview: a command that edits the design, as the native tools have it.
     if !dialog.read && !dialog.job && !dialog.no_preview && dialog.opens.is_none() && dialog.fields.is_some() {
         render(ui, [ToolField::toggle("plugin_preview", app.tr_label("Preview"), &mut dialog.preview).enabled(editable)]);
+        // A slow preview says it is being made (#29076); a fast one shows no line, so the rows
+        // under it do not jump.
+        if dialog.preview && app.plugin_menu.previewed == Some(dialog.id) && app.preview.plugin_working_for(PREVIEW_WORKING_MS) {
+            render(ui, [ToolField::status("plugin_preview_working", tr!(app, "ui.plugin_preview_working"))]);
+        }
     }
     if dialog.changed {
         let key = if dialog.revalidated { "ui.plugin_edit_revalidated" } else { "ui.plugin_edit_changed" };
@@ -3632,7 +3755,7 @@ fn selection_row(
     picker: &mut Option<crate::dialogs::Dialog>,
     claim: &mut Claim,
 ) {
-    let names = app.preferences.origin_plane_names;
+    let names = app.preferences.origin_plane_names.facing(&app.cam);
     // The chip, for scenarios and the agent: the right end of the field's first line.
     let (top, row) = (ui.cursor().top(), solidcraft_theme::Tokens::get().control_height);
     let width = ui.available_width();

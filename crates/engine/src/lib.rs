@@ -1423,9 +1423,16 @@ pub struct Session {
     pub plugin_state: plugin::AppState,
     /// Trusted UI invocation context; never a command parameter or a saved preference.
     pub plugin_forms_interactive: bool,
+    /// The library places this session reads from and what their scans found, shared with every copy
+    /// of the session; never saved in a design. The app gives it the user's places.
+    pub libraries: std::sync::Arc<io::library::Libraries>,
     /// How calls that break a command's parameter contract are treated (off by default). It
     /// belongs to the session, not the design, so it survives opening and starting designs.
     pub param_check: schema::ParamCheck,
+    /// Overlaps declared intended (`inspect.interference` with `exclude_pairs: [[a, b, reason]]`):
+    /// later checks call them intended and a step's delta leaves them out. Opening or starting a
+    /// design forgets them.
+    pub(crate) declared_overlaps: Vec<cmd::interference::DeclaredOverlap>,
     /// How the host uploads a model to EasyPrint (`file.open_in_easyprint`); `None`: it can't. It
     /// belongs to the session like `param_check`, so it survives opening and starting designs.
     pub easyprint_upload: Option<EasyPrintUpload>,
@@ -1497,6 +1504,14 @@ pub struct Session {
     /// ([`solidcraft_doc::Model::prime`]), which takes each whose feature has the same inputs,
     /// instead of computing what the cache has dropped meanwhile. The session's only, never saved.
     pub(crate) row_models: Vec<(u64, Model)>,
+    /// What each configuration row's rebuild left wrong, by row id, from the last time the row
+    /// was built (switched to, previewed, or `config.rebuild_all`; the active row's whenever the
+    /// design matches it). A row is taken off only by building it without problems (#28994). The
+    /// session's only, never saved.
+    pub(crate) row_failures: std::collections::BTreeMap<u64, crate::schema::config::RowProblems>,
+    /// The sketches the last value edit left in their stored shape instead of refusing it, as
+    /// `<name>: <why>`: a configuration switched to anyway (#28994). Empty after any other edit.
+    pub(crate) kept_sketches: Vec<String>,
     /// A joint drag's frame, drawn before the drag applies it (#6325): see [`DragPreview`].
     pub drag_preview: Option<DragPreview>,
     /// The steps `motion.play` previews are shown over: see [`PlayPreview`].
@@ -2169,6 +2184,15 @@ const STEP_EVALUATIONS: usize = 2;
 const MAX_CHECKPOINTS: usize = 16;
 const MAX_LOG: usize = 2000;
 
+/// The libraries a session reads before the app gives it the user's places: the built-in library
+/// alone. Scanned once per process and shared, since every new session starts with it.
+fn built_in_libraries() -> std::sync::Arc<io::library::Libraries> {
+    use io::library::{Libraries, Place, scan};
+    use std::sync::{Arc, OnceLock};
+    static BUILT_IN: OnceLock<Arc<Libraries>> = OnceLock::new();
+    Arc::clone(BUILT_IN.get_or_init(|| Arc::new(Libraries::new(Arc::new(scan(&Place::BuiltIn)), None, Vec::new(), &[], &[]))))
+}
+
 impl Default for Session {
     fn default() -> Self {
         Session::new(Document::new("Untitled"))
@@ -2445,7 +2469,9 @@ impl Session {
             plugin_limits: plugin::default_host_limits(),
             plugin_state: plugin::AppState::for_process(),
             plugin_forms_interactive: false,
+            libraries: built_in_libraries(),
             param_check: schema::ParamCheck::Off,
+            declared_overlaps: Vec::new(),
             easyprint_upload: None,
             keep_print_faces: true,
             keep_step_evaluations: true,
@@ -2464,6 +2490,8 @@ impl Session {
             config_baseline: None,
             study_model_baseline: None,
             row_models: Vec::new(),
+            row_failures: std::collections::BTreeMap::new(),
+            kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
@@ -2583,6 +2611,7 @@ impl Session {
             }
         }
         plugin_state.ui_caller = None;
+        let libraries = std::sync::Arc::clone(&self.libraries);
         let param_check = self.param_check;
         let easyprint_upload = self.easyprint_upload.take();
         let keep_print_faces = self.keep_print_faces;
@@ -2627,6 +2656,7 @@ impl Session {
         self.plugin_state.link_changes = Default::default();
         self.plugin_state.link_reads = Default::default();
         self.plugin_state.link_read_source = Default::default();
+        self.libraries = libraries;
         self.param_check = param_check;
         self.easyprint_upload = easyprint_upload;
         self.keep_print_faces = keep_print_faces;
@@ -2717,6 +2747,7 @@ impl Session {
             && self.opened_import.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &self.doc) || **opened == *self.doc)
             && self.visibility == self.saved_visibility
             && !self.moved_uncaptured()
+            && self.forms_prototype.is_none()
     }
 
     /// Remember the design as `doc.open` just made it from another kind of file.
@@ -2810,6 +2841,15 @@ impl Session {
         self.forget_dirty_answer();
         self.saved = self.doc.clone();
         self.saved_visibility = self.visibility.clone();
+    }
+
+    /// The user chose to discard this design's unsaved changes as the app quits: those in the
+    /// document, component moves not captured yet and an active Form. Nothing is left to keep
+    /// for recovery.
+    pub fn discard_unsaved(&mut self) {
+        self.clear_pending_moves();
+        self.forms_prototype = None;
+        self.mark_saved();
     }
 
     /// The drawing `id` was just written to a drawing file of its own (`drawing.save_file`): whether
@@ -3976,37 +4016,10 @@ impl Session {
     /// a body, a feature or a parameter (or undid or redid such a rename) renames it in the model
     /// instead, which keeps every result and mesh (#3044, #611).
     fn refresh_from(&mut self, previous: &Arc<Document>, visibility_restored: bool) {
-        let rename = self.body_rename(previous);
-        // Undo/redo restored visibility in the target document's names already. Remapping
-        // those names again can transfer a deleted body's stale hide to the restored body.
-        if !visibility_restored {
-            self.follow_plane_renames(previous);
-            self.follow_axis_point_renames(previous);
-            self.remap_hidden_bodies(previous, &self.model.state(), rename.as_ref().map(|(old, new, _)| (old.as_str(), new.as_str())));
-            // Locked bodies follow explicit renames and outside edits too (#9737).
-            if let Some((old, new, _)) = &rename {
-                for b in self.visibility.locked_bodies.iter_mut().filter(|b| **b == *old) {
-                    *b = new.clone();
-                }
-                // So do the faces Control Net Analysis shows.
-                for k in self.control_nets.iter_mut().filter(|k| k.body == *old) {
-                    k.body.clone_from(new);
-                }
-            }
-        }
-        let before_model = self.model.state();
-        if let Some((old, new, names_only)) = rename
-            && names_only
-            && self.model.rename_body(&self.doc, &old, &new)
+        let rename = self.follow_body_rename(previous, visibility_restored);
+        if let Some((old, new, true)) = &rename
+            && self.rename_body_in_model(previous, old, new)
         {
-            self.revision += 1;
-            let renamed_doc = self.doc.clone();
-            if !self.doc.assembly.joints.is_empty() {
-                let _ = self.solve_joints();
-            }
-            if Arc::ptr_eq(&renamed_doc, &self.doc) {
-                self.body_name_change = self.keep_body_rename(previous, &before_model, old, new);
-            }
             return;
         }
         // A feature's name labels it and builds nothing.
@@ -4025,6 +4038,81 @@ impl Session {
         }
         // A deferred edit leaves the design for the last edit of its run to evaluate.
         if !self.already_refreshed() && !self.deferred_dirty {
+            self.refresh();
+        }
+    }
+
+    /// The body rename that turned `previous` into the design ([`Session::body_rename`]), after
+    /// what is kept by name, not in the model, followed it.
+    fn follow_body_rename(&mut self, previous: &Arc<Document>, visibility_restored: bool) -> Option<(String, String, bool)> {
+        let rename = self.body_rename(previous);
+        // Undo/redo restored visibility in the target document's names already. Remapping
+        // those names again can transfer a deleted body's stale hide to the restored body.
+        if !visibility_restored {
+            self.follow_plane_renames(previous);
+            self.follow_axis_point_renames(previous);
+            self.remap_hidden_bodies(previous, &self.model.state(), rename.as_ref().map(|(old, new, _)| (old.as_str(), new.as_str())));
+            // Locked bodies follow explicit renames and outside edits too (#9737).
+            if let Some((old, new, _)) = &rename {
+                for b in self.visibility.locked_bodies.iter_mut().filter(|b| **b == *old) {
+                    *b = new.clone();
+                }
+                // So do the faces Control Net Analysis shows.
+                for k in self.control_nets.iter_mut().filter(|k| k.body == *old) {
+                    k.body.clone_from(new);
+                }
+            }
+        }
+        rename
+    }
+
+    /// Rename body `old` to `new` in the model after the design changed from `previous` by that
+    /// alone. False, leaving the model as it was, when the design must be evaluated.
+    fn rename_body_in_model(&mut self, previous: &Arc<Document>, old: &str, new: &str) -> bool {
+        let before_model = self.model.state();
+        if !self.model.rename_body(&self.doc, old, new) {
+            return false;
+        }
+        self.revision += 1;
+        let renamed_doc = self.doc.clone();
+        if !self.doc.assembly.joints.is_empty() {
+            let _ = self.solve_joints();
+        }
+        if Arc::ptr_eq(&renamed_doc, &self.doc) {
+            self.body_name_change = self.keep_body_rename(previous, &before_model, old.into(), new.into());
+        }
+        true
+    }
+
+    /// [`Session::refresh_from`] after one of the body renames of a command that has several
+    /// (`body.rename` of `bodies`). Where the design must be evaluated, it is once, after the
+    /// last of them ([`Session::finish_renames`]): until then the model has the bodies' new names
+    /// and nothing else, and `owed` keeps the model to evaluate over. A rename that may give other
+    /// bodies other names, which the next one reads, evaluates the design at once.
+    pub(crate) fn refresh_renamed(&mut self, previous: &Arc<Document>, owed: &mut Option<Box<Model>>) {
+        let rename = self.follow_body_rename(previous, false);
+        if let Some((old, new, true)) = &rename {
+            if owed.is_none() && self.rename_body_in_model(previous, old, new) {
+                return;
+            }
+            let evaluated = owed.is_none().then(|| Box::new(self.model.clone()));
+            if self.model.rename_body_until_evaluated(&self.doc, old, new) {
+                if evaluated.is_some() {
+                    *owed = evaluated;
+                }
+                return;
+            }
+        }
+        self.finish_renames(owed);
+        if !self.already_refreshed() && !self.deferred_dirty {
+            self.refresh();
+        }
+    }
+
+    /// Evaluate the design the renames of [`Session::refresh_renamed`] left to be evaluated.
+    pub(crate) fn finish_renames(&mut self, owed: &mut Option<Box<Model>>) {
+        if let Some(model) = owed.take() {
+            self.model = *model;
             self.refresh();
         }
     }
@@ -4646,6 +4734,17 @@ impl Session {
         self.settle_value_edit_with_joints(solved_before).map(|_| ())
     }
 
+    /// A fingerprint of what each configuration row's last rebuild left wrong (`config.table`'s
+    /// `failures`, `warnings` and `sketches`): it changes when they do, without the design's
+    /// revision changing, as after `config.rebuild_all` (#28994). For a view that keeps the
+    /// table until something it shows changes.
+    pub fn config_problems_stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.row_failures.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Snapshot the current `(copy -> source)` pairs (when active) and pre-rebuild `body_names` of
     /// each existing body-copying feature before a rebuild, without bumping `self.doc`'s `Arc`
     /// reference count, so newly added copies (e.g. when a pattern count parameter increases) can
@@ -4768,6 +4867,16 @@ impl Session {
 
     /// Variant of [`Session::settle_value_edit`] that returns the joint solver report from the refresh.
     pub(crate) fn settle_value_edit_with_joints(&mut self, solved_before: &SketchValues) -> Result<Option<solidcraft_doc::joints::Solution>> {
+        self.settle_value_edit_as(solved_before, Unsolvable::Refuse)
+    }
+
+    /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
+    /// sketch whose constraints the new values make conflict.
+    pub(crate) fn settle_value_edit_as(
+        &mut self,
+        solved_before: &SketchValues,
+        unsolvable: Unsolvable,
+    ) -> Result<Option<solidcraft_doc::joints::Solution>> {
         let before = self.active_sketch.zip(self.doc.marker).map(|_| self.model.state());
         let previous_copies = self.snapshot_copy_bodies();
         // The solved geometry each sketch had before the edit, for the shrink/fling checks
@@ -4808,6 +4917,11 @@ impl Session {
         if token_current {
             self.follow_design_token();
         }
+        // On a configuration switch (`Unsolvable::Keep`, #28994), the sketches a value edit would
+        // refuse keep their stored shape and are reported instead: by id, and as `<name>: <why>`.
+        let keep = unsolvable == Unsolvable::Keep;
+        let mut kept = std::collections::BTreeSet::new();
+        let mut kept_why = Vec::new();
         for r in &self.model.results {
             // A value a 3D dimension or point of this sketch cannot take (#10608) is refused like
             // one that conflicts; an error from upstream is not the edit's to refuse.
@@ -4817,6 +4931,10 @@ impl Session {
                 && !sk.wire_constraints.is_empty()
                 && let Err(e) = self.doc.apply_wire_values(&self.doc.evaluation_values(), &mut sk.clone())
             {
+                // Kept: the sketch failed, so it is reported with its error and never stored.
+                if keep {
+                    continue;
+                }
                 return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
             }
             if r.error.is_some()
@@ -4851,6 +4969,9 @@ impl Session {
                     }
                 };
                 if let Some(e) = offset_err {
+                    if keep {
+                        continue;
+                    }
                     return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name)));
                 }
             }
@@ -4859,11 +4980,22 @@ impl Session {
                 continue;
             }
             if !k.report.keeps_orientation() {
+                // A configuration is switched to anyway (#28994): the sketch keeps the shape it
+                // had, since a sketch that didn't solve is never stored as solved
+                // (`Model::edited_sketches`), and is reported as not solved.
+                if keep {
+                    continue;
+                }
                 let why = k.report.failure(|f| format!("its constraints would conflict ({f})"));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
                 let why = w.failure(|f| format!("its 3D constraints would conflict ({f})"));
+                if keep {
+                    kept.insert(r.id);
+                    kept_why.push(format!("{}: {why}", r.name));
+                    continue;
+                }
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             // The value changed this sketch and it still solves: refuse it the way `settle`
@@ -4872,19 +5004,25 @@ impl Session {
             if let Some(before_sketch) = solved_geometry.get(&r.id)
                 && let Some(why) = cmd::collapse_reason(before_sketch, &k.sketch)
             {
+                if keep {
+                    kept.insert(r.id);
+                    kept_why.push(format!("{}: {why}", r.name));
+                    continue;
+                }
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
         }
+        self.kept_sketches = kept_why;
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
         let refreshed_before = Arc::as_ptr(&self.doc) as usize;
-        let adopted = self.model.edited_sketches(&self.doc).next().is_some();
+        let adopted = self.model.edited_sketches(&self.doc).any(|s| !kept.contains(&s.feature));
         if adopted {
             if let Ok(mut index) = self.placement_index_cache.lock() {
                 *index = None;
             }
             self.forget_consumed_sketches();
             self.forget_dirty_answer();
-            self.model.adopt_solved_sketches_shared(&mut self.doc);
+            self.model.adopt_solved_sketches_shared_except(&mut self.doc, &kept);
         }
         if let Some(before) = before {
             self.keep_legacy_extrude_profiles(&before);
@@ -5859,7 +5997,9 @@ impl Session {
                 state
             },
             plugin_forms_interactive: self.plugin_forms_interactive,
+            libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
+            declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,
@@ -5879,6 +6019,8 @@ impl Session {
             config_baseline: self.config_baseline.clone(),
             study_model_baseline: None,
             row_models: self.row_models.clone(),
+            row_failures: self.row_failures.clone(),
+            kept_sketches: self.kept_sketches.clone(),
             drag_preview: None,
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
@@ -6098,7 +6240,9 @@ impl Session {
                 state
             },
             plugin_forms_interactive: self.plugin_forms_interactive,
+            libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
+            declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: None,
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,
@@ -6117,6 +6261,8 @@ impl Session {
             config_baseline: None,
             study_model_baseline: None,
             row_models: Vec::new(),
+            row_failures: std::collections::BTreeMap::new(),
+            kept_sketches: Vec::new(),
             drag_preview: None,
             play_preview: None,
             world_cache: Default::default(),
@@ -7036,6 +7182,8 @@ impl Session {
         self.config_baseline = computed.config_baseline;
         self.study_model_baseline = computed.study_model_baseline;
         self.row_models = computed.row_models;
+        self.row_failures = computed.row_failures;
+        self.kept_sketches = computed.kept_sketches;
         // Joints the computation hid (an import's rigid group) stay hidden.
         for j in computed.visibility.hidden_joints {
             if !self.visibility.hidden_joints.contains(&j) {
@@ -7389,6 +7537,16 @@ mod world_placement_cache_tests;
 
 /// Per sketch feature: its parameter-driven dimensions' values (see [`own_values`]).
 pub(crate) type SketchValues = std::collections::BTreeMap<u64, std::collections::BTreeMap<String, f64>>;
+
+/// What a value edit does with a sketch whose constraints the new values make conflict
+/// ([`Session::settle_value_edit_as`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Unsolvable {
+    /// Refuse the edit, leaving the values as they were: a parameter edit.
+    Refuse,
+    /// Go ahead; the sketch keeps its last solved shape: a configuration switch (#28994).
+    Keep,
+}
 
 /// What each drawing dimension last read, by drawing and dimension.
 pub(crate) type DimensionValues = std::collections::BTreeMap<(u64, u64), f64>;
