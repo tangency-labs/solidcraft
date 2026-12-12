@@ -263,20 +263,29 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions,
             count_expression,
         };
-        let copies_before: Vec<String> =
-            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect();
+        // Only a sketch a thin extrude follows has curves to take out of it, so only then are the
+        // copies' ids collected.
+        let followed = sketch_id.filter(|id| {
+            doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == *id))
+        });
+        let copies_before: Vec<String> = if followed.is_some() {
+            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect()
+        } else {
+            Vec::new()
+        };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
         // A pattern that now makes fewer copies deletes their curves: a thin extrude that followed
         // them stops following them instead of failing on an unknown curve (#30887).
-        if let Some(sketch_id) = sketch_id {
-            let gone: Vec<&String> = copies_before.iter().filter(|id| sk.curve_index(id).is_none()).collect();
+        if let Some(sketch_id) = followed {
+            let now: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
+            let gone: std::collections::HashSet<&str> = copies_before.iter().map(String::as_str).filter(|id| !now.contains(id)).collect();
             if !gone.is_empty() {
                 for f in &mut doc.features {
                     if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
                         && sketch.0 == sketch_id
                     {
-                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c)).cloned().collect();
+                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
                         if !kept.is_empty() {
                             thin.curves = kept;
                         }
