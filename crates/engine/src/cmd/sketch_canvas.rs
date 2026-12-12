@@ -1192,7 +1192,7 @@ mod tests {
     }
 
     /// #18422: a decal on a curved face says the face is curved, not that it no longer exists;
-    /// a point that is on no face still gets the old words.
+    /// a point that is on no face says where it is (it was picked off every face, not lost).
     #[test]
     fn a_decal_on_a_curved_face_says_the_face_is_curved() {
         let mut s = Session::default();
@@ -1201,7 +1201,8 @@ mod tests {
         assert!(curved.contains("curved or is not an exact plane"), "{curved}");
         assert!(!curved.contains("no longer exists"), "{curved}");
         let nowhere = s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [100, 100, 100], "width": 5})).unwrap_err().to_string();
-        assert!(nowhere.contains("no longer exists"), "{nowhere}");
+        assert!(nowhere.contains("no face of a body is at [100, 100, 100]"), "{nowhere}");
+        assert!(!nowhere.contains("no longer exists"), "{nowhere}");
         // The flat end of the same cylinder still takes a decal.
         assert!(s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [0, 0, 10], "width": 5})).is_ok());
     }
