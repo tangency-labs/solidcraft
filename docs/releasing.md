@@ -110,7 +110,8 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
      another account, a fork or another branch name, or with any other change, runs the normal
      pull request CI.
    - The merge batch takes a release PR alone, directly on `main` (`batch/<id>-release-jump`).
-     When the batch is that head merged onto the very `main` it was cut from, Select checks says so
+     When the batch is that head on the very `main` it was cut from (a merge commit or a
+     fast-forward; the batch's tree is what is checked), Select checks says so
      and `ci` passes without running anything: the result is tested `main` plus the deterministic
      version bump and fold. If `main` moved since the cut, the batch fails and asks for a re-cut:
      run steps 2 and 3 again on current `main` and push. The release build itself proves it

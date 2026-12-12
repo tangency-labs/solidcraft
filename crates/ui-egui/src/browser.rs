@@ -654,11 +654,15 @@ pub(crate) fn bodies_of_component(app: &SolveApp, id: u64) -> Vec<String> {
         world.bodies.iter().map(|b| b.name.clone()).collect()
     } else {
         let mut names = Vec::new();
-        let path = app.session.doc.first_path(id);
-        if !path.is_empty()
-            && let Ok(more) = app.session.occurrence_bodies(&path, true)
-        {
-            names.extend(more);
+        // Every placement of the component (#30679): a component shown in several places hides
+        // and shows through all of them, the way its Delete reaches all, not just the first.
+        let paths = app.session.doc.component_placement_paths(id).unwrap_or_else(|| vec![app.session.doc.first_path(id)]);
+        for path in &paths {
+            if !path.is_empty()
+                && let Ok(more) = app.session.occurrence_bodies(path, true)
+            {
+                names.extend(more);
+            }
         }
         names.extend(crate::context_menu::component_bodies(app, id));
         names
@@ -3043,7 +3047,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
     }
     for (k, name, icon, thing) in items {
         // An origin plane by the name the preferences give it; its key stays the id.
-        let label = app.preferences.origin_plane_names.label(k);
+        let label = app.preferences.origin_plane_names.facing(&app.cam).label(k);
         let visible = !app.session.visibility.hidden_origin.contains(&name);
         let sel = match icon {
             "plane" => Some(Sel::Plane { name: name.clone(), feature: None }),

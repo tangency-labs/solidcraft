@@ -2214,6 +2214,12 @@ pub fn to_active_frame(s: &Session, kind: &mut FeatureKind) {
     to_active_frame_geometry(s, kind);
 }
 
+/// Whether [`to_active_frame`] moves a new feature: the active component is placed somewhere
+/// other than where it is modelled, and the command's picks are still in the world.
+pub fn moves_into_active_frame(s: &Session) -> bool {
+    s.active_component != 0 && !crate::frames::mapped() && !solidcraft_doc::is_identity(&s.active_component_frame())
+}
+
 /// The active component's frame from world coordinates, for a command whose picks `frames` maps
 /// but whose other geometry is still in the world: a sweep's path on a body's edges and the
 /// direction its profile follows.

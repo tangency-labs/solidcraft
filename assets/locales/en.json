@@ -3320,7 +3320,7 @@
   "help.surface.blend": "Creates a surface that bridges the edges of two bodies, tangent or curvature continuous to both. Use it to join two surfaces smoothly across a gap.",
   "help.surface.boundary": "Creates a surface filling a loop of two to four sketch curves, or a network of curves. Use it for free-form panels defined by their edges.",
   "help.surface.chamfer": "Bevels the seam between two surface bodies: each surface is cut where the other meets it, the kept pieces are sewn together and the seam is chamfered, by one distance, two distances or a distance and an angle. The points you pick choose the side of each surface to keep.",
-  "help.surface.extend": "Lengthens a surface past its edges, by a distance or up to a plane or face. Use it so that surfaces overlap before you trim or stitch them.",
+  "help.surface.extend": "Lengthens a surface past its edges, by a distance or up to a plane or face; the Law type leaves the edges at an angle you set, trimmed edges too. Use it so that surfaces overlap before you trim or stitch them.",
   "help.surface.extrude": "Pushes sketch curves or profiles along a distance into a surface, walls only, without caps. Use it for thin walls and for cutting or splitting tools.",
   "help.surface.fair": "Smooths the inside of free-form faces while their edges stay put. Use it to even out bumps and wavy reflections in a surface.",
   "help.surface.fillet": "Rounds the seam between two surface bodies with a rolling ball: each surface is cut where the other meets it, the kept pieces are sewn together and the seam is filleted. The points you pick choose the side of each surface to keep.",

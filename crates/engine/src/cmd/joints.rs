@@ -93,7 +93,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&AS_BUILT_CONTRACT)
         .output(output_schema_for::<JointAddedResult>)
         .params(
-        "type, a: occurrence, b: occurrence (stay where they are); at?: joint origin (default: b's origin) — the joint's frame; one on a or b is kept on its face or hole there, so the joint follows it as the design changes; \
+        "type, a: occurrence, b: occurrence (stay where they are); at?: joint origin (default: b's origin) — the joint's frame; one on a or b is kept on its face or hole there, so the joint follows it as the design changes (a circle's: with the other part's hole or pin centred there on the same axis, if it has one); \
          name?; limits?: [[min, max] | null…]; quiet?: bool",
     ),
     CommandSpec::new("joint.rigid_group", "Rigid Group", crate::checked!("joint.rigid_group", rigid_group)).begins_edit()
@@ -2480,28 +2480,48 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // An origin on A or B is kept as it is on that side, so the joint follows its face or hole
     // as the design changes; the other side holds the frame where it is now.
-    let side = |occ: u64| -> Result<Snap> {
+    let held = |occ: u64| -> Result<JointOrigin> {
+        let frame = s.doc.frame_in_occurrence(occ, &w).ok_or_else(|| bad(cmd, "occurrence transform"))?;
+        Ok(JointOrigin::new(occ, frame))
+    };
+    let side = |occ: u64| -> Result<JointOrigin> {
         match &at {
-            Some(o) if o.occurrence == occ => Ok(o.snap.clone()),
-            _ => s.doc.frame_in_occurrence(occ, &w).ok_or_else(|| bad(cmd, "occurrence transform")),
+            Some(o) if o.occurrence == occ => Ok(o.clone()),
+            _ => held(occ),
         }
     };
-    let fa = side(oa)?;
-    let fb = side(ob)?;
+    let (mut a, mut b) = (side(oa)?, side(ob)?);
+    // A round origin on one side: the other side's own hole or pin centred there on the same
+    // axis is kept too, so the joint follows the holes of both parts.
+    let mut turn = None;
+    if let Some(o) = at.as_ref().filter(|o| matches!(o.snap, Snap::CircleCenter { .. }) && oa != ob) {
+        let other = if o.occurrence == oa { Some((ob, false)) } else { (o.occurrence == ob).then_some((oa, true)) };
+        if let Some((occ, on_a)) = other
+            && let Some((snap, flip, angle)) = coaxial_end(s, kind, occ, &w, on_a)
+        {
+            if on_a {
+                a = JointOrigin::new(occ, snap);
+            } else {
+                b = JointOrigin::new(occ, snap);
+            }
+            turn = Some((flip, angle));
+        }
+    }
     let id = s.doc_mut().allocate_id()?;
     let name = new_joint_name(s, p, kind);
     let n = kind.dofs().len();
+    let (flip, angle) = turn.unwrap_or((true, 0.0));
     let j = Joint {
         id,
         name,
         kind,
-        a: JointOrigin::new(oa, fa),
-        b: JointOrigin::new(ob, fb),
+        a,
+        b,
         values: vec![0.0; n],
         limits: limits_param(s, p, kind, cmd)?,
-        flip: true, // as built: the origins coincide as they are, not mated
+        flip, // as built (true): the origins coincide as they are, not mated
         offset: 0.0,
-        angle: 0.0,
+        angle,
         suppressed: false,
         exprs: JointExprs { limits: limit_exprs(p), ..Default::default() },
         offset_xy: [0.0; 2],
@@ -2513,6 +2533,37 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         dynamics: Vec::new(),
     };
     add_joint(s, j, p)
+}
+
+/// For an as-built joint whose round origin, at world frame `w`, is on the other side: the round
+/// end of occurrence `occ`'s own part centred at `w` on the same axis (its hole or pin there),
+/// with the flip and angle that keep both parts where they are. None when there is none, or
+/// when it would change how the joint moves: the motion runs in A's frame, so a new A side
+/// must leave it as it was (any for a rigid joint; one turned about z for a revolute, slider
+/// or cylindrical joint).
+fn coaxial_end(s: &Session, kind: JointKind, occ: u64, w: &solidcraft_doc::Mat, on_a: bool) -> Option<(Snap, bool, f64)> {
+    if kind.is_relation() {
+        return None;
+    }
+    let st = s.model.state();
+    let t = solidcraft_doc::mat_inverse(&joints::occurrence_world(&s.doc, occ))?;
+    let centre = solidcraft_doc::apply_point(&t, Vec3::new(w[3][0], w[3][1], w[3][2]));
+    let snap = joints::round_end_at(&s.doc, &st, component_of(s, occ), centre)?;
+    let found = s.doc.origin_world(&st, &JointOrigin::new(occ, snap.clone())).ok()?;
+    // B's joint frame in A's, as the parts sit now: a turn about z, mated or not.
+    let (fa, fb) = if on_a { (&found, w) } else { (w, &found) };
+    let r = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(fa)?, fb);
+    let flip = r[2][2] > 0.0;
+    let angle = r[0][1].det_atan2(r[0][0]);
+    // What the joint's flip and angle give (`joints::flip_of`), against what the parts have.
+    let (sn, c) = angle.det_sin_cos();
+    let z = if flip { 1.0 } else { -1.0 };
+    let want = [[c, sn, 0.0], [-sn * z, c * z, 0.0], [0.0, 0.0, z]];
+    let turned = want.iter().zip(&r).all(|(col, got)| col.iter().zip(got).all(|(a, b)| (a - b).abs() < 1e-8));
+    let at_centre = r[3].iter().take(3).all(|v| v.abs() < 1e-6);
+    let keeps_motion =
+        !on_a || kind == JointKind::Rigid || (flip && matches!(kind, JointKind::Revolute | JointKind::Slider | JointKind::Cylindrical));
+    (turned && at_centre && keeps_motion).then_some((snap, flip, angle))
 }
 
 fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
