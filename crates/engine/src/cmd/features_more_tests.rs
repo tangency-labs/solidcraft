@@ -878,6 +878,34 @@ fn rib_along_the_sketch_normal_reaches_the_body() {
 }
 
 #[test]
+fn rib_and_web_warn_when_normal_direction_ignores_extend() {
+    let mut setup = Session::default();
+    run(&mut setup, "solid.box", json!({"length": 60, "width": 40, "height": 25, "center": [0, 0, 12.5], "body_name": "Box"}));
+    run(&mut setup, "solid.shell", json!({"faces": [[0, 0, 25]], "thickness": 2, "body": "Box"}));
+    run(&mut setup, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "RibSketch"}));
+    run(&mut setup, "sketch.line", json!({"points": [[-10, 8], [10, 8]], "ids": ["l1"]}));
+    run(&mut setup, "sketch.finish", json!({}));
+
+    for command in ["solid.rib", "solid.web"] {
+        for extend in [None, Some(false), Some(true)] {
+            let mut s = setup.scratch();
+            let mut params = json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 1.5, "direction": "normal"});
+            if let Some(extend) = extend {
+                params["extend"] = json!(extend);
+            }
+            let reply = run(&mut s, command, params);
+            if extend == Some(true) {
+                assert!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Extend ends")), "{command}: {reply}");
+            } else {
+                assert_eq!(reply["warning"], Value::Null, "{command}: {reply}");
+            }
+            // The open box holds 13,632 mm³. The wall adds 20 × 1.5 × 18 mm³.
+            assert!(rel(volume(&mut s), 14_172.0) < 1e-6, "{command}: {extend:?}");
+        }
+    }
+}
+
+#[test]
 fn rib_along_the_sketch_normal_stops_at_a_thin_plate() {
     // A 0.5 thick plate 3.8 behind the sketch (y = -6.2..-5.7) and a 300 long block far
     // beyond it. Steps of the block's size (about 1.5) passed over the plate and ran the rib
