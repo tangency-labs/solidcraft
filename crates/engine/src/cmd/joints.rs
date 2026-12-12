@@ -113,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          and fixed) → values: [{name, value, unit: deg|mm, limits}] as joint.list gives them; requested: the values asked for, in the same form; \
          held: [{name, requested, value, unit, why}] for each driven value that ended up elsewhere (a motion link sets it, as a screw's \
          travel follows its turn; a limit; contact; a closed loop); warnings?: [string] (one for each value asked for beyond its limits, which holds it at the limit); moved: whether any occurrence moved; \
-         reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded → unconnected: \
+         reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded (nothing is stored) → unconnected: \
          the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo); stop_at_budget?: bool (default false: a contact check past its sample or work budget fails the drive; true: the drive stops at the last placement checked clear → stopped_by_budget {budget: samples|work|intersections, fraction})",
     ),
     CommandSpec::new("joint.reach", "Reach Point", crate::checked!("joint.reach", reach))
@@ -433,13 +433,10 @@ pub(super) fn place_holding(s: &mut Session, held: &joints::Held) -> joints::Sol
     resolve_with_analysis(s, held, joints::Analysis::Placement, false)
 }
 
-/// [`place_holding`] with the joined groups nothing fixed reaches left where the design has them:
-/// a drive (or a motion behind it) moves nothing in a floating chain, though a solve places the
-/// chain's parts (#26373). The solve's answer for the chain stays in the solution.
-pub(super) fn place_grounded(s: &mut Session, held: &joints::Held) -> joints::Solution {
-    let sol = solution(s, held, joints::Analysis::Placement).grounded_placements();
-    apply_solution(s, &sol, false);
-    sol
+/// A drive applies only placements reached from ground. Keep the information about
+/// floating chains so the caller can also leave their joint values alone.
+pub(super) fn drive_solution(s: &Session, held: &joints::Held) -> joints::Solution {
+    solution(s, held, joints::Analysis::Placement).grounded_placements()
 }
 
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
@@ -467,7 +464,7 @@ fn resolve_with_analysis(s: &mut Session, held: &joints::Held, analysis: joints:
 /// something moved.
 /// Applies the solve. A part it moves loses its move not captured, which would hide where the
 /// joints put it; a shown exploded view's placement of a moved part follows it (#25873).
-fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
+pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_base: bool) {
     // `placed`: the copies flexible occurrences of linked subassemblies have of their parts.
     if !sol.world.is_empty() || !sol.placed.is_empty() {
         // Copied only once the solution writes to it: most solves (each joint `joint.rigid_group`
@@ -2681,16 +2678,7 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
     let (r, drive_sol) = if hold {
         (json!({"stopped_by_contact": null, "stopped_by_loop": null}), None)
     } else {
-        let doc = s.doc_mut();
-        let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };
-        joints::clamp(j, &mut q);
-        // Moved as far toward `q` as contact sets and closed loops allow. Values left out of
-        // `values` are not driven: in a closed loop they follow.
-        // Driving moves the joint by hand: the values driven drop their expressions (an expression
-        // given here is worked out once, as contact or a loop may stop the motion short of it).
-        for &i in &driven {
-            j.exprs.set_value(i, None);
-        }
+        joints::clamp(joint, &mut q);
         let stop_at_budget = bool_(p, "stop_at_budget").unwrap_or(false);
         let (r, sol) = if let Some(index) = index {
             super::motion::drive_joint_index(s, id, q, index, stop_at_budget)?
@@ -2757,6 +2745,14 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
         out.requested = Some(named_value_list(j, &requested));
+        if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
+            out.reason = Some(why);
+            out.unconnected = unconnected;
+            if out.unconnected.is_some() {
+                // A refused drive did not reach a limit, even if asked to go past one.
+                return reply(cmd, out);
+            }
+        }
         // A value asked for beyond a limit is held at it: say so (#24243).
         for &i in &driven {
             if let Some(past) = requested.get(i).and_then(|v| super::limit_warnings::beyond(j, i, *v)) {
@@ -2772,16 +2768,13 @@ fn drive(s: &mut Session, p: &Value) -> Result<Value> {
         let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
         if let Some(first) = held.first()
             && !out.moved
+            && out.reason.is_none()
         {
             out.reason = Some(first.why.clone());
         }
         if !held.is_empty() {
             out.held = Some(held);
         }
-    }
-    if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
-        out.reason = Some(why);
-        out.unconnected = unconnected;
     }
     reply(cmd, out)
 }
