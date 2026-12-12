@@ -1697,7 +1697,8 @@ impl OffsetSurface {
     /// generic body differentiates the offset there, which is not degenerate with the exact
     /// limit, and reads the normal from the wrong pairing of its derivatives (reversed on a
     /// `u` side, off by `d * (n_uv . n) / |B_uv|` on a general pole). `None` where no limit
-    /// applies, where an extension is in use, or for a zero offset.
+    /// applies, where an extension is in use, for a zero offset, and where any of its
+    /// evaluations fails (the generic body answers, or reports, as before).
     fn clamped_pole_normal(
         &self,
         k: &Kernel,
@@ -1712,7 +1713,8 @@ impl OffsetSurface {
         if use_ext || offset_distance == 0.0 {
             return Ok(None);
         }
-        let m = base.evaluate_simple(
+        // an error of the probe below is the generic body's to report, as before
+        let Ok(m) = base.evaluate_simple(
             k,
             uv,
             HOD + 1,
@@ -1723,7 +1725,9 @@ impl OffsetSurface {
                 only_upper_half: true,
                 non_zero_tangents: false,
             },
-        )?;
+        ) else {
+            return Ok(None);
+        };
         let d = |i: usize, j: usize| -> Result<Vec3> {
             if i + j > HOD + 1 {
                 return Err(Failure::new(
@@ -1736,7 +1740,10 @@ impl OffsetSurface {
             }
             at(&m, i, j)
         };
-        let tol = 10.0 * EFF_ZERO * (1.0 + d(0, 0)?.max_dimension());
+        let Ok(b) = d(0, 0) else {
+            return Ok(None);
+        };
+        let tol = 10.0 * EFF_ZERO * (1.0 + b.max_dimension());
         let mut scratch = [Vec3::UNDEF; MAT_LEN];
         let limit = collapsed_pole_limit(
             k,
@@ -1751,13 +1758,11 @@ impl OffsetSurface {
             tol,
             offset_distance,
             &mut scratch,
-        )?;
-        if limit.is_none() {
+        );
+        if !matches!(limit, Ok(Some(_))) {
             return Ok(None);
         }
-        self.surface
-            .evaluate_normal(k, uv, u_side, v_side)
-            .map(Some)
+        Ok(self.surface.evaluate_normal(k, uv, u_side, v_side).ok())
     }
 
     /// [`OffsetSurface::evaluate_normal`], storing an extension its evaluations make.
