@@ -5050,8 +5050,20 @@ impl Session {
             }
         }
         for (id, sketch) in updated {
+            // A thin wall follows the copies the pattern makes now, as when the pattern itself is
+            // edited (#30887).
+            let followed = self
+                .doc
+                .features
+                .iter()
+                .any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == id));
+            let before = if followed { self.doc.sketch(id).map(|old| old.patterns.clone()).unwrap_or_default() } else { Vec::new() };
+            let after = followed.then(|| sketch.clone());
             // design-only: a parameter edit rewrites the design's pattern-quantity sketches.
             *self.doc_mut().sketch_mut(id)? = sketch;
+            if let Some(after) = after {
+                follow_thin_copies(&mut self.doc_mut().features, id, &before, &after);
+            }
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
@@ -8033,6 +8045,52 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *next_component_color_index == b.next_component_color_index
         && *plane_extents == b.plane_extents
         && *view_frame == b.view_frame
+}
+
+/// The thin extrudes on sketch `sketch` follow its patterns' copies when a pattern makes a
+/// different number of them (#30887): `before` is the patterns as they were, `after` the sketch
+/// now. A wall that ran along every copy of a pattern's curve (or along that curve itself, when
+/// the pattern had no copies) runs along each copy made now as well; the copies no longer made
+/// leave it, instead of failing on an unknown curve. A wall that would follow none keeps its
+/// curves, and its error names the one missing.
+pub(crate) fn follow_thin_copies(
+    features: &mut [solidcraft_doc::Feature],
+    sketch: u64,
+    before: &[solidcraft_sketch::SketchPattern],
+    after: &solidcraft_sketch::Sketch,
+) {
+    for f in features {
+        let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind else { continue };
+        if on.0 != sketch {
+            continue;
+        }
+        let mut curves = thin.curves.clone();
+        for old in before {
+            let Some(new) = after.patterns.iter().find(|p| p.id == old.id) else { continue };
+            // The pattern's own curves, in the order each copy lists its copies of them.
+            let seeds: Vec<&String> = old.entities.iter().filter(|id| after.curve_index(id).is_some()).collect();
+            let slots = old.instances.iter().chain(&new.instances).map(|i| i.curves.len()).max().unwrap_or(0);
+            for slot in 0..slots {
+                let followed = if old.instances.is_empty() {
+                    seeds.get(slot).is_some_and(|seed| thin.curves.contains(seed))
+                } else {
+                    old.instances.iter().all(|i| i.curves.get(slot).is_some_and(|c| thin.curves.contains(c)))
+                };
+                if followed {
+                    for c in new.instances.iter().filter_map(|i| i.curves.get(slot)) {
+                        if !curves.contains(c) {
+                            curves.push(c.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let copied = |c: &String| before.iter().any(|p| p.instances.iter().any(|i| i.curves.contains(c)));
+        let kept: Vec<String> = curves.into_iter().filter(|c| after.curve_index(c).is_some() || !copied(c)).collect();
+        if !kept.is_empty() {
+            thin.curves = kept;
+        }
+    }
 }
 
 /// Store `pins` (sketch, link, vertex name, edge name) on the links they name: a name the link
