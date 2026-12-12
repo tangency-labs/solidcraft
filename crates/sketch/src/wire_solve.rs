@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 
+use cad_geom::det::DetMath;
+
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -168,8 +170,8 @@ impl OriginPlane {
     }
 }
 
-/// A plane of the model a 3D constraint is held to (#10616): an origin or construction plane by
-/// name (`LinkSource::Plane`), or a planar face of a body (`LinkSource::Face`, kept by its face
+/// A plane of the model a 3D constraint is held to (#10616): an origin plane by name
+/// (`LinkSource::Plane`), a construction plane by id (`LinkSource::ConstructionPlane`), or a planar face of a body (`LinkSource::Face`, kept by its face
 /// name like other face references). The document resolves it, exactly, whenever the sketch's
 /// links are refreshed; until then it is unresolved and the constraint does not solve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -492,7 +494,7 @@ impl WireConstraintKind {
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
-                u.cross(v).len().atan2(u.dot(v))
+                u.cross(v).len().det_atan2(u.dot(v))
             }
             WireConstraintKind::Radius { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -912,12 +914,13 @@ impl Sketch {
     }
 
     /// The fit point a reference names: `<wire>.start`, `<wire>.end`, `<wire>.through` (an
-    /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id.
+    /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id. `@` works
+    /// like `.` (`<wire>@<n>`, the notation `sketch.move` documents, #31004).
     pub fn wire_point(&self, r: &str) -> Option<WirePoint> {
         if let Some(w) = self.drawn_wire(r).filter(|w| w.fit.len() == 1) {
             return Some(WirePoint { wire: w.id.clone(), index: 0 });
         }
-        let (id, role) = r.rsplit_once('.')?;
+        let (id, role) = r.rsplit_once(['.', '@'])?;
         let w = self.drawn_wire(id)?;
         let n = w.fit.len();
         let index = match role {
@@ -2080,7 +2083,7 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         return bad("a 3D curve fixed in the world cannot be held to a component-space model plane".into());
     }
     if let Some(m) = k.model_plane()
-        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::Face { .. })
+        && !matches!(m.source, crate::LinkSource::Plane { .. } | crate::LinkSource::ConstructionPlane { .. } | crate::LinkSource::Face { .. })
     {
         return bad("a 3D constraint is held to an origin or construction plane or a planar model face".into());
     }

@@ -633,6 +633,18 @@ pub fn ray_meets_box(
     )
 }
 
+/// Whether `point` may lie within `reach` of a point the box from `min` to `max` holds up to the
+/// rounding of working it out, through [`Extent3d::may_reach_point`]: `false` only when it lies
+/// farther than that, with a margin for rounding, on some axis. Conservative (`true`) on an empty
+/// box, numbers that are not finite, a negative `reach` and huge coordinates.
+#[must_use]
+pub fn point_may_reach_box(min: [f64; 3], max: [f64; 3], point: [f64; 3], reach: f64) -> bool {
+    let [min_x, min_y, min_z] = min;
+    let [max_x, max_y, max_z] = max;
+    Extent3d::from_bounds(min_x, min_y, min_z, max_x, max_y, max_z)
+        .may_reach_point(vec3(point), reach)
+}
+
 /// Where the forward ray from `origin` along `direction` enters the box from `min` to `max`,
 /// inflated as [`ray_meets_box`] inflates it, through [`Extent3d::ray_entry`]: the distance
 /// along the ray (whatever the length of `direction`), 0 from inside, `None` exactly where
@@ -715,6 +727,15 @@ pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
 pub fn same_sense(direction: [f64; 3], like: [f64; 3]) -> Option<[f64; 3]> {
     let d = vec3(direction).with_sense_of(vec3(like))?;
     Some([d.x, d.y, d.z])
+}
+
+/// The least turn taking direction `from` onto `to`: the unit axis it turns about, along `from` ×
+/// `to`, and its angle, 0 to pi. Where they are parallel or opposite (the cross product no longer
+/// than 1e-9) the axis is one square to `from`, so a half turn about it reverses `from`. `None`
+/// when either has no length or a number not finite.
+pub fn turn_between(from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
+    let (axis, angle) = vec3(from).least_turn_to(vec3(to))?;
+    Some(([axis.x, axis.y, axis.z], angle))
 }
 
 /// Express a planar point in units of an axis-aligned chord, with its nose at x = 0, through the
@@ -888,6 +909,30 @@ mod tests {
         assert_eq!(same_sense([0.0; 3], [0.0, 1.0, 0.0]), None);
         assert_eq!(same_sense([0.0, 1.0, 0.0], [0.0; 3]), None);
         assert_eq!(same_sense([f64::NAN, 1.0, 0.0], [0.0, 1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn the_least_turn_between_two_directions_is_about_their_cross_product() {
+        let (axis, angle) = turn_between([1.0, 0.0, 0.0], [0.0, 2.0, 0.0]).unwrap();
+        assert_eq!(axis, [0.0, 0.0, 1.0]);
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+        assert_eq!(
+            turn_between([0.0, 3.0, 0.0], [0.0, 1.0, 0.0]),
+            Some(([0.0, 0.0, -1.0], 0.0))
+        );
+        // Opposite off the axes, with rounding noise: a half turn about an axis square to `from`.
+        let from = [0.36, 0.48, 0.8];
+        let to = [-0.36, -0.48, -0.800_000_000_000_000_2];
+        let (axis, angle) = turn_between(from, to).unwrap();
+        assert!((angle - std::f64::consts::PI).abs() < 1e-7, "{angle}");
+        let along = axis[0] * from[0] + axis[1] * from[1] + axis[2] * from[2];
+        let squared = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+        assert!(
+            along.abs() < 1e-12 && (squared - 1.0).abs() < 1e-12,
+            "{axis:?}"
+        );
+        assert_eq!(turn_between([0.0; 3], [0.0, 1.0, 0.0]), None);
+        assert_eq!(turn_between([0.0, 1.0, 0.0], [f64::NAN, 0.0, 0.0]), None);
     }
 
     #[test]
@@ -1438,5 +1483,16 @@ mod tests {
             ),
             Some(0.0)
         );
+    }
+
+    /// The box test is the kernel's ([`Extent3d::may_reach_point`], tested there), on the box
+    /// and point as given (#29324).
+    #[test]
+    fn point_may_reach_box_forwards_to_the_kernel() {
+        let (min, max) = ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+        assert!(point_may_reach_box(min, max, [11.0, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [11.1, 5.0, 5.0], 1.0));
+        assert!(!point_may_reach_box(min, max, [5.0, 5.0, -2.0], 1.0));
+        assert!(point_may_reach_box(min, max, [f64::NAN, 5.0, 5.0], 1.0));
     }
 }

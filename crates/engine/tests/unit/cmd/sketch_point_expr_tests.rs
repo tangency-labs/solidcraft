@@ -1,6 +1,7 @@
 //! Sketch points placed by parameters: a coordinate typed as an expression fixes the point
 //! where it comes to, and the point follows the parameters without a dimension or a solve.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -225,8 +226,8 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
     let r = 7.5_f64;
     let e0 = Vec2::new(30.0, -12.0);
     // The tangent point left of origin -> E, and the arc on from it.
-    let a = e0.y.atan2(e0.x) + (r / e0.len()).acos();
-    let at = |t: f64| [r * t.cos(), r * t.sin()];
+    let a = e0.y.det_atan2(e0.x) + (r / e0.len()).det_acos();
+    let at = |t: f64| [r * t.det_cos(), r * t.det_sin()];
     run(&mut s, "sketch.point", json!({"point": ["ex", "ey"], "id": "e"}));
     run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "o"}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["o"], "fixed": true}));

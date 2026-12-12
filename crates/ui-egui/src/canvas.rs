@@ -7,6 +7,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use egui::{Color32, Pos2, Stroke, vec2};
 use solidcraft_engine::Sel;
@@ -19,6 +20,43 @@ use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::viewport::{Proj, projected_polygon};
 use solidcraft_theme::Tokens;
+
+/// The offset handle's exact normal, kept for the one face and model currently drawn.
+struct OffsetHandleNormal {
+    model: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    body: String,
+    face: usize,
+    point: Vec3,
+    normal: Option<Vec3>,
+}
+
+thread_local! {
+    static OFFSET_HANDLE_NORMAL: std::cell::RefCell<Option<OffsetHandleNormal>> = const { std::cell::RefCell::new(None) };
+}
+
+fn offset_handle_normal(model: &std::sync::Arc<solidcraft_engine::doc::ModelState>, picked: &Sel) -> Option<Vec3> {
+    let Sel::Face { body, index, point } = picked else { return None };
+    let model_key = std::sync::Arc::downgrade(model);
+    OFFSET_HANDLE_NORMAL.with(|slot| {
+        if let Some(known) = slot.borrow().as_ref()
+            && std::sync::Weak::ptr_eq(&known.model, &model_key)
+            && known.body == *body
+            && known.face == *index
+            && known.point == *point
+        {
+            return known.normal;
+        }
+        let geometry = &model.body(body)?.body;
+        let at = |point| geometry.face_normal_at(*index, point).ok().flatten();
+        let normal = at(*point).or_else(|| {
+            let tolerance = geometry.size() * 1e-3 + 1e-6;
+            let on_face = geometry.point_lies_on_face(*index, *point, tolerance).ok()??;
+            at(on_face)
+        });
+        *slot.borrow_mut() = Some(OffsetHandleNormal { model: model_key, body: body.clone(), face: *index, point: *point, normal });
+        normal
+    })
+}
 
 /// Where the dialog's geometry is: a base point and, for values that can be dragged, the
 /// direction a growing value points.
@@ -186,8 +224,8 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
             let dir = by_sketch.first().and_then(|(sk, ids)| solidcraft_engine::doc::sketch_hole_direction(&st, *sk, ids, flip));
             (at, normal.or(dir.map(|d| -d)))
         }
-        // A curved face offsets along its outward normal where it was picked.
-        Kind::OffsetFaces { .. } => (at, normal.or_else(|| solidcraft_engine::doc::hole_direction_at(&st, at, &[]).map(|d| -d))),
+        // The picked face's own outward normal gives the direction of its offset.
+        Kind::OffsetFaces { .. } => (at, normal.or_else(|| offset_handle_normal(&st, first))),
         // A section's distance runs against the plane's normal, into the part from a face.
         Kind::Section { .. } => (at, crate::dialogs::section_cut(&app.session, d).ok().map(|(cut, _)| -cut.normal())),
         Kind::OffsetPlane { .. } => (at, normal),
@@ -216,7 +254,7 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         Kind::PatternRect { .. } => {
             let heading = pattern_heading(&d.extra, 0);
             let dir1 = match d.inputs.get(1).and_then(|i| i.items.first()) {
-                Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
+                Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
                 None => d.extra.get("dir1").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
             };
             (at, dir1.map(|n| n * heading))
@@ -242,7 +280,7 @@ fn pattern_dir2(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
     match &d.kind {
         Kind::PatternRect { .. } if d.pattern_reference_input(1).is_some() => None,
         Kind::PatternRect { .. } => match d.inputs.get(2).and_then(|i| i.items.first()) {
-            Some(x) => crate::dialogs::axis_of(app, x).map(|a| a.1),
+            Some(x) => crate::dialogs::picked_axis(app, x).map(|a| a.1),
             None => d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2])),
         }
         .map(|n| n * pattern_heading(&d.extra, 1)),
@@ -346,7 +384,7 @@ pub(crate) fn reference_height(app: &SolveApp, d: &Dialog, end: ObjectEnd, plane
 /// its own would, and keeps the one it has unless a later one is strictly nearer under
 /// `total_cmp`: that is `Iterator::min_by`'s rule, so ties, NaN and infinite distances pick
 /// the same triangle, and its distance is the same expression, so the same bits.
-pub(crate) fn edge_sides(m: &Mesh, index: usize, p: Vec3) -> Option<Vec<(Vec3, Vec3)>> {
+fn edge_sides(m: &Mesh, index: usize, p: Vec3) -> Option<Vec<(Vec3, Vec3)>> {
     let faces = m.edge_faces.get(index)?;
     if faces.is_empty() {
         return Some(Vec::new());
@@ -388,7 +426,7 @@ thread_local! {
 
 /// The outward direction between the two faces at an edge ([`edge_sides`]): the mean of their
 /// normals.
-pub(crate) fn edge_bisector(sides: &[(Vec3, Vec3)]) -> Option<Vec3> {
+fn edge_bisector(sides: &[(Vec3, Vec3)]) -> Option<Vec3> {
     sides.iter().fold(Vec3::ZERO, |sum, (n, _)| sum + *n).normalized()
 }
 
@@ -672,10 +710,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
                 crate::dialogs_move::drag(app, &mut d, g);
                 dragging = true;
-                // In Creative Mode the release applies the move, as OK would.
-                if g.done && crate::creative_mode::on(app) {
-                    d.confirm = true;
-                }
             } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
                 // A click on a handle, with no drag, still shows the value it drives.
                 crate::dialogs_move::show_handle_value(&mut d, handle);
@@ -686,11 +720,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         // once an axis is selected.
         let triad = crate::dialogs_move::triad(app, &d);
         let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
-        dragging |= rotation.is_some_and(|(_, changed, _)| changed);
-        // In Creative Mode letting go of Rotate's handle applies the move too.
-        if rotation.is_some_and(|(.., released)| released) && crate::creative_mode::on(app) {
-            d.confirm = true;
-        }
+        dragging |= rotation.is_some_and(|(_, changed)| changed);
         // The press on a handle queued giving the keyboard back to the field that had it before
         // (X Distance after a pick) once the pointer is idle. The box takes it for the dragged
         // value instead, so a number typed straight after the drag edits that axis.
@@ -703,7 +733,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         if let Some(t) = triad.as_ref() {
             place.handles = crate::gizmo::handles_region(proj, t);
         }
-        if let Some((end, ..)) = rotation {
+        if let Some((end, _)) = rotation {
             let grip = egui::Rect::from_center_size(end, vec2(20.0, 20.0));
             place.handles = Some(place.handles.map_or(grip, |triad| triad.union(grip)));
         }
@@ -717,7 +747,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             // Clear of the triad: its arrows reach LEN_PX and its rings RING of that, so a box
             // beside the centre would cover the handles the user is reaching for.
             let off = if triad.is_some() { vec2(crate::gizmo::LEN_PX as f32 + 16.0, -12.0) } else { vec2(16.0, -30.0) };
-            let box_at = rotation.map_or(bs + off, |(end, ..)| end + vec2(16.0, -12.0));
+            let box_at = rotation.map_or(bs + off, |(end, _)| end + vec2(16.0, -12.0));
             value_box_with(ui, label, value, box_at, focus || dragging, true, place);
         }
         app.dialog = Some(d);
@@ -845,7 +875,7 @@ impl MoveRotation {
     fn point(&self, angle: f64) -> Vec3 {
         let e1 = self.axis.any_perp();
         let e2 = self.axis.cross(e1);
-        self.centre + (e1 * angle.cos() + e2 * angle.sin()) * self.radius
+        self.centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * self.radius
     }
 }
 
@@ -861,9 +891,8 @@ fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation
 }
 
 /// Reuse the angular handle's snapping and edge-on projection for Move's selected axis and Rotate
-/// Member's line. The handle: where it is, whether the drag changed the angle, and whether it was
-/// let go.
-fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<(Pos2, bool, bool)> {
+/// Member's line.
+fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<(Pos2, bool)> {
     let r = move_rotation(app, d, proj)?;
     let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
     painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
@@ -894,8 +923,7 @@ fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
         name,
         angle,
     )?;
-    let released = ui.ctx().read_response(egui::Id::unique(("sc_rotator", name))).is_some_and(|r| r.drag_stopped());
-    Some((end, *angle != before, released))
+    Some((end, *angle != before))
 }
 
 /// Move/Copy Sketch Entities' triad at `pivot` moved so far, in the sketch's x, y and normal.
@@ -920,7 +948,7 @@ pub(crate) fn sketch_move_triad(app: &SolveApp, d: &Dialog, pivot: Vec3) -> Opti
     // The command turns the in-plane part about the centre, then moves it.
     let from = pivot - centre;
     let (u, v) = (from.dot(px), from.dot(py));
-    let (sin, cos) = turn.sin_cos();
+    let (sin, cos) = turn.det_sin_cos();
     let turned = pivot + px * ((u * cos - v * sin) - u) + py * ((u * sin + v * cos) - v);
     Some(crate::gizmo::Triad {
         center: turned + px * len(x) + py * len(y) + pn * dz,
@@ -969,7 +997,7 @@ fn sketch_move_drag(app: &SolveApp, d: &mut Dialog, t: &crate::gizmo::Triad, g: 
 /// A round step for dragged values at this zoom (1, 2 or 5 times a power of ten).
 pub fn snap_step(half_height: f64) -> f64 {
     let raw = (half_height / 40.0).max(1e-4);
-    let p = 10f64.powf(raw.log10().floor());
+    let p = 10f64.det_powf(raw.det_log10().floor());
     if raw / p < 2.0 {
         p
     } else if raw / p < 5.0 {
@@ -1951,7 +1979,146 @@ fn dropped(ctx: &egui::Context) -> Option<Pos2> {
     ctx.data(|d| d.get_temp::<Option<Pos2>>(box_dropped_id())).flatten().filter(|p| p.is_finite())
 }
 
-fn box_grip(ui: &mut egui::Ui, area: egui::Id) {
+/// How near the navigation bar (px, edge to edge) a dropped value box docks to it (#25568).
+const DOCK_SNAP: f32 = 24.0;
+/// The gap between a docked value box or command dialog and the navigation bar (px).
+const DOCK_GAP: f32 = 8.0;
+
+/// The side of the navigation bar a value box (#25568) or a command dialog is docked to. The
+/// value box's is kept in the `value_box_dock` preference, a dialog's per command in
+/// `dialog_dock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarDock {
+    Left,
+    Right,
+}
+
+impl BarDock {
+    pub(crate) fn from_pref(s: &str) -> Option<BarDock> {
+        match s {
+            "left" => Some(BarDock::Left),
+            "right" => Some(BarDock::Right),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn pref(dock: Option<BarDock>) -> &'static str {
+        match dock {
+            Some(BarDock::Left) => "left",
+            Some(BarDock::Right) => "right",
+            None => "",
+        }
+    }
+
+    fn other(self) -> BarDock {
+        match self {
+            BarDock::Left => BarDock::Right,
+            BarDock::Right => BarDock::Left,
+        }
+    }
+
+    /// The side `rect` was dropped beside `bar` on: its edge facing the bar within `snap` of the
+    /// bar's end (a little over it too), and level with the bar give or take `snap`.
+    pub(crate) fn beside(bar: egui::Rect, rect: egui::Rect, snap: f32) -> Option<BarDock> {
+        if !bar.is_positive() || !rect.is_finite() {
+            return None;
+        }
+        let (side, gap) =
+            if rect.center().x < bar.center().x { (BarDock::Left, bar.left() - rect.right()) } else { (BarDock::Right, rect.left() - bar.right()) };
+        let level = rect.bottom() + snap >= bar.top() && rect.top() <= bar.bottom() + snap;
+        (gap.abs() <= snap && level).then_some(side)
+    }
+
+    /// The side a box dropped at `rect` docks to, when it was dropped beside `bar`.
+    fn near(bar: egui::Rect, rect: egui::Rect) -> Option<BarDock> {
+        BarDock::beside(bar, rect, DOCK_SNAP)
+    }
+
+    /// Where a box of `size` sits docked to `bar` on this side, inside `view`, with the point of
+    /// it that faces the bar: a value that grows keeps that edge in place.
+    fn place(self, bar: egui::Rect, size: egui::Vec2, view: egui::Rect) -> (egui::Rect, egui::Align2) {
+        let (at, pivot) = match self {
+            BarDock::Left => (egui::pos2(bar.left() - DOCK_GAP, bar.center().y), egui::Align2::RIGHT_CENTER),
+            BarDock::Right => (egui::pos2(bar.right() + DOCK_GAP, bar.center().y), egui::Align2::LEFT_CENTER),
+        };
+        (keep_in_view(pivot.anchor_size(at, size), Some(view)), pivot)
+    }
+
+    /// The docked place: this side, or the other one when this side would cover the bar (a bar in
+    /// a corner, a narrow view), the command window or the manipulator's handles. None: neither
+    /// is clear, and the box takes its usual place this frame.
+    fn clear_place(self, bar: egui::Rect, size: egui::Vec2, view: egui::Rect, place: BoxPlace<'_>) -> Option<(egui::Rect, egui::Align2)> {
+        let blocked = |r: egui::Rect| {
+            r.intersects(bar)
+                || place.dialog.is_some_and(|d| r.intersects(d))
+                || place.handles.is_some_and(|h| r.intersects(h))
+                || place.handle_obstacles.iter().any(|h| r.intersects(*h))
+        };
+        [self, self.other()].into_iter().map(|side| side.place(bar, size, view)).find(|(r, _)| !blocked(*r))
+    }
+}
+
+fn box_dock_id() -> egui::Id {
+    egui::Id::unique("sc_canvas_box_dock")
+}
+
+/// The docked side from the preference (the app calls this every frame, like
+/// [`set_boxes_shown`]).
+pub(crate) fn set_box_dock(ctx: &egui::Context, dock: Option<BarDock>) {
+    ctx.data_mut(|d| d.insert_temp(box_dock_id(), dock));
+}
+
+fn box_dock(ctx: &egui::Context) -> Option<BarDock> {
+    ctx.data(|d| d.get_temp::<Option<BarDock>>(box_dock_id())).flatten()
+}
+
+/// A drop that docked or undocked the box, for the app to keep in the preference.
+pub(crate) fn take_box_dock_change(ctx: &egui::Context) -> Option<Option<BarDock>> {
+    ctx.data_mut(|d| d.remove_temp::<Option<BarDock>>(box_dock_id().with("changed")))
+}
+
+/// The navigation bar drawn at `rect` this frame: a value box dropped near it docks to it.
+pub(crate) fn note_nav_bar(ctx: &egui::Context, rect: egui::Rect) {
+    let frame = ctx.cumulative_frame_nr();
+    let id = box_dock_id().with(("bars", ctx.viewport_id()));
+    ctx.data_mut(|d| {
+        let bars = d.get_temp_mut_or_default::<Vec<(u64, egui::Rect)>>(id);
+        bars.retain(|(f, _)| f.saturating_add(1) >= frame);
+        bars.push((frame, rect));
+    });
+}
+
+/// The navigation bar in `view` drawn this frame or the last (the latest), if any. The bar is
+/// drawn after the value boxes, so mostly the last frame's.
+pub(crate) fn nav_bar_in(ctx: &egui::Context, view: egui::Rect) -> Option<egui::Rect> {
+    let frame = ctx.cumulative_frame_nr();
+    let bars = ctx.data(|d| d.get_temp::<Vec<(u64, egui::Rect)>>(box_dock_id().with(("bars", ctx.viewport_id())))).unwrap_or_default();
+    bars.into_iter().rev().find(|(f, r)| f.saturating_add(1) >= frame && r.is_positive() && view.intersects(*r)).map(|(_, r)| r)
+}
+
+/// How near the navigation bar (px, edge to edge) a command dialog dropped by its title docks
+/// beside it.
+pub(crate) const DIALOG_DOCK_SNAP: f32 = 32.0;
+
+/// Where a command dialog of `size` docked to `side` of `bar` sits: beside the bar, level with
+/// the bar's outer edge (its bottom for a bar at the bottom of `view`, its top for one at the
+/// top), growing away from it. The other side when this one has no room in `view`; None when
+/// neither has.
+pub(crate) fn dialog_by_bar(bar: egui::Rect, view: egui::Rect, side: BarDock, size: egui::Vec2) -> Option<egui::Rect> {
+    let top = bar.center().y < view.center().y;
+    [side, side.other()].into_iter().find_map(|s| {
+        let (x, pivot) = match (s, top) {
+            (BarDock::Left, false) => (bar.left() - DOCK_GAP, egui::Align2::RIGHT_BOTTOM),
+            (BarDock::Right, false) => (bar.right() + DOCK_GAP, egui::Align2::LEFT_BOTTOM),
+            (BarDock::Left, true) => (bar.left() - DOCK_GAP, egui::Align2::RIGHT_TOP),
+            (BarDock::Right, true) => (bar.right() + DOCK_GAP, egui::Align2::LEFT_TOP),
+        };
+        let r = pivot.anchor_size(egui::pos2(x, if top { bar.top() } else { bar.bottom() }), size);
+        (r.left() >= view.left() && r.right() <= view.right()).then_some(r)
+    })
+}
+
+fn box_grip(ui: &mut egui::Ui, area: egui::Id, view: egui::Rect) {
     let ctx = ui.ctx().clone();
     let shown = ctx.memory(|m| m.area_rect(area));
     // Registered before the label and field, so the field keeps its own presses. Inset: the box
@@ -1972,6 +2139,23 @@ fn box_grip(ui: &mut egui::Ui, area: egui::Id) {
         if let Some(to) = to {
             ctx.data_mut(|d| d.insert_temp(box_dropped_id(), Some(to)));
             ctx.request_repaint();
+        }
+        // With the bar hidden, a drop leaves the docked side as it was.
+        if grip.drag_stopped()
+            && let (Some(to), Some(r), Some(bar)) = (to, shown, nav_bar_in(&ctx, view))
+        {
+            let dock = BarDock::near(bar, egui::Rect::from_min_size(to, r.size()));
+            let changed = dock != box_dock(&ctx);
+            ctx.request_repaint();
+            ctx.data_mut(|d| {
+                if dock.is_some() {
+                    d.insert_temp(box_dropped_id(), None::<Pos2>);
+                }
+                if changed {
+                    d.insert_temp(box_dock_id().with("changed"), dock);
+                }
+                d.insert_temp(box_dock_id(), dock);
+            });
         }
     }
 }
@@ -2014,9 +2198,15 @@ fn value_box_full(
         let frame = ui.ctx().cumulative_frame_nr();
         ui.ctx().data_mut(|d| d.insert_temp(box_dropped_id().with("shown"), frame));
     }
+    let view = place.view.unwrap_or_else(|| ui.clip_rect());
     let pinned = main.then(|| dropped(ui.ctx())).flatten().map(|p| {
-        let (size, view) = (box_size(ui, area, label, note), place.view.unwrap_or_else(|| ui.clip_rect()));
+        let size = box_size(ui, area, label, note);
         (p.clamp(view.min, (view.max - size).max(view.min)), egui::Align2::LEFT_TOP)
+    });
+    let pinned = pinned.or_else(|| {
+        let (dock, bar) = (main.then(|| box_dock(ui.ctx())).flatten()?, nav_bar_in(ui.ctx(), view)?);
+        let (r, pivot) = dock.clear_place(bar, box_size(ui, area, label, note), view, place)?;
+        Some((pivot.pos_in_rect(&r), pivot))
     });
     // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
@@ -2046,7 +2236,7 @@ fn value_box_full(
         Container::show_backing(ui, frame, |ui| {
             ui.horizontal(|ui| {
                 if main {
-                    box_grip(ui, area);
+                    box_grip(ui, area, view);
                 }
                 let caption =
                     egui::RichText::new(solidcraft_ui_text::tr_label(label)).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_caption);
@@ -2059,7 +2249,8 @@ fn value_box_full(
                 let r = crate::ui_kit::canvas_value_field(ui, id, value, keep_tab, hint);
                 crate::params_dialog::complete(ui, &r, value);
                 if select_all {
-                    r.request_focus();
+                    // At every step of a drag (#25765).
+                    crate::ui_kit::hold_focus(&r);
                     let n = value.chars().count();
                     let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
                     st.cursor.set_char_range(Some(egui::text_selection::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
@@ -3389,7 +3580,7 @@ pub(crate) fn taper_limits((inward, outward): (f64, f64), height: f64) -> (f64, 
     if !(height > 1e-9) {
         return (-MAX, MAX);
     }
-    let at = |r: f64| (0.99 * r / height).atan().to_degrees().min(MAX);
+    let at = |r: f64| (0.99 * r / height).det_atan().to_degrees().min(MAX);
     (if inward.is_finite() { -at(inward) } else { -MAX }, if outward.is_finite() { at(outward) } else { MAX })
 }
 
@@ -3447,7 +3638,7 @@ fn taper_handle(
 ) {
     let t = Tokens::get();
     let l = span.len();
-    let end = foot + span + e * (l * angle.tan().clamp(-10.0, 10.0));
+    let end = foot + span + e * (l * angle.det_tan().clamp(-10.0, 10.0));
     let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return };
     let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
     handles.push(r.rect);
@@ -3464,7 +3655,7 @@ fn taper_handle(
         && let Some(s) = along(proj, p, foot + span, e)
     {
         crate::tool_modifiers::set_manipulator_dragging(true);
-        let mut deg = s.atan2(l).to_degrees();
+        let mut deg = s.det_atan2(l).to_degrees();
         let (lo, hi) = limits;
         if crate::tool_modifiers::manipulator_free() {
             deg = deg.clamp(lo, hi);
@@ -3548,7 +3739,7 @@ fn draw_revolve(
                 solidcraft_engine::doc::RevolveConvention::LegacyAxisStart => -direction.dot(extent.rotation_axis),
                 solidcraft_engine::doc::RevolveConvention::SketchNormal => 1.0,
             };
-            let at = |angle: f64| centre + (e1 * angle.cos() + e2 * angle.sin()) * radius;
+            let at = |angle: f64| centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * radius;
             let points: Vec<_> = (0..=48).filter_map(|i| proj.to_screen(at(extent.display_start + extent.sweep * i as f64 / 48.0))).collect();
             painter.add(egui::Shape::line(points, Stroke::new(2.0, Tokens::get().manipulator)));
             if let Some(end) = proj.to_screen(at(extent.display_start + extent.sweep)) {
@@ -3788,7 +3979,7 @@ fn draw_angle_plane(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, 
         let points: Vec<Pos2> = (0..=48)
             .filter_map(|i| {
                 let a = i as f64 * std::f64::consts::TAU / 48.0;
-                proj.to_screen(turn.centre + (turn.e1 * a.cos() + turn.e2 * a.sin()) * turn.radius)
+                proj.to_screen(turn.centre + (turn.e1 * a.det_cos() + turn.e2 * a.det_sin()) * turn.radius)
             })
             .collect();
         if points.len() > 1 {
@@ -4016,8 +4207,11 @@ fn revolve_display_extent(app: &SolveApp, d: &Dialog, axis: (Vec3, Vec3)) -> Opt
     let plane = profile_plane(app, *sketch)?;
     let to_mode = d.inputs.iter().any(|input| input.label == "To Object");
     let to = if to_mode {
-        let point = crate::dialogs::object_point(&d.inputs, "To Object")?;
-        Some(Vec3::new(point.get(0)?.as_f64()?, point.get(1)?.as_f64()?, point.get(2)?.as_f64()?))
+        // A construction point is where it is; a plane gives no one point to show the sweep to.
+        match crate::dialogs::object_place(&app.session, &d.inputs, "To Object")? {
+            crate::dialogs::ObjectPlace::Point(point) => Some(point),
+            crate::dialogs::ObjectPlace::Plane(_) => return None,
+        }
     } else {
         None
     };
@@ -4066,7 +4260,7 @@ fn rotation_handle(
     name: &str,
     value: &mut String,
 ) -> Option<Pos2> {
-    let end = proj.to_screen(centre + (e1 * boundary.cos() + e2 * boundary.sin()) * radius)?;
+    let end = proj.to_screen(centre + (e1 * boundary.det_cos() + e2 * boundary.det_sin()) * radius)?;
     crate::scenario::publish_handle(name, end);
     let response =
         crate::motion::handle(ui, egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
@@ -4086,7 +4280,7 @@ fn rotation_handle(
         // Near edge-on, a plane intersection magnifies subpixel pointer error.
         let raw = if den.abs() > 0.05 {
             let point = origin + direction * ((centre - origin).dot(axis) / den) - centre;
-            Some(point.dot(e2).atan2(point.dot(e1)))
+            Some(point.dot(e2).det_atan2(point.dot(e1)))
         } else {
             projected_rotation_angle(proj, pointer, centre, e1, e2, radius, boundary, bounds)
         };
@@ -4123,7 +4317,7 @@ pub(crate) fn projected_rotation_angle(
     (lo, hi): (f64, f64),
 ) -> Option<f64> {
     let distance = |angle: f64| {
-        proj.to_screen(centre + (e1 * angle.cos() + e2 * angle.sin()) * radius)
+        proj.to_screen(centre + (e1 * angle.det_cos() + e2 * angle.det_sin()) * radius)
             .map(|point| f64::from(point.distance_sq(pointer)))
             .unwrap_or(f64::INFINITY)
     };
@@ -4248,6 +4442,7 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {
@@ -4686,6 +4881,101 @@ mod tests {
         assert_ne!(h.output.cursor_icon, egui::CursorIcon::PointingHand);
     }
 
+    /// #25568: a value box dropped near the navigation bar docks to it. The next command's box
+    /// opens there, it follows the bar when the window is resized, and dragged away it undocks.
+    #[test]
+    fn a_value_box_dropped_by_the_navigation_bar_docks_there_for_the_next_command() {
+        let mut h = moving_body();
+        let first = main_box(&h);
+        let bar = crate::scenario::rect_of("nav:outer").expect("the navigation bar");
+        let drag = |h: &mut crate::scenario::Harness, from: egui::Rect, to_min: egui::Pos2| {
+            let at = egui::pos2(from.left() + 4.0, from.center().y);
+            let to = at + (to_min - from.min);
+            h.step(&serde_json::json!({"drag": [[at.x, at.y], [to.x, to.y]], "steps": 8})).unwrap();
+            h.frames(10);
+        };
+        let docked_left =
+            |b: egui::Rect, bar: egui::Rect| (b.right() - (bar.left() - DOCK_GAP)).abs() < 1.0 && (b.center().y - bar.center().y).abs() < 1.0;
+        // Dropped a little left of the bar and above its middle: it snaps beside it.
+        drag(&mut h, first, egui::pos2(bar.left() - first.width() - 14.0, bar.top() - 20.0));
+        let docked = main_box(&h);
+        assert_eq!(h.app.preferences.value_box_dock, "left", "docked by the bar's left side");
+        assert!(docked_left(docked, bar), "beside the bar {bar:?}, level with it: {docked:?}");
+
+        // The next command's box opens docked: another Move, then a Fillet, whose box is wider.
+        let next = fresh_move_box(&mut h);
+        assert!(docked_left(next, bar), "the next box opens docked by the bar {bar:?}: {next:?}");
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(4);
+        let st = h.app.session.world_state().unwrap();
+        let p = Vec3::new(20.0, 0.0, 20.0);
+        let index =
+            st.body("Body1").unwrap().mesh().edges.iter().position(|e| e.windows(2).any(|w| p.dist_to_segment(w[0], w[1]) < 1e-9)).expect("an edge");
+        h.app.session.selection = vec![Sel::Edge { body: "Body1".into(), index, point: p }];
+        h.app.start("solid.fillet");
+        h.frames(10);
+        let fillet = main_box(&h);
+        assert!(docked_left(fillet, bar) && !fillet.intersects(bar), "the Fillet box opens docked by the bar {bar:?}: {fillet:?}");
+        crate::dialogs::cancel(&mut h.app);
+        h.frames(4);
+        let b = fresh_move_box(&mut h);
+        assert!(docked_left(b, bar), "and Move again: {b:?}");
+
+        // It follows the bar when the window changes size.
+        h.call("ui.resize", serde_json::json!({"width": 1100, "height": 650}));
+        h.frames(10);
+        let (bar, b) = (crate::scenario::rect_of("nav:outer").expect("the navigation bar"), main_box(&h));
+        assert!(docked_left(b, bar), "the docked box follows the bar {bar:?}: {b:?}");
+
+        // Dragged away from the bar, it undocks and stays where it was dropped, and the next opens
+        // by its handle again.
+        let away = b.min - egui::vec2(150.0, 200.0);
+        drag(&mut h, b, away);
+        assert_eq!(h.app.preferences.value_box_dock, "", "undocked");
+        assert!((main_box(&h).min - away).length() < 3.0, "where it was dropped: {:?}", main_box(&h));
+        let next = fresh_move_box(&mut h);
+        assert!(!docked_left(next, bar) && (next.min - away).length() > 3.0, "opens by its handle: {next:?}");
+    }
+
+    /// #25568: a docked side that would put the box over the bar (the bar in a corner of the
+    /// view) or over the command window gives way to a clear side.
+    #[test]
+    fn a_docked_box_never_covers_the_bar_or_the_command_window() {
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 700.0));
+        let size = egui::vec2(120.0, 30.0);
+        let in_corner = egui::Rect::from_min_size(egui::pos2(8.0, 650.0), egui::vec2(400.0, 40.0));
+        let (r, _) = BarDock::Left.clear_place(in_corner, size, view, BoxPlace::default()).expect("a clear side");
+        assert!(!r.intersects(in_corner) && view.contains_rect(r), "{r:?}");
+        let centred = egui::Rect::from_min_size(egui::pos2(300.0, 650.0), egui::vec2(400.0, 40.0));
+        let (left, _) = BarDock::Left.place(centred, size, view);
+        let dialog = left.expand(10.0);
+        let (r, _) = BarDock::Left.clear_place(centred, size, view, BoxPlace { dialog: Some(dialog), ..Default::default() }).expect("a clear side");
+        assert!(!r.intersects(dialog) && !r.intersects(centred), "{r:?}");
+    }
+
+    /// A dialog docked beside a bar at the bottom of the view sits level with its bottom and grows
+    /// upward; beside a bar at the top, level with its top, growing downward; without room on its
+    /// side it takes the other one, and with room on neither it is not docked.
+    #[test]
+    fn a_docked_dialog_sits_level_with_the_bars_outer_edge_on_a_side_with_room() {
+        let view = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1200.0, 800.0));
+        let size = egui::vec2(300.0, 400.0);
+        let bottom = egui::Rect::from_min_size(egui::pos2(400.0, 740.0), egui::vec2(400.0, 40.0));
+        let r = dialog_by_bar(bottom, view, BarDock::Left, size).unwrap();
+        assert_eq!((r.right(), r.bottom(), r.size()), (bottom.left() - DOCK_GAP, bottom.bottom(), size));
+        let r = dialog_by_bar(bottom, view, BarDock::Right, size).unwrap();
+        assert_eq!((r.left(), r.bottom()), (bottom.right() + DOCK_GAP, bottom.bottom()));
+        let top = egui::Rect::from_min_size(egui::pos2(400.0, 20.0), egui::vec2(400.0, 40.0));
+        let r = dialog_by_bar(top, view, BarDock::Left, size).unwrap();
+        assert_eq!((r.right(), r.top()), (top.left() - DOCK_GAP, top.top()));
+        let in_corner = egui::Rect::from_min_size(egui::pos2(100.0, 740.0), egui::vec2(400.0, 40.0));
+        let r = dialog_by_bar(in_corner, view, BarDock::Left, size).unwrap();
+        assert_eq!(r.left(), in_corner.right() + DOCK_GAP, "no room on the left: the right");
+        let narrow = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(700.0, 800.0));
+        assert!(dialog_by_bar(egui::Rect::from_min_size(egui::pos2(150.0, 740.0), egui::vec2(400.0, 40.0)), narrow, BarDock::Left, size).is_none());
+        assert_eq!(BarDock::from_pref("inward"), None, "only the bar's sides");
+    }
+
     /// One frame in which `key` is pressed, with no frame of its own before or after it.
     fn press(h: &mut crate::scenario::Harness, key: egui::Key, modifiers: egui::Modifiers) {
         h.frame_with(vec![egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }]);
@@ -4878,7 +5168,7 @@ mod tests {
         for k in 0..32 {
             let a = k as f32 * std::f32::consts::TAU / 32.0;
             for len in [0.0, 40.0, 120.0] {
-                let from = ts - vec2(a.cos(), a.sin()) * len;
+                let from = ts - vec2(a.det_cos(), a.det_sin()) * len;
                 let rect = past_arrow(from, ts, size);
                 assert!((rect.size() - size).length() < 1e-3, "{rect:?}");
                 let grab = arrow_grab(from, ts).expand(ARROW_BOX_GAP - 0.5);
@@ -4963,6 +5253,7 @@ mod tests {
 #[cfg(test)]
 mod taper_limit_tests {
     use super::{taper_limits, taper_radii};
+    use cad_geom::det::DetMath;
     use cad_values::{Loop2, Region2, Vec2};
     use solidcraft_engine::geom::prelude::*;
 
@@ -4970,7 +5261,7 @@ mod taper_limit_tests {
     #[test]
     fn a_taper_drag_stops_before_the_profile_closes() {
         let close = |a: f64, b: f64| (a - b).abs() < 0.05;
-        let deg = |r: f64, h: f64| (0.99 * r / h).atan().to_degrees();
+        let deg = |r: f64, h: f64| (0.99 * r / h).det_atan().to_degrees();
         // A 10 × 4 rectangle 26 high: going in closes at its half width; going out never does.
         let rect = Region2 {
             outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(10.0, 4.0), Vec2::new(0.0, 4.0)]),

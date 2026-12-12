@@ -195,6 +195,11 @@ pub fn find_infinite_region(
             Some(bounds) => bounds,
             None => qbrep::calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?,
         };
+        if shell_to_test.is_none() && supplied_box.is_none() && has_offset_screw_wall(b) {
+            if let Some(region) = exterior_from_planar_face(k, b, query, &bounds, &regions)? {
+                return Ok(Some(region));
+            }
+        }
         let ray_start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
         let mut direction = Vec3::new(1.0, 1.0, 1.0);
         let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
@@ -407,6 +412,103 @@ pub fn find_infinite_region(
     ))
 }
 
+/// Use the extra witness only for bodies with an exact offset screw wall.
+fn has_offset_screw_wall(b: &Brep) -> bool {
+    b.face_list().iter().any(|&face| {
+        b.face(face)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .and_then(Surface::procedural_sweep)
+            .is_some_and(|definition| definition.sweep.normal_offset_source().is_some())
+    })
+}
+
+/// With two closed face shells of one solid, try a short ray from outside the body box
+/// towards the interior of a nearby plane. The first face hit still determines the exterior.
+/// A missed or ambiguous ray leaves the original search in charge.
+fn exterior_from_planar_face(
+    k: &Kernel,
+    b: &mut Brep,
+    query: &BrepQuery<'_>,
+    bounds: &crate::geom::extent3d::Extent3d,
+    regions: &[RegionId],
+) -> Result<Option<RegionId>> {
+    use crate::query::face::p1::probe;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::face::p2::{calculate_an_internal_point_snapshot, surface};
+
+    let [a, c] = regions else { return Ok(None) };
+    let [a] = b.region(*a)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    let [c] = b.region(*c)?.shells.as_slice() else {
+        return Ok(None);
+    };
+    for &shell in [a, c] {
+        if !b.shell(shell)?.is_faceuse_shell() || !b.shell(shell)?.is_closed(b, shell)? {
+            return Ok(None);
+        }
+    }
+
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    let mut best = None;
+    // Look only near the outside of the box so the witness ray is short.
+    // These limits affect the choice of ray, never the region classification.
+    let max_travel = bounds.max_length() * 0.1;
+    let mut closest = max_travel;
+    for &face in b.face_list() {
+        k.check_cancelled(OP)?;
+        let Some(s) = surface(b, face)? else { continue };
+        let SurfaceKind::Plane(plane) = s.kind() else {
+            continue;
+        };
+        let frame = plane.position();
+        let normal = frame.z_axis();
+        let origin = frame.origin();
+        for axis in axes {
+            if normal.dot(axis).abs() < 0.999_999_999_999 {
+                continue;
+            }
+            for outward in [axis, -axis] {
+                let bound = bounds.max().dot(outward).max(bounds.min().dot(outward));
+                let gap = (bound - origin.dot(outward)).abs();
+                if gap < closest {
+                    closest = gap;
+                    best = Some((face, bound, outward));
+                }
+            }
+        }
+    }
+    let Some((face, bound, outward)) = best else {
+        return Ok(None);
+    };
+    let Some(point) = probe(calculate_an_internal_point_snapshot(k, b, face))? else {
+        return Ok(None);
+    };
+    let tolerance = b.tolerance();
+    let margin = (32.0 * tolerance).max(1.0e-5 * (1.0 + bounds.max_dimension()));
+    let travel = bound - point.dot(outward) + margin;
+    if !(0.0..=max_travel + margin).contains(&travel) {
+        return Ok(None);
+    }
+    let start = point + travel * outward;
+    if start.dot(outward) <= bound + tolerance {
+        return Ok(None);
+    }
+    let hit = crate::error::native_failure(query.ray_fire_live(
+        k,
+        b,
+        start,
+        -outward,
+        tolerance,
+        Some(travel + margin),
+    ))?;
+    Ok(hit
+        .filter(|hit| hit.intersection.face_object().is_some())
+        .and_then(|hit| hit.region)
+        .filter(|region| regions.contains(region)))
+}
+
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
     crate::topology::brep::p1::regions(b, None)
 }
@@ -429,7 +531,7 @@ fn brep_ray_fire<O>(
     tolerance: f64,
     state: &mut crate::topology::shell::ShellRayState<O>,
 ) -> Result<bool> {
-    let fired = query.ray_fire_live(k, b, start, direction, tolerance);
+    let fired = query.ray_fire_live(k, b, start, direction, tolerance, None);
     match crate::error::native_failure(fired)? {
         Some(hit) => {
             state.region = hit.region;
@@ -1872,9 +1974,11 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         b.edgeuse_mut(bottom)?.drop_curve_fail = fail_copy;
         original_trim_owner = Some(top);
     }
-    let distance = (max_dist * max_dist + deviation * deviation).sqrt();
-    b.edge_mut(edge_id)?.tolerance =
-        crate::math::max3(distance, input.curve_zone_tol_3d, b.tolerance());
+    b.edge_mut(edge_id)?.tolerance = crate::math::max3(
+        (max_dist * max_dist + deviation * deviation).sqrt(),
+        input.curve_zone_tol_3d,
+        b.tolerance(),
+    );
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     insert_brep_entity(b, EntityRef::Edge(edge_id))?;
     let mut output = EdgeInFaceOutput {
@@ -3377,6 +3481,45 @@ mod tests {
         assert_eq!(fit_tolerance(&k, &mut b, new_edge).unwrap(), fit);
     }
 
+    #[test]
+    fn short_planar_ray_classifies_the_exterior_of_a_box() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            outside
+        );
+    }
+
+    #[test]
+    fn curved_solid_uses_the_general_exterior_ray() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let outside = b.infinite_region();
+        assert!(outside.is_some());
+        let query = BrepQuery::of_brep(&b);
+        let bounds =
+            qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+        let regions = brep_regions(&b).unwrap();
+        assert_eq!(
+            exterior_from_planar_face(&k, &mut b, &query, &bounds, &regions).unwrap(),
+            None
+        );
+        assert_eq!(
+            find_infinite_region(&mut k, &mut b, &query, None, None).unwrap(),
+            outside
+        );
+    }
+
     /// A UV trim curve that cannot be split does not leave the edge split half done
     /// (review of #16956): the split of a box edge whose uses carry trim curves on a
     /// face without surface (the trim split's `NER` on the surface) completes, with the new
@@ -4117,6 +4260,108 @@ mod tests {
             grown >= 2.0 * gap * (1.0 - 1e-12),
             "tolerance {grown} for an end gap {gap}"
         );
+    }
+
+    /// An off-face line drop on a box face: the line lies twice the summed certificates
+    /// above the face (within the drop's own tolerance), so the drop grows the edge to
+    /// cover its measured distance. Returns the output, the bound the two inputs certify
+    /// and the edge's tolerance after the drop.
+    fn off_face_drop() -> Result<(EdgeInFaceOutput, f64, f64)> {
+        use crate::topology::edgeuse::p1 as eu1;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        b.set_editing_enabled(true);
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&e| eu1::face(&b, e).is_ok_and(|f| f.is_some()))
+            .unwrap();
+        let Some(face) = eu1::face(&b, eu).unwrap() else {
+            return Err(SolidError::invalid_input(OP, "box edgeuse without a face"));
+        };
+        let Some(opposite) =
+            eu1::cw_edgeuse(&b, eu1::cw_edgeuse(&b, eu).unwrap().unwrap()).unwrap()
+        else {
+            return Err(SolidError::invalid_input(
+                OP,
+                "box edgeuse without an opposite",
+            ));
+        };
+        let (near, far) = (
+            eu1::vertexuse(&b, eu).unwrap().unwrap(),
+            eu1::vertexuse(&b, opposite).unwrap().unwrap(),
+        );
+        let vertex_of = |b: &Brep, vu: VertexuseId| b.vertexuse(vu).unwrap().vertex.unwrap();
+        let (p, q) = (
+            vertex::point(&b, vertex_of(&b, near)).unwrap(),
+            vertex::point(&b, vertex_of(&b, far)).unwrap(),
+        );
+        let crate::surface::surface::SurfaceKind::Plane(plane) =
+            b.face(face).unwrap().surface.as_ref().unwrap().kind()
+        else {
+            return Err(SolidError::invalid_input(OP, "box face is not a plane"));
+        };
+        // The bound the drop certifies is the curve's and the face's tolerances summed;
+        // lift the line twice that, still within the drop's largest tolerance (300 times
+        // the face's), so the drop measures it rather than giving up.
+        let curve_zone_tol_3d = crate::geom::tol::zone_tol3d(k, 1e-7);
+        let bound = crate::geom::tol::constructed_gap_bound(
+            k,
+            curve_zone_tol_3d,
+            b.face(face).unwrap().tolerance,
+        );
+        let lift = plane.evaluate_normal() * (2.0 * bound);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let key_of = |e: EntityRef| crate::topology::loopuse::notify_ref(e);
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        let curve_ref = |e: EdgeId, type_code: i64| crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey(1000 + u64::from(e.index())),
+            type_code,
+        };
+        // no UV trim: the insertion drops the curve onto the face
+        let made = make_edge_in_face_with_vu(
+            k,
+            &mut b,
+            EdgeInFaceInput {
+                face: Some(face),
+                vertices: [Some(near), Some(far)],
+                curve: Some(Curve::from(crate::curve::line::Line::from_points(
+                    p + lift,
+                    q + lift,
+                    3,
+                ))),
+                uv_trim: None,
+                drop_fail: None,
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                orientation: OrientType::Same,
+                curve_zone_tol_3d,
+            },
+            &mut env,
+            &curve_ref,
+        );
+        let made = made?;
+        let tolerance = b.edge(made.edge)?.tolerance;
+        Ok((made, bound, tolerance))
+    }
+
+    #[test]
+    fn an_off_face_curve_grows_the_edge_to_cover_the_drop() {
+        match off_face_drop() {
+            Ok((_, bound, tolerance)) => assert!(
+                tolerance >= 2.0 * bound * (1.0 - 1e-9),
+                "edge tolerance {tolerance} does not cover the {:.3e} gap",
+                2.0 * bound
+            ),
+            Err(e) if e.is_unported_or_cancelled() => {}
+            Err(e) => panic!("a drop was refused: {e:?}"),
+        }
     }
 
     #[test]

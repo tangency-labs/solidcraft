@@ -48,7 +48,7 @@ fn op(h: &mut Harness) -> usize {
 /// Select the operation through its bound field, including reselecting the displayed option.
 fn pick(h: &mut Harness, to: usize) {
     use crate::dialogs::tool_body::{Picks, ToolBody};
-    use solidcraft_panel_layout::form::{Element, Field};
+    use solidcraft_ui_intent::form::{Element, Field};
 
     struct Select(usize);
     impl ToolBody for Select {
@@ -115,6 +115,133 @@ fn with_the_preference_off_the_window_keeps_its_operation() {
     assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some());
     ok(&mut h);
     assert_eq!(bodies(&h).len(), 1, "the Join apart makes one body in two pieces");
+}
+
+/// #29393: a Cut that keeps the material it removes, from a circle on the side of a cube. The
+/// window first joins outward; Reverse Direction, Cut and Keep Removed Material follow, as a
+/// person sets them. Every check and preview runs the cut as a Join or a New Body, which keeps
+/// nothing: they drop Keep Removed Material instead of showing its refusal. The 2 mm circle,
+/// 4 deep, takes π × 2² × 4 = 50.27 mm³ out of the cube as a body of its own.
+#[test]
+fn a_cut_that_keeps_what_it_removes_is_checked_without_an_error() {
+    let mut h = cube();
+    h.app.run("sketch.create", json!({"plane": {"face": [10, 5, 5]}, "project_edges": false})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [5, 5], "diameter": 4})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    checked(&mut h);
+    // The window's error, and the preview's once it has finished.
+    let errors = |h: &mut Harness, step: &str| {
+        h.frames_after_preview(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!((&d.error, &h.app.preview.error), (&None, &None), "{step}");
+    };
+    errors(&mut h, "open");
+    if let Some(Kind::Extrude { distance, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *distance = "4 mm".into();
+    }
+    checked(&mut h);
+    h.step(&json!({"widget": "Reverse Direction"})).unwrap();
+    checked(&mut h);
+    errors(&mut h, "reversed");
+    pick_extrude(&mut h, CUT);
+    checked(&mut h);
+    errors(&mut h, "cut");
+    h.step(&json!({"widget": tr!("ui.cut_keep_removed")})).unwrap();
+    checked(&mut h);
+    errors(&mut h, "keep");
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)));
+    ok(&mut h);
+    assert_eq!(bodies(&h).len(), 2, "{:?}", bodies(&h));
+    let state = h.app.session.model.state();
+    let kept = state.bodies.iter().find(|b| b.name != "Base").unwrap();
+    let volume = kept.measure().unwrap().volume;
+    assert!((volume - std::f64::consts::PI * 16.0).abs() < 1e-3, "{volume}");
+}
+
+/// #29393: every window whose feature cuts with a tool of its own offers Keep Removed Material in
+/// its Options while the operation is Cut, below the Name and Body Name rows, reopens with it
+/// ticked, and drops it once switched to Join. A Box, Revolve, Pipe, Coil and Thicken, each a cut
+/// named Tool into the cube.
+#[test]
+fn cut_windows_offer_keep_removed_material_in_their_options() {
+    use serde_json::Value;
+    let checkbox = |h: &Harness| {
+        let label = tr!("ui.cut_keep_removed");
+        h.output.accesskit_update.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some(label))
+    };
+    let keep = json!({"operation": "cut", "targets": ["Base"], "keep_removed": true, "name": "Tool"});
+    let with = |p: Value| {
+        let mut p = p;
+        p.as_object_mut().unwrap().extend(keep.as_object().unwrap().clone());
+        p
+    };
+    let cases: Vec<(&str, Vec<(&str, Value)>)> = vec![
+        ("box", vec![("solid.box", with(json!({"corner": [5, 5, 5], "length": 10, "width": 10, "height": 10})))]),
+        (
+            "revolve",
+            vec![
+                ("sketch.create", json!({"plane": "XZ", "name": "Ring"})),
+                ("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [4, 4]})),
+                ("sketch.finish", json!({})),
+                ("solid.revolve", with(json!({"sketch": "Ring", "axis": "Z"}))),
+            ],
+        ),
+        (
+            "pipe",
+            vec![
+                ("sketch.create", json!({"plane": "XY", "name": "Path"})),
+                ("sketch.line", json!({"points": [[-5, 5], [15, 5]], "ids": ["l1"]})),
+                ("sketch.finish", json!({})),
+                ("solid.pipe", with(json!({"path_sketch": "Path", "path": ["l1"], "diameter": 4}))),
+            ],
+        ),
+        ("coil", vec![("solid.coil", with(json!({"diameter": 8, "revolutions": 1, "pitch": 4, "section_size": 1})))]),
+        (
+            "thicken",
+            vec![
+                ("sketch.create", json!({"plane": "XY", "name": "S"})),
+                ("sketch.line", json!({"points": [[5, -5], [5, 15]], "ids": ["l1"]})),
+                ("sketch.finish", json!({})),
+                ("surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "Sheet"})),
+                ("surface.thicken", with(json!({"bodies": ["Sheet"], "thickness": 1}))),
+            ],
+        ),
+    ];
+    for (what, commands) in cases {
+        let mut h = cube();
+        for (command, p) in commands {
+            h.app.run(command, p).unwrap_or_else(|e| panic!("{what}: {command}: {e}"));
+        }
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Tool"}})).unwrap();
+        h.frames(4);
+        assert!(checkbox(&h), "{what}: Keep Removed Material in its Options");
+        // The new Options section ends the form: the Name and Body Name rows stay above it, not
+        // in it. (A coil's Options, Keep Removed Material among them, were above them before.)
+        if what != "coil" {
+            let y = |row: &str| crate::scenario::rect_of(&format!("dialog:row:{row}")).map(|r| r.min.y);
+            let keep = y("ui.cut_keep_removed").unwrap();
+            for row in ["Name", "ui.body_name"] {
+                assert!(y(row).is_none_or(|above| above < keep), "{what}: {row} above the Options");
+            }
+            assert!(y("Name").is_some(), "{what}: the feature's Name row");
+        }
+        assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("keep_removed"), Some(&json!(true)), "{what}");
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(
+                Kind::Primitive { operation, .. }
+                | Kind::Revolve { operation, .. }
+                | Kind::Pipe { operation, .. }
+                | Kind::Surface(crate::dialogs_surface::Surf::Thicken { operation, .. }),
+            ) => *operation = JOIN,
+            other => panic!("{what}: {other:?}"),
+        }
+        h.frames(3);
+        assert!(!checkbox(&h), "{what}: only a cut offers it");
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(cmds.iter().all(|(_, p)| p.get("keep_removed").is_none() && p["params"].get("keep_removed").is_none()), "{what}: {cmds:?}");
+    }
 }
 
 /// Pick Extrude's operation as its form does: by hand, so Extrude's own choice stops too.

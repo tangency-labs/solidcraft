@@ -109,7 +109,9 @@ fn a_lost_profile_is_an_error_not_another_pick() {
 /// A disc with two equal round holes and a thin layer over the whole face outline of a sketch on
 /// its top face. At `a = 2` the holes sit at (-2, 0) and (2, 0); at `a = 0`, at (0, -2) and (0, 2):
 /// each hole is as near to either old place, so without persistent edge names the refreshed
-/// outline cannot be matched to the old one and the sketch keeps its last outline.
+/// outline cannot be matched to the old one and the sketch keeps its last outline. The sketch has
+/// a circle of its own beside the disc, so the layer's region is picked by the sketch's curves
+/// rather than as the face: the projection is named outside the sketch and is not made again.
 fn skinned_disc(a: &str) -> Session {
     let mut s = crate::session();
     let script = json!([
@@ -118,6 +120,7 @@ fn skinned_disc(a: &str) -> Session {
         {"command": "solid.cylinder", "params": {"radius": 1, "height": 7, "base": ["0 - a", "a - 2", -1], "operation": "cut", "targets": ["Disc"]}},
         {"command": "solid.cylinder", "params": {"radius": 1, "height": 7, "base": ["a", "2 - a", -1], "operation": "cut", "targets": ["Disc"]}},
         {"command": "sketch.create", "params": {"plane": {"face": [0, 0, 5]}, "name": "OnTop"}},
+        {"command": "sketch.circle.center", "params": {"center": [20, 0], "radius": 1}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.extrude", "params": {"sketch": "OnTop", "distance": "0.3 mm", "operation": "join", "profiles": [{"point": [0, 0]}], "name": "Skin"}}
     ]);
@@ -133,6 +136,11 @@ fn lost_link() -> Session {
     let mut s = skinned_disc("2");
     let skin = s.doc.find_feature("Skin").unwrap().id;
     assert!(s.model.result(skin).is_some_and(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.result(skin));
+    let picked = s.doc.feature(skin).map(|f| &f.kind);
+    assert!(
+        matches!(picked, Some(solidcraft_doc::FeatureKind::Extrude { profiles: solidcraft_doc::ProfileSel::Curves { .. }, .. })),
+        "the layer's region is picked by the sketch's curves: {picked:?}"
+    );
     let on_top = s.doc.find_feature("OnTop").unwrap().id;
     if let Some(solidcraft_doc::FeatureKind::Sketch { sketch, .. }) = s.doc_mut().feature_mut(on_top).map(|f| &mut f.kind) {
         for link in &mut sketch.links {

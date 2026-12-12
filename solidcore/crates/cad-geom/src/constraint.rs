@@ -347,12 +347,19 @@ pub enum NoCorner {
 /// says where a slight turn is reported as one straight line.
 const NO_CORNER: f64 = 1e-6;
 
+struct CornerRound {
+    arc: [[f64; 3]; 3],
+    setback: f64,
+    leg_a: f64,
+    leg_b: f64,
+}
+
 fn corner_round_with_legs(
     corner: V<f64>,
     far_a: V<f64>,
     far_b: V<f64>,
     radius: f64,
-) -> Result<([[f64; 3]; 3], f64, f64, f64), NoCorner> {
+) -> Result<CornerRound, NoCorner> {
     let (a, b) = (far_a - corner, far_b - corner);
     let (la, lb) = (a.len(), b.len());
     // A segment shorter than 1e-12 has no direction, the floor `unit` divides by.
@@ -382,7 +389,12 @@ fn corner_round_with_legs(
         (corner + v.scale(setback)).xyz(),
     ];
     if setback.is_finite() && arc.iter().flatten().all(|x| x.is_finite()) {
-        Ok((arc, setback, la, lb))
+        Ok(CornerRound {
+            arc,
+            setback,
+            leg_a: la,
+            leg_b: lb,
+        })
     } else {
         Err(NoCorner::OutOfRange)
     }
@@ -399,7 +411,7 @@ pub fn corner_round(
     far_b: V<f64>,
     radius: f64,
 ) -> Result<([[f64; 3]; 3], f64), NoCorner> {
-    let (arc, setback, _, _) = corner_round_with_legs(corner, far_a, far_b, radius)?;
+    let CornerRound { arc, setback, .. } = corner_round_with_legs(corner, far_a, far_b, radius)?;
     Ok((arc, setback))
 }
 
@@ -411,8 +423,13 @@ pub fn corner_round_fit(
     far_b: V<f64>,
     radius: f64,
 ) -> Result<([[f64; 3]; 3], f64), NoCorner> {
-    let (arc, setback, la, lb) = corner_round_with_legs(corner, far_a, far_b, radius)?;
-    if setback >= la || setback >= lb {
+    let CornerRound {
+        arc,
+        setback,
+        leg_a,
+        leg_b,
+    } = corner_round_with_legs(corner, far_a, far_b, radius)?;
+    if setback >= leg_a || setback >= leg_b {
         return Err(NoCorner::OutOfRange);
     }
     Ok((arc, setback))

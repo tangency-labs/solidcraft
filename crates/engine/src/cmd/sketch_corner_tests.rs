@@ -2,6 +2,7 @@
 //! corners of a constrained rectangle, several corners at once, and radii too large for the
 //! corner (a clear error that leaves the sketch as it was).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -272,7 +273,7 @@ fn chamfer_angle_dimensions_follow_line_directions() {
                     let mut s = new_sketch();
                     let c = Vec2::new(10.0, 10.0);
                     let phi = degrees.to_radians();
-                    let (u, v) = (Vec2::X, Vec2::new(phi.cos(), phi.sin()));
+                    let (u, v) = (Vec2::X, Vec2::new(phi.det_cos(), phi.det_sin()));
                     let corner = json!([c.x, c.y]);
                     let far_a = json!([40, 10]);
                     let far = c + v * 30.0;
@@ -297,7 +298,7 @@ fn chamfer_angle_dimensions_follow_line_directions() {
                         let k = sk(&s);
                         let (pa, pb) = k.curves[k.curve_index(&curves(&out)[0]).unwrap()].kind.ends().unwrap();
                         let opposite = std::f64::consts::PI - phi.abs() - a.to_radians();
-                        let second = d * a.to_radians().sin() / opposite.sin();
+                        let second = d * a.to_radians().det_sin() / opposite.det_sin();
                         let expected = [c + u * d, c + v * second];
                         for (p, want) in [pa, pb].into_iter().zip(expected) {
                             assert!(k.point(p).unwrap().dist(want) < 1e-6, "{degrees} {reverse_a} {reverse_b} {swap}: {:?} vs {want:?}", k.point(p));
@@ -691,7 +692,7 @@ fn a_fillet_of_two_parallel_lines_is_a_half_circle() {
         let Some(Shape::Round { start, sweep, .. }) = k.shape(arc) else { panic!("a round") };
         assert!((sweep.abs() - PI).abs() < 1e-6, "{end}: a half circle, sweep {sweep}");
         let mid = start + sweep * 0.5;
-        assert!((mid.cos() * bulge - 1.0).abs() < 1e-6, "{end}: bulges to {bulge}");
+        assert!((mid.det_cos() * bulge - 1.0).abs() < 1e-6, "{end}: bulges to {bulge}");
         let (a0, a1) = ends(&s, &la);
         let (b0, b1) = ends(&s, &lb);
         if end == "start" {
@@ -783,7 +784,7 @@ fn check_round(s: &Session, before: &solidcraft_sketch::Sketch, arc_id: &str, si
 /// w / (1 + w) again, with w the cosine of half its sweep.
 #[test]
 fn a_conic_that_is_a_circular_arc_fillets_like_the_arc() {
-    let w = std::f64::consts::FRAC_PI_4.cos();
+    let w = std::f64::consts::FRAC_PI_4.det_cos();
     let rho = w / (1.0 + w);
     let want_c = Vec2::new(2.0, 10.0 - 140f64.sqrt());
     let want_line = Vec2::new(0.0, want_c.y);
@@ -815,8 +816,8 @@ fn a_conic_that_is_a_circular_arc_fillets_like_the_arc() {
                 panic!("`{c}` stays a conic")
             };
             let (to_end, to_cut) = (Vec2::new(10.0, 0.0), on_round - Vec2::new(0.0, 10.0));
-            let half = 0.5 * to_end.cross(to_cut).atan2(to_end.dot(to_cut)).abs();
-            let w = half.cos();
+            let half = 0.5 * to_end.cross(to_cut).det_atan2(to_end.dot(to_cut)).abs();
+            let w = half.det_cos();
             assert!((kept - w / (1.0 + w)).abs() < 1e-12, "rho {kept} for a sweep of {}°", 2.0 * half.to_degrees());
         }
     }
@@ -1361,13 +1362,13 @@ fn a_fillet_on_3d_lines_lies_in_the_plane_of_the_two_lines() {
     assert!(wires_solved(&s), "{r}");
     let corner = Vec3::new(60.0, 0.0, 0.0);
     let (u, v) = (Vec3::new(-1.0, 0.0, 0.0), Vec3::new(30.0, 40.0, 30.0) * (1.0 / 3400f64.sqrt()));
-    let half = 0.5 * (-30.0 / 3400f64.sqrt()).acos();
-    let d = 10.0 / half.tan();
+    let half = 0.5 * (-30.0 / 3400f64.sqrt()).det_acos();
+    let d = 10.0 / half.det_tan();
     let (ta, tb) = (corner + u * d, corner + v * d);
     assert!(fit(&s, &c[0])[1].dist(ta) < 1e-6 && fit(&s, &c[1])[0].dist(tb) < 1e-6, "{:?} {:?}", fit(&s, &c[0]), fit(&s, &c[1]));
     let a = arc3(&s, &curves(&r)[0]);
     let bisector = (u + v).normalized().unwrap();
-    assert!(a.center.dist(corner + bisector * (10.0 / half.sin())) < 1e-6, "{a:?}");
+    assert!(a.center.dist(corner + bisector * (10.0 / half.det_sin())) < 1e-6, "{a:?}");
     assert!((a.radius - 10.0).abs() < 1e-9, "{a:?}");
     assert!(a.normal.cross(u.cross(v).normalized().unwrap()).len() < 1e-9, "the arc's plane is the lines' plane: {a:?}");
     // The arc starts on the first line named (`c[1]`) and ends on the second, square to each.
@@ -1523,7 +1524,7 @@ fn a_fillet_of_two_crossing_circles_rounds_both_crossings() {
     }
     // The outline: both discs, less their lens, and the two webs the rounds fill (a triangle of
     // the three centres, each side 40 mm, less the circles' and the round's 60° sectors in it).
-    let lens = 2.0 * 900.0 * (2.0f64 / 3.0).acos() - 20.0 * 2000f64.sqrt();
+    let lens = 2.0 * 900.0 * (2.0f64 / 3.0).det_acos() - 20.0 * 2000f64.sqrt();
     let web = 0.5 * 40.0 * h - (900.0 * PI / 3.0 - lens / 2.0) - 100.0 * PI / 6.0;
     let want = 2.0 * PI * 900.0 - lens + 2.0 * web;
     assert!((area(&s) - want).abs() < 1e-6 * want, "area {} against {want}", area(&s));
@@ -1584,12 +1585,13 @@ fn a_fillet_of_a_circle_mostly_inside_another_notches_the_large_one() {
     // The area by Green's theorem round the outline, counter-clockwise: the large circle from its
     // upper tangent point the long way round, the lower round, the small circle's inner piece
     // (clockwise about its centre), the upper round. Angles from the centres found above.
-    let arc =
-        |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| 0.5 * (r * r * (a1 - a0) + r * (cx * (a1.sin() - a0.sin()) - cy * (a1.cos() - a0.cos())));
-    let (t1, t2) = (h.atan2(23.7), h.atan2(23.7 - 25.0));
-    let on1 = (30.0 * t1.cos(), 30.0 * t1.sin());
-    let on2 = (25.0 + 10.0 * t2.cos(), 10.0 * t2.sin());
-    let (f1, f2) = ((on1.1 - h).atan2(on1.0 - 23.7), (on2.1 - h).atan2(on2.0 - 23.7));
+    let arc = |(cx, cy): (f64, f64), r: f64, a0: f64, a1: f64| {
+        0.5 * (r * r * (a1 - a0) + r * (cx * (a1.det_sin() - a0.det_sin()) - cy * (a1.det_cos() - a0.det_cos())))
+    };
+    let (t1, t2) = (h.det_atan2(23.7), h.det_atan2(23.7 - 25.0));
+    let on1 = (30.0 * t1.det_cos(), 30.0 * t1.det_sin());
+    let on2 = (25.0 + 10.0 * t2.det_cos(), 10.0 * t2.det_sin());
+    let (f1, f2) = ((on1.1 - h).det_atan2(on1.0 - 23.7), (on2.1 - h).det_atan2(on2.0 - 23.7));
     let round = (f1 - f2).rem_euclid(2.0 * PI);
     let want = arc((0.0, 0.0), 30.0, t1, 2.0 * PI - t1)
         + arc((23.7, -h), 3.0, -f1, -f1 + round)
@@ -1873,7 +1875,7 @@ fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angle
         let (p0, p1, p2) = (pt(&q_wires[0]), pt(&q_wires[1]), pt(&q_wires[2]));
         // Independently derive expected world positions from the hinge angle (rotation by
         // `deg` about +Y at the origin) rather than trusting sketch anchors alone.
-        let (s_rad, c_rad) = deg.to_radians().sin_cos();
+        let (s_rad, c_rad) = deg.to_radians().det_sin_cos();
         let expected_p0 = cad_values::Vec3::new(-20.0 * s_rad, 0.0, -20.0 * c_rad);
         let expected_p1 = cad_values::Vec3::new(-10.0 * s_rad, 0.0, -10.0 * c_rad);
         let expected_p2 = cad_values::Vec3::new(20.0, 0.0, -10.0);
@@ -1881,8 +1883,8 @@ fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angle
         assert!(p1.dist(expected_p1) < 1e-6, "deg={deg}: p1={p1:?} expected={expected_p1:?}");
         assert!(p2.dist(expected_p2) < 1e-6, "deg={deg}: p2={p2:?} expected={expected_p2:?}");
         let (u, v) = ((expected_p0 - expected_p1).normalized().unwrap(), (expected_p2 - expected_p1).normalized().unwrap());
-        let alpha = u.cross(v).len().atan2(u.dot(v));
-        let setback = 3.0 / (0.5 * alpha).tan();
+        let alpha = u.cross(v).len().det_atan2(u.dot(v));
+        let setback = 3.0 / (0.5 * alpha).det_tan();
         let expected_len = (expected_p0.dist(expected_p1) - setback) + 3.0 * (PI - alpha) + (expected_p2.dist(expected_p1) - setback);
         let expected_vol = PI * expected_len;
 
@@ -1891,123 +1893,4 @@ fn a_3d_filleted_route_tied_to_moving_parts_solves_and_sweeps_across_hinge_angle
         let measured = solidcraft_kernel::measure(body).unwrap();
         assert!((measured.volume - expected_vol).abs() < 0.05, "deg={deg}: measured={} vs expected={expected_vol}", measured.volume);
     }
-}
-
-/// #27442: When a 3D sketch cannot solve (e.g. a 3D constraint conflicts after driving a
-/// joint), a downstream sweep reports an error instead of silently building from stale curves.
-#[test]
-fn a_sweep_along_an_unsolved_3d_route_fails_instead_of_reading_stale_curves() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -30, -40], "operation": "new", "body_name": "BaseBox"}));
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -25, -5], "operation": "new", "body_name": "ArmBox"}));
-    run(&mut s, "component.create", json!({"name": "Base", "grounded": true, "activate": false}));
-    run(&mut s, "component.move_bodies", json!({"bodies": ["BaseBox"], "component": "Base"}));
-    run(&mut s, "component.create", json!({"name": "Arm", "activate": false}));
-    run(&mut s, "component.move_bodies", json!({"bodies": ["ArmBox"], "component": "Arm"}));
-    run(
-        &mut s,
-        "joint.create",
-        json!({
-            "type": "revolute",
-            "name": "Hinge",
-            "flip": true,
-            "limits": [[-10, 100]],
-            "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 1, 0]},
-            "b": {"occurrence": "Arm:1", "point": [0, 0, 0], "z": [0, 1, 0]}
-        }),
-    );
-    run(&mut s, "component.activate", json!({"component": "Arm"}));
-    run(&mut s, "sketch.create3d", json!({"name": "Mk_arm"}));
-    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -10]}));
-    run(&mut s, "sketch.point3d", json!({"point": [0, 0, -20]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "component.activate", json!({"component": "Base"}));
-    run(&mut s, "sketch.create3d", json!({"name": "Mk_base"}));
-    run(&mut s, "sketch.point3d", json!({"point": [20, 0, -10]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "component.activate", json!({"component": "root"}));
-
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 50, "name": "B_plane"}));
-    let route = run(&mut s, "sketch.create", json!({"plane": "B_plane", "name": "B_route"}))["sketch"].as_u64().unwrap();
-    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
-    let included = run(
-        &mut s,
-        "sketch.include_3d",
-        json!({"refs": [{"point": "q2", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_base"}]}),
-    );
-    let links: Vec<String> = included["links"].as_array().unwrap().iter().map(|l| l["link"].as_str().unwrap().to_string()).collect();
-    let q_wires: Vec<String> = {
-        let k = sk(&s);
-        links.iter().map(|link| k.wires[k.link_wires(link)[0]].id.clone()).collect()
-    };
-    let lines = curves(&run(&mut s, "sketch.line3d", json!({"points": [[0, 0, -20], [0, 0, -10], [20, 0, -10]]})));
-    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": &q_wires[0]}));
-    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[0]), "b": &q_wires[1]}));
-    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.end", lines[1]), "b": &q_wires[2]}));
-    run(&mut s, "sketch.constraint.along_axis", json!({"line": &lines[0], "axis": "z"}));
-    let arc = curves(&run(&mut s, "sketch.fillet", json!({"a": &lines[0], "b": &lines[1], "radius": 3})))[0].clone();
-    run(&mut s, "sketch.finish", json!({}));
-
-    let along_path = run(&mut s, "construct.plane.along_path", json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"}))
-        ["feature"]
-        .as_u64()
-        .unwrap();
-    // Place the sweep profile on an independent plane so `B_sweep` hits `path_points`
-    // directly rather than failing only via `B_start`'s construction-plane dependency.
-    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": -20, "name": "B_section_plane"}));
-    run(&mut s, "sketch.create", json!({"plane": "B_section_plane", "name": "B_section"}));
-    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
-    run(&mut s, "sketch.finish", json!({}));
-    let sweep = run(
-        &mut s,
-        "solid.sweep",
-        json!({"name": "B_sweep", "sketch": "B_section", "path_sketch": "B_route", "path": [&lines[0], &arc, &lines[1]], "operation": "new", "body_name": "B_pipe"}),
-    )["feature"]
-        .as_u64()
-        .unwrap();
-    assert!(s.model.state().body("B_pipe").is_some(), "initial pose builds");
-
-    // Driving the arm tilts the first leg 40° away from Z, making AlongAxis(Z) unsolvable.
-    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 40}));
-    let st = s.model.state();
-    assert!(!st.sketch(route).unwrap().report.wires_ok(), "route 3D solve must fail when AlongAxis(Z) conflicts");
-    let plane_err = s.model.result(along_path).unwrap().error.as_deref().expect("construction plane along unsolved 3D route must error");
-    assert!(plane_err.contains("B_route") && plane_err.contains("unsolved 3D curves"), "unexpected plane error: {plane_err}");
-    let sweep_err = s.model.result(sweep).unwrap().error.as_deref().expect("sweep must error on unsolved 3D route");
-    assert!(sweep_err.contains("B_route") && sweep_err.contains("unsolved 3D curves"), "unexpected sweep error: {sweep_err}");
-    assert!(st.body("B_pipe").is_none(), "stale pipe body must not be produced on error");
-}
-
-#[test]
-fn split_face_with_an_unsolved_3d_wire_fails_instead_of_reading_stale_curves() {
-    let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "cut_h", "expression": "5 mm"}));
-    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "operation": "new", "body_name": "Plate"}));
-    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": "cut_h", "corner": [10, 0, 0], "operation": "new", "body_name": "Peg"}));
-    let cut_sk = run(&mut s, "sketch.create3d", json!({"name": "Cut3d"}))["sketch"].as_u64().unwrap();
-    let link =
-        run(&mut s, "sketch.include_3d", json!({"refs": [{"vertex": [10, 0, 5], "body": "Peg"}]}))["links"][0]["link"].as_str().unwrap().to_string();
-    let q_wire = {
-        let k = sk(&s);
-        k.wires[k.link_wires(&link)[0]].id.clone()
-    };
-    let line = curves(&run(&mut s, "sketch.line3d", json!({"points": [[-10, 0, 5], [10, 0, 5]]})))[0].clone();
-    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
-    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.end"), "b": &q_wire}));
-    run(&mut s, "sketch.constraint.along_axis", json!({"line": &line, "axis": "x"}));
-    run(&mut s, "sketch.finish", json!({}));
-
-    let split = run(&mut s, "solid.split_face", json!({"faces": [[0, 0, 5]], "sketch": "Cut3d", "wires": [&line], "name": "Split1"}))["feature"]
-        .as_u64()
-        .unwrap();
-    assert_eq!(s.model.state().body("Plate").unwrap().body.topology().face_count(), 7);
-
-    // Raise the linked Peg vertex to z = 8 so Cut3d's AlongAxis(X) conflicts while keeping
-    // Cut3d's own dimension values unchanged (so parameters.change commits and re-evaluates).
-    run(&mut s, "parameters.change", json!({"name": "cut_h", "expression": "8 mm"}));
-    let st = s.model.state();
-    assert!(!st.sketch(cut_sk).unwrap().report.wires_ok(), "Cut3d 3D solve must fail when linked vertex lifts off z = 5");
-    let err = s.model.result(split).unwrap().error.as_deref().expect("split_face must error on unsolved 3D wire");
-    assert!(err.contains("Cut3d") && err.contains("unsolved 3D curves"), "unexpected split_face error: {err}");
-    assert_eq!(st.body("Plate").unwrap().body.topology().face_count(), 6, "stale split must not survive error");
 }

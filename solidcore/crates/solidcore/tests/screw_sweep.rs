@@ -1589,6 +1589,179 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
     }
 }
 
+/// A coaxial cylinder whose radius stays strictly off a multi-turn screw wall's profile certifies
+/// disjointness on the net's control grid without running general SSI starts,
+/// while an intersecting cylinder still produces the exact crossing helix with zero SSI starts.
+#[test]
+fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
+    use solidcore::surface::cone::Cone;
+
+    let mut k = Kernel::default();
+    let (p, turns) = (1.5, 3.0);
+    let tol = p * 1e-4;
+    let m = m10_groove(p);
+    let b = screw_sweep_with(
+        &mut k,
+        &m.curves(),
+        O,
+        Z,
+        p,
+        turns,
+        None,
+        tol,
+        Walls::Joined,
+    )
+    .unwrap();
+    let flanks = walls(&b);
+    assert_eq!(flanks.len(), 2, "expected two joined flank walls");
+    let wall = &flanks[0];
+    let wall_dom = wall.natural_uv_domain_with_nurb(&k).unwrap();
+
+    // Disjoint cylinders strictly inside (r = 2.0, 4.15) and strictly outside (r = 5.10, 8.0) the
+    // groove profile's radial span [4.188, 5.075] — including radii whose boxes overlap the NURBS
+    // control polygon's bulge/chord: both surface orders must certify empty with 0 SSI work.
+    for radius in [2.0, 4.15, 5.10, 8.0] {
+        let cyl = Surface::from(Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            radius,
+            0.0,
+            360.0,
+            10.0,
+            false,
+            false,
+            false,
+        ));
+        let cyl_dom = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+
+        for (first, d1, second, d2) in [
+            (wall, &wall_dom, &cyl, &cyl_dom),
+            (&cyl, &cyl_dom, wall, &wall_dom),
+        ] {
+            k.work_counters.reset();
+            let (out, status) = first.global_surface_intersect_with_partial(
+                &k,
+                d1,
+                second,
+                d2,
+                [true, true],
+                None,
+                None,
+            );
+            assert!(status.is_ok(), "radius {radius}: {status:?}");
+            assert!(
+                out.curves_3d.is_empty(),
+                "radius {radius}: expected empty intersection, got {} curves",
+                out.curves_3d.len()
+            );
+            assert_eq!(
+                k.work_counters.ssi_starts_solved(),
+                0,
+                "radius {radius}: disjoint coaxial cylinder should not invoke general SSI"
+            );
+            assert_eq!(
+                k.work_counters.line_scratch_boxes(),
+                0,
+                "radius {radius}: disjoint coaxial cylinder should not walk SSI boxes"
+            );
+        }
+    }
+
+    // A cylinder just outside the profile's outer radius: farther than the intersection's
+    // tolerance (`zone_tol_3d`), so the profile does not cross or touch it, but closer than the
+    // tolerance plus the certificate's rounding margin, so the certificate declines and the general
+    // intersection runs (a certificate that always said "empty" would do no SSI work here).
+    let r_outer = 5.0 + 0.05 * p;
+    let gap = k.tolerances.zone_tol_3d + 1e-13;
+    let near = Surface::from(Cone::new_cylinder_bounded(
+        Vec3::new(0.0, 0.0, -2.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        r_outer + gap,
+        0.0,
+        360.0,
+        10.0,
+        false,
+        false,
+        false,
+    ));
+    let near_dom = near.natural_uv_domain_with_nurb(&k).unwrap();
+    k.work_counters.reset();
+    let (_, status) = wall.global_surface_intersect_with_partial(
+        &k,
+        &wall_dom,
+        &near,
+        &near_dom,
+        [true, true],
+        None,
+        None,
+    );
+    assert!(status.is_ok(), "{status:?}");
+    let c = &k.work_counters;
+    let work = [
+        c.ssi_starts_solved(),
+        c.ssi_starts_skipped(),
+        c.ssi_leaf_pairs_apart(),
+        c.line_scratch_boxes(),
+    ];
+    assert!(
+        work.iter().sum::<u64>() > 0,
+        "a cylinder inside the certificate's margin must go the general way, work {work:?}"
+    );
+
+    // Crossing cylinder at r = 4.5 (strictly inside [4.0, 5.0]) still returns the exact helix.
+    let cross_cyl = Surface::from(Cone::new_cylinder_bounded(
+        Vec3::new(0.0, 0.0, -2.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        4.5,
+        0.0,
+        360.0,
+        10.0,
+        false,
+        false,
+        false,
+    ));
+    let cross_dom = cross_cyl.natural_uv_domain_with_nurb(&k).unwrap();
+    k.work_counters.reset();
+    let (out, status) = wall.global_surface_intersect_with_partial(
+        &k,
+        &wall_dom,
+        &cross_cyl,
+        &cross_dom,
+        [true, true],
+        None,
+        None,
+    );
+    assert!(status.is_ok(), "{status:?}");
+    // The profile lies in the xz-plane, so the wall starts and ends on the cylinder's seam (its
+    // x-axis); the seam cuts the three-turn helix once per turn, into three pieces that each run
+    // from the seam to the seam.
+    assert_eq!(
+        out.curves_3d.len(),
+        3,
+        "crossing cylinder at r=4.5: one helix piece per turn"
+    );
+    assert_eq!(k.work_counters.ssi_starts_solved(), 0);
+    for crv in &out.curves_3d {
+        let ivl = crv.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let end = crv.evaluate_point(&k, t).unwrap();
+            assert!(
+                end.y.abs() <= 1e-5 && end.x > 0.0,
+                "helix piece ends off the seam at {end:?}"
+            );
+        }
+        for i in 0..=8 {
+            let t = ivl.min() + ivl.length() * f64::from(i) / 8.0;
+            let pt = crv.evaluate_point(&k, t).unwrap();
+            let r = det::hypot(pt.x, pt.y);
+            assert!((r - 4.5).abs() <= 1e-5, "point radius {r} off 4.5");
+        }
+    }
+}
+
 /// A normal offset of an M20 thread and its lands has shallow cap intersections.
 /// A coarse cap–flank rail can miss the land's corner even when its fit passes
 /// the face tolerance, leaving the exact attempt to fall back to spline faces.
@@ -1671,4 +1844,93 @@ fn an_inward_offset_keeps_the_exact_flanks_at_the_m20_caps() {
         })
         .count();
     assert_eq!(moved, flanks);
+}
+
+/// A rod of radius 5 and height 6 with an M10x1.5 groove cut along `axis` (a unit vector),
+/// one flank offset by `distance`: the body's volume before and after, and the moved
+/// flank's area.
+fn m10_rod_flank_offset(axis: Vec3, distance: f64) -> solidcore::Result<(f64, f64, f64)> {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::mass::integrator::properties::face_area;
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let p = 1.5;
+    // a radial direction square to the axis, and the third of the rod's frame
+    let x = if axis.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
+    let x = x - axis * x.dot(axis);
+    let x = x * (1.0 / x.length());
+    let y = axis.cross(x);
+    let stock = create_cylinder_on(&mut k, &Axis2Placement::new(O, x, y), 5.0, 6.0)?;
+    let Meridian::Polygon(section) = m10_groove(p) else {
+        unreachable!("the groove is a polygon")
+    };
+    let corners: Vec<Point3> = section.iter().map(|&(r, z)| O + x * r + axis * z).collect();
+    let curves = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| create_line_segment(a, b).map(Curve::from))
+        .collect::<solidcore::Result<Vec<_>>>()?;
+    // from a pitch below the base to past the top
+    let tool = screw_sweep_with(
+        &mut k,
+        &curves,
+        O,
+        axis,
+        p,
+        6.0,
+        None,
+        p * 1e-4,
+        Walls::Joined,
+    )?;
+    let mut body = boolean_difference(&mut k, stock, tool)?;
+    let before = volume(&k, &mut body);
+    let flank = body
+        .faces()
+        .iter()
+        .find(|(_, face)| {
+            face.surface
+                .as_ref()
+                .is_some_and(|s| s.kept_sweep().is_some())
+        })
+        .map(|(id, _)| id)
+        .expect("the groove has flanks");
+    let area = face_area(&k, &mut body, flank, 1e-6)?;
+    OffsetFacesExecutive::new().offset_faces(&mut k, &mut body, &[flank], distance)?;
+    let check = check_brep(&mut k, &mut body, CheckLevel::Level2)?;
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+    assert!(p2::is_manifold_solid(&body)?);
+    Ok((before, volume(&k, &mut body), area))
+}
+
+/// tangency-labs/solidcraft#30105: a thread flank on a rod turned off the world axes is
+/// moved as on the same rod along Z. The groove's root cylinder comes in pieces whose axes,
+/// computed apart, are a few roundings apart; at the corners where the flank meets two of
+/// them they are one surface (near-parallel, as the edges and the corners of quadrics alone
+/// take them), not refused as two quadrics with no certified meeting with the flank.
+#[test]
+fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
+    // the axis SolidCraft's cylinder along (0, 1, 1) carries, a few roundings off the unit
+    // vector
+    let tilted = Vec3::new(
+        -1.387_778_780_781_445_7e-16,
+        0.707_106_781_186_547_7,
+        0.707_106_781_186_547_5,
+    );
+    let (z_before, z_after, z_area) = m10_rod_flank_offset(Z, -0.05).unwrap();
+    let (before, after, area) = m10_rod_flank_offset(tilted, -0.05).unwrap();
+    // a rigid motion keeps volumes and areas: the rods agree within the rig's relative 1e-3
+    // (`tests/kernel_cases/README.md`), far below the 0.05 x 108 = 5.4 mm³ the flank takes
+    for (tilted, along_z) in [(before, z_before), (area, z_area), (after, z_after)] {
+        assert!(
+            (tilted - along_z).abs() <= 1e-3 * along_z,
+            "tilted {tilted} against {along_z} along Z"
+        );
+    }
+    // moved into the material by 0.05, the flank takes about 0.05 times its area
+    assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
 }

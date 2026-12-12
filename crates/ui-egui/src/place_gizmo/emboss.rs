@@ -31,6 +31,7 @@
 //! The landing on a wall repeats what the kernel's `emboss_project_face` and its wrap do
 //! (`laid`, `wall_frame`); `emboss_tests.rs` holds it to what the build makes.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Region2, Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
@@ -121,7 +122,7 @@ impl Picked {
             Onto::Flat { lies, .. } => lies.intersect_ray(from, self.plane.normal()).map(|on| (on, lies.normal())),
             Onto::Wall { unrolled, radius, .. } => {
                 let across = unrolled.to_local(from);
-                let (sin, cos) = (across.x / radius).sin_cos();
+                let (sin, cos) = (across.x / radius).det_sin_cos();
                 let out = unrolled.normal() * cos + unrolled.x * sin;
                 Some((unrolled.origin + unrolled.y * across.y + out * *radius, out))
             }
@@ -171,7 +172,7 @@ impl Picked {
 
     /// The way the profiles' x runs in the sketch.
     fn x(&self) -> Vec2 {
-        Vec2::new(self.angle.cos(), self.angle.sin())
+        Vec2::new(self.angle.det_cos(), self.angle.det_sin())
     }
 
     /// The way it runs on the model: from where a point a little before the middle is built to

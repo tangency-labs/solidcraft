@@ -6,6 +6,7 @@
 //! vertex the names of the edges that meet there, so they follow the model when earlier features
 //! change; the picked point is the fallback.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -63,10 +64,10 @@ pub enum GeoRef {
     Plane { plane: PlaneRef },
     /// World X, Y or Z axis.
     World { axis: String },
-    /// A construction axis feature, by name.
-    Axis { name: crate::FeatureName },
-    /// A construction point feature, by name.
-    ConstructPoint { name: crate::FeatureName },
+    /// A construction axis feature, by id (#28953).
+    Axis { feature: crate::FeatureId },
+    /// A construction point feature, by id (#28953).
+    ConstructPoint { feature: crate::FeatureId },
     /// A sketch point (by sketch feature id and point id), or a drawn wire node as `wire:index`.
     SketchPoint { sketch: u64, point: String },
     /// A sketch curve (by sketch feature id and curve id).
@@ -395,14 +396,21 @@ fn bodies(st: &ModelState) -> impl Iterator<Item = &ModelBody> {
     st.bodies.iter().filter(|b| !b.body.is_mesh())
 }
 
-fn construct<'a>(st: &'a ModelState, name: &str) -> Result<&'a ConstructGeom> {
-    st.construct.iter().find(|c| c.name == name).map(|c| &c.geom).ok_or_else(|| DocError::Unknown(format!("construction `{name}`")))
+/// The construction feature `id` as built, if it comes earlier in the timeline; else an error
+/// naming it ([`Document::feature_label`]).
+fn construct<'a>(ctx: &Ctx<'a>, id: crate::FeatureId) -> Result<&'a ConstructGeom> {
+    ctx.st
+        .construct
+        .iter()
+        .find(|c| c.feature == id.0)
+        .map(|c| &c.geom)
+        .ok_or_else(|| DocError::Unknown(format!("construction `{}` (it must come earlier in the timeline)", ctx.doc.feature_label(id.0))))
 }
 
-/// The component of the feature that made the construction [`construct`] finds by `name`, whose
-/// frame its geometry is in. A name it does not find reads as the reading feature's component.
-fn construct_owner(ctx: &Ctx, name: &str) -> u64 {
-    ctx.st.construct.iter().find(|c| c.name == name).and_then(|c| ctx.doc.feature(c.feature)).map_or(ctx.component, |f| f.component)
+/// The component of the construction feature `feature`, whose frame its geometry is in. A deleted
+/// feature reads as the reading feature's component.
+fn construct_owner(ctx: &Ctx, feature: u64) -> u64 {
+    ctx.doc.feature(feature).map_or(ctx.component, |f| f.component)
 }
 
 /// The body and face a face reference picks, as the model is now.
@@ -648,7 +656,6 @@ pub(crate) fn shared_ends<E: AsRef<[Vec3]>>(ends: &[E]) -> Vec<Vec3> {
 fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve, [f64; 2])>> {
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
     if let Some(wire) = ss.sketch.wires.iter().find(|wire| wire.id == curve) {
-        crate::eval::require_solved_wire(ss, wire)?;
         // Evaluation has already mapped wires into this component's frame. Their coordinates
         // are independent of the sketch plane; applying it again would move the path twice.
         if let Some(arc) = &wire.arc {
@@ -722,9 +729,9 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             }
             best.map(|(_, v)| v).ok_or_else(|| bad("there is no vertex"))
         }
-        GeoRef::ConstructPoint { name } => match construct(ctx.st, name)? {
+        GeoRef::ConstructPoint { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Point(p) => Ok(*p),
-            _ => Err(bad(format!("`{name}` is not a point"))),
+            _ => Err(bad(format!("`{}` is not a point", ctx.doc.feature_label(feature.0)))),
         },
         GeoRef::SketchPoint { sketch, point } => {
             sketch_point_position(ctx.st, *sketch, point).ok_or_else(|| DocError::Unknown(format!("sketch point `{point}`")))
@@ -1115,8 +1122,8 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
                 .map_err(|_| bad("the axis has no direction"))?;
             Ok((origin.into(), direction.into()))
         }
-        // A construction axis by name: where it is on each evaluation, so what turns about it follows it.
-        GeoRef::Axis { name } => crate::eval::construction_axis_in(doc, st, name, component),
+        // A construction axis: where it is on each evaluation, so what turns about it follows it.
+        GeoRef::Axis { feature } => crate::eval::construction_axis_in(doc, st, *feature, component),
         // A sketch line as it is drawn now, oriented as a model edge is (#17274).
         GeoRef::SketchCurve { sketch, curve } => sketch_line(st, *sketch, curve).map(|(o, d)| (o, canonical_dir(d))),
         _ => model_axis(st, g),
@@ -1174,9 +1181,9 @@ pub(crate) fn line(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
             };
             Ok((Vec3::ZERO, d))
         }
-        GeoRef::Axis { name } => match construct(ctx.st, name)? {
+        GeoRef::Axis { feature } => match construct(ctx, *feature)? {
             ConstructGeom::Axis { origin, dir } => Ok((*origin, *dir)),
-            _ => Err(bad(format!("`{name}` is not an axis"))),
+            _ => Err(bad(format!("`{}` is not an axis", ctx.doc.feature_label(feature.0)))),
         },
         _ => Err(bad("pick an edge, line or axis")),
     }
@@ -1214,17 +1221,18 @@ pub(crate) fn plane(ctx: &Ctx, g: &GeoRef) -> Result<Plane> {
     }
 }
 
-/// Where an extrude's To / From Object reference ([`crate::ObjectRef`]) is now.
+/// Where a To / From Object reference ([`crate::ObjectRef`]) is now.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ObjectAt {
-    /// A construction point or the origin.
+    /// A construction point, a sketch point or the origin.
     Point(Vec3),
     /// An origin or construction plane.
     Plane(Plane),
 }
 
-/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane later in the timeline is
-/// refused: it would be read as it is defined, and moving it would not rebuild the extrude.
+/// [`ObjectAt`] of `r` in the model `ctx.st`. A construction plane or a sketch later in the
+/// timeline is refused: it would be read as it is defined, and moving it would not rebuild the
+/// extrude.
 pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
     use crate::walk::Walk;
     let mut later = None;
@@ -1246,10 +1254,23 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             let plane = crate::eval::construction_planes_in_frame(ctx.doc, ctx.st, ctx.component, plane)?;
             Ok(ObjectAt::Plane(ctx.doc.resolve_plane_in(ctx.vals, &plane, ctx.depth + 1, ctx.component, Some(ctx.st))?))
         }
+        // A point of a sketch (#29553), where the sketch stands now: an evaluated sketch already
+        // stands where its part puts it, as the profiles do, so the end follows the point and
+        // its part.
+        g @ GeoRef::SketchPoint { sketch, .. } => {
+            // Gone, or not drawn yet where the timeline stands: refused, as a later plane is.
+            if ctx.st.sketch(*sketch).is_none() {
+                return Err(match ctx.doc.feature(*sketch) {
+                    Some(f) => bad(format!("`{}` must come before the feature that uses it in the timeline", f.name)),
+                    None => bad("the sketch of the picked point is no longer in the design: pick the point again"),
+                });
+            }
+            Ok(ObjectAt::Point(point(ctx, g)?))
+        }
         // A construction point of another component, where that component puts it, as for a plane.
-        g @ GeoRef::ConstructPoint { name } => {
+        g @ GeoRef::ConstructPoint { feature } => {
             let p = point(ctx, g)?;
-            let owner = construct_owner(ctx, name);
+            let owner = construct_owner(ctx, feature.0);
             if owner == ctx.component || ctx.doc.occurrences.is_empty() {
                 return Ok(ObjectAt::Point(p));
             }
@@ -1261,12 +1282,18 @@ pub(crate) fn object_at(ctx: &Ctx, r: &crate::ObjectRef) -> Result<ObjectAt> {
             Ok(ObjectAt::Point(affine::apply_point(&relative, p.into()).into()))
         }
         GeoRef::Origin => Ok(ObjectAt::Point(point(ctx, &GeoRef::Origin)?)),
-        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane or a construction point")),
+        _ => Err(bad("not supported yet: To / From Object on this reference; give a plane, a construction point or a sketch point")),
     }
 }
 
-/// [`object_at`] of `r` in the model `st`, for a feature in `component`.
+/// [`object_at`] of `r` in the model `st` as evaluated (each sketch in its own component's
+/// frame), for a feature in `component`. A sketch point is moved into `component`'s frame first,
+/// as the evaluator reads it (#29553).
 pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, component: u64, r: &crate::ObjectRef) -> Result<ObjectAt> {
+    if matches!(r.0, GeoRef::SketchPoint { .. }) {
+        let st = &*crate::state_in_frame(doc, st, component)?;
+        return object_at(&Ctx { doc, vals, st, depth: 0, component }, r);
+    }
     object_at(&Ctx { doc, vals, st, depth: 0, component }, r)
 }
 
@@ -1500,7 +1527,7 @@ fn sketch_chain_order(curves: &[CurveEnds], i: usize) -> Result<Option<Vec<(usiz
         .iter()
         .map(|c| cad_geom::chain::CurveEnds { start: (c.start.0.into(), c.start.1.into()), end: (c.end.0.into(), c.end.1.into()) })
         .collect();
-    cad_geom::chain::tangent_chain_order(&ends, i, solidcraft_geom::TANGENT_CHAIN.cos(), |p| point_tolerance(p.into())).map_err(|_| {
+    cad_geom::chain::tangent_chain_order(&ends, i, solidcraft_geom::TANGENT_CHAIN.det_cos(), |p| point_tolerance(p.into())).map_err(|_| {
         bad(
             "the tangent chain branches at a point, so it has no one way round: turn Tangent chain off or pick a curve of a chain that doesn't branch",
         )
@@ -1763,8 +1790,8 @@ pub(crate) fn source_bodies(ctx: &Ctx, refs: &[&GeoRef]) -> Vec<String> {
                 point(ctx, g).ok().and_then(|p| vertex_body(ctx.st, p)).map(|b| vec![b.definition_name().to_string()]).unwrap_or_default()
             }
             GeoRef::Snap { of, .. } => source_bodies(ctx, &[of]),
-            GeoRef::Axis { name } | GeoRef::ConstructPoint { name } => {
-                ctx.st.construct.iter().find(|c| c.name.as_str() == AsRef::<str>::as_ref(name)).map(|c| c.bodies.clone()).unwrap_or_default()
+            GeoRef::Axis { feature } | GeoRef::ConstructPoint { feature } => {
+                ctx.st.construct.iter().find(|c| c.feature == feature.0).map(|c| c.bodies.clone()).unwrap_or_default()
             }
             _ => Vec::new(),
         };

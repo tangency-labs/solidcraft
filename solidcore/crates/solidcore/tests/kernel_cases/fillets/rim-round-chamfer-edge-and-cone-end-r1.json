@@ -1,0 +1,123 @@
+{
+ "case": "rim-round-chamfer-edge-and-cone-end-r1",
+ "area": "fillets",
+ "sources": [],
+ "what": "a plate 60 x 40 x 6 with a stadium pocket 4 deep (|x| <= 9, |y| <= 6 joined with discs r 6 about (+-9, 0)), its straight rim edges chamfered 1.5 and its round ends cut by cones r = 4.5 + z/2 about (+-9, 0), so the chamfer's top edge runs tangent into the cone's top circle at (+-9, +-7.5, 6), where the chamfer closes to a point. The +y chamfer's top edge and the +x cone's top circle rounded R 1: a mitre at (9, 7.5, 6), a cap square to the edge at (-9, 7.5, 6) and a run-out into the -y chamfer's plane at (9, -7.5, 6)",
+ "calls": [
+  {
+   "inputs": [
+    "b1"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [
+        [
+         9.0,
+         7.499999999999989,
+         6.000000000000011
+        ],
+        [
+         -9.0,
+         7.499999999999989,
+         6.0000000000000036
+        ]
+       ],
+       "index": 3
+      },
+      {
+       "at": [
+        [
+         9.0,
+         7.499999999999989,
+         6.000000000000011
+        ],
+        [
+         16.5,
+         0.0,
+         6.0
+        ]
+       ],
+       "index": 13
+      },
+      {
+       "at": [
+        [
+         16.5,
+         0.0,
+         6.0
+        ],
+        [
+         9.0,
+         -7.499999999999993,
+         5.999999999999993
+        ]
+       ],
+       "index": 14
+      }
+     ],
+     "points": [
+      [
+       0.0,
+       7.5,
+       6.0
+      ],
+      [
+       14.303300858899107,
+       5.3033008588991075,
+       6.000000000000001
+      ],
+      [
+       14.303300858899108,
+       -5.303300858899106,
+       6.000000000000001
+      ]
+     ],
+     "tolerance": 3.6190105030251085
+    },
+    "kind": "round",
+    "sizes": [
+     1.0,
+     1.0,
+     1.0
+    ],
+    "turn": "auto"
+   }
+  }
+ ],
+ "bodies": {
+  "b1": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "result": [
+  {
+   "body": "Body1",
+   "made": "b2"
+  }
+ ],
+ "expected": {
+  "outcome": "solid",
+  "body_count": 1,
+  "volume_mm3": 12941.592480765,
+  "tolerance": {
+   "abs_mm": 0.0001
+  },
+  "source": "analytic",
+  "sources": [],
+  "what": "a plate 60 x 40 x 6 with a stadium pocket 4 deep (|x| <= 9, |y| <= 6 joined with discs r 6 about (+-9, 0)), its straight rim edges chamfered 1.5 and its round ends cut by cones r = 4.5 + z/2 about (+-9, 0), so the chamfer's top edge runs tangent into the cone's top circle at (+-9, +-7.5, 6), where the chamfer closes to a point. The +y chamfer's top edge and the +x cone's top circle rounded R 1: a mitre at (9, 7.5, 6), a cap square to the edge at (-9, 7.5, 6) and a run-out into the -y chamfer's plane at (9, -7.5, 6)",
+  "method": "Before: V0 = 12943.675480953105. The chamfer's round (0.377809368 alone, as rim-round-chamfer-edge-capped-at-cone-r1: capped square at x = -9, trimmed by the cone there) and the cone's torus (1.745431303 alone, as rim-round-cone-end-runs-out-into-chamfer-r1: run out into the -y chamfer's plane) meet in a mitre at (9, 7.5, 6): each runs on past the vertex and the part keeps what lies under both, so the removal is their union. Their overlap, the cylinder for x <= 9 and the torus run on past the vertex, both inside the part and each between its contacts, is 0.040240482 by adaptive Gauss-Kronrod over the plan. Removed 0.377809368 + 1.745431303 - 0.040240482 = 2.083000189; V = 12941.592480765. The same pieces give the whole loop 2 x 0.377809368 + 2 x 1.745431303 - 4 x 0.040240482 = 4.085519, against 4.085514 for rim-round-chamfer-edge-into-cone-edge-r1. body_count 1"
+ },
+ "operation_expressible": true,
+ "expressible": true,
+ "records": "rim-round-chamfer-edge-and-cone-end-r1.bodies.json.gz",
+ "ungraded": [],
+ "why_not": []
+}

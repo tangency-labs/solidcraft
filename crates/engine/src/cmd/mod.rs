@@ -9,6 +9,13 @@ macro_rules! created_doc {
     };
 }
 
+/// The params-doc note of a sketch tool that takes `sketch` (see `CommandSpec::allowed_for`).
+macro_rules! sketch_target_doc {
+    () => {
+        "; sketch?: id or name (the sketch to work in; with it the command works with no sketch open; default: the sketch being edited). A snap (\"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", a model vertex or edge) is taken only in the sketch being edited, so give [x,y] in another sketch. While a drawing's sheet sketch is edited, `sketch` may only be that sketch's exact id. `enabled` in engine.commands describes the window's state: it is false while no sketch is open, and a call that names `sketch` still works"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
@@ -20,6 +27,7 @@ macro_rules! planned {
     };
 }
 
+pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
@@ -72,6 +80,7 @@ mod drawing_sheet;
 mod drawing_sketch;
 mod drawing_symbol;
 mod drawing_table;
+mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
@@ -101,7 +110,7 @@ pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
-pub(crate) use config::put_row;
+pub(crate) use config::{Failures, put_row};
 pub(crate) use construct::GeoForm;
 pub(crate) use construct::GeoFormError;
 pub(crate) use construct::REF as GEO_REF_FORMS;
@@ -110,10 +119,12 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
-pub(crate) use construct::picked_axis;
+pub(crate) use construct::picked_axis_in;
 pub use construct::picked_axis_refs;
-pub(crate) use construct::picked_plane;
+pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
+pub(crate) use construct::picked_point_in;
+pub use construct::picked_point_refs;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
@@ -122,7 +133,7 @@ pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::Outline as DrawingOutline;
-pub use drawing_dimension::outline as drawing_outline;
+pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
@@ -150,6 +161,7 @@ pub(crate) use features::edge_ref_form;
 pub(crate) use features::explicit_plane;
 pub use features::extrude_reach;
 pub use features::feature_to_object_target;
+pub(crate) use features::find_sketch;
 pub use features::head_counterbore;
 pub use features::head_countersink;
 pub use features::joinable_body;
@@ -171,6 +183,7 @@ pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
+pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
@@ -282,6 +295,7 @@ pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 mod metadata;
+pub mod mode;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
@@ -438,6 +452,7 @@ mod view_navigation;
 mod view_pick;
 mod weld;
 mod weld_export;
+mod weld_import;
 mod where_used;
 
 use serde::Serialize;
@@ -672,7 +687,8 @@ impl CommandSpec {
                 Err("not available on a sheet sketch".into())
             }
             (Part::Drawing, false) => Err("open a drawing first (drawing.open, or drawing.create)".into()),
-            _ => (self.enabled)(s),
+            // A mode open (Assemble) refuses the commands its row blocks (`mode.rs`).
+            _ => mode::gate(s, self).and_then(|()| (self.enabled)(s)),
         }
     }
     /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
@@ -886,6 +902,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
+    v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
@@ -975,6 +992,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());
+    v.extend(drawing_template_import::COMMANDS.iter());
     v.extend(drawing_scene::COMMANDS.iter());
     v.extend(drawing_sheet::COMMANDS.iter());
     v.extend(drawing_sketch::COMMANDS.iter());
