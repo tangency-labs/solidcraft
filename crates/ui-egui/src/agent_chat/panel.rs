@@ -2227,7 +2227,8 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
 fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOption, width: f32, pending: bool, visible_models: &[String]) {
     let t = Tokens::get();
     let is_model = super::is_model_option(option);
-    let filtered_choices = if is_model { Some(super::filter_visible_config_choices(&option.options, visible_models)) } else { None };
+    let custom = chat.custom_models_accepted();
+    let filtered_choices = if is_model { Some(super::filter_visible_config_choices(&option.options, visible_models, custom)) } else { None };
     let shown_options = filtered_choices.as_deref().unwrap_or(&option.options);
     let current = option
         .options
@@ -2572,6 +2573,57 @@ mod config_ui_tests {
         assert_eq!(app.agent_chat.models.len(), 3, "full agent model list must remain intact for Preferences");
     }
 
+    /// A running agent that does nothing: enough for [`AgentChat::custom_models_accepted`].
+    struct IdleBackend;
+
+    impl super::super::backend::ChatBackend for IdleBackend {
+        fn poll(&mut self) -> Vec<super::super::backend::Event> {
+            Vec::new()
+        }
+        fn prompt(&mut self, _parts: &[super::super::backend::PromptPart]) {}
+        fn cancel(&mut self) {}
+        fn new_session(&mut self) {}
+        fn answer_permission(&mut self, _key: u64, _option: Option<&str>) {}
+        fn authenticate(&mut self, _method: &str) {}
+        fn shutdown(&mut self, _wait: bool) {}
+    }
+
+    #[test]
+    fn visible_models_lists_unknown_acp_ids_only_when_typed_ids_are_taken() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.running_id = "antigravity".into();
+        app.agent_chat.agent_id = Some("antigravity".into());
+        app.preferences.agents.push(agents::AgentConfig {
+            id: "antigravity".into(),
+            name: "Google Antigravity".into(),
+            kind: agents::Kind::Acp,
+            command: "antigravity-acp".into(),
+            ..Default::default()
+        });
+        let choices = [("carbon", "Carbon", None), ("neon", "Neon", None)];
+        app.agent_chat.config_options = Some(vec![option("model", "model", &choices)]);
+        app.agent_chat.model = "carbon".into();
+        app.preferences.agent_visible_models.insert("antigravity".into(), vec!["neon".into(), "custom/xenon".into()]);
+        let ctx = crate::fonts::test_context();
+
+        // No agent runs to take a typed ID: the unknown ID is no entry.
+        assert!(!app.agent_chat.custom_models_accepted());
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/xenon").is_none(), "picking it could only fail");
+
+        // An agent whose model option takes typed IDs lists it.
+        app.agent_chat.backend = Some(Box::new(IdleBackend));
+        assert!(app.agent_chat.custom_models_accepted());
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:config:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:neon").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/xenon").is_some());
+    }
+
     #[test]
     fn visible_models_filters_legacy_model_picker_and_includes_custom_ids() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
@@ -2609,8 +2661,22 @@ mod config_ui_tests {
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model:alpha").is_none());
         assert!(solidcraft_ui_registry::handle_at("agent_chat:model:gamma").is_none());
 
-        // Custom model IDs added in Preferences also appear in the filtered list and route through `SetCustomModel`.
+        // An allowlisted ID the agent doesn't list is no entry while it takes no typed model IDs:
+        // picking it could only fail.
         app.preferences.agent_visible_models.insert("api".into(), vec!["beta".into(), "custom/delta".into()]);
+        assert!(!app.agent_chat.custom_models_accepted(), "no agent runs to take a typed ID");
+        assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        assert!(model_providers(&app).is_empty());
+        let ctx = crate::fonts::test_context();
+        draw_switcher(&mut app, &ctx, 420.0);
+        click_switcher_control(&mut app, &ctx, 420.0, "agent_chat:model");
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:beta").is_some());
+        assert!(solidcraft_ui_registry::handle_at("agent_chat:model:custom/delta").is_none());
+
+        // Once the agent takes typed model IDs, custom IDs added in Preferences appear in the
+        // filtered list and route through `SetCustomModel`.
+        app.agent_chat.backend = Some(Box::new(IdleBackend));
+        assert!(app.agent_chat.custom_models_accepted());
         assert_eq!(grouped_models(&app).iter().map(|(m, ..)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta", "custom/delta"]);
         assert_eq!(listed_models(&app).iter().map(|(m, _)| m.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
         let ctx = crate::fonts::test_context();

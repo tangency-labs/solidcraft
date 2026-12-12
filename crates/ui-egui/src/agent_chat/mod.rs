@@ -829,7 +829,7 @@ impl AgentChat {
 
     /// [`AgentChat::model_providers`] restricted to `allowed` when non-empty.
     pub fn model_providers_filtered(&self, allowed: &[String]) -> Vec<(String, usize)> {
-        let models = filter_visible_models(&self.models, allowed);
+        let models = filter_visible_models(&self.models, allowed, self.custom_models_accepted());
         providers_of(&models)
     }
 
@@ -840,7 +840,7 @@ impl AgentChat {
 
     /// [`AgentChat::shown_provider`] restricted to `allowed` when non-empty.
     pub fn shown_provider_filtered(&self, allowed: &[String]) -> Option<String> {
-        let models = filter_visible_models(&self.models, allowed);
+        let models = filter_visible_models(&self.models, allowed, self.custom_models_accepted());
         let providers = providers_of(&models);
         if let Some(p) = &self.model_provider
             && providers.iter().any(|(n, _)| n == p)
@@ -858,7 +858,7 @@ impl AgentChat {
 
     /// [`AgentChat::grouped_models`] restricted to `allowed` when non-empty.
     pub fn grouped_models_filtered(&self, allowed: &[String]) -> Vec<(acp::ModelInfo, String, Option<String>, String)> {
-        let models = filter_visible_models(&self.models, allowed);
+        let models = filter_visible_models(&self.models, allowed, self.custom_models_accepted());
         let rows = model_rows(&models);
         models.into_iter().zip(rows).map(|(m, (label, group, tip))| (m, label, group, tip)).collect()
     }
@@ -4801,12 +4801,16 @@ pub(crate) fn visible_models_for<'a>(preferences: &'a crate::prefs::Prefs, agent
 }
 
 /// Filter `models` to `allowed` when non-empty, appending synthetic entries for any custom allowlist
-/// IDs not returned by the agent.
-pub(crate) fn filter_visible_models(models: &[acp::ModelInfo], allowed: &[String]) -> Vec<acp::ModelInfo> {
+/// IDs not returned by the agent when it takes typed model IDs (`custom`): otherwise picking one
+/// could only fail.
+pub(crate) fn filter_visible_models(models: &[acp::ModelInfo], allowed: &[String], custom: bool) -> Vec<acp::ModelInfo> {
     if allowed.is_empty() {
         return models.to_vec();
     }
     let mut out: Vec<acp::ModelInfo> = models.iter().filter(|m| allowed.iter().any(|id| id == &m.id)).cloned().collect();
+    if !custom {
+        return out;
+    }
     for id in allowed {
         let trimmed = id.trim();
         if !trimmed.is_empty() && !out.iter().any(|m| m.id == trimmed) {
@@ -4817,12 +4821,15 @@ pub(crate) fn filter_visible_models(models: &[acp::ModelInfo], allowed: &[String
 }
 
 /// Filter ACP `choices` to `allowed` when non-empty, appending synthetic choices for any custom
-/// allowlist IDs not listed by the agent.
-pub(crate) fn filter_visible_config_choices(choices: &[acp::ConfigChoice], allowed: &[String]) -> Vec<acp::ConfigChoice> {
+/// allowlist IDs not listed by the agent when it takes typed model IDs (`custom`).
+pub(crate) fn filter_visible_config_choices(choices: &[acp::ConfigChoice], allowed: &[String], custom: bool) -> Vec<acp::ConfigChoice> {
     if allowed.is_empty() {
         return choices.to_vec();
     }
     let mut out: Vec<acp::ConfigChoice> = choices.iter().filter(|c| allowed.iter().any(|id| id == &c.value)).cloned().collect();
+    if !custom {
+        return out;
+    }
     for id in allowed {
         let trimmed = id.trim();
         if !trimmed.is_empty() && !out.iter().any(|c| c.value == trimmed) {
@@ -5284,7 +5291,7 @@ pub fn shown_provider(app: &SolveApp) -> Option<String> {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn listed_models(app: &SolveApp) -> Vec<(acp::ModelInfo, String)> {
     let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
-    let models = filter_visible_models(&app.agent_chat.models, allowed);
+    let models = filter_visible_models(&app.agent_chat.models, allowed, app.agent_chat.custom_models_accepted());
     let Some(provider) = shown_provider(app) else {
         return models.into_iter().map(|m| (m.clone(), m.name)).collect();
     };
