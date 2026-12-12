@@ -2651,6 +2651,7 @@ fn measure_rows(
             value: value.clone(),
             selected: choice.map(|candidate| Some(candidate) == current),
             copy: *copy,
+            flagged: false,
             report: if choice.is_some() {
                 format!("measure_distance_{key}")
             } else if key == "distance" {

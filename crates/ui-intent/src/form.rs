@@ -634,6 +634,9 @@ pub struct Readout {
     pub selected: Option<bool>,
     pub copy: bool,
     pub report: String,
+    /// Drawn in the error colour: a row standing for something refused (a face the view rings
+    /// in that colour while the row is under the pointer).
+    pub flagged: bool,
 }
 
 /// Compound controls for selection, value groups, text formatting and tool options.

@@ -2455,6 +2455,7 @@ struct CachedEval<S> {
     import_report: Option<Arc<kernel::ImportReport>>,
     repair: Option<Arc<kernel::RepairReport>>,
     lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
+    refused_faces: Option<Arc<crate::RefusedFaces>>,
     ms: f64,
     state: S,
     /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
@@ -3082,6 +3083,7 @@ impl<S> CachedEval<S> {
             import_report: self.import_report.clone(),
             repair: self.repair.clone(),
             lost_projections: self.lost_projections.clone(),
+            refused_faces: self.refused_faces.clone(),
             ms: self.ms,
             state,
             unchecked: self.unchecked.clone(),
@@ -3590,6 +3592,10 @@ pub struct FeatureResult {
     /// ([`crate::DocError::LostProjections`]; `error` is their message).
     #[serde(skip)]
     pub lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
+    /// A feature that failed refusing some faces of its body: which, grouped by why
+    /// ([`crate::DocError::RefusedFaces`]; `error` is their message), for its dialog to list.
+    #[serde(skip)]
+    pub refused_faces: Option<Arc<crate::RefusedFaces>>,
     pub ms: f64,
     pub skipped: bool,
     /// Not evaluated on the document's current inputs: a feature at or after a sketch shown live
@@ -9081,6 +9087,8 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
 fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
     match error {
         DocError::Kernel(error) => kernel::failure::code_for(error),
+        // the code of the kernel call whose refusal named the faces
+        DocError::RefusedFaces { code, .. } => code.clone(),
         _ => None,
     }
 }
@@ -10277,6 +10285,7 @@ impl Model {
                         import_report: None,
                         repair: None,
                         lost_projections: None,
+                        refused_faces: None,
                         ms: 0.0,
                         skipped: true,
                         stale: false,
@@ -10316,6 +10325,7 @@ impl Model {
                         import_report: None,
                         repair: None,
                         lost_projections: None,
+                        refused_faces: None,
                         ms: 0.0,
                         skipped: false,
                         stale: false,
@@ -10379,6 +10389,7 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 lost_projections: r.lost_projections.clone(),
+                                refused_faces: r.refused_faces.clone(),
                                 ms: r.ms,
                                 state: r.state.clone(),
                                 unchecked: r.unchecked.clone(),
@@ -10444,6 +10455,7 @@ impl Model {
                         import_report: c.import_report,
                         repair: c.repair,
                         lost_projections: c.lost_projections,
+                        refused_faces: c.refused_faces,
                         ms: c.ms,
                         skipped: false,
                         stale: false,
@@ -10544,6 +10556,7 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 lost_projections: None,
+                                refused_faces: None,
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
@@ -10568,6 +10581,7 @@ impl Model {
                             import_report: r.import_report.clone(),
                             repair: r.repair.clone(),
                             lost_projections: None,
+                            refused_faces: None,
                             ms: r.ms,
                             skipped: false,
                             stale: false,
@@ -10676,6 +10690,7 @@ impl Model {
                 let mut import_report = cached.as_ref().and_then(|c| c.import_report.clone());
                 let mut repair = cached.as_ref().and_then(|c| c.repair.clone());
                 let mut lost_projections = cached.as_ref().and_then(|c| c.lost_projections.clone());
+                let mut refused_faces = cached.as_ref().and_then(|c| c.refused_faces.clone());
                 // Face references by name: move each face point onto its named face (on the body the
                 // feature names, when it names one and the face is there).
                 let renamed;
@@ -10786,6 +10801,9 @@ impl Model {
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
                                             }
+                                            if let crate::DocError::RefusedFaces { faces, .. } = &e {
+                                                refused_faces = Some(Arc::new((**faces).clone()));
+                                            }
                                             kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
                                         }
                                     })?;
@@ -10817,6 +10835,7 @@ impl Model {
                                     }
                                     warning = notes.clone();
                                     (import_report, repair, lost_projections, kernel_error_code, apart) = (None, None, None, None, None);
+                                    refused_faces = None;
                                     kernel::failure::clear();
                                     at = kernel::rigor::Rigor::Certified;
                                 }
@@ -11043,6 +11062,7 @@ impl Model {
                     (_, None) => None,
                 };
                 let lost_projections = lost_projections.filter(|_| error.is_some());
+                let refused_faces = refused_faces.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
                 if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) {
@@ -11053,6 +11073,7 @@ impl Model {
                         import_report: import_report.clone(),
                         repair: repair.clone(),
                         lost_projections: lost_projections.clone(),
+                        refused_faces: refused_faces.clone(),
                         ms,
                         state: state.clone(),
                         unchecked: unchecked.clone(),
@@ -11087,6 +11108,7 @@ impl Model {
                     import_report,
                     repair,
                     lost_projections,
+                    refused_faces,
                     ms,
                     skipped: false,
                     stale: false,
@@ -30729,7 +30751,9 @@ fn eval_feature_kind(
             let pl = doc.resolve_plane_in(vals, neutral, 0, f.component, Some(st))?;
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let nb = Traced::step(kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a)?, &[&mb.traced()]);
+            // A face the kernel refuses is listed by the dialog and lit in the view.
+            let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a).map_err(|e| crate::refused_faces::of_kernel(doc, &mb, e))?;
+            let nb = Traced::step(drafted, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }

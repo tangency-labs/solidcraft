@@ -1,0 +1,23 @@
+{
+  "en": {
+    "refused_faces.closes": "Closes to nothing at this angle",
+    "refused_faces.closes_advice": "Use a smaller angle, or leave this face out.",
+    "refused_faces.edge_vanishes": "An edge of it closes to nothing",
+    "refused_faces.edge_vanishes_advice": "Use a smaller angle, or leave out a face beside it.",
+    "refused_faces.loops_cross": "Its outline would cross the faces beside it",
+    "refused_faces.loops_cross_advice": "Use a smaller angle, or draft fewer faces at once.",
+    "refused_faces.loop_gap": "Leaves a gap that can't be closed",
+    "refused_faces.loop_gap_advice": "Try a slightly different angle, or draft this face on its own.",
+    "refused_faces.fails_check": "Makes a body that fails the kernel's check",
+    "refused_faces.fails_check_advice": "Use a smaller angle, or draft fewer faces at once.",
+    "refused_faces.not_manifold": "Makes a body that isn't one solid",
+    "refused_faces.not_manifold_advice": "Use a smaller angle, or draft fewer faces at once.",
+    "refused_faces.other": "Refused by the kernel",
+    "refused_faces.other_advice": "Try a smaller angle, or draft this face on its own.",
+    "refused_faces.kind_flat": "flat face",
+    "refused_faces.kind_curved": "curved face",
+    "refused_faces.kind_rounded": "rounded face",
+    "refused_faces.kind_freeform": "freeform face",
+    "refused_faces.earlier_feature": "an earlier feature"
+  }
+}

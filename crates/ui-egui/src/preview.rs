@@ -149,6 +149,9 @@ pub struct Built {
     pub outlines: Vec<(String, Arc<Mesh>)>,
     /// Why the feature failed, when the scene only shows its tool body.
     pub error: Option<String>,
+    /// The faces the feature refused, grouped by why, when `error` is such a refusal: the
+    /// dialog lists them and lights the one under the pointer.
+    pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the feature says about itself when it builds without failing (a warning of its
     /// reply): the sheet metal hardware dialog shows it.
     pub warning: Option<String>,
@@ -358,6 +361,8 @@ pub struct PreviewState {
     pub sketches: Vec<SketchPreview>,
     /// Why the current inputs don't make a feature (nothing is previewed then).
     pub error: Option<String>,
+    /// The faces behind `error`, when it is a refusal of faces ([`Built::refused`]).
+    pub refused: Option<Arc<solidcraft_engine::doc::RefusedFaces>>,
     /// What the previewed feature warns of while it builds (see [`Built::warning`]).
     pub warning: Option<String>,
     /// A preview is being computed.
@@ -609,6 +614,7 @@ impl PreviewState {
         self.polled = None;
         self.dropped_refusal = None;
         self.error = None;
+        self.refused = None;
         self.plugin_view = None;
         self.warning = None;
         self.applied = None;
@@ -736,6 +742,7 @@ impl PreviewState {
                 self.plugin_view = b.plugin_view;
                 self.active = true;
                 self.error = b.error;
+                self.refused = b.refused;
                 self.warning = b.warning;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
@@ -788,6 +795,7 @@ impl PreviewState {
                 self.plugin_view = None;
                 self.sketches.clear();
                 self.error = Some(e);
+                self.refused = None;
                 self.warning = None;
                 self.applied = None;
                 self.stopped = None;
@@ -840,6 +848,7 @@ impl PreviewState {
             if self.error.take().is_some() {
                 self.dropped_refusal = self.shown_key;
             }
+            self.refused = None;
             self.warning = None;
             self.grown = None;
             // A constraint's reply says how free its part is with the inputs it was for: with other
@@ -1567,12 +1576,23 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
 /// in the assembly upright beside it. Without components the world is the model.
 pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> Job {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
-    let (p, evaluated) = match crate::dialogs::pattern_edit_all_copies(cmds) {
+    let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
+    let (p, evaluated) = match match crate::dialogs::pattern_edit_all_copies(cmds) {
         Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
         None => s.preview_world_evaluated(cmds).map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model }))),
-    }
-    .map_err(|e| e.to_string())?;
-    let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
+    } {
+        Ok(evaluated) => evaluated,
+        // A refusal that names its faces keeps them, for the dialog to list: the model is shown
+        // as it is (nothing changed), with the error.
+        Err(e) if e.refused_faces().is_some() => {
+            let st = s.model.state();
+            let mut b = guard(&|| build(&st, &st, colors))?;
+            b.refused = e.refused_faces().cloned();
+            b.error = Some(e.to_string());
+            return Ok(b);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     let mut combine = combine_of(cmds);
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
     // tool body is (#23542).
@@ -1823,6 +1843,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         replaced: Vec::new(),
         outlines: Vec::new(),
         error: None,
+        refused: None,
         warning: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -1923,6 +1944,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         replaced: Vec::new(),
         outlines: Vec::new(),
         error: None,
+        refused: None,
         warning: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2359,6 +2381,7 @@ fn build_scene(
         replaced,
         outlines,
         error: None,
+        refused: None,
         warning: None,
         bounds: Aabb3::EMPTY,
         applied: None,
@@ -2964,6 +2987,7 @@ mod tests {
             replaced: vec!["Lid".into()],
             outlines: Vec::new(),
             error: None,
+            refused: None,
             warning: None,
             bounds: Aabb3::EMPTY,
             applied: None,

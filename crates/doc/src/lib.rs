@@ -107,6 +107,7 @@ mod point_expr;
 mod points;
 mod profile_refs;
 pub mod progress;
+mod refused_faces;
 pub mod routes;
 pub mod worker_scope;
 pub use thread_forms::ScrewThread;
@@ -412,6 +413,76 @@ pub enum DocError {
     /// 0; `what` is the curve or edge, as the user sees it.
     #[error("loft connector {} has no point on section {}: {what} is not on the section any more; move the connector or remove it", .connector + 1, .section + 1)]
     LoftConnectorLost { connector: usize, section: usize, what: String },
+    /// A feature refused some faces of its body: `message` says why in words, as the feature's
+    /// error always reads; `faces` lists them, grouped by why, for a dialog to list and light;
+    /// `code`, the failure code of the kernel call that refused them, where one did.
+    #[error("{message}")]
+    RefusedFaces { message: String, faces: Box<RefusedFaces>, code: Option<solidcraft_kernel::ErrorCode> },
+}
+
+/// Faces a feature refused ([`DocError::RefusedFaces`]), as faces of the body before the feature.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RefusedFaces {
+    /// The body the faces are on.
+    pub body: String,
+    /// The first line of the refusal: how many faces, and at what.
+    pub head: String,
+    pub groups: Vec<RefusedGroup>,
+}
+
+/// The faces refused for one reason ([`RefusedFaces`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedGroup {
+    /// Why: a dialog says it, and what to do, in its own words.
+    pub why: RefusedWhy,
+    pub faces: Vec<RefusedFace>,
+}
+
+/// Why faces were refused ([`RefusedGroup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedWhy {
+    /// The face closes to nothing between the faces beside it as they move.
+    Closes,
+    /// An edge of the face closes to nothing as the faces move.
+    EdgeVanishes,
+    /// The moved faces' outlines cross.
+    LoopsCross,
+    /// A gap in the moved faces' outlines can't be bridged.
+    LoopGap,
+    /// The body built fails the kernel's check.
+    FailsCheck,
+    /// The body built isn't one solid.
+    NotManifold,
+    /// The kernel refused the face for a reason it doesn't name.
+    Other,
+}
+
+/// What kind of face a refused face is, by its surface ([`RefusedFace`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedKind {
+    /// A plane.
+    Flat,
+    /// A cylinder or a cone.
+    Curved,
+    /// A sphere or a torus.
+    Rounded,
+    /// Any other surface.
+    Freeform,
+}
+
+/// One refused face ([`RefusedGroup`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFace {
+    /// The face, in the body's face order.
+    pub face: usize,
+    /// Its name in the design (`F15:side`), for hover text and copied details.
+    pub name: String,
+    /// The feature that made it, when the design has it.
+    pub feature: Option<String>,
+    /// What kind of face it is, by its surface.
+    pub kind: RefusedKind,
 }
 
 /// A projection of a sketch whose named face or edge is gone ([`DocError::LostProjections`]).

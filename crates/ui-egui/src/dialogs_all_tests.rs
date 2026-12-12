@@ -6235,3 +6235,25 @@ fn editing_a_surface_offset_keeps_its_tolerance() {
     crate::test_support::run_all(&mut app, c);
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }
+
+/// A refused face is ringed where the model has it now: found again by its name after a later
+/// feature renumbered the body's faces (a pocket cut into the post), and not at all once no
+/// face has the name.
+#[test]
+fn a_refused_face_is_found_again_by_its_name() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+    let index_of = |h: &Harness, name: &str| {
+        let st = h.app.session.model.state();
+        naming::face_names(st.body("Post").unwrap()).iter().position(|n| n == name)
+    };
+    let before = index_of(&h, "F1:-x").unwrap();
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), Some(before));
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [3, 3, 40], "operation": "cut", "targets": ["Post"]})).unwrap();
+    let now = index_of(&h, "F1:-x");
+    assert!(now.is_some());
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), now);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F9:none"), None);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Nothing", before, "F1:-x"), None);
+}

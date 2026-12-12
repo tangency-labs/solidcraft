@@ -8657,3 +8657,28 @@ fn the_tip_a_block_leaves_of_a_cone_is_measured() {
         assert!((got - exact).abs() <= 1e-6 * exact, "tip {h}: {got} against {exact}: {measured}");
     }
 }
+
+/// A draft the kernel refuses at a face says which: the four walls of a post 10 × 10 × 50
+/// drafted 20° about its bottom meet before the top, and the kernel names the -X wall, whose
+/// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
+/// kind and why) and keeps the kernel call's failure code; nothing changes.
+#[test]
+fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+    let e = s.execute("solid.draft", &draft).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.body, "Post");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((face.name.as_str(), face.feature.as_deref(), face.kind), ("F1:-x", Some("Box1"), RefusedKind::Flat));
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Post").unwrap());
+    assert_eq!(names.get(face.face).map(String::as_str), Some("F1:-x"), "the face index is the record's");
+    assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "nothing changes");
+}

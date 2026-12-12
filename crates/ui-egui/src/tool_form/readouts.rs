@@ -13,20 +13,20 @@ pub(super) fn show(
 ) {
     if wrapped {
         for (i, entry) in rows.iter().enumerate() {
-            let Readout { key, name, value, selected, copy, report } = entry;
+            let Readout { key, name, value, selected, copy, report, flagged } = entry;
             let key = key.as_str();
             let top = ui.cursor().top();
             if let Some(active) = selected {
                 if ui_kit::list_picker(ui, key, name, *active).clicked() {
                     *chosen = Some(i);
                 }
-                ui_kit::text(ui, value, ui_kit::Text::Report(report, false));
+                ui_kit::text(ui, value, ui_kit::Text::Report(report, *flagged));
             } else if *copy {
                 ui.horizontal_top(|ui| {
                     let size = solidcraft_theme::Tokens::get().form_close_size;
                     let width = (ui.available_width() - size - ui.spacing().item_spacing.x).max(0.0);
                     ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(report, false));
+                        let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(report, *flagged));
                         crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
                     });
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
@@ -38,7 +38,9 @@ pub(super) fn show(
                     }
                 });
             } else {
-                let text = ui_kit::text(ui, &format!("{name}  {value}"), ui_kit::Text::Report(report, false));
+                // a row with no value shows its name alone
+                let shown = if value.is_empty() { name.clone() } else { format!("{name}  {value}") };
+                let text = ui_kit::text(ui, &shown, ui_kit::Text::Report(report, *flagged));
                 crate::scenario::publish_rect(&format!("dialog:report:{key}"), text.rect);
             }
             let row = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.cursor().top());
