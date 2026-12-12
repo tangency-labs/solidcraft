@@ -2101,6 +2101,7 @@ fn a_part_smlibs_check_fails_is_reported_at_import_by_name() {
     assert_eq!(issue.detail, format!("solid 'Bloco': needs repair before it can be modelled: SMLib's check fails it: {summary}"));
     assert!(imp.warnings.contains(&issue.detail), "{:?}", imp.warnings);
     assert!(summary.starts_with(&format!("{} failed test", check.failures)), "{summary}");
+    assert!(summary.contains(" on edge"), "the summary names the edges: {summary}");
     // Each test the check failed is named once, with how many times it failed.
     for line in check.text.lines().filter(|l| l.contains("Test #")) {
         let name = &line[..line.find(" (").unwrap()];
@@ -2308,7 +2309,7 @@ fn heal_run(body: &Body, placements: &[M4], workers: usize) -> (Vec<ImportIssue>
 fn failed_as_read() -> crate::CheckFailure {
     crate::CheckFailure {
         failures: 1,
-        tests: vec![crate::validation::FailedTest { name: "as read".into(), number: None, owners: Vec::new(), times: 1 }],
+        tests: vec![crate::validation::FailedTest { name: "as read".into(), number: None, owners: Vec::new(), edges: Vec::new(), times: 1 }],
     }
 }
 
@@ -3268,6 +3269,10 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
         ("'U3','=>[0:1:1:9]'", "'J2',''", [Some("U3"), Some("J2")]),
         // Neither says anything: no name.
         ("'1','=>[0:1:1:2]'", "'2','=>[0:1:1:3]'", [None, None]),
+        // Generated usage IDs give way to the product name. An explicit placement name wins.
+        ("'NAUO1',' '", "'NAUO2','NAUO7'", [None, Some("NAUO7")]),
+        // Only a nonempty run of digits after NAUO is a generated serial.
+        ("'NAUO',''", "'NAUO2A',''", [Some("NAUO"), Some("NAUO2A")]),
     ] {
         let text = with(first, second);
         let imp = step_import(&text).unwrap();

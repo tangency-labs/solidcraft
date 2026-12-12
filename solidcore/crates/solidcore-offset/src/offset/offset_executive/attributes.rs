@@ -76,6 +76,25 @@ pub(crate) fn seed_attributes(
     })
 }
 
+/// Removes every [`ids::OFFSET_ROLE`] attribute from the live faces of `b` in `store` under
+/// `key_of`'s names.
+///
+/// # Errors
+/// Those of [`AttributeStore::remove_attribute`].
+pub(crate) fn clear_offset_roles_in_store(
+    b: &Brep,
+    key_of: &dyn Fn(EntityRef) -> ObjectRef,
+    store: &mut AttributeStore,
+) -> Result<()> {
+    for &f in b.face_list() {
+        let key = key_of(EntityRef::Face(f)).key;
+        while let Some(h) = store.find_attribute(key, ids::OFFSET_ROLE) {
+            store.remove_attribute(key, h, false)?;
+        }
+    }
+    Ok(())
+}
+
 /// Gives `result` the attribute lists `store` holds for its live objects under
 /// `key_of`'s names, replacing its own store (every other list is not the result's;
 /// `store` itself is unchanged), less the merge's surface maps.
