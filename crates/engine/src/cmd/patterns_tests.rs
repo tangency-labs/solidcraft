@@ -5167,7 +5167,8 @@ fn assert_named_volumes(what: &str, s: &mut Session, want: &[(&str, f64)]) {
 /// The copies are 100 apart along X, or 90 deg apart about a Z axis 50 from the plate, so no two
 /// meet; a cut plate is 8000 - 125 pi. A pattern of the Combine alone, 12 apart with copy 3 of 3
 /// skipped, cuts the one plate twice. Skipping only the plate of copy 2 leaves the Combine's copy
-/// there out, with no warning: it has no plate of its own to cut.
+/// there out, with no warning: it has no plate of its own to cut (with another kind of feature in
+/// the pattern too, see `a_combine_copy_whose_plate_is_skipped_is_left_out_beside_a_cut`).
 #[test]
 fn a_pattern_with_skipped_copies_cuts_each_kept_copy_of_a_combine_target() {
     let cut_plate = 8000.0 - 125.0 * PI;
@@ -5289,8 +5290,8 @@ fn skip_markers_of_a_pattern_count_a_combine_whose_tool_is_gone() {
 /// Patterns around a skipped pattern of a plate and its Combine cut, with the peg kept or not:
 /// every copy of the plate is cut. An outer pattern of an inner one with a skip takes the same
 /// path as a skip of its own; so does an outer pattern with a skip of an inner one without, and a
-/// mirror of the skipped pattern. A new-body tab copied after the Combine keeps the names it has
-/// on main. With no skip anywhere the copies are as before.
+/// mirror of the skipped pattern. A new-body tab copied after the Combine keeps the names it had
+/// before (the plate copy Body1, the tab copy Body2). With no skip anywhere the copies are as before.
 #[test]
 fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_names() {
     let cut = 8000.0 - 125.0 * PI;
@@ -5332,7 +5333,7 @@ fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_name
         run(&mut s, "solid.pattern.rectangular", inner(true));
         run(&mut s, "solid.mirror", json!({"features": ["PlateBox", "PegCut", "Inner"], "plane": {"origin": [0, 100, 0], "normal": [0, 1, 0]}}));
         assert_named_volumes(&what("mirror"), &mut s, &with_peg(vec![("Plate", cut), ("Body1", cut), ("Body2", cut), ("Body3", cut)]));
-        // A new-body tab after the Combine, copied too, copy 2 skipped: main's names.
+        // A new-body tab after the Combine, copied too, copy 2 skipped: the names are kept.
         let mut s = combined_plate(keep_tools, "cut");
         run(
             &mut s,
@@ -5346,7 +5347,7 @@ fn patterns_around_a_skipped_combine_pattern_cut_every_plate_and_keep_their_name
         );
         assert_named_volumes(&what("tab"), &mut s, &with_peg(vec![("Plate", cut), ("Tab", 500.0), ("Body1", cut), ("Body2", 500.0)]));
     }
-    // No skip: as on main.
+    // No skip anywhere: unchanged.
     let mut s = combined_plate(false, "cut");
     run(
         &mut s,
@@ -5393,7 +5394,90 @@ fn a_skipped_combine_pattern_still_builds_when_the_combine_stops_keeping_its_too
     assert_named_volumes("reopened", &mut reopened, &removed);
 }
 
-/// The note's design: a cylinder post, a new-body bar through its top and a Combine that cuts a
+/// A member skip of the plate of copy 2 leaves the Combine's copy there out also when the pattern
+/// copies a feature that is not a new body: a 4 x 4 x 5 notch (80 mm³) cut into a separate
+/// 260 x 40 x 5 base, whose copies all land in the base. Before, that copy of the Combine went to
+/// the original plate: a cut warned that it removed nothing, an intersect failed, a join stuck the
+/// peg onto the original plate.
+#[test]
+fn a_combine_copy_whose_plate_is_skipped_is_left_out_beside_a_cut() {
+    for (operation, plate) in [("cut", 8000.0 - 125.0 * PI), ("join", 8000.0 + 250.0 * PI), ("intersect", 125.0 * PI)] {
+        for keep_tools in [false, true] {
+            let what = format!("{operation}, keep_tools {keep_tools}");
+            let mut s = combined_plate(keep_tools, operation);
+            run(
+                &mut s,
+                "solid.box",
+                json!({"corner": [-10, 100, 0], "length": 260, "width": 40, "height": 5, "operation": "new_body", "body_name": "Base"}),
+            );
+            run(&mut s, "solid.box", json!({"corner": [10, 110, 0], "length": 4, "width": 4, "height": 5, "operation": "cut", "name": "Notch"}));
+            let r = s
+                .execute(
+                    "solid.pattern.rectangular",
+                    &json!({"features": ["PlateBox", "PegCut", "Notch"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "skip_members": [[2, "PlateBox", 0]]}),
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(r["warning"].is_null(), "{what}: {r}");
+            let bodies = named_volumes(&mut s);
+            assert!(rel(bodies["Base"], 52000.0 - 3.0 * 80.0) < 1e-6, "{what}: {bodies:?}");
+            let plates: Vec<f64> = bodies.iter().filter(|(n, _)| *n != "Peg" && *n != "Base").map(|(_, v)| *v).collect();
+            assert_eq!(plates.len(), 2, "{what}: {bodies:?}");
+            assert!(plates.iter().all(|v| rel(*v, plate) < 1e-6), "{what}: {bodies:?}");
+        }
+    }
+}
+
+/// A 4 mm bar across the plate cuts it in two 18 x 40 x 5 halves (3600 mm³ each). Named copies
+/// with the plate of copy 2 skipped: copy 3's plate is named for its slot, Plate 2, as without the
+/// cut, and the half its cut splits off keeps a name of its own, never that of another copy.
+#[test]
+fn named_copies_split_by_a_combine_cut_keep_their_own_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [18, -5, -5], "length": 4, "width": 50, "height": 15, "operation": "new_body", "body_name": "Bar", "name": "BarBox"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Bar"], "operation": "cut", "name": "BarCut"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["PlateBox", "BarCut"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": false, "body_name_template": "Plate {i}", "skip_members": [[2, "PlateBox", 0]]}),
+    );
+    assert!(r["warning"].is_null(), "{r}");
+    let bodies = named_volumes(&mut s);
+    assert_eq!(bodies.len(), 4, "{bodies:?}");
+    assert!(bodies.values().all(|v| rel(*v, 3600.0) < 1e-6), "{bodies:?}");
+    assert!(bodies.contains_key("Plate 2"), "{bodies:?}");
+    assert!(!bodies.contains_key("Plate 1"), "{bodies:?}");
+}
+
+/// The skip markers of a pattern of a Combine its copies refuse give that refusal, as the pattern
+/// does: a Combine whose pin is placed against the plate by constraints.
+#[test]
+fn skip_markers_of_a_refused_combine_give_its_refusal() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate", "name": "PlateBox"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 12, "base": [30, 20, -1], "operation": "cut", "targets": ["Plate"], "name": "Pilot"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 30, "base": [200, 200, 0], "operation": "new_body", "body_name": "Pin"}));
+    let placement = json!([
+        {"type": "concentric", "target": {"circle": [32, 20, 5]}, "tool": {"circle": [205, 200, 15]}},
+        {"type": "flush", "target": {"face": [80, 50, 10]}, "tool": {"face": [200, 200, 30]}}
+    ]);
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Pin"], "operation": "cut", "placement": placement, "name": "PinCut"}));
+    let params = json!({"features": ["PlateBox", "PinCut"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 100, "skip": [2]});
+    let refused = s.execute("solid.pattern.rectangular", &params).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("places its tool with constraints"), "{refused}");
+    let markers = s.pattern_marker_info("solid.pattern.rectangular", &params).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(markers.contains("places its tool with constraints"), "{markers}");
+}
+
+/// A cylinder post, a new-body bar through its top and a Combine that cuts a
 /// slot with the bar, patterned together. A skipped copy gives what a pattern without that copy
 /// gives: three copies 130 apart up Z with copy 2 skipped are two copies 260 apart, and four
 /// copies over 270 deg about the post's axis with copy 4 skipped are three over 180 deg. Before,

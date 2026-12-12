@@ -22218,6 +22218,34 @@ fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> b
     doc.features.iter().take_while(|g| g.id != f.id).any(|g| g.suppressed && g.body_names.iter().any(|n| n.trim() == name))
 }
 
+/// Why a pattern or mirror cannot copy Combine `f`, if it cannot: its tools are placed with
+/// constraints, or it has an offset but does not cut.
+fn combine_copy_refusal(f: &Feature) -> Result<()> {
+    let FeatureKind::Combine { operation, offset, placement, .. } = &f.kind else {
+        return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
+    };
+    if !placement.is_empty() {
+        return Err(DocError::Invalid(format!("not supported yet: a pattern or mirror of {}, which places its tool with constraints", f.name)));
+    }
+    if offset.is_some() && *operation != Operation::Cut {
+        return Err(DocError::Invalid("an offset is only for a cut".into()));
+    }
+    Ok(())
+}
+
+/// Whether the copies of Combine `f` leave out its tool `name`, which is not in `st`: a piece a
+/// cut used to split off (`Posts (1)`, before #2247) is in `Posts` now, or a pattern copy that is
+/// gone, and the Combine skips it beside its seed; a tool of a suppressed feature is left out as
+/// the Combine leaves it out.
+fn combine_copy_leaves_out(doc: &Document, f: &Feature, st: &ModelState, name: &str) -> bool {
+    let FeatureKind::Combine { target, tools, operation, .. } = &f.kind else { return false };
+    let split_beside_seed = split_piece_of(name).is_some_and(|(base, _)| {
+        st.body(base).is_some()
+            && (tools.iter().any(|o| o.0 == base) || (target.0 == base && matches!(operation, Operation::Join | Operation::NewBody)))
+    });
+    split_beside_seed || body_made_by_suppressed_feature(doc, f, name)
+}
+
 /// A Combine cut's tools grown by its clearance `offset` (#3774), at the picked faces only when
 /// faces are picked. The tool bodies themselves are not changed: the grown copies cut.
 fn grown_cut_tools(
@@ -22275,14 +22303,11 @@ fn grown_cut_tools(
 /// makes of it. Each tool is moved into its target's frame and grown by a cut's clearance, as
 /// the Combine does. A tool of a suppressed feature is left out, as the Combine leaves it out.
 fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Result<Vec<Traced>> {
-    let FeatureKind::Combine { target, tools, operation, offset, offset_edges, offset_faces, offset_radius, placement, .. } = &f.kind else {
+    combine_copy_refusal(f)?;
+    let FeatureKind::Combine { target, tools, offset, offset_edges, offset_faces, offset_radius, .. } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a Combine", f.name)));
     };
-    if !placement.is_empty() {
-        return Err(DocError::Invalid(format!("not supported yet: a pattern or mirror of {}, which places its tool with constraints", f.name)));
-    }
     let offset = match offset {
-        Some(_) if *operation != Operation::Cut => return Err(DocError::Invalid("an offset is only for a cut".into())),
         Some(e) => val(vals, e, Kind::Length)?,
         None => 0.0,
     };
@@ -22301,15 +22326,7 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
                 found.push(p.traced());
                 continue;
             }
-            // A piece a cut used to split off (`Posts (1)`, before #2247) is in `Posts` now, or a
-            // pattern copy that is gone: the Combine skips it beside its seed, and so do its copies.
-            if let Some((base, _)) = split_piece_of(&t.0)
-                && st.body(base).is_some()
-                && (tools.iter().any(|o| o.0 == base) || (target.0 == base && matches!(operation, Operation::Join | Operation::NewBody)))
-            {
-                continue;
-            }
-            if body_made_by_suppressed_feature(doc, f, &t.0) {
+            if combine_copy_leaves_out(doc, f, st, &t.0) {
                 continue;
             }
             return Err(DocError::Unknown(format!("body `{t}`, a tool of {}", f.name)));
@@ -25365,6 +25382,47 @@ fn instance_targets(st: &ModelState, pattern: u64, targets: &[String], placement
     Some(per_instance)
 }
 
+/// For the copies of Combine `src` that change `targets`, which the pattern copies too, keeps
+/// only those whose instance has its own copy of a target (see [`instance_targets`]): where that
+/// copy was skipped, the Combine's copy has nothing of its own to change and is left out, never
+/// applied to the target it was copied from. Returns the kept placements when any copy is left
+/// out; `built` then holds the kept copies only, its output slots unchanged.
+fn keep_own_target_copies(
+    st: &ModelState,
+    pattern: u64,
+    src: &Feature,
+    op: Operation,
+    targets: &[String],
+    placements: &[PatternPlacement],
+    built: &mut ReplayBuilt,
+) -> Option<Vec<PatternPlacement>> {
+    if !matches!(src.kind, FeatureKind::Combine { .. }) || op == Operation::NewBody || built.instances.len() != placements.len() {
+        return None;
+    }
+    let per_instance = instance_targets(st, pattern, targets, placements)?;
+    let has_own: Vec<bool> = per_instance.iter().map(|names| names.iter().any(|n| !targets.contains(n))).collect();
+    if has_own.iter().all(|own| *own) {
+        return None;
+    }
+    let mut all: Vec<Option<Traced>> = std::mem::take(&mut built.copies).into_iter().map(Some).collect();
+    let mut instances = Vec::new();
+    let (mut axes, mut reaches) = (Vec::new(), Vec::new());
+    for (k, (range, own)) in built.instances.iter().zip(&has_own).enumerate() {
+        if !*own {
+            continue;
+        }
+        let start = built.copies.len();
+        built.copies.extend(all.get_mut(range.clone()).into_iter().flatten().filter_map(Option::take));
+        instances.push(start..built.copies.len());
+        axes.extend(built.axes.get(k).cloned());
+        reaches.extend(built.reaches.get(k).cloned());
+    }
+    built.instances = instances;
+    built.axes = axes;
+    built.reaches = reaches;
+    Some(placements.iter().zip(&has_own).filter(|(_, own)| **own).map(|(p, _)| p.clone()).collect())
+}
+
 /// `targets` and every instance's own targets, each name once, in that order.
 fn union_targets(targets: &[String], per_instance: &[Vec<String>]) -> Vec<String> {
     let mut all: Vec<String> = Vec::with_capacity(targets.len() * 2);
@@ -25462,7 +25520,7 @@ fn pattern_tool_positions(
             tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
         // No tool of a Combine is selectable on its own, so none is drawn: its keys are counted.
-        FeatureKind::Combine { .. } => Ok(pattern_members::combine_keys(doc, src).into_iter().map(|key| (key, [Vec3::ZERO; 2])).collect()),
+        FeatureKind::Combine { .. } => Ok(pattern_members::combine_keys(doc, st, src)?.into_iter().map(|key| (key, [Vec3::ZERO; 2])).collect()),
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -27152,6 +27210,9 @@ fn replay_planned(
             can_batch && pending.is_some(),
             sources,
         )?;
+        // The placements whose copies are applied: those of a Combine copy left out are dropped.
+        let kept_placements = keep_own_target_copies(st, f.id, src, op, &targets, mats, &mut built);
+        let applied: &[PatternPlacement] = kept_placements.as_deref().unwrap_or(mats);
         if op == Operation::Join {
             let frame = tools_frame(doc, src);
             joined.extend(built.copies.iter().map(|t| JoinedCopy { bounds: tool_cut_box(&t.body, 0.0), frame, copy: t.clone() }));
@@ -27184,7 +27245,7 @@ fn replay_planned(
         // A cut that names its bodies cuts with each copy only its own instance's copy of them
         // (`instance_targets`). The part of that copy inside its instance's copy of a new body it
         // names is cut from that body and its other copies too, which the join would fill it from.
-        if op == Operation::Cut && new_bodies.iter().any(|n| n.instance.is_some()) && instance_targets(st, f.id, &targets, mats).is_some() {
+        if op == Operation::Cut && new_bodies.iter().any(|n| n.instance.is_some()) && instance_targets(st, f.id, &targets, applied).is_some() {
             let named: Vec<String> = new_bodies
                 .iter()
                 .filter(|n| n.instance.is_none())
@@ -27194,7 +27255,7 @@ fn replay_planned(
                 .collect();
             let frame = tools_frame(doc, src);
             let mut cuts = Vec::new();
-            for (range, placement) in built.instances.iter().zip(mats.iter()) {
+            for (range, placement) in built.instances.iter().zip(applied.iter()) {
                 let within: Vec<JoinedCopy> = new_bodies
                     .iter()
                     .filter(|n| n.instance == Some(placement.instance) && st.bodies.iter().any(|b| b.feature == n.feature && named.contains(&b.name)))
@@ -27295,30 +27356,22 @@ fn replay_planned(
             let per_copy = placements_per_copy * built.tools_per_placement;
             let before = st.bodies.len();
             let output_slots = std::mem::take(&mut built.output_slots);
-            if retargeted.is_some() {
-                // A Combine copy whose target this pattern copies too changes that instance's copy
-                // of it, as without a skip (`apply_single_entry`), not the target it was copied
-                // from. Where the instance's copy of the target was skipped, the copy is left out:
-                // it has nothing of its own to change.
-                let has_own: Vec<bool> = instance_targets(st, f.id, &targets, mats)
-                    .map(|per| per.iter().map(|names| names.iter().any(|n| !targets.contains(n))).collect())
-                    .unwrap_or_else(|| vec![true; mats.len()]);
-                if has_own.iter().all(|o| *o) {
-                    if !built.copies.is_empty() {
-                        let prebuilt = Some((op, targets, scoped.into_owned(), built));
-                        apply_single_entry(doc, vals, f, st, &inputs, own, src, mats, prebuilt, &mut missed, &mut total, warning, sources)?;
-                    }
-                } else {
-                    let kept: Vec<PatternPlacement> = mats.iter().zip(&has_own).filter(|(_, o)| **o).map(|(p, _)| p.clone()).collect();
-                    if !kept.is_empty() {
-                        apply_single_entry(doc, vals, f, st, &inputs, own, src, &kept, None, &mut missed, &mut total, warning, sources)?;
-                    }
+            // A Combine copy whose target this pattern copies too changes that instance's copy of
+            // it, as without the slots (`apply_single_entry`), not the target it was copied from.
+            // Its slots name no body of its own, so a piece its cut splits off keeps its own name.
+            let retargeted_combine = retargeted.is_some();
+            if retargeted_combine {
+                if !built.copies.is_empty() {
+                    let prebuilt = Some((op, targets, scoped.into_owned(), built));
+                    apply_single_entry(doc, vals, f, st, &inputs, own, src, applied, prebuilt, &mut missed, &mut total, warning, sources)?;
                 }
             } else if !built.copies.is_empty() {
                 let _frames = ToolFrames::install(doc, src, st);
                 apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, 1)?;
             }
-            if let Some((named, _)) = &mut produced {
+            if let Some((named, _)) = &mut produced
+                && !retargeted_combine
+            {
                 for (body, slot) in st.bodies.iter().skip(before).zip(output_slots) {
                     record_pattern_output(named, &body.name, slot, per_copy, first_member);
                 }
@@ -27337,7 +27390,7 @@ fn replay_planned(
             &inputs,
             own,
             src,
-            mats,
+            applied,
             Some((op, targets, scoped.into_owned(), built)),
             &mut missed,
             &mut total,
