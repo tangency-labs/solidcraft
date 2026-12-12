@@ -1144,8 +1144,9 @@ impl FilletCorner {
             .ok_or_else(|| invalid("corner without outward edge uses"))?;
         let total = all.len();
 
-        // no work - unhandled case - Currently we handle only 3x2 and 4x2
-        if total > 4 {
+        // no work - unhandled case - Currently we handle only 3x2 and 4x2 (and the pinch, whose
+        // other edges the rails do not cross)
+        if total > 4 && !self.pinch {
             return Err(shape_not_built(OP_NX2, CornerShape::MoreThanFourEdges));
         }
 
@@ -1244,8 +1245,9 @@ impl FilletCorner {
 
         // For the non-filleted edge(s), we expect the rails to hit it (them).
         // Create a (fillet) vertex there, along with two rail edgeuses.
+        // (Not at a pinch: its rails meet at the vertex, below.)
         for &curr in &all {
-            if curr == base_eu1 || curr == base_eu2 {
+            if self.pinch || curr == base_eu1 || curr == base_eu2 {
                 continue;
             }
             // This edgeuse is in between two filletted edgeuses
@@ -1287,12 +1289,24 @@ impl FilletCorner {
         // there tangentially (the Turn of `FilletCorner::create`): both blends shrink to the
         // vertex, so on each face their rails meet at the vertex itself (not where the
         // rails, run on past it, cross); the mitre between those two points has no length
-        // and the corner is degenerate (`check_and_fix_degeneracy`).
-        if total == 2 {
+        // and the corner is degenerate (`check_and_fix_degeneracy`). Where edges the faces
+        // run on into smoothly stand between the blends, each blend's rail on a side is on
+        // its own face there (`join::join_sides`), and the two still meet at the vertex.
+        if self.pinch || total == 2 {
             let vertex_id = vertex;
-            for face in edge::faces(target, edge_of(target, base_eu1)?, None)? {
-                let rail = fil_solver1.find_index_of_rail_on_face(target, Some(face))?;
-                let other_rail = fil_solver2.find_index_of_rail_on_face(target, Some(face))?;
+            let sides = if total == 2 {
+                edge::faces(target, edge_of(target, base_eu1)?, None)?
+                    .into_iter()
+                    .map(|face| [Some(face); 2])
+                    .collect::<Vec<_>>()
+            } else {
+                join::join_sides(target, &[base_eu1, base_eu2], &all)?
+                    .0
+                    .to_vec()
+            };
+            for [face1, face2] in sides {
+                let rail = fil_solver1.find_index_of_rail_on_face(target, face1)?;
+                let other_rail = fil_solver2.find_index_of_rail_on_face(target, face2)?;
                 let fv = new_corner_vertex(k, pseudo, corner)?;
                 {
                     let vertex = pseudo.fillet_vertex_mut(fv)?;
