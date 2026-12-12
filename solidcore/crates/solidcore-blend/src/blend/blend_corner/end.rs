@@ -13,6 +13,8 @@
 //! | `radius_reaching_side_edge_end`, `max_ball_over_side_edge` (private) | `SmBlendCorner::RadiusReachingSideEdgeEnd`; interior peak when the side edge's far end lies back on G (#21938; not the fork's) |
 //! | `refuse_end_past_side_edge` (private) | `SmBlendCorner::RefuseEndPastSideEdge` |
 //! | `cap_end_whose_rail_misses_side_edge`, `MissedEnd`, `SweptEdgeContext`, `rail_edge_at` (private) | none (a rail that never reaches its side edge, which turns back short of it, ends the round run on past the vertex square to its centre line where the side edge is nearest the rail, with the smooth End's cap; at the vertex where the edge does not dip) |
+//! | `blend_face_closes_at` (private) | none (a face of the blended edge closes to a point at the vertex, as a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle: no End at a smooth vertex; the rail on that face crosses onto the face beyond, which meets the blend's other face there too, where the End is) |
+//! | `side_edgeuse_at_vertex` (private) | none (the side edge at the vertex of an End whose rail's end was last looked for past the side edge's far end) |
 //! | `end_rail_on_rolled_edge_end` (private) | none (#24374: a rail rolled onto a sharp edge ends where that edge ends on the end face; asked before `RefuseEndOverflowingSideEdge` too) |
 //! | `blend_runs_out_past_vertex` (private) | none (a round run on past a smooth vertex keeps going past its side edge's end) |
 //! | [`describe_end_past_side_edge`]   | `SmBlendCorner::DescribeEndPastSideEdge`  |
@@ -299,7 +301,75 @@ pub fn end_at_smooth_vertex(
         true,
         true,
     )?;
-    Ok(!found.is_empty())
+    Ok(
+        !found.is_empty()
+            && !blend_face_closes_at(k, target, vertex, fil_eu, all_eus, tan_tol_deg)?,
+    )
+}
+
+/// Not the fork's: whether a face C of the blended edge (of `fil_eu`) closes to a point at
+/// `vertex` before an end face E: another of C's edges, sharp and of the blend's
+/// convexity, leaves `vertex` along the blended edge, within `tan_tol_deg`, and its face
+/// beyond, E, meets the blend's other face along an edge at `vertex` too (a chamfer
+/// narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone).
+/// No rail on C reaches the plane through `vertex` square to the edge, whatever the radius:
+/// it crosses onto E first, and the End is on E. Without such an E (a ball's rim that
+/// touches the face beyond at a point, #2175) the End stays at the smooth vertex.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` for an edge use without face, radial or edge; those of the tangency
+/// and convexity tests.
+fn blend_face_closes_at(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    fil_eu: EdgeuseId,
+    all_eus: &[EdgeuseId],
+    tan_tol_deg: f64,
+) -> Result<bool> {
+    let fil_edge = edge_of(target, fil_eu)?;
+    let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+    let Some(along) = leaving_vertex(k, target, fil_edge, vertex)? else {
+        return Ok(false);
+    };
+    let cos_tol = det::cos(tan_tol_deg * (PI / 180.0));
+    for &eu in all_eus {
+        let other = edge_of(target, eu)?;
+        if other == fil_edge
+            || edge::start_vertex(target, other)? == edge::end_vertex(target, other)?
+        {
+            continue;
+        }
+        // C, the face that closes, and E, the face beyond the edge
+        let [f0, f1] = [face_of(target, eu)?, radial_face(target, eu)?];
+        let (closing, beyond) = match (fil_faces.contains(&f0), fil_faces.contains(&f1)) {
+            (true, false) => (f0, f1),
+            (false, true) => (f1, f0),
+            _ => continue,
+        };
+        let Some(leave) = leaving_vertex(k, target, other, vertex)? else {
+            continue;
+        };
+        if leave.dot(along) <= cos_tol
+            || check_tangential_edgeuse_at_vertex(k, target, eu, vertex, tan_tol_deg)?
+            || !same_convexity_edges_round_vertex(k, target, fil_eu, other)?
+        {
+            continue;
+        }
+        // E is the End's end face: it meets the blend's other face at the vertex too
+        let open = if fil_faces[0] == closing {
+            fil_faces[1]
+        } else {
+            fil_faces[0]
+        };
+        for &side in all_eus {
+            let side_faces = [face_of(target, side)?, radial_face(target, side)?];
+            if side_faces.contains(&open) && side_faces.contains(&beyond) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Classification of a 1-blend End corner by [`end_at_knife_overhang`].
@@ -2083,6 +2153,53 @@ pub fn side_edgeuse_across_end_face_run_on(
         }
     }
     Ok(None)
+}
+
+/// Not the fork's: the side edge at the corner's vertex of an End whose rail's end was last
+/// looked for on `looked_on` (on the rail's face F). The rail's end is looked for on the side
+/// edge continued past its far end (across a seam's vertex, a rolled edge or the end face's
+/// tangent run-on), and a rail that misses the side edge without running past that end is
+/// recorded on the last edge looked on. The edge use on F of F's one other edge at the vertex
+/// then; `looked_on` where its edge meets the vertex, or where F has no single other edge
+/// there.
+///
+/// # Errors
+/// Those of the topology walks.
+fn side_edgeuse_at_vertex(
+    target: &Brep,
+    corner: &FilletCorner,
+    looked_on: EdgeuseId,
+) -> Result<EdgeuseId> {
+    let Some(vertex) = corner.vertex else {
+        return Ok(looked_on);
+    };
+    let edge = edge_of(target, looked_on)?;
+    if edge::start_vertex(target, edge)? == Some(vertex)
+        || edge::end_vertex(target, edge)? == Some(vertex)
+    {
+        return Ok(looked_on);
+    }
+    let Some(rail_face) = eu1::face(target, looked_on)? else {
+        return Ok(looked_on);
+    };
+    let blended = match corner.solver_eus.as_deref().and_then(<[_]>::first) {
+        Some(&fil_eu) => Some(edge_of(target, fil_eu)?),
+        None => None,
+    };
+    let mut found = None;
+    for e in vertex::edges(target, vertex, None)? {
+        if Some(e) == blended {
+            continue;
+        }
+        let Some(on_f) = edge::edgeuse_of_face(target, e, Some(rail_face))? else {
+            continue;
+        };
+        if found.is_some() {
+            return Ok(looked_on);
+        }
+        found = Some(on_f);
+    }
+    Ok(found.unwrap_or(looked_on))
 }
 
 /// The fork's `SmBlendCorner::SideEdgeChainTo` (63c7962): the side edge at the corner's
@@ -3946,9 +4063,10 @@ pub fn calc_end_edge_geom(
         return Ok(EndEdges::Built);
     }
     // The side edge the rail missed, and the fillet's side face it does not bound.
-    let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
+    let Some(EntityRef::Edgeuse(looked_on)) = record.point_class_object() else {
         return Err(not_on_side_edge_use(miss_fv));
     };
+    let side_eu = side_edgeuse_at_vertex(target, corner, looked_on)?;
     let fil_eu = corner
         .solver_eus
         .as_ref()
@@ -4014,17 +4132,23 @@ pub fn calc_end_edge_geom(
     } else if !runs_on
         && !both_miss
         && (blend_runs_out_past_vertex(k, target, corner)?
-            || end_face_runs_on_past_side_edge(
+            || (end_face_runs_on_past_side_edge(
                 k,
                 target,
                 corner,
                 side_eu,
                 rail_face(fil_faces, side_faces),
-            )?)
+            )? && radius_reaching_side_edge_end(
+                k, target, corner, solvers, fil_eu, side_eu, other_face,
+            )?
+            .0))
     {
         // Not the fork's: the end face runs on tangentially past the side edge's far end
-        // (`end_face_runs_on_past_side_edge`): the end rib is deleted and the global merge
-        // cuts the round where it meets the end face and its continuation, as WR-303's did.
+        // (`end_face_runs_on_past_side_edge`) and the rail runs past that end
+        // (`radius_reaching_side_edge_end`; a rail that misses its side edge short of it
+        // ends at the vertex, `cap_end_whose_rail_misses_side_edge`): the end rib is
+        // deleted and the global merge cuts the round where it meets the end face and its
+        // continuation, as WR-303's did.
         // Not where the rail, run on past the end of its side edges, runs into the part
         // (#21936): nothing ends the blend there, and it is refused as the fork refuses a
         // rail past its side edge's end.
@@ -4460,10 +4584,16 @@ fn cap_end_whose_rail_misses_side_edge(
     if !same_convexity_edges(k, target, fil_eu, side_eu, vertex)? {
         return Ok(MissedEnd::NotTaken);
     }
-    // not an edge the blended edge runs on into: that End's rail is expected on it
+    // not an edge the blended edge runs on into: that End's rail is expected on it, unless
+    // a face of the blended edge closes to a point at the vertex (the other rail crosses
+    // that face's edge onto the end face first)
+    let mut closes = false;
     if let Some(all) = corner.all_eus.as_deref() {
         let tol = rad_to_deg(corner.tangency_tol_radians);
-        if !continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?.is_empty() {
+        closes = blend_face_closes_at(k, target, vertex, fil_eu, all, tol)?;
+        if !closes
+            && !continuing_edges(k, target, vertex, fil_eu, all, tol, &[], true, false)?.is_empty()
+        {
             return Ok(MissedEnd::NotTaken);
         }
     }
@@ -4487,9 +4617,7 @@ fn cap_end_whose_rail_misses_side_edge(
     let rail = rail_edge_at(pseudo, miss_fv)?;
     let rail_curve = edge::curve(pseudo.brep(), rail)?.ok_or_else(nul)?.clone();
     let side_edge = eu1::edge(target, side_eu)?.ok_or_else(nul)?;
-    let side_curve = edge::curve(target, side_edge)?
-        .ok_or_else(nul)?
-        .clone_for_evaluation()?;
+    let side_curve = edge::evaluation_curve(target, side_edge)?.ok_or_else(nul)?;
     let side_ivl = edge::interval(target, side_edge)?;
     let crossings = rail_curve.global_curve_intersect::<NoObject>(
         k,
@@ -4579,8 +4707,10 @@ fn cap_end_whose_rail_misses_side_edge(
     }
 
     // the side edge is nearest the rail at the vertex: the smooth End's cap, both rails
-    // ending on the plane through the vertex square to the edge, its edges to the vertex
-    if q.distance(at_vertex) <= tol {
+    // ending on the plane through the vertex square to the edge, its edges to the vertex;
+    // where a face of the blended edge closes there, its rail ends on its edge with E and
+    // the rib S ∩ E rises from there to the crest on that plane
+    if q.distance(at_vertex) <= tol && !closes {
         let cap = end_cap_surface(k, target, corner, solver, fil_eu, vertex, faces)?;
         let rib = *corner.edges.first().ok_or_else(nul)?;
         let rib_start = edge::vertex(pseudo.brep(), rib)?.ok_or_else(nul)?;

@@ -29,37 +29,38 @@ pub static COMMANDS: &[CommandSpec] = &[
         .from_selection(from_selection)
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<GroupResult>)
-        .params(
+        .params(concat!(
             "curves: [ids] (from the selection: its curves, and a selected point as the origin); scale?: fixed|free (default fixed: the group keeps its size, 3 degrees of freedom; free: its proportions, one length dimension sets its size, 4); origin?: point id the group origin goes on (default the curves' bounding-box centre); name? (at most 200 characters); show_constraints?: bool (default false: while the group is closed, the constraints and dimensions it holds are hidden). The curves keep their shape relative to each other and move as one; a construction line is added as the group's axis, from its origin along sketch +X: place the group with a coincident on the origin and turn it with parallel or an angle on the axis. Nothing moves. The constraints wholly inside the curves are held (kept, not solved) until Ungroup. Refused: curves in another group, projected curves, text, offset outputs, pattern geometry. Returns group, axis, origin, held, dof",
-        ),
+            sketch_target_doc!(),
+        )),
     CommandSpec::new("sketch.group.ungroup", "Ungroup", crate::checked!("sketch.group.ungroup", ungroup))
         .in_sketch_part()
         .icon("c_group")
         .enabled(in_sketch)
         .contract(&UNGROUP_CONTRACT)
         .output(output_schema_for::<UngroupResult>)
-        .params("group: id. Turns the group back into plain geometry, its axis staying as a plain construction line. Its held constraints that hold where the geometry is now drive again (a free group's dimensions that are plain numbers scale with it first); the others (a turned group's horizontals, a resized group's dimensions driven by parameters) are removed. Returns curves (the former members), restored and dropped (constraint ids)"),
+        .params(concat!("group: id. Turns the group back into plain geometry, its axis staying as a plain construction line. Its held constraints that hold where the geometry is now drive again (a free group's dimensions that are plain numbers scale with it first); the others (a turned group's horizontals, a resized group's dimensions driven by parameters) are removed. Returns curves (the former members), restored and dropped (constraint ids)", sketch_target_doc!())),
     CommandSpec::new("sketch.group.properties", "Group Properties", crate::checked!("sketch.group.properties", edit_group))
         .in_sketch_part()
         .icon("c_group")
         .enabled(in_sketch)
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<GroupResult>)
-        .params("group: id; scale?: fixed|free; name? (empty removes it); add?: [curve ids]; remove?: [member ids]; show_constraints?: bool (draw the constraints and dimensions the group holds while it is closed, faded; default as it is, and hidden on a new group). Captures the group's shape again from where its curves are now; held constraints no longer inside it are released as Ungroup releases them (`dropped` lists those removed). Refused while the group is open (sketch.group.open), except show_constraints given alone, which changes nothing else. Returns as sketch.group.make"),
+        .params(concat!("group: id; scale?: fixed|free; name? (empty removes it); add?: [curve ids]; remove?: [member ids]; show_constraints?: bool (draw the constraints and dimensions the group holds while it is closed, faded; default as it is, and hidden on a new group). Captures the group's shape again from where its curves are now; held constraints no longer inside it are released as Ungroup releases them (`dropped` lists those removed). Refused while the group is open (sketch.group.open), except show_constraints given alone, which changes nothing else. Returns as sketch.group.make", sketch_target_doc!())),
     CommandSpec::new("sketch.group.open", "Edit Group Contents", crate::checked!("sketch.group.open", open_group))
         .in_sketch_part()
         .icon("c_group")
         .enabled(in_sketch)
         .contract(&OPEN_CONTRACT)
         .output(output_schema_for::<GroupOpenResult>)
-        .params("group: id. Opens the group to edit its curves in place, without ungrouping it: the group stays where it is (its axis, and everything outside the group, is held where it is while it is open), the constraints it held drive again (those that no longer hold where the geometry is, as after a turn or a resize, are removed: `dropped`), and its curves can be trimmed, filleted, dimensioned, dragged one by one, deleted, and drawn to. One group is open at a time: another open group is closed first (`closed`). Finishing the sketch closes it. Returns group, restored, dropped, closed?"),
+        .params("group: id. Opens the group to edit its curves in place, without ungrouping it: the group stays where it is (its axis, and everything outside the group, is held where it is while it is open), the constraints it held drive again (those that no longer hold where the geometry is, as after a turn or a resize, are removed: `dropped`), and its curves can be trimmed, filleted, dimensioned, dragged one by one, deleted, and drawn to. One group is open at a time: another open group is closed first (`closed`). Finishing the sketch closes it. Returns group, restored, dropped, closed?; sketch?: id or name (default: the sketch being edited). A group stays open only while its sketch is edited, so `sketch` must be the sketch being edited: edit that sketch first"),
     CommandSpec::new("sketch.group.close", "Close Group", crate::checked!("sketch.group.close", close_group))
         .in_sketch_part()
         .icon("c_group")
         .enabled(in_sketch)
         .contract(&CLOSE_CONTRACT)
         .output(output_schema_for::<GroupCloseResult>)
-        .params("group?: id (default the sketch's open group). Captures the open group's new shape into the same group, relative to its axis, which did not move: the curves drawn while it was open join it (`added`; text, projected curves, offset outputs and pattern geometry stay outside: `left_out`), and the constraints wholly inside it are held again. Constraints from outside onto its axis or its points stay as they are. A group left with no curve goes with its axis (`removed`). Returns group, held, added, left_out?, removed?, dof"),
+        .params(concat!("group?: id (default the sketch's open group). Captures the open group's new shape into the same group, relative to its axis, which did not move: the curves drawn while it was open join it (`added`; text, projected curves, offset outputs and pattern geometry stay outside: `left_out`), and the constraints wholly inside it are held again. Constraints from outside onto its axis or its points stay as they are. A group left with no curve goes with its axis (`removed`). Returns group, held, added, left_out?, removed?, dof", sketch_target_doc!())),
 ];
 
 /// Make Group's parameters from the session's selection: its sketch curves, and a selected point

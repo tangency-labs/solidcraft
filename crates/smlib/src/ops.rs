@@ -58,6 +58,49 @@ impl Blend {
     }
 }
 
+/// What a lone constant round bigger than a face beside its edge does at that face's far edge
+/// (#30466), for every blend made on this thread while an [`OverflowScope`] is held: with none
+/// held, [`Overflow::RollPast`], as blends were built before the choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Overflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes
+    /// through the edge.
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed at its crease
+    /// with the face beyond, swallowing the edge.
+    #[default]
+    RollPast,
+}
+
+thread_local! {
+    static OVERFLOW: std::cell::Cell<Overflow> = const { std::cell::Cell::new(Overflow::RollPast) };
+}
+
+/// The [`Overflow`] this thread's blends take until it is dropped, when the one before it is
+/// back ([`overflow_scope`]).
+#[must_use = "the overflow holds only while the scope is kept"]
+#[derive(Debug)]
+pub struct OverflowScope {
+    before: Overflow,
+}
+
+impl Drop for OverflowScope {
+    fn drop(&mut self) {
+        OVERFLOW.with(|o| o.set(self.before));
+    }
+}
+
+/// This thread's blends take `overflow` until the returned scope is dropped.
+pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
+    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)) }
+}
+
+/// The [`Overflow`] this thread's blends take now.
+#[must_use]
+pub fn overflow() -> Overflow {
+    OVERFLOW.with(std::cell::Cell::get)
+}
+
 /// How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along
 /// a boss's base, at its upright edges): the turn of [`Brep::blend_dropping`]'s rounds.
 /// [`Turn::Swept`] is for [`Blend::Round`] only.

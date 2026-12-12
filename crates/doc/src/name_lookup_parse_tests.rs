@@ -1,5 +1,6 @@
-//! `locate_in` reads the wanted name once per search, not once per face of every body: parity with
-//! the loop that read it for each face, and the count of reads.
+//! `locate_in` reads the wanted name once per search, not once per face of every body, and compares
+//! it with the faces of the bodies it can be on only: parity with the loop that read it for each
+//! face of every body, and the counts.
 
 use super::*;
 use crate::history_names::FaceInfo;
@@ -222,7 +223,7 @@ fn matches_is_matches_read_of_the_parsed_name_even_when_it_does_not_parse() {
                 ..FaceInfo::default()
             })
             .collect();
-        let names = Names { faces: Arc::new(faces), info: if rng.below(2) == 0 { info } else { Vec::new() } };
+        let names = Names::new(faces, if rng.below(2) == 0 { info } else { Vec::new() });
         for name in WANTED {
             let wanted = FaceName::parse(name).ok();
             for face in 0..8 {
@@ -233,6 +234,57 @@ fn matches_is_matches_read_of_the_parsed_name_even_when_it_does_not_parse() {
         }
     }
     assert!(WANTED.iter().any(|n| FaceName::parse(n).is_err()), "some wanted names must not parse");
+}
+
+/// A feature's name is compared with the faces of the bodies that feature named a face of, and
+/// with no other: in a large design, a name that finds nothing was compared with every face of it.
+#[test]
+fn a_name_is_compared_with_the_faces_of_its_features_bodies() {
+    let compared = || crate::history_names::COMPARED.with(|n| n.get());
+    let mut bodies = plain_bodies(50, 6);
+    let mut info = vec![FaceInfo::default(); 6];
+    info[0].synonyms.push("F90:top".into());
+    info[1].aliases.push("F91:top".into());
+    info[2].former = Some("F92:top".into());
+    let faces = naming::names(&bodies[3]).faces.to_vec();
+    bodies[3].names = NameCell::saved(Arc::new(Names::new(faces, info)), None);
+    let pick = Some(Vec3::new(1., 1., 1.));
+    for (name, faces) in [
+        ("F20:side:l2", 6),
+        ("F20:side:l2#[F20:side:l1]", 6),
+        ("F20:end", 6),
+        ("F99:link:1b02716a67587f54", 0),
+        ("F90:top", 6),
+        ("F91:top", 6),
+        ("F92:top", 6),
+        ("B3:face:1", 50 * 6),
+    ] {
+        let before = compared();
+        let now = shown(locate_in(bodies.iter().enumerate(), name, pick));
+        assert_eq!(compared() - before, faces, "{name}");
+        assert_eq!(now, shown(locate_in_old(bodies.iter().enumerate(), name, pick)), "{name}");
+    }
+}
+
+/// The names faces answer to besides their own, and the pieces, blends and copies of a face, are
+/// found as by the loop over every face, whatever feature each name is of.
+#[test]
+fn the_bodies_left_out_have_no_face_that_matches() {
+    let mut rng = Lcg(30_458);
+    let mut found = 0;
+    for _ in 0..2000 {
+        let faces: Vec<String> = (0..4).map(|_| POOL[rng.below(POOL.len())].to_string()).collect();
+        let mut some = |n: usize| -> Vec<String> { (0..rng.below(n)).map(|_| WANTED[rng.below(WANTED.len())].into()).collect() };
+        let info = (0..4).map(|_| FaceInfo { aliases: some(2), synonyms: some(2), former: some(2).pop(), ..FaceInfo::default() }).collect();
+        let names = Names::new(faces, info);
+        for name in POOL.iter().chain(&WANTED) {
+            let any = (0..4).any(|face| crate::history_names::matches(&names, face, name).is_some());
+            found += usize::from(any);
+            let maker = crate::persistent_name::made_by(name);
+            assert!(!any || maker.is_none_or(|maker| names.answers_to(maker)), "{name:?} in {names:?}");
+        }
+    }
+    assert!(found > 1000, "the cases must reach matches too: {found}");
 }
 
 /// Faces of `bodies` bodies, none of them blend or inner, so only the wanted name is read.

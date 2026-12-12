@@ -22,6 +22,14 @@ fn piece(p: ops::AxialPiece) -> AxialPiece {
     }
 }
 
+fn ops_piece(p: AxialPiece) -> ops::AxialPiece {
+    match p {
+        AxialPiece::Line { start, end } => ops::AxialPiece::Line { start, end },
+        AxialPiece::Arc { centre, start, end } => ops::AxialPiece::Arc { centre, start, end },
+        AxialPiece::Circle { centre, radius } => ops::AxialPiece::Circle { centre, radius },
+    }
+}
+
 fn pieces(found: Result<Option<Vec<ops::AxialPiece>>>) -> Result<Option<Vec<AxialPiece>>> {
     found.map(|o| o.map(|v| v.into_iter().map(piece).collect()))
 }
@@ -33,6 +41,14 @@ impl SurfaceAxes for Solidcore {
 
     fn revolved_face_section(&self, body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>> {
         pieces(sk::revolved_face_section(body, face, plane))
+    }
+
+    fn weld_section_ends(&self, body: &Body, found: &mut [AxialPiece]) {
+        let mut welded: Vec<ops::AxialPiece> = found.iter().copied().map(ops_piece).collect();
+        sk::weld_section_ends(body, &mut welded);
+        for (slot, p) in found.iter_mut().zip(welded) {
+            *slot = piece(p);
+        }
     }
 
     fn common_axis(&self, faces: &[(&Body, usize)]) -> Result<CommonAxis> {

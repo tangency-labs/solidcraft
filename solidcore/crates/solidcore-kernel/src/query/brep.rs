@@ -1046,11 +1046,20 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
     // how far from a face a point either solve gives can lie: the larger of their tolerances
     let solve_reach = tolerance.max(CURVE_TOLERANCE);
+    let far_end = ray.origin + ray.direction * far;
     for &f in &faces {
         if ray_clear_of_face(k, b, f, ray, solve_reach)? {
             continue;
         }
-        if let Some(found) = solved(intersect_curve_face_within(k, &segment, b, f, tolerance))? {
+        // each solve passed over where the segment is clear of a cylinder by its tolerance
+        let within = !segment_clear_of_cylinder(b, f, ray.origin, far_end, tolerance)?;
+        let plain = !segment_clear_of_cylinder(b, f, ray.origin, far_end, CURVE_TOLERANCE)?;
+        let found = if within {
+            solved(intersect_curve_face_within(k, &segment, b, f, tolerance))?
+        } else {
+            None
+        };
+        if let Some(found) = found {
             for curve in &found.curves {
                 let interval = curve.natural_interval();
                 let p = curve.evaluate_point(k, interval.min())?;
@@ -1067,8 +1076,10 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
-        if let Some(found) = solved(intersect_curve_face(k, &segment, b, f))? {
-            points.extend(found.points);
+        if plain {
+            if let Some(found) = solved(intersect_curve_face(k, &segment, b, f))? {
+                points.extend(found.points);
+            }
         }
     }
     if points.is_empty() && ends.is_empty() {
@@ -1166,6 +1177,30 @@ fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> R
     Ok(face_box.is_some_and(|face_box| {
         !face_box.has_negative_volume() && !face_box.meets_ray(ray.origin, ray.direction, reach)
     }))
+}
+
+/// Whether the segment from `a` to `end` passes clear of the cylinder face `f` lies on: farther
+/// than `reach` from the whole cylinder ([`crate::surface::cone::Cone::segment_misses_by`]). No
+/// point of the segment is then within `reach` of the face, so a solve of it within `reach`
+/// would find neither a point nor a stretch (as for [`ray_clear_of_face`]). A ray along the axis of a bore (a hole's, square to the face it is drilled in),
+/// which a box does not rule out once the bore is not square to the world's axes and which
+/// the solves are slow to settle beside the bore's wall, is answered without them. `false` for
+/// a face on any other surface: only ever a saving.
+///
+/// # Errors
+///
+/// A cancellation.
+fn segment_clear_of_cylinder(
+    b: &Brep,
+    f: FaceId,
+    a: Point3,
+    end: Point3,
+    reach: f64,
+) -> Result<bool> {
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(false);
+    };
+    Ok(matches!(surface.kind(), SurfaceKind::Cone(c) if c.segment_misses_by(a, end, reach)))
 }
 
 /// The distance of a hit from `along`, a solved point's distance along the ray: at least 0 (a
@@ -1359,7 +1394,8 @@ impl<'a> BrepQuery<'a> {
     }
 
     /// Mutable ray solve used by region nesting after stitching. Keeps lazy trim
-    /// preparation in the original solve order.
+    /// preparation in the original solve order. A distance limit only clips the ray;
+    /// inside it the query still returns the nearest geometric hit.
     pub(crate) fn ray_fire_live(
         &self,
         k: &Kernel,
@@ -1367,6 +1403,7 @@ impl<'a> BrepQuery<'a> {
         start: Point3,
         direction: Vec3,
         tolerance: f64,
+        limit: Option<f64>,
     ) -> Result<crate::topology::brep::p2::RayFireResult> {
         let identity = self.effective_identity();
         let cache = self.cache(k, b)?;
@@ -1378,7 +1415,7 @@ impl<'a> BrepQuery<'a> {
             start,
             direction,
             tolerance,
-            None,
+            limit,
             |b, point, options| {
                 solve_mutable_brep_point_kept(
                     k,
@@ -2470,7 +2507,7 @@ mod tests {
         let start = Point3::new(-30.0, 30.001, 50.0);
         let direction = Vec3::new(1.0, -1.0, 0.0).unitize().unwrap();
         let hit = query
-            .ray_fire_live(&k, &mut b, start, direction, 1e-6)
+            .ray_fire_live(&k, &mut b, start, direction, 1e-6, None)
             .unwrap();
         assert_eq!(hit.region, outside, "the ray starts outside the cube");
         assert_eq!(
@@ -3434,6 +3471,44 @@ mod tests {
                 .unwrap();
         assert_eq!(near_and_met(&k, &mut cylinder, 3.0, 10.0), (1, 2));
         assert_eq!(near_and_met(&k, &mut cylinder, 12.0, 10.0), (0, 0));
+    }
+
+    /// A segment along the axis of the radius-5 cylinder about z from 0 to 20 is clear of its
+    /// side by 0.001 well inside it (at 3 from the axis) and just outside it (5.002), where the
+    /// side's box does not rule it out, but not on the side (5) nor within 0.001 of it
+    /// (4.9995); one across it at 3 from the axis, both its ends outside, is not clear, and one
+    /// across at 6 is. Where it is clear the ray meets nothing on the side.
+    #[test]
+    fn a_segment_along_a_cylinders_axis_is_clear_of_its_side_off_the_wall() {
+        let mut k = Kernel::default();
+        let mut cylinder =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let side = bp1::faces(&cylinder, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                matches!(
+                    face::p2::surface(&cylinder, f).unwrap().map(Surface::kind),
+                    Some(SurfaceKind::Cone(_))
+                )
+            })
+            .unwrap();
+        let clear = |a: Point3, b: Point3| {
+            segment_clear_of_cylinder(&cylinder, side, a, b, CURVE_TOLERANCE).unwrap()
+        };
+        let along = |r: f64| clear(Point3::new(r, 0.0, -10.0), Point3::new(r, 0.0, 30.0));
+        assert_eq!(
+            [3.0, 4.9995, 5.0, 5.002].map(along),
+            [true, false, false, true]
+        );
+        let across = |y: f64| clear(Point3::new(-20.0, y, 10.0), Point3::new(20.0, y, 10.0));
+        assert_eq!([3.0, 6.0].map(across), [false, true]);
+        for r in [3.0, 5.002] {
+            let ray = Ray::new(Point3::new(r, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0)).unwrap();
+            let hits = face_hits(&k, &mut cylinder, ray).unwrap();
+            assert!(hits.iter().all(|h| h.face != side), "{r}: {hits:?}");
+        }
     }
 
     /// A ray's direction is made unit whatever its finite length: (1e200, 0, 0), whose squared

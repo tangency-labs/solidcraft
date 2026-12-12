@@ -164,7 +164,7 @@ use crate::nurbs::crv_geom::ToleranceKind;
 use crate::nurbs::crv_tool::p2::{make_compatible_adj_knots, make_compatible_knot_tol};
 use crate::nurbs::geom::{normalize, PI};
 use crate::nurbs::knots::{Side, MAX_DEGREE};
-use crate::nurbs::math::{translate_sum2_pts, CPoint, NOW, NOZ};
+use crate::nurbs::math::{translate_sum2_pts, CPoint, MODEL_TOL, NOW, NOZ};
 use crate::nurbs::nurbs_crv::{copy_nurb_curve, crv_trim, is_ncrv_degenerate, to_euclid};
 use crate::nurbs::spiral::{approx_spiral, Hand, SpiralSpec};
 use crate::surface::surface::p2::{drop_vectors, SurfaceEvaluate};
@@ -178,6 +178,12 @@ const OP_ARC_FIT: &str = "nurbs::b_spline_curve_n_lib::approx_circ_arc";
 const OP_ARC: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::approximate_arc";
 const OP_RAT: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::approximate_rational_curve";
 const OP_HELIX: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::create_helix_segment";
+
+/// Most spans [`BSplineCurve::create_helix_segment`] refines a helix to once the fit
+/// stops at its `NL_CCPLIM - 6` cap: enough for 1e-6 at radius 5 over 124.25 turns
+/// (10,451 spans; the deviation grows with the radius and with the fourth power
+/// of the turns per span).
+const HELIX_SPAN_LIMIT: usize = 1 << 16;
 const OP_EXT: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::create_extended_curve";
 const OP_CONTINUE: &str = "nurbs::b_spline_curve_n_lib::BSplineCurve::create_continued_curve";
 const OP_EXT_DIST: &str =
@@ -847,7 +853,9 @@ impl BSplineCurve {
     }
 
     /// Cubic B-spline approximation of a helix (`CreateHelixSegment`, through
-    /// `N_CrvApproxSpiral`), placed by `spec.frame`; its form is `HelicalArc`.
+    /// `N_CrvApproxSpiral`), placed by `spec.frame`; its form is `HelicalArc`. Where
+    /// the fit stops at its span cap out of tolerance, the helix is interpolated at
+    /// more equal-angle spans, up to `HELIX_SPAN_LIMIT` (65,536).
     ///
     /// # Errors
     ///
@@ -868,7 +876,7 @@ impl BSplineCurve {
         check(spec.num_turns >= EFF_ZERO)?;
 
         // Build the helical approximation
-        let res = approx_spiral(&SpiralSpec {
+        let spiral = SpiralSpec {
             height: spec.height,
             rad0: spec.radius_start,
             rad1: spec.radius_end,
@@ -876,8 +884,32 @@ impl BSplineCurve {
             hand: Hand::from_flag(i64::from(spec.right_handed)),
             num_points: 0,
             tol: spec.approx_tol,
-        })
-        .map_err(SolidError::nurbs_routine(OP_HELIX))?;
+        };
+        let mut res = approx_spiral(&spiral).map_err(SolidError::nurbs_routine(OP_HELIX))?;
+
+        // The fit stops at `NL_CCPLIM - 6` spans whatever its tolerance asks, so a long
+        // helix came back out of tolerance (#30906). Past that cap, interpolate at more
+        // equal-angle spans: the cubic's deviation falls as `spans^-4`, so the count is
+        // scaled by the fourth root of twice the deviation over the tolerance (half the
+        // tolerance as the target, since the fit checks the radius at span midpoints
+        // only), up to `HELIX_SPAN_LIMIT`.
+        let tol = spec.approx_tol.max(10.0 * MODEL_TOL); // the fitter's own floor
+        loop {
+            let spans = res.curve.knots().len().saturating_sub(7); // clamped cubic
+            if res.tol.is_nan() || res.tol < tol || spans >= HELIX_SPAN_LIMIT {
+                break;
+            }
+            let scale = (2.0 * res.tol / tol).sqrt().sqrt();
+            // `as usize` saturates; the minimum makes every pass add spans.
+            let next = ((spans as f64 * scale).ceil() as usize)
+                .max(spans + 1)
+                .min(HELIX_SPAN_LIMIT);
+            res = approx_spiral(&SpiralSpec {
+                num_points: i64::try_from(next + 1).unwrap_or(i64::MAX),
+                ..spiral
+            })
+            .map_err(SolidError::nurbs_routine(OP_HELIX))?;
+        }
 
         // Build SMLib Curve from NLib Curve
         let mut new_curve = Self::from_gw_nurb(3, &res.curve);

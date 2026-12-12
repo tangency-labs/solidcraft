@@ -122,40 +122,69 @@ mod imp {
         touched();
         std::fs::create_dir_all(path)
     }
-    /// The paths of the regular files directly in a folder, sorted; at most `max` of them.
-    pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
+    /// The entries directly in a folder whose type `keep` takes, with their paths, sorted by path;
+    /// more than `max` of them is an error (`too_many`). A link's type is the link's, never its target's.
+    fn entries_in(dir: &str, max: usize, keep: fn(&std::fs::FileType) -> bool, too_many: &str) -> Result<Vec<(String, std::fs::DirEntry)>> {
         check(dir)?;
         touched();
         let mut out = Vec::new();
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if entry.file_type()?.is_file() {
-                out.push(entry.path().to_string_lossy().into_owned());
+            let Some(file_type) = still_there(entry.file_type())? else { continue };
+            if keep(&file_type) {
+                out.push((entry.path().to_string_lossy().into_owned(), entry));
                 if out.len() > max {
-                    return Err(Error::new(ErrorKind::InvalidData, "too many files in the folder"));
+                    return Err(Error::new(ErrorKind::InvalidData, too_many.to_string()));
                 }
             }
         }
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
-    /// The paths of the folders directly in a folder, sorted; at most `max` of them. A link to a
-    /// folder is not one (its file type is the link's), so a listing never leaves `dir`.
-    pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
-        check(dir)?;
-        touched();
-        let mut out = Vec::new();
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                out.push(entry.path().to_string_lossy().into_owned());
-                if out.len() > max {
-                    return Err(Error::new(ErrorKind::InvalidData, "too many folders in the folder"));
-                }
-            }
+    /// The paths of the regular files directly in a folder, sorted; at most `max` of them.
+    pub fn files_in(dir: &str, max: usize) -> Result<Vec<String>> {
+        Ok(entries_in(dir, max, std::fs::FileType::is_file, "too many files in the folder")?.into_iter().map(|(path, _)| path).collect())
+    }
+    /// [`files_in`] with each file's length and modification time, from the listing itself (on
+    /// Windows the folder read already holds them; elsewhere one `stat` per file, no file opened).
+    pub fn stamped_files_in(dir: &str, max: usize) -> Result<Vec<Stamped>> {
+        let stamped = |(path, entry): (String, std::fs::DirEntry)| {
+            let meta = still_there(entry.metadata()).transpose()?;
+            Some(meta.map(|meta| Stamped { path, len: meta.len(), modified: meta.modified().ok() }))
+        };
+        entries_in(dir, max, std::fs::FileType::is_file, "too many files in the folder")?.into_iter().filter_map(stamped).collect()
+    }
+    /// One entry's details from a folder listing; `None` for an entry removed since the folder was
+    /// read, which is left out, as a listing made a moment later leaves it out. Any other failure is
+    /// the listing's.
+    pub(super) fn still_there<T>(read: Result<T>) -> Result<Option<T>> {
+        match read {
+            Ok(found) => Ok(Some(found)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        out.sort();
-        Ok(out)
+    }
+    /// The paths of the folders directly in a folder, sorted; at most `max` of them. Only real
+    /// folders ([`real_folder`]), so a listing never leaves `dir`.
+    pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
+        Ok(entries_in(dir, max, real_folder, "too many folders in the folder")?.into_iter().map(|(path, _)| path).collect())
+    }
+    /// A real folder: its own type is a folder. A link to a folder (a Windows junction too) is not
+    /// one. Folder listings and the library writes keep this one rule.
+    fn real_folder(t: &std::fs::FileType) -> bool {
+        t.is_dir() && !t.is_symlink()
+    }
+    /// Whether a real folder ([`real_folder`]) is at `path`: `false` when nothing is there yet, an
+    /// error when something else is (a link, a file).
+    pub fn real_dir(path: &str) -> Result<bool> {
+        check_new(path)?;
+        touched();
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if real_folder(&meta.file_type()) => Ok(true),
+            Ok(_) => Err(Error::new(ErrorKind::InvalidInput, format!("{path}: not a folder of its own (a link to a folder is not one)"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -265,6 +294,10 @@ mod imp {
         }
         Ok(out)
     }
+    /// [`files_in`] with each file's length; browser storage keeps no times.
+    pub fn stamped_files_in(dir: &str, max: usize) -> Result<Vec<Stamped>> {
+        Ok(files_in(dir, max)?.into_iter().map(|path| Stamped { len: len(&path).unwrap_or(0), path, modified: None }).collect())
+    }
     /// The folders directly in a folder, sorted; at most `max` of them. A folder here is a path
     /// part that some stored file sits under, so a folder no file sits under is not there.
     pub fn dirs_in(dir: &str, max: usize) -> Result<Vec<String>> {
@@ -279,12 +312,30 @@ mod imp {
         }
         Ok(out.into_iter().collect())
     }
+    /// Whether a folder is at `path`: one some stored file sits under (browser storage has no
+    /// links); a stored file at `path` itself is not one.
+    pub fn real_dir(path: &str) -> Result<bool> {
+        if exists(path) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("{path}: not a folder of its own")));
+        }
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        Ok(FILES.with(|f| f.borrow().keys().any(|p| p.starts_with(&prefix))))
+    }
     pub fn list(prefix: &str) -> Vec<(String, u64)> {
         FILES.with(|f| f.borrow().iter().filter(|(p, _)| p.starts_with(prefix)).map(|(p, b)| (p.clone(), b.len() as u64)).collect())
     }
 }
 
 pub use imp::*;
+
+/// A file in a folder listing, with what tells whether it changed: its length and its
+/// modification time (`None` where none is kept: browser storage, some drives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stamped {
+    pub path: String,
+    pub len: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
 
 /// The folders an agent's commands may read, write and delete in (an MCP server's, see
 /// docs/mcp.md). While a scope is active on this thread ([`scoped`]), every file call here
@@ -811,7 +862,7 @@ pub fn windows_refusal(path: &str) -> Option<&'static str> {
 }
 
 /// Whether a file or folder name is one Windows keeps for a device (`NUL`, `com1.txt`, `Con .x`).
-fn device_name(name: &str) -> bool {
+pub(crate) fn device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
     let numbered =
         |p: &str| stem.strip_prefix(p).is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"));
@@ -975,6 +1026,15 @@ pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
     check(path)
 }
 
+/// [`check_design_path`] for a file or folder about to be made: judged from its text the same
+/// way, then the agent's scope as a new destination ([`check_new`]), whose folders need not exist.
+pub fn check_new_design_path(path: &str, design: Option<&str>) -> Result<()> {
+    if let Some(why) = design_path_refusal(path, design) {
+        return Err(design_path_error(path, &why));
+    }
+    check_new(path)
+}
+
 /// [`read`] of a path a design names ([`check_design_path`] first).
 pub fn read_design_path(path: &str, design: Option<&str>, max: usize) -> Result<Vec<u8>> {
     check_design_path(path, design)?;
@@ -1054,8 +1114,15 @@ fn touched() {
 }
 
 /// Whether a file or folder name looks like a short (8.3) name: a `~` and a digit (`PROGRA~1`).
-fn short_name(name: &str) -> bool {
+pub(crate) fn short_name(name: &str) -> bool {
     name.as_bytes().windows(2).any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+}
+
+/// Whether `c` is a format character (Unicode category Cf: the bidirectional controls, zero-width
+/// joiners, the byte order mark): it shows nothing, so a name holding one can read as another.
+pub(crate) fn invisible(c: char) -> bool {
+    use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+    c.general_category() == GeneralCategory::Format
 }
 
 /// `path` spelled with long names, for the folders SolidCraft derives from the environment
@@ -2109,7 +2176,7 @@ mod tests {
 
     #[test]
     fn installed_font_folders_grant_only_contained_font_reads() {
-        let root = std::env::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
+        let root = super::temp_dir().join(format!("solidcraft-font-scope-{}", std::process::id()));
         let fonts = root.join("Fonts");
         std::fs::create_dir_all(&fonts).unwrap();
         let font = fonts.join("Bold.ttf");
@@ -2208,6 +2275,18 @@ mod tests {
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);
         assert_eq!(super::PathScope::default().retained_heap_bytes().unwrap(), 0);
+    }
+
+    /// A file removed between a folder's listing and the read of its details is left out of the
+    /// listing; it doesn't make the whole folder fail as missing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_removed_since_its_folder_was_listed_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = super::imp::still_there(std::fs::symlink_metadata(dir.path().join("gone.json")));
+        assert!(gone.is_ok_and(|meta| meta.is_none()));
+        let held: std::io::Result<()> = Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "held"));
+        assert!(super::imp::still_there(held).is_err(), "any other failure is the listing's");
     }
 
     /// A design saved on a secondary local Windows drive counts as an implicit design folder when

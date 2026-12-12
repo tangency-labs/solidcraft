@@ -334,6 +334,9 @@ pub trait ManifoldIntersector {
         let _ = required_void;
         self.find_region_of_other_face(k, primary, other, faceuse)
     }
+    /// Record whether the intersection loop closed across common vertices so wrong-void
+    /// region recovery does not override an open-loop face before its refusal runs (#23570).
+    fn set_intersection_loop_closed(&mut self, _closed: bool) {}
     /// `PropagateOtherSrcRegionAttribs`: adapter target is `merge_p1` with source lookups
     /// and the contexts' notification handlers. Its ordinary status is ignored.
     fn propagate_regions(
@@ -1262,6 +1265,7 @@ fn mark_common(
             break;
         }
     }
+    intersector.set_intersection_loop_closed(state.intersection_loop_closed);
     Ok(())
 }
 

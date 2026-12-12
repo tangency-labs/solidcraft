@@ -135,7 +135,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              unsaved (changes its file does not hold, as document.inspect's dirty), disk ({len, modified_ns}: size in bytes and \
              modification time in nanoseconds since the Unix epoch as a decimal string, when it was opened or last saved; \
              null without a file, in the browser, or when they could not be read), \
-             document_id (as document.revision). In a plugin run: the design the run started on, as it was before the run. Read-only",
+             document_id (as document.revision), version (the SolidCraft version that answers this, \
+             from its running build). In a plugin run: the design the run started on, as it was before the run. Read-only",
         ),
     CommandSpec::new("sketch.inspect", "Inspect Sketch", crate::checked!("sketch.inspect", sketch_inspect))
         .at("SKETCH", "INSPECT")
@@ -164,6 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("model.threads", "List Threads", crate::checked!("model.threads", model_threads))
         .icon("inspect")
         .noundo()
+        .read_only()
         .contract(&THREADS_CONTRACT)
         .output(output_schema_for::<ModelThreads>),
     CommandSpec::new("model.body_features", "List Body Features", crate::checked!("model.body_features", body_features::model_body_features))
@@ -789,6 +791,7 @@ impl Session {
             unsaved: self.is_dirty(),
             disk: self.disk.map(|d| DiskStamp { len: d.len, modified_ns: d.modified_ns.map(|ns| ns.to_string()) }),
             document_id: self.document_id.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
             param_warnings: Vec::new(),
         }
     }
@@ -1755,7 +1758,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn material_list(s: &mut Session, _p: &Value) -> Result<Value> {
-    let built_in = solidcraft_doc::MATERIALS.iter().map(|(n, d)| ListedMaterial::BuiltIn { name: n.to_string(), density_g_cm3: *d });
+    let built_in = solidcraft_doc::MATERIALS.iter().map(|(n, d, _)| ListedMaterial::BuiltIn { name: n.to_string(), density_g_cm3: *d });
     let user = s
         .doc
         .user_materials

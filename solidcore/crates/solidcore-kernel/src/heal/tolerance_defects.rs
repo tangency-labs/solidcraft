@@ -221,17 +221,33 @@ pub struct Healed {
     pub refused_edges: Vec<(EdgeId, Refusal)>,
     /// Two-edge faces that were left, with why.
     pub refused_faces: Vec<(FaceId, Refusal)>,
+    /// Partially coincident or equal-endpoint hairpin edge pairs folded on multi-edge faces.
+    pub partial_folded_hairpins: usize,
+    /// Pinched sliver vertices merged or snapped to close partially coincident loops.
+    pub collapsed_sliver_vertices: usize,
+    /// Degenerate 2D trim curves rebuilt cleanly without growing edge tolerances.
+    pub partial_rebuilt_trims: usize,
+    /// Largest certified curve or gap bound accepted by partial-coincidence healing, mm.
+    pub largest_partial_bound: f64,
+    /// Whether oversized imported tolerances were tightened using certified gap bounds.
+    pub tightened_tolerances: bool,
 }
 
 impl Healed {
-    /// Whether any certified healing edit changed the B-rep.
+    /// Whether any certified heal edit was applied.
     #[must_use]
     pub fn any_edit(&self) -> bool {
-        !self.squeezed.is_empty()
+        self.tightened_edges > 0
+            || self.tightened_vertices > 0
+            || !self.squeezed.is_empty()
             || !self.collapsed.is_empty()
             || !self.folded_hairpins.is_empty()
             || !self.rebuilt_trims.is_empty()
             || !self.cut_pieces.is_empty()
+            || self.partial_folded_hairpins > 0
+            || self.collapsed_sliver_vertices > 0
+            || self.partial_rebuilt_trims > 0
+            || self.tightened_tolerances
     }
 }
 
@@ -289,7 +305,7 @@ pub(super) fn positive(x: f64) -> bool {
 }
 
 /// The midpoint of two points.
-fn midpoint(a: Point3, c: Point3) -> Point3 {
+pub(super) fn midpoint(a: Point3, c: Point3) -> Point3 {
     Point3::new(0.5 * (a.x + c.x), 0.5 * (a.y + c.y), 0.5 * (a.z + c.z))
 }
 
@@ -1224,7 +1240,7 @@ pub(super) fn planar_trim(c: &Curve, map: &(Point3, Vec3, Vec3, Point2)) -> Resu
 /// The trim of curve `c` over `ivl` on a plane given as an affine map ([`plane_map`]): its
 /// trimmed B-spline control points mapped into the plane's parameters, on its own knots and
 /// weights, so the trim's points are the curve's points projected onto the plane.
-fn planar_trim_over(
+pub(super) fn planar_trim_over(
     k: &Kernel,
     c: &Curve,
     ivl: Extent1d,
@@ -1412,7 +1428,7 @@ pub(super) fn try_remake_trims(
 }
 
 /// Errors that must propagate rather than trigger a per-edit rollback.
-fn is_fatal_error(err: &SolidError) -> bool {
+pub(super) fn is_fatal_error(err: &SolidError) -> bool {
     err.is_unported_or_cancelled() || matches!(err, SolidError::PortInvariant { .. })
 }
 
@@ -4046,15 +4062,23 @@ pub fn heal_short_edges_and_slivers(
         let squeezed = collapse_short_edges(k, b, env, &targets, &mut healed)?;
         healed.refused_faces.clear();
         let collapsed = collapse_coincident_two_edge_faces(k, b, env, &mut healed)?;
-        let folded = super::coincident_edges::heal_coincident_hairpins(k, b, env, &mut healed)?;
+        let folded_coincident =
+            super::coincident_edges::heal_coincident_hairpins(k, b, env, &mut healed)?;
+        let folded_partial =
+            super::partial_coincidence::heal_partial_coincidence_and_loops(k, b, env, &mut healed)?;
+        let folded = folded_coincident || folded_partial;
+        if folded {
+            healed.refused_faces.retain(|(f, _)| b.face(*f).is_ok());
+        }
         if !squeezed && !collapsed && !folded {
             break;
         }
     }
     super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
     let edges = b.edge_list().to_vec();
-    (healed.tightened_edges, healed.tightened_vertices) =
-        super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
+    let tightened = super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
+    (healed.tightened_edges, healed.tightened_vertices) = (tightened.edges, tightened.vertices);
+    healed.tightened_tolerances = tightened.body;
     Ok(healed)
 }
 
