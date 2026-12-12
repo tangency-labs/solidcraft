@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Picture, Scene};
@@ -291,8 +292,8 @@ fn a_sheet_of_dense_text_within_the_scene_budget_is_written() {
     // A ring: two circles of four cubic quarters each, the inner one reversed.
     let circle = |r: f64, turn: f64| {
         let (c, k) = (p(300.0, 350.0), 0.552_284_749_830_793_6 * r);
-        let at = |a: f64| c + Vec2::new(a.cos(), a.sin() * turn) * r;
-        let tangent = |a: f64| Vec2::new(-a.sin(), a.cos() * turn) * k;
+        let at = |a: f64| c + Vec2::new(a.det_cos(), a.det_sin() * turn) * r;
+        let tangent = |a: f64| Vec2::new(-a.det_sin(), a.det_cos() * turn) * k;
         Loop2 {
             segs: (0..4)
                 .map(|i| {

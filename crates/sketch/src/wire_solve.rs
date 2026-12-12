@@ -12,6 +12,7 @@
 //! group by connected group with Levenberg–Marquardt, each constraint's exact Jacobian coming
 //! from the same formula as its residuals ([`dual`]).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -492,7 +493,7 @@ impl WireConstraintKind {
             }
             WireConstraintKind::Angle { a_reversed, b_reversed, .. } => {
                 let (u, v) = (directed(p(0), p(1), *a_reversed), directed(p(2), p(3), *b_reversed));
-                u.cross(v).len().atan2(u.dot(v))
+                u.cross(v).len().det_atan2(u.dot(v))
             }
             WireConstraintKind::Radius { .. } => {
                 let (a, b, c) = (p(0), p(1), p(2));
@@ -870,12 +871,13 @@ impl Sketch {
     }
 
     /// The fit point a reference names: `<wire>.start`, `<wire>.end`, `<wire>.through` (an
-    /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id.
+    /// arc's middle point), `<wire>.<n>` (fit point n), or a 3D point's own id. `@` works
+    /// like `.` (`<wire>@<n>`, the notation `sketch.move` documents, #31004).
     pub fn wire_point(&self, r: &str) -> Option<WirePoint> {
         if let Some(w) = self.drawn_wire(r).filter(|w| w.fit.len() == 1) {
             return Some(WirePoint { wire: w.id.clone(), index: 0 });
         }
-        let (id, role) = r.rsplit_once('.')?;
+        let (id, role) = r.rsplit_once(['.', '@'])?;
         let w = self.drawn_wire(id)?;
         let n = w.fit.len();
         let index = match role {

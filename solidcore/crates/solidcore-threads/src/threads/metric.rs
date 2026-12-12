@@ -601,7 +601,7 @@ pub struct Basic {
 }
 
 /// Writes hundredths of a millimetre as `%g` does: `1.6`, `0.35`, `10`.
-fn mm_text(hundredths: u32) -> String {
+pub(crate) fn mm_text(hundredths: u32) -> String {
     let whole = hundredths / 100;
     match hundredths % 100 {
         0 => whole.to_string(),
@@ -611,7 +611,7 @@ fn mm_text(hundredths: u32) -> String {
 }
 
 /// Reads a number of millimetres with at most two decimals (a point or a comma) as hundredths.
-fn parse_hundredths(text: &str) -> Option<u32> {
+pub(crate) fn parse_hundredths(text: &str) -> Option<u32> {
     let t = text.trim().replace(',', ".");
     if t.is_empty() || !t.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return None;

@@ -22,6 +22,7 @@
 "solidcore-kernel" = 8
 "solidcore-sweep" = 9
 "solidcore-deform" = 9
+"solidcore-hlr" = 9
 "solidcore-develop" = 9
 "solidcore-threads" = 9
 "solidcore-local" = 9
@@ -44,7 +45,7 @@
 
 [facade]
 crate = "solidcore"
-behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform", "solidcore-forms", "solidcore-develop", "solidcore-threads", "solidcore-local", "solidcore-meshfit"]
+behind = ["solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform", "solidcore-forms", "solidcore-hlr", "solidcore-develop", "solidcore-threads", "solidcore-local", "solidcore-meshfit"]
 
 # [planned]: the crates still to be cut out of the uncut crate, and their layers.
 [planned]

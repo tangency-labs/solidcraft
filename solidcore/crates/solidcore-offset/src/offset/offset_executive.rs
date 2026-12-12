@@ -34,6 +34,7 @@ pub mod p2;
 pub mod past_axis;
 mod periodic_boundary;
 pub mod reach;
+mod spline_seams;
 mod spurs;
 mod step_gaps;
 mod vertex;

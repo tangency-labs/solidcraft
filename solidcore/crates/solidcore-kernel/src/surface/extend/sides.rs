@@ -366,8 +366,9 @@ impl Surface {
                 run = Some((source_side.is_u(), current.clone()));
             }
             let from = run.as_ref().and_then(|r| r.1.as_ref()).unwrap_or(self);
+            let by = own.continuity_at(k, source_side, how)?;
             let Some(grown) =
-                surface.extended_by_distance_from(k, &dom, &at, side, how, ask, Some(from))?
+                surface.extended_by_distance_from(k, &dom, &at, side, by, ask, Some(from))?
             else {
                 *done = SideExtension::Unchanged;
                 continue;

@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Vec2, Vec3};
@@ -272,7 +273,7 @@ fn view_dxf_draws_a_bends_arcs_once() {
         let lines = lines(&export(&mut s, c, "omit"));
         // The bend's axis, 4 mm (radius and thickness) above the plate's underside, where the flange's
         // outside meets the edge flanged: on the view, less the camera's target.
-        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().tan() - 30., 4. - 5.);
+        let axis = Vec2::new(60. - 4. * (degrees / 2.).to_radians().det_tan() - 30., 4. - 5.);
         for radius in [2., 4.] {
             let on = |p: Vec2| (p.dist(axis) - radius).abs() < 1e-3;
             let drawn: f64 = lines.iter().filter(|&&(a, b)| on(a) && on(b)).map(|(a, b)| a.dist(*b)).sum();
@@ -466,7 +467,7 @@ fn view_dxf_zero_origin_puts_the_model_origin_at_the_drawing_zero() {
 fn ring(c: Vec2, r: f64, n: usize, from: f64, to: f64) -> Vec<(Vec2, Vec2)> {
     let at = |i: usize| {
         let t = from + (to - from) * i as f64 / n as f64;
-        Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+        Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
     };
     (0..n).map(|i| (at(i), at(i + 1))).collect()
 }
@@ -483,7 +484,7 @@ fn view_dxf_sketch_arcs_keep_projected_centers_radii_angles_and_rectangle_corner
     run(&mut s, "sketch.circle.center", json!({"center":[30,20],"radius":8}));
     run(&mut s, "sketch.arc.center_point", json!({"center":[45,20],"start":[51,20],"end":[45,26]}));
     let top = camera(StandardView::Top);
-    let (sin, cos) = top.pitch.sin_cos();
+    let (sin, cos) = top.pitch.det_sin_cos();
     let projected_y = |world_y: f64| (world_y - 15.) * sin - 5. * cos;
     let center_y = projected_y(20.);
     let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
@@ -695,6 +696,31 @@ fn view_dxf_arcs_turn_a_run_of_lines_into_an_arc_that_runs_counter_clockwise() {
     let straight: Vec<(Vec2, Vec2)> = (0..10).map(|i| (Vec2::new(i as f64, 0.), Vec2::new(i as f64 + 1., 0.))).collect();
     assert_eq!(arcs::recognise(straight, 0.01).len(), 10);
     assert_eq!(arcs::recognise(ring(c, 10., 3, 0., quarter), 0.01).len(), 3);
+}
+
+/// An almost straight edge stays lines: an 80 x 10 plate whose long edge bows by 0.00005 mm exports
+/// with arcs on. Its edge fits a circle about 16 km across as well as it fits a line, and as an
+/// arc its centre was past what the DXF writer takes, so no file was written (#30869).
+#[test]
+fn view_dxf_arcs_keep_an_almost_straight_edge_as_lines() {
+    let corners = [(0., 0.), (20., 0.000_037_5), (40., 0.000_05), (60., 0.000_037_5), (80., 0.), (80., 10.), (0., 10.)];
+    let at = |i: usize| Vec2::new(corners[i % corners.len()].0, corners[i % corners.len()].1);
+    let outline: Vec<(Vec2, Vec2)> = (0..corners.len()).map(|i| (at(i), at(i + 1))).collect();
+    let shapes = arcs::recognise(outline, 0.01);
+    assert!(shapes.len() == 7 && shapes.iter().all(|shape| matches!(shape, DxfShape::Line(..))), "{shapes:?}");
+
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Plate"}));
+    let points: Vec<[f64; 2]> = corners.iter().map(|(x, y)| [*x, *y]).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plate","distance":5,"body_name":"Plate"}));
+    let mut top = camera(StandardView::Top);
+    top.target = Vec3::new(40., 5., 2.5);
+    let exported = s.execute(CMD, &json!({"camera": top, "curves": "arcs"})).unwrap_or_else(|e| panic!("{e}"));
+    let file = solidcraft_io::read_dxf_file(exported["dxf"].as_str().unwrap()).unwrap();
+    assert!(!file.entities().is_empty());
+    assert!(file.entities().iter().all(|entity| matches!(entity.geometry(), DxfShape::Line(..))), "{:?}", file.entities());
 }
 
 /// An outline of straight edges and rounded corners is one closed chain: its corners are arcs and

@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::construct::ConstructGeom;
@@ -322,17 +323,17 @@ fn plane_at_angle_through_a_slanted_axis_holds_it_and_refuses_a_square_one() {
     assert!(text.is_err(), "{text:?}");
     // An axis a hair off the normal is square too: which way to tilt would be rounding noise.
     let hair = 1e-7_f64;
-    let near = json!({"origin": [0, 0, 0], "dir": [hair.sin(), 0, hair.cos()]});
+    let near = json!({"origin": [0, 0, 0], "dir": [hair.det_sin(), 0, hair.det_cos()]});
     let nearly = s.execute("construct.plane.at_angle", &json!({"base": "XY", "axis": near, "angle": "30 deg", "through_axis": true}));
     assert!(nearly.is_err(), "{nearly:?}");
     assert_eq!(s.doc.features.len(), features);
     // A little further off, the plane stands up and holds the axis.
     let tilt = 1e-5_f64;
-    let steep = json!({"origin": [3, 0, 0], "dir": [tilt.sin(), 0, tilt.cos()]});
+    let steep = json!({"origin": [3, 0, 0], "dir": [tilt.det_sin(), 0, tilt.det_cos()]});
     run(&mut s, "construct.plane.at_angle", json!({"base": "XY", "axis": steep, "angle": "0 deg", "through_axis": true, "name": "Upright"}));
     let upright = plane(&s, "Upright");
     for t in [0.0, 50.0, -50.0] {
-        let p = Vec3::new(3.0 + t * tilt.sin(), 0.0, t * tilt.cos());
+        let p = Vec3::new(3.0 + t * tilt.det_sin(), 0.0, t * tilt.det_cos());
         assert!(upright.height(p).abs() < 1e-9, "{p:?} off {upright:?}");
     }
     // Without the option, turning XY about Z stays a turn within the plane, as before.

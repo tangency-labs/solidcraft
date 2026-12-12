@@ -9,6 +9,7 @@
 //! whose smooth spline is the centripetal Catmull–Rom curve through the points, so the same
 //! point count and tolerance rule applies to it ([`sample3`], [`fit3`]).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -375,7 +376,7 @@ pub fn fit(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equatio
         }
         // A cubic fit's error falls with the fourth power of the spacing: aim a little past
         // what that asks for, at least half as many points again.
-        let ratio = (fit.deviation / eq.tolerance).powf(0.25) * 1.2;
+        let ratio = (fit.deviation / eq.tolerance).det_powf(0.25) * 1.2;
         let next = (count as f64 * ratio.max(1.5)).ceil();
         count = if next.is_finite() && next < MAX_SPLINE_POINTS as f64 { next as usize } else { MAX_SPLINE_POINTS };
     }
@@ -423,7 +424,7 @@ pub fn fit3(vals: &BTreeMap<String, Value>, eq: &EquationCurve) -> Result<Equati
                 short(eq.tolerance)
             )));
         }
-        let ratio = (fit.deviation / eq.tolerance).powf(0.25) * 1.2;
+        let ratio = (fit.deviation / eq.tolerance).det_powf(0.25) * 1.2;
         let next = (count as f64 * ratio.max(1.5)).ceil();
         count = if next.is_finite() && next < MAX_SPLINE_POINTS as f64 { next as usize } else { MAX_SPLINE_POINTS };
     }
@@ -463,6 +464,7 @@ impl crate::Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn eq(x: Option<&str>, y: &str, start: &str, end: &str) -> EquationCurve {
         EquationCurve {
@@ -559,7 +561,7 @@ mod tests {
         assert!(!fit.closed);
         let (first, last) = (fit.points[0], *fit.points.last().unwrap());
         assert!((first - Vec2::new(0.0, 0.0)).len() < 1e-9, "{first:?}");
-        assert!((last.x - 100.0).abs() < 1e-9 && (last.y - 5.0 * 10f64.sin()).abs() < 1e-9, "{last:?}");
+        assert!((last.x - 100.0).abs() < 1e-9 && (last.y - 5.0 * 10f64.det_sin()).abs() < 1e-9, "{last:?}");
         assert!(fit.points.iter().all(|p| p.y.abs() <= 5.0 + 1e-9));
     }
 
@@ -593,15 +595,15 @@ mod tests {
         let vals = BTreeMap::new();
         let deg = fit(&vals, &eq(None, "cos(0.5)", "0 mm", "10 mm")).unwrap();
         for p in &deg.points {
-            assert!((p.y - 0.5f64.to_radians().cos()).abs() < 1e-9, "{p:?}");
+            assert!((p.y - 0.5f64.to_radians().det_cos()).abs() < 1e-9, "{p:?}");
         }
         let rad = fit(&vals, &eq(None, "cos(0.5 rad)", "0 mm", "10 mm")).unwrap();
         for p in &rad.points {
-            assert!((p.y - 0.5f64.cos()).abs() < 1e-9, "{p:?}");
+            assert!((p.y - 0.5f64.det_cos()).abs() < 1e-9, "{p:?}");
         }
         let marked = fit(&vals, &with_radians(eq(None, "cos(0.5)", "0 mm", "10 mm"))).unwrap();
         for p in &marked.points {
-            assert!((p.y - 0.5f64.cos()).abs() < 1e-9, "{p:?}");
+            assert!((p.y - 0.5f64.det_cos()).abs() < 1e-9, "{p:?}");
         }
     }
 
@@ -790,7 +792,7 @@ mod tests {
         assert!(fit.deviation <= DEFAULT_TOLERANCE, "{}", fit.deviation);
         for p in &fit.points {
             assert!((Vec2::new(p.x, p.y).len() - 10.0).abs() < 1e-9, "{p:?}");
-            assert!((p.x - 10.0 * (2.0 * p.z).cos()).abs() < 1e-9 && (p.y - 10.0 * (2.0 * p.z).sin()).abs() < 1e-9, "{p:?}");
+            assert!((p.x - 10.0 * (2.0 * p.z).det_cos()).abs() < 1e-9 && (p.y - 10.0 * (2.0 * p.z).det_sin()).abs() < 1e-9, "{p:?}");
         }
         let (first, last) = (fit.points[0], *fit.points.last().unwrap());
         assert!((first - Vec3::new(10.0, 0.0, 0.0)).len() < 1e-9, "{first:?}");

@@ -1,6 +1,7 @@
 //! A pattern of a suppressed feature has nothing to copy (#42): its copies go too, and the
 //! pattern says so.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -177,7 +178,7 @@ fn enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen
         // Only the outer arcs incur chord error: their tolerance-wide boundary
         // strip bounds the volume error without changing CAD or export tolerances.
         let actual_tol = 1e-6_f64.max(ring[0].size() * 1e-6);
-        let discretization_bound = height * (arc_perimeter * actual_tol + std::f64::consts::PI * actual_tol.powi(2));
+        let discretization_bound = height * (arc_perimeter * actual_tol + std::f64::consts::PI * actual_tol.det_powi(2));
         let measured = precise_ring.measure().volume.abs();
         assert!(
             (measured - analytic_volume).abs() <= discretization_bound,

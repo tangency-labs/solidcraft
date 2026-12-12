@@ -1,6 +1,7 @@
 //! The primitives' handle: the marker places a new primitive on a face while its dialog is open,
 //! moves one from Edit Feature, and an edit opened again finds it where it was moved.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -73,7 +74,7 @@ fn reopened_at(h: &mut Harness, name: &str, world: [f64; 3]) {
     h.settle();
     let at = h.at(&json!({"handle": "primitive:position"})).expect("the marker is published again");
     let expect = h.at(&json!({"world": world})).unwrap();
-    assert!((at[0] - expect[0]).hypot(at[1] - expect[1]) < 2.0, "the edit opens with the marker where it was moved: {at:?} {expect:?}");
+    assert!((at[0] - expect[0]).det_hypot(at[1] - expect[1]) < 2.0, "the edit opens with the marker where it was moved: {at:?} {expect:?}");
 }
 
 #[test]
@@ -126,7 +127,7 @@ fn marker_moves_a_box_placed_by_its_centre_through_its_centre_fields() {
     // Edit Feature reads the stored centre back with Center chosen (#14487).
     let at = h.at(&json!({"handle": "primitive:position"})).unwrap();
     let expect = h.at(&json!({"world": [20, 15, 10]})).unwrap();
-    assert!((at[0] - expect[0]).hypot(at[1] - expect[1]) < 2.0, "the marker stands under the centre, on the bottom: {at:?} {expect:?}");
+    assert!((at[0] - expect[0]).det_hypot(at[1] - expect[1]) < 2.0, "the marker stands under the centre, on the bottom: {at:?} {expect:?}");
     assert!(h.app.dialog.as_ref().is_some_and(|d| d.extra.contains_key("center") && !d.extra.contains_key("corner")));
     drag(&mut h, [60.0, 35.0, 10.0]);
     let d = h.app.dialog.as_ref().expect("the dialog is open");
@@ -144,12 +145,12 @@ fn a_dropped_box_stands_out_from_a_side_face_and_under_the_underside() {
     let s = solidcraft_engine_app::session();
     let mut extra = serde_json::Map::new();
     let size = Vec3::new(20.0, 10.0, 6.0);
-    let written = crate::primitive_placement::dropped(&s, &mut extra, Vec3::new(80.0, 25.0, 5.0), Vec3::X, size, [""; 3]);
+    let written = crate::primitive_placement::dropped(&s, "solid.box", &mut extra, Vec3::new(80.0, 25.0, 5.0), Vec3::X, size, [""; 3]);
     assert_eq!(written, Some(json!(["80 mm", "20 mm", "2 mm"])), "out from the +X side, centred across it");
     assert_eq!(extra.get("corner"), written.as_ref());
     extra.remove("corner");
     extra.insert("center".into(), json!(["0", "0", "0"]));
-    let written = crate::primitive_placement::dropped(&s, &mut extra, Vec3::new(40.0, 25.0, 0.0), -Vec3::Z, size, [""; 3]);
+    let written = crate::primitive_placement::dropped(&s, "solid.box", &mut extra, Vec3::new(40.0, 25.0, 0.0), -Vec3::Z, size, [""; 3]);
     assert_eq!(written, Some(json!(["40 mm", "25 mm", "-3 mm"])), "below the underside: the centre half the height down");
     assert!(!extra.contains_key("corner"), "the choice of Center stays");
 }
@@ -161,7 +162,15 @@ fn a_dropped_box_in_a_metre_design_is_written_in_metres_at_the_dropped_place() {
     let mut s = solidcraft_engine_app::session();
     s.execute("document.units", &json!({"units": "m"})).unwrap();
     let mut extra = serde_json::Map::new();
-    let written = crate::primitive_placement::dropped(&s, &mut extra, Vec3::new(80.0123, 25.4567, 5.0), Vec3::Z, Vec3::new(20.0, 10.0, 6.0), [""; 3]);
+    let written = crate::primitive_placement::dropped(
+        &s,
+        "solid.box",
+        &mut extra,
+        Vec3::new(80.0123, 25.4567, 5.0),
+        Vec3::Z,
+        Vec3::new(20.0, 10.0, 6.0),
+        [""; 3],
+    );
     assert_eq!(written, Some(json!(["0.070012 m", "0.020457 m", "0.005 m"])), "centred across the top face, in metres");
     let Some(serde_json::Value::Array(corner)) = extra.get("corner") else { panic!("the corner: {extra:?}") };
     let at: Vec<f64> = corner.iter().map(|c| s.doc.eval(c.as_str().unwrap(), solidcraft_engine::doc::expr::Kind::Length).unwrap()).collect();
@@ -248,7 +257,15 @@ fn a_dropped_box_reads_a_bare_size_expression_in_the_design_unit() {
     let mut s = solidcraft_engine_app::session();
     s.execute("document.units", &json!({"units": "in"})).unwrap();
     let mut extra = serde_json::Map::new();
-    crate::primitive_placement::dropped(&s, &mut extra, Vec3::new(50.8, 50.8, 0.0), Vec3::Z, Vec3::new(50.8, 50.8, 25.4), ["2 * 1", "2 * 1", "1"]);
+    crate::primitive_placement::dropped(
+        &s,
+        "solid.box",
+        &mut extra,
+        Vec3::new(50.8, 50.8, 0.0),
+        Vec3::Z,
+        Vec3::new(50.8, 50.8, 25.4),
+        ["2 * 1", "2 * 1", "1"],
+    );
     let Some(serde_json::Value::Array(corner)) = extra.get("corner") else { panic!("the corner: {extra:?}") };
     let x = s.doc.eval(corner[0].as_str().unwrap(), solidcraft_engine::doc::expr::Kind::Length).unwrap();
     assert!((x - 25.4).abs() < 1e-6, "1 in back from 2 in: {x} mm from {corner:?}");
@@ -477,7 +494,7 @@ fn a_coil_with_a_sketch_profile_has_no_marker() {
 fn with_the_preference_off_no_primitive_has_a_marker() {
     let mut h = plate();
     h.app.preferences.placement_handles = false;
-    for cmd in ["solid.box", "solid.cone", "solid.coil", "solid.cylinder", "solid.sphere", "solid.torus"] {
+    for cmd in ["solid.box", "solid.cone", "solid.wedge", "solid.coil", "solid.cylinder", "solid.sphere", "solid.torus"] {
         start(&mut h, cmd);
         assert!(h.app.dialog.is_some(), "{cmd}: a dialog");
         assert!(h.at(&json!({"handle": "primitive:position"})).is_err(), "{cmd}: no marker is published");
@@ -570,7 +587,7 @@ fn a_typed_box_dropped_on_a_round_wall_stands_out_from_it() {
     // take it (as a tilted face does not), rather than stand buried on +Z at the point.
     let before = typed(&h, "corner");
     let a = std::f64::consts::FRAC_PI_4;
-    assert!(!drop_on(&mut h, [40.0 + 10.0 * a.cos(), 25.0 + 10.0 * a.sin(), 20.0]), "45 degrees round the wall does not take it");
+    assert!(!drop_on(&mut h, [40.0 + 10.0 * a.det_cos(), 25.0 + 10.0 * a.det_sin(), 20.0]), "45 degrees round the wall does not take it");
     assert!(typed(&h, "corner").dist(before) < 1e-9, "the box stays where it was: {:?}", typed(&h, "corner"));
 }
 

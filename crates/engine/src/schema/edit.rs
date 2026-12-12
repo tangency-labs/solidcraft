@@ -515,7 +515,9 @@ pub struct TimelineComputeAllResult {
 
 /// Delete features, and the timeline folders given with their features, joints and nested
 /// folders, as one undo step. A sketch takes the features built on
-/// it with it, and a feature that owns a component takes the component's contents; later
+/// it with it. An inserted file's Import, or a linked design's, that is still in the component
+/// it made takes that component with it: its features, placements and joints. Moved into another
+/// component, it goes alone. Later
 /// features that fail without a deleted one stay and are named in `failing`. Give at least one of
 /// `feature`, `features` and `groups`.
 #[derive(Debug, Deserialize, JsonSchema)]

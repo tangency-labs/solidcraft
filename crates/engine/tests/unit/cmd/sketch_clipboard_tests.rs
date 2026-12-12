@@ -361,6 +361,34 @@ fn replace_sketch_gives_a_sketch_another_sketchs_contents_and_keeps_its_features
     assert_eq!(s.doc.to_json(), before, "one undo step");
 }
 
+/// A sketch's name belongs to the component that holds it (#11258). The components Left and Right
+/// each hold a sketch `Source`, Left's made first. Replacing Right's `Target` from `Source` takes
+/// Right's own (three lines), not Left's (one line). From the design root, which holds neither,
+/// the shared name is refused with both ids.
+#[test]
+fn replace_sketch_takes_its_source_from_the_component_that_asks() {
+    let mut s = crate::session();
+    let make = |s: &mut Session, name: &str, lines: &[[[f64; 2]; 2]]| {
+        let id = run(s, "sketch.create", json!({"plane": "XY", "name": name}))["sketch"].as_u64().unwrap();
+        for line in lines {
+            run(s, "sketch.line", json!({"points": line}));
+        }
+        run(s, "sketch.finish", json!({}));
+        id
+    };
+    run(&mut s, "component.create", json!({"name": "Left"}));
+    let left = make(&mut s, "Source", &[[[0.0, 0.0], [10.0, 0.0]]]);
+    run(&mut s, "component.create", json!({"name": "Right", "parent": 0}));
+    let right = make(&mut s, "Source", &[[[0.0, 0.0], [10.0, 0.0]], [[0.0, 5.0], [10.0, 5.0]], [[0.0, 9.0], [10.0, 9.0]]]);
+    let target = make(&mut s, "Target", &[[[0.0, 0.0], [1.0, 1.0]]]);
+    assert_eq!(sketch(&s, right).curves.len(), 3);
+    run(&mut s, "sketch.replace", json!({"sketch": target, "from": "Source"}));
+    assert_eq!(sketch(&s, target).curves.len(), 3, "Right's own `Source` came in, not Left's");
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let why = s.execute("sketch.replace", &json!({"sketch": target, "from": "Source"})).unwrap_err().to_string();
+    assert!(why.contains(&format!("{left}, {right}")), "{why}");
+}
+
 /// The old contents' dimension parameters go with them, unless something else uses them; a
 /// parameter the user made stays.
 #[test]

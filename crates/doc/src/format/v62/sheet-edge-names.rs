@@ -32,6 +32,7 @@
 //! about the newer format number and opens the design; its sheets find none of these names and
 //! take the edges at the picked points, saying so.
 
+use cad_geom::det::DetMath;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -180,7 +181,7 @@ impl<'a> FeatureIndex<'a> {
 /// How far `p` lies off the line through `s` and `e`.
 fn off(p: [f64; 2], s: [f64; 2], e: [f64; 2]) -> f64 {
     let (tx, ty) = (e[0] - s[0], e[1] - s[1]);
-    ((p[0] - s[0]) * ty - (p[1] - s[1]) * tx).abs() / tx.hypot(ty)
+    ((p[0] - s[0]) * ty - (p[1] - s[1]) * tx).abs() / tx.det_hypot(ty)
 }
 
 fn along(p: [f64; 2], q: [f64; 2], s: [f64; 2], e: [f64; 2]) -> bool {
@@ -260,7 +261,7 @@ impl SketchLines {
             if finite {
                 max_coord = max_coord.max(a[0].abs() + a[1].abs()).max(b[0].abs() + b[1].abs());
             }
-            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
             if finite && len >= LONG_LINE {
                 let (t, d) = line_key(*a, *b, len);
                 if t.is_finite() && d.is_finite() {
@@ -287,7 +288,7 @@ impl SketchLines {
             return Ok(false);
         };
         let (a, b) = (*a, *b);
-        let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let len = (b[0] - a[0]).det_hypot(b[1] - a[1]);
         if !(len > 1e-9) {
             self.alone_cache.insert(idx, false);
             return Ok(false);
@@ -510,6 +511,7 @@ pub fn step(v: &mut Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+    use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
     /// A sketch feature of straight lines, each `(id, start, end, construction)`, between points
@@ -676,7 +678,7 @@ mod tests {
         // Brute-force reference matching the original algorithm.
         let ref_alone = |lines: &[(String, [f64; 2], [f64; 2])], line: &str| -> bool {
             let Some((_, a, b)) = lines.iter().find(|(id, _, _)| id == line) else { return false };
-            (b[0] - a[0]).hypot(b[1] - a[1]) > 1e-9
+            (b[0] - a[0]).det_hypot(b[1] - a[1]) > 1e-9
                 && lines.iter().filter(|(id, _, _)| id != line).all(|(_, p, q)| !super::along(*p, *q, *a, *b) && !super::along(*a, *b, *p, *q))
         };
         // Angles covering all sectors, wrap-around near 0/pi, far coordinates, collinear pairs and tiny lines.

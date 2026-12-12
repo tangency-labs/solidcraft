@@ -82,7 +82,9 @@ use crate::curve::line::Line;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::tol::{USE_DEFAULT, ZONE_TOL_3D};
+use crate::geom::tol::{
+    size_estimate_to_zone_tol_3d, MODEL_SIZE_ESTIMATE, USE_DEFAULT, ZONE_TOL_3D,
+};
 use crate::geom::vector3d::{is_valid_double, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
@@ -944,7 +946,23 @@ fn partial_torus(
     end_angle_deg: f64,
 ) -> Result<Brep> {
     let frame = xy_frame(origin);
-    with_model(k, |pc, model| {
+    // The full toroidal support is bounded by a box of width and depth 2(R+r),
+    // and height 2r. A complete torus has only seams in its topology, so its
+    // model scale comes from the support rather than the spacing of vertices.
+    let outer = radius_major + radius_minor;
+    let size = 2.0 * Vec3::new(outer, outer, radius_minor).length();
+    let model_size = if size.is_finite()
+        && size > 0.0
+        && k.context.stored_model_size_estimate() == USE_DEFAULT
+        && k.tolerances.model_size_estimate == MODEL_SIZE_ESTIMATE
+        && k.tolerances.zone_tol_3d == ZONE_TOL_3D
+        && size_estimate_to_zone_tol_3d(size) < ZONE_TOL_3D
+    {
+        size
+    } else {
+        USE_DEFAULT
+    };
+    PrimitiveModel::build_with_size(k, model_size, |pc, model| {
         pc.create_partial_torus(
             model,
             PrimitiveModel::MAIN,
@@ -955,6 +973,7 @@ fn partial_torus(
             &frame,
         )
     })
+    .map(|(brep, ())| brep)
 }
 
 /// The solid torus sector of `radius_major` and `radius_minor` centred at `origin`

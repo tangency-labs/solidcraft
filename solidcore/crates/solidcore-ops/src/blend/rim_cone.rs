@@ -230,6 +230,7 @@ fn cut_by_cone(
                 face: None,
                 why: Some(RoomReason::RunsIntoMaterial),
                 builds: false,
+                below: None,
             });
         }
     }

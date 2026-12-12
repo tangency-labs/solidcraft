@@ -41,7 +41,6 @@ pub use solidcraft_kernel_services::form_cage;
 pub use solidcraft_kernel_services::form_curves;
 pub use solidcraft_kernel_services::form_fill;
 pub use solidcraft_kernel_services::form_match;
-pub use solidcraft_kernel_services::form_pipe;
 pub use solidcraft_kernel_services::form_subdivision;
 pub use solidcraft_kernel_services::forms_view_queries;
 pub use solidcraft_kernel_services::ordered_solve;

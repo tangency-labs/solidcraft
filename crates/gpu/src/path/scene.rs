@@ -374,6 +374,11 @@ pub(super) struct Upload {
 fn invalid(message: &str) -> JobError {
     JobError::new(ErrorCode::InvalidScene, message)
 }
+/// A refusal of one body's glass, naming the body, as the overlap refusals do (#30319). Other
+/// errors (cancellation, limits) are left as they are.
+fn for_body(e: JobError, name: &str) -> JobError {
+    if e.code == ErrorCode::InvalidScene { JobError::new(e.code, format!("{}: {name}", e.message)) } else { e }
+}
 pub(super) fn reserved<T>(count: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(count).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "path tracer allocation failed"))?;
@@ -410,6 +415,9 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
     for (body_index, body) in scene.meshes.iter().enumerate() {
         cancel.check()?;
         let body_start = triangles.len();
+        // Each kept triangle's index in the body's mesh, for a refusal to name it: a degenerate
+        // source triangle is skipped, so it is not its place among the kept ones (#30319).
+        let mut sources = Vec::new();
         let mut authored_optical = false;
         let mut faces = reserved(body.faces.len())?;
         faces.extend(body.faces.iter());
@@ -515,6 +523,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                     index as u32 + 1
                 }
             };
+            sources.push(index);
             triangles.push(Triangle {
                 p,
                 indices: global_indices,
@@ -528,7 +537,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
         if authored_optical && !triangles[body_start..].iter().any(|t| t.transmission.is_some()) {
             return Err(invalid("glass boundary has no nondegenerate optical triangles"));
         }
-        validate_medium(&triangles[body_start..], cancel)?;
+        validate_medium(&triangles[body_start..], &sources, &body.name, cancel)?;
         // Prove the boundary actually sent to the shader as well as the source
         // seam topology. Rounding must not close an authored gap, collapse a
         // valid face, reverse its orientation or break its uploaded shell.
@@ -537,10 +546,11 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                 cancel.check()?;
             }
             if triangle.transmission.is_some() {
-                triangle.p = uploaded_optical_positions(triangle.p)?;
+                let source = sources.get(index).copied().unwrap_or(index);
+                triangle.p = uploaded_optical_positions(triangle.p).map_err(|e| for_body(e, &format!("{} triangle {source}", body.name)))?;
             }
         }
-        validate_medium(&triangles[body_start..], cancel)?;
+        validate_medium(&triangles[body_start..], &sources, &body.name, cancel)?;
         let body_triangles = &triangles[body_start..];
         if body_triangles.iter().any(|t| t.transmission.is_some()) {
             if media_bounds.len() >= solidcraft_render::job::MAX_GPU_DIELECTRICS {
@@ -791,12 +801,14 @@ impl MediumWeld {
 // tessellation duplicates face-seam vertices; compare their actual Euclidean
 // separation at the existing one-nanometre-in-mm tolerance, without modifying
 // uploaded geometry or merging chains beyond a representative's tolerance.
-fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
+/// `name` is the body's, which each refusal names (#30319).
+fn validate_medium(triangles: &[Triangle], sources: &[usize], name: &str, cancel: &CancelToken) -> Result<()> {
+    let refuse = |message: &str| invalid(&format!("{message}: {name}"));
     let Some(first) = triangles.iter().find(|t| t.transmission.is_some_and(|v| v.thin_wall_thickness_mm().is_none())) else {
         return Ok(());
     };
     if triangles.iter().any(|t| t.transmission != first.transmission || t.surface.dielectric_ior() != first.surface.dielectric_ior()) {
-        return Err(invalid("a closed glass body must use one homogeneous transmission medium; use separate bodies or thin walls"));
+        return Err(refuse("a closed glass body must use one homogeneous transmission medium; use separate bodies or thin walls"));
     }
     let vertex_count = triangles.len().checked_mul(3).ok_or_else(|| invalid("glass topology vertex count overflow"))?;
     let mut edges = reserved::<MediumEdge>(vertex_count)?;
@@ -812,7 +824,8 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
         let keys = [weld.key(triangle.p[0])?, weld.key(triangle.p[1])?, weld.key(triangle.p[2])?];
         for (a, b) in [(0, 1), (1, 2), (2, 0)] {
             if keys[a] == keys[b] {
-                return Err(invalid("glass triangle collapses at the 1e-6 mm topology tolerance"));
+                let source = sources.get(index).copied().unwrap_or(index);
+                return Err(invalid(&format!("glass triangle collapses at the 1e-6 mm topology tolerance: {name} triangle {source}")));
             }
             let ordinal = i32::try_from(index + 1).map_err(|_| invalid("too many glass triangles"))?;
             edges.push(if keys[a] < keys[b] { (keys[a], keys[b], ordinal) } else { (keys[b], keys[a], -ordinal) });
@@ -822,10 +835,10 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
     edges.sort_unstable();
     for edge in edges.chunks(2) {
         let [a, b] = edge else {
-            return Err(invalid("volume glass requires a closed mesh; use thin_wall_thickness_mm for sheets"));
+            return Err(refuse("volume glass requires a closed mesh; use thin_wall_thickness_mm for sheets"));
         };
         if a.0 != b.0 || a.1 != b.1 || a.2.signum() + b.2.signum() != 0 {
-            return Err(invalid("volume glass requires a closed, consistently outward-oriented mesh"));
+            return Err(refuse("volume glass requires a closed, consistently outward-oriented mesh"));
         }
         let first = medium_root(&mut parents, a.2.unsigned_abs() as usize - 1)?;
         let second = medium_root(&mut parents, b.2.unsigned_abs() as usize - 1)?;
@@ -833,7 +846,7 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
     }
     // Groups with four or more coincident directed edges cannot be a two-manifold.
     if edges.windows(3).any(|e| e[0].0 == e[2].0 && e[0].1 == e[2].1) {
-        return Err(invalid("nonmanifold glass edge"));
+        return Err(refuse("nonmanifold glass edge"));
     }
     let component = medium_root(&mut parents, 0)?;
     for index in 0..parents.len() {
@@ -841,12 +854,12 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
             cancel.check()?;
         }
         if medium_root(&mut parents, index)? != component {
-            return Err(invalid("closed dielectric body must contain exactly one connected shell"));
+            return Err(refuse("closed dielectric body must contain exactly one connected shell"));
         }
     }
-    validate_vertex_links(&mut edges, &mut parents, cancel)?;
+    validate_vertex_links(&mut edges, &mut parents, cancel).map_err(|e| for_body(e, name))?;
     if six_volume <= 0.0 || !six_volume.is_finite() {
-        return Err(invalid("glass mesh must enclose positive outward-oriented volume"));
+        return Err(refuse("glass mesh must enclose positive outward-oriented volume"));
     }
     cancel.check()
 }

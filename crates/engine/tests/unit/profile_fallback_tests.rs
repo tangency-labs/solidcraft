@@ -595,3 +595,128 @@ fn a_curve_pick_with_sides_cut_into_pieces_builds_its_pieces() {
     let changed = volume(&s);
     assert!((changed - built).abs() < 1e-3, "{changed} after the change, {built} built so");
 }
+
+/// A stopper sliver: a circle `c1` of radius 23.6, a caliber circle `c3` (diameter `cal`) centred
+/// on a construction circle of radius 23.4, and a degree-5 spline `s1` from `c1` to `c3`, tangent
+/// to `c3`. The sliver between the three, picked by index with exact regions, is extruded 2 mm.
+fn stopper(cal: &str, pick: Value) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "cal", "expression": cal}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "stopper"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 23.6, "connect": false}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 23.4, "connect": false}));
+    run(&mut s, "sketch.construction", json!({"curves": ["c2"], "value": true}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 23.4], "radius": 3.04, "connect": false}));
+    let points = [
+        [-2.279998, 23.489606],
+        [-2.300298, 23.673073],
+        [-2.327935, 24.032397],
+        [-2.33052, 24.548565],
+        [-2.250822, 25.187984],
+        [-1.944833, 25.866119],
+        [-1.43092, 26.250652],
+        [-0.818066, 26.405556],
+        [-0.292248, 26.44],
+        [0.0, 26.44],
+    ];
+    run(&mut s, "sketch.spline.control_point_5", json!({"points": points}));
+    run(&mut s, "sketch.point", json!({"point": [-3.039998, 23.403385], "connect": false, "id": "q4"}));
+    for (a, b) in [("c1.center", "origin"), ("c2.center", "origin"), ("c3.center", "c2"), ("q4", "c3"), ("q4", "c1"), ("p1", "c1"), ("p10", "c3")] {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": a, "b": b}));
+    }
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"points": ["origin", "c3.center"], "mode": "vertical"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"points": ["c3.center", "p10"], "mode": "vertical"}));
+    run(&mut s, "sketch.constraint.tangent", json!({"a": "s1", "b": "c3"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "47.2 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c2"], "type": "diameter", "value": "46.8 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c3"], "type": "diameter", "value": "cal"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["q4", "p1"], "type": "horizontal", "value": "cal / 8"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut extrude = json!({"sketch": "stopper", "operation": "new", "name": "E", "distance": "2 mm"});
+    if let (Some(e), Some(p)) = (extrude.as_object_mut(), pick.as_object()) {
+        e.extend(p.clone());
+    }
+    run(&mut s, "solid.extrude", extrude);
+    assert_eq!(result(&s, "E"), (None, None));
+    s
+}
+
+/// The spline is kept as many pieces, and the curves saved for the sliver name it once per piece
+/// on the sliver's edge. A bigger caliber moves the sliver along the spline, so it touches a
+/// different number of pieces; no other curve cuts the spline there. The sliver is found by the
+/// order of its curves round it, `c1`, `s1`, `c3`, never as the region across the spline, which
+/// is bounded by the same three curves the other way round.
+#[test]
+fn an_extrude_keeps_a_sliver_on_a_spline_whose_pieces_change_with_a_parameter() {
+    let mut s = stopper("6.08 mm", json!({"profiles": [3], "exact_regions": true}));
+    let built = volume(&s);
+    assert!((built - 2.0 * 1.0539).abs() < 1e-2, "the sliver, 1.054 mm² by 2 mm: {built}");
+    for cal in ["6.83 mm", "8.1 mm", "4.98 mm"] {
+        run(&mut s, "parameters.change", json!({"name": "cal", "expression": cal}));
+        assert_eq!(result(&s, "E"), (None, None), "cal {cal}");
+        // The sliver now: the region on `c1` left of the caliber circle (the region across the
+        // spline lies right of it, and the lens between the spline and `c3` doesn't touch `c1`).
+        let inspected = run(&mut s, "sketch.inspect", json!({"sketch": "stopper"}));
+        let sliver: Vec<f64> = inspected["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["curves"].as_array().unwrap().iter().any(|c| c == "c1") && p["centroid_sketch"][0].as_f64().unwrap() < -1.0)
+            .map(|p| p["area_mm2"].as_f64().unwrap())
+            .collect();
+        assert_eq!(sliver.len(), 1, "cal {cal}: {inspected}");
+        let changed = volume(&s);
+        // The measure is of the mesh: a thousandth of the volume covers its chords.
+        assert!((changed - 2.0 * sliver[0]).abs() < 2e-3 * changed, "cal {cal}: {changed}, the sliver is {} mm²", sliver[0]);
+    }
+}
+
+/// A 40 x 20 x 10 block and a sketch `S2` on its bottom with three circles of radius 3, all cut
+/// through by `Holes`, `holes` of the circles picked by their curves (`picks`).
+fn block_with_three_holes(picks: Value, holes: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "name": "E1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S2"}));
+    for x in [10, 20, 30] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 10], "radius": 3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": "10 mm", "operation": "cut", "profiles": picks, "name": "Holes"}));
+    assert_eq!(result(&s, "Holes"), (None, None));
+    assert!((volume(&s) - (8000.0 - holes * HOLE_3)).abs() < 0.5, "{}", volume(&s));
+    s
+}
+
+const HOLE_3: f64 = std::f64::consts::PI * 9.0 * 10.0;
+
+fn edit_s2(s: &mut Session, deleted: &[&str]) {
+    run(s, "sketch.edit", json!({"sketch": "S2"}));
+    run(s, "sketch.delete", json!({"entities": deleted}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A circle deleted from the sketch a cut picks it in: the cut leaves that loop out with a warning
+/// that names it, and the other circles still cut. Deleting every picked circle is still an error.
+#[test]
+fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
+    for picks in [json!([["c1"], ["c2"], ["c3"]]), json!([["c1"], {"point": [20, 10]}, ["c3"]])] {
+        let mut s = block_with_three_holes(picks.clone(), 3.0);
+        edit_s2(&mut s, &["c1"]);
+        let (error, warning) = result(&s, "Holes");
+        assert_eq!(error, None, "{picks}");
+        let warning = warning.unwrap_or_default();
+        assert!(
+            warning.contains("no profile of S2 is bounded by exactly `c1` any more (each of those curves deleted or made construction)"),
+            "{picks}: {warning}"
+        );
+        assert!((volume(&s) - (8000.0 - 2.0 * HOLE_3)).abs() < 0.5, "{picks}: {}", volume(&s));
+    }
+    let mut s = block_with_three_holes(json!([["c1"], ["c2"]]), 2.0);
+    edit_s2(&mut s, &["c1", "c2"]);
+    let (error, _) = result(&s, "Holes");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("no profile of S2 is bounded by exactly the curves [\"c1\"]"), "{error}");
+}

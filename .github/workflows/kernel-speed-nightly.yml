@@ -238,6 +238,9 @@ jobs:
           perf=()
           if [ -x target/base/profiling/solidcraft-cli ]; then
             perf=(--base-cli target/base/profiling/solidcraft-cli --accepted-base target/base/SLOWDOWNS_ACCEPTED)
+            # last night's main commit: a finding's annotation says how to compare with it locally
+            KERNEL_PERF_BASE_SHA=$(cat target/base/SHA 2>/dev/null || true)
+            export KERNEL_PERF_BASE_SHA
           else
             echo "::notice::No CLI from last night: the cases run on tonight's build only."
           fi

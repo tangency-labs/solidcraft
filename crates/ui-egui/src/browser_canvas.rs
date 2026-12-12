@@ -1504,6 +1504,7 @@ fn on_image([bl, br, _, tl]: [Vec2; 4], p: Vec2) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
 
@@ -2155,7 +2156,7 @@ mod tests {
         assert_eq!(super::hint(h.app.tree.canvas_panel.as_ref().unwrap()), "browser.straighten_choose");
         assert_eq!(status(&h), crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_by_id("browser.straighten_choose")));
         let picked = h.app.tree.canvas_panel.clone().unwrap();
-        let rise = (picked.b[1] - picked.a[1]).atan2(picked.b[0] - picked.a[0]).to_degrees();
+        let rise = (picked.b[1] - picked.a[1]).det_atan2(picked.b[0] - picked.a[0]).to_degrees();
         assert!((rise - 18.43).abs() < 1.0, "{picked:?}");
         // Vertical: the image turns by 90 - rise about Point A, in one undo step.
         let undo = h.app.session.undo.len();

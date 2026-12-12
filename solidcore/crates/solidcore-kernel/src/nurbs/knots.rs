@@ -506,13 +506,16 @@ impl<'a> KnotVector<'a> {
         }
         n.get_mut(..=p).ok_or_else(|| out_of_range(OP))?.fill(0.0);
 
-        // Special cases for end values.
-        if u == rd(uk, p, OP)? {
+        // Special cases for end values, where the knots are clamped there (the end knot
+        // repeated p + 1 times): only the end basis function is non-zero. On unclamped knots
+        // (a periodic loop on its own knots) several functions are non-zero at the domain's
+        // ends; those go on to the general case, which is exact there too.
+        if u == rd(uk, p, OP)? && rd(uk, 0, OP)? == u {
             wr(n, 0, 1.0, OP)?;
             return Ok(p);
         }
         let end = sub(m, p, OP)?;
-        if u == rd(uk, end, OP)? {
+        if u == rd(uk, end, OP)? && rd(uk, m, OP)? == u {
             wr(n, p, 1.0, OP)?;
             return sub(end, 1, OP);
         }
@@ -582,11 +585,11 @@ impl<'a> KnotVector<'a> {
             }
         };
 
-        // Special cases for end values.
-        if u == rd(uk, p, OP)? {
+        // Special cases for end values, on clamped ends only (see [`KnotVector::basis_eval_into`]).
+        if u == rd(uk, p, OP)? && rd(uk, 0, OP)? == u {
             return Ok(if i == 0 { 1.0 } else { 0.0 });
         }
-        if u == rd(uk, m - p, OP)? {
+        if u == rd(uk, m - p, OP)? && rd(uk, m, OP)? == u {
             return Ok(if i == n { 1.0 } else { 0.0 });
         }
 
@@ -967,6 +970,56 @@ pub fn span_midpoints(knots: &[f64], [t0, t1]: [f64; 2]) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
+    use super::{KnotVector, Side, MAX_DEGREE};
+
+    /// A uniform cubic on unclamped knots 0, 1, ..., 7 (four functions, domain [3, 4]): at the
+    /// domain's start the non-zero functions are 1/6, 4/6, 1/6 (the uniform cubic B-spline's
+    /// values at its knots), at its end the same moved one on, not a lone 1 as on clamped
+    /// knots. Clamped knots keep their lone 1.
+    #[test]
+    fn the_basis_at_an_unclamped_domains_ends_is_the_splines_own() {
+        let unclamped: Vec<f64> = (0..8).map(f64::from).collect();
+        let k = KnotVector::new(&unclamped, 7).unwrap();
+        let sixth = [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0];
+        for (u, side, span, want) in [
+            (3.0, Side::Right, 3, [sixth[0], sixth[1], sixth[2], 0.0]),
+            (3.0, Side::Left, 3, [sixth[0], sixth[1], sixth[2], 0.0]),
+            (4.0, Side::Left, 3, [0.0, sixth[0], sixth[1], sixth[2]]),
+        ] {
+            let mut n = [0.0; MAX_DEGREE + 2];
+            assert_eq!(
+                k.basis_eval_into(3, u, side, &mut n).unwrap(),
+                span,
+                "u {u}"
+            );
+            for (got, want) in n.iter().zip(want) {
+                assert!(
+                    (got - want).abs() < 1e-15,
+                    "u {u}: {:?}, want {want:?}",
+                    &n[..4]
+                );
+            }
+            for (i, want) in want.iter().enumerate() {
+                let got = k.basis_i_eval(i, 3, u, side).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-15,
+                    "u {u}, N{i}: {got}, want {want}"
+                );
+                let free = super::super::nurbs_crv::basis_i_eval(&k, i, 3, u, side).unwrap();
+                assert!(
+                    (free - want).abs() < 1e-15,
+                    "u {u}, N{i} (curve module): {free}, want {want}"
+                );
+            }
+        }
+        let clamped = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let k = KnotVector::new(&clamped, 7).unwrap();
+        let mut n = [0.0; MAX_DEGREE + 2];
+        assert_eq!(k.basis_eval_into(3, 0.0, Side::Left, &mut n).unwrap(), 3);
+        assert_eq!(&n[..4], &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(k.basis_eval_into(3, 1.0, Side::Left, &mut n).unwrap(), 3);
+        assert_eq!(&n[..4], &[0.0, 0.0, 0.0, 1.0]);
+    }
 
     #[test]
     fn span_midpoints_halve_each_span_inside_the_interval() {

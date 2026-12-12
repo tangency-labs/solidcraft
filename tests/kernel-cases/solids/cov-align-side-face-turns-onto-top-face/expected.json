@@ -2,12 +2,12 @@
  "sources": [],
  "what": "a 10x10x20 post's side face (+X) aligned onto a plate's top face: the post turns 90 deg to lie flat",
  "source": "analytic",
- "method": "+X turns onto -Z: 90 deg about +Y through (110,5,10), the post becomes 20 along X, 10 along Z (x 100..120, z 10..20); the point then moves to (20,20,10): x 10..30, y 15..25, z 10..20. Unturned it would reach z 30. COM z = (16000*5 + 2000*15)/18000",
+ "method": "+X turns onto -Z: 90 deg about +Y through the pick (110,5,10), the post becomes 20 along X, 10 along Z (x 100..120, z 10..20); a face target is its plane (#21331), so the post then moves only along +Z, and the pick is already on z = 10: no move, it keeps its place across the face. Unturned it would reach z 30. COM x = (16000*20 + 2000*110)/18000, y = (16000*20 + 2000*5)/18000, z = (16000*5 + 2000*15)/18000",
  "body_count": 2,
  "volume_mm3": 18000.0,
  "center_of_mass": [
-  20,
-  20,
+  30,
+  18.333333333333332,
   6.111111111111111
  ],
  "bbox": {
@@ -17,7 +17,7 @@
    0
   ],
   "max": [
-   40,
+   120,
    40,
    20
   ]

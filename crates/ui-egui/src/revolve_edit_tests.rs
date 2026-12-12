@@ -1,5 +1,6 @@
 use crate::dialogs::{Dialog, Kind, apply_commands};
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -61,7 +62,7 @@ fn to_object_noop_preserves_cut_targets_and_untargeted_body() {
         state.bodies.iter().filter(|b| b.name != "B").map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum()
     };
     let before_a = cut_volume(&state);
-    let removed = 0.5 * (15.0f64.powi(2) - 10.0f64.powi(2)) * 5.0 * std::f64::consts::FRAC_PI_2;
+    let removed = 0.5 * (15.0f64.det_powi(2) - 10.0f64.det_powi(2)) * 5.0 * std::f64::consts::FRAC_PI_2;
     assert!((before_a - (2000.0 - removed)).abs() < 0.2, "cut results {:?}: {before_a}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
     let in_cut_stock =
         |p| state.bodies.iter().filter(|b| b.name != "B").any(|b| b.body.classify_point(p).unwrap() == solidcraft_engine::kernel::PointClass::Inside);
@@ -211,7 +212,7 @@ fn rotated_owner_explicit_axis_is_lossless_with_another_component_active() {
     let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert!((origin.x - 100.0).abs() < 1e-8 && (origin.z - 20.0).abs() < 1e-8);
     let angle = 17.0f64.to_radians();
-    assert!((direction.x + angle.sin()).abs() < 1e-8 && (direction.y - angle.cos()).abs() < 1e-8);
+    assert!((direction.x + angle.det_sin()).abs() < 1e-8 && (direction.y - angle.det_cos()).abs() < 1e-8);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert_eq!(axis(&h), original);
     assert_eq!(h.app.session.active_component, active);
@@ -230,7 +231,7 @@ fn world_and_sketch_axis_handles_follow_authoring_occurrence() {
         let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         let angle = 17.0f64.to_radians();
         assert!((origin.x - 100.0).abs() < 1e-8 && (origin.z - 20.0).abs() < 1e-8);
-        assert!((direction.x + angle.sin()).abs() < 1e-8 && (direction.y - angle.cos()).abs() < 1e-8);
+        assert!((direction.x + angle.det_sin()).abs() < 1e-8 && (direction.y - angle.det_cos()).abs() < 1e-8);
         h.step(&json!({"widget":"OK"})).unwrap();
         assert_eq!(axis(&h), original);
     }
@@ -396,7 +397,7 @@ fn segment(app: &crate::SolveApp, sketch: u64, id: &str) -> (Vec3, Vec3) {
 fn lift_xy(axis_x: f64, point_x: f64) -> Vec3 {
     let dx = point_x - axis_x;
     let t = 80.0_f64.to_radians();
-    Vec3::new(axis_x + dx * t.cos(), 5.0, dx.abs() * t.sin())
+    Vec3::new(axis_x + dx * t.det_cos(), 5.0, dx.abs() * t.det_sin())
 }
 
 fn assert_pivots_on(preview: &solidcraft_engine::Preview, on_axis: Vec3, on_other: Vec3, what: &str) {
@@ -597,7 +598,7 @@ fn spin(normal: Vec3, origin: Vec3, dir: Vec3, point: Vec3, deg: f64) -> Vec3 {
     }
     let t = deg.to_radians();
     let v = point - origin;
-    origin + v * t.cos() + axis.cross(v) * t.sin() + axis * (axis.dot(v) * (1.0 - t.cos()))
+    origin + v * t.det_cos() + axis.cross(v) * t.det_sin() + axis * (axis.dot(v) * (1.0 - t.det_cos()))
 }
 
 /// #6548: the axis line lives in another sketch and shares its id with a line of the profile

@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 use super::{AnalysisParams, OverhangParams, OverhangReportParams};
@@ -124,7 +125,7 @@ fn overhang_report_checks_a_countersink_at_its_angle_limit() {
     assert_eq!(report["face_count"], 1, "{report}");
     // Area of the 45° frustum with mouth radius 4.5 mm and throat radius 2.25 mm,
     // less the 0.0001 mm build-plate band at its mouth.
-    let expected = std::f64::consts::PI * std::f64::consts::SQRT_2 * (4.4999_f64.powi(2) - 2.25_f64.powi(2));
+    let expected = std::f64::consts::PI * std::f64::consts::SQRT_2 * (4.4999_f64.det_powi(2) - 2.25_f64.det_powi(2));
     assert!((report["total_area_mm2"].as_f64().unwrap() - expected).abs() < 0.02, "{report}");
     assert!((report["steepest_angle_deg"].as_f64().unwrap() - 45.0).abs() < 1e-6, "{report}");
 }

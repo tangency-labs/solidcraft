@@ -1,5 +1,7 @@
 //! Existing Render-panel library browser. Engine commands own catalog resolution,
 //! assignments and saved resources; this view owns only search and request drafts.
+use cad_geom::det::DetMath;
+
 #[path = "render_workspace_library_review.rs"]
 pub(super) mod review;
 #[path = "render_workspace_surface_import.rs"]
@@ -10,7 +12,10 @@ use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::Document;
+use solidcraft_engine::{
+    Sel,
+    doc::{Document, ModelState},
+};
 use solidcraft_theme::Tokens;
 use std::{
     collections::BTreeMap,
@@ -48,8 +53,7 @@ pub(super) struct View {
     navigation: BTreeMap<String, Navigation>,
     category: String,
     layout: usize,
-    revision: Option<u64>,
-    document: Option<Weak<Document>>,
+    looks: DesignLooks,
     labels: BTreeMap<(String, String), String>,
     statuses: BTreeMap<(String, String), String>,
     preview: Option<SourcePreview>,
@@ -59,6 +63,41 @@ pub(super) struct View {
     mapping_angle_deg: f64,
     imported: surface_import::View,
 }
+/// `appearance.list` and `appearance.chain` read both the document and its evaluated bodies.
+/// Weak identities let a closed document and its geometry go; selection affects only the chains.
+#[derive(Clone, Debug, Default)]
+struct DesignLooks {
+    document: Weak<Document>,
+    model: Weak<ModelState>,
+    in_design: Option<Arc<[Value]>>,
+    selection: Option<Vec<Sel>>,
+    selected: Vec<Value>,
+}
+
+impl View {
+    fn follow_design(&mut self, app: &SolveApp) {
+        let model = app.session.model.state();
+        if self.looks.document.as_ptr() != Arc::as_ptr(&app.session.doc) || self.looks.model.as_ptr() != Arc::as_ptr(&model) {
+            self.looks = DesignLooks { document: Arc::downgrade(&app.session.doc), model: Arc::downgrade(&model), ..Default::default() };
+            self.loaded = false;
+        }
+    }
+
+    fn in_design(&mut self, app: &mut SolveApp) -> Result<Arc<[Value]>, String> {
+        self.follow_design(app);
+        if let Some(looks) = &self.looks.in_design {
+            return Ok(looks.clone());
+        }
+        let mut reply = app.run("appearance.list", json!({}))?;
+        let Some(Value::Array(looks)) = reply.as_object_mut().and_then(|fields| fields.remove("in_design")) else {
+            return Err(tr!("render.error_library_reply").into());
+        };
+        // A model-reading command can finish a pending evaluation before it answers.
+        self.follow_design(app);
+        Ok(self.looks.in_design.insert(looks.into()).clone())
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Navigation {
     query: String,
@@ -115,8 +154,7 @@ impl Default for View {
             navigation: Default::default(),
             category: String::new(),
             layout: 0,
-            revision: None,
-            document: None,
+            looks: Default::default(),
             labels: Default::default(),
             statuses: Default::default(),
             preview: None,
@@ -139,7 +177,7 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.entries = keys
             .into_iter()
             .filter_map(|(kind, id)| {
-                let detail = describe(app, &kind, &id).ok()?;
+                let detail = describe(app, view, &kind, &id).ok()?;
                 let mut entry = detail["resource"].clone();
                 entry["resource"] = detail["resource"].clone();
                 entry["projection"] = detail["projection"].clone();
@@ -151,8 +189,11 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.total = view.entries.len();
         view.next = None;
     } else if view.collection == 3 || matches!(view.kind.as_str(), "appearances" | "selene_appearances" | "materials") && view.look_tab == 0 {
-        let reply = app.run(if view.collection == 3 { "appearance.list" } else { "appearance.library" }, json!({}))?;
-        view.entries = reply[if view.collection == 3 { "in_design" } else { "appearances" }].as_array().cloned().unwrap_or_default();
+        view.entries = if view.collection == 3 {
+            view.in_design(app)?.to_vec()
+        } else {
+            app.run("appearance.library", json!({}))?["appearances"].as_array().cloned().unwrap_or_default()
+        };
         for entry in &mut view.entries {
             entry["library_kind"] = json!("appearances");
         }
@@ -194,12 +235,23 @@ fn refresh(app: &mut SolveApp, view: &mut View) -> Result<(), String> {
         view.total = reply["total"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         view.next = reply["next_offset"].as_u64().and_then(|n| usize::try_from(n).ok());
     }
-    view.revision = Some(app.session.revision);
-    view.document = Some(Arc::downgrade(&app.session.doc));
     view.loaded = true;
     // Search/page changes preserve the independently inspected resource.
     Ok(())
 }
+
+fn refresh_if_needed(app: &mut SolveApp, view: &mut View) {
+    view.follow_design(app);
+    if !view.loaded
+        && let Err(error) = refresh(app, view)
+    {
+        view.entries.clear();
+        view.total = 0;
+        view.next = None;
+        app.set_status(error, true);
+    }
+}
+
 fn current_target(app: &SolveApp, view: &View) -> bool {
     view.target.is_some()
         && view.target_revision == Some(app.session.revision)
@@ -337,7 +389,7 @@ pub(super) fn open_category(app: &mut SolveApp, kind: &str) {
 }
 pub(super) fn choose(app: &mut SolveApp, view: &mut View, kind: &str, id: &str) -> Result<(), String> {
     switch_kind(view, kind);
-    let detail = describe(app, kind, id)?;
+    let detail = describe(app, view, kind, id)?;
     let display = detail["resource"]["name"].as_str().or_else(|| detail["resource"]["designation"].as_str()).unwrap_or(id).to_string();
     let status = detail["projection"]["status"].as_str().unwrap_or("reference_only").to_string();
     view.details = Some(detail);
@@ -378,17 +430,20 @@ fn look_signature(entry: &Value) -> Value {
 pub(super) fn appearance_id(entry: &Value) -> String {
     entry["id"].as_str().map(str::to_owned).unwrap_or_else(|| look_signature(entry).to_string())
 }
-fn describe(app: &mut SolveApp, kind: &str, id: &str) -> Result<Value, String> {
+fn describe(app: &mut SolveApp, view: &mut View, kind: &str, id: &str) -> Result<Value, String> {
     if kind != "appearances" {
         return app.run("render.library.describe", json!({"kind":kind,"id":id}));
     }
-    for (command, field) in [("appearance.library", "appearances"), ("appearance.list", "in_design")] {
-        let reply = app.run(command, json!({}))?;
-        if let Some(resource) = reply[field].as_array().and_then(|items| items.iter().find(|item| appearance_id(item) == id)) {
-            return Ok(
-                json!({"resource":resource,"projection":{"status":if resource["available"] == false { "blocked" } else { "native_appearance" }}}),
-            );
-        }
+    let detail = |items: &[Value]| {
+        let resource = items.iter().find(|item| appearance_id(item) == id)?;
+        Some(json!({"resource":resource,"projection":{"status":if resource["available"] == false { "blocked" } else { "native_appearance" }}}))
+    };
+    let library = app.run("appearance.library", json!({}))?;
+    if let Some(found) = library["appearances"].as_array().and_then(|items| detail(items)) {
+        return Ok(found);
+    }
+    if let Some(found) = detail(&view.in_design(app)?) {
+        return Ok(found);
     }
     // Custom looks carry their complete scalar definition in their preference key,
     // so a favourite survives closing its originating design.
@@ -414,7 +469,7 @@ fn preview_parameters(entry: &Value) -> Value {
             .take(3)
             .map(|(a, b)| {
                 let linear = ((a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)) * 0.5).clamp(0.0, 1.0);
-                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.powf(1.0 / 2.4) - 0.055 };
+                let encoded = if linear <= 0.0031308 { linear * 12.92 } else { 1.055 * linear.det_powf(1.0 / 2.4) - 0.055 };
                 (encoded * 255.0).round() as u8
             })
             .collect();
@@ -750,14 +805,7 @@ fn catalog_search(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, hint: 
         view.offset = 0;
         view.loaded = false;
     }
-    let changed =
-        view.revision != Some(app.session.revision) || view.document.as_ref().is_none_or(|doc| !Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc)));
-    if (!view.loaded || changed)
-        && let Err(error) = refresh(app, view)
-    {
-        view.loaded = true;
-        app.set_status(error, true);
-    }
+    refresh_if_needed(app, view);
 }
 fn catalog_pages(app: &SolveApp, ui: &mut egui::Ui, view: &mut View) {
     if view.offset > 0 || view.next.is_some() {
@@ -1018,8 +1066,10 @@ fn surface_controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut View, id: 
     }
 }
 
-fn selected_looks(app: &mut SolveApp) -> Vec<Value> {
-    use solidcraft_engine::Sel;
+fn selected_looks<'a>(app: &mut SolveApp, looks: &'a mut DesignLooks) -> &'a [Value] {
+    if looks.selection.as_ref() == Some(&app.session.selection) {
+        return &looks.selected;
+    }
     let targets: Vec<_> = app
         .session
         .selection
@@ -1033,13 +1083,27 @@ fn selected_looks(app: &mut SolveApp) -> Vec<Value> {
             _ => None,
         })
         .collect();
-    targets
-        .into_iter()
-        .filter_map(|target| {
-            let chain = app.run("appearance.chain", json!({"target":target})).ok()?;
-            chain["steps"].as_array()?.iter().find(|s| s["step"] == chain["active"]).map(|s| s["look"].clone()).filter(|v| !v.is_null())
-        })
-        .collect()
+    looks.selected.clear();
+    let mut complete = true;
+    for target in targets {
+        if let Ok(chain) = app.run("appearance.chain", json!({"target":target}))
+            && let Some(steps) = chain["steps"].as_array()
+        {
+            if chain.get("active") == Some(&Value::Null) {
+                continue; // An unpainted target is a successful, empty chain.
+            }
+            if let Some(active) = chain["active"].as_str()
+                && let Some(step) = steps.iter().find(|s| s["step"] == active && s["look"].is_object())
+            {
+                looks.selected.push(step["look"].clone());
+                continue;
+            }
+        }
+        complete = false;
+    }
+    // Keep showing the successful targets, but retry a partial result on the next draw.
+    looks.selection = complete.then(|| app.session.selection.clone());
+    &looks.selected
 }
 
 fn category(entry: &Value) -> &'static str {
@@ -1069,14 +1133,7 @@ fn applicable(entry: &Value, selected: &[Value], used: &[Value]) -> bool {
 
 fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
     let mut view = std::mem::take(&mut app.render_workspace.view.library);
-    let document_changed =
-        view.revision != Some(app.session.revision) || view.document.as_ref().is_none_or(|doc| !Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc)));
-    if (!view.loaded || document_changed)
-        && let Err(error) = refresh(app, &mut view)
-    {
-        view.loaded = true;
-        app.set_status(error, true);
-    }
+    refresh_if_needed(app, &mut view);
     let count = if stage_card && matches!(view.collection, 1 | 2) {
         view.entries.iter().filter(|entry| LOOK_KINDS.contains(&entry["library_kind"].as_str().unwrap_or("appearances"))).count()
     } else {
@@ -1104,7 +1161,7 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
         2 => 2,
         _ => 3,
     };
-    if ui_kit::segmented(
+    let scope_changed = ui_kit::segmented(
         ui,
         &mut scope,
         &labels.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -1120,19 +1177,15 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             ],
             ..Default::default()
         },
-    ) {
+    );
+    if scope_changed {
         view.collection = [3, 0, 2, 1].get(scope).copied().unwrap_or(0);
         view.loaded = false;
         view.offset = 0;
         view.category.clear();
     }
-    let document_changed =
-        view.revision != Some(app.session.revision) || view.document.as_ref().is_none_or(|doc| !Weak::ptr_eq(doc, &Arc::downgrade(&app.session.doc)));
-    if (!view.loaded || document_changed)
-        && let Err(error) = refresh(app, &mut view)
-    {
-        view.loaded = true;
-        app.set_status(error, true);
+    if search.changed() || scope_changed {
+        refresh_if_needed(app, &mut view);
     }
     let mut entries: Vec<(String, String, Value)> = view
         .entries
@@ -1169,14 +1222,14 @@ fn browse_contents(app: &mut SolveApp, ui: &mut egui::Ui, stage_card: bool) {
             });
         },
     );
+    let used = view.in_design(app).unwrap_or_default();
+    let selected = selected_looks(app, &mut view.looks);
     let query = if view.collection == 0 { &view.query } else { &view.collection_query };
     entries.retain(|(_, _, entry)| {
         matches_entry(entry, query, "", &view.availability) && (view.category.is_empty() || category(entry) == view.category)
     });
-    let used = app.run("appearance.list", json!({})).ok().and_then(|reply| reply["in_design"].as_array().cloned()).unwrap_or_default();
-    let selected_looks = selected_looks(app);
-    entries.sort_by_key(|(_, _, entry)| !applicable(entry, &selected_looks, &used));
-    let applicable_count = entries.iter().take_while(|(_, _, entry)| applicable(entry, &selected_looks, &used)).count();
+    entries.sort_by_key(|(_, _, entry)| !applicable(entry, selected, &used));
+    let applicable_count = entries.iter().take_while(|(_, _, entry)| applicable(entry, selected, &used)).count();
     let tips: Vec<_> = entries.iter().map(|(_, id, entry)| library_tip(app, id, entry, &used)).collect();
     let identities: Vec<_> = entries.iter().map(|(_, id, _)| format!("render:library:{id}")).collect();
     let layout = ui_kit::CatalogLayout::new(ui, "render:library:catalog", 0);
@@ -2618,22 +2671,129 @@ mod studio_browser_tests {
     }
 
     #[test]
+    fn appearance_library_redraws_only_query_changed_looks() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
+        h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
+        super::super::enter(&mut h.app, true).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Sample"}]})).unwrap();
+        h.frames(4);
+        assert!(h.app.render_workspace.view.library.loaded);
+
+        // Count the panel's commands as they would appear in a user's issue report.
+        let queries =
+            |h: &Harness| ["appearance.list", "appearance.chain"].map(|id| h.app.issue_report.steps.iter().filter(|s| s["command"] == id).count());
+        let rect = crate::scenario::rect_of("render:product:frame").unwrap();
+        let at = crate::viewport::projection(&h.app, rect).to_screen(Vec3::new(5.0, 5.0, 5.0)).unwrap();
+        h.app.issue_report.steps.clear();
+        // Run this test in isolation with SOLIDCRAFT_PROFILE=1 to also count the Inspector
+        // and hover tooltip's direct engine calls. The process-wide counts are not assertions.
+        let mark = solidcraft_engine::timing::profile_from_env().then(solidcraft_engine::profile::mark);
+        h.frames(4);
+        for dx in [0.0, 1.0, 2.0, 3.0] {
+            h.frame_with(vec![egui::Event::PointerMoved(at + egui::vec2(dx, 0.0))]);
+        }
+        if let Some(mark) = mark {
+            let report = mark.report();
+            let counts = ["appearance.list", "appearance.chain", "appearance.pick_up"]
+                .map(|id| report.rows.iter().find(|r| r.category == "command" && r.name == id).map_or(0, |r| r.count));
+            eprintln!("eight frames, engine calls [list, chain, pick_up]: {counts:?}; panel steps: {:?}", queries(&h));
+        }
+        assert_eq!(queries(&h), [0, 0], "four idle and four hover frames with one body selected");
+        let Some(crate::viewport::Hit::Face { body, index, point }) = h.app.viewport.hover.clone() else { panic!("expected a model face") };
+        assert_eq!(body, "Sample");
+
+        let redraws = |h: &mut Harness| {
+            h.app.issue_report.steps.clear();
+            h.frames(2);
+            queries(h)
+        };
+        h.app.issue_report.steps.clear();
+        h.step(&json!({"click":{"handle":"render:library-scope:in-design"}})).unwrap();
+        h.frames(2);
+        assert_eq!(queries(&h), [0, 0], "the In Design page reuses the tile usage");
+        let looks = |h: &Harness| h.app.render_workspace.view.library.entries.iter().map(|e| (e["name"].clone(), user_count(e))).collect::<Vec<_>>();
+        assert_eq!(looks(&h), [(json!("ABS - Red"), 1)]);
+        h.app.run("select.set", json!({"items":[Sel::Face { body, index, point }]})).unwrap();
+        assert_eq!(redraws(&mut h), [0, 1], "replacing one body by one face changes the selection, not the design");
+        h.app.run("select.clear", json!({})).unwrap();
+        assert_eq!(redraws(&mut h), [0, 0], "clearing the selection changes no design look");
+        h.app.run("select.set", json!({"items":[{"type":"body","name":"Sample"}]})).unwrap();
+        assert_eq!(redraws(&mut h), [0, 1], "only the newly selected body's chain is needed");
+
+        h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Blue"})).unwrap();
+        assert_eq!(redraws(&mut h), [1, 1], "the page and tile usage share one updated list");
+        assert_eq!(looks(&h), [(json!("ABS - Blue"), 1)]);
+        h.app.run("edit.undo", json!({})).unwrap();
+        redraws(&mut h);
+        assert_eq!(looks(&h), [(json!("ABS - Red"), 1)]);
+        h.app.run("edit.redo", json!({})).unwrap();
+        redraws(&mut h);
+        assert_eq!(looks(&h), [(json!("ABS - Blue"), 1)]);
+        h.app.run("appearance.assign", json!({"bodies":["Sample"]})).unwrap();
+        redraws(&mut h);
+        assert!(looks(&h).is_empty());
+        h.app.run("material.assign", json!({"bodies":["Sample"],"material":"Brass"})).unwrap();
+        redraws(&mut h);
+        assert_eq!(looks(&h), [(json!("Brass"), 1)]);
+        let brass = &h.app.render_workspace.view.library.entries[0];
+        assert_eq!(brass["sources"], json!(["material"]));
+        assert_eq!(brass["material_bodies"], json!(["Sample"]));
+    }
+
+    #[test]
+    fn in_design_follows_the_document_and_its_evaluated_model() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
+        h.app.run("material.assign", json!({"bodies":["Sample"],"material":"Brass"})).unwrap();
+        let path = h.dir.join("brass.step");
+        h.app.run("file.export_step", json!({"path":path})).unwrap();
+        let mut imported = solidcraft_engine_app::session();
+        imported.execute("file.insert_step", &json!({"path":path})).unwrap();
+
+        // Two freshly opened designs at the same revision: one shows the material,
+        // the other the same colour from STEP, without an appearance assignment.
+        h.app.session = solidcraft_engine_app::session_new((*h.app.session.doc).clone());
+        super::super::enter(&mut h.app, true).unwrap();
+        h.app.render_workspace.view.library.collection = 3;
+        h.frames(2);
+        assert_eq!(h.app.render_workspace.view.library.entries[0]["sources"], json!(["material"]));
+        let other = solidcraft_engine_app::session_new((*imported.doc).clone());
+        assert_eq!(h.app.session.model_revision(), other.model_revision());
+        h.app.session = other;
+        h.frames(2);
+        let entry = &h.app.render_workspace.view.library.entries[0];
+        assert_eq!(entry["name"], "Brass");
+        assert_eq!(entry["sources"], json!(["imported"]));
+        assert_eq!(user_count(entry), 1);
+
+        // With the very same document, only an evaluated body can supply its imported colour.
+        let evaluated = std::mem::take(&mut h.app.session.model);
+        h.frames(2);
+        assert!(h.app.render_workspace.view.library.entries.is_empty());
+        h.app.session.model = evaluated;
+        h.frames(2);
+        assert_eq!(h.app.render_workspace.view.library.entries[0]["sources"], json!(["imported"]));
+    }
+
+    #[test]
     fn applicable_resources_include_used_looks_and_selected_category_or_finish_before_the_rest() {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Sample"})).unwrap();
         h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
         h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Sample".into() }];
-        let selected = selected_looks(&mut h.app);
+        let mut view = View::default();
+        let used = view.in_design(&mut h.app).unwrap();
+        let selected = selected_looks(&mut h.app, &mut view.looks);
         assert_eq!(selected.len(), 1);
-        let used = h.app.run("appearance.list", json!({})).unwrap()["in_design"].as_array().unwrap().clone();
         let selected_match = json!({"name":"ABS - Blue","color":"#123456","opacity":1.0});
         let finish_match = json!({"name":"Unclassified finish","color":"#123456","opacity":1.0});
         let unrelated = json!({"name":"Wood","color":"#123456","opacity":1.0,"pbr":{"metallic":0.0,"roughness":0.95}});
-        assert!(applicable(&selected_match, &selected, &used));
-        assert!(applicable(&finish_match, &selected, &used));
-        assert!(!applicable(&unrelated, &selected, &used));
+        assert!(applicable(&selected_match, selected, &used));
+        assert!(applicable(&finish_match, selected, &used));
+        assert!(!applicable(&unrelated, selected, &used));
         let mut entries = [unrelated.clone(), selected_match.clone(), used[0].clone(), finish_match.clone()];
-        entries.sort_by_key(|entry| !applicable(entry, &selected, &used));
+        entries.sort_by_key(|entry| !applicable(entry, selected, &used));
         assert_eq!(entries, [selected_match, used[0].clone(), finish_match, unrelated]);
         assert!(applicable(&used[0], &[], &used), "used looks remain applicable with nothing selected");
     }
@@ -2742,7 +2902,7 @@ mod studio_browser_tests {
         h.app.run("appearance.assign", json!({"bodies":["Sample"],"appearance":"ABS - Red"})).unwrap();
         let mut view = View { collection: 3, ..Default::default() };
         refresh(&mut h.app, &mut view).unwrap();
-        let used = h.app.run("appearance.list", json!({})).unwrap()["in_design"].as_array().cloned().unwrap();
+        let used = view.in_design(&mut h.app).unwrap();
         let usage = usage_for(&view.entries[0], &used).unwrap_or(&view.entries[0]);
         assert_eq!(usage_sources(usage), ["assigned"]);
         let both = usage_sources(&json!({"sources":["material","imported"]}));
@@ -2779,7 +2939,7 @@ mod studio_browser_tests {
         assert_eq!(h.app.session.doc.to_json(), before);
         let custom = json!({"name":"Workshop look","color":"#123456","opacity":0.5});
         let id = appearance_id(&custom);
-        let detail = describe(&mut h.app, "appearances", &id).unwrap();
+        let detail = describe(&mut h.app, &mut view, "appearances", &id).unwrap();
         assert_eq!(detail["resource"]["color"], custom["color"]);
         assert!(crate::prefs::lenient(&json!({})).render_library_favorites.is_empty());
         let hostile = json!({"render_library_recent":vec![("surfaces","SURF-001");100],"render_library_favorites":[["surfaces",""]]});

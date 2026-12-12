@@ -133,6 +133,12 @@ pub(crate) fn read(
             }
         }
     }
+    // Files reads legacy plugin data and saves it as container parts. Exclude only this
+    // understood top-level field: restoring stale legacy text would make a partial copy's
+    // documented omissions look like new read failures on every reopen.
+    if let Some(object) = upgraded.as_object_mut() {
+        object.remove("plugin_data");
+    }
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.

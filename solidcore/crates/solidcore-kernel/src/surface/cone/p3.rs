@@ -472,8 +472,8 @@ fn section_touching_a_rim(
 }
 
 /// Not upstream (#24264): whether the piece over `piece` (within `u_range`) of the
-/// hyperbola `(a cosh u, b sinh u)` passes the radius test of `AssertValid` (13 on its
-/// trims, 14 on the curve): its smallest radius of curvature, `(a^2 sinh^2 u +
+/// hyperbola `(a cosh u, b sinh u)` clears the sharp-end splitting threshold. Its
+/// smallest radius of curvature, `(a^2 sinh^2 u +
 /// b^2 cosh^2 u)^(3/2) / (a b)` at the `u` nearest the vertex, above a ten-thousandth of
 /// its average speed, the diagonal of its box over the length of `piece`
 /// ([`bounded_scale`], read as [`BSplineCurve::split_sharp_ends`] reads it). The radius at

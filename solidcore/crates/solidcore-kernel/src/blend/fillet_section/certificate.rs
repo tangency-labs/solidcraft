@@ -192,7 +192,8 @@ pub use crate::geom::nurbs_enclosure::{
     at1, below_continuity, knot_cuts, partials_hull, partials_over_piece, pw_at, Shift, IZ,
 };
 pub use crate::geom::nurbs_enclosure::{
-    nurbs_partials_over_box, nurbs_partials_over_piece, nurbs_partials_over_piece_about,
+    nurbs_partials_over_box, nurbs_partials_over_box_about, nurbs_partials_over_box_centred,
+    nurbs_partials_over_piece, nurbs_partials_over_piece_about,
 };
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::BSplineCurve;

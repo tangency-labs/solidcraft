@@ -45,7 +45,7 @@ from pathlib import Path
 LIST = Path("scripts/ci/panic-sites.tsv")
 # solidcore and the STEP crates SolidCraft links (solidcore-step: SolidCraft's STEP reader,
 # moved in by tangency-labs/solidcraft#13979).
-CRATES = ["solidcore", "solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform", "solidcore-forms", "solidcore-develop", "solidcore-threads", "solidcore-local", "solidcore-meshfit", "solidcore-step-export", "solidcore-step", "solidcore-cadir"]
+CRATES = ["solidcore", "solidcore-kernel", "solidcore-sweep", "solidcore-blend", "solidcore-offset", "solidcore-deform", "solidcore-forms", "solidcore-hlr", "solidcore-develop", "solidcore-threads", "solidcore-local", "solidcore-meshfit", "solidcore-step-export", "solidcore-step", "solidcore-cadir"]
 COLUMNS = ["file", "fn", "pattern", "n", "status", "code", "reason"]
 
 # clippy `disallowed-methods` path -> pattern name. Only calls that can panic on their

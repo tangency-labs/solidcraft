@@ -1,6 +1,7 @@
 use std::cell::Cell;
 
 use super::*;
+use crate::rigid;
 
 fn occurrence(id: u64, component: u64, parent: u64, x: f64) -> Occurrence {
     let mut transform = IDENTITY;
@@ -68,6 +69,17 @@ fn a_pose_is_for_one_occurrence_and_evaluation_does_not_see_it() {
 }
 
 #[test]
+fn a_pose_a_hair_from_the_design_is_still_posed_for_picks() {
+    let mut doc = two_of_one();
+    doc.occurrences.iter_mut().find(|o| o.id == 20).unwrap().transform = IDENTITY;
+    doc.assembly.poses = vec![PlacedPose { occurrence: 11, through: Vec::new(), inner: 20, transform: rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 2e-7) }];
+    // The viewport shows this pose, so a frame read from the design would not match the face
+    // under the pointer: it is posed, although the joint writer would treat the step as rounding.
+    assert!(doc.path_is_posed(&[11, 20]));
+    assert!(!doc.path_is_posed(&[10, 20]), "the other copy stands as designed");
+}
+
+#[test]
 fn poses_are_kept_in_order_one_for_each_pair() {
     let mut doc = two_of_one();
     doc.assembly.poses = vec![pose(11, 20, 1.0), pose(10, 20, 2.0), pose(11, 20, 3.0)];
@@ -103,6 +115,7 @@ fn a_side_on_an_inner_occurrence_names_it_through_its_subassembly() {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -140,6 +153,7 @@ fn two_flexible() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -174,6 +188,7 @@ fn two_flexible() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -321,6 +336,7 @@ fn two_hinges_in_a_unit() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -354,6 +370,7 @@ fn two_hinges_in_a_unit() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -445,6 +462,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -477,6 +495,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -758,4 +777,57 @@ fn bench_three_levels() {
         let (before, after) = (old * calls, new * calls);
         println!("| {name} | {before} | {after} | {:.0}x |", before as f64 / after as f64);
     }
+}
+
+/// A solve places the grounded parts, and holds one part of each group of joined parts nothing
+/// grounded reaches, where the design has them: each was found by a search of the design, so a
+/// solve of 100,000 placements, 80,000 of them grounded and the rest joined in pairs, took
+/// seconds on every change to the design.
+#[test]
+fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look() {
+    let pair = |id: u64, a: u64, b: u64| Joint {
+        id,
+        name: format!("J{id}"),
+        kind: crate::joints::JointKind::Revolute,
+        a: JointOrigin::new(a, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(b, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let n = crate::assembly::MAX_OCCURRENCES as u64;
+    let pairs = crate::joints::MAX_JOINTS as u64;
+    // The pairs are the last placements, so a search for one goes through the whole design.
+    let mut doc = Document {
+        occurrences: (1..=n).map(|id| Occurrence { grounded: id <= n - 2 * pairs, ..occurrence(id, 1, 0, id as f64) }).collect(),
+        ..Document::default()
+    };
+    doc.assembly.joints = (0..pairs).map(|k| pair(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
+    let started = std::time::Instant::now();
+    let sol = crate::joints::solve_holding_with_analysis(&doc, &ModelState::default(), &BTreeMap::new(), crate::joints::Analysis::Placement);
+    let took = started.elapsed();
+    assert!(sol.errors.is_empty(), "{:?}", sol.errors.first());
+    // The root, every grounded placement and the A side of each pair are held where they are.
+    let fixed: BTreeSet<u64> = sol.fixed.iter().copied().collect();
+    let expected: BTreeSet<u64> = std::iter::once(0).chain(1..=n - 2 * pairs).chain((0..pairs).map(|k| n - 2 * k)).collect();
+    assert_eq!(fixed, expected);
+    // Each pair's B side is turned onto its A side, where the design has the A side.
+    for k in [0, pairs / 2, pairs - 1] {
+        let (a, b) = (n - 2 * k, n - 2 * k - 1);
+        let placed = sol.world.get(&b).copied().unwrap_or_else(|| crate::joints::occurrence_world(&doc, b));
+        assert_eq!(placed[3][0], a as f64, "pair {k}");
+    }
+    // Before, it took about 6 s on an Apple M-series laptop; now some milliseconds.
+    assert!(took < std::time::Duration::from_secs(2), "the solve took {took:?}");
 }

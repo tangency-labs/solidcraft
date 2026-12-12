@@ -275,22 +275,34 @@ fn cached(key: &str) -> Option<PreviewImage> {
 const MAX_PICTURE_BYTES: usize = 512 * 1024;
 
 fn decode_thumbnail(bytes: Vec<u8>) -> Option<PreviewImage> {
+    checked_thumbnail(bytes).ok()
+}
+
+/// Decode a picture with the bounds every card uses, or say why it can't be shown.
+fn checked_thumbnail(bytes: Vec<u8>) -> Result<PreviewImage, String> {
     if bytes.len() > MAX_PICTURE_BYTES {
-        return None;
+        return Err(format!("{} KiB, over the {} KiB limit", bytes.len().div_ceil(1024), MAX_PICTURE_BYTES / 1024));
     }
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    let png = || image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    let (width, height) = png().into_dimensions().map_err(|_| "not a readable PNG".to_string())?;
+    if [width as usize, height as usize] != THUMB {
+        return Err(format!("{width} x {height} pixels, not {} x {}", THUMB[0], THUMB[1]));
+    }
+    let mut reader = png();
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(THUMB[0] as u32);
     limits.max_image_height = Some(THUMB[1] as u32);
     limits.max_alloc = Some((THUMB[0] * THUMB[1] * 8) as u64);
     reader.limits(limits);
-    let image = reader.decode().ok()?.to_rgba8();
+    let image = reader.decode().map_err(|_| "not a readable PNG".to_string())?.to_rgba8();
     // A capture with no visible pixels is unusable: try the portable picture or rebuild it.
-    (image.width() as usize == THUMB[0] && image.height() as usize == THUMB[1] && image.as_raw().iter().skip(3).step_by(4).any(|alpha| *alpha != 0))
-        .then(|| PreviewImage {
-            picture: egui::ColorImage::from_rgba_unmultiplied(THUMB, image.as_raw()),
-            shadow: solidcraft_engine::thumbnail::shadow(&bytes).map(footprint),
-        })
+    if !image.as_raw().iter().skip(3).step_by(4).any(|alpha| *alpha != 0) {
+        return Err("every pixel is transparent".into());
+    }
+    Ok(PreviewImage {
+        picture: egui::ColorImage::from_rgba_unmultiplied(THUMB, image.as_raw()),
+        shadow: solidcraft_engine::thumbnail::shadow(&bytes).map(footprint),
+    })
 }
 
 /// Imported STEP/mesh files open as unsaved designs, with no session path. Cache their
@@ -428,9 +440,15 @@ fn picture(key: &str) -> Option<PreviewImage> {
     solidcraft_engine::io::read_design_thumbnail_file(key).and_then(decode_thumbnail)
 }
 
-/// A sample's shipped picture. Its model is built only when the sample is selected.
+/// A sample's shipped picture. Its model is built only when the sample is selected. A picture
+/// the card can't use is logged with the reason: the card shows its placeholder instead.
 fn sample_picture(i: usize) -> Option<PreviewImage> {
-    decode_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
+    checked_thumbnail(SAMPLE_PICTURES.get(i)?.to_vec())
+        .map_err(|why| {
+            let name = solidcraft_engine::sample::samples().get(i).map_or("?", |s| s.name);
+            log::warn!("Start page: the picture of sample {i} ({name}) is not shown: {why}. See assets/samples/README.md.");
+        })
+        .ok()
 }
 
 /// Build what a key stands for (on the web, which has no threads; elsewhere [`make_watched`]).
@@ -1200,6 +1218,7 @@ fn recovery_body(app: &SolveApp) -> start_page::Reviews<'_, FileAction> {
 fn export_tiles(app: &SolveApp) -> start_page::Tiles<'_, FileAction> {
     let formats = [
         ("step", "STEP", Some("home.export_step_hint"), FileAction::Export("step")),
+        ("igs", "IGES", None, FileAction::Export("igs")),
         ("mesh", "Mesh", Some("home.export_mesh_hint"), FileAction::Mesh),
         ("view_dxf", "DXF", None, FileAction::ViewDxf),
         ("obj", "OBJ", None, FileAction::Export("obj")),
@@ -1473,7 +1492,10 @@ mod tests {
         for (i, sample) in samples.iter().enumerate() {
             let script = serde_json::to_vec(&(sample.script)()).unwrap();
             assert_eq!(hashes.get(i).unwrap(), &format!("{:x}", Sha256::digest(script)), "regenerate the preview for {}", sample.name);
-            assert_eq!(sample_picture(i).unwrap().picture.size, THUMB);
+            let picture = SAMPLE_PICTURES.get(i).unwrap().to_vec();
+            if let Err(why) = checked_thumbnail(picture) {
+                panic!("the picture of sample {i} ({}) can't be shown: {why}; see assets/samples/README.md", sample.name);
+            }
         }
         assert!(sample_picture(samples.len()).is_none());
     }
@@ -1582,6 +1604,17 @@ mod tests {
         assert!(!cache_path(&key).unwrap().exists(), "fallback rebuilding would create a local picture");
         std::fs::remove_file(path).unwrap();
         assert!(decode_thumbnail(vec![0; 600_000]).is_none());
+        // A picture the card can't use says why, with the size it found.
+        let mut wide = Vec::new();
+        image::RgbaImage::from_pixel(640, 400, image::Rgba([90, 90, 90, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut wide), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(checked_thumbnail(wide).err().unwrap(), "640 x 400 pixels, not 512 x 384");
+        assert_eq!(checked_thumbnail(vec![0; 600_000]).err().unwrap(), "586 KiB, over the 512 KiB limit");
+        assert_eq!(checked_thumbnail(vec![0; 24]).err().unwrap(), "not a readable PNG");
+        let mut clear = Vec::new();
+        image::RgbaImage::new(512, 384).write_to(&mut std::io::Cursor::new(&mut clear), image::ImageFormat::Png).unwrap();
+        assert_eq!(checked_thumbnail(clear).err().unwrap(), "every pixel is transparent");
         assert!(decode_thumbnail(vec![0; 24]).is_none());
     }
 
@@ -2145,6 +2178,15 @@ mod tests {
         h.settle();
         let glb = std::fs::read(h.dir.join(format!("{}.glb", h.app.session.doc.name))).unwrap_or_default();
         assert!(glb.starts_with(b"glTF"), "{} bytes", glb.len());
+        assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
+        // The IGES tile (#29685) writes an IGES file: column 73 of its first line is the Start
+        // section's `S`.
+        h.app.home.show(0);
+        click_file(&mut h, "home:export");
+        click_file(&mut h, "home:export:igs");
+        h.settle();
+        let iges = std::fs::read_to_string(h.dir.join(format!("{}.igs", h.app.session.doc.name))).unwrap_or_default();
+        assert_eq!(iges.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "{iges}");
         assert_eq!(h.app.session.doc.to_json(), original, "export leaves the design unchanged");
     }
 

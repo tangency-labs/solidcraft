@@ -956,7 +956,7 @@ impl FootBlend {
                 miss = miss.or(Some(MissKind::Stage));
                 continue;
             };
-            match newton(k, surface, root, tangent, b, z, uv, tol)? {
+            match newton(k, surface, &domain, root, tangent, b, z, uv, tol)? {
                 Newton::Found(p, w) => return Ok(Ok((p, w, root_uv))),
                 Newton::WrongSide | Newton::Singular => miss = Some(MissKind::NoToe),
                 // stopped on the edge of the support's domain: the support ends within the leg,
@@ -1096,7 +1096,7 @@ impl FootBlend {
         let Some(start) = dropped(k, surface, &domain, middle, near_foot.or(Some(root_uv)))? else {
             return Ok(Err(MissKind::Stage));
         };
-        match newton(k, surface, root, tangent, b, z, start, tol)? {
+        match newton(k, surface, &domain, root, tangent, b, z, start, tol)? {
             Newton::Found(p, w) if ivl_gap(held, p) <= 1e-8 * size => Ok(Ok((p, w, root_uv))),
             Newton::Found(..) | Newton::WrongSide | Newton::Singular => Ok(Err(off)),
             // stopped on the edge of the support's domain, the foot past it by no more than
@@ -3581,15 +3581,19 @@ fn check_legs(legs: [f64; 2]) -> Result<()> {
 /// The foot on `surface` in the plane through `root` square to the unit `tangent`, at
 /// distance `z` from `root`, on the branch along the unit direction `b` (square to `tangent`,
 /// into the face): Newton on `F1 = (P - root) . tangent`, `F2 = |P - root|^2 - z^2` in the
-/// surface's parameters, from `uv`.
+/// surface's parameters, from `uv`. A step out of `domain` across a periodic direction's seam
+/// is moved back into it by whole periods ([`wrapped`]; the periods are read only then): the
+/// surface holds its parameters to its domain, so a foot just past the seam would otherwise
+/// be evaluated at the seam at every step and never met (#24180 W80).
 ///
 /// # Errors
 ///
-/// Those of the evaluations.
+/// Those of the evaluations and of the periodicity test.
 #[allow(clippy::too_many_arguments)]
 fn newton(
     k: &Kernel,
     surface: &Surface,
+    domain: &Extent2d,
     root: Point3,
     tangent: Vec3,
     b: Vec3,
@@ -3600,6 +3604,7 @@ fn newton(
     let mut uv = uv;
     let mut residual = f64::INFINITY;
     let mut step = f64::INFINITY;
+    let mut periods: Option<[Option<f64>; 2]> = None;
     for _ in 0..NEWTON_STEPS {
         let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
         let (Some(&p), Some(&du), Some(&dv)) = (
@@ -3629,6 +3634,14 @@ fn newton(
         let sv = (a11 * f2 - a21 * f1) / det;
         step = det::hypot(su, sv);
         uv = Point2::new(uv.x - su, uv.y - sv);
+        let (lo, hi) = (domain.min(), domain.max());
+        if uv.x < lo.x || uv.x > hi.x || uv.y < lo.y || uv.y > hi.y {
+            let periods = match periods {
+                Some(p) => p,
+                None => *periods.insert(periods_of(k, surface, domain)?),
+            };
+            uv = wrapped(domain, periods, uv);
+        }
     }
     Ok(Newton::NotConverged { residual, step, uv })
 }
@@ -5278,10 +5291,19 @@ fn rung_off_support(
 /// tube's seam) has its parameters on one side of it: the face's domain is the samples' box
 /// in a periodic direction (the natural domain otherwise, or where the box spans a period).
 ///
+/// A strip that crosses the support's seam (its box does not fit in the natural domain
+/// however it is moved by whole periods: a strip whose end runs across the seam at a slant)
+/// is built on the support turned about its own axis so that its seam lies in the middle of
+/// the strip's gap ([`seam_into_widest_gap`]): the same surface, its parameter starting
+/// elsewhere, and the strip's samples taken again on it (#24180 W80). A support of a kind that
+/// cannot be turned so keeps the natural domain, as before.
+///
 /// # Errors
 ///
-/// A defect where a sample does not drop onto the support; those of the samples and the face
-/// construction.
+/// A defect where a sample does not drop onto the support; those of the samples, of the
+/// turn and of the face construction.
+///
+/// [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
 fn strip_face(
     k: &mut Kernel,
     body: &mut Brep,
@@ -5289,6 +5311,36 @@ fn strip_face(
     lp: Vec<crate::blend::fillet_cliff_overflow::LoopCurve>,
     start: Point2,
 ) -> Result<FaceId> {
+    let (mut uvs, mut domain, across) = strip_samples(k, &surface, &lp, Some(start))?;
+    let mut surface = surface;
+    if across {
+        if let Some(turned) = seam_away(k, &surface, &lp)? {
+            let (again, over, still) = strip_samples(k, &turned, &lp, None)?;
+            if !still {
+                (uvs, domain, surface) = (again, over, turned);
+            }
+        }
+    }
+    // the turn by the samples' winding and the face construction: `face_of_loop`'s
+    crate::blend::fillet_cliff_overflow::face_over_uv_loop(k, body, surface, lp, &uvs, &domain)?
+        .ok_or_else(|| defect("making a bead face from its boundary curves returned no face, though the call succeeded"))
+}
+
+/// The samples of the loop `lp` on `surface` that [`strip_face`] builds the strip's face
+/// from, dropped each near the one before from `start` (the first one dropped with no guess
+/// where none is given), with a periodic direction's jumps taken out; the strip's own domain;
+/// and whether the samples cross the seam in a periodic direction (their box does not fit in
+/// the natural domain, which is then the domain there).
+///
+/// # Errors
+///
+/// A defect where a sample does not drop onto the support; those of the samples.
+fn strip_samples(
+    k: &Kernel,
+    surface: &Surface,
+    lp: &[crate::blend::fillet_cliff_overflow::LoopCurve],
+    start: Option<Point2>,
+) -> Result<(Vec<Point2>, Extent2d, bool)> {
     use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     let natural = surface.natural_uv_domain_with_nurb(k)?;
@@ -5312,7 +5364,7 @@ fn strip_face(
     };
     let mut uvs: Vec<Point2> = Vec::new();
     let mut prev = start;
-    for c in &lp {
+    for c in lp {
         let ivl = c.curve.natural_interval();
         let mut along = Vec::with_capacity(9);
         for i in 0..=8 {
@@ -5326,18 +5378,21 @@ fn strip_face(
         }
         let count = along.len().saturating_sub(1);
         for &p in along.iter().take(count) {
-            let guess = Point2::new(wrap(prev.x, lo.x, pu), wrap(prev.y, lo.y, pv));
-            let Some(uv) = dropped(k, &surface, &natural, p, Some(guess))? else {
+            let guess = prev.map(|q| Point2::new(wrap(q.x, lo.x, pu), wrap(q.y, lo.y, pv)));
+            let Some(uv) = dropped(k, surface, &natural, p, guess)? else {
                 return Err(defect("dropping a point of a bead face's boundary curve onto that face's surface found no parameter, though the curve was built on it"));
             };
-            let uv = Point2::new(unwrap(uv.x, prev.x, pu), unwrap(uv.y, prev.y, pv));
+            let uv = match prev {
+                Some(q) => Point2::new(unwrap(uv.x, q.x, pu), unwrap(uv.y, q.y, pv)),
+                None => uv,
+            };
             uvs.push(uv);
-            prev = uv;
+            prev = Some(uv);
         }
     }
     // the strip's own domain in a periodic direction: its samples' box moved by whole periods
     // into the natural domain, a little wider, inside it; the natural domain where the box
-    // does not fit in it (a strip across the seam)
+    // does not fit in it (a strip across the seam), told as such
     let span = |get: fn(&Point2) -> f64, period: Option<f64>, (nlo, nhi): (f64, f64)| {
         let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
         for uv in &uvs {
@@ -5354,24 +5409,55 @@ fn strip_face(
                 let (a, b) = (a + shift, b + shift);
                 let slack = 1e-9 * p;
                 if a < nlo - slack || b > nhi + slack {
-                    return (nlo, nhi);
+                    return ((nlo, nhi), true);
                 }
                 // a twentieth of the period's free part on each side keeps the strip's
                 // boundary off the edge of its own domain; the two margins together take a
                 // tenth of the free part, so they never meet round the period. Chosen, not
                 // derived
                 let m = 0.05 * (p - (b - a));
-                ((a - m).max(nlo), (b + m).min(nhi))
+                (((a - m).max(nlo), (b + m).min(nhi)), false)
             }
-            _ => (nlo, nhi),
+            _ => ((nlo, nhi), false),
         }
     };
-    let (u0, u1) = span(|uv| uv.x, pu, (lo.x, hi.x));
-    let (v0, v1) = span(|uv| uv.y, pv, (lo.y, hi.y));
+    let ((u0, u1), across_u) = span(|uv| uv.x, pu, (lo.x, hi.x));
+    let ((v0, v1), across_v) = span(|uv| uv.y, pv, (lo.y, hi.y));
     let domain = Extent2d::from_bounds(u0, v0, u1, v1);
-    // the turn by the samples' winding and the face construction: `face_of_loop`'s
-    crate::blend::fillet_cliff_overflow::face_over_uv_loop(k, body, surface, lp, &uvs, &domain)?
-        .ok_or_else(|| defect("making a bead face from its boundary curves returned no face, though the call succeeded"))
+    Ok((uvs, domain, across_u || across_v))
+}
+
+/// `surface` turned about its own axis so that its seam lies in the middle of the gap the
+/// loop `lp` leaves round it ([`seam_into_widest_gap`], to the weld's fit tolerance, which
+/// the loop's fitted curves keep to the surface), or `None` where it does not move (no gap)
+/// or the surface is of a kind that is not turned so (not closed about an axis).
+///
+/// # Errors
+///
+/// Those of the turn other than its refusal of the surface or of the loop.
+///
+/// [`seam_into_widest_gap`]: crate::surface::step_seam::seam_into_widest_gap
+fn seam_away(
+    k: &Kernel,
+    surface: &Surface,
+    lp: &[crate::blend::fillet_cliff_overflow::LoopCurve],
+) -> Result<Option<Surface>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use crate::surface::step_seam::seam_into_widest_gap;
+    use crate::surface::step_window::BoundaryEdge;
+    let edges: Vec<BoundaryEdge<'_>> = lp
+        .iter()
+        .map(|c| BoundaryEdge {
+            curve: &c.curve,
+            interval: c.curve.natural_interval(),
+            forward: c.orient != OrientType::Opposite,
+        })
+        .collect();
+    match seam_into_widest_gap(k, surface, &[edges], &[], None, WELD_FIT_TOLERANCE) {
+        Ok(placed) => Ok(placed.u.angle.map(|_| placed.surface)),
+        Err(SolidError::InvalidInput { .. } | SolidError::Unsupported { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Closes the weld bead faces added to `body` ([`FootBlend::add_span`]): stitched within

@@ -8,6 +8,8 @@ description: Use when building, driving or animating an assembly or mechanism in
 ## Overview
 An assembly is components placed by joints. Work the mechanism out as world points and axes first: every pin, slide and hinge, which part each one joins, and the value you expect at each pose. Then give every joint origin by those coordinates, and check each step against a number you computed yourself. A drive that reports success can still have moved nothing. Command shapes, a worked example, the traps and reply sizes are in `reference.md` next to this file. To build the parts themselves, use `solidcraft-modeling`.
 
+**Build, check, fix.** Before you build, write down the checks the mechanism must pass, each with the number you expect: degrees of freedom (`joint.list`), travel and limits (`joint.find_limits`, `joint.drive`), reach (`joint.reach`), clearance and interference through the whole motion (`motion.interference`, `inspect.sweep_clearance`), stability (`assembly.stability`). Build, run them, fix what fails and run them all again until every one passes; report the results and say plainly what still fails. Never say done without a passing check. The loop, the full command map and a worked engine and robot arm: "The check loop" in `solidcraft-checking`.
+
 Written against SolidCraft `main` after 0.11.1, which counts the degrees of freedom of closed loops, carries motion links through chains made in any order, and answers drives in degrees with `moved` (and a `reason` when nothing could move).
 
 ## Before the first call

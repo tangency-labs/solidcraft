@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
 use super::super::{Clip, Dashes, Group, Invalid, Item, ObjectKind, Scene};
@@ -438,7 +439,7 @@ fn shapes_at_the_clips_edge_keep_exactly_what_lies_inside() {
     for s in offsets {
         for step in steps {
             for degrees in [10.0_f64, 50.0, 80.0] {
-                let rise = step / degrees.to_radians().tan();
+                let rise = step / degrees.to_radians().det_tan();
                 // It leaves the clip at its end, so it isn't kept whole and its parts are joined.
                 let mut zigzag: Vec<Vec2> = (0..9).map(|k| p(20.0 + k as f64 * step, if k % 2 == 0 { 10.0 + rise } else { 10.0 + s })).collect();
                 zigzag.push(p(30.0, 5.0));
@@ -525,7 +526,7 @@ fn shapes_at_the_clips_edge_keep_exactly_what_lies_inside() {
 fn parts_kept_either_side_of_a_vertex_just_outside_are_two_strokes() {
     let clip = rect(10.0, 10.0, 60.0, 40.0);
     // 50° off the edge's normal, 0.05 mm across: each short part is 0.8 nm, 1.2 nm apart.
-    let rise = 0.05 / 50f64.to_radians().tan();
+    let rise = 0.05 / 50f64.to_radians().det_tan();
     let (v, left, right, out) = (p(20.0, 10.0 - crate::EPS / 2.0), p(19.95, 10.0 + rise), p(20.05, 10.0 + rise), p(30.0, 5.0));
     let open = vec![line(left, v), line(v, right), line(right, out)];
     let closed = vec![line(v, right), line(right, out), line(out, left), line(left, v)];

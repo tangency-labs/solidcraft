@@ -35,6 +35,7 @@
 //! turned view is placed at a point, no view lines up with a turned view, and no section or auxiliary view
 //! is made from one yet; at most [`MAX_VIEWS`] views, listed by id ([`Drawing::add_views`]).
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -646,7 +647,7 @@ pub fn turn_sin_cos(degrees: f64) -> (f64, f64) {
         90.0 => (1.0, 0.0),
         180.0 => (0.0, -1.0),
         270.0 => (-1.0, 0.0),
-        d => d.to_radians().sin_cos(),
+        d => d.to_radians().det_sin_cos(),
     }
 }
 

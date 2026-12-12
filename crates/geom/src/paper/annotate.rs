@@ -11,6 +11,7 @@
 //! - A closed or filled arrowhead's line stops at its base, so the line never shows beside its tip.
 //! - Anything outside these rules is refused, never drawn differently.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::ops::RangeInclusive;
 
@@ -80,7 +81,7 @@ impl Terminator {
                 require(size(length_mm), "an arrowhead is above 0 and at most 5000 mm long")?;
                 require(ARROW_ANGLES.contains(&angle), "an arrowhead's included angle is 15° to 90°")?;
                 let base = at - along * length_mm;
-                let side = along.perp() * (length_mm * (angle / 2.0).tan());
+                let side = along.perp() * (length_mm * (angle / 2.0).det_tan());
                 // Anticlockwise: the tip, the base's left corner looking along the line, its right.
                 let (left, right) = (base + side, base - side);
                 match shape {

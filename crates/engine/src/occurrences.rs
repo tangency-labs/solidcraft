@@ -543,9 +543,15 @@ impl Session {
         let st = self.model.state();
         let components = self.doc.model_body_components(&st);
         let names = solidcraft_doc::WorldNames::new(&self.doc, &st);
+        // The bodies each placement shows, in the model's order: naming every placement reads
+        // its own bodies once, not every body of the design for each placement (#1147).
+        let mut by_component: std::collections::HashMap<u64, Vec<&str>> = std::collections::HashMap::new();
+        for (body, component) in st.bodies.iter().zip(&components) {
+            by_component.entry(*component).or_default().push(&body.name);
+        }
         let mut out = PlacedNames::new();
         for (component, path, _) in self.doc.placements() {
-            for body in st.bodies.iter().zip(&components).filter(|(_, c)| **c == component).map(|(b, _)| b.name.as_str()) {
+            for body in by_component.get(&component).into_iter().flatten().copied() {
                 out.insert((body.to_string(), path.clone()), names.name(body, component, &path));
             }
         }
@@ -1611,10 +1617,18 @@ impl Session {
     }
 
     pub(crate) fn prune_occurrence_state(&mut self) {
-        self.pending_moves.retain(|id, _| self.doc.occurrences.iter().any(|o| o.id == *id));
-        self.pending_move_records.retain(|r| self.doc.occurrences.iter().any(|o| o.id == r.occurrence));
-        self.pending_joint_bases.retain(|id, _| self.doc.assembly.joints.iter().any(|j| j.id == *id));
-        self.exploded.retain(|id, _| self.doc.occurrences.iter().any(|o| o.id == *id));
+        // Every refresh: the placements are looked up in one set, not by a look through the
+        // design for each move (an exploded view moves every placement).
+        if !(self.pending_moves.is_empty() && self.pending_move_records.is_empty() && self.exploded.is_empty()) {
+            let placed: std::collections::HashSet<u64> = self.doc.occurrences.iter().map(|o| o.id).collect();
+            self.pending_moves.retain(|id, _| placed.contains(id));
+            self.pending_move_records.retain(|r| placed.contains(&r.occurrence));
+            self.exploded.retain(|id, _| placed.contains(id));
+        }
+        if !self.pending_joint_bases.is_empty() {
+            let joints: std::collections::HashSet<u64> = self.doc.assembly.joints.iter().map(|j| j.id).collect();
+            self.pending_joint_bases.retain(|id, _| joints.contains(id));
+        }
         if self.active_component != 0 && !self.doc.components.iter().any(|c| c.id == self.active_component) {
             self.active_component = 0;
             self.active_occurrence_path = None;

@@ -105,8 +105,11 @@ retained pieces only along the shortening axis to leave the requested paper gap.
 Oblique cuts therefore preserve alignment across that axis. Both boundary
 lines remain drawable. `to_paper` returns no point inside a removed span;
 `to_model` returns no point inside a paper gap. `line` clips straight segments
-at the band boundaries before translating each retained piece. Measure original
-geometry, never the shortened displayed fragments.
+at the band boundaries before translating each retained piece; `placed::arc`
+splits a circular arc exactly where its circle crosses a boundary, and
+`placed::stroke` cuts a whole stroke, turning any other curve into chords within
+the view's chord first. Measure original geometry, never the shortened
+displayed fragments.
 
 Construction normalizes reversed endpoints, sorts bands, and rejects overlap,
 touching bands, non-finite values and gaps that would not shorten the view.
@@ -151,11 +154,13 @@ Use an unrotated base view with visible edges, or visible and hidden edges, and
 parallel cuts. Round parts break like flat ones: on a shaft, tube or stepped
 shaft seen side on, the cut lines cross its two silhouettes, and a tube's
 hidden bore is cut at the same lines. The break marks span the visible outline.
-Circular edges on a retained end, such as a hole in a rail, keep their original
-radius. A hole entirely inside the removed span disappears from the drawing.
+Curved edges break too. A circular edge crossing a cut is split exactly where
+it crosses, keeping its radius; any other curve (an ellipse, such as a hole seen
+at an angle, or a spline) is cut as the chords the view draws it with. A hole
+entirely inside the removed span disappears from the drawing.
 Linear dimensions between points, straight-edge length dimensions, dimensions
 between faces (a shaft's length between its end faces) and diameters between
 a cylinder's silhouettes can span a break when their anchors lie on retained
-geometry. Each cut must meet exactly two distinct straight profile boundaries.
-A cut through separated pieces or through a circular edge is refused. Other
-curves, shaded styles and mixed-angle cuts need further work.
+geometry. Each cut must meet exactly two distinct profile boundaries, straight
+or curved. A cut through separated pieces, or through a hole as well as the
+outline, is refused. Shaded styles and mixed-angle cuts need further work.

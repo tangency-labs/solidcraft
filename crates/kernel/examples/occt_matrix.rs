@@ -16,6 +16,7 @@
 //! looser when one of them is larger on Open CASCADE than on solidcore by more than 1e-15 (the
 //! last bits of a double), and is counted again when it is also above 1e-12.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 use std::time::Instant;
 
@@ -412,7 +413,7 @@ fn cases() -> Vec<Case> {
             name: "a side of a 10 cube tilted 0.1 rad in going up from z 0",
             build: || some(solidcraft_kernel::draft(&cube(0.0, 10.0)?, &[v(10.0, 5.0, 5.0)], &Plane::XY, v(0.0, 0.0, 1.0), 0.1)),
             // The cube less a wedge of section 10 · 10 tan(0.1) / 2, 10 deep (area not derived).
-            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.tan(), area: None },
+            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.det_tan(), area: None },
         },
         Case {
             op: "loft",

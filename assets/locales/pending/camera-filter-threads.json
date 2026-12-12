@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "thread.series.camera_filter": "سن مرشح الكاميرا (ISO 1948)"
+  },
+  "de": {
+    "thread.series.camera_filter": "Kamerafiltergewinde (ISO 1948)"
+  },
+  "en": {
+    "thread.series.camera_filter": "Camera filter (ISO 1948)"
+  },
+  "he": {
+    "thread.series.camera_filter": "תבריג מסנן מצלמה (ISO 1948)"
+  },
+  "ja": {
+    "thread.series.camera_filter": "カメラフィルターねじ (ISO 1948)"
+  },
+  "ko": {
+    "thread.series.camera_filter": "카메라 필터 나사 (ISO 1948)"
+  },
+  "ru": {
+    "thread.series.camera_filter": "Резьба светофильтра (ISO 1948)"
+  },
+  "vi": {
+    "thread.series.camera_filter": "Ren kính lọc máy ảnh (ISO 1948)"
+  },
+  "zh": {
+    "thread.series.camera_filter": "相机滤镜螺纹 (ISO 1948)"
+  }
+}

@@ -2,6 +2,7 @@
 //! and motion links closed by equality constraints. The `checker_*` tests read the file back and
 //! move it as MuJoCo does, against values worked out by hand.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
@@ -315,7 +316,7 @@ fn checker_planar_moves_b_in_the_face() {
     run(&mut s, "joint.drive", json!({"joint": "J", "values": [2, 3, 40]}));
     let m = Model::of(&s);
     let c = m.com("B", &[]);
-    assert_near(&[(c[0] - 0.005).hypot(c[1] - 0.005), c[2]], &[13f64.sqrt() * 1e-3, 0.015], "centre");
+    assert_near(&[(c[0] - 0.005).det_hypot(c[1] - 0.005), c[2]], &[13f64.sqrt() * 1e-3, 0.015], "centre");
     assert_near(&m.com("B", &[("J_dof1", 0.0), ("J_dof2", 0.0)]), &[0.005, 0.005, 0.015], "back on the axis");
 }
 
@@ -328,7 +329,7 @@ fn checker_ball_is_written_where_b_is() {
     run(&mut s, "joint.drive", json!({"joint": "J", "values": [20, 30, 40]}));
     let c = Model::of(&s).com("B", &[]);
     let d = [c[0] - 0.005, c[1] - 0.005, c[2] - 0.01];
-    assert_near(&[d.iter().map(|x| x * x).sum::<f64>().sqrt(), d[2]], &[0.005, 0.005 * 30f64.to_radians().cos()], "centre");
+    assert_near(&[d.iter().map(|x| x * x).sum::<f64>().sqrt(), d[2]], &[0.005, 0.005 * 30f64.to_radians().det_cos()], "centre");
 }
 
 /// (driver, constant, ratio) of the coupling of `joint`, whichever way round it is written. Written

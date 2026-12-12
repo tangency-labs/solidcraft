@@ -680,7 +680,8 @@ pub struct SketchSolve {
     pub solved: bool,
     /// The degrees of freedom left, a sketch's drawn 3D curves' included (#10608).
     pub dof: usize,
-    /// For a sketch with drawn 3D curves: the planar sketch's own degrees of freedom.
+    /// For a sketch with drawn 3D curves, or with infinite lines whose points slide along
+    /// them: the planar sketch's own degrees of freedom, each such point's slide counted (#28843).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planar_dof: Option<usize>,
     /// For a sketch with drawn 3D curves: whether its 3D constraints hold.

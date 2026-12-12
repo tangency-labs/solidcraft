@@ -34,8 +34,8 @@ use solidcraft_theme::Tokens;
 thread_local! {
     /// Points of the curve being drawn in 3D (with the tool they belong to).
     static CHAIN: RefCell<(Option<&'static str>, Vec<Vec3>)> = const { RefCell::new((None, Vec::new())) };
-    /// The selected drawn 3D point (wire id, fit index), for Delete.
-    static SELECTED: RefCell<Option<(String, usize)>> = const { RefCell::new(None) };
+    /// The selected drawn 3D point, for Delete and Move/Copy.
+    static SELECTED: RefCell<Option<Picked>> = const { RefCell::new(None) };
     /// A drawn point being dragged.
     static DRAG: RefCell<Option<Drag>> = const { RefCell::new(None) };
     /// Where the cursor would put a point (for the rubber band), and its snap label.
@@ -576,9 +576,32 @@ pub(crate) fn drawn_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(String
     drawn_points(app).into_iter().find(|(_, _, p)| proj.to_screen(*p).is_some_and(|s| s.distance(pos) < 8.0))
 }
 
+/// A selected drawn 3D point: the design (`Session::uid`) and sketch it was picked in, its wire
+/// id and fit index. Another sketch or design can have a wire of the same id, so the point
+/// counts only while its own sketch is the one being edited (#29821).
+#[derive(Clone, PartialEq, Eq)]
+struct Picked {
+    session: u64,
+    sketch: u64,
+    wire: String,
+    index: usize,
+}
+
+/// Keep `(wire, index)` as the selected drawn point of the sketch being edited, or none.
+fn pick(app: &SolveApp, point: Option<(String, usize)>) {
+    let picked = point.zip(app.session.active_sketch).map(|((wire, index), sketch)| Picked { session: app.session.uid, sketch, wire, index });
+    SELECTED.with(|t| *t.borrow_mut() = picked);
+}
+
+/// The selected drawn point (wire id, fit index) when it is of the sketch being edited.
+fn picked(app: &SolveApp) -> Option<(String, usize)> {
+    let p = SELECTED.with(|t| t.borrow().clone())?;
+    (p.session == app.session.uid && Some(p.sketch) == app.session.active_sketch).then_some((p.wire, p.index))
+}
+
 /// The selected drawn point and where it is now.
 pub(crate) fn selected(app: &SolveApp) -> Option<(String, usize, Vec3)> {
-    let (w, i) = SELECTED.with(|t| t.borrow().clone())?;
+    let (w, i) = picked(app)?;
     drawn_points(app).into_iter().find(|(id, k, _)| *id == w && *k == i)
 }
 
@@ -611,7 +634,7 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
         return true;
     }
     let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
-    SELECTED.with(|t| *t.borrow_mut() = hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
+    pick(app, hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
     let Some((w, _, p)) = hit else { return false };
     let how = if app.preferences.sketch_move_classic {
         "drag an arrow (X, Y, Z) or the square (in the sketch plane)"
@@ -629,7 +652,8 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
 
 /// The selected drawn curve, for Delete.
 pub fn delete_selected(app: &mut SolveApp) -> bool {
-    let Some((w, _)) = SELECTED.with(|t| t.borrow_mut().take()) else { return false };
+    let Some((w, _)) = picked(app) else { return false };
+    SELECTED.with(|t| t.borrow_mut().take());
     let r = app.run("sketch.delete", json!({ "entities": [w] }));
     report(app, r);
     true
@@ -661,7 +685,7 @@ pub fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
         (axis, sketch_normal(app).unwrap_or(view), p)
     } else {
         let Some((w, i, p)) = drawn_at(app, proj, press) else { return false };
-        SELECTED.with(|t| *t.borrow_mut() = Some((w, i)));
+        pick(app, Some((w, i)));
         (None, view, p)
     };
     let grab = target(proj, press, axis, normal, p).map(|g| p - g).unwrap_or(Vec3::ZERO);
@@ -717,7 +741,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.extend(crate::ui_kit::dashed_line(&legs, painter.clip_rect(), Stroke::new(1.0, tk.rubber_band), 4.0, 3.0));
         }
     }
-    let sel = SELECTED.with(|t| t.borrow().clone());
+    let sel = picked(app);
     for (w, i, p) in drawn_points(app) {
         if let Some(s) = proj.to_screen(p) {
             let on = sel.as_ref().is_some_and(|(sw, si)| *sw == w && *si == i);

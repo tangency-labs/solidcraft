@@ -33,7 +33,7 @@ use solidcore_ops::boolean::boolean;
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::{
     blend_with, make_box, make_cylinder, session, BlendOptions, Body, BooleanOp, CheckLevel,
-    Contract, Error, RoomReason,
+    Contract, Error, FitKind, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
 
@@ -958,8 +958,9 @@ const BOSS_ROUND_FITS: f64 = 3217.0 / 86.0;
 
 /// A round at C too large for the face y = -65 is refused as its rail leaving its face, and the
 /// refusal names the largest size at which its rails stay on the faces it rolls on, y = -65 and
-/// the boss it rolled onto: the closed form [`BOSS_ROUND_FITS`], open, so less the fit margin
-/// (the bound of the convex case above). Not the width of the side it rolled off (25, less the
+/// the boss it rolled onto: the closed form [`BOSS_ROUND_FITS`], open, so the size next under it
+/// that a search for the largest takes, inside the fit margin (the bound of the convex case
+/// above). Not the width of the side it rolled off (25, less the
 /// margin), at which it builds. The named size builds, as do radii between the built ones and
 /// it, with the closed-form rails and volume.
 #[test]
@@ -983,10 +984,13 @@ fn a_boss_round_too_large_names_the_size_that_fits_the_boss() {
                     size < BOSS_ROUND_FITS && size > BOSS_ROUND_FITS - 0.02,
                     "r {r}: fit {size}, the closed form {BOSS_ROUND_FITS}"
                 );
-                // exactly: the fit margin is a thousand of the edge's tolerances (1e-5)
+                // exactly: the size next under the closed form that a search for the largest
+                // takes (its steps are 0.01 for these rounds), inside the fit margin (a
+                // thousand of the edge's tolerances, 0.01) the kernel's estimate keeps
+                // (#27832: the refusal named 37.397 and the search then built 37.4)
                 assert!(
-                    (size - (BOSS_ROUND_FITS - 0.01)).abs() < 1e-9,
-                    "r {r}: fit {size}, the closed form {BOSS_ROUND_FITS} less 0.01"
+                    (size - 37.4).abs() < 1e-9,
+                    "r {r}: fit {size}, the closed form {BOSS_ROUND_FITS}"
                 );
                 named.push(size);
             }
@@ -5864,4 +5868,526 @@ fn a_rim_round_round_a_pocket_that_runs_out_takes_its_tips() {
     let removed = 2.0 * ((2.0 * along + across) * straight_area() + 2.0 * corner_volume())
         + 2.0 * PI * straight_moment();
     assert_rim_round(true, removed);
+}
+
+/// The wall's thickness, the depth at which the window's sides turn into the cuts across its
+/// inner corners, and the window's ceiling in [`wall_with_window`].
+const WALL: f64 = 3.0;
+const CORNER_CUT_AT: f64 = 2.6;
+const CEILING: f64 = 45.0;
+
+/// SolidCraft #27668 reduced to planes: a wall 3 thick (x from 0 to 3, 60 along y, 60 tall) with
+/// a window through it from z = 15 to z = 45. In plan the window's sides are the lines
+/// `|y| = 15 + m x` from the outer face in to x = `cut_at`, and from there it narrows by 1.05 per
+/// unit of x, so with `cut_at` under the wall's thickness the inner corners of the window stay
+/// filled: the ceiling (z = 45, facing down) is bounded there by the top edge of a small wall
+/// that hangs from it, across each inner corner. `cut_at` at the thickness or more is a window
+/// with whole corners.
+fn wall_with_window(m: f64, cut_at: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let side = |x: f64| 15.0 + m * x;
+    let mut half = vec![[-1.0, side(-1.0)]];
+    if cut_at < WALL {
+        half.push([cut_at, side(cut_at)]);
+        half.push([3.5, side(cut_at) - 1.05 * (3.5 - cut_at)]);
+    } else {
+        half.push([3.5, side(3.5)]);
+    }
+    let mut points: Vec<[f64; 3]> = half.iter().map(|p| [p[0], -p[1], 15.0]).collect();
+    points.extend(half.iter().rev().map(|p| [p[0], p[1], 15.0]));
+    let outline: Vec<Curve> = (0..points.len())
+        .map(|i| Curve::Line {
+            start: points[i],
+            end: points[(i + 1) % points.len()],
+        })
+        .collect();
+    let window = extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        CEILING - 15.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let wall = make_box([0.0, -30.0, 0.0], [WALL, 60.0, 60.0]).unwrap();
+    boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// What an equal chamfer `d` of the window's outer top edge (x = 0, z = 45) takes from
+/// [`wall_with_window`]: the wedge x + (z - 45) < d over the edge, between the planes of the
+/// window's sides continued upwards, `|y| < 15 + m x`. Its section at x is `d - x` tall and
+/// `2 (15 + m x)` long: the integral over x from 0 to d is `15 d^2 + m d^3 / 3`. All of it lies
+/// in the wall above the ceiling while d is under the wall's thickness, whatever the window's
+/// inner corners are.
+fn window_chamfer_removed(m: f64, d: f64) -> f64 {
+    15.0 * d * d + m * det::powi(d, 3) / 3.0
+}
+
+/// The chamfer `d` of the window's outer top edge builds, valid and closed, with the closed
+/// form's volume and `faces` faces.
+fn assert_window_chamfer_builds(m: f64, cut_at: f64, d: f64, faces: usize) {
+    let what = format!("m {m} cut_at {cut_at} d {d}");
+    let b = wall_with_window(m, cut_at);
+    let before = b.volume(1e-10).unwrap();
+    let shells = common::kernel_copy(&b).1.shells().len();
+    let e = edge_at(&b, [0.0, 0.0, CEILING]);
+    blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+        .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {report}");
+    let after = b.volume(1e-10).unwrap();
+    let expected = before - window_chamfer_removed(m, d);
+    assert!(
+        (after - expected).abs() < 1e-6,
+        "{what}: volume {after}, expected {expected}"
+    );
+    let (_, brep) = common::kernel_copy(&b);
+    assert_eq!(brep.shells().len(), shells, "{what}: shells");
+    assert_eq!(brep.face_list().len(), faces, "{what}: faces");
+}
+
+/// The fixture's own volume, and the chamfers that stay on the ceiling (as on main): the
+/// window with filled corners up to the depth of the corner cuts, the window with whole
+/// corners up to the wall's thickness. A rail through the ceiling's corner to within the
+/// tolerance still builds.
+#[test]
+fn a_window_chamfer_that_stays_on_the_ceiling_builds() {
+    fixes();
+    let b = wall_with_window(0.2, CORNER_CUT_AT);
+    // the window in plan: 2 (15 + 0.2 x) over the thickness, less the two filled corners
+    let area = 91.8 - 2.0 * 0.5 * 0.4 * (1.25 * 0.4);
+    let volume = b.volume(1e-10).unwrap();
+    assert!((volume - (10800.0 - 30.0 * area)).abs() < 1e-8, "{volume}");
+    // 2.60001: the rail passes the corner cuts' ends by less than the solver's tolerance
+    for d in [2.0, 2.59, 2.600_01] {
+        assert_window_chamfer_builds(0.2, CORNER_CUT_AT, d, 13);
+    }
+    for d in [2.8, 2.95] {
+        assert_window_chamfer_builds(0.2, WALL, d, 11);
+    }
+    // the whole thickness: the rail lies on the ceiling's far edge, and the ceiling is gone
+    assert_window_chamfer_builds(0.2, WALL, WALL, 10);
+}
+
+/// #27668: past the depth of the corner cuts the chamfer's rail on the ceiling reaches the top
+/// edge of the small wall across each inner corner before the window's side, past the end of
+/// the chamfered edge. The chamfer is built as if the ceiling went on (docs/generic-blend.md
+/// 3.4), taking exactly the closed form's wedge: the top of each filled corner is left as a
+/// small flat shelf at the ceiling's height, facing up, two faces more than the 13 of a
+/// chamfer that stays on the ceiling. It was refused with "Fillet Solver Error: Unable to
+/// Process Rollover".
+#[test]
+fn a_window_chamfer_past_its_filled_corners_builds_as_if_the_ceiling_went_on() {
+    fixes();
+    for d in [2.61, 2.8, 2.95] {
+        assert_window_chamfer_builds(0.2, CORNER_CUT_AT, d, 15);
+    }
+}
+
+/// The refusal of a blend `size` of kind `kind` of the window's outer top edge: the size it
+/// names, with its kind and reason, where it says that size builds.
+fn window_blend_refusal(m: f64, cut_at: f64, kind: Blend, size: f64) -> (f64, FitKind, RoomReason) {
+    let b = wall_with_window(m, cut_at);
+    let e = edge_at(&b, [0.0, 0.0, CEILING]);
+    match blend(&b, kind, &[e], &[size], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size: fit,
+            kind: fit_kind,
+            why: Some(why),
+            builds: true,
+            ..
+        }) => (fit, fit_kind, why),
+        other => panic!("m {m} cut_at {cut_at} {kind:?} {size}: {other:?}"),
+    }
+}
+
+/// #27668: a hair past the depth of the corner cuts (within about a thousandth of a millimetre)
+/// the shelf the chamfer would leave on each filled corner is smaller than the tolerance its
+/// pieces are sewn to. It was refused as a leaking trim (2.6001, 2.6005) and as "Corner
+/// Geometry Computation Failure" (2.601). Where the shelf still sews the chamfer builds (from
+/// 2.6005 on the window that widens, from 2.601 on the square one); below that it is refused
+/// naming the size at which its rail reaches the corner cut, less the fit margin (a thousand
+/// of the edge's tolerances, 1e-5), which builds.
+#[test]
+fn a_window_chamfer_a_hair_past_its_filled_corners_names_the_size_that_fits() {
+    fixes();
+    for (m, d) in [(0.2, 2.6001), (0.0, 2.6001), (0.0, 2.6005)] {
+        let (fit, kind, why) = window_blend_refusal(m, CORNER_CUT_AT, Blend::Chamfer, d);
+        assert_eq!(
+            (kind, why),
+            (FitKind::Distance, RoomReason::RunsIntoMaterial)
+        );
+        assert!(
+            (fit - (CORNER_CUT_AT - 0.01)).abs() < 1e-6,
+            "m {m} d {d}: fit {fit}"
+        );
+        assert_window_chamfer_builds(m, CORNER_CUT_AT, fit, 13);
+    }
+    for (m, d) in [(0.2, 2.6005), (0.2, 2.601), (0.0, 2.601)] {
+        assert_window_chamfer_builds(m, CORNER_CUT_AT, d, 15);
+    }
+}
+
+/// #27668: a window with square sides (m = 0) and one that narrows with depth (m = -0.2), where
+/// the rail leaves the ceiling between the ends of the chamfered edge: refused as "Corner
+/// Geometry Computation Failure".
+#[test]
+fn a_window_chamfer_past_filled_corners_between_the_edge_s_ends_builds() {
+    fixes();
+    for m in [0.0, -0.2] {
+        for d in [2.61, 2.8] {
+            assert_window_chamfer_builds(m, CORNER_CUT_AT, d, 15);
+        }
+    }
+}
+
+/// #27668: a round of the same edge past the depth of the corner cuts is not built: its face
+/// would meet the ceiling's continuation, the shelf, tangentially, leaving a crevice of no
+/// angle along the shelf. It was refused with "Fillet Solver Error: Unable to Process
+/// Rollover" where its rail leaves the ceiling past the edge's end (m = 0.2), naming no size.
+/// It is refused as running into the material, naming a radius under the one at which its
+/// rail reaches the corner cut, which builds (as the round whose rail leaves the ceiling
+/// between the edge's ends already was, m = 0): the size next under that bound that a search
+/// for the largest takes (its steps are 0.001 for these rounds), inside the fit margin (0.01)
+/// the kernel's estimate keeps (#27832).
+#[test]
+fn a_window_round_past_its_filled_corners_names_the_radius_that_fits() {
+    fixes();
+    for m in [0.2, 0.0] {
+        for r in [2.61, 2.8, 2.95] {
+            let (fit, kind, why) = window_blend_refusal(m, CORNER_CUT_AT, Blend::Round, r);
+            assert_eq!((kind, why), (FitKind::Radius, RoomReason::RunsIntoMaterial));
+            let step = solidcore_ops::fit_step(r);
+            assert!(
+                (fit - (CORNER_CUT_AT - step)).abs() < 1e-6,
+                "m {m} r {r}: fit {fit}"
+            );
+        }
+    }
+}
+
+/// #27668: a chamfer of the wall's thickness or more is still refused: its rail leaves the
+/// ceiling across the wall's far face, out of the body, and an end across that face is not
+/// built. It failed with "Fillet Solver Error: Unable to Process Rollover" (3.0 on the window
+/// with filled corners) or "Fillet Corner Error: Corner Geometry Computation Failure", naming
+/// no size, with whole corners too. The refusal names a size that builds: the thickness less
+/// the fit margin where no boundary of the ceiling bounds the chamfer between the edge's ends
+/// (m = 0.2, and the window with whole corners), the depth of the corner cuts less the margin
+/// where they do (m = 0).
+#[test]
+fn a_window_chamfer_of_the_wall_s_thickness_or_more_names_a_size_that_fits() {
+    fixes();
+    for (m, cut_at, sizes, fits, faces) in [
+        (0.2, CORNER_CUT_AT, &[3.0, 3.2, 5.0][..], WALL - 0.01, 15),
+        (0.2, WALL, &[3.2, 5.0][..], WALL - 0.01, 11),
+        (0.0, CORNER_CUT_AT, &[3.2][..], CORNER_CUT_AT - 0.01, 13),
+    ] {
+        for &d in sizes {
+            let (fit, kind, why) = window_blend_refusal(m, cut_at, Blend::Chamfer, d);
+            assert_eq!((kind, why), (FitKind::Distance, RoomReason::RailLeavesFace));
+            assert!(
+                (fit - fits).abs() < 1e-6,
+                "m {m} cut_at {cut_at} d {d}: fit {fit}"
+            );
+            assert_window_chamfer_builds(m, cut_at, fit, faces);
+        }
+    }
+}
+
+/// The tube of #27668, of my own making: outer radius 45.5, wall 3, 180 tall, with a window
+/// cut by a box 30 wide and 150 tall from outside to the plane x = `-45.5 + depth + 4.5`
+/// (the box starts at x = -50 and is `depth` long).
+///
+/// With `depth` 10 the box's inner corners (-40, +-15) lie inside the wall (at radius
+/// sqrt(1825) = 42.72, between 42.5 and 45.5): the window's ceiling ends there at a sliver of
+/// the box's end plane, 0.64 wide, and the wall behind it is 0.22 thick. With 11 the box
+/// passes through the wall and the window has whole sides.
+fn tube_with_window(depth: f64) -> Body {
+    let outer = make_cylinder([0.0, 0.0, 0.0], TUBE_RADIUS, 180.0).unwrap();
+    let inner = make_cylinder([0.0, 0.0, 0.0], TUBE_RADIUS - WALL, 180.0).unwrap();
+    let tube = boolean(outer, inner, BooleanOp::Subtract).unwrap().unwrap();
+    let cutter = make_box([-50.0, -15.0, 15.0], [depth, 30.0, 150.0]).unwrap();
+    boolean(tube, cutter, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// The tube's outer radius in [`tube_with_window`].
+const TUBE_RADIUS: f64 = 45.5;
+
+/// The size at which a blend of the tube window's outer top edge reaches the box's inner
+/// corners with depth 10: the outer radius less the corners' radius, 2.77998.
+fn tube_blend_reaches_the_slivers() -> f64 {
+    TUBE_RADIUS - 40.0_f64.hypot(15.0)
+}
+
+/// What an equal chamfer `d` of the tube window's outer top edge (radius 45.5, z = 165) takes
+/// as if the ceiling went on: the wedge `rho > 45.5 - d + (z - 165)` over the edge between
+/// the planes of the window's sides, `|y| < 15`. At radius `rho` it is `rho - (45.5 - d)` tall
+/// over an arc `2 rho asin(15 / rho)` long; integrated over `rho` by Simpson's rule (the
+/// integrand is smooth; 2000 panels leave an error far below the test's).
+fn tube_chamfer_removed(d: f64) -> f64 {
+    let (lo, hi) = (TUBE_RADIUS - d, TUBE_RADIUS);
+    let f = |rho: f64| 2.0 * rho * (15.0 / rho).asin() * (rho - lo);
+    let n = 2000;
+    let h = (hi - lo) / f64::from(n);
+    let mut sum = f(lo) + f(hi);
+    for i in 1..n {
+        let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+        sum += weight * f(lo + f64::from(i) * h);
+    }
+    sum * h / 3.0
+}
+
+/// #27668 on the tube it was reported on: the chamfer of the window's outer top edge past
+/// 2.77998, where its rail on the ceiling reaches the slivers of the box's end plane before
+/// the window's sides, past the ends of the chamfered edge. It was refused with "Fillet Solver
+/// Error: Unable to Process Rollover" (and as a leaking trim just past that size). It builds
+/// as if the ceiling went on, up to the wall's thickness: valid and closed, the closed form's
+/// volume, and 13 faces, the 11 of a chamfer that stays on the ceiling and a shelf on each
+/// sliver's wall. The chamfers that stay on the ceiling, and those of the window with whole
+/// sides (depth 11, 9 faces), build as before.
+#[test]
+fn a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on() {
+    fixes();
+    let limit = tube_blend_reaches_the_slivers();
+    assert!((limit - 2.779_981_273).abs() < 1e-9, "limit {limit}");
+    for (depth, d, faces) in [
+        (10.0, 2.5, 11),
+        (10.0, 2.7775, 11),
+        (10.0, 2.7805, 13),
+        (10.0, 2.8, 13),
+        (10.0, 2.9, 13),
+        (10.0, 2.99, 13),
+        (11.0, 2.9, 9),
+        (11.0, 2.99, 9),
+    ] {
+        let what = format!("depth {depth} d {d}");
+        let b = tube_with_window(depth);
+        let before = b.volume(1e-10).unwrap();
+        let shells = common::kernel_copy(&b).1.shells().len();
+        let e = edge_at(&b, [-TUBE_RADIUS, 0.0, 165.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {report}");
+        let removed = before - b.volume(1e-10).unwrap();
+        let expected = tube_chamfer_removed(d);
+        assert!(
+            (removed - expected).abs() < 1e-5,
+            "{what}: removed {removed}, expected {expected}"
+        );
+        let (_, brep) = common::kernel_copy(&b);
+        assert_eq!(brep.shells().len(), shells, "{what}: shells");
+        assert_eq!(brep.face_list().len(), faces, "{what}: faces");
+    }
+}
+
+/// #27668 on the tube: what is not built names a size that builds. A round past the slivers
+/// (its face would meet the shelf tangentially) names a radius under the one at which its rail
+/// reaches them: the size next under that bound that a search for the largest takes (its steps
+/// are 0.001 for a round asked at 2.9), inside the fit margin (#27832). The chamfer 2.78, whose
+/// rail passes the slivers' ends by 0.00002, within the solver's tolerance (no shelf that small
+/// is made), names that bound less the fit margin; a chamfer of the wall's thickness or more
+/// names the thickness less the margin. All failed naming no size.
+#[test]
+fn a_tube_window_blend_that_is_not_built_names_a_size_that_fits() {
+    fixes();
+    for (kind, size, fit_kind, why, fits) in [
+        (
+            Blend::Round,
+            2.9,
+            FitKind::Radius,
+            RoomReason::RunsIntoMaterial,
+            (tube_blend_reaches_the_slivers() / solidcore_ops::fit_step(2.9)).floor()
+                * solidcore_ops::fit_step(2.9),
+        ),
+        (
+            Blend::Chamfer,
+            2.78,
+            FitKind::Distance,
+            RoomReason::RunsIntoMaterial,
+            tube_blend_reaches_the_slivers() - 0.01,
+        ),
+        (
+            Blend::Chamfer,
+            3.2,
+            FitKind::Distance,
+            RoomReason::RailLeavesFace,
+            WALL - 0.01,
+        ),
+    ] {
+        let b = tube_with_window(10.0);
+        let e = edge_at(&b, [-TUBE_RADIUS, 0.0, 165.0]);
+        match blend(&b, kind, &[e], &[size], &[], Corners::Filled) {
+            Err(Error::TooLarge {
+                size: fit,
+                kind: named,
+                why: Some(reason),
+                builds: true,
+                ..
+            }) => {
+                assert_eq!((named, reason), (fit_kind, why), "{kind:?} {size}");
+                assert!((fit - fits).abs() < 1e-6, "{kind:?} {size}: fit {fit}");
+            }
+            other => panic!("{kind:?} {size}: {other:?}"),
+        }
+    }
+}
+
+/// The pocket's floor in [`sloped_pocket`]: z = 4 + 0.75 (y - 10), from y = 10 to 26 (a 3-4-5
+/// slope: 1.25 along it per unit of y).
+fn pocket_floor(y: f64) -> f64 {
+    4.0 + 0.75 * (y - 10.0)
+}
+
+/// The radius of [`sloped_pocket`]'s foot round in [`pocket_top_round`].
+const FOOT: f64 = 2.3;
+
+/// A block x -20..20, y 0..40, z 0..20 with a pocket cut in from its face x = 20: the pocket's
+/// end wall x = 5, its side walls y = 10 and y = 26 and its floor [`pocket_floor`]. The end
+/// wall's foot (x = 5 on the floor) is rounded `r1`, a concave round: the cylinder of radius
+/// `r1` whose axis runs `r1` from the end wall and the floor, at x = 5 + r1 and
+/// z = [`pocket_floor`] + 1.25 r1. Its rail on the end wall is that line at x = 5, which meets
+/// the side wall y = 26 at z = 16 + 1.25 r1 (18.875 at r1 = 2.3).
+fn sloped_pocket(r1: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let block = make_box([-20.0, 0.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+    // the pocket's section in the plane x = 5, swept to x = 25, through the block's face x = 20
+    let at = |y: f64, z: f64| [5.0, y, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let section = [
+        line(at(10.0, 24.0), at(10.0, pocket_floor(10.0))),
+        line(at(10.0, pocket_floor(10.0)), at(26.0, pocket_floor(26.0))),
+        line(at(26.0, pocket_floor(26.0)), at(26.0, 24.0)),
+        line(at(26.0, 24.0), at(10.0, 24.0)),
+    ];
+    let pocket = extrude(
+        &section,
+        [1.0, 0.0, 0.0],
+        20.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let b = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let foot = edge_at(&b, [5.0, 18.0, pocket_floor(18.0)]);
+    blend(&b, Blend::Round, &[foot], &[r1], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The end wall's top edge (x = 5, z = 20, y 10..26) of [`sloped_pocket`] with its foot rounded
+/// [`FOOT`], rounded `r` (SolidCraft #29742, of the same kind: a trough cut and its end's foot
+/// rounded, then the end wall's top edge rounded).
+fn pocket_top_round(r: f64) -> Result<Body, Error> {
+    let b = sloped_pocket(FOOT);
+    let e = edge_at(&b, [5.0, 18.0, 20.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).map(|_| b)
+}
+
+/// The ball of [`pocket_top_round`]'s round `r` with its centre at height y: the centre
+/// (x, y, 20 - r) under the top face, and its contact on the end wall or on the foot round.
+/// In the plane x = const the foot round's axis is the line z = [`pocket_floor`] + 1.25 FOOT,
+/// whose unit normal up the end wall is n = (-0.6, 0.8) (in y, z); the centre's height h above
+/// that line along n decides. Where h >= 0 the ball touches the end wall at (5, y, 20 - r) (the
+/// foot round's rail on the wall lies lower); where h < 0 it has rolled onto the foot round: its
+/// centre lies FOOT + r from the axis, at x = 5 + FOOT - sqrt((FOOT + r)^2 - h^2), and touches
+/// the round r along the way back to the axis. `h` is 0 at y = 26 - (r - 1.125) / 0.75.
+fn pocket_ball(r: f64, y: f64) -> ([f64; 3], [f64; 3]) {
+    let h = -0.6 * (y - 10.0) + 0.8 * (20.0 - r - pocket_floor(10.0) - 1.25 * FOOT);
+    if h >= 0.0 {
+        return ([5.0 - r, y, 20.0 - r], [5.0, y, 20.0 - r]);
+    }
+    let reach = FOOT + r;
+    let dx = -(reach * reach - h * h).sqrt();
+    let c = [5.0 + FOOT + dx, y, 20.0 - r];
+    // the centre less the axis's nearest point: (dx, h n)
+    let w = [dx, h * -0.6, h * 0.8];
+    let t = [
+        c[0] - w[0] * r / reach,
+        c[1] - w[1] * r / reach,
+        c[2] - w[2] * r / reach,
+    ];
+    (c, t)
+}
+
+/// #29742: a round of the pocket's end wall's top edge larger than 1.125, whose ball rolls off
+/// the end wall onto the earlier foot round from y = 26 - (r - 1.125) / 0.75 on, before it ends
+/// at the side wall y = 26 (an End on its end face, whose rail on the top face ends past the
+/// end of the side wall's top edge, on that edge's line continued). The rollover traces the
+/// round again from the ball at the End's rail end on the foot round, which lies further out
+/// along x than the ball before it (`pocket_ball`); the End's other rail end, on the top face,
+/// is found again on the rail traced again. It stayed at the ball before the rollover, 0.0066
+/// off the new round at r = 1.4, and the end rib between the two failed (status 1001, then
+/// refused as too large naming 1.124, though 1.2, rolled over by 0.0005 only, built).
+///
+/// Built and valid, its rails the closed form's contacts (`pocket_ball`): on the end wall,
+/// on the top face, on the foot round, and the End's rail end on the top face at y = 26; its
+/// volume that of 16 lengths of the round's section r^2 (1 - pi / 4) (both Ends are cut by
+/// their side walls' planes, square to the edge) less what the rolled piece leaves: at most
+/// its length l = (r - 1.125) / 0.75 times the ball's shift d = x(26) - (5 - r) times the
+/// section's boundary there (the ball's quarter arc and the end wall, pi r / 2 + r), the strip
+/// the shifted ball sweeps. At r 1, which does not roll over, exactly that volume.
+#[test]
+fn a_top_round_rolling_onto_an_earlier_foot_round_before_its_end_builds() {
+    use std::f64::consts::PI;
+    fixes();
+    let before = sloped_pocket(FOOT).volume(1e-9).unwrap();
+    for r in [1.0, 1.2, 1.4, 1.6, 2.0] {
+        let b = pocket_top_round(r).unwrap_or_else(|err| panic!("r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let (k, brep) = common::kernel_copy(&b);
+        let tolerance = brep.tolerance();
+        let on_rail = |p: [f64; 3], what: &str| {
+            let q = solidcore::Vec3::new(p[0], p[1], p[2]);
+            let distance = brep
+                .edge_list()
+                .iter()
+                .map(|&e| {
+                    solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+                        .unwrap()
+                        .closest
+                        .distance
+                })
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                distance < tolerance,
+                "r {r}: {what} {p:?} is {distance} from the nearest edge (tolerance {tolerance})"
+            );
+        };
+        let rolls_at = 26.0 - (r - 1.125) / 0.75;
+        for y in [12.0, 18.0, rolls_at.min(26.0) - 0.5] {
+            let (c, t) = pocket_ball(r, y);
+            on_rail([c[0], y, 20.0], "the contact on the top face");
+            on_rail(t, "the contact on the end wall");
+        }
+        // the End's rail end on the top face, where the ball touches it at y = 26
+        let (c, _) = pocket_ball(r, 26.0);
+        on_rail([c[0], 26.0, 20.0], "the End's rail end on the top face");
+        let section = r * r * (1.0 - PI / 4.0);
+        let removed = before - b.volume(1e-9).unwrap();
+        if rolls_at < 26.0 {
+            for f in [0.25, 0.5, 0.75] {
+                let (c, t) = pocket_ball(r, rolls_at + (26.0 - rolls_at) * f);
+                on_rail([c[0], c[1], 20.0], "the contact on the top face, rolled");
+                on_rail(t, "the contact on the foot round");
+            }
+            let shift = c[0] - (5.0 - r);
+            let bound = (26.0 - rolls_at) * shift * (PI * r / 2.0 + r);
+            assert!(
+                (removed - 16.0 * section).abs() <= bound,
+                "r {r}: removed {removed}, 16 sections {} (bound {bound})",
+                16.0 * section
+            );
+        } else {
+            assert!(
+                (removed - 16.0 * section).abs() < 1e-6,
+                "r {r}: removed {removed}, 16 sections {}",
+                16.0 * section
+            );
+        }
+    }
 }
