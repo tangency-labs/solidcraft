@@ -3427,6 +3427,19 @@ pub(crate) enum Fixed {
     Point(usize),
 }
 
+/// Whether `rect` is clear of the constraint and Fix glyphs drawn this frame.
+pub(crate) fn clear_of_glyphs(rect: egui::Rect) -> bool {
+    let side = GLYPH_PX.with(Cell::get);
+    let covers = |(_, c): &(String, Pos2)| egui::Rect::from_center_size(*c, egui::vec2(side, side)).intersects(rect);
+    !GLYPHS.with(|g| g.borrow().iter().any(covers)) && !FIXED_GLYPHS.with(|f| f.borrow().iter().any(covers))
+}
+
+/// The middle of curve `ci`: where a one-curve constraint's glyph goes, and where a constraint
+/// tool numbers the curve as a pick (#28169).
+pub(crate) fn curve_middle(sk: &solidcraft_engine::sketch::Sketch, ci: usize) -> Option<Vec2> {
+    glyph_anchors(sk, &solidcraft_engine::sketch::ConstraintKind::Horizontal { l: ci }).first().map(|&(at, _)| at)
+}
+
 /// Where the Fix glyphs of geometry fixed by its own flag go: every fixed curve (a line, arc,
 /// circle, spline…) at its middle, and every fixed point (one placed by parameters, say) that no
 /// locked curve already shows as fixed. The origin and projected geometry are always fixed
