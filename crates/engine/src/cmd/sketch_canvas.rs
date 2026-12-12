@@ -48,8 +48,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("canvas")
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<CanvasEdited>)
-        .params("canvas: id or name; center?, width?, angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, angle, Calibrate and Straighten)"),
-    CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch)).begins_edit()
+        .params("canvas: id or name; center?, width?, height?: mm | null (null resets to the image's aspect), angle?: deg, opacity?, flip?, visible?, name?, locked? (a locked canvas refuses center, width, height, angle, flip, Calibrate and Delete); anchor?: {sketch: id, bottom_left, bottom_right: point ids, top_left?: point id} | null (the sketch points the image's corners follow; without top_left the height follows the image; an anchored canvas refuses center, width, height, angle, Calibrate and Straighten)"),
+    CommandSpec::new("canvas.frame_sketch", "Frame Sketch", crate::checked!("canvas.frame_sketch", frame_sketch))
+        .begins_edit()
         .icon("canvas")
         .contract(&FRAME_SKETCH_CONTRACT)
         .output(output_schema_for::<CanvasFramed>)
@@ -187,6 +188,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         plane,
         center,
         width,
+        height: None,
         angle: num(p, "angle").unwrap_or(0.0).to_radians(),
         opacity,
         flip: bool_(p, "flip").unwrap_or(false),
@@ -290,14 +292,25 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     if width.is_some_and(|w| !(w > 1e-6 && w < 1e7)) {
         return Err(bad(cmd, "`width` must be positive"));
     }
+    let height = match p.get("height") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => {
+            let h = num(p, "height");
+            if h.is_some_and(|h| !(h > 1e-6 && h < 1e7)) {
+                return Err(bad(cmd, "`height` must be positive"));
+            }
+            h.map(Some)
+        }
+    };
     let anchor = anchor_param(p, cmd)?;
     // Unlocking in the same call lets the other changes through.
-    let moves = ["center", "width", "angle", "flip"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let moves = ["center", "width", "angle", "flip"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || height.is_some();
     if (moves || anchor.is_some()) && bool_(p, "locked") != Some(false) {
         refuse_locked(s, i, cmd)?;
     }
     // Clearing the anchor in the same call lets its own placement through.
-    let places = ["center", "width", "angle"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let places = ["center", "width", "angle"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) || height.is_some();
     if places && anchor != Some(None) {
         if anchor.is_some() {
             return Err(bad(cmd, "give either `anchor` or `center`, `width` and `angle`: the anchor's sketch places the image"));
@@ -322,6 +335,9 @@ fn edit_canvas(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(w) = width {
         c.width = w;
     }
+    if let Some(h) = height {
+        c.height = h;
+    }
     if let Some(a) = num(p, "angle") {
         c.angle = a.to_radians();
     }
@@ -345,17 +361,30 @@ fn calibrate(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, p, cmd)?;
     let (a, b) = (p.get("a").and_then(vec2), p.get("b").and_then(vec2));
     let (Some(a), Some(b)) = (a, b) else { return Err(bad(cmd, "`a` and `b` must be points [x,y]")) };
-    let d = num(p, "distance").filter(|d| *d > 1e-9).ok_or_else(|| bad(cmd, "`distance` must be positive"))?;
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return Err(bad(cmd, "`a` and `b` must contain finite coordinates"));
+    }
+    let d = num(p, "distance").filter(|d| d.is_finite() && *d > 1e-9).ok_or_else(|| bad(cmd, "`distance` must be positive"))?;
     let now = a.dist(b);
-    if now < 1e-9 {
+    if !now.is_finite() || now < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
     }
     let k = d / now;
     refuse_locked(s, i, cmd)?;
     refuse_anchored(s, i, cmd)?;
+    let old = s.doc.canvases.get(i).ok_or_else(|| bad(cmd, "canvas"))?;
+    let width = old.width * k;
+    let height = old.height.map(|h| h * k);
+    let center = a + (old.center - a) * k;
+    if !(width > 1e-6 && width < 1e7 && width.is_finite() && center.x.is_finite() && center.y.is_finite())
+        || height.is_some_and(|h| !(h > 1e-6 && h < 1e7 && h.is_finite()))
+    {
+        return Err(bad(cmd, "the calibrated canvas size is outside the supported range"));
+    }
     let c = s.doc_mut().canvases.get_mut(i).ok_or_else(|| bad(cmd, "canvas"))?;
-    c.width *= k;
-    c.center = a + (c.center - a) * k;
+    c.width = width;
+    c.height = height;
+    c.center = center;
     canvas_reply(cmd, CanvasCalibrated { canvas: c.id, width: c.width, param_warnings: Vec::new() })
 }
 
@@ -1171,8 +1200,12 @@ mod tests {
         assert_eq!(c.pixels, [400, 200]);
         assert!((c.height() - 40.0).abs() < 1e-12);
         // Two points 20 apart on the image are really 50 apart.
-        s.execute("canvas.calibrate", &json!({"canvas": id, "a": [0, 0], "b": [20, 0], "distance": 50})).unwrap();
+        let calibrated = s.execute("canvas.calibrate", &json!({"canvas": id, "a": [0, 0], "b": [20, 0], "distance": 50})).unwrap();
         assert!((s.doc.canvases[0].width - 200.0).abs() < 1e-9);
+        assert!((calibrated["width"].as_f64().unwrap() / c.width - 2.5).abs() < 1e-12);
+        // Point A is the calibration anchor: its position on the canvas does not move.
+        assert!((s.doc.canvases[0].center.x - c.center.x * 2.5).abs() < 1e-9);
+        assert!((s.doc.canvases[0].center.y - c.center.y * 2.5).abs() < 1e-9);
         s.execute("canvas.edit", &json!({"canvas": "Canvas1", "opacity": 0.8, "angle": 90})).unwrap();
         // Undo-able and saved with the design.
         let back = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
@@ -1189,6 +1222,181 @@ mod tests {
         s.execute("solid.box", &json!({"length": 30, "width": 30, "height": 10})).unwrap();
         let r = s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [15, 15, 10], "width": 20})).unwrap();
         assert!(r["canvas"].is_u64());
+    }
+
+    #[test]
+    fn calibrate_maths_and_validation() {
+        let mut s = Session::default();
+        let r = s.execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "width": 100})).unwrap();
+        let id = r["canvas"].as_u64().unwrap();
+        let orig_c = s.doc.canvases[0].clone();
+
+        // 1. Valid calibration with non-origin anchor Point A:
+        // A is at (10, 20), B is at (40, 60). Distance measured = 50.
+        // True desired distance = 100. Scale k = 2.0.
+        let cal = s
+            .execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id,
+                    "a": [10.0, 20.0],
+                    "b": [40.0, 60.0],
+                    "distance": 100.0
+                }),
+            )
+            .unwrap();
+        assert_eq!(cal["width"].as_f64().unwrap(), 200.0);
+        assert_eq!(s.doc.canvases[0].width, 200.0);
+
+        // Point A position on image must stay fixed: center' = A + (center - A) * k
+        let expected_center_x = 10.0 + (orig_c.center.x - 10.0) * 2.0;
+        let expected_center_y = 20.0 + (orig_c.center.y - 20.0) * 2.0;
+        assert!((s.doc.canvases[0].center.x - expected_center_x).abs() < 1e-9);
+        assert!((s.doc.canvases[0].center.y - expected_center_y).abs() < 1e-9);
+
+        // 2. Reject identical points (zero distance):
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [5.0, 5.0], "b": [5.0, 5.0], "distance": 50.0
+                })
+            )
+            .is_err()
+        );
+
+        // 3. Reject non-positive distance:
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": 0.0
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": -10.0
+                })
+            )
+            .is_err()
+        );
+
+        // 4. Reject NaN / infinite coordinates:
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [f64::NAN, 0.0], "b": [10.0, 0.0], "distance": 50.0
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, f64::INFINITY], "distance": 50.0
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": f64::INFINITY
+                })
+            )
+            .is_err()
+        );
+
+        // 5. Reject extreme out-of-range sizes:
+        assert!(
+            s.execute(
+                "canvas.calibrate",
+                &json!({
+                    "canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": 1e8
+                })
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn calibrate_stretched_canvas_preserves_aspect_along_diagonal() {
+        let mut s = Session::default();
+        let id = s
+            .execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "center": [15.0, -10.0], "width": 100.0, "angle": 25.0}))
+            .unwrap()["canvas"]
+            .as_u64()
+            .unwrap();
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 80.0})).unwrap();
+
+        let before = s.doc.canvases[0].clone();
+        assert_eq!(before.height, Some(80.0));
+        let ratio_before = before.height() / before.width;
+        let on_image = |c: &solidcraft_doc::canvas::Canvas, u: f64, v: f64| {
+            let [bl, br, _, tl] = c.corners();
+            bl + (br - bl) * u + (tl - bl) * v
+        };
+        let a_before = on_image(&before, 0.2, 0.25);
+        let b_before = on_image(&before, 0.8, 0.75);
+        let target = 150.0;
+
+        s.execute(
+            "canvas.calibrate",
+            &json!({
+                "canvas": id,
+                "a": [a_before.x, a_before.y],
+                "b": [b_before.x, b_before.y],
+                "distance": target
+            }),
+        )
+        .unwrap();
+
+        let after = &s.doc.canvases[0];
+        assert!(after.height.is_some(), "explicit height remains set and scaled");
+        let a_after = on_image(after, 0.2, 0.25);
+        let b_after = on_image(after, 0.8, 0.75);
+        assert!((a_after.dist(b_after) - target).abs() < 1e-9, "diagonal distance must match entered distance: {}", a_after.dist(b_after));
+        assert!(a_after.dist(a_before) < 1e-9, "point A must stay fixed on the plane");
+        assert!((after.height() / after.width - ratio_before).abs() < 1e-9, "height/width ratio must stay unchanged");
+
+        // Reject calibration when scaled height exceeds supported range even if width stays within it.
+        s.execute("canvas.edit", &json!({"canvas": id, "width": 10.0, "height": 1e6})).unwrap();
+        assert!(s.execute("canvas.calibrate", &json!({"canvas": id, "a": [0.0, 0.0], "b": [10.0, 0.0], "distance": 200.0})).is_err());
+    }
+
+    #[test]
+    fn edit_canvas_height_null_resets_aspect_and_respects_lock_and_anchor() {
+        let mut s = Session::default();
+        let id = s.execute("canvas.insert", &json!({"path": png(200, 100), "plane": "XY", "width": 100.0})).unwrap()["canvas"].as_u64().unwrap();
+        assert_eq!(s.doc.canvases[0].height, None);
+        assert!((s.doc.canvases[0].height() - 50.0).abs() < 1e-9);
+
+        // Stretch height explicitly.
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 90.0})).unwrap();
+        assert_eq!(s.doc.canvases[0].height, Some(90.0));
+        assert!((s.doc.canvases[0].height() - 90.0).abs() < 1e-9);
+
+        // Locked canvas refuses resetting height to null.
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": true})).unwrap();
+        assert!(s.execute("canvas.edit", &json!({"canvas": id, "height": null})).is_err());
+        assert_eq!(s.doc.canvases[0].height, Some(90.0));
+
+        // Unlocking lets height: null clear explicit height back to natural image aspect.
+        s.execute("canvas.edit", &json!({"canvas": id, "locked": false, "height": null})).unwrap();
+        assert_eq!(s.doc.canvases[0].height, None);
+        assert!((s.doc.canvases[0].height() - 50.0).abs() < 1e-9);
+
+        // Anchored canvas also refuses height: null.
+        s.execute("canvas.edit", &json!({"canvas": id, "height": 90.0})).unwrap();
+        s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap();
+        assert!(s.execute("canvas.edit", &json!({"canvas": id, "height": null})).is_err());
     }
 
     /// #18422: a decal on a curved face says the face is curved, not that it no longer exists;
