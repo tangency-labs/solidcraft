@@ -1290,6 +1290,14 @@ pub fn scene_with_motion_slots(
     Ok((scene, tracked))
 }
 
+/// The design's shown bodies in the order they become meshes in a model render.
+pub(crate) fn visible_body_meshes<'a>(
+    s: &'a Session,
+    state: &'a solidcraft_doc::ModelState,
+) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
+    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1400,8 +1408,7 @@ fn build_scene(
         && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
     let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
     let mut tracked: Vec<TrackedOccurrence> = Vec::new();
-    let visible_with_idx: Vec<(usize, &solidcraft_doc::ModelBody)> =
-        st.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let visible_with_idx: Vec<_> = visible_body_meshes(s, &st).collect();
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {
