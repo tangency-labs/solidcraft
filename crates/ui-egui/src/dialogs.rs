@@ -7371,8 +7371,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::frame::Side::Right => egui::Rangef::new(x - width, x),
         crate::frame::Side::Left => egui::Rangef::new(x, x + width),
     };
-    // Weld fills the tool height.
-    let panel = panel.height_bottom((!weld).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
+    // Weld fills the tool height. Docked beside the bar the card keeps the bar's level, which is the
+    // room it was given, so History does not shorten it.
+    let held_by_bar = by_bar.is_some() && moved == egui::Vec2::ZERO;
+    let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
     let reset_scroll = d.reset_scroll;
     let panel = panel.reset_scroll(
         reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
