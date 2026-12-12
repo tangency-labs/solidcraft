@@ -461,7 +461,10 @@ pub fn shape_along_guide(
     if !(profile.radius.is_finite() && profile.radius > 0.0) {
         return Err(WallError::Unsupported("a guide's corner radius must be a finite mm above 0"));
     }
-    let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
+    // Cold, as the wall entry's own free solve: the crossing pattern is the pose's own,
+    // not the chain's (a leaned seed lands the free solve through the wall at places the
+    // cold shape does not cross).
+    let free = shape(anchors, lengths, None, options).map_err(WallError::Free)?;
     let total: f64 = lengths.iter().sum();
     let tol = -1e-7 * total.max(1.0);
     // The deepest crossing on the guide's own surface, and the contiguous run around it.
@@ -497,9 +500,8 @@ pub fn shape_along_guide(
     };
     let block = run(&free);
     let surface = RestingSurface::guide(profile);
-    let spacing = lengths.iter().sum::<f64>() / options.segments.max(1) as f64;
-    let interval_gate = -0.5 * spacing;
-    if let Some((shape, contact)) = resting_interval_on(anchors, lengths, &surface, &free, &block, interval_gate, options) {
+    let interval_gate = -ARC_TOL;
+    if let Some((shape, contact)) = resting_interval_on(anchors, lengths, &surface, seed, &free, &block, interval_gate, options) {
         return Ok(WallShape { shape, contact: Some(contact) });
     }
     // The interval collapsed or could not be held: a cable that only touches the guide -
@@ -507,12 +509,11 @@ pub fn shape_along_guide(
     // cable would rather touch than wrap (a tight corner's bend costs more than the bow).
     if anchors.len() == 2 && lengths.len() == 1 {
         let ends = [anchors[0], anchors[1]];
-        let spacing = lengths[0] / options.segments.max(1) as f64;
         // The guide is a solid obstacle: a touch's arcs passing through its corner are a
         // cut, not a landing's bulge - and the free cable hugs the guide's own boundary
-        // by design, so its dip is no scale here. The tolerance is the discretisation's
-        // own noise alone.
-        let gate = -0.5 * spacing;
+        // by design, so its dip is no scale here. The tolerance is the fixed one, the
+        // discretisation's own noise alone.
+        let gate = -ARC_TOL;
         if let Some((t, sh)) = resting_touch(&ends, lengths[0], &surface, gate, options) {
             let p = (surface.at)(t);
             let idx = sh.spans[0]
@@ -753,6 +754,14 @@ fn solved_free(outcome: Result<TiedOutcome, ShapeError>) -> Result<Shape, ShapeE
 /// The surface a resting interval lies along: its own path walked one way, and its
 /// clearance anywhere. A plane's line, a cylinder's arc, a guide's line-and-corner - the
 /// path's own length between parameters is the surface's own, whatever its parametrisation.
+/// The free arcs' own tolerance against the wall: a fixed mm, the stretch's own
+/// rests-on-the-wall check's own value (0.05) - an order above the discretisation's
+/// measured noise, an order below anything a reader would see, and the same at any cable
+/// length. Not a fraction of the node spacing: a 500 mm cable's spacing would have let
+/// 5.6 mm through, and the reply still called it a contact. Where the resting answer
+/// cannot meet it the pose is refused with its reason, as the dip was refused before.
+const ARC_TOL: f64 = 0.05;
+
 struct RestingSurface {
     /// Whether the parameter wraps (a cylinder's angle): the block across the branch cut
     /// reads reversed, and the short way round must be taken.
@@ -814,17 +823,13 @@ fn resting_interval(
     anchors: &[ShapeAnchor],
     lengths: &[f64],
     wall: &Wall,
+    seed: Option<&Shape>,
     free: &Shape,
     block: &WallOn,
     options: ShapeOptions,
 ) -> Option<(Shape, WallContact)> {
     // A wall's own gate: the node spacing's own scale. A landing's bulge sits under it
-    // (the arc's own turn, a few node-spacings wide); a droop - a collapse's, or an arc
-    // sagging through the wall - runs far past it. The dip is no scale here: the gate
-    // that read it swelled with the very violation it was meant to catch.
-    let total: f64 = lengths.iter().sum();
-    let spacing = total / options.segments.max(1) as f64;
-    let gate = -1.5 * spacing;
+    let gate = -ARC_TOL;
     // The surface by the wall's own variant - a plane's line, a cylinder's arc - the
     // construction failure (a chord parallel to the wall, an axis of no length) the
     // answer then and there. (A plane-first try with a fallback never reached the
@@ -836,7 +841,7 @@ fn resting_interval(
         Wall::Plane { .. } => RestingSurface::plane(wall, anchors[0].point, anchors[1].point, deepest)?,
         Wall::Cylinder { .. } => RestingSurface::cylinder(wall, deepest)?,
     };
-    resting_interval_on(anchors, lengths, &surface, free, block, gate, options)
+    resting_interval_on(anchors, lengths, &surface, seed, free, block, gate, options)
 }
 
 /// The golden-section search's own dance: the least of `f` over `[lo, hi]`, the bracket
@@ -939,6 +944,7 @@ fn resting_interval_on(
     anchors: &[ShapeAnchor],
     lengths: &[f64],
     surface: &RestingSurface,
+    seed: Option<&Shape>,
     free: &Shape,
     block: &WallOn,
     gate: f64,
@@ -978,12 +984,17 @@ fn resting_interval_on(
     // the node spacing (the discretisation's own noise). Both scale with the geometry, so
     // the gate's answer is the same at any scale - the scale record's own counterexample
     // taught it.
-    let _ = total;
     if t2 <= t1 + 1e-6 {
         return None;
     }
     let width = t2 - t1;
 
+    // The search's own warm chain: each trial's 3-span solve seeded with the last feasible
+    // one, across stations and splits alike - a cold solve lands in the hanging basin (the
+    // wall-blind minimum, its excess dipped through the wall), and the strict gate refuses
+    // what a warm start answers standing. The chain starts from the caller's seed where one
+    // came: the previous pose's own answer, the motion's continuity.
+    let mut last: Option<Shape> = seed.cloned();
     // The energy at a pair of lift-off points: the wall's own path between, the length split
     // searched inside. `INFINITY` where the arcs cannot reach, dip under, or no split settles.
     //
@@ -993,9 +1004,16 @@ fn resting_interval_on(
     // the anchors, which the fixture may sit under the wall's plane) are not the interval's
     // business; the wall's own span is not gated either - it is the contact, its micro-sag
     // the solve's own fidelity at the wall's tightness.
-    let evaluate = |t1: f64, t2: f64| -> f64 {
+    let mut evaluate = |t1: f64, t2: f64| -> f64 {
         let (p1, p2) = (at(t1), at(t2));
         let wall_len = (surface.length)(t1, t2);
+        // An interval of less than a node's spacing is a touch - the touch's own
+        // machinery answers it, and the golden's refinement is not the one to collapse
+        // into it (it did, at the strict gate: the energy of a collapsed pair reads low,
+        // a free route with a point on the wall).
+        if wall_len < total / options.segments.max(1) as f64 {
+            return f64::INFINITY;
+        }
         let free_len = total - wall_len;
         let chord1 = (p1 - a).len();
         let chord2 = (b - p2).len();
@@ -1012,20 +1030,37 @@ fn resting_interval_on(
         if !(hi - lo > 1e-9 * free_len.max(1.0)) {
             return f64::INFINITY;
         }
-        // Each trial seeded with the last good shape: the split's neighbours are close, and
-        // the runs' own sharing searches exactly so.
-        let mut last: Option<Shape> = None;
+        // Each trial seeded with the search's warm chain (the outer `last`): the split's
+        // neighbours are close, and so are the golden's stations.
         let mut split = |x: f64| {
             let lengths3 = [x, wall_len, free_len - x];
             // Every free-arc node, wherever it runs: a droop outside the crossing block is
             // still a droop (the window that once exempted it taught the scale record its
             // lesson).
-            let clears =
-                |sh: &Shape| [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| (surface.clearance)(*p) >= gate);
+            let worst_of = |sh: &Shape| {
+                [0, 2]
+                    .iter()
+                    .flat_map(|&i| sh.spans.get(i))
+                    .flat_map(|sp| sp.points.iter())
+                    .map(|p| (surface.clearance)(*p))
+                    .fold(f64::INFINITY, f64::min)
+            };
+            // The gate as a penalty, not a wall: an arc that dips past the tolerance reads
+            // its energy plus the dip, scaled to dominate - the golden descends the
+            // penalty to a feasible pair first and the energy within it after (the strict
+            // gate taught this: the feasible pair sits a stone's throw from the least
+            // infeasible one, and the INF the gate once returned kept the search from
+            // ever taking the step).
+            const PENALTY: f64 = 1e6;
             match shape(&anchors3, &lengths3, last.as_ref(), options) {
-                Ok(sh) if clears(&sh) => {
-                    last = Some(sh);
-                    last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
+                Ok(sh) => {
+                    let worst = worst_of(&sh);
+                    if worst >= gate {
+                        last = Some(sh);
+                        last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
+                    } else {
+                        sh.energy + PENALTY * (gate - worst)
+                    }
                 }
                 _ => f64::INFINITY,
             }
@@ -1115,11 +1150,15 @@ fn resting_interval_on(
     let mut best_shape: Option<Shape> = None;
     let mut x1 = hi - GOLD * (hi - lo);
     let mut x2 = lo + GOLD * (hi - lo);
+    // The rebuild seeds from the search's own last feasible shape: a cold solve lands in
+    // the hanging basin (the wall-blind minimum, its excess dipped through the wall), and
+    // the gate would refuse what the search had just found a standing answer for.
+    let seed_shape = last.clone();
     let tried = |x: f64| -> Option<Shape> {
         let lengths3 = [x, wall_len, free_len - x];
         let clears =
             |sh: &Shape| [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| (surface.clearance)(*p) >= gate);
-        shape(&anchors3, &lengths3, None, options).ok().filter(clears)
+        shape(&anchors3, &lengths3, seed_shape.as_ref(), options).ok().filter(clears)
     };
     let mut s1 = tried(x1);
     let mut s2 = tried(x2);
@@ -1223,7 +1262,7 @@ fn tied(
                 // crossing block's ends only where that cannot.
                 if let Some(free) = free.as_ref()
                     && let Some(block) = &block
-                    && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, free, block, options)
+                    && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, seed, free, block, options)
                 {
                     return Ok(TiedOutcome::Solved(shape, Some(contact)));
                 }
@@ -1314,6 +1353,18 @@ fn tied(
                     return Ok(TiedOutcome::Refused("the cable would take the wall along a stretch the hold cannot keep"));
                 }
                 Some(_) => {
+                    // Two crossings at once are one stretch the cable would take - the
+                    // resting interval's own block spans them both, and its formulation
+                    // answers what the node-held chase cannot carry. (The strict gate
+                    // taught this: a pose seeded from the last one's wrap reads its
+                    // through-wall continuation as two crossings, and the refusal let the
+                    // same pose answer two ways, cold and seeded.)
+                    if let Some(free_ref) = free.as_ref()
+                        && let Some(block_ref) = block.as_ref()
+                        && let Some((rested, contact)) = resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
+                    {
+                        return Ok(TiedOutcome::Solved(rested, Some(contact)));
+                    }
                     return Ok(TiedOutcome::Refused("the cable would take the wall at more than one place at once"));
                 }
                 None => {
@@ -1337,7 +1388,7 @@ fn tied(
                             if bowed
                                 && let Some(free_ref) = free.as_ref()
                                 && let Some(block_ref) = block.as_ref()
-                                && let Some((rested, contact)) = resting_interval(anchors, lengths, &wall, free_ref, block_ref, options)
+                                && let Some((rested, contact)) = resting_interval(anchors, lengths, &wall, seed, free_ref, block_ref, options)
                                 && rested.energy < solved.energy
                             {
                                 return Ok(TiedOutcome::Solved(rested, Some(contact)));
@@ -1354,7 +1405,7 @@ fn tied(
     // the wall's path between two lift-off points, a formulation the node-held set cannot
     // carry (its rows near dependent at the answer) but this can.
     if let (Some(wall), Some(free), Some(block)) = (&wall, &free, &block)
-        && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, free, block, options)
+        && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, seed, free, block, options)
     {
         return Ok(TiedOutcome::Solved(shape, Some(contact)));
     }
@@ -2638,10 +2689,9 @@ mod tests {
         // No node pokes through the ceiling beyond the gate's own local physics: a
         // landing's bulge (the arc bulging towards its own turn) is the resting answer's
         // own fidelity, and the gate reads the dip and the spacing, not the total length.
-        let spacing = 26.0 / ShapeOptions::default().segments as f64;
         for sp in &leaned.shape.spans {
             for p in &sp.points {
-                assert!(wall.clearance(*p) >= -1.8 * spacing, "a node through the ceiling: {p:?}");
+                assert!(wall.clearance(*p) >= -ARC_TOL, "a node through the ceiling: {p:?}");
             }
         }
     }
@@ -2664,20 +2714,25 @@ mod tests {
     }
 
     #[test]
-    fn probe_engine_fold_r05() {
-        // 引擎发夹夹具的单元复刻：A(0,10)+Y、B(0,30)−Y、长 60；R0.5 圆柱在折尖下方 2.4。
+    fn the_folds_tight_corner_is_a_touch_not_a_wrap() {
+        // The engine's hairpin fixture, retold at the unit level: A(0,10)+Y, B(0,30)−Y, the
+        // length 60; the R0.5 cylinder 2.4 below the fold's own tip. The fold's free bend
+        // 7.63 mm would pinch the corner - and under the fixed tolerance the wrap cannot
+        // stand clear: refused with the reason, never a contact that hangs through.
         let anchors = vec![
             ShapeAnchor { point: v(0.0, 10.0, 12.0), hold: Hold::Tied, direction: Some(v(0.0, 1.0, 0.0)) },
             ShapeAnchor { point: v(-7.76, 28.98, 12.0), hold: Hold::Tied, direction: Some(v(0.0, -1.0, 0.0)) },
         ];
         let lengths = vec![60.0];
         let wall = Wall::Cylinder { origin: v(-0.41, 41.69, 12.0), axis: v(0.0, 0.0, 1.0), radius: 2.5 };
-        let free = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap();
-        eprintln!("free bend: {:.2}", free.bends().into_iter().map(|b| b.radius_mm).fold(f64::INFINITY, f64::min));
-        match shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()) {
-            Ok(w) => eprintln!("R0.5: contact {}..{}", w.contact.map(|c| c.first).unwrap_or(0), w.contact.map(|c| c.last).unwrap_or(0)),
-            Err(e) => eprintln!("R0.5: {e:?}"),
-        }
+        // The strict gate's own verdict: the fold's tight wrap would hang its arcs past
+        // the fixed tolerance, and the pose is refused with the reason - the cable through
+        // the wall is never a contact, and a wrap that cannot stand clear is not held.
+        let refused = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap_err();
+        assert!(
+            matches!(refused, WallError::Unsupported(why) if why.contains("stretch the hold cannot keep")),
+            "the tight corner's wrap refused with its reason: {refused:?}"
+        );
     }
 
     /// The fixed-cut reference (guide/FIXED-LENGTH.md): the same 104 mm of OD4 cable, the
@@ -2776,11 +2831,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the scale record, run by hand: the gates' bound is the node spacing's own scale, the same at any cable length - and the droop that remains (up to the bound) is the resting formulation's own structural limit, the inner arcs wall-blind"]
-    fn the_scale_record_the_bound_holds_at_any_length() {
-        // The review's own minimal contrast: the R20 dip fixture scaled sixteen times -
-        // 502 mm of cable, the wall's placement scaled with it, the same shape. The gate's
-        // bound must read the same fraction of the geometry at any length.
+    fn the_scale_record_no_node_through_the_wall_at_any_length() {
+        // The review's own minimal contrast, now its own assertion: the R20 dip fixture
+        // scaled sixteen times - 502 mm of cable, the wall's placement scaled with it,
+        // the same shape. The tolerance is a fixed mm, the same at any cable length:
+        // before it the gate read the node spacing, and this fixture's answer carried
+        // 5.6 mm through the wall with the reply calling it a contact.
         let k = 16.0;
         let anchors = vec![
             ShapeAnchor { point: v(-10.0 * k, 10.0 * k, 12.0), hold: Hold::Tied, direction: Some(v(1.0, 0.0, 0.0)) },
@@ -2792,15 +2848,11 @@ mod tests {
         let solved = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default());
         match solved {
             Ok(w) => {
-                // The bound: no node deeper than the gate's own allowance, the node
-                // spacing's scale - the same fraction of the geometry at any cable
-                // length. (Before the fix the window exempted the droop and the answer
-                // carried 7.4 mm; the bound now holds it at the spacing's own scale.)
-                let touch = w.contact.expect("an interval at this scale");
+                // No node through the wall past the fixed tolerance - a contact is a
+                // contact, not a cable hanging through the wall by a spacing's worth.
+                w.contact.expect("an interval at this scale");
                 let worst = w.shape.spans.iter().flat_map(|sp| sp.points.iter()).map(|p| wall.clearance(*p)).fold(f64::INFINITY, f64::min);
-                let spacing = lengths[0] / ShapeOptions::default().segments as f64;
-                assert!(worst >= -1.5 * spacing, "the bound: {worst} vs {}", -1.5 * spacing);
-                eprintln!("the scale record: contact {}..{}, worst {worst:.4} mm, bound {:.4} mm", touch.first, touch.last, -1.5 * spacing);
+                assert!(worst >= -ARC_TOL, "no node through the wall: {worst} vs -{ARC_TOL}");
             }
             Err(e) => panic!("the scale record expected the interval answer, got {e:?}"),
         }
@@ -2927,10 +2979,10 @@ mod tests {
         let ends = (&leaned.shape.spans[touch.span].points[touch.first], &leaned.shape.spans[touch.span].points[touch.last]);
         let spanned = (*ends.1 - *ends.0).len();
         assert!(spanned > 5.0, "the stretch spans the dip: {spanned} mm, {}..{}", touch.first, touch.last);
+        // The stretch's own nodes rest on the wall - the lean's hold, read node by node.
         for k in touch.first..=touch.last {
             let at = leaned.shape.spans[touch.span].points[k];
-            let height = wall.clearance(at);
-            let _ = height;
+            assert!(wall.clearance(at).abs() < 1e-3, "node {k} rests on the wall: {}", wall.clearance(at));
         }
         // No node is under the plane: the lean holds the whole cable off the wall.
         for h in heights(&leaned.shape, &wall) {
@@ -3417,8 +3469,12 @@ pub fn shape_with_wall(
     // sliding share and the lean would have to be solved together, and solving either first
     // answers the other wrong. Said so, before any of it.
     // The free solve, as `shape` solves it — sliding anchors' lengths shared out — so a cable
-    // that never touches the wall is answered by the same shape `shape` would give.
-    let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
+    // that never touches the wall is answered by the same shape `shape` would give. It runs
+    // cold: the crossing pattern the lean reads is the pose's own, not the chain's — a seed
+    // from the last pose's LEANED shape lands the free solve near it, through the wall at
+    // places the cold shape does not cross, and the same pose answers two ways (the strict
+    // gate's fold taught this: cold a wrap, seeded a double crossing).
+    let free = shape(anchors, lengths, None, options).map_err(WallError::Free)?;
     // Where the free solve dips under the wall, the lean holds; a wall across a sliding
     // anchor's spans is one problem the solve does not take yet — the sliding share and the
     // lean would have to be solved together, and solving either first answers the other wrong.
@@ -3454,17 +3510,15 @@ pub fn shape_with_wall(
                 let surface =
                     RestingSurface::plane(&wall, ends[0].point, ends[1].point, deepest).or_else(|| RestingSurface::cylinder(&wall, deepest));
                 if let Some(surface) = surface {
-                    let spacing = total / options.segments.max(1) as f64;
-                    let gate = -1.5 * spacing;
-                    if let Some((shape, contact)) = resting_interval_on(&ends, &[total], &surface, &free, &block, gate, options) {
+                    let gate = -ARC_TOL;
+                    if let Some((shape, contact)) = resting_interval_on(&ends, &[total], &surface, seed, &free, &block, gate, options) {
                         // The assembled answer is the run's own single span; the block's
                         // span was the free solve's, a different counting.
                         return Ok(WallShape { shape, contact: Some(WallContact { span: 0, ..contact }) });
                     }
                     // The interval collapsed or could not be held: the touch is the other
                     // answer, the ceiling barely taken.
-                    let spacing = total / options.segments.max(1) as f64;
-                    let gate = -1.8 * spacing;
+                    let gate = -ARC_TOL;
                     if let Some((t, sh)) = resting_touch(&ends, total, &surface, gate, options) {
                         let p = (surface.at)(t);
                         let idx = sh.spans[0]
