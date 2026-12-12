@@ -12,12 +12,12 @@
 //! way the normals point as long as they all point the same way (out of the material or out of
 //! the air), since flipping every normal flips the cone.
 
-use solidcore::eval::vec::VecExt as _;
-use solidcore::Vec3;
+use crate::eval::vec::VecExt as _;
+use crate::math::Vec3;
 
 /// How one face of the lump bounds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum Bound {
+pub enum Bound {
     /// A plane, with its outward normal.
     Plane {
         /// The outward normal.
@@ -42,7 +42,7 @@ const MAX_NORMALS: usize = 128;
 /// plane runs along the plane, which does not close it. No bounds at all are open. Planes with
 /// the same normal (within `tol`) count once; a lump with more than [`MAX_NORMALS`] different
 /// ones gives `None`, as one that closes round.
-pub(super) fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
+pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
     let mut normals: Vec<Vec3> = Vec::new();
     let mut axes = Vec::new();
     for b in bounds {
@@ -90,7 +90,7 @@ pub(super) fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::{open_direction, Bound};
-    use solidcore::Vec3;
+    use crate::math::Vec3;
 
     fn plane(x: f64, y: f64, z: f64) -> Bound {
         Bound::Plane {
