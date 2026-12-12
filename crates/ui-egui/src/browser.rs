@@ -2844,10 +2844,8 @@ fn occurrence_rows_inner(
         let data = slot.get_or_insert_with(|| cache.folder(app, placement.component, Some(path), folder));
         folder_rows_at(app, rows, placement.component, Some(path), folder, depth + 1, acts, data);
     }
-    if !render {
-        if !bare {
-            features::rows(app, rows, placement.component, path, depth + 1, acts);
-        }
+    if !render && !bare {
+        features::rows(app, rows, placement.component, path, depth + 1, acts);
     }
     if path.len() < 64 {
         for child in &placement.children {
