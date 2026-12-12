@@ -380,10 +380,29 @@ impl PatchEquation for ConicSection {
             wmax,
             ..
         } = moved(p, q, points, origin);
+        // the axes the equation reads: a sweep reads only those its forms have a component
+        // along; a turn reads all three (its rho)
+        let read: [bool; 3] = match *self {
+            Self::Sweep { forms, .. } => {
+                [0, 1, 2].map(|c| forms.iter().any(|v| [v.x, v.y, v.z].get(c) != Some(&0.0)))
+            }
+            Self::Turn { .. } => [true; 3],
+        };
         // the homogeneous coordinates scaled by one power of two: the equation is homogeneous
-        // in them, so its zero set is the same
-        let s = power_of_two_near(1.0 / size.max(wmax));
+        // in them, so its zero set is the same. The scale comes from the coordinates it reads:
+        // an axis it does not read (a sweep's long extrusion) must not shrink the others until
+        // their products underflow to a zero coefficient with a zero radius (#30695 review)
+        let used = xs
+            .iter()
+            .zip(read)
+            .filter(|(_, r)| *r)
+            .fold(0.0_f64, |a, (x, _)| a.max(x.max_abs()));
+        let s = power_of_two_near(1.0 / used.max(wmax));
         let xb: [Bounded; 3] = [0, 1, 2].map(|c| {
+            if read.get(c) == Some(&false) {
+                // not read: zero, so a scaled huge extent cannot overflow into a 0 x inf term
+                return Bounded::with_radius(ws.scaled(0.0), 0.0);
+            }
             let x = xs.get(c).map_or_else(|| ws.scaled(0.0), |x| x.scaled(s));
             // each stored coordinate a few ulps off at its absolute size, then moved to `O`
             let r = gamma(8) * s * absolutes.get(c).copied().unwrap_or(absolute);
@@ -5078,6 +5097,38 @@ mod tests {
         ]);
         for a in [1e150, 1e154] {
             assert!(!lies_on_conic(&strip, &sweep(a)).unwrap(), "forms of {a:e}");
+        }
+    }
+
+    /// #30695 review: a sweep that does not read Z, on a patch 1e200 long in Z. Scaled by the
+    /// largest coordinate of all three axes (about 6.5e-201), X, Y and W shrank until the
+    /// quadratic's products (about 1e-400) underflowed: every coefficient and radius was 0, so
+    /// the patch passed, although the section's equation is -1 at x = 1 for every length. The
+    /// scale now comes from the axes the equation reads, and the patch is refused; the same
+    /// patch 1 long in Z, which never underflowed, is refused too.
+    #[test]
+    fn a_sweep_s_check_is_not_shrunk_by_a_long_extent_it_does_not_read() {
+        let sweep = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        for length in [1.0, 1e200] {
+            let patch = bilinear([
+                [1.0, 1.0, 0.0],
+                [2.0, 1.0, 0.0],
+                [1.0, 1.0, length],
+                [2.0, 1.0, length],
+            ]);
+            assert!(
+                !lies_on_conic(&patch, &sweep).unwrap(),
+                "a patch {length:e} long, off the section"
+            );
         }
     }
 
