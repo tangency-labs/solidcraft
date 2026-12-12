@@ -2608,6 +2608,17 @@ mod native {
     }
 
     #[test]
+    fn dialog_hook_general_context_preserves_values_and_overrides_locale() {
+        let values = json!({"mode":"parts", "count":3, "locale":"caller-value"});
+        for language in ["de", "en-GB", "en"] {
+            let _language = solidcraft_ui_text::scope(language);
+            let context = super::dialog_context(&values, None);
+            assert_eq!(context, json!({"mode":"parts", "count":3, "locale":language}));
+            assert_eq!(values["locale"], "caller-value", "hook context must not mutate command arguments");
+        }
+    }
+
+    #[test]
     fn dialog_hook_context_contains_ui_locale() {
         static EN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", "{}");
         static DE: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", "{}");
