@@ -1239,6 +1239,11 @@ fn merge_boolean_with_driver_in(
 /// such a face (test 36, "Face Near missing Seam"), though the face is whole and its boundary
 /// stays on one side of the seam. Moved into the gap the face leaves, the seam meets no edge.
 ///
+/// Only a face that a new edge runs along the seam of is checked
+/// ([`crate::heal::periodic_seams::runs_along_seam`]): an edge that crosses a seam, as a hole's
+/// circle crosses its cylinder's, leaves no such problem, and the checks cost a classification
+/// of the face's edges.
+///
 /// A face whose seam cannot be moved so (it has no gap, or the moved seam fails the checks or
 /// grows a tolerance) is left as the merge made it. Only cancellation stops the boolean: a
 /// move that fails is rolled back.
@@ -1253,7 +1258,13 @@ fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> R
             continue;
         }
         for f in crate::topology::edge::faces(b, e, None)? {
-            if seen.insert(f) {
+            if !seen.contains(&f)
+                && matches!(
+                    crate::heal::periodic_seams::runs_along_seam(k, b, e, f),
+                    Ok(true)
+                )
+            {
+                seen.insert(f);
                 faces.push(f);
             }
         }

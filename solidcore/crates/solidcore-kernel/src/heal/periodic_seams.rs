@@ -260,6 +260,57 @@ pub fn move_seams_of(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<P
     heal_seams_of(k, b, faces, Plans::MoveOnly)
 }
 
+/// Whether edge `e` runs along a seam of face `f`'s surface: in a periodic direction of the
+/// surface, every point sampled along the edge's trim on `f` lies within a hundredth of the
+/// period of the seam. Only such an edge can leave the face a seam problem that
+/// [`move_seams_of`] repairs (#4280); an edge that crosses the seam, as a hole's circle crosses a
+/// cylinder's, leaves none of its own. This reads the trims and asks nothing of the checks, so a
+/// boolean runs them only on the faces where they can find something.
+///
+/// # Errors
+/// A face or edge that is gone; the surface's domain.
+pub fn runs_along_seam(k: &Kernel, b: &Brep, e: EdgeId, f: FaceId) -> Result<bool> {
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        if !surface.is_periodic(k, &domain, dir)? {
+            continue;
+        }
+        let (p_min, p_max) = dir_bounds(&domain, dir);
+        let period = (p_max - p_min).abs();
+        if !(period.is_finite() && period > 0.0) {
+            continue;
+        }
+        let near = 0.01 * period;
+        for &eu in &b.edge(e)?.edgeuses {
+            if eu1::face(b, eu)? != Some(f) {
+                continue;
+            }
+            let Some(trim) = eu1::uv_trim_curve(b, eu)?.0 else {
+                continue;
+            };
+            let ivl = trim.natural_interval();
+            let along = (0..=4).all(|s| {
+                let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(s) / 4.0);
+                trim.evaluate_point(k, t).is_ok_and(|pt| {
+                    let c = if dir == SurfParamType::U { pt.x } else { pt.y };
+                    let d = (c - p_min).rem_euclid(period);
+                    d <= near || period - d <= near
+                })
+            });
+            if along {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Which repairs [`heal_seams_of`] may make.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Plans {
