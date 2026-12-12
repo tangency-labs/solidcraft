@@ -31,8 +31,8 @@ use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
     BreakLinkParams, BreakLinkResult, CopiesParams, CopiesResult, DesignInserted, ExtractParams, ExtractResult, InsertDesignParams,
     InsertDesignResult, JointDeviation, JointDiagnostic, LinkFailure, LinkInfo, LinkModeParams, LinkModeResult, LinkSource, LinksParams, LinksResult,
-    MovedOccurrence, RelinkParams, RelinkResult, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams, SetLinkParametersResult,
-    UpdateLinksParams, UpdateLinksResult,
+    MovedOccurrence, RelinkParams, RelinkResult, RemovedMotionLink, ReplaceWithLinkParams, ReplaceWithLinkResult, SetLinkParametersParams,
+    SetLinkParametersResult, UpdateLinksParams, UpdateLinksResult,
 };
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RELINK_CONTRACT)
         .output(output_schema_for::<RelinkResult>)
         .params(
-        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations and moved_occurrences",
+        "component: id or name of a linked component; path: a saved design (.sc or .json); configuration?: row name or id, null to follow the saved source state (omitted: keep the selection for the same file, otherwise follow the new file); parameters?: {name: expression} (omitted: keep the link's for the same file; null clears them) — replaces the source and linked bodies for all its occurrences, preserving identities and placements; names?: \"keep\" (default) leaves the body names as relinking always did (replaced only when the new source has another number of bodies), \"sync\" takes the new source's body names, renames what other features, materials and appearances keep under the old names with them, and gives the linked feature the source design's name when it still has its component's (component and placement names stay yours; only for the whole component, a placement relinked on its own shows a component made from the new source); occurrence?: one of its placements — when it has others, only that placement comes to show the design, as a placement of the component already linked to it or of a new one under the same parent, keeping its position and joints (component is then the one it shows, previous_component the one it showed); structure?: bool (default: as the link is; true keeps the design's own components as components inside the linked one, as component.insert_design does, false puts every body into the linked component itself; with occurrence it is for a link made new, one that is there stays as it is); flexible?: bool (default: each occurrence as it is; see component.insert_design; with occurrence: that occurrence, which comes rigid without it, since its joints and its pose were its old design's; a joint of this design that is on an occurrence inside it stays where it is, as a frame on the occurrence, and is named in warnings); returns path, previous_path, warnings, joint_errors, joint_conflicts, joint_deviations, moved_occurrences, removed_joints and removed_motion_links (each joint and motion link the relink removed, with why)",
     ),
     CommandSpec::new(
         "component.set_link_parameters",
@@ -6582,7 +6582,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // binds to the wrong face, or a placement that shifts, is named afterwards.
     let relink_joints_before = snapshot_relink_joints(s, comp, None);
     let poses_before = snapshot_occurrence_poses(s);
+    let records_before = RelinkRecords::of(s);
     let (path, geometry_changed, mut warnings, _) = take_design(s, comp, &link, &file, configuration, keep, sync, cmd)?;
+    // Every joint and motion link the relink removed is named, with why.
+    let (removed_joints, removed_motion_links) = records_before.removed(s, &mut warnings);
     // Report the solver's diagnostics and any per-joint frame deviations or occurrence pose
     // displacements caused by the relink. A resolved joint can still bind to the wrong face
     // when a new source reuses the same carried face name; the deviation check catches that.
@@ -6606,9 +6609,73 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             joint_conflicts,
             joint_deviations,
             moved_occurrences,
+            removed_joints,
+            removed_motion_links,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// The joints and motion links of the design before a relink, read so the ones it removes can be
+/// named afterwards.
+struct RelinkRecords {
+    /// Each joint: id, name and the occurrences it needs.
+    joints: Vec<(u64, String, Vec<u64>)>,
+    links: Vec<(u64, usize, u64, usize)>,
+    occurrences: std::collections::BTreeMap<u64, String>,
+}
+
+impl RelinkRecords {
+    fn of(s: &Session) -> Self {
+        let joints = s.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.a.occurrences().chain(j.b.occurrences()).collect())).collect();
+        let links = s.doc.assembly.links.iter().map(|l| (l.a, l.ia, l.b, l.ib)).collect();
+        let occurrences = s.doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+        RelinkRecords { joints, links, occurrences }
+    }
+
+    /// The joints and motion links that were there before and are gone now, with why. Each is
+    /// named in `warnings` too, unless a warning already says that joint went.
+    fn removed(&self, s: &Session, warnings: &mut Vec<String>) -> (Vec<JointDiagnostic>, Vec<RemovedMotionLink>) {
+        let alive: std::collections::BTreeSet<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
+        let placed: std::collections::BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+        let mut joints = Vec::new();
+        for (id, name, needs) in self.joints.iter().filter(|(id, ..)| !alive.contains(id)) {
+            let mut gone: Vec<&str> =
+                needs.iter().filter(|o| !placed.contains(o)).map(|o| self.occurrences.get(o).map_or("an occurrence", String::as_str)).collect();
+            gone.sort_unstable();
+            gone.dedup();
+            let why = if gone.is_empty() {
+                "the linked design no longer has this joint here".to_string()
+            } else {
+                format!("the part it was on ({}) is no longer in the linked design", gone.join(", "))
+            };
+            // The sync of a link that keeps its design's components names those already.
+            let named = format!("joint {name} went with the component it was on");
+            if !warnings.iter().any(|w| w.starts_with(&named)) {
+                warnings.push(format!("joint {name} was removed: {why}"));
+            }
+            joints.push(JointDiagnostic { joint: *id, name: name.clone(), why });
+        }
+        let name_of = |id: u64| self.joints.iter().find(|(j, ..)| *j == id).map_or_else(String::new, |(_, name, _)| name.clone());
+        let now: std::collections::BTreeSet<(u64, usize, u64, usize)> = s.doc.assembly.links.iter().map(|l| (l.a, l.ia, l.b, l.ib)).collect();
+        let mut links = Vec::new();
+        for &(a, ia, b, ib) in &self.links {
+            if now.contains(&(a, ia, b, ib)) {
+                continue;
+            }
+            let (a_name, b_name) = (name_of(a), name_of(b));
+            let lost: Vec<&str> =
+                [(a, a_name.as_str()), (b, b_name.as_str())].into_iter().filter(|(id, _)| !alive.contains(id)).map(|(_, n)| n).collect();
+            let why = if lost.is_empty() {
+                "the linked design no longer has this motion link".to_string()
+            } else {
+                format!("it went with joint {}", lost.join(" and "))
+            };
+            warnings.push(format!("motion link {a_name} -> {b_name} was removed: {why}"));
+            links.push(RemovedMotionLink { a, a_name, b, b_name, why });
+        }
+        (joints, links)
+    }
 }
 
 /// `names: "sync"`: the linked bodies, by position, take the names the new source gives them,
@@ -7060,6 +7127,7 @@ fn relink_placement(
     let old = s.model.state();
     let relink_joints_before = snapshot_relink_joints(s, comp, Some(occurrence));
     let poses_before = snapshot_occurrence_poses(s);
+    let records_before = RelinkRecords::of(s);
     // A joint of this design on an occurrence inside this one is on an occurrence the old link
     // keeps, which the new design does not have: it stays where it is, as a frame on this
     // occurrence, and is named so its face can be picked again.
@@ -7223,6 +7291,7 @@ fn relink_placement(
             })
             .filter_map(|r| r.warning.as_ref().map(|w| format!("`{}` worked before this relink and now warns: {w}", r.name))),
     );
+    let (removed_joints, removed_motion_links) = records_before.removed(s, &mut warnings);
     let (mut joint_errors, joint_conflicts) = joint_diagnostics(s, &mut warnings);
     let joint_deviations = relink_joint_deviations(s, &relink_joints_before, &mut warnings, &mut joint_errors);
     let moved_occurrences = relink_moved_occurrences(s, &poses_before, &mut warnings);
@@ -7241,6 +7310,8 @@ fn relink_placement(
             joint_conflicts,
             joint_deviations,
             moved_occurrences,
+            removed_joints,
+            removed_motion_links,
             param_warnings: Vec::new(),
         },
     )
@@ -7523,6 +7594,17 @@ fn take_design(
     let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
     s.refresh();
+    // A face the new design names otherwise (its feature made again, a STEP imported again) is
+    // found again where it was, so a joint on it is not lost; a face that still has its name, or
+    // one with no face where it was, stays as it is.
+    let own: std::collections::BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| s.doc.component_within(o.component, comp)).map(|o| o.id).collect();
+    let found_again = extract::recover_lost_joint_faces(s, &as_it_was, link.feature, &own);
+    if !found_again.is_empty() {
+        warnings.push(format!(
+            "{} named a face the new design calls otherwise: it is on the face at the same place now; check it",
+            found_again.join(", ")
+        ));
+    }
     Ok((path, geometry_changed, warnings, kept))
 }
 

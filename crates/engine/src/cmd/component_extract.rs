@@ -330,11 +330,21 @@ fn renamed(old: &ModelState, new: &[&ModelBody], name: &str, near: Vec3) -> Opti
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
 /// the same faces of the linked bodies (Import feature `import`).
 pub(super) fn rename_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTreeSet<u64>) {
-    rename_joint_faces_on(s, old, &|b| b.feature == import, own);
+    rename_joint_faces_on(s, old, &|b| b.feature == import, own, false);
 }
 
-/// [`rename_joint_faces`] onto the bodies `new` picks.
-fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelBody) -> bool, own: &BTreeSet<u64>) {
+/// The joints and joint origins on the placements `own` that no longer find their face or edge
+/// on the bodies of Import feature `import` (the linked design names it otherwise now: its
+/// feature was made again, a STEP imported again) take the name of the face or edge at the same
+/// place, as [`rename_joint_faces`] gives them. One that still finds its face is left as it is,
+/// and one with no face at that place stays in error. Returns the names of those moved.
+pub(super) fn recover_lost_joint_faces(s: &mut Session, old: &ModelState, import: u64, own: &BTreeSet<u64>) -> Vec<String> {
+    rename_joint_faces_on(s, old, &|b| b.feature == import, own, true)
+}
+
+/// [`rename_joint_faces`] onto the bodies `new` picks; with `lost_only`, only for the origins that
+/// no longer resolve. Returns the joints (and joint origins) whose names changed.
+fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelBody) -> bool, own: &BTreeSet<u64>, lost_only: bool) -> Vec<String> {
     use solidcraft_doc::joints::{Coupling, JointOrigin, Size, Snap, cam::CamProfile};
     let state = s.model.state();
     let linked: Vec<&ModelBody> = state.bodies.iter().filter(|b| new(b)).collect();
@@ -343,8 +353,10 @@ fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelB
             *name = new;
         }
     };
+    let doc = s.doc.clone();
+    let resolves = |o: &JointOrigin| solidcraft_doc::joints::resolve_origin(&doc, &state, o).is_ok();
     let fix = |o: &mut JointOrigin| {
-        if own.contains(&o.part()) {
+        if own.contains(&o.part()) && !(lost_only && resolves(o)) {
             let near = match &o.snap {
                 Snap::FaceCenter { pick, .. } | Snap::CircleCenter { pick, .. } | Snap::Edge { pick, .. } => *pick,
                 _ => Vec3::ZERO,
@@ -376,15 +388,23 @@ fn rename_joint_faces_on(s: &mut Session, old: &ModelState, new: &dyn Fn(&ModelB
                 && own.contains(occurrence)
             {
                 for name in names.iter_mut() {
-                    rename(name, Vec3::ZERO);
+                    if !(lost_only && linked.iter().any(|b| solidcraft_doc::naming::find_edge(b, name, Vec3::ZERO).is_ok())) {
+                        rename(name, Vec3::ZERO);
+                    }
                 }
             }
         }
     }
+    let joints = asm.joints.iter().filter(|j| doc.assembly.joints.iter().any(|was| was.id == j.id && was != *j)).map(|j| format!("joint {}", j.name));
+    let origins = asm.origins.iter().filter(|o| !doc.assembly.origins.iter().any(|was| was == *o)).map(|o| format!("joint origin {}", o.name));
+    let moved: Vec<String> = joints.chain(origins).collect();
+    // Let go of the copy before the design is written, so it is not copied again.
+    drop(doc);
     if asm != s.doc.assembly {
         s.doc_mut().assembly = asm;
         super::super::joints::resolve(s);
     }
+    moved
 }
 
 /// A component that can leave the design, and what goes with it.
@@ -1772,7 +1792,7 @@ fn bring_history(
     next.refresh();
     let own: BTreeSet<u64> = next.doc.occurrences.iter().filter(|o| o.component == comp).map(|o| o.id).collect();
     let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
-    rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own);
+    rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     next.refresh();
     out.warnings.extend(before.check(&next, cmd, &name).map_err(text)?);
     out.features = next.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect();
