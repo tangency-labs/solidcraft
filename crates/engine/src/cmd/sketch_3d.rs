@@ -716,6 +716,26 @@ fn lift_point(s: &mut Session, p: &Value, cmd: &str, point: &str) -> Result<Valu
     reply(cmd, Move3dResult { moved: n, curves, wire, index: Some(k), sketch: info, param_warnings: Vec::new() })
 }
 
+/// Route midpoint to the spatial solver when either operand is 3D.
+pub(super) fn midpoint_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {
+    if s.sheet_sketching() {
+        return Ok(None);
+    }
+    let a = p.get("point").or_else(|| p.get("a")).and_then(Value::as_str);
+    let b = p.get("line").or_else(|| p.get("b")).and_then(Value::as_str);
+    let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
+    let id = sketch_store::target(s, p, cmd)?;
+    let sk = sketch_store::read(&s.doc, id)?;
+    if ![a, b].iter().any(|r| is_3d(sk, r)) {
+        return Ok(None);
+    }
+    let (point, line) = if sk.point_operand(a).is_some() && sk.is_line_operand(b) { (a, b) } else { (b, a) };
+    let point = sk.point_operand(point).ok_or_else(|| bad(cmd, "midpoint needs a point and a straight line"))?;
+    let kind = WireConstraintKind::Midpoint { p: point, line: line.to_string() };
+    let (ids, info) = add_3d(s, p, cmd, vec![kind])?;
+    Ok(Some(json!({"constraint": ids.first(), "sketch": info})))
+}
+
 /// `sketch.constraint.coincident` on 3D refs, including model edges and projected vertices.
 /// `None` when neither operand is 3D, for the planar command.
 pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Value>> {

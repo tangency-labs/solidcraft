@@ -444,6 +444,11 @@ pub mod values {
         V::of([p.x, p.y, p.z])
     }
 
+    /// Three coordinate residuals holding a point at a line midpoint.
+    pub fn midpoint<T: Num>(p: V<T>, a: V<T>, b: V<T>) -> [T; 3] {
+        (p - (a + b).scale(T::num(0.5))).xyz()
+    }
+
     /// Point-on-curve residuals: two operands define a line, three a circle.
     /// Malformed operand lists return a nonfinite residual for the solver to reject.
     pub fn point_on_curve<T: Num>(p: V<T>, curve: &[V<T>]) -> Vec<T> {
