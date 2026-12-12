@@ -169,6 +169,11 @@ pub(crate) mod parameter_sweep {
     #[path = "parameter_sweep_tests.rs"]
     mod tests;
 }
+#[path = "."]
+pub(crate) mod parts {
+    #[path = "countersunk_insert_tests.rs"]
+    mod countersunk_insert_tests;
+}
 pub(crate) mod render {
     mod light_union_tests;
 }
