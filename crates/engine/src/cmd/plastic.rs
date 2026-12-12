@@ -889,6 +889,32 @@ mod tests {
         assert!(rel(v0 - volume(&mut g), want) < 1e-6, "{} {want}", v0 - volume(&mut g));
     }
 
+    /// A rule reads a bare number beside a parameter in the design's unit, as a feature does
+    /// (#9015): in an inch design with `w` at 0.2 in, a clearance of `w - 0.19` is 0.01 in
+    /// (0.254 mm), not 5.08 mm less 0.19 mm, and a groove widens by it.
+    #[test]
+    fn a_rule_reads_a_bare_number_beside_a_parameter_in_the_designs_unit() {
+        let grooved = |thickness: &str, clearance: &str| {
+            let mut s = Session::default();
+            run(&mut s, "document.units", json!({"units": "in"}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+            let reply = run(&mut s, "plastic.manage_rules", json!({"name": "P", "thickness": thickness, "clearance": clearance, "active": true}));
+            run(&mut s, "solid.box", json!({"length": "80 mm", "width": "50 mm", "height": "30 mm", "corner": [0, 0, 0]}));
+            run(&mut s, "solid.shell", json!({"faces": [[40, 25, 30]], "thickness": "2 mm"}));
+            let v0 = volume(&mut s);
+            run(&mut s, "plastic.lip", json!({"face": [1, 25, 30], "width": "1 mm", "height": "2 mm", "type": "groove", "side": "outside"}));
+            let values = &reply["rule"]["values"];
+            (values["thickness"].as_f64().unwrap_or(f64::NAN), values["clearance"].as_f64().unwrap_or(f64::NAN), v0 - volume(&mut s))
+        };
+        let (thickness, clearance, cut) = grooved("w - 0.1", "w - 0.19");
+        assert!((thickness - 2.54).abs() < 1e-9 && (clearance - 0.254).abs() < 1e-9, "{thickness} mm thick, clearance {clearance} mm");
+        // Width and depth grow by the clearance: (80·50 − (78 − 2·0.254)(48 − 2·0.254))·(2 + 0.254).
+        let want = (4000.0 - 77.492 * 47.492) * 2.254;
+        assert!(rel(cut, want) < 1e-6, "{cut} {want}");
+        let (_, _, explicit) = grooved("0.1 in", "0.01 in");
+        assert!(rel(cut, explicit) < 1e-9, "{cut} {explicit}");
+    }
+
     /// When two bodies touch flush, `plastic.boss`, `plastic.snap_fit`, and `plastic.rest` with
     /// `body` and no explicit `direction` must read the outward face normal from the named body,
     /// not an earlier touching body whose face normal points the opposite way.

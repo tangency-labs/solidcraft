@@ -628,6 +628,27 @@ fn rules_are_parameters() {
     assert!(s.execute("sheet.manage_rules", &json!({"name": "Bad", "k_factor": 3})).is_err());
 }
 
+/// A rule reads a bare number beside a parameter or `Thickness` in the design's unit, as a
+/// feature does (#9015): in an inch design with `w` at 0.2 in, `w - 0.15` is a 0.05 in (1.27 mm)
+/// sheet, not 5.08 mm less 0.15 mm, and `Thickness + 0.01` adds 0.01 in.
+#[test]
+fn a_rule_reads_a_bare_number_beside_a_parameter_in_the_designs_unit() {
+    let built = |thickness: &str, bend_radius: &str| {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        let reply = run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": thickness, "bend_radius": bend_radius, "active": true}));
+        base(&mut s, 100.0, 60.0);
+        let values = (reply["values"]["thickness"].as_f64().unwrap_or(f64::NAN), reply["values"]["bend_radius"].as_f64().unwrap_or(f64::NAN));
+        (values, volume(&mut s))
+    };
+    let ((thickness, bend_radius), v) = built("w - 0.15", "Thickness + 0.01");
+    assert!((thickness - 1.27).abs() < 1e-9 && (bend_radius - 1.524).abs() < 1e-9, "{thickness} mm thick, bend radius {bend_radius} mm");
+    assert!(rel(v, 100.0 * 60.0 * 1.27) < 1e-9, "a 100 x 60 mm sheet 1.27 mm thick, not {v} mm³");
+    let ((explicit, explicit_radius), _) = built("0.05 in", "Thickness + 0.01 in");
+    assert!((explicit - thickness).abs() < 1e-9 && (explicit_radius - bend_radius).abs() < 1e-9, "{explicit} {explicit_radius}");
+}
+
 /// A refused rule names the value at fault and its range (#9625): a thickness too large is not
 /// "not positive", and a negative bend radius is not blamed on the K-factor (or the other way).
 #[test]

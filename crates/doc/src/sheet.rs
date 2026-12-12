@@ -533,14 +533,14 @@ impl Document {
         let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
         let t = match thickness {
             Some(t) => t,
-            None => expr::eval_with(&r.thickness, &look)?.to_kind(Kind::Length)?,
+            None => self.rule_expr(&r.thickness, &look, Kind::Length)?,
         };
         if !(t > 0.0 && t < MAX_SHEET_THICKNESS) {
             return Err(DocError::Invalid("the sheet thickness must be more than 0 and less than 10000 mm".into()));
         }
         let with_t = |e: &str, k: Kind| -> Result<f64> {
             let f = |n: &str| if n == "Thickness" { Ok(Value::length(t)) } else { look(n) };
-            expr::eval_with(e, &f)?.to_kind(k)
+            self.rule_expr(e, &f, k)
         };
         let method = UnfoldMethod::parse(&r.unfold_method)
             .ok_or_else(|| DocError::Invalid(format!("unknown unfold method `{}` (k_factor, deduction or allowance)", r.unfold_method)))?;
