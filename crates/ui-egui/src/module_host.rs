@@ -19,6 +19,7 @@ use std::sync::mpsc::Sender;
 #[derive(Default)]
 pub(super) struct DesktopState {
     presentation: PresentationState,
+    dispatch_context: Option<egui::Context>,
     selection_filter: std::cell::RefCell<Option<crate::ui_intent::Described>>,
     unplaced: BTreeSet<Role>,
     agent: agent::AgentView,
@@ -114,6 +115,47 @@ impl Host for DesktopHost<'_> {
 }
 
 impl SolveApp {
+    /// Snapshot for the OS menu bar, including its bounded recent-file list and the
+    /// bindings it can query while the menu remains installed.
+    pub fn native_menu_description(&self, recent: &[String]) -> Option<(crate::ui_intent::Node, crate::MenuBindings)> {
+        Some(crate::modules::app_menu::AppMenu::new().ok()?.native(self, recent))
+    }
+
+    pub(crate) fn app_menu_rows(&self, name: &str) -> Vec<crate::ui_kit::Item> {
+        let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        self.ui_runtime
+            .describe_matching(self, |id| id.as_str() == "app_menu")
+            .modules
+            .first()
+            .map(|m| {
+                let mut rows = crate::ui_kit::present::app_menu::rows(m, name);
+                command_ids(&mut rows);
+                rows
+            })
+            .unwrap_or_default()
+    }
+
+    /// Popup and OS events enter the ordered queue. Home also needs to drain it,
+    /// even though that page has no status-line host.
+    pub fn activate_menu_item(&mut self, ctx: &egui::Context, item: &crate::ui_kit::Item) {
+        use crate::ui_intent::{Act, Intent, NodeId, Phase};
+        if !item.enabled {
+            return;
+        }
+        let Some(path) = item.aliases.iter().find_map(|s| s.strip_prefix("intent:")) else { return };
+        let Ok(node) = NodeId::new(path) else { return };
+        let intent = Intent { node, instance: InstanceEpoch { module: "app_menu".into(), instance: 0 }, act: Act::Activate, phase: Phase::Commit };
+        if self.ui_runtime.post().post(intent).is_ok() {
+            self.apply_module_intents(ctx);
+        }
+    }
+
+    pub(crate) fn run_menu_help(&mut self, item: &str) {
+        if let Some(ctx) = self.module_presentation.dispatch_context.clone() {
+            crate::help::run(self, &ctx, item);
+        }
+    }
+
     /// These two Classic menus are placed by their surrounding ribbon or navigation bar.
     pub(crate) fn selection_filter_rows(&self, placement: selection_filter::Placement) -> Vec<crate::ui_kit::Item> {
         let frame = self.ui_runtime.describe_matching(self, |id| id.as_str() == "selection_filter");
@@ -207,29 +249,30 @@ impl SolveApp {
         let cached = |id: &ModuleId| painted(state.painted) && self.ui_runtime.visible.contains(id) && self.module_wanted(id.as_str());
         // The search editor paints at its ribbon anchor, after the module host lays out the status bar.
         let search_shown = |id: &ModuleId| id.as_str() == "search" && !self.home.open && painted(state.search_painted);
+        let menu_shown = window_visible
+            && (self.native_file_menu || self.help.menu || ctx.data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")) == Some(true)));
         let viewport_shown = |id: &ModuleId| match id.as_str() {
             "viewport_overlay" => !self.home.open && painted(state.overlay_painted),
             "notices" => self.home.open == state.notices_home && painted(state.notices_painted),
             _ => false,
         };
+        let shown = |id: &ModuleId| search_shown(id) || viewport_shown(id) || (id.as_str() == "app_menu" && menu_shown);
         let search = state.search.iter().filter(|m| selected(&m.module) && search_shown(&m.module));
         // The selection filter is shown while one of its menus (ribbon or navigation bar) is on screen.
         let filter_shown = painted(state.painted) && !self.home.open && !solidcraft_ui_registry::handles("intent:selection_filter/").is_empty();
         let filter = state.selection_filter.borrow();
         let visible_filter = filter.iter().filter(|m| filter_shown && selected(&m.module));
-        let other = self.ui_runtime.describe_matching(self, |id| {
+        let mut other = self.ui_runtime.describe_matching(self, |id| {
             selected(id)
                 && !cached(id)
                 && !(search_shown(id) && state.search.is_some())
                 && !(id.as_str() == "selection_filter" && filter_shown)
-                && (query.all || query.module.is_some() || search_shown(id) || viewport_shown(id))
+                && (query.all || query.module.is_some() || shown(id))
         });
+        // Keep the command catalog ahead of menu placements of the same commands in the agent response.
+        other.modules.sort_by_key(|m| m.role == Role::AppMenu);
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
-        let modules = visible
-            .chain(search)
-            .chain(visible_filter)
-            .map(|m| (m, true))
-            .chain(other.modules.iter().map(|m| (m, search_shown(&m.module) || viewport_shown(&m.module))));
+        let modules = visible.chain(search).chain(visible_filter).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
     }
 
@@ -302,6 +345,10 @@ impl SolveApp {
         let mut found: Vec<_> = nodes
             .iter()
             .filter_map(|path| {
+                // A preceding intent can add a recent file after this snapshot.
+                if path.starts_with("app_menu/file/file.open_recent/") && path.rsplit('/').next().is_some_and(|id| id.starts_with("recent:")) {
+                    return Some(serde_json::json!({"command":"ui.file.open_recent"}));
+                }
                 crate::modules::command_search::result_command(path)
                     .map(|c| serde_json::json!({"command": c.id, "params": null}))
                     .or_else(|| crate::modules::command_search::typed_step(path, queries.clone()))
@@ -353,6 +400,7 @@ impl SolveApp {
             state.painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
         }
         let mut host = DesktopHost { ui, ctx, state, presented: false, status_rect: None };
+        self.module_presentation.dispatch_context = Some(ctx.clone());
         self.notice_frame.ctx = Some(ctx.clone());
         let mut report = rt.frame(self, &mut host);
         self.notice_frame.ctx = None;
@@ -389,5 +437,15 @@ fn status_spoken(node: &str, shown: &str) -> Option<String> {
         "status/units" => Some(solidcraft_ui_text::format("browser.units", &[("units", shown)])),
         "status/navigation" => Some(solidcraft_ui_text::format("status.navigation", &[("mapping", shown)])),
         _ => None,
+    }
+}
+
+/// Node ids are lower case; a row the host runs as a command carries the command's own id.
+fn command_ids(rows: &mut [crate::ui_kit::Item]) {
+    for row in rows {
+        if row.id == "ui.appbarcustomize" {
+            row.id = "ui.appBarCustomize".into();
+        }
+        command_ids(&mut row.children);
     }
 }

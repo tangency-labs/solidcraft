@@ -4,14 +4,14 @@ use super::{Presenter, widget_id};
 use crate::{GridPin, Item, Menu, MenuAnchor};
 use egui::Ui;
 
-struct Entries<'a> {
-    instance: &'a InstanceEpoch,
-    nodes: std::collections::HashMap<String, &'a Node>,
+pub(super) struct Entries<'a> {
+    pub(super) instance: &'a InstanceEpoch,
+    pub(super) nodes: std::collections::HashMap<String, &'a Node>,
 }
 
 /// The single bridge to the kit's menu vocabulary. Embedded values use the same editor as a form.
 impl<'a> Entries<'a> {
-    fn item(&mut self, node: &'a Node) -> Option<Item> {
+    pub(super) fn item(&mut self, node: &'a Node) -> Option<Item> {
         if *availability(node) == Availability::Hidden {
             return None;
         }

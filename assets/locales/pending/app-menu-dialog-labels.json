@@ -1,0 +1,395 @@
+{
+  "en": {
+    "app_menu.close_report": "Close the issue report first.",
+    "app_menu.document_metadata.dialog": "Design Properties…",
+    "app_menu.drawing_export.title.dialog": "Export Drawing…",
+    "app_menu.drawing_print.menu.dialog": "Print…",
+    "app_menu.drawing_set.dialog": "Drawing Settings…",
+    "app_menu.file.package.dialog": "Package…",
+    "app_menu.keyboard_shortcuts.dialog": "Keyboard Shortcuts…",
+    "app_menu.new_drawing_file.dialog": "New Drawing File…",
+    "app_menu.open.dialog": "Open…",
+    "app_menu.plugins.dialog": "Plugins…",
+    "app_menu.preferences.dialog": "Preferences…",
+    "app_menu.save_as.dialog": "Save As…"
+  },
+  "ar": {
+    "app_menu.close_report": "أغلق بلاغ المشكلة أولاً.",
+    "app_menu.document_metadata.dialog": "خصائص التصميم…",
+    "app_menu.drawing_export.title.dialog": "تصدير الرسم…",
+    "app_menu.drawing_print.menu.dialog": "طباعة…",
+    "app_menu.drawing_set.dialog": "إعدادات اللوحة…",
+    "app_menu.file.package.dialog": "حزمة…",
+    "app_menu.keyboard_shortcuts.dialog": "الاختصارات…",
+    "app_menu.new_drawing_file.dialog": "ملف لوحة جديد…",
+    "app_menu.open.dialog": "فتح…",
+    "app_menu.plugins.dialog": "الإضافات…",
+    "app_menu.preferences.dialog": "التفضيلات…",
+    "app_menu.save_as.dialog": "حفظ باسم…"
+  },
+  "bg": {
+    "app_menu.document_metadata.dialog": "Свойства на дизайна…",
+    "app_menu.keyboard_shortcuts.dialog": "Клавишни комбинации…",
+    "app_menu.open.dialog": "Отваряне…",
+    "app_menu.plugins.dialog": "Добавки…",
+    "app_menu.preferences.dialog": "Предпочитания…",
+    "app_menu.save_as.dialog": "Запазване като…"
+  },
+  "bs": {
+    "app_menu.document_metadata.dialog": "Svojstva dizajna…",
+    "app_menu.keyboard_shortcuts.dialog": "Prečice na tastaturi…",
+    "app_menu.open.dialog": "Otvori…",
+    "app_menu.plugins.dialog": "Proširenja…",
+    "app_menu.preferences.dialog": "Postavke…",
+    "app_menu.save_as.dialog": "Sačuvaj kao…"
+  },
+  "ca": {
+    "app_menu.document_metadata.dialog": "Propietats del disseny…",
+    "app_menu.drawing_export.title.dialog": "Exportar dibuix…",
+    "app_menu.drawing_print.menu.dialog": "Imprimir…",
+    "app_menu.drawing_set.dialog": "Ajustos del dibuix…",
+    "app_menu.keyboard_shortcuts.dialog": "Dreceres de teclat…",
+    "app_menu.open.dialog": "Obrir…",
+    "app_menu.plugins.dialog": "Complements…",
+    "app_menu.preferences.dialog": "Preferències…",
+    "app_menu.save_as.dialog": "Desar com a…"
+  },
+  "cs": {
+    "app_menu.document_metadata.dialog": "Vlastnosti návrhu…",
+    "app_menu.drawing_export.title.dialog": "Exportovat výkres…",
+    "app_menu.drawing_print.menu.dialog": "Tisk…",
+    "app_menu.drawing_set.dialog": "Nastavení výkresu…",
+    "app_menu.file.package.dialog": "Zabalit…",
+    "app_menu.keyboard_shortcuts.dialog": "Klávesové zkratky…",
+    "app_menu.open.dialog": "Otevřít…",
+    "app_menu.plugins.dialog": "Moduly plug-in…",
+    "app_menu.preferences.dialog": "Předvolby…",
+    "app_menu.save_as.dialog": "Uložit jako…"
+  },
+  "da": {
+    "app_menu.document_metadata.dialog": "Designegenskaber…",
+    "app_menu.drawing_export.title.dialog": "Eksportér tegning…",
+    "app_menu.drawing_print.menu.dialog": "Udskriv…",
+    "app_menu.drawing_set.dialog": "Tegningsindstillinger…",
+    "app_menu.keyboard_shortcuts.dialog": "Tastaturgenveje…",
+    "app_menu.open.dialog": "Åbn…",
+    "app_menu.plugins.dialog": "Plugins…",
+    "app_menu.preferences.dialog": "Indstillinger…",
+    "app_menu.save_as.dialog": "Gem som…"
+  },
+  "de": {
+    "app_menu.close_report": "Schließen Sie zuerst den Fehlerbericht.",
+    "app_menu.document_metadata.dialog": "Konstruktionseigenschaften…",
+    "app_menu.drawing_export.title.dialog": "Zeichnung exportieren…",
+    "app_menu.drawing_print.menu.dialog": "Drucken…",
+    "app_menu.drawing_set.dialog": "Zeichnungseinstellungen…",
+    "app_menu.file.package.dialog": "Paketieren…",
+    "app_menu.keyboard_shortcuts.dialog": "Tastenkürzel…",
+    "app_menu.new_drawing_file.dialog": "Neue Zeichnungsdatei…",
+    "app_menu.open.dialog": "Öffnen…",
+    "app_menu.plugins.dialog": "Erweiterungen…",
+    "app_menu.preferences.dialog": "Einstellungen…",
+    "app_menu.save_as.dialog": "Speichern unter…"
+  },
+  "es": {
+    "app_menu.document_metadata.dialog": "Propiedades del diseño…",
+    "app_menu.drawing_export.title.dialog": "Exportar dibujo…",
+    "app_menu.drawing_print.menu.dialog": "Imprimir…",
+    "app_menu.drawing_set.dialog": "Ajustes del dibujo…",
+    "app_menu.keyboard_shortcuts.dialog": "Atajos de teclado…",
+    "app_menu.open.dialog": "Abrir…",
+    "app_menu.plugins.dialog": "Complementos…",
+    "app_menu.preferences.dialog": "Preferencias…",
+    "app_menu.save_as.dialog": "Guardar como…"
+  },
+  "eu": {
+    "app_menu.document_metadata.dialog": "Diseinuaren propietateak…"
+  },
+  "fi": {
+    "app_menu.document_metadata.dialog": "Mallin ominaisuudet…",
+    "app_menu.drawing_export.title.dialog": "Vie piirustus…",
+    "app_menu.drawing_print.menu.dialog": "Tulosta…",
+    "app_menu.drawing_set.dialog": "Piirustuksen asetukset…",
+    "app_menu.keyboard_shortcuts.dialog": "Pikanäppäimet…",
+    "app_menu.open.dialog": "Avaa…",
+    "app_menu.plugins.dialog": "Laajennukset…",
+    "app_menu.preferences.dialog": "Asetukset…",
+    "app_menu.save_as.dialog": "Tallenna nimellä…"
+  },
+  "fr": {
+    "app_menu.document_metadata.dialog": "Propriétés de la conception…",
+    "app_menu.drawing_export.title.dialog": "Exporter le dessin…",
+    "app_menu.drawing_print.menu.dialog": "Imprimer…",
+    "app_menu.drawing_set.dialog": "Paramètres du dessin…",
+    "app_menu.keyboard_shortcuts.dialog": "Raccourcis clavier…",
+    "app_menu.open.dialog": "Ouvrir…",
+    "app_menu.plugins.dialog": "Plugins…",
+    "app_menu.preferences.dialog": "Préférences…",
+    "app_menu.save_as.dialog": "Enregistrer sous…"
+  },
+  "gl": {
+    "app_menu.document_metadata.dialog": "Propiedades do deseño…",
+    "app_menu.keyboard_shortcuts.dialog": "Atallos de teclado…",
+    "app_menu.open.dialog": "Abrir…",
+    "app_menu.plugins.dialog": "Complementos…",
+    "app_menu.preferences.dialog": "Preferencias…",
+    "app_menu.save_as.dialog": "Gardar como…"
+  },
+  "he": {
+    "app_menu.close_report": "יש לסגור תחילה את דיווח התקלה.",
+    "app_menu.document_metadata.dialog": "מאפייני תכן…",
+    "app_menu.drawing_export.title.dialog": "ייצוא שרטוט…",
+    "app_menu.drawing_print.menu.dialog": "הדפסה…",
+    "app_menu.drawing_set.dialog": "הגדרות שרטוט…",
+    "app_menu.file.package.dialog": "אריזה…",
+    "app_menu.keyboard_shortcuts.dialog": "קיצורי מקלדת…",
+    "app_menu.new_drawing_file.dialog": "קובץ שרטוט חדש…",
+    "app_menu.open.dialog": "פתיחה…",
+    "app_menu.plugins.dialog": "תוספים…",
+    "app_menu.preferences.dialog": "העדפות…",
+    "app_menu.save_as.dialog": "שמירה בשם…"
+  },
+  "hr": {
+    "app_menu.document_metadata.dialog": "Svojstva dizajna…",
+    "app_menu.keyboard_shortcuts.dialog": "Tipkovnički prečaci…",
+    "app_menu.open.dialog": "Otvori…",
+    "app_menu.plugins.dialog": "Proširenja…",
+    "app_menu.preferences.dialog": "Postavke…",
+    "app_menu.save_as.dialog": "Spremi kao…"
+  },
+  "hu": {
+    "app_menu.document_metadata.dialog": "Terv tulajdonságai…",
+    "app_menu.keyboard_shortcuts.dialog": "Billentyűparancsok…",
+    "app_menu.open.dialog": "Megnyitás…",
+    "app_menu.plugins.dialog": "Bővítmények…",
+    "app_menu.preferences.dialog": "Beállítások…",
+    "app_menu.save_as.dialog": "Mentés másként…"
+  },
+  "id": {
+    "app_menu.document_metadata.dialog": "Properti Desain…",
+    "app_menu.keyboard_shortcuts.dialog": "Pintasan Keyboard…",
+    "app_menu.open.dialog": "Buka…",
+    "app_menu.plugins.dialog": "Plugin…",
+    "app_menu.preferences.dialog": "Preferensi…",
+    "app_menu.save_as.dialog": "Simpan Sebagai…"
+  },
+  "it": {
+    "app_menu.document_metadata.dialog": "Proprietà del progetto…",
+    "app_menu.drawing_export.title.dialog": "Esporta disegno…",
+    "app_menu.drawing_print.menu.dialog": "Stampa…",
+    "app_menu.drawing_set.dialog": "Impostazioni del disegno…",
+    "app_menu.keyboard_shortcuts.dialog": "Scorciatoie da tastiera…",
+    "app_menu.open.dialog": "Apri…",
+    "app_menu.plugins.dialog": "Plugin…",
+    "app_menu.preferences.dialog": "Preferenze…",
+    "app_menu.save_as.dialog": "Salva con nome…"
+  },
+  "ja": {
+    "app_menu.close_report": "先に問題レポートを閉じてください。",
+    "app_menu.document_metadata.dialog": "デザインのプロパティ…",
+    "app_menu.drawing_export.title.dialog": "図面をエクスポート…",
+    "app_menu.drawing_print.menu.dialog": "印刷…",
+    "app_menu.drawing_set.dialog": "図面設定…",
+    "app_menu.file.package.dialog": "パッケージ…",
+    "app_menu.keyboard_shortcuts.dialog": "キーボードショートカット…",
+    "app_menu.new_drawing_file.dialog": "新しい図面ファイル…",
+    "app_menu.open.dialog": "開く…",
+    "app_menu.plugins.dialog": "プラグイン…",
+    "app_menu.preferences.dialog": "環境設定…",
+    "app_menu.save_as.dialog": "名前を付けて保存…"
+  },
+  "ka": {
+    "app_menu.document_metadata.dialog": "პროექტის თვისებები…",
+    "app_menu.drawing_export.title.dialog": "ნახაზის ექსპორტირება…",
+    "app_menu.drawing_print.menu.dialog": "ბეჭდვა…",
+    "app_menu.drawing_set.dialog": "ნახაზის პარამეტრები…",
+    "app_menu.keyboard_shortcuts.dialog": "კლავიატურის მალსახმობები…",
+    "app_menu.open.dialog": "გახსნა…",
+    "app_menu.plugins.dialog": "პლაგინები…",
+    "app_menu.preferences.dialog": "პარამეტრები…",
+    "app_menu.save_as.dialog": "შენახვა როგორც…"
+  },
+  "ko": {
+    "app_menu.close_report": "먼저 문제 보고서를 닫으세요.",
+    "app_menu.document_metadata.dialog": "설계 속성…",
+    "app_menu.drawing_export.title.dialog": "도면 내보내기…",
+    "app_menu.drawing_print.menu.dialog": "인쇄…",
+    "app_menu.drawing_set.dialog": "도면 설정…",
+    "app_menu.file.package.dialog": "패키지…",
+    "app_menu.keyboard_shortcuts.dialog": "키보드 단축키…",
+    "app_menu.new_drawing_file.dialog": "새 도면 파일…",
+    "app_menu.open.dialog": "열기…",
+    "app_menu.plugins.dialog": "플러그인…",
+    "app_menu.preferences.dialog": "환경 설정…",
+    "app_menu.save_as.dialog": "다른 이름으로 저장…"
+  },
+  "lo": {
+    "app_menu.document_metadata.dialog": "ຄຸນສົມບັດຂອງແບບ…",
+    "app_menu.keyboard_shortcuts.dialog": "ປຸ່ມລັດແປ້ນພິມ…",
+    "app_menu.open.dialog": "ເປີດ…",
+    "app_menu.plugins.dialog": "ປລັກອິນ…",
+    "app_menu.preferences.dialog": "ການຕັ້ງຄ່າ…",
+    "app_menu.save_as.dialog": "ບັນທຶກເປັນ…"
+  },
+  "lv": {
+    "app_menu.document_metadata.dialog": "Modeļa īpašības…",
+    "app_menu.drawing_export.title.dialog": "Eksportēt rasējumu…",
+    "app_menu.drawing_print.menu.dialog": "Drukāt…",
+    "app_menu.drawing_set.dialog": "Rasējuma iestatījumi…",
+    "app_menu.file.package.dialog": "Iepakot…",
+    "app_menu.keyboard_shortcuts.dialog": "Īsinājumtaustiņi…",
+    "app_menu.open.dialog": "Atvērt…",
+    "app_menu.plugins.dialog": "Spraudņi…",
+    "app_menu.preferences.dialog": "Iestatījumi…",
+    "app_menu.save_as.dialog": "Saglabāt kā…"
+  },
+  "ms": {
+    "app_menu.document_metadata.dialog": "Sifat Reka Bentuk…",
+    "app_menu.keyboard_shortcuts.dialog": "Pintasan Kekunci…",
+    "app_menu.open.dialog": "Buka…",
+    "app_menu.plugins.dialog": "Pemalam…",
+    "app_menu.preferences.dialog": "Tetapan…",
+    "app_menu.save_as.dialog": "Simpan Sebagai…"
+  },
+  "nb": {
+    "app_menu.document_metadata.dialog": "Designegenskaper…",
+    "app_menu.keyboard_shortcuts.dialog": "Tastatursnarveier…",
+    "app_menu.open.dialog": "Åpne…",
+    "app_menu.plugins.dialog": "Programtillegg…",
+    "app_menu.preferences.dialog": "Innstillinger…",
+    "app_menu.save_as.dialog": "Lagre som…"
+  },
+  "nl": {
+    "app_menu.document_metadata.dialog": "Ontwerpeigenschappen…",
+    "app_menu.keyboard_shortcuts.dialog": "Sneltoetsen…",
+    "app_menu.open.dialog": "Openen…",
+    "app_menu.plugins.dialog": "Plug-ins…",
+    "app_menu.preferences.dialog": "Voorkeuren…",
+    "app_menu.save_as.dialog": "Opslaan als…"
+  },
+  "pl": {
+    "app_menu.document_metadata.dialog": "Właściwości projektu…",
+    "app_menu.drawing_export.title.dialog": "Eksportuj rysunek…",
+    "app_menu.drawing_print.menu.dialog": "Drukuj…",
+    "app_menu.drawing_set.dialog": "Ustawienia rysunku…",
+    "app_menu.keyboard_shortcuts.dialog": "Skróty klawiszowe…",
+    "app_menu.open.dialog": "Otwórz…",
+    "app_menu.plugins.dialog": "Wtyczki…",
+    "app_menu.preferences.dialog": "Preferencje…",
+    "app_menu.save_as.dialog": "Zapisz jako…"
+  },
+  "pt-BR": {
+    "app_menu.document_metadata.dialog": "Propriedades do projeto…",
+    "app_menu.drawing_export.title.dialog": "Exportar desenho…",
+    "app_menu.drawing_print.menu.dialog": "Imprimir…",
+    "app_menu.drawing_set.dialog": "Configurações do desenho…",
+    "app_menu.keyboard_shortcuts.dialog": "Atalhos de teclado…",
+    "app_menu.open.dialog": "Abrir…",
+    "app_menu.plugins.dialog": "Plug-ins…",
+    "app_menu.preferences.dialog": "Preferências…",
+    "app_menu.save_as.dialog": "Salvar como…"
+  },
+  "pt-PT": {
+    "app_menu.document_metadata.dialog": "Propriedades do design…",
+    "app_menu.keyboard_shortcuts.dialog": "Atalhos de teclado…",
+    "app_menu.open.dialog": "Abrir…",
+    "app_menu.plugins.dialog": "Plug-ins…",
+    "app_menu.preferences.dialog": "Preferências…",
+    "app_menu.save_as.dialog": "Guardar como…"
+  },
+  "ro": {
+    "app_menu.document_metadata.dialog": "Proprietățile proiectului…",
+    "app_menu.keyboard_shortcuts.dialog": "Scurtături de tastatură…",
+    "app_menu.open.dialog": "Deschide…",
+    "app_menu.plugins.dialog": "Pluginuri…",
+    "app_menu.preferences.dialog": "Preferințe…",
+    "app_menu.save_as.dialog": "Salvează ca…"
+  },
+  "ru": {
+    "app_menu.document_metadata.dialog": "Свойства дизайна…",
+    "app_menu.drawing_export.title.dialog": "Экспорт чертежа…",
+    "app_menu.drawing_print.menu.dialog": "Печать…",
+    "app_menu.drawing_set.dialog": "Параметры чертежа…",
+    "app_menu.keyboard_shortcuts.dialog": "Сочетания клавиш…",
+    "app_menu.open.dialog": "Открыть…",
+    "app_menu.plugins.dialog": "Плагины…",
+    "app_menu.preferences.dialog": "Настройки…",
+    "app_menu.save_as.dialog": "Сохранить как…"
+  },
+  "sr": {
+    "app_menu.document_metadata.dialog": "Својства дизајна…",
+    "app_menu.drawing_export.title.dialog": "Извези цртеж…",
+    "app_menu.drawing_print.menu.dialog": "Штампај…",
+    "app_menu.drawing_set.dialog": "Подешавања цртежа…",
+    "app_menu.keyboard_shortcuts.dialog": "Пречице на тастатури…",
+    "app_menu.open.dialog": "Отвори…",
+    "app_menu.plugins.dialog": "Проширења…",
+    "app_menu.preferences.dialog": "Подешавања…",
+    "app_menu.save_as.dialog": "Сачувај као…"
+  },
+  "sv": {
+    "app_menu.document_metadata.dialog": "Konstruktionsegenskaper…",
+    "app_menu.keyboard_shortcuts.dialog": "Kortkommandon…",
+    "app_menu.open.dialog": "Öppna…",
+    "app_menu.plugins.dialog": "Insticksmoduler…",
+    "app_menu.preferences.dialog": "Inställningar…",
+    "app_menu.save_as.dialog": "Spara som…"
+  },
+  "tr": {
+    "app_menu.document_metadata.dialog": "Tasarım özellikleri…",
+    "app_menu.drawing_set.dialog": "Teknik Resim Ayarları…",
+    "app_menu.keyboard_shortcuts.dialog": "Klavye kısayolları…",
+    "app_menu.open.dialog": "Aç…",
+    "app_menu.plugins.dialog": "Eklentiler…",
+    "app_menu.preferences.dialog": "Ayarlar…",
+    "app_menu.save_as.dialog": "Farklı kaydet…"
+  },
+  "uk": {
+    "app_menu.document_metadata.dialog": "Властивості проєкту…",
+    "app_menu.drawing_export.title.dialog": "Експортувати креслення…",
+    "app_menu.drawing_print.menu.dialog": "Друк…",
+    "app_menu.drawing_set.dialog": "Налаштування креслення…",
+    "app_menu.keyboard_shortcuts.dialog": "Комбінації клавіш…",
+    "app_menu.open.dialog": "Відкрити…",
+    "app_menu.plugins.dialog": "Плагіни…",
+    "app_menu.preferences.dialog": "Налаштування…",
+    "app_menu.save_as.dialog": "Зберегти як…"
+  },
+  "vi": {
+    "app_menu.close_report": "Hãy đóng báo cáo sự cố trước.",
+    "app_menu.document_metadata.dialog": "Thuộc tính thiết kế…",
+    "app_menu.drawing_export.title.dialog": "Xuất bản vẽ…",
+    "app_menu.drawing_print.menu.dialog": "In…",
+    "app_menu.drawing_set.dialog": "Cài đặt bản vẽ…",
+    "app_menu.file.package.dialog": "Đóng gói…",
+    "app_menu.keyboard_shortcuts.dialog": "Phím tắt bàn phím…",
+    "app_menu.new_drawing_file.dialog": "Tệp bản vẽ mới…",
+    "app_menu.open.dialog": "Mở tệp…",
+    "app_menu.plugins.dialog": "Plugin…",
+    "app_menu.preferences.dialog": "Tùy chọn cài đặt…",
+    "app_menu.save_as.dialog": "Lưu thành tệp mới…"
+  },
+  "zh": {
+    "app_menu.close_report": "请先关闭问题报告。",
+    "app_menu.document_metadata.dialog": "设计属性…",
+    "app_menu.drawing_export.title.dialog": "导出图纸…",
+    "app_menu.drawing_print.menu.dialog": "打印…",
+    "app_menu.drawing_set.dialog": "绘图设置…",
+    "app_menu.file.package.dialog": "打包…",
+    "app_menu.keyboard_shortcuts.dialog": "键盘快捷键…",
+    "app_menu.new_drawing_file.dialog": "新建绘图文件…",
+    "app_menu.open.dialog": "打开…",
+    "app_menu.plugins.dialog": "插件…",
+    "app_menu.preferences.dialog": "首选项…",
+    "app_menu.save_as.dialog": "另存为…"
+  },
+  "zh-TW": {
+    "app_menu.document_metadata.dialog": "設計屬性…",
+    "app_menu.drawing_set.dialog": "繪圖設置…",
+    "app_menu.keyboard_shortcuts.dialog": "鍵盤快速鍵…",
+    "app_menu.open.dialog": "開啟…",
+    "app_menu.plugins.dialog": "插件…",
+    "app_menu.preferences.dialog": "偏好設置…",
+    "app_menu.save_as.dialog": "另存為…"
+  }
+}
