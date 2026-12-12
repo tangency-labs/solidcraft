@@ -448,3 +448,23 @@ fn cut_into_shelled_spline_extrusion_void() {
     assert_eq!(state.bodies.len(), 1);
     assert!(state.bodies[0].body.validity().is_empty(), "{:?}", state.bodies[0].body.validity());
 }
+
+/// Refs #5412: deleting a thin shell must allow a thicker shell on the same prism.
+#[test]
+fn triangle_shell_can_be_deleted_and_reapplied_thicker() {
+    let mut s = crate::session();
+    let root3 = 1.7320508075688772_f64;
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [20.0, 0.0], [10.0, 10.0 * root3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm"}));
+    run(&mut s, "solid.shell", json!({"faces": [[10.0, 5.0, 10.0]], "thickness": "0.5 mm", "name": "FirstShell"}));
+    sound(&s);
+    run(&mut s, "timeline.delete", json!({"feature": "FirstShell"}));
+    run(&mut s, "solid.shell", json!({"faces": [[10.0, 5.0, 10.0]], "thickness": "2 mm"}));
+    sound(&s);
+    // An inward offset t shortens each side by 2 sqrt(3) t; the floor is t thick.
+    let inner_side = 20.0 - 4.0 * root3;
+    let want = 1000.0 * root3 - root3 / 4.0 * inner_side * inner_side * 8.0;
+    assert!((volume(&s) - want).abs() < 1e-6 * want);
+}
