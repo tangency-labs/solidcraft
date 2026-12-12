@@ -403,7 +403,7 @@ pub(super) fn text_number_in(
         }
         Value::String(e) if !e.trim().is_empty() && e.len() <= 4096 => {
             let e = if paper { e.trim().to_string() } else { doc.with_design_unit(e.trim(), kind) };
-            match doc.eval(&e, kind) {
+            match super::sketch::drawn_value(doc, &e, kind, paper) {
                 Ok(x) => {
                     let x = crate::params::finite(x).ok_or_else(|| bad(cmd, must))?;
                     Ok((x, (!expr::references(&e).is_empty()).then_some(e)))
@@ -1551,7 +1551,9 @@ fn tangent_circle(s: &mut Session, p: &Value, cmd: &str, n: usize, radius: Optio
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
         let cs = tangent_curves(sk, p, cmd, n)?;
         let r0 = match &radius {
-            Some(e) => doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|e| bad(cmd, format!("radius: {e}")))?,
+            Some(e) => {
+                super::sketch::drawn_value(doc, e, solidcraft_doc::expr::Kind::Length, on_sheet).map_err(|e| bad(cmd, format!("radius: {e}")))?
+            }
             None => guess_radius(sk, &cs, near),
         };
         if !(r0 > 1e-9 && r0 < 1e8) {
@@ -1570,7 +1572,7 @@ fn tangent_circle(s: &mut Session, p: &Value, cmd: &str, n: usize, radius: Optio
             cons.push(add_c(sk, ConstraintKind::Tangent { a: *k, b: c })?);
         }
         if let Some(e) = &radius {
-            let pname = if on_sheet { e.to_string() } else { doc.new_model_param(e, "mm")? };
+            let pname = if on_sheet { e.to_string() } else { doc.new_model_param(e, &super::sketch::drawn_unit(doc, e))? };
             let k = sk.add_constraint(ConstraintKind::Radius { c, value: r0 }, Some(pname))?;
             cons.push(k);
         }
