@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use solidcore::blend::feature_executive::{FeatureExecutive, RebuildBrepType};
+use solidcore::blend::feature_executive::{EndCap, FeatureExecutive, RebuildBrepType};
 use solidcore::boolean::api_brep::boolean_with_curves;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
@@ -757,6 +757,33 @@ pub fn remove_extending_neighbours_by(
     remove_extended_feature(body, order, faces, false, Some(distance))
 }
 
+/// [`remove_extending_neighbours`] (or [`remove_extending_neighbours_by`] with a `distance`)
+/// where a neighbour that runs a picked round on past one of its ends is capped across that
+/// end instead of extended ([`crate::round_end::round_end_caps`]): the round taken from the
+/// middle of a tangent chain of rounds, the next round running smoothly on from it into the
+/// gap. `None` without such a neighbour, as where the loop does not close.
+///
+/// # Errors
+/// As [`remove_extending_neighbours_by`].
+pub fn remove_extending_neighbours_capping_round_ends(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    distance: Option<f64>,
+) -> Result<Option<(Body, History)>> {
+    if distance.is_some_and(|d| !(d.is_finite() && d > 0.0)) {
+        return Err(Error::Argument);
+    }
+    if faces.is_empty() || faces.len() > MAX_FACES {
+        return Err(Error::Argument);
+    }
+    let caps = crate::round_end::round_end_caps(body, order, faces)?;
+    if caps.is_empty() {
+        return Ok(None);
+    }
+    remove_extended_feature_capped(body, order, faces, false, distance, &caps)
+}
+
 fn remove_extended_feature(
     body: &Body,
     order: &Order,
@@ -764,10 +791,37 @@ fn remove_extended_feature(
     crossing_pair: bool,
     distance: Option<f64>,
 ) -> Result<Option<(Body, History)>> {
+    remove_extended_feature_capped(body, order, faces, crossing_pair, distance, &[])
+}
+
+/// `caps` name faces of `body` itself; they are capped in its copy.
+fn remove_extended_feature_capped(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    crossing_pair: bool,
+    distance: Option<f64>,
+    caps: &[EndCap],
+) -> Result<Option<(Body, History)>> {
     if faces.is_empty() || faces.len() > MAX_FACES {
         return Err(Error::Argument);
     }
     let (result, mapped) = body.copy_with_order(order)?;
+    // the copy's face at the record index of each capped face
+    let caps = caps
+        .iter()
+        .map(|c| {
+            let i = order
+                .faces
+                .iter()
+                .position(|&f| f == c.face)
+                .ok_or(Error::Argument)?;
+            Ok(EndCap {
+                face: order::face(&mapped, i)?,
+                ..*c
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let picked = faces
         .iter()
         .map(|&i| order::face(&mapped, i))
@@ -808,6 +862,7 @@ fn remove_extended_feature(
                 executive.set_base_ext_dist(d);
                 executive.set_feature_ext_dist(d);
             }
+            executive.set_end_caps(&caps);
             if !executive.do_defeature(k)?.is_empty() {
                 return Ok(false);
             }
