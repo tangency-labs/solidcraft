@@ -546,6 +546,8 @@ fn hostile_notes_are_refused() {
         (good(json!([0, 0]), json!([{"field": {"source": "sheet", "key": "page"}}])), "the sheet has no field `page`"),
         (good(json!([0, 0]), json!(7)), "content"),
         (json!({"anchor": {"view": ids::encode(view)}, "at": [0, 0], "content": "x", "cap_mm": 0.1}), "text height"),
+        (json!({"anchor": {"view": ids::encode(view)}, "at": [0, 0], "content": "x", "wrap_mm": 0.5}), "wraps to is 1 to 5000 mm"),
+        (json!({"anchor": {"view": ids::encode(view)}, "at": [0, 0], "content": "x", "wrap_mm": "60"}), "wrap_mm"),
         (json!({"anchor": {"view": ids::encode(view)}, "at": [0, 0], "content": "x", "extra": 1}), "extra"),
         (json!({"anchor": {"sheet": "Sheet 1"}, "at": [0, 0], "content": "x", "branches": [{"corner": [0, 0, 0]}]}), "no branches"),
         (json!({"anchor": {"view": ids::encode(view)}, "at": [0, 0], "content": "x", "branches": [{"edge": [1e8, 0, 0]}]}), "edge"),
@@ -1140,4 +1142,36 @@ fn a_notes_layout_follows_its_alignment() {
     assert!((corners[0].x - 260.0).abs() < 1e-9, "{left}");
     let end = leaders.first().and_then(|leader| leader.last().copied()).unwrap_or_else(|| panic!("no leader: {left}"));
     assert!(end.x < corners[0].x && (end.y - middle(&corners).y).abs() < 1e-9, "{left}");
+}
+
+/// A note's wrap width is set when it is added, saved, read back by inspect, changed by an edit in
+/// one step and taken off with `null`; a width outside 1 to 5000 mm is refused with nothing changed
+/// (#25829).
+#[test]
+fn a_notes_wrap_width_is_added_edited_and_taken_off() {
+    let (mut s, ..) = placed();
+    let words = "BREAK ALL SHARP EDGES AND REMOVE BURRS";
+    let added = run(&mut s, ADD, json!({"anchor": {"sheet": "Sheet 1"}, "at": [20, 20], "content": words, "wrap_mm": 30}));
+    assert_eq!(added["record"]["wrap_mm"], json!(30.0), "{added}");
+    let id = added["note"].clone();
+    let tall = |reply: &Value| {
+        let corners =
+            reply["layout"]["text_box"].as_array().unwrap().iter().map(|c| [c[0].as_f64().unwrap(), c[1].as_f64().unwrap()]).collect::<Vec<_>>();
+        (corners[1][0] - corners[0][0], corners[2][1] - corners[1][1])
+    };
+    let (wide, high) = tall(&added);
+    assert!(wide <= 30.0 + 1e-9 && high > 7.0, "{added}: wrapped to 30 mm on several lines");
+    let steps = s.undo.len();
+    let reply = run(&mut s, EDIT, json!({"note": id, "set": {"wrap_mm": 60}}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["wrap_mm"]), steps + 1));
+    assert_eq!(run(&mut s, EDIT, json!({"note": id, "set": {"wrap_mm": 60}}))["changed"], json!([]));
+    let e = refused(&mut s, EDIT, json!({"note": id, "set": {"wrap_mm": 6000}}));
+    assert!(e.contains("1 to 5000 mm"), "{e}");
+    assert_eq!(s.undo.len(), steps + 1, "a refused width changes nothing");
+    let reply = run(&mut s, EDIT, json!({"note": id, "set": {"wrap_mm": null}}));
+    assert_eq!(reply["changed"], json!(["wrap_mm"]));
+    let one_line = run(&mut s, INSPECT, json!({"note": id}));
+    assert_eq!(one_line["record"].get("wrap_mm"), None, "{one_line}");
+    let (wide, high) = tall(&one_line);
+    assert!(wide > 60.0 && high < 5.0, "{one_line}: one line again");
 }

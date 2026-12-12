@@ -94,6 +94,26 @@ so the kept result is tested again.
 - **Report it.** GitHub doesn't accept `.sc` (or `.solidcraft`) attachments, so zip the file
   (`design.sc.zip`) and attach it to an issue, with the crash report if there is one.
 
+## After an update, a large design rebuilds its features
+
+A saved design usually holds the finished model next to its history, so it opens without
+rebuilding. Another version of SolidCraft has to rebuild the features in that history
+(fillets, joins and so on). Each feature takes its own time, which can add up to minutes in
+a design with hundreds of bodies.
+
+- **Open it in the app and save it once.** The file then holds this version's model, and the
+  next open in the same version can use it. A very large model may not fit in the file; the
+  design is then saved without it, and may have to be rebuilt again.
+- **From 0.61.0, the app usually lets you work while it rebuilds.** It opens the model the
+  other version saved and rebuilds it in the background once the app is idle. If a body comes
+  out differently, SolidCraft keeps the saved one and tells you; Undo shows the rebuilt one.
+  If it can't keep a body's saved shape, it shows that body as rebuilt and warns you.
+  When it can't work from the saved model, it shows it view only until the rebuild is done.
+  If there is no saved model it can read, you have to wait for the rebuild.
+- **`solidcraft-cli` and scripts wait for the rebuild.** Save the design with the new version
+  before you use it in a script.
+- **A signed design** doesn't open from a saved model: SolidCraft rebuilds it from its history.
+
 ## Reset the settings
 
 SolidCraft keeps its settings and its data in the folders below. All installed versions share

@@ -246,7 +246,7 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
 /// Present a dialog's own rows with the host holding the pick boxes its controls show, each
 /// right under the field that reveals it, then finish them ([`super::PickSlots::finish`]).
 fn with_picks<H: ToolBody, R>(app: &mut SolveApp, d: &mut Dialog, host: &mut H, rows: impl FnOnce(&mut SolveApp, &mut Dialog, &mut H) -> R) -> R {
-    let picks = super::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
+    let picks = super::PickSlots::new(d, &app.session, app.preferences.origin_plane_names.facing(&app.cam), host.keyboard_elsewhere());
     let mut picks = host.hold_picks(picks);
     let result = rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {

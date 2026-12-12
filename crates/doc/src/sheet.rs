@@ -502,6 +502,25 @@ impl Document {
         self.sheet.rules.first().cloned().unwrap_or_else(SheetRule::steel)
     }
 
+    /// The names of the sheet metal features whose rule `sheet_rule` finds is `name`: those that
+    /// name it, and those that name none while it is the rule they fall back to.
+    pub fn sheet_rule_users(&self, name: &str) -> Vec<String> {
+        self.features
+            .iter()
+            .filter_map(|f| {
+                let rule = match &f.kind {
+                    crate::FeatureKind::SheetBase { rule, .. }
+                    | crate::FeatureKind::SheetContour { rule, .. }
+                    | crate::FeatureKind::SheetConvert { rule, .. }
+                    | crate::FeatureKind::SheetSurfaceConvert { rule, .. }
+                    | crate::FeatureKind::SheetRecognize { rule, .. } => rule,
+                    _ => return None,
+                };
+                (self.sheet_rule(rule.as_deref()).name == name).then(|| f.name.clone())
+            })
+            .collect()
+    }
+
     /// Evaluate a rule: `Thickness` in its expressions is the rule's thickness, even where the
     /// design has a parameter of that name (#9623); only the rule's `thickness` itself reads it.
     pub fn rule_values(&self, vals: &std::collections::BTreeMap<String, Value>, r: &SheetRule) -> Result<RuleValues> {

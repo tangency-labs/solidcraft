@@ -591,6 +591,112 @@ fn point_along_a_path_edit_in_a_moved_component_takes_the_edge_where_it_is_shown
     assert!(near(point(&s, "Mark"), Vec3::new(140.0, 15.0, 0.0)), "edited: {:?}", point(&s, "Mark"));
 }
 
+/// A component moved by (100, 0, 0) with two cylinders 100 mm apart: seen from the component,
+/// the second one stands where the first one is shown (#30211).
+fn two_cylinders_in_a_moved_component() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [110, 0, 0], "radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [210, 0, 0], "radius": 5, "height": 10}));
+    s
+}
+
+/// #30211: a point, an axis and a plane made in a moved component from picks on the first
+/// cylinder are on the first cylinder, not on the second one that would be there unmoved.
+#[test]
+fn construction_in_a_moved_component_names_its_picks_where_they_are_shown() {
+    let mut s = two_cylinders_in_a_moved_component();
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [115, 0, 10]}, "name": "Hub"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [115, 0, 5]}, "name": "Spine"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [115, 0, 5]}, "name": "Touch"}));
+    assert!(near(point(&s, "Hub"), Vec3::new(110.0, 0.0, 10.0)), "{:?}", point(&s, "Hub"));
+    let (o, d) = axis(&s, "Spine");
+    assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(110.0, 0.0, 0.0)), "{o:?} {d:?}");
+    let pl = plane(&s, "Touch");
+    assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(115.0, 0.0, 5.0)), "{pl:?}");
+    // Each pick keeps the first cylinder's name: the feature follows that cylinder.
+    for name in ["Hub", "Spine", "Touch"] {
+        let definition = run(&mut s, "timeline.inspect", json!({"feature": name}))["definition"].to_string();
+        assert!(definition.contains("\"name\":\"F3:"), "{name}: {definition}");
+    }
+}
+
+/// #30211: an edit of an axis in a moved component names its new pick where it is shown.
+#[test]
+fn axis_edit_in_a_moved_component_names_its_pick_where_it_is_shown() {
+    let mut s = two_cylinders_in_a_moved_component();
+    run(&mut s, "solid.cylinder", json!({"base": [50, 50, 0], "radius": 3, "height": 10}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [53, 50, 5]}, "name": "Spine"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Spine", "command": "construct.axis.through_cylinder", "params": {"face": {"face": [115, 0, 5]}}}),
+    );
+    let (o, d) = axis(&s, "Spine");
+    assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(110.0, 0.0, 0.0)), "{o:?} {d:?}");
+}
+
+/// #30211: a root cylinder where a moved component's cylinder is modelled, unmoved, does not take
+/// a pick on the component's cylinder, on creation or in an edit.
+#[test]
+fn construction_in_a_moved_component_is_not_named_after_a_root_body_under_its_unmoved_picks() {
+    let mut s = crate::session();
+    // Its side and top rim pass through (15, 0, z), where the component's cylinder lies unmoved,
+    // but its centre is at x = 9.
+    run(&mut s, "solid.cylinder", json!({"base": [9, 0, 0], "radius": 6, "height": 10}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [110, 0, 0], "radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [150, 50, 0], "radius": 3, "height": 10}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [115, 0, 10]}, "name": "Hub"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [153, 50, 5]}, "name": "Spine"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let params = json!({"face": {"face": [115, 0, 5]}});
+    run(&mut s, "timeline.redefine", json!({"feature": "Spine", "command": "construct.axis.through_cylinder", "params": params}));
+    assert!(near(point(&s, "Hub"), Vec3::new(110.0, 0.0, 10.0)), "{:?}", point(&s, "Hub"));
+    let (o, d) = axis(&s, "Spine");
+    assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(110.0, 0.0, 0.0)), "{o:?} {d:?}");
+}
+
+/// #30211: an offset plane through a corner, and a plane at an angle turned about a corner, made
+/// in a moved component, go through the corner where it is shown, not the corner of the other
+/// box that would be there unmoved.
+#[test]
+fn planes_through_a_corner_in_a_moved_component_take_the_corner_where_it_is_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0]}));
+    run(&mut s, "construct.plane.offset", json!({"base": "YZ", "through": {"vertex": [110, 10, 10]}, "name": "Wall"}));
+    let pl = plane(&s, "Wall");
+    assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(110.0, 10.0, 10.0)), "{pl:?}");
+    let tilted = json!({"base": "XY", "axis": "Y", "angle": "10 deg", "direction_only": true, "pivot": {"vertex": [110, 10, 10]}, "name": "Ramp"});
+    run(&mut s, "construct.plane.at_angle", tilted);
+    // It turns about the line along Y in the base plane under the corner.
+    let pl = plane(&s, "Ramp");
+    assert!(on_plane(&pl, Vec3::new(110.0, 0.0, 0.0)) && on_plane(&pl, Vec3::new(110.0, 10.0, 0.0)), "{pl:?}");
+    // On the first box's side face rather than a base plane.
+    run(&mut s, "construct.plane.offset", json!({"base": {"face": [100, 5, 5]}, "through": {"vertex": [110, 10, 10]}, "name": "Facing"}));
+    let pl = plane(&s, "Facing");
+    assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(110.0, 10.0, 10.0)), "{pl:?}");
+    let tilted = json!({"base": {"face": [105, 5, 10]}, "axis": "Y", "angle": "10 deg", "direction_only": true, "pivot": {"vertex": [110, 10, 10]}, "name": "Lean"});
+    run(&mut s, "construct.plane.at_angle", tilted);
+    let pl = plane(&s, "Lean");
+    assert!(on_plane(&pl, Vec3::new(110.0, 10.0, 10.0)), "{pl:?}");
+    run(&mut s, "construct.plane.at_angle", json!({"axis": {"edge": [110, 5, 10]}, "angle": "10 deg", "name": "Hinge"}));
+    let pl = plane(&s, "Hinge");
+    assert!(on_plane(&pl, Vec3::new(110.0, 0.0, 10.0)) && on_plane(&pl, Vec3::new(110.0, 10.0, 10.0)), "{pl:?}");
+    // An edit from the root takes the new corner where it is shown too.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let params = json!({"base": "YZ", "through": {"vertex": [100, 10, 10]}});
+    run(&mut s, "timeline.redefine", json!({"feature": "Wall", "command": "construct.plane.offset", "params": params}));
+    let pl = plane(&s, "Wall");
+    assert!(parallel(pl.normal(), Vec3::X) && on_plane(&pl, Vec3::new(100.0, 10.0, 10.0)), "{pl:?}");
+}
+
 #[test]
 fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis

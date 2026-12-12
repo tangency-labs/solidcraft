@@ -22,8 +22,8 @@
 //! The rules, beside the record's: its sheet or view is one of the drawing's; an edge or a corner
 //! keeps a dimension's reference rules; branches only on a note on a view, and at most
 //! [`MAX_LEADERS`] leaders in all ([`leaders_refused`]); its place is on paper
-//! ([`is_paper_coordinate`]); its text height is [`CAP_MM`]; at most [`MAX_NOTES`] notes, listed by
-//! id.
+//! ([`is_paper_coordinate`]); its text height is [`CAP_MM`], and the width it wraps to
+//! [`WRAP_MM`]; at most [`MAX_NOTES`] notes, listed by id.
 
 use std::ops::RangeInclusive;
 
@@ -45,6 +45,9 @@ pub const MAX_NOTES: usize = 10_000;
 pub const MAX_LEADERS: usize = 16;
 /// The text heights a note may set, in millimetres of paper.
 pub const CAP_MM: RangeInclusive<f64> = 0.5..=100.0;
+/// The widths a note's lines may wrap to, in millimetres of paper: from a word's width up to the
+/// largest paper.
+pub const WRAP_MM: RangeInclusive<f64> = 1.0..=MAX_SIDE_MM;
 
 /// What a note belongs to.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -167,6 +170,12 @@ pub struct Note {
     /// The height of its capitals on paper, when it sets its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap_mm: Option<f64>,
+    /// The width its lines wrap to on paper, in millimetres, when it sets one (#25829): a line longer
+    /// than that breaks between words, a word wider than it stands on a line of its own, and the
+    /// note's own line breaks stay. None, as every note was before wrapping: each line is as long as
+    /// its text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_mm: Option<f64>,
     /// Which end of its text sits at its place, and how each line stands in the block: left starts at the
     /// place, centre centres on it, right ends at it, each line of several the same way (#20122). None
     /// is the layout every note had before alignments: the block centred on the place, its lines
@@ -274,7 +283,10 @@ impl Drawing {
         require(n.content.0.iter().all(can_read), || "its fields read the drawing, its sheet, its component or its newest revision".into())?;
         let [x, y] = n.at;
         require(is_paper_coordinate(x) && is_paper_coordinate(y), || format!("its place is at most {MAX_SIDE_MM} mm on paper"))?;
-        require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))
+        require(n.cap_mm.is_none_or(|cap| CAP_MM.contains(&cap)), || format!("its text height is {} to {} mm", CAP_MM.start(), CAP_MM.end()))?;
+        require(n.wrap_mm.is_none_or(|width| WRAP_MM.contains(&width)), || {
+            format!("the width it wraps to is {} to {} mm", WRAP_MM.start(), WRAP_MM.end())
+        })
     }
 }
 

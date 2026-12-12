@@ -522,6 +522,16 @@ pub struct EndFrame {
     pub section: Vec<Vec<[f64; 2]>>,
 }
 
+/// How far behind the end face the end plate's back face (the face welded to the member) lies:
+/// for inward plates the depth the member is cut back, the end plate's thickness `t` and the face
+/// plate's `face_t`; for outward ones 0, on the end face itself (#30889).
+pub fn back_depth(direction: crate::end_cap::Direction, t: f64, face_t: Option<f64>) -> f64 {
+    match direction {
+        crate::end_cap::Direction::Inward => t + face_t.unwrap_or(0.0),
+        crate::end_cap::Direction::Outward => 0.0,
+    }
+}
+
 /// How far `p` lies from `origin` along `dir` (a unit `dir`; a longer one scales it): the
 /// kernel's [`kernel::affine::distance_along`].
 pub(crate) fn along(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
@@ -650,6 +660,23 @@ pub fn end_frame(
 }
 
 impl EndFrame {
+    /// The section where the member, cut back `depth` behind its end face (an inward plate's
+    /// pocket), meets the plane there: the end plate's back face, in plate mm (#30889). Every line
+    /// along the member reaches that plane `depth / cos θ` back, so on a face tilted by θ the
+    /// section moves `depth·tan θ` along the tilt; on a square end, or at depth 0, it is
+    /// [`EndFrame::section`].
+    pub fn section_at(&self, depth: f64) -> Vec<Vec<[f64; 2]>> {
+        let n = self.plane.normal() * f64::from(self.hand);
+        // `end_frame` refuses a face not clearly across the member, so this is well above 0.
+        let across = along(Vec3::ZERO, n, self.out);
+        if !(depth.is_finite() && across > 1e-3) {
+            return self.section.clone();
+        }
+        let back = self.out * (-depth / across);
+        let (du, dv) = (along(Vec3::ZERO, self.plane.x, back), along(Vec3::ZERO, self.plane.y, back));
+        self.section.iter().map(|lp| lp.iter().map(|q| [q[0] + du, q[1] + dv]).collect()).collect()
+    }
+
     /// How deep a cut parallel to the end face goes before it meets the member's other end: less
     /// than `len` on a mitred end's short side. Samples the member's edges (a round end counts
     /// where it reaches furthest), so only evaluation asks, not the editor's scan for ends that
@@ -1968,6 +1995,55 @@ pub(crate) mod tests {
         assert!((z + 22.0).abs() < 1e-6, "{z}");
         let overlap = solidcraft_kernel::boolean(member, &st.body("EP-1.1").unwrap().body, solidcraft_kernel::BoolOp::Intersect).unwrap();
         assert!(overlap.is_none_or(|b| volume(&b) < 1e-6));
+    }
+
+    #[test]
+    fn an_inward_plate_s_section_is_where_the_cut_back_member_meets_its_back_face() {
+        // The L of 40 tubes mitred at (600, 0), each member's 45° end in turn (one of each hand).
+        // Behind an inward plate 10 thick and a face plate 12 the member is cut back 22, and meets
+        // the end plate's back face with its section moved 22 along the tilt (#30889); at depth 0
+        // (an outward plate, on the end face itself) the section is the end face's own.
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let p: Vec<usize> = [(0.0, 0.0), (600.0, 0.0), (600.0, 400.0)].iter().map(|&(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        sk.add_line_pts(p[0], p[1], None).unwrap();
+        sk.add_line_pts(p[1], p[2], None).unwrap();
+        let mut doc = Document::new("end plates");
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(member_kind(sketch, tube(), "T", serde_json::json!({"corner": "mitre"})), None).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let dir = Vec3::new(1.0, 1.0, 0.0).normalized().unwrap();
+        let mut hands = Vec::new();
+        for along_y in [false, true] {
+            let name = st.bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.x > 1.0) == along_y).unwrap().name.clone();
+            let end = end_at(&doc, &st, &name, dir, 600.0 * dir.x, 1);
+            let fr = end_frame(&doc, &doc.evaluation_values(), 0, &st, &end).unwrap();
+            hands.push(fr.hand);
+            assert_eq!(fr.section_at(0.0), fr.section, "{name}");
+            let mut doc = doc.clone();
+            let face = FacePlate { plate: rect(-50.0, 50.0, -50.0, 50.0, 12.0), slot: e("0") };
+            let kind = connector(&doc, &st, vec![end], rect(-40.0, 40.0, -40.0, 40.0, 10.0), vec![], Some(face), crate::end_cap::Direction::Inward);
+            let fid = doc.add_feature(kind, None).unwrap();
+            let (_, cut) = run(&doc, fid);
+            // The cut-back member's corners on the back face, in plate mm.
+            let n = fr.plane.normal() * f64::from(fr.hand);
+            let back = fr.plane.origin - n * 22.0;
+            let member = &cut.body(&name).unwrap().body;
+            let met: solidcraft_geom::Aabb2 = (0..member.vertex_count())
+                .filter_map(|i| member.vertex_point(i))
+                .filter(|v| (*v - back).dot(n).abs() < 1e-6)
+                .map(|v| Vec2::new((v - back).dot(fr.plane.x), (v - back).dot(fr.plane.y)))
+                .collect();
+            let box_of = |s: &[Vec<[f64; 2]>]| -> solidcraft_geom::Aabb2 { s.first().into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect() };
+            let (drawn, face_own) = (box_of(&fr.section_at(22.0)), box_of(&fr.section));
+            for (got, want) in [(drawn.min, met.min), (drawn.max, met.max)] {
+                assert!((got - want).len() < 1e-6, "{name}: the section at 22 {drawn:?}, the member meets the back face over {met:?}");
+            }
+            assert!((drawn.min - face_own.min).len() > 20.0, "{name}: moved 22 along the tilt: {drawn:?} from {face_own:?}");
+        }
+        hands.sort_unstable();
+        assert_eq!(hands, [-1, 1], "one end of each hand");
     }
 
     #[test]

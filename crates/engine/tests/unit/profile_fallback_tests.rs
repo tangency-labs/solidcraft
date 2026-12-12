@@ -670,3 +670,53 @@ fn an_extrude_keeps_a_sliver_on_a_spline_whose_pieces_change_with_a_parameter() 
         assert!((changed - 2.0 * sliver[0]).abs() < 2e-3 * changed, "cal {cal}: {changed}, the sliver is {} mm²", sliver[0]);
     }
 }
+
+/// A 40 x 20 x 10 block and a sketch `S2` on its bottom with three circles of radius 3, all cut
+/// through by `Holes`, `holes` of the circles picked by their curves (`picks`).
+fn block_with_three_holes(picks: Value, holes: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10 mm", "name": "E1"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S2"}));
+    for x in [10, 20, 30] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 10], "radius": 3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S2", "distance": "10 mm", "operation": "cut", "profiles": picks, "name": "Holes"}));
+    assert_eq!(result(&s, "Holes"), (None, None));
+    assert!((volume(&s) - (8000.0 - holes * HOLE_3)).abs() < 0.5, "{}", volume(&s));
+    s
+}
+
+const HOLE_3: f64 = std::f64::consts::PI * 9.0 * 10.0;
+
+fn edit_s2(s: &mut Session, deleted: &[&str]) {
+    run(s, "sketch.edit", json!({"sketch": "S2"}));
+    run(s, "sketch.delete", json!({"entities": deleted}));
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A circle deleted from the sketch a cut picks it in: the cut leaves that loop out with a warning
+/// that names it, and the other circles still cut. Deleting every picked circle is still an error.
+#[test]
+fn a_cut_leaves_out_a_circle_deleted_from_its_sketch() {
+    for picks in [json!([["c1"], ["c2"], ["c3"]]), json!([["c1"], {"point": [20, 10]}, ["c3"]])] {
+        let mut s = block_with_three_holes(picks.clone(), 3.0);
+        edit_s2(&mut s, &["c1"]);
+        let (error, warning) = result(&s, "Holes");
+        assert_eq!(error, None, "{picks}");
+        let warning = warning.unwrap_or_default();
+        assert!(
+            warning.contains("no profile of S2 is bounded by exactly `c1` any more (each of those curves deleted or made construction)"),
+            "{picks}: {warning}"
+        );
+        assert!((volume(&s) - (8000.0 - 2.0 * HOLE_3)).abs() < 0.5, "{picks}: {}", volume(&s));
+    }
+    let mut s = block_with_three_holes(json!([["c1"], ["c2"]]), 2.0);
+    edit_s2(&mut s, &["c1", "c2"]);
+    let (error, _) = result(&s, "Holes");
+    let error = error.unwrap_or_default();
+    assert!(error.contains("no profile of S2 is bounded by exactly the curves [\"c1\"]"), "{error}");
+}

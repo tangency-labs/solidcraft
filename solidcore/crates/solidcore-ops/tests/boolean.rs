@@ -11925,3 +11925,256 @@ fn cylinder_cut_by_internally_tangent_torus_satisfies_volume_identities() {
         );
     }
 }
+
+/// #31029: a quarter disc in z = 0 (the arc of the circle of radius r = 12 about (20, 12)
+/// from (20, 0) to (32, 12), closed by its two radii) revolved a quarter turn about the line
+/// x = 20 - major, z = 0 along +y into z < 0, combined with the cylinder of that same circle
+/// from z = -10 to z = 0. The torus face touches the cylinder wall tangentially along the
+/// profile's arc at z = 0 and crosses it along the arch x = 20 - z^2 / (4 * major) for
+/// 0 < y < 12 - sqrt(144 - min(major, 12)^2).
+///
+/// Covers both a spindle torus (major = 4 < r = 12, the issue's exact geometry) and a horn
+/// torus (major = 12 == r = 12), across all three Boolean operations in both operand orders
+/// and both with all opt-in fixes on and with none. Every volume is checked against the
+/// exact 1D slice integral in y (verified against Pappus's theorem on the revolved body).
+#[test]
+#[allow(clippy::disallowed_methods)] // independent exact volume oracle, not ops computing geometry
+fn cylinder_and_quarter_turn_revolve_with_tangent_rim_arch_agree_in_both_orders() {
+    use solidcore_ops::{make_cylinder, session};
+    use std::f64::consts::FRAC_PI_2;
+
+    let under_circle = |r: f64, a: f64, h: f64| -> f64 {
+        if a >= r {
+            return 0.0;
+        }
+        let top = h.min((r * r - a * a).max(0.0).sqrt());
+        let prim = |v: f64| {
+            0.5 * (v * (r * r - v * v).max(0.0).sqrt() + r * r * det::asin((v / r).min(1.0)))
+        };
+        prim(top) - prim(0.0) - a * top
+    };
+
+    let slice_area = |major: f64, w: f64, wall: bool, floor: bool| -> f64 {
+        let a = if wall { (major - w).max(0.0) } else { 0.0 };
+        let h = if floor { 10.0 } else { f64::INFINITY };
+        under_circle(major + w, a, h) - under_circle(major, a, h)
+    };
+
+    // 40-point Gauss-Legendre nodes and weights on [-1, 1].
+    let n_gauss = 40usize;
+    let nodes: Vec<(f64, f64)> = (1..=n_gauss)
+        .map(|i| {
+            let mut x = det::cos(PI * (i as f64 - 0.25) / (n_gauss as f64 + 0.5));
+            loop {
+                let (mut p0, mut p1) = (1.0, x);
+                for k in 2..=n_gauss {
+                    let kf = k as f64;
+                    (p0, p1) = (p1, ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf);
+                }
+                let dp = n_gauss as f64 * (x * p1 - p0) / (x * x - 1.0);
+                let dx = p1 / dp;
+                x -= dx;
+                if dx.abs() < 1e-16 {
+                    return (x, 2.0 / ((1.0 - x * x) * dp * dp));
+                }
+            }
+        })
+        .collect();
+
+    let integrate = |major: f64, wall: bool, floor: bool| -> f64 {
+        let mut cuts = vec![0.0, FRAC_PI_2];
+        for cand in [
+            major / 12.0,
+            (10.0 - major) / 12.0,
+            (25.0 / major) / 12.0,
+            (major - (major * major - 100.0).max(0.0).sqrt()) / 12.0,
+        ] {
+            if cand > 0.0 && cand < 1.0 {
+                cuts.push(det::asin(cand));
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+        let panels = 32usize;
+        let mut total = 0.0;
+        for piece in cuts.windows(2) {
+            let (lo, hi) = (piece[0], piece[1]);
+            for j in 0..panels {
+                let u0 = j as f64 / panels as f64;
+                let u1 = (j + 1) as f64 / panels as f64;
+                let a = lo + (hi - lo) * (u0 * u0);
+                let b = lo + (hi - lo) * (u1 * u1);
+                for &(x, wt) in &nodes {
+                    let phi = 0.5 * (a + b) + 0.5 * (b - a) * x;
+                    let w = 12.0 * det::sin(phi);
+                    total += 0.5 * (b - a) * wt * slice_area(major, w, wall, floor) * w;
+                }
+            }
+        }
+        total
+    };
+
+    let profile = vec![
+        Curve::Arc {
+            center: [20.0, 12.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 12.0,
+            start: 1.5 * PI,
+            end: 2.0 * PI,
+        },
+        Curve::Line {
+            start: [32.0, 12.0, 0.0],
+            end: [20.0, 12.0, 0.0],
+        },
+        Curve::Line {
+            start: [20.0, 12.0, 0.0],
+            end: [20.0, 0.0, 0.0],
+        },
+    ];
+    let v_cyl = PI * 144.0 * 10.0;
+    let a_probe = 80.0 * PI / 180.0;
+
+    for major in [4.0_f64, 12.0] {
+        let axis_x = 20.0 - major;
+        let v_turn_pappus = 36.0 * PI * (major + 16.0 / PI) * FRAC_PI_2;
+        let v_turn_int = integrate(major, false, false);
+        assert!(
+            (v_turn_int - v_turn_pappus).abs() < 1e-6,
+            "major={major}: oracle self-check {v_turn_int} vs Pappus {v_turn_pappus}"
+        );
+        let v_common = integrate(major, true, true);
+        let v_union = v_cyl + v_turn_pappus - v_common;
+        let v_turn_minus_cyl = v_turn_pappus - v_common;
+        let v_cyl_minus_turn = v_cyl - v_common;
+
+        // Point inside the revolved body's sliver outside the cylinder wall.
+        let r_probe = major + 0.5;
+        let probe = [
+            axis_x + r_probe * det::cos(a_probe),
+            0.25,
+            -r_probe * det::sin(a_probe),
+        ];
+
+        for fixes_on in [false, true] {
+            if fixes_on {
+                session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+                    .unwrap();
+            } else {
+                session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+            }
+
+            let turned = revolve(
+                &profile,
+                [axis_x, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                FRAC_PI_2,
+                true,
+            )
+            .unwrap();
+            let cylinder = make_cylinder([20.0, 12.0, -10.0], 12.0, 10.0).unwrap();
+            assert_eq!(turned.classify_point(probe).unwrap(), PointClass::Inside);
+            assert_eq!(cylinder.classify_point(probe).unwrap(), PointClass::Outside);
+
+            let inter_ct = boolean(
+                cylinder.copy().unwrap(),
+                turned.copy().unwrap(),
+                BooleanOp::Intersect,
+            )
+            .unwrap()
+            .unwrap();
+            let inter_tc = boolean(
+                turned.copy().unwrap(),
+                cylinder.copy().unwrap(),
+                BooleanOp::Intersect,
+            )
+            .unwrap()
+            .unwrap();
+            let union_ct = boolean(
+                cylinder.copy().unwrap(),
+                turned.copy().unwrap(),
+                BooleanOp::Union,
+            )
+            .unwrap()
+            .unwrap();
+            let union_tc = boolean(
+                turned.copy().unwrap(),
+                cylinder.copy().unwrap(),
+                BooleanOp::Union,
+            )
+            .unwrap()
+            .unwrap();
+            let sub_tc = boolean(
+                turned.copy().unwrap(),
+                cylinder.copy().unwrap(),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+            let sub_ct = boolean(
+                cylinder.copy().unwrap(),
+                turned.copy().unwrap(),
+                BooleanOp::Subtract,
+            )
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(
+                inter_ct.counts().unwrap(),
+                inter_tc.counts().unwrap(),
+                "major={major} fixes={fixes_on}: Intersect counts differ by order"
+            );
+            assert_eq!(
+                union_ct.counts().unwrap(),
+                union_tc.counts().unwrap(),
+                "major={major} fixes={fixes_on}: Union counts differ by order"
+            );
+
+            // For major = 4 the side sliver ends at z = -8 (above z = -10), so `turn - cyl`
+            // has two disconnected solids; for major = 12 it connects below z = -10 into one.
+            let sub_tc_solids = if major < 10.0 { 2 } else { 1 };
+            for (label, body, want_vol, want_probe, want_solids) in [
+                ("cyl ∩ turn", &inter_ct, v_common, PointClass::Outside, 1),
+                ("turn ∩ cyl", &inter_tc, v_common, PointClass::Outside, 1),
+                ("cyl ∪ turn", &union_ct, v_union, PointClass::Inside, 1),
+                ("turn ∪ cyl", &union_tc, v_union, PointClass::Inside, 1),
+                (
+                    "turn - cyl",
+                    &sub_tc,
+                    v_turn_minus_cyl,
+                    PointClass::Inside,
+                    sub_tc_solids,
+                ),
+                (
+                    "cyl - turn",
+                    &sub_ct,
+                    v_cyl_minus_turn,
+                    PointClass::Outside,
+                    1,
+                ),
+            ] {
+                let chk = body.check(CheckLevel::All).unwrap();
+                assert!(
+                    chk.is_valid(),
+                    "major={major} fixes={fixes_on} {label}: CheckLevel::All failed:\n{}",
+                    chk.text
+                );
+                assert_eq!(
+                    body.solid_count().unwrap(),
+                    want_solids,
+                    "major={major} fixes={fixes_on} {label}: solid count"
+                );
+                let vol = body.volume(1e-7).unwrap();
+                assert!(
+                    (vol - want_vol).abs() <= 1e-4,
+                    "major={major} fixes={fixes_on} {label}: vol={vol:.6} vs exact {want_vol:.6}"
+                );
+                assert_eq!(
+                    body.classify_point(probe).unwrap(),
+                    want_probe,
+                    "major={major} fixes={fixes_on} {label}: probe class"
+                );
+            }
+        }
+    }
+}

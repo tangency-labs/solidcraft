@@ -3037,6 +3037,7 @@ fn align_takes_sketch_frames_and_joint_origins() {
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     let bottom = face(&app, Vec3::new(20.0, 15.0, 0.0));
     d.inputs[1].items = vec![bottom.clone()];
+    d.extra.insert("from_snap".into(), json!("picked"));
     d.active = 2;
     let ring = d.candidate(
         &app.session,
@@ -3080,14 +3081,21 @@ fn align_with_cleared_axes_and_a_face_pick_says_what_axes_are_for() {
     let error = apply_commands(&app, &d).unwrap_err();
     assert!(error.contains("X, Y and Z limit a move between points"), "{error}");
     assert!(!error.contains("from_face"), "{error}");
-    // Both ends points: the axes go to the command.
+    // A face's centre faces a way too, as the command takes it: said the same.
     d.extra.insert("from_snap".into(), json!("center"));
     d.extra.insert("to_snap".into(), json!("center"));
+    let error = apply_commands(&app, &d).unwrap_err();
+    assert!(error.contains("X, Y and Z limit a move between points"), "{error}");
+    // Both ends points: the axes go to the command.
+    let saved = d.inputs.clone();
+    d.inputs[1].items = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(0.0, 0.0, 0.0) }];
+    d.inputs[2].items = vec![Sel::Vertex { body: "Body1".into(), point: Vec3::new(40.0, 30.0, 20.0) }];
     let p = apply_commands(&app, &d).unwrap().remove(0).1;
     assert_eq!(p["axes"], json!([false, true, false]));
-    // All three ticked: faces align as before.
-    d.extra.remove("from_snap");
-    d.extra.remove("to_snap");
+    d.inputs = saved;
+    // All three ticked: faces as picked align as before.
+    d.extra.insert("from_snap".into(), json!("picked"));
+    d.extra.insert("to_snap".into(), json!("picked"));
     if let Kind::Align { axes, .. } = &mut d.kind {
         *axes = [true; 3];
     }
@@ -3103,6 +3111,7 @@ fn align_accepts_a_plane_click() {
     let mut d = start(&mut app, vec![], "solid.align");
     d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
     d.inputs[1].items = vec![face(&app, Vec3::new(20.0, 15.0, 0.0))];
+    d.extra.insert("from_snap".into(), json!("picked"));
     let plane = crate::viewport::Hit::Plane { name: "XZ".into(), point: Vec3::ZERO, feature: None };
     d.active = 2;
     let sel = d.candidate(&app.session, &plane);
@@ -3138,6 +3147,7 @@ fn align_onto_a_faces_plane_moves_along_its_normal_only() {
     d.inputs[0].items = vec![Sel::Body { name: "Pad".into() }];
     d.inputs[1].items = vec![pad_bottom];
     d.inputs[2].items = vec![face(&app, Vec3::new(20.0, 15.0, 20.0))];
+    d.extra.insert("from_snap".into(), json!("picked"));
     d.extra.insert("to_snap".into(), json!("plane"));
     let p = apply_commands(&app, &d).unwrap().remove(0).1;
     assert_eq!(p["to_plane"], json!({"origin": [20.0, 15.0, 20.0], "normal": [0.0, 0.0, 1.0]}), "{p}");
@@ -6001,12 +6011,10 @@ fn axis_through_cylinder_edit_in_a_moved_component_shows_its_face_again() {
     assert_eq!(face["at"], json!([15., 0., 5.]), "the picked point stays in the component's frame: {face}");
     let axes = solidcraft_engine::view::construction_axes(&h.app.session);
     assert!(axes.iter().any(|(_, name, _, dir)| name == "Spine" && dir.z.abs() > 1. - 1e-6), "the axis still runs along the cylinder: {axes:?}");
-    // Nothing else changes. The command names the face it is given, so this edit writes the
-    // persistent name that making the axis in a moved component left out.
-    let mut after: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
-    let spine = after["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Spine").unwrap();
-    spine["def"]["face"].as_object_mut().unwrap().remove("name");
-    assert_eq!(after, serde_json::from_str::<serde_json::Value>(&before).unwrap(), "nothing else changes");
+    // Making the axis named the cylinder's face where the component shows it (#30211), so the
+    // edit changes nothing at all.
+    assert_eq!(face["name"], "F3:side", "{face}");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing else changes");
 }
 
 /// #28024: an edit starts from the saved axis. A plane selected before Edit Feature does not stand

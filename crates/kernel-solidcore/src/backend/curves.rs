@@ -104,6 +104,10 @@ impl Curves for Solidcore {
         curve::arc_length(curve, interval).map_err(refused)
     }
 
+    fn ellipse_length_in_plane(&self, center: [f64; 3], major_end: [f64; 3], normal: [f64; 3], minor_radius: f64) -> Result<f64, CurveRefused> {
+        curve::ellipse_length_in_plane(center, major_end, normal, minor_radius).map_err(refused)
+    }
+
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused> {
         curve::point_at_arc_length(curve, interval, from_end, distance)
             .map(|s| CurveSample { parameter: s.parameter, point: s.point, tangent: s.tangent, past_end: s.past_end })

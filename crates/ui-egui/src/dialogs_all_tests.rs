@@ -808,10 +808,31 @@ fn check_form(command: &str, labels: &[&str]) {
 /// Draw the dialog's form three times, as the card does, with its header and footer.
 fn draw_form(h: &mut Harness, d: &mut Dialog, command: &str) {
     let spec = solidcraft_engine::find_command(command).unwrap();
-    for _ in 0..3 {
+    // Align folds Options (Bodies, Object Type, the axes) until the user opens it: click it open, one
+    // pointer step a frame.
+    let mut clicking = (command == "solid.align").then_some(0);
+    for _ in 0..if clicking.is_some() { 6 } else { 3 } {
+        let at = scenario::rect_of("dialog:section:Options").map(|r| r.center());
         scenario::clear_handles();
+        let events = match (clicking, at) {
+            (Some(step @ 0..=2), Some(pos)) => {
+                clicking = Some(step + 1);
+                let button =
+                    |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                match step {
+                    0 => vec![egui::Event::PointerMoved(pos)],
+                    1 => vec![button(true)],
+                    _ => vec![button(false)],
+                }
+            }
+            _ => Vec::new(),
+        };
         let mut out = h.ctx.run_ui(
-            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))), ..Default::default() },
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 1600.0))),
+                events,
+                ..Default::default()
+            },
             |ui| {
                 ui.set_width(264.0);
                 ui_kit::scope(ui, |ui| {
@@ -1804,7 +1825,7 @@ fn cell_grid_edit_sends_a_re_picked_anchor_even_at_the_point_it_showed() {
 
 form_case!(replace_face, "solid.replace_face", []);
 form_case!(boundary_fill, "solid.boundary_fill", ["Cells", "Operation"]);
-form_case!(align, "solid.align", ["Object Type", "From Snap", "To Snap"]);
+form_case!(align, "solid.align", ["Object Type"]);
 
 /// Edit Feature opens Cell Grid with every stored value, and OK without a change makes the same
 /// feature again: the shape, the grid, the clip, the anchor and the targets.
@@ -1897,6 +1918,9 @@ fn align_components_mode_switches_and_aligns_only_selected_instance() {
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
     assert_eq!(h.app.dialog.as_ref().unwrap().active, 1);
 
+    // Object Type is under Options, which start folded.
+    h.step(&json!({"click":{"handle":"dialog:section:Options"}})).unwrap();
+    h.frames(2);
     // Switching Object Type to Bodies and back restores the preselected occurrence.
     mirror_object_type(&mut h, "Bodies");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].label, "Bodies");

@@ -990,7 +990,7 @@ fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
 #[test]
 fn a_flat_wall_s_top_chamfer_ends_on_the_concave_chamfer_beside_a_cone() {
     all_fixes();
-    for d in [0.1, 0.25, 0.5] {
+    for d in [0.1, 0.25, 0.5, 1.0] {
         let b = cone_notch();
         let (before, faces) = (b.volume(1e-10).unwrap(), b.counts().unwrap()[0]);
         let e = edge_at(&b, [6.0, 0.0, 0.0]);

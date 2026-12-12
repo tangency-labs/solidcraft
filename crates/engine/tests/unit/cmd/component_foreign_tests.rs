@@ -347,6 +347,8 @@ fn a_sheet_metal_part_brings_its_rule_from_another_design() {
     assert_eq!(s.doc.sheet.rules.len(), 2);
 
     // A part here still names a deleted rule: the pasted one does not take its name.
+    // `sheet.manage_rules` refuses to delete a rule a part uses, so the rule goes as it went from
+    // a design saved before that refusal.
     let mut s = design("Deleted");
     let (own, _) = created(&mut s, "Own");
     run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "3 mm"}));
@@ -354,7 +356,8 @@ fn a_sheet_metal_part_brings_its_rule_from_another_design() {
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 10]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.flange", json!({"sketch": "Plate", "rule": "Thick"}));
-    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "delete": true}));
+    s.doc_mut().sheet.rules.retain(|r| r.name != "Thick");
+    s.refresh();
     let before = volume(&mut s, own);
     run(&mut s, "component.activate", json!({"component": 0}));
     s.foreign_copy = copied(&source, vec![at]);

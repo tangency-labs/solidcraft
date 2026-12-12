@@ -1,0 +1,47 @@
+{
+  "en": {
+    "diagnostic.profile_gone": "no profile of {sketch} is bounded by exactly {curves} any more (each of those curves deleted or made construction); leaving it out of the feature"
+  },
+  "zh": {
+    "diagnostic.profile_gone": "{sketch} 中不再有恰好由 {curves} 围成的轮廓（这些曲线均已删除或改为构造线）；该轮廓已从特征中省略"
+  },
+  "ar": {
+    "diagnostic.profile_gone": "لم يعد هناك مقطع في {sketch} محاط تمامًا بـ {curves} (كل من هذه المنحنيات حُذف أو حُوّل إلى منحنى مساعد)؛ يتم استبعاده من الميزة"
+  },
+  "he": {
+    "diagnostic.profile_gone": "אין עוד פרופיל ב־{sketch} המוקף בדיוק ב־{curves} (כל אחד מהעקומים האלה נמחק או הפך לעקום עזר); הוא מושמט מהתכונה"
+  },
+  "ja": {
+    "diagnostic.profile_gone": "{sketch} に {curves} だけに囲まれたプロファイルはなくなりました（これらの曲線はすべて削除されたか、コンストラクションに変更されました）。このプロファイルはフィーチャーから除外します"
+  },
+  "vi": {
+    "diagnostic.profile_gone": "không còn đường viền nào trong {sketch} được bao đúng bởi {curves} (mỗi đường cong đó đã bị xóa hoặc chuyển thành dựng hình); bỏ nó ra khỏi tính năng"
+  },
+  "de": {
+    "diagnostic.profile_gone": "In {sketch} wird kein Profil mehr genau von {curves} begrenzt (jede dieser Kurven wurde gelöscht oder zur Konstruktionslinie gemacht); es wird im Feature ausgelassen"
+  },
+  "ko": {
+    "diagnostic.profile_gone": "{sketch}에 더 이상 {curves}로 정확히 둘러싸인 프로파일이 없습니다(이 곡선들은 모두 삭제되었거나 구성선으로 바뀌었습니다). 이 프로파일은 피처에서 제외됩니다"
+  },
+  "ca": {
+    "diagnostic.profile_gone": "cap perfil de {sketch} està ja delimitat exactament per {curves} (cadascuna d'aquestes corbes s'ha suprimit o convertit en construcció); es deixa fora de l'operació"
+  },
+  "es": {
+    "diagnostic.profile_gone": "ningún perfil de {sketch} está ya delimitado exactamente por {curves} (cada una de esas curvas se ha eliminado o convertido en construcción); se deja fuera de la operación"
+  },
+  "eu": {
+    "diagnostic.profile_gone": "{sketch} bozetoaren profil bat ere ez dute jada zehazki {curves} kurbek mugatzen (kurba horietako bakoitza ezabatu edo eraikuntza bihurtu da); eragiketatik kanpo uzten da"
+  },
+  "it": {
+    "diagnostic.profile_gone": "nessun profilo di {sketch} è più delimitato esattamente da {curves} (ognuna di quelle curve è stata eliminata o resa di costruzione); viene escluso dalla funzione"
+  },
+  "lv": {
+    "diagnostic.profile_gone": "neviens {sketch} profils vairs nav ierobežots tieši ar {curves} (katra no šīm līknēm ir dzēsta vai pārvērsta par palīgģeometriju); tas tiek izlaists no elementa"
+  },
+  "pl": {
+    "diagnostic.profile_gone": "żaden profil szkicu {sketch} nie jest już ograniczony dokładnie krzywymi {curves} (każda z tych krzywych została usunięta lub zamieniona na konstrukcyjną); pominięto go w operacji"
+  },
+  "tr": {
+    "diagnostic.profile_gone": "{sketch} eskizinin hiçbir profili artık tam olarak {curves} ile sınırlı değil (bu eğrilerin her biri silindi ya da yapı geometrisine dönüştürüldü); unsurun dışında bırakılıyor"
+  }
+}
