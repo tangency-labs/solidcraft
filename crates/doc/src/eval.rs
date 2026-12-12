@@ -43,6 +43,29 @@ type MeasuredFaces = Vec<(u64, Body, kernel::Result<Arc<[kernel::FaceInfo]>>)>;
 /// tolerance worked out from the body, so one body is asked at very few.
 const FACES_KEPT: usize = 4;
 
+/// A body's edge measurements worked out so far ([`ModelBody::edge_measures`]), the latest
+/// first: the chord tolerance (its bits), the body measured and what was found.
+type MeasuredEdges = Vec<(u64, Body, kernel::Result<Arc<[EdgeMeasure]>>)>;
+
+/// How many edge measurements a body keeps ([`ModelBody::edge_measures`]): `model.edges` asks
+/// at one tolerance worked out from the body.
+const EDGES_KEPT: usize = 4;
+
+/// One edge of a body as `model.edges` lists it ([`ModelBody::edge_measures`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeMeasure {
+    /// The record's edge index.
+    pub index: usize,
+    /// The point halfway along it.
+    pub mid: Vec3,
+    /// Its length.
+    pub length: f64,
+    /// The first point of its polyline; `None` for an edge with no points.
+    pub start: Option<Vec3>,
+    /// The last point of its polyline; `None` for an edge with no points.
+    pub end: Option<Vec3>,
+}
+
 /// A body's isoparametric curves worked out so far ([`ModelBody::iso_lines`]), with the body they
 /// were worked out on: by face, count each way and display quality.
 type IsoLines = (Option<Body>, std::collections::HashMap<(usize, usize, usize), Arc<[kernel::IsoLine]>>);
@@ -109,6 +132,9 @@ pub struct ModelBody {
     /// [`ModelBody::faces_at`] worked out so far. Shared by snapshots of this geometry; each
     /// measurement's body guards direct replacement.
     faces: Arc<std::sync::Mutex<MeasuredFaces>>,
+    /// [`ModelBody::edge_measures`] worked out so far. Shared by snapshots of this geometry;
+    /// each measurement's body guards direct replacement.
+    edge_measures: Arc<std::sync::Mutex<MeasuredEdges>>,
     /// Lazy canonical reference triangles for a proper rigid occurrence placement.
     mesh_placement: Option<Arc<placed_mesh::PlacedMesh>>,
     /// The definition's measure for a proper rigid occurrence placement: every placement of a
@@ -470,6 +496,7 @@ impl ModelBody {
             bounds: Arc::new(OnceLock::new()),
             joint_faces: Arc::new(OnceLock::new()),
             faces: Default::default(),
+            edge_measures: Default::default(),
             mesh_placement: None,
             measure_placement: None,
             cam_mesh: Arc::new(OnceLock::new()),
@@ -628,6 +655,38 @@ impl ModelBody {
             list.retain(|(k, body, _)| !same(k, body));
             list.insert(0, (key, self.body.clone(), found.clone()));
             list.truncate(FACES_KEPT);
+        }
+        found
+    }
+
+    /// The body's edges as `model.edges` lists them, at chord tolerance `tol`, worked out once
+    /// for this geometry and tolerance: [`Body::edges`] samples every edge and measures every
+    /// curved one, and an agent asks for a body's edges again and again (seconds each on a
+    /// plate of a few thousand holes).
+    ///
+    /// Each edge's `mid` and `length` are measured on its exact curve, not on the polyline
+    /// `Body::edges` samples: a small arc on a large part can be one chord there (#25739). An
+    /// edge the kernel gives no exact curve or measure for keeps the polyline's. Kept as
+    /// [`ModelBody::faces_at`] keeps faces: snapshots share it, a replaced body is measured
+    /// anew, the last [`EDGES_KEPT`] are kept, and a failure is kept too.
+    pub fn edge_measures(&self, tol: f64) -> kernel::Result<Arc<[EdgeMeasure]>> {
+        let key = tol.to_bits();
+        let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
+        let known = self.edge_measures.lock().ok().and_then(|list| list.iter().find(|(k, body, _)| same(k, body)).map(|(_, _, found)| found.clone()));
+        if let Some(found) = known {
+            return found;
+        }
+        #[cfg(test)]
+        cost_tests::count(|c| c.edge_measures += 1);
+        let measure = |e: &kernel::EdgeInfo| {
+            let (mid, length) = exact_mid_and_length(&self.body, e.index).unwrap_or((e.mid, e.length));
+            EdgeMeasure { index: e.index, mid, length, start: e.points.first().copied(), end: e.points.last().copied() }
+        };
+        let found: kernel::Result<Arc<[EdgeMeasure]>> = self.body.edges(tol).map(|edges| edges.iter().map(measure).collect());
+        if let Ok(mut list) = self.edge_measures.lock() {
+            list.retain(|(k, body, _)| !same(k, body));
+            list.insert(0, (key, self.body.clone(), found.clone()));
+            list.truncate(EDGES_KEPT);
         }
         found
     }
@@ -32406,6 +32465,18 @@ fn eval_sketch(
     Ok(())
 }
 
+/// Edge `index`'s length and the point halfway along it, measured by the kernel on its exact curve
+/// ([`kernel::curves::length_and_midpoint`]) rather than on the polyline [`Body::edges`] samples
+/// ([`ModelBody::edge_measures`], #25739). `None` where the kernel gives no exact curve or no
+/// measure, and the caller keeps the polyline's.
+fn exact_mid_and_length(body: &Body, index: usize) -> Option<(Vec3, f64)> {
+    let exact = body.edge_exact(index)?;
+    // The interval is on the NURBS form when the edge has one, as every point of the edge is.
+    let curve = exact.form.unwrap_or(exact.curve);
+    let (length, mid) = kernel::curves::length_and_midpoint(&curve, Some(exact.interval))?;
+    Some((Vec3::from(mid), length))
+}
+
 /// `body` moved in place to `moved` by `motion`: a Form on it follows, its support frame carried
 /// by the same motion. Its source frame stays: sketches drawn on its faces after earlier Moves are
 /// measured in it (T-2073).
@@ -33351,6 +33422,7 @@ impl PlacedBodies {
             fresh.measured = placed.measured.clone();
             fresh.joint_faces = placed.joint_faces.clone();
             fresh.faces = placed.faces.clone();
+            fresh.edge_measures = placed.edge_measures.clone();
             fresh.mesh_placement = placed.mesh_placement.clone();
             fresh.measure_placement = placed.measure_placement.clone();
             fresh.plan = placed.plan.clone();
