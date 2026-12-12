@@ -209,7 +209,7 @@ pub struct CurvatureCombParams {
 }
 
 /// The smallest radius of curvature of each sketch curve, edge or face, and where it is. With
-/// none of `curves`, `edges` and `faces`: every face of every body.
+/// none of `curves`, `edges` and `faces`: every face of every shown body.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MinimumRadiusParams {

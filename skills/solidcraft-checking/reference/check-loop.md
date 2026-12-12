@@ -39,7 +39,7 @@ Before the first build call, write a table: what must be true, the command that 
 **Manufacturability**
 - `inspect.machinability {"bodies":[...], "machine":"3plus2", "min_internal_radius_mm":3, "tool_diameters_mm":[6,10]}`: `summary.errors`, `summary.machinable_in_setups`, and each `issues` entry with its `location`.
 - `inspect.thickness {"min":"2 mm"}`: `thinnest` (`body`, `thickness`, `point`) of all the bodies measured; `left_out` and `measuring` name bodies it has no number for yet.
-- `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every body.
+- `inspect.minimum_radius {"faces":[[x,y,z]]}`: `min_radius` and `at`; with no picks, every face of every shown body.
 - `inspect.overhang.report {"angle":45}` for 3D printing; `body.print_faces` before an STL or 3MF export.
 - `inspect.draft {"pull":[0,0,1],"angle":1}` shades the view only and answers no numbers: use it to look, and check moulded faces' draft from the feature's own angle.
 
