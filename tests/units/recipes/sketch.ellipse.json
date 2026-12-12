@@ -1,0 +1,144 @@
+[
+  {
+    "call": {
+      "command": "sketch.ellipse",
+      "params": {
+        "axes": false,
+        "center": [
+          "$V",
+          0
+        ],
+        "major": [
+          "2 in",
+          0
+        ],
+        "minor_radius": "0.2 in"
+      }
+    },
+    "field": ".center<CornerPoint>",
+    "read": {
+      "path": "curves.0.center_at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.ellipse",
+      "params": {
+        "center": [
+          "$V",
+          0
+        ],
+        "major": [
+          "1 in",
+          0
+        ],
+        "minor_radius": "0.1 in"
+      }
+    },
+    "field": ".center<CornerPoint>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.ellipse",
+      "params": {
+        "axes": false,
+        "center": [
+          0,
+          0
+        ],
+        "major": [
+          "2 in",
+          0
+        ],
+        "minor": [
+          0,
+          "$V"
+        ]
+      }
+    },
+    "field": ".minor",
+    "read": {
+      "path": "curves.0.minor_radius",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.ellipse): invalid parameters for `sketch.ellipse`: needs `minor` [x,y] or `minor_radius`"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

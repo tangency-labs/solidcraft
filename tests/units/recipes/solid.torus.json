@@ -1,0 +1,195 @@
+[
+  {
+    "call": {
+      "command": "solid.torus",
+      "params": {
+        "center": [
+          "$V",
+          0,
+          0
+        ],
+        "major": "1 in",
+        "minor": "0.1 in"
+      }
+    },
+    "field": ".center",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.torus",
+      "params": {
+        "center": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        },
+        "major": "1 in",
+        "minor": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.torus",
+      "params": {
+        "center": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        },
+        "major": "1 in",
+        "minor": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.torus",
+      "params": {
+        "center": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        },
+        "major": "1 in",
+        "minor": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.torus",
+      "params": {
+        "center": [
+          "$V",
+          0,
+          0
+        ],
+        "major": "1 in",
+        "minor": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.torus",
+      "params": {
+        "major": "$V",
+        "minor": "0.1 mm"
+      }
+    },
+    "field": ".major",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.9,
+        "text": 12.9,
+        "unit": 12.9
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.torus",
+      "params": {
+        "major": "1 in",
+        "minor": "$V"
+      }
+    },
+    "field": ".minor",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 63.5,
+        "text": 63.5,
+        "unit": 63.5
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  }
+]

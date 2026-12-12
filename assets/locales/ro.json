@@ -1330,6 +1330,7 @@
   "config.column_filter_empty": "Nicio coloană potrivită",
   "config.rule_parameter_columns": "Sunt listați doar parametrii care au o coloană în tabel. Adăugați una cu Adaugă coloană (+) ca să o folosiți aici.",
   "config.rule_suppression_columns": "Sunt listate doar operațiile care au o coloană Suprimă în tabel. Adăugați una cu Adaugă coloană (+) ca să le controlați de aici.",
+  "config.update": "Actualizează",
   "contact.components_count": "{count} componente",
   "contact.enabled_label": "activat",
   "coupling.gear_1": "Roată dințată 1",

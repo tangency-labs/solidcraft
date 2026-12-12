@@ -551,7 +551,7 @@ fn keep_seam_side(
 ///
 /// Each named variant is one upstream status; [`PointOutcome::Other`] keeps any other
 /// status a failed callee carried (or a stale [`DropPt::drop_deriv_rtn`]), because the
-/// drop records the status it gave up with in `DropCurveFail::fail_status`.
+/// drop records the status it gave up with in its failure record (`DropStop::Step`).
 /// [`PointOutcome::from_status`] and [`PointOutcome::status`] are exact inverses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PointOutcome {
@@ -1501,7 +1501,7 @@ pub(crate) fn near_pole_polygon(
 
 /// Line up the endpoint on the pole and its adjacent control with the controls
 /// at the other end, along the varying coordinate of the pole.
-fn straighten_pole(
+pub(crate) fn straighten_pole(
     [mut p1, mut p2, mut p3, mut p4]: [Point2; 4],
     at_start: bool,
     direction: SurfParamType,

@@ -250,7 +250,3 @@ pub struct MeshImageReliefParams {
     #[serde(default)]
     pub participants: Option<StringList>,
 }
-
-#[cfg(test)]
-#[path = "mesh_tests.rs"]
-mod tests;

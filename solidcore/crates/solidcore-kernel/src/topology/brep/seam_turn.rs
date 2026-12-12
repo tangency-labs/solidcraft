@@ -15,6 +15,7 @@
 //! | [`seam_split`], [`SeamSplit`] | an edge between two such faces, and the turned surface |
 //! | [`turned_by`] | a surface turned about its placement's axis                         |
 //! | [`edges_arc`], [`covering_arc`] | the arc of angles edges cover round an axis   |
+//! | [`edge_arcs`] | an edge's arcs, each under half a turn: its own, or its knot spans' |
 //! | [`widest_gap`] | the widest gap arcs leave round the turn                         |
 //!
 //! Deviations: none (not a port). No recursion.
@@ -158,12 +159,59 @@ fn join_at(k: &mut Kernel, b: &mut Brep, env: &mut NotifyEnv<'_>, ends: &[Vertex
             Some(*z),
             k.tolerances.ang_tol_deg,
         )?;
-        if !g1 || at_a_pole(k, b, v, &fa)? {
+        if !g1 || at_a_pole(k, b, v, &fa)? || crease_closes_at(k, b, v, &fa, [*a, *z])? {
             continue;
         }
         p5::delete_topological_vertex_joining(k, b, true, Some(v), None, Some(&mut *env))?;
     }
     Ok(())
+}
+
+/// Not upstream: whether the two `faces` touch at vertex `v` (their normals there within the
+/// kernel's angular tolerance of one line) while the `edges` between them through `v` are
+/// creases, not smooth edges: two tubes mitred are tangent where the mitre's ellipse crosses
+/// the plane of their axes, its convex half meeting its concave half there. The vertex stays:
+/// the two halves are two edges, each a blend takes on its own, though their curves run on
+/// into each other. A smooth edge (faces tangent all along it, a round's side split by a seam)
+/// is joined as before. No where a normal cannot be found.
+fn crease_closes_at(
+    k: &Kernel,
+    b: &mut Brep,
+    v: VertexId,
+    faces: &[FaceId],
+    edges: [EdgeId; 2],
+) -> Result<bool> {
+    let [f0, f1] = *faces else {
+        return Ok(false);
+    };
+    let mut normals = Vec::with_capacity(2);
+    for f in [f0, f1] {
+        let Some(vu) = vertex::vertexuse_of_face(b, v, Some(f))? else {
+            return Ok(false);
+        };
+        let uv = crate::topology::vertexuse::compute_uv_point(k, b, vu, true)?;
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let (_, su, sv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
+        let Ok(n) = su.cross(sv).unitize() else {
+            return Ok(false);
+        };
+        normals.push(n);
+    }
+    let [n0, n1] = normals.as_slice() else {
+        return Ok(false);
+    };
+    let sine = det::sin(k.tolerances.ang_tol_deg.to_radians());
+    if n0.cross(*n1).length() > sine {
+        return Ok(false);
+    }
+    for e in edges {
+        if edge::is_tangent_edge(k, b, e, k.tolerances.ang_tol_deg, false)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Not upstream: whether vertex `v` lies on a pole of the surface of one of `faces`. A face's
@@ -332,9 +380,9 @@ pub fn seam_split(
             if edge::faces(b, fe, None)?.as_slice() == [face] && edge::is_seam(k, b, fe)? {
                 return Ok(None);
             }
-            match edges_arc(k, b, &position, &[fe])? {
-                Some(w) if w.1 < PI => windows.push(w),
-                _ => return Ok(None),
+            match edge_arcs(k, b, &position, fe)? {
+                Some(arcs) => windows.extend(arcs),
+                None => return Ok(None),
             }
         }
     }
@@ -349,6 +397,79 @@ pub fn seam_split(
         turned: turned_by(k, &surface, &position, by)?,
         was: surface,
     }))
+}
+
+/// The arcs (start, width) round `position`'s axis that together hold edge `e`, each under
+/// half a turn: the arc of the whole edge ([`edges_arc`]) where that is under half a turn, and
+/// otherwise one arc for each knot span of the edge's trimmed B-spline, the shortest that holds
+/// the span's own control points. A span lies in the convex hull of its degree + 1 control
+/// points; a hull seen from the axis under less than half a turn does not hold the axis, so
+/// its arc holds the span. The rim of a cylinder that a flat cuts is such an edge: an arc of
+/// more than half a turn, whose control points' shortest arc may be the wrong way round.
+/// `None` where the edge is not enclosed: it has no trimmed B-spline or a weight that is not
+/// positive, a control point is on the axis, or a span's control points cover half a turn or
+/// more.
+///
+/// # Errors
+///
+/// Those of the edge's queries and trimmed B-spline.
+pub fn edge_arcs(
+    k: &Kernel,
+    b: &Brep,
+    position: &Axis2Placement,
+    e: EdgeId,
+) -> Result<Option<Vec<(f64, f64)>>> {
+    let Some(curve) = edge::create_trimmed_nurbs_curve(k, b, e)? else {
+        return Ok(None);
+    };
+    let CurveKind::BSpline(c) = curve.kind() else {
+        return Ok(None);
+    };
+    let (points, weights) = c.control_polygon()?;
+    if c.is_rational()? && weights.iter().any(|w| w.is_nan() || *w <= 0.0) {
+        return Ok(None);
+    }
+    let mut angles = Vec::new();
+    for &p in &points {
+        let Some(a) = angle_about(position, p) else {
+            return Ok(None);
+        };
+        angles.push(a);
+    }
+    if let Some(whole) = covering_arc(&mut angles.clone()) {
+        if whole.1 < PI {
+            return Ok(Some(vec![whole]));
+        }
+    }
+    // span `i` of the knot vector (knots `i` and `i + 1` apart) has control points
+    // `i - degree ..= i`
+    let degree = c.degree()?;
+    let (unique, multiplicities) = c.knots(None)?;
+    let mut arcs = Vec::new();
+    let mut last = 0_usize;
+    for (at, m) in multiplicities.iter().enumerate() {
+        last = last.saturating_add(*m);
+        if at + 1 >= unique.len() {
+            break;
+        }
+        let Some(i) = last.checked_sub(1) else {
+            return Ok(None);
+        };
+        let Some(first) = i.checked_sub(degree) else {
+            return Ok(None);
+        };
+        let Some(own) = angles.get(first..=i) else {
+            return Ok(None);
+        };
+        match covering_arc(&mut own.to_vec()) {
+            Some(w) if w.1 < PI => arcs.push(w),
+            _ => return Ok(None),
+        }
+    }
+    if arcs.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(arcs))
 }
 
 /// Not upstream (solidcraft#20980): edge `e` of `b` as a seam split on a sphere, as

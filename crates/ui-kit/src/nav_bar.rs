@@ -89,6 +89,7 @@ pub enum ContextItem {
 /// What the user chose on the bar this frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavAction {
+    Activate(std::sync::Arc<crate::menu::MenuActivation>),
     /// A slot that is not a menu was clicked (on the bar or in More).
     Slot(String),
     /// Row `item` of the menu of slot `menu` (or of its submenu) was picked.
@@ -195,7 +196,8 @@ pub fn show(ui: &mut egui::Ui, bar: &Bar<'_>, mut menu: impl FnMut(&str) -> Menu
     solidcraft_ui_registry::publish_rect("nav:outer", bar.rect);
     let previous_open = open.clone();
     let mut action = None;
-    let active = bar.active || ui.rect_contains_pointer(bar.rect) || !open.is_empty();
+    let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
+    let active = bar.active || (!dragging && ui.rect_contains_pointer(bar.rect)) || !open.is_empty();
     let opacity = crate::navigation_opacity(bar.idle, active);
     let background = ui.interact(bar.rect, ui.scope_id().with("navigation_bar_context"), egui::Sense::click());
     let opacity = if bar.idle == NavigationIdle::Hide {
@@ -342,6 +344,9 @@ fn context_menu(
 }
 
 fn nav_action(menu: &str, picked: &crate::Item) -> NavAction {
+    if let Some(activation) = &picked.activation {
+        return NavAction::Activate(activation.clone());
+    }
     let params = picked.params.as_ref();
     if let Some(context) = picked.id.strip_prefix("__nav_context:") {
         return NavAction::Context(match context {
