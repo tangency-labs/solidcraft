@@ -12964,8 +12964,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // frame only the view the drag belongs to ends it, after applying the release: with two
         // Model views shown, the other may be drawn first (#29994 review). A drag still held a
         // frame after the release (its view no longer drawn) is ended by any view.
+        // A release batched with a fresh press in one frame still ends the drag in its own view:
+        // Primary is down again after the frame, but the press is a new one (#29994 review).
         let owns = crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile);
-        if !ui.input(|i| i.pointer.primary_down()) && (owns || !ui.input(|i| i.pointer.primary_released())) {
+        let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+        if (owns && released) || (!down && !released) {
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;

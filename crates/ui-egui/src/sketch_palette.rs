@@ -845,7 +845,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 tr!("ui.palette_dimension_auto_place_tip"),
             );
             // A click on it leaves a value being typed open, as the orientation row does.
-            auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()));
+            // only its visible part: the palette scrolls, and a row scrolled out of view must not
+            // take canvas clicks below a short palette (#29994 review)
+            auto_row = Some(egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom()).intersect(ui.clip_rect()));
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
             picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(

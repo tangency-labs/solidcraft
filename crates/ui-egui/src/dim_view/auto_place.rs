@@ -139,7 +139,7 @@ pub(super) fn choose(
             continue;
         }
         let lay = dim_layout_reaching(frame, Some(spot), px, half, reach);
-        let Some(cost) = cost(&lay, size, to, scene) else { continue };
+        let Some(cost) = cost(&lay, size, px, to, scene) else { continue };
         let linear = matches!(frame, DimFrame::Linear { .. });
         let inside = linear && spot == Vec2::new(0.0, 0.0);
         // The pointer's side is the user's choice: the other side only when a row or two
@@ -155,7 +155,7 @@ pub(super) fn choose(
 }
 
 /// The cost of laying the dimension out as `lay`, or None when it breaks a hard rule.
-fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, scene: &Scene) -> Option<f64> {
+fn cost(lay: &DimLayout, size: egui::Vec2, px: f64, to: &dyn Fn(Vec2) -> Option<Pos2>, scene: &Scene) -> Option<f64> {
     let screen = |line: &Vec<Vec2>| line.iter().map(|p| to(*p)).collect::<Option<Vec<Pos2>>>();
     let text = Rect::from_center_size(to(lay.text)?, size);
     if !scene.canvas.contains_rect(text) || scene.covered.iter().any(|r| r.intersects(text)) {
@@ -197,6 +197,17 @@ fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, sc
                 || scene.texts.iter().any(|r| seg_hits_rect(w[0], w[1], r.expand(size.y * 0.25)))
         }) {
             return None;
+        }
+    }
+    // Nor its arrowheads, drawn as the drawing loop draws them: their sides may cross other
+    // extension lines, as its extension lines may, but no dimension line (#29994 review).
+    for (tip, dir) in &lay.arrows {
+        if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
+            let pos = |v: Vec2| egui::pos2(v.x as f32, v.y as f32);
+            let sides = label_place::arrowhead_sides(plain(t), plain(back), 9.0, 3.0);
+            if sides.iter().any(|[a, b]| scene.lines.iter().any(|(s, extension)| !extension && segs_cross(pos(*a), pos(*b), s[0], s[1]))) {
+                return None;
+            }
         }
     }
     let reach: f64 = extensions.iter().filter_map(screen).map(|p| label_place::polyline_length(&p.into_iter().map(plain).collect::<Vec<_>>())).sum();
