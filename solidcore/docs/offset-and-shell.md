@@ -586,6 +586,13 @@ plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, st
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
+**A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
+quadric can meet tangentially along a boundary row. When the plane moves, the reach
+uses the plane's intersection with that row. The Bernstein bound places the original
+row on the quadric within the body's tolerance. A one-parameter root enclosure proves
+where the moved plane crosses the row and bounds the distance from the old vertex
+(`Net::kept_quadric_row_corner`).
+
 **Loops that touch at a vertex.** Where two loops of a moved face share a vertex (a hole's rim
 touching the outer rim within tolerance, which the boolean merges into one vertex), or one loop
 passes a vertex twice, the executive first splits that vertex into one per fan of faces
