@@ -703,8 +703,9 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     if body.is_mesh() || body.is_surface() {
         return Err(bad(cmd, format!("`{name}` is not a solid of exact faces: a mid-surface is taken of a solid (a mesh has no exact faces)")));
     }
+    // A bare limit is in the design's unit, as the feature keeps it: `0.2` is `0.2 in` in an inch design.
     let length = |key: &str| -> Result<Option<(Expr, f64)>> {
-        match optional_expr(p, key, cmd)? {
+        match optional_expr(p, key, cmd)?.map(|e| Expr::from(s.doc.with_design_unit(&e, Kind::Length))) {
             None => Ok(None),
             Some(e) => {
                 let v = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
@@ -6075,5 +6076,21 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// A bare thickness limit is in the design's unit, as the feature keeps it: in an inch design a
+    /// `max_thickness` of 0.2 takes a 0.1 in (2.54 mm) plate's faces, where it was read as 0.2 mm
+    /// and found no pairs.
+    #[test]
+    fn a_bare_midsurface_limit_is_in_the_designs_unit() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 0.1, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let found = run(&mut s, "surface.midsurface_analyze", json!({"body": "Plate", "max_thickness": 0.2}));
+        assert_eq!(found["pairs"].as_array().map(Vec::len), Some(1), "{found}");
+        run(&mut s, "surface.midsurface", json!({"body": "Plate", "max_thickness": 0.2, "min_thickness": "0.05", "body_name": "Mid"}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        let a = area(&s, "Mid");
+        assert!((a - 101.6 * 101.6).abs() < 1e-3, "the mid-surface of a 4 in square plate, not {a} mm²");
     }
 }
