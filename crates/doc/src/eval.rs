@@ -10837,6 +10837,13 @@ impl Model {
                     None if matches!(f.kind, FeatureKind::Import { .. }) => {
                         Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
                     }
+                    // A Delete Face is of the offset family wherever it stopped (a pick it could not
+                    // resolve, a heal turned off), so its saved result always names that family:
+                    // a saved Delete Face without it is from before it did, and is made again
+                    // (`SavedModel::up_to_first_changed`).
+                    None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
+                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Offset))
+                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
