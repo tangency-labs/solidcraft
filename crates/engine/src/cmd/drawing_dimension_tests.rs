@@ -1,3 +1,4 @@
+use crate::tests::{w23_add_parts_list, w23_assert_table_on_paper};
 use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 
@@ -5252,6 +5253,443 @@ fn skew_parallel_and_hostile_intersection_picks_behave_strictly() {
         .unwrap_err()
         .to_string();
     assert!(note_err.contains("end-on"), "{note_err}");
+}
+
+#[test]
+fn w23_repair_refuses_missing_occurrence_and_preserves_sheet() {
+    for deferred in [false, true] {
+        let (mut s, named) = crate::tests::w23_assembly_sheet();
+        let first = named["first_holder"];
+        let second = named["second_holder"];
+        let block = named["block"];
+        let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        exec(&mut s, "assembly.bom.renumber", json!({"levels": "top"}));
+        let created = exec(&mut s, "drawing.create", json!({}));
+        assert_eq!(created["sheets"][0]["size_mm"], json!([594.0, 420.0]));
+        let open = s.open_drawing;
+        assert!(open.is_some());
+        let sheet = crate::tests::w23_sheet_of(&s);
+        let top =
+            exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+        let list = crate::tests::w23_id_of(&w23_add_parts_list(&mut s, json!(sheet)));
+        let balloons = [(first, [50.0, 10.0, 40.0], [0.0, 60.0]), (second, [50.0, 50.0, 40.0], [40.0, 60.0])].map(|(holder, point, at)| {
+            let reply = exec(
+                &mut s,
+                "drawing.balloon.add",
+                json!({"view": top, "edge": {"point": point, "path": [holder, block]}, "at": at, "parts_list": ids::encode(list)}),
+            );
+            assert_eq!((&reply["status"], &reply["occurrence"]), (&json!("ok"), &json!([holder, block])), "{reply}");
+            reply["balloon"].as_str().unwrap().to_owned()
+        });
+        assert_ne!(balloons[0], balloons[1]);
+        let dims = [(first, [50.0, 10.0, 40.0]), (second, [50.0, 50.0, 40.0])].map(|(holder, point)| {
+            let reply =
+                exec(&mut s, "drawing.dimension.add", json!({"view": top, "kind": {"length": {"edge": {"point": point, "path": [holder, block]}}}}));
+            assert_eq!(reply["status"], "ok", "{reply}");
+            reply
+        });
+        assert_ne!(dims[0]["dimension"], dims[1]["dimension"]);
+        let check_dims = |s: &mut Session, lost: bool| {
+            for (i, dim) in dims.iter().enumerate() {
+                let read = exec(s, "drawing.dimension.inspect", json!({"dimension": dim["dimension"]}));
+                assert_eq!(read["status"], if lost && i == 1 { "lost" } else { "ok" }, "{read}");
+                assert_eq!(read["record"], dim["record"]);
+                if !lost || i == 0 {
+                    assert_eq!(read["value"], dim["value"]);
+                }
+            }
+        };
+        let counts = |holders: &str| [["1", "BP-100", "1"], ["2", "HL-300", holders], ["3", "SC-M6", "4"]].map(|row| row.map(String::from).to_vec());
+        let inspect = |s: &mut Session, balloon: &str| exec(s, "drawing.balloon.inspect", json!({"balloon": balloon}));
+        let check_sheet = |s: &mut Session, holders: &str, lost: bool| {
+            assert_eq!(s.open_drawing, open);
+            w23_assert_table_on_paper(s, list, &["item", "part_number", "quantity"], &counts(holders));
+            let scene = exec(s, "drawing.scene", json!({"sheet": sheet}));
+            for (i, balloon) in balloons.iter().enumerate() {
+                let removed = lost && i == 1;
+                let info = inspect(s, balloon);
+                let word = scene["balloons"].as_array().unwrap().iter().find(|b| b["balloon"] == json!(balloon)).unwrap();
+                let id = ids::decode(balloon).unwrap();
+                let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|g| g["object"] == json!(id)).unwrap();
+                assert_eq!(info["occurrence"], json!([if i == 0 { first } else { second }, block]));
+                assert_eq!(info["status"], if removed { "lost" } else { "ok" });
+                assert_eq!(info["row_status"], if removed { "not_found" } else { "ok" });
+                assert_eq!((&word["status"], &word["row_status"], &word["drawn"]), (&info["status"], &info["row_status"], &json!(true)));
+                assert_eq!(group["kind"], "balloon");
+                let items = group["items"].as_array().unwrap();
+                let text = items.iter().filter(|item| item["kind"] == "text").collect::<Vec<_>>();
+                let fills = items.iter().filter(|item| item["kind"] == "fill").count();
+                if removed {
+                    assert!(text.is_empty() && fills == 0, "{group}");
+                    assert!(items.iter().any(|item| item["kind"] == "stroke" && item["closed"] == true), "{group}");
+                } else {
+                    assert_eq!((&info["item"], &word["item"]), (&json!("2"), &json!("2")));
+                    assert_eq!(info["parts_list"], json!(ids::encode(list)));
+                    assert_eq!(text.len(), 1);
+                    assert_eq!(text[0]["text"], "2");
+                    assert_eq!(fills, 1);
+                }
+            }
+            assert_eq!(s.drawing("test").unwrap().balloons.len(), 2);
+        };
+        exec(&mut s, "drawing.set", json!({"updates": if deferred {"deferred"} else {"automatic"}}));
+        exec(&mut s, "drawing.update", json!({}));
+        check_sheet(&mut s, "2", false);
+        check_dims(&mut s, false);
+        let before = inspect(&mut s, &balloons[1])["record"].clone();
+        exec(&mut s, "selection.delete", json!({"occurrences": [second]}));
+        assert_eq!(s.open_drawing, open, "the model edit must not close the sheet");
+        let status = exec(&mut s, "drawing.status", json!({}));
+        assert!(status["waiting"].as_u64().unwrap() > 0, "{status}");
+        if deferred {
+            let held = exec(&mut s, "drawing.scene", json!({"sheet": sheet}));
+            assert!(held["out_of_date"].as_array().unwrap().contains(&top), "{held}");
+            exec(&mut s, "drawing.update", json!({}));
+        }
+        check_sheet(&mut s, "1", true);
+        check_dims(&mut s, true);
+        let saved = s.drawing("test").unwrap().to_json().unwrap();
+        let undo_steps = s.undo.len();
+        for dim in &dims {
+            let p = json!({"dimension": dim["dimension"], "slot": "edge", "pick": {"edge": [50.0, 10.0, 40.0]}});
+            assert!(s.execute("drawing.dimension.repair", &p).is_err(), "repair must not silently retarget an occurrence");
+            assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), saved);
+            assert_eq!(s.undo.len(), undo_steps);
+        }
+        check_sheet(&mut s, "1", true);
+        check_dims(&mut s, true);
+        assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
+    }
+}
+
+#[test]
+fn w23_repair_edge_inside_surviving_occurrence() {
+    let (mut s, _) = crate::tests::w23_assembly_sheet();
+    let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let occurrence = exec(&mut s, "component.create", json!({"name": "RepairCoupon"}))["occurrence"].clone();
+    exec(
+        &mut s,
+        "solid.box",
+        json!({"length": 80, "width": 40, "height": 30, "corner": [300, 0, 0], "body_name": "RepairCoupon", "operation": "new"}),
+    );
+    exec(&mut s, "component.activate", json!({"component": "root"}));
+    exec(&mut s, "drawing.create", json!({}));
+    let sheet = crate::tests::w23_sheet_of(&s);
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let view = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let added = exec(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"length": {"edge": {"point": [340, 0, 30], "path": [occurrence]}}}, "offset_mm": -12.5}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    assert_eq!(added["value"], json!(80.0));
+    exec(&mut s, "drawing.close", json!({}));
+    exec(&mut s, "component.activate", json!({"component": "RepairCoupon"}));
+    exec(&mut s, "solid.fillet", json!({"body": "RepairCoupon", "radius": 5, "edges": [[340, 0, 30]]}));
+    exec(&mut s, "component.activate", json!({"component": "root"}));
+    exec(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let id = added["dimension"].clone();
+    let lost = exec(&mut s, "drawing.dimension.inspect", json!({"dimension": id}));
+    assert_eq!(lost["status"], "lost", "{lost}");
+    let steps = s.undo.len();
+    let repaired = exec(&mut s, "drawing.dimension.repair", json!({"dimension": id, "slot": "edge", "pick": {"edge": [340, 0, 25]}}));
+    assert_eq!(repaired["status"], "ok", "{repaired}");
+    assert_eq!(repaired["value"], json!(80.0));
+    assert_eq!(repaired["dimension"], id);
+    assert_eq!(repaired["view"], view);
+    assert_eq!(s.undo.len(), steps + 1);
+    let mut expected = lost["record"].clone();
+    let name = repaired["record"]["kind"]["length"]["edge"]["name"].clone();
+    assert_ne!(expected["kind"]["length"]["edge"]["name"], name);
+    expected["kind"]["length"]["edge"]["name"] = name;
+    assert_eq!(repaired["record"], expected);
+}
+
+#[test]
+fn w23_repair_undo_redo_preserves_occurrence() {
+    let (mut s, _) = crate::tests::w23_assembly_sheet();
+    let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let occurrence = exec(&mut s, "component.create", json!({"name": "RepairCoupon"}))["occurrence"].clone();
+    exec(
+        &mut s,
+        "solid.box",
+        json!({"length": 80, "width": 40, "height": 30, "corner": [300, 0, 0], "body_name": "RepairCoupon", "operation": "new"}),
+    );
+    exec(&mut s, "component.activate", json!({"component": "root"}));
+    exec(&mut s, "drawing.create", json!({}));
+    let sheet = crate::tests::w23_sheet_of(&s);
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let view = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let added = exec(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"length": {"edge": {"point": [340, 0, 30], "path": [occurrence]}}}, "offset_mm": -12.5}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    assert_eq!(added["value"], json!(80.0));
+    exec(&mut s, "drawing.close", json!({}));
+    exec(&mut s, "component.activate", json!({"component": "RepairCoupon"}));
+    exec(&mut s, "solid.fillet", json!({"body": "RepairCoupon", "radius": 5, "edges": [[340, 0, 30]]}));
+    exec(&mut s, "component.activate", json!({"component": "root"}));
+    exec(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let id = added["dimension"].clone();
+    let lost = exec(&mut s, "drawing.dimension.inspect", json!({"dimension": id}));
+    assert_eq!(lost["status"], "lost", "{lost}");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let steps = s.undo.len();
+    let repaired = exec(&mut s, "drawing.dimension.repair", json!({"dimension": id, "slot": "edge", "pick": {"edge": [340, 0, 25]}}));
+    assert_eq!(repaired["status"], "ok", "{repaired}");
+    assert_eq!(repaired["value"], json!(80.0));
+    assert_eq!(repaired["dimension"], id);
+    assert_eq!(repaired["view"], view);
+    assert_eq!(s.undo.len(), steps + 1);
+    let mut expected = lost["record"].clone();
+    let name = repaired["record"]["kind"]["length"]["edge"]["name"].clone();
+    assert_ne!(expected["kind"]["length"]["edge"]["name"], name);
+    expected["kind"]["length"]["edge"]["name"] = name;
+    assert_eq!(repaired["record"], expected);
+    let after = s.drawing("test").unwrap().to_json().unwrap();
+    exec(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    let undone = exec(&mut s, "drawing.dimension.inspect", json!({"dimension": id}));
+    assert_eq!(undone["status"], "lost");
+    assert_eq!(undone["record"], lost["record"]);
+    exec(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), after);
+    let redone = exec(&mut s, "drawing.dimension.inspect", json!({"dimension": id}));
+    assert_eq!(redone["status"], "ok");
+    assert_eq!(redone["value"], json!(80.0));
+    assert_eq!(redone["record"], repaired["record"]);
+}
+
+#[test]
+fn w23_repaired_dimension_survives_save_reopen_and_svg_export() {
+    let (mut s, _) = crate::tests::w23_assembly_sheet();
+    // Keep the explicitly named design stable across the first Save As.
+    s.doc_mut().name = "W23 Repair Roundtrip".into();
+    s.user_named = true;
+    let exec = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let occurrence = exec(&mut s, "component.create", json!({"name": "RepairCoupon"}))["occurrence"].clone();
+    exec(
+        &mut s,
+        "solid.box",
+        json!({"length": 80, "width": 40, "height": 30, "corner": [300, 0, 0], "body_name": "RepairCoupon", "operation": "new"}),
+    );
+    exec(&mut s, "component.activate", json!({"component": "root"}));
+    exec(&mut s, "drawing.create", json!({}));
+    let sheet = crate::tests::w23_sheet_of(&s);
+    let drawing = ids::encode(s.drawing("test").unwrap().id);
+    let view = exec(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:2", "position_mm": [150, 150]}))["view"].clone();
+    let added = exec(
+        &mut s,
+        "drawing.dimension.add",
+        json!({"view": view, "kind": {"length": {"edge": {"point": [340, 0, 30], "path": [occurrence]}}}, "offset_mm": -12.5}),
+    );
+    assert_eq!(added["status"], "ok", "{added}");
+    assert_eq!(added["value"], json!(80.0));
+    exec(&mut s, "drawing.close", json!({}));
+    exec(&mut s, "component.activate", json!({"component": "RepairCoupon"}));
+    exec(&mut s, "solid.fillet", json!({"body": "RepairCoupon", "radius": 5, "edges": [[340, 0, 30]]}));
+    exec(&mut s, "component.activate", json!({"component": "root"}));
+    exec(&mut s, "drawing.open", json!({"drawing": drawing}));
+    let id = added["dimension"].clone();
+    let lost = exec(&mut s, "drawing.dimension.inspect", json!({"dimension": id}));
+    assert_eq!(lost["status"], "lost", "{lost}");
+    let steps = s.undo.len();
+    let repaired = exec(&mut s, "drawing.dimension.repair", json!({"dimension": id, "slot": "edge", "pick": {"edge": [340, 0, 25]}}));
+    assert_eq!(repaired["status"], "ok", "{repaired}");
+    assert_eq!(repaired["value"], json!(80.0));
+    assert_eq!(repaired["dimension"], id);
+    assert_eq!(repaired["view"], view);
+    assert_eq!(s.undo.len(), steps + 1);
+    let mut expected = lost["record"].clone();
+    let name = repaired["record"]["kind"]["length"]["edge"]["name"].clone();
+    assert_ne!(expected["kind"]["length"]["edge"]["name"], name);
+    expected["kind"]["length"]["edge"]["name"] = name;
+    assert_eq!(repaired["record"], expected);
+    let mut record: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    assert!(record["dimensions"][0].get("last_good").is_none());
+    assert_eq!(record["dimensions"][0]["id"], id);
+    record["dimensions"][0]["last_good"] = json!(80.0);
+    let mut saved_dimension = repaired["record"].clone();
+    saved_dimension["last_good"] = json!(80.0);
+    let folder = crate::tests::Folder::new("w23-repair-roundtrip");
+    let path = folder.path("repair-roundtrip.solidcraft");
+    let drawing_id = s.drawing("test").unwrap().id;
+    exec(&mut s, "file.save", json!({"path": path}));
+    let svg = exec(&mut s, "drawing.export", json!({"sheet": sheet}))["svg"].as_str().unwrap().to_owned();
+    assert!(svg.contains("<svg"));
+    let mut opened = Session::default();
+    exec(&mut opened, "doc.open", json!({"path": path}));
+    exec(&mut opened, "drawing.open", json!({"drawing": ids::encode(drawing_id)}));
+    assert_eq!(s.doc.name, "W23 Repair Roundtrip");
+    assert_eq!(opened.doc.name, s.doc.name);
+    let actual: Value = serde_json::from_str(&opened.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    assert_eq!(actual, record, "saved drawing must preserve every field and persist last_good");
+    let read = exec(&mut opened, "drawing.dimension.inspect", json!({"dimension": id}));
+    assert_eq!(read["status"], "ok");
+    assert_eq!(read["value"], json!(80.0));
+    assert_eq!(read["record"], saved_dimension);
+    let exported = exec(&mut opened, "drawing.export", json!({"sheet": sheet}));
+    assert!(w23_same_svg(&svg, exported["svg"].as_str().unwrap()), "drawing changed after reopening");
+}
+
+#[derive(Clone, Debug)]
+struct W23SvgNode {
+    tag: String,
+    attrs: std::collections::BTreeMap<String, String>,
+    children: Vec<W23SvgNode>,
+    text: String,
+}
+
+// The drawing exporter emits static SVG, with lettering represented by paths.
+// Keep every attribute except IDs; resolve local references by their target
+// content. Reject unsupported dynamic/CSS constructs rather than ignore them.
+fn w23_svg_tree(svg: &str) -> W23SvgNode {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(svg);
+    let mut stack = Vec::<W23SvgNode>::new();
+    let mut root = None;
+    loop {
+        let event = reader.read_event().unwrap();
+        match event {
+            Event::Start(ref e) | Event::Empty(ref e) => {
+                let tag = std::str::from_utf8(e.name().as_ref()).unwrap().to_owned();
+                assert!(
+                    !matches!(tag.as_str(), "style" | "script" | "text" | "tspan" | "foreignObject" | "animate" | "set"),
+                    "unsupported SVG element {tag}"
+                );
+                let attrs = e
+                    .attributes()
+                    .map(|a| {
+                        let a = a.unwrap();
+                        (std::str::from_utf8(a.key.as_ref()).unwrap().to_owned(), std::str::from_utf8(a.value.as_ref()).unwrap().to_owned())
+                    })
+                    .collect();
+                stack.push(W23SvgNode { tag, attrs, children: Vec::new(), text: String::new() });
+                if matches!(event, Event::Start(_)) {
+                    continue;
+                }
+            }
+            Event::End(_) => {}
+            Event::Text(e) => {
+                let text = std::str::from_utf8(e.as_ref()).unwrap();
+                if !text.trim().is_empty() {
+                    stack.last_mut().unwrap().text.push_str(text);
+                }
+                continue;
+            }
+            Event::Decl(_) | Event::Comment(_) => continue,
+            Event::Eof => break,
+            other => panic!("unsupported SVG event {other:?}"),
+        }
+        let node = stack.pop().unwrap();
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(node);
+        } else {
+            assert!(root.replace(node).is_none());
+        }
+    }
+    assert!(stack.is_empty());
+    let root = root.unwrap();
+    assert_eq!(root.tag, "svg");
+    root
+}
+
+fn w23_svg_signature(root: &W23SvgNode) -> String {
+    use std::collections::BTreeMap;
+    fn collect<'a>(node: &'a W23SvgNode, ids: &mut BTreeMap<String, &'a W23SvgNode>) {
+        if let Some(id) = node.attrs.get("id") {
+            assert!(ids.insert(id.clone(), node).is_none(), "duplicate SVG ID");
+        }
+        for child in &node.children {
+            collect(child, ids);
+        }
+    }
+    fn signature(node: &W23SvgNode, ids: &BTreeMap<String, &W23SvgNode>, active: &mut Vec<String>) -> String {
+        let resolve = |id: &str, active: &mut Vec<String>| {
+            assert!(!active.iter().any(|x| x == id), "cyclic SVG reference");
+            active.push(id.to_owned());
+            let target = signature(ids.get(id).expect("missing SVG reference"), ids, active);
+            active.pop();
+            target
+        };
+        let attrs: Vec<_> = node
+            .attrs
+            .iter()
+            .filter(|(k, _)| k.as_str() != "id")
+            .map(|(k, v)| {
+                let value = if matches!(k.as_str(), "href" | "xlink:href") && v.starts_with('#') {
+                    resolve(&v[1..], active)
+                } else {
+                    let mut rest = v.as_str();
+                    let mut out = String::new();
+                    while let Some(at) = rest.find("url(#") {
+                        out.push_str(&rest[..at]);
+                        let tail = &rest[at + 5..];
+                        let end = tail.find(')').expect("unterminated SVG reference");
+                        out.push_str(&format!("url({})", resolve(&tail[..end], active)));
+                        rest = &tail[end + 1..];
+                    }
+                    out.push_str(rest);
+                    out
+                };
+                (k, value)
+            })
+            .collect();
+        let mut children: Vec<_> = node.children.iter().map(|c| signature(c, ids, active)).collect();
+        if matches!(node.tag.as_str(), "svg" | "g" | "defs") {
+            children.sort();
+        }
+        serde_json::to_string(&(&node.tag, attrs, &node.text, children)).unwrap()
+    }
+    let mut ids = BTreeMap::new();
+    collect(root, &mut ids);
+    signature(root, &ids, &mut Vec::new())
+}
+
+// Structural equality catches even subpixel geometry changes. Rendering also
+// checks paint order, which must not be discarded by the structural comparison.
+fn w23_svg_render(svg: &str, scale: f32) -> (u32, u32, Vec<u8>) {
+    let mut options = resvg::usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &options).unwrap();
+    let size = tree.size();
+    let width = (size.width() * scale).ceil() as u32;
+    let height = (size.height() * scale).ceil() as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height).unwrap();
+    resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    (width, height, pixmap.data().to_vec())
+}
+
+fn w23_same_svg(a: &str, b: &str) -> bool {
+    w23_svg_signature(&w23_svg_tree(a)) == w23_svg_signature(&w23_svg_tree(b))
+        && [1.0, 2.0].into_iter().all(|scale| w23_svg_render(a, scale) == w23_svg_render(b, scale))
+}
+
+#[test]
+fn w23_svg_comparison_accepts_ids_and_independent_order() {
+    let a = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><defs><path id="a" d="M0 0H5V5H0Z"/><path id="b" d="M0 0H2V2H0Z"/></defs><use href="#a" x="2"/><use href="#b" x="20"/></svg>"##;
+    let b = r##"<svg height="40" width="40" xmlns="http://www.w3.org/2000/svg"><defs><path id="y" d="M0 0H2V2H0Z"/><path d="M0 0H5V5H0Z" id="x"/></defs><use x="20" href="#y"/><use x="2" href="#x"/></svg>"##;
+    assert!(w23_same_svg(a, b));
+}
+
+#[test]
+fn w23_svg_comparison_rejects_drawing_changes() {
+    let a = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><path d="M0 0H20V20H0Z" fill="red"/><path d="M5 5H25V25H5Z" fill="blue"/></svg>"##;
+    for changed in [
+        a.replace("H20", "H21"),
+        a.replace("M5 5", "M6 5"),
+        a.replace("blue", "green"),
+        a.replace(r#"<path d="M5 5H25V25H5Z" fill="blue"/>"#, ""),
+        a.replace(
+            r#"<path d="M0 0H20V20H0Z" fill="red"/><path d="M5 5H25V25H5Z" fill="blue"/>"#,
+            r#"<path d="M5 5H25V25H5Z" fill="blue"/><path d="M0 0H20V20H0Z" fill="red"/>"#,
+        ),
+    ] {
+        assert!(!w23_same_svg(a, &changed), "{changed}");
+    }
 }
 
 /// #30320: the issue's dome, a profile on YZ whose spline side starts on the axis (from (0, 0)

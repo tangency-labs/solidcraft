@@ -746,11 +746,11 @@ impl State<'_> {
         }
     }
     /// What a point-to-circle distance measures: the gap from point `p` to the edge of circle
-    /// or arc `c`, or (`inside`) how far within the edge the point lies.
-    fn point_circle_gap(&self, p: usize, c: usize, inside: bool) -> f64 {
+    /// or arc `c`, or (`inside`) how far within the edge the point lies, or (`far`) the distance
+    /// to the far edge, across the centre; along `axis`.
+    fn point_circle_gap(&self, p: usize, c: usize, inside: bool, far: bool, axis: LinearAxis) -> f64 {
         let (cc, r) = self.round(c);
-        let d = self.p(p).dist(cc);
-        if inside { r - d } else { d - r }
+        cad_geom::sketch::circle_edge_gap(cad_geom::sketch::apart_along(cc, self.p(p), axis.dir()).0, r, inside, far)
     }
     /// What a distance between two circles or arcs measures, as they lie (`circles`), along
     /// `axis`.
@@ -1131,7 +1131,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             out.push(if value.abs() <= TOL { d } else { d.abs() - value });
         }
         LineCircleDistance { l, c, value, inside, far } => out.push(s.line_circle_gap(l, c, inside, far) - value),
-        PointCircleDistance { p, c, value, inside } => out.push(s.point_circle_gap(p, c, inside) - value),
+        PointCircleDistance { p, c, value, inside, far, axis } => out.push(s.point_circle_gap(p, c, inside, far, axis) - value),
         CircleCircleDistance { a, b, value, circles, axis } => out.push(s.circle_circle_gap(a, b, circles, axis) - value),
         // A length within convergence tolerance of zero means the line's two ends meet:
         // the component rows keep both directions constrained even when they do, the way a
@@ -1210,7 +1210,8 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             line_dist(s.p(p), a, b).abs()
         }
         LineCircleDistance { l, c, inside, far, .. } => s.line_circle_gap(l, c, inside, far),
-        PointCircleDistance { p, c, inside, .. } => s.point_circle_gap(p, c, inside),
+        // A reference dimension whose point has since crossed the edge still reads a distance.
+        PointCircleDistance { p, c, inside, far, axis, .. } => s.point_circle_gap(p, c, inside, far, axis).abs(),
         CircleCircleDistance { a, b, circles, axis, .. } => s.circle_circle_measured(a, b, circles, axis),
         Length { l, .. } => {
             let (a, b) = s.line(l);
@@ -1720,6 +1721,28 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
             }
             let shrinks = matches!(circles, TwoCircles::Crossing | TwoCircles::Nested);
             Some(if shrinks { -1.0 } else { 1.0 } * (point(q, dir) - point(p, dir)))
+        }
+        // The same from a point to the edge of a circle, where the point lies at the centre, or
+        // level with it across the axis. Along an axis a zero offset needs the slope too: there
+        // the dimension holds the point level with the centre. An arc's radius follows its centre
+        // and start.
+        Block::User(_, ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis }) => {
+            let (centre, start) = match s.sk.curves.get(*c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. }) => (*centre, None),
+                Some(CurveKind::Arc { c: centre, a, .. }) => (*centre, Some(*a)),
+                _ => return None,
+            };
+            let moves = |q: usize| matches!(s.lay.pvar.get(q).copied().flatten(), Some(first) if v == first || v == first + 1);
+            let apart = cad_geom::sketch::apart_for_circle_edge_gap(*value, s.round(*c).1, *inside, *far);
+            if !(moves(centre) || moves(*p))
+                || (axis.is_aligned() && apart <= TOL)
+                || cad_geom::sketch::apart_along(s.p(centre), s.p(*p), axis.dir()).0 > TOL
+            {
+                return None;
+            }
+            let dir = axis.dir().unwrap_or(Vec2::new(0.6, 0.8));
+            let (of_point, of_start) = cad_geom::sketch::circle_edge_gap_opening(s.p(centre), start.map(|a| s.p(a)), dir, *inside, *far);
+            Some(point(*p, of_point) + start.map_or(0.0, |a| point(a, of_start)) - point(centre, of_point + of_start))
         }
         Block::User(_, ConstraintKind::PointLineDistance { p, l, value }) if *value > TOL => {
             let (a, b) = s.line(*l);
@@ -4319,6 +4342,16 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                 {
                     let apart = circles.centres_apart(value, s.round(a).1, s.round(b).1);
                     let side = if axis == LinearAxis::Horizontal { Orient::SideX(p, q, apart) } else { Orient::SideY(p, q, apart) };
+                    out.push((side, vec![*ci]));
+                }
+            }
+            // Measured along x or y, the point keeps its side of the circle's centre too.
+            ConstraintKind::PointCircleDistance { p, c, value, inside, far, axis } if !axis.is_aligned() => {
+                if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind)
+                    && (free(p) || free(*centre))
+                {
+                    let apart = cad_geom::sketch::apart_for_circle_edge_gap(value, s.round(c).1, inside, far);
+                    let side = if axis == LinearAxis::Horizontal { Orient::SideX(*centre, p, apart) } else { Orient::SideY(*centre, p, apart) };
                     out.push((side, vec![*ci]));
                 }
             }

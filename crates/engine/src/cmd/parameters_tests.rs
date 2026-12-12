@@ -313,6 +313,32 @@ fn a_parameter_read_by_a_sketch_point_lists_the_sketch_as_its_user() {
     assert_eq!(row(&list, "a")["used_by"], json!(["Feature:S"]), "{list}");
 }
 
+/// A parameter that only a feature's placement reads (a hole's position, a box's corner) lists
+/// that feature in the parameter list's `used_by` and in `parameters.graph`, as
+/// `parameters.users` already names it: such a parameter looked unused.
+#[test]
+fn a_parameter_read_by_a_feature_placement_lists_the_feature_as_its_user() {
+    let mut s = Session::default();
+    for (name, expression) in [("x_pivot", "12 mm"), ("z_top", "8 mm"), ("x0", "5 mm")] {
+        run(&mut s, "parameters.add", json!({"name": name, "expression": expression}));
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 8, "corner": ["x0", 0, 0], "name": "Lever"}));
+    run(&mut s, "solid.hole", json!({"position": ["x_pivot", 10, 8], "diameter": 4, "name": "Pivot"}));
+    run(&mut s, "solid.hole", json!({"position": [35, 10, "z_top"], "diameter": 3, "name": "Cable"}));
+    let list = run(&mut s, "parameters.list", json!({"filter": "user"}));
+    assert_eq!(row(&list, "x_pivot")["used_by"], json!(["Feature:Pivot"]), "{list}");
+    assert_eq!(row(&list, "z_top")["used_by"], json!(["Feature:Cable"]), "{list}");
+    assert_eq!(row(&list, "x0")["used_by"], json!(["Feature:Lever"]), "{list}");
+    let g = run(&mut s, "parameters.graph", json!({}));
+    let edges = g["edges"].as_array().unwrap();
+    for (feature, name) in [("Feature:Pivot", "x_pivot"), ("Feature:Cable", "z_top"), ("Feature:Lever", "x0")] {
+        assert!(edges.iter().any(|e| e[0] == feature && e[1] == name), "{feature} reads {name}: {g}");
+    }
+    // `parameters.users` named the hole already; the list now agrees with it.
+    let users = run(&mut s, "parameters.users", json!({"name": "x_pivot"}));
+    assert!(users["users"].as_array().is_some_and(|u| u.iter().any(|x| x["name"] == "Pivot")), "{users}");
+}
+
 /// #4420: sheet metal and plastic rules and the plane of a canvas hold expressions too. Renaming a
 /// parameter they use renames it there, and they count as its users (so it can't be deleted).
 #[test]

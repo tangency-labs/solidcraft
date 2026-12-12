@@ -1976,11 +1976,16 @@ impl Document {
     }
 
     /// The parameters a feature reads through expressions it holds itself, not through a named
-    /// input or dimension of its own: a sketch's point coordinates, texts, equations and pattern
-    /// expressions, and the rules a sheet metal or plastic feature is built with. What the rules
-    /// read comes from [`Document::rule_reads`], worked out once for all the features.
+    /// input or dimension of its own: the coordinates that place it (a hole's or a primitive's
+    /// position and axis, a placed plane's origin), a sketch's point coordinates, texts,
+    /// equations and pattern expressions, and the rules a sheet metal or plastic feature is built
+    /// with. What the rules read comes from [`Document::rule_reads`], worked out once for all the
+    /// features.
     fn feature_reads(f: &crate::Feature, rules: &RuleReads) -> BTreeSet<String> {
         let mut names = BTreeSet::new();
+        // Placement coordinates get no parameter name, so no named input reads them for the
+        // feature: a parameter only a hole's position read looked unused.
+        names.extend(f.kind.placement_exprs().into_iter().flat_map(expr::references));
         names.extend(f.kind.thread_size().into_iter().flat_map(thread_size_references));
         if let FeatureKind::Sketch { sketch, .. } = &f.kind {
             names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
