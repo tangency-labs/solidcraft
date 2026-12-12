@@ -688,7 +688,6 @@ pub(crate) fn field_count(tool: &SplitTool) -> Result<usize> {
 /// and how many there are. Faces are in one region when they meet at an edge the tool does not
 /// run along; an edge along the tool (a split line) parts them.
 pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
-    let record = split.record();
     let fields: Vec<ToolSide> = cutters(tool, &reach_of(split))?
         .iter()
         .map(|g| g.iter().map(Measured::new).collect::<Result<Vec<_>>>().map(ToolSide))
@@ -700,6 +699,14 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| c.point(t0 + (t1 - t0) * s)).collect();
         at.len() == 3 && fields.iter().any(|g| at.iter().all(|p| g.at(*p).abs() <= tol))
     };
+    regions_where(split, |_, e| Ok(along(e)))
+}
+
+/// The regions of a body: for each face (in face order), the region it lies in, and how many
+/// there are. Faces are in one region when they meet at an edge `parts` (given the edge's index
+/// and the edge) does not say parts them.
+pub(crate) fn regions_where(split: &Body, mut parts: impl FnMut(usize, &brep::Edge) -> Result<bool>) -> Result<(Vec<usize>, usize)> {
+    let record = split.record();
     let n = record.faces.len();
     let mut parent: Vec<usize> = (0..n).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -708,8 +715,8 @@ pub(crate) fn regions(split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usi
         }
         i
     }
-    for e in &record.edges {
-        if along(e) {
+    for (k, e) in record.edges.iter().enumerate() {
+        if parts(k, e)? {
             continue;
         }
         let faces: Vec<usize> = e.uses.iter().map(|u| u.face as usize).collect();

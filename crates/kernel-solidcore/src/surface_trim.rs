@@ -140,33 +140,89 @@ type Picker = fn(&Body, &[Vec3], &[usize]) -> Result<Vec<usize>>;
 /// one point, or the regions of the faces `pick` says the points are on.
 fn keep_pieces(body: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep, pick: Picker) -> Result<Body> {
     let kept: Vec<bool> = match keep {
-        TrimKeep::Side(p) if crate::splitface::field_count(tool)? == 1 => {
-            let side = ToolSide::of(tool, body)?;
-            let want = side.at(p);
-            if !want.is_finite() {
-                return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
-            }
-            face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect()
-        }
+        TrimKeep::Side(p) if crate::splitface::field_count(tool)? == 1 => side_kept(body, split, tool, p)?,
         _ => {
             let (region, count) = crate::splitface::regions(split, tool)?;
             let picked = pick(split, keep.points(), &region)?;
-            let mut wanted = vec![false; count];
-            for f in &picked {
-                if let Some(w) = region.get(*f).and_then(|r| wanted.get_mut(*r)) {
-                    *w = true;
-                }
-            }
-            region.iter().map(|r| wanted.get(*r).copied().unwrap_or(false)).collect()
+            regions_kept(&region, count, &picked)
         }
     };
-    if !kept.iter().any(|k| *k) {
-        return Err(KernelError::Invalid("nothing is left on that side of the tool".into()));
-    }
-    let dropped: Vec<usize> = kept.iter().enumerate().filter(|(_, k)| !**k).map(|(i, _)| i).collect();
+    let dropped = dropped_of(&kept)?;
     let trimmed = if dropped.is_empty() { split.clone() } else { crate::remove_faces(split, &dropped)? };
     // The kept pieces are the split's own; its history carries them back to `body`.
     Ok(crate::record::after(trimmed, split, &crate::record::counts(&[body])))
+}
+
+/// For each face of `split` (`body` cut by `tool`, a tool of one field), whether it lies on the
+/// side of the tool `p` is on.
+fn side_kept(body: &Body, split: &Body, tool: &SplitTool, p: Vec3) -> Result<Vec<bool>> {
+    let side = ToolSide::of(tool, body)?;
+    let want = side.at(p);
+    if !want.is_finite() {
+        return Err(KernelError::Invalid("the side of the tool the point is on can't be told".into()));
+    }
+    Ok(face_sides(split, &side)?.into_iter().map(|x| (x >= 0.0) == (want >= 0.0)).collect())
+}
+
+/// For each face, whether its region (`region`, each face's, of `count`) holds a face of
+/// `picked`.
+fn regions_kept(region: &[usize], count: usize, picked: &[usize]) -> Vec<bool> {
+    let mut wanted = vec![false; count];
+    for f in picked {
+        if let Some(w) = region.get(*f).and_then(|r| wanted.get_mut(*r)) {
+            *w = true;
+        }
+    }
+    region.iter().map(|r| wanted.get(*r).copied().unwrap_or(false)).collect()
+}
+
+/// The faces not `kept`, refused where nothing is kept.
+fn dropped_of(kept: &[bool]) -> Result<Vec<usize>> {
+    if !kept.iter().any(|k| *k) {
+        return Err(KernelError::Invalid("nothing is left on that side of the tool".into()));
+    }
+    Ok(kept.iter().enumerate().filter(|(_, k)| !**k).map(|(i, _)| i).collect())
+}
+
+/// What `keep` says of `split`, `x` cut by `tool` (the surface of a face, extended) where either
+/// surface of a mutual trim has several faces ([`meet`]): the side of one point, or the regions
+/// of the faces the points are on by each face's exact closest point ([`closest_faces`]). A
+/// region is parted only where `x` is cut ([`cut_regions`]). Each kept face is the face of `x` it
+/// is a piece of: the history is over `[x]`, `split`'s own where every piece is kept.
+fn keep_cut(x: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
+    let kept = match keep {
+        TrimKeep::Side(p) => side_kept(x, split, tool, p)?,
+        TrimKeep::Regions(at) => {
+            let (region, count) = cut_regions(x, split, tool)?;
+            regions_kept(&region, count, &closest_faces(split, at, &region)?)
+        }
+    };
+    let dropped = dropped_of(&kept)?;
+    if dropped.is_empty() {
+        return Ok(split.clone());
+    }
+    Ok(crate::record::after(crate::remove_faces(split, &dropped)?, split, &crate::record::counts(&[x])))
+}
+
+/// The regions of `split`, `x` cut by `tool` (the surface of a face, extended), as
+/// [`crate::splitface::regions`] gives them, but parted only at the cut: an edge the cut made
+/// (one no edge of `x` was before, by `split`'s history), or a join of the faces of `x` that lies
+/// on the tool (its quarter, middle and three-quarter points within [`touch_of`]: the cut runs
+/// along it). A join of `x` beside the cut, however near it, joins its faces.
+fn cut_regions(x: &Body, split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
+    let history = split.history().ok_or_else(|| KernelError::Failed("mutual trim: the cut surface has no history".into()))?;
+    let side = ToolSide::of(tool, x)?;
+    let touch = touch_of(x);
+    crate::splitface::regions_where(split, |k, e| {
+        let made = history.edges.get(k).is_none_or(|p| !p.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })));
+        if made {
+            return Ok(true);
+        }
+        let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;
+        let [t0, t1] = e.interval;
+        let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| curve.point(t0 + (t1 - t0) * s)).collect();
+        Ok(at.len() == 3 && at.iter().all(|p| side.at(*p).abs() <= touch))
+    })
 }
 
 /// The walls of a surface extrude (`walls`, swept along `along`) cut where they first run into
@@ -558,7 +614,7 @@ fn meet(x: &Body, other: &Body, one: bool, keep: TrimKeep, name: &str) -> Result
     if one {
         let tool = SplitTool::Face { body: other, face: 0 };
         return Ok(match face_meet(x, &tool, false)? {
-            FaceMeet::Split(split) => Meet::Cut(Box::new(keep_pieces(x, &split, &tool, keep, closest_faces)?)),
+            FaceMeet::Split(split) => Meet::Cut(Box::new(keep_cut(x, &split, &tool, keep)?)),
             FaceMeet::Ends => Meet::Ends,
             FaceMeet::Short => Meet::Short,
         });
@@ -665,9 +721,10 @@ enum FaceMeet {
 
 /// How `x` meets `tool`, the surface of a face, extended: split where the exact split of every
 /// face of `x` cuts one, or where a join of its faces lies on the tool (its middle within
-/// [`touch_of`]) with faces of `x` on both sides of it (it runs along that join: `x` as it is,
-/// each face its own); ending on it where the middle of a boundary edge of `x` lies on it; else
-/// short of it. A tool that stops inside `x` is refused ([`crate::splitface::split_if_crossed`]);
+/// [`touch_of`]) and the faces that share it lie on both sides of the tool (it runs along that
+/// join: `x` as it is, each face its own; a fold whose faces stay on one side parts nothing,
+/// whatever other faces lie beyond); ending on it where the middle or an end (a corner) of a
+/// boundary edge of `x` lies on it; else short of it. A tool that stops inside `x` is refused ([`crate::splitface::split_if_crossed`]);
 /// where only how they meet is asked (`probe`), it parts nothing.
 fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
     let all: Vec<usize> = (0..x.face_count()).collect();
@@ -684,11 +741,15 @@ fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
     let touch = touch_of(x);
     let rim = boundary(x)?;
     let sides = face_sides(x, &side)?;
-    if sides.iter().any(|s| *s > touch) && sides.iter().any(|s| *s < -touch) && rim.seams.iter().any(|m| side.at(*m).abs() <= touch) {
+    let on = |faces: &[usize], beyond: fn(f64, f64) -> bool| faces.iter().any(|f| sides.get(*f).is_some_and(|s| beyond(*s, touch)));
+    let parted =
+        rim.seams.iter().zip(&rim.seam_faces).any(|(m, faces)| side.at(*m).abs() <= touch && on(faces, |s, t| s > t) && on(faces, |s, t| s < -t));
+    if parted {
         return Ok(FaceMeet::Split(Box::new(whole(x))));
     }
     let (gap, _) = nearest_of(&rim.edges, |p| Ok(side.at(p).abs()))?;
-    Ok(if gap <= touch { FaceMeet::Ends } else { FaceMeet::Short })
+    let corner = rim.ends.iter().any(|p| side.at(*p).abs() <= touch);
+    Ok(if gap <= touch || corner { FaceMeet::Ends } else { FaceMeet::Short })
 }
 
 /// `x` (the `name` surface) extended to meet `other` where it stops short of it (`m`), `None`
@@ -806,18 +867,21 @@ fn cut_by(x: &Body, tool: &SplitTool, keep: TrimKeep, extend: bool, name: &str) 
 }
 
 /// The boundary of a surface body: each edge one face uses once, by its middle (half-way along
-/// its interval) and its two vertices, and its index (`ids`); the vertices where an edge two
-/// faces share ends (`joins`), and the middle of each such edge (`seams`).
+/// its interval) and its two vertices, and its index (`ids`), and the points its interval ends at
+/// (`ends`, the corners); the vertices where an edge two faces share ends (`joins`), and the
+/// middle of each such edge (`seams`) with the faces that use it (`seam_faces`, one list each).
 struct Boundary {
     edges: Vec<(Vec3, [u32; 2])>,
     ids: Vec<usize>,
+    ends: Vec<Vec3>,
     joins: Vec<u32>,
     seams: Vec<Vec3>,
+    seam_faces: Vec<Vec<usize>>,
 }
 
 fn boundary(x: &Body) -> Result<Boundary> {
     let record = crate::native::brep_record(x)?;
-    let mut b = Boundary { edges: Vec::new(), ids: Vec::new(), joins: Vec::new(), seams: Vec::new() };
+    let mut b = Boundary { edges: Vec::new(), ids: Vec::new(), ends: Vec::new(), joins: Vec::new(), seams: Vec::new(), seam_faces: Vec::new() };
     for (k, e) in record.edges.iter().enumerate() {
         if e.uses.is_empty() {
             continue;
@@ -826,10 +890,14 @@ fn boundary(x: &Body) -> Result<Boundary> {
         let mid = curve.point(0.5 * (e.interval[0] + e.interval[1]));
         if e.uses.len() >= 2 {
             b.joins.extend(e.vertices);
-            b.seams.extend(mid);
+            if let Some(mid) = mid {
+                b.seams.push(mid);
+                b.seam_faces.push(e.uses.iter().map(|u| u.face as usize).collect());
+            }
         } else {
             b.ids.push(k);
             b.edges.extend(mid.map(|m| (m, e.vertices)));
+            b.ends.extend(e.interval.iter().filter_map(|t| curve.point(*t)));
         }
     }
     Ok(b)
@@ -1684,6 +1752,93 @@ mod tests {
         let w = rect(&Plane::new(Vec3::new(5.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap(), 0.0, 20.0, 10.0, 30.0);
         let e = mutual_trim(&legs, &w, TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)), TrimKeep::Side(Vec3::new(5.0, 5.0, 25.0)), false).unwrap_err();
         assert_eq!(e.to_string(), "invalid input: the first surface does not reach the other one: extend it to meet");
+    }
+
+    /// A floor stitched at x = 0.01 (x = -10…0.01 and 0.01…10), cut by the wall x = 0 and kept by
+    /// a region pick at (7, 6, 0): the join beside the cut, 0.01 from it, is no cut, so the strip
+    /// x = 0…0.01 hangs on to the picked patch. The floor keeps x = 0…10, 100, in two faces.
+    #[test]
+    fn a_join_beside_the_cut_keeps_its_strip_with_the_region() {
+        let floor = stitch(&[&rect(&Plane::XY, -10.0, 0.0, 0.01, 10.0), &rect(&Plane::XY, 0.01, 0.0, 10.0, 10.0)], 0.0).unwrap();
+        let pick = [Vec3::new(7.0, 6.0, 0.0)];
+        let (tf, tw) = mutual_trim(&floor, &wall(), TrimKeep::Regions(&pick), TrimKeep::Side(Vec3::new(0.0, 6.0, 6.0)), false).unwrap();
+        assert!(tf.face_count() == 2 && rel(area(&tf), 100.0) < 1e-9, "{} faces, {}", tf.face_count(), area(&tf));
+        assert!(measure(&tf).unwrap().bbox.min.x.abs() < 1e-9 && rel(area(&tw), 100.0) < 1e-9, "{:?} {}", measure(&tf).unwrap().bbox, area(&tw));
+        // The same join lying on the cut (the floor stitched at x = 0) still parts the floor.
+        let on = stitch(&[&rect(&Plane::XY, -10.0, 0.0, 0.0, 10.0), &rect(&Plane::XY, 0.0, 0.0, 10.0, 10.0)], 0.0).unwrap();
+        let (tf, _) = mutual_trim(&on, &wall(), TrimKeep::Regions(&pick), TrimKeep::Side(Vec3::new(0.0, 6.0, 6.0)), false).unwrap();
+        assert!(tf.face_count() == 1 && rel(area(&tf), 100.0) < 1e-9, "{} faces, {}", tf.face_count(), area(&tf));
+    }
+
+    /// Region picks on both sides of the wall keep every piece of the stitched floor: the result is
+    /// the split as it is, each face the floor's face it is a piece of, its history the split's
+    /// own over `[floor]`, not that history read through itself.
+    #[test]
+    fn keeping_every_region_keeps_the_splits_own_history() {
+        let floor = stitched_floor();
+        let w = wall();
+        let tool = SplitTool::Face { body: &w, face: 0 };
+        let (split, _) = crate::splitface::split_if_crossed(&floor, &[0, 1], &tool).unwrap().unwrap();
+        assert_eq!(split.face_count(), 3);
+        let both = [Vec3::new(-5.0, 5.0, 0.0), Vec3::new(7.0, 5.0, 0.0)];
+        let all = keep_cut(&floor, &split, &tool, TrimKeep::Regions(&both)).unwrap();
+        assert_eq!(all.history(), split.history());
+        let (tf, _) = mutual_trim(&floor, &w, TrimKeep::Regions(&both), TrimKeep::Side(Vec3::new(0.0, 6.0, 6.0)), false).unwrap();
+        assert!(tf.face_count() == 3 && rel(area(&tf), 200.0) < 1e-9, "{} faces, {}", tf.face_count(), area(&tf));
+        assert_eq!(tf.history(), split.history());
+        for p in [Vec3::new(-5.0, 5.0, 0.0), Vec3::new(2.5, 5.0, 0.0), Vec3::new(7.5, 5.0, 0.0)] {
+            assert_eq!(piece_at(&tf, p), face_at(&floor, p), "{p:?}");
+        }
+    }
+
+    /// A sheet folded along a line on the wall's plane x = 0, (5, 0) (0, 5) (5, 10) swept
+    /// z = -2…2, both faces on the x > 0 side, with a patch apart from it on the other side
+    /// (x = -5): the fold parts nothing, so the patch beyond changes nothing. The sheet meets the
+    /// plane as the folded sheet alone does (it ends on it, along the fold), never as a cut that
+    /// would drop the patch.
+    #[test]
+    fn a_fold_on_the_tool_with_a_patch_beyond_is_no_cut() {
+        let chain = vec![
+            Seg2::Line { a: Vec2::new(-5.0, 8.0), b: Vec2::new(-5.0, 0.0) },
+            Seg2::Line { a: Vec2::new(-5.0, 0.0), b: Vec2::new(5.0, 0.0) },
+            Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(0.0, 5.0) },
+            Seg2::Line { a: Vec2::new(0.0, 5.0), b: Vec2::new(5.0, 10.0) },
+        ];
+        let s = extrude_sheet(&Plane::XY, &[chain], -2.0, 2.0).unwrap();
+        let link = face_at(&s, Vec3::new(0.0, 0.0, 0.0));
+        let with_patch = crate::remove_faces(&s, &[link]).unwrap();
+        let patch = face_at(&with_patch, Vec3::new(-5.0, 4.0, 0.0));
+        let alone = crate::remove_faces(&with_patch, &[patch]).unwrap();
+        assert_eq!((with_patch.face_count(), alone.face_count()), (3, 2));
+        let w = wall();
+        let tool = SplitTool::Face { body: &w, face: 0 };
+        let kind = |m: FaceMeet| match m {
+            FaceMeet::Split(_) => "split",
+            FaceMeet::Ends => "ends",
+            FaceMeet::Short => "short",
+        };
+        for probe in [false, true] {
+            let (a, b) = (kind(face_meet(&alone, &tool, probe).unwrap()), kind(face_meet(&with_patch, &tool, probe).unwrap()));
+            assert_eq!((a, b), ("ends", "ends"), "probe {probe}");
+        }
+    }
+
+    /// A floor triangle (0, 0) (4, 1) (1, 4) whose corner (0, 0) lies on a wall stitched from two
+    /// patches on x = 0 (y = -10…-5 and -5…10, z = -10…10): it ends on the wall and is kept whole,
+    /// 7.5, as against a wall of one face; the wall keeps its top, 20 × 10 = 200, in two faces.
+    #[test]
+    fn a_surface_whose_corner_lies_on_a_stitched_wall_ends_on_it() {
+        let tri =
+            patch_region(&Plane::XY, &Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(4.0, 1.0), Vec2::new(1.0, 4.0)]), holes: vec![] })
+                .unwrap();
+        let yz = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
+        let w = stitch(&[&rect(&yz, -10.0, -10.0, -5.0, 10.0), &rect(&yz, -5.0, -10.0, 10.0, 10.0)], 0.0).unwrap();
+        assert_eq!(w.face_count(), 2);
+        let (kf, kw) = (TrimKeep::Side(Vec3::new(2.0, 2.0, 0.0)), TrimKeep::Side(Vec3::new(0.0, 5.0, 5.0)));
+        let (tf, tw) = mutual_trim(&tri, &w, kf, kw, false).unwrap();
+        assert!(tf.face_count() == 1 && rel(area(&tf), 7.5) < 1e-9, "{}", area(&tf));
+        assert!(tw.face_count() == 2 && rel(area(&tw), 200.0) < 1e-9, "{}", area(&tw));
+        assert!(measure(&tw).unwrap().bbox.min.z.abs() < 1e-9);
     }
 
     /// A wall at y = 0 from x = 0 to 10, swept from z = 0 to 50, stops where it first runs into
