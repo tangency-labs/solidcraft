@@ -99,6 +99,23 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
 4. Run `cargo xtask ci` and the packaging checks in `.github/workflows/packaging-lint.yml`.
    Commit the version files through the normal review flow and land them on `main`.
    Do not use `[skip ci]`. Record the exact commit SHA to release. If it changes, revalidate it.
+5. Open the version PR from the owner's account on a branch named `release-<version>` (for
+   example `release-0.62.0` or `release-0.40.0-rc.4`), holding steps 2 and 3 and nothing else:
+   any other fix goes in its own PR. CI runs the full suite on it once, in its merge batch:
+   - On the PR, Select checks replays the release steps on the PR's merge base
+     (`scripts/ci/release_pr.py`) and compares the result with the PR's tree, file by file. The
+     only difference it allows is text that names a moved format file by its new `v<N>/` folder
+     instead of `pending/`. When the tree matches, the PR runs only the format and repository
+     checks and the `Release version PR` job, which marks the head as a verified version PR. The
+     title is never read. A PR from another account, a fork or another branch name, or with any
+     other change, runs the normal pull request CI.
+   - The merge batch takes a release PR alone, directly on `main`, and runs the full suite
+     (`ci` on the `batch/<id>-release-jump` push). Nothing reaches `main` untested.
+   - The push to `main` that lands it does not test that commit again: its batch already did. The
+     new Cargo.lock changes the build caches' key, so that push builds the caches without testing
+     (`warm`), as for any other push the batch tested.
+   If the version PR fails in its batch, fix it in the same PR (or in a separate PR that lands
+   first) and let the batch run it again.
 
 ## Build the draft
 
