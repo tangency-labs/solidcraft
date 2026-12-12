@@ -782,6 +782,17 @@ fn on_the_held_pieces(
 /// # Errors
 ///
 /// `SM_ERR` where an enclosure is not proved, or the two enclosures do not meet.
+/// Smooth centred-form data returned alongside [`definition_partials_over_box_centred`]
+/// when the box stays on one leader piece and crosses no support knot line, so both `mid`
+/// (order `lk` at `(u_mid, v_mid)`) and `wide` (order `lk + 1` over the box) certify a
+/// `C^{lk+1}` mean-value bound directly.
+pub(crate) struct CentredPartials {
+    pub(crate) mid: Partials<Ivl>,
+    pub(crate) wide: Partials<Ivl>,
+    pub(crate) u_mid: Ivl,
+    pub(crate) v_mid: Ivl,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn definition_partials_over_box(
     k: &Kernel,
@@ -795,27 +806,55 @@ pub fn definition_partials_over_box(
     vb: f64,
     lk: usize,
 ) -> Result<Partials<Ivl>> {
+    Ok(definition_partials_over_box_centred(k, d, net, ku, kv, ua, ub, va, vb, lk)?.0)
+}
+
+/// [`definition_partials_over_box`], also returning the underlying smooth midpoint and
+/// next-order box partials ([`CentredPartials`]) when the box lies on a single leader
+/// piece without crossing any support knot line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn definition_partials_over_box_centred(
+    k: &Kernel,
+    d: &mut GnDefFace<'_>,
+    net: &Nurbs,
+    ku: usize,
+    kv: usize,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+) -> Result<(Partials<Ivl>, Option<CentredPartials>)> {
     crate::profile::profile_scope!(k, "blend::certificate::definition_partials_over_box");
     if !(lk < MAX_S && (ub > ua || vb > va)) {
-        return definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk);
+        return Ok((
+            definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk)?,
+            None,
+        ));
     }
     let kk = if d.swapped { kv } else { ku };
     let (s, t) = box_st(d, ua, ub, va, vb)?;
+    let parts = leader_parts(d, s)?;
+    let single = parts.len() == 1;
     let mut out: Option<Partials<Ivl>> = None;
-    for (part, leader) in leader_parts(d, s)? {
-        let p = centred_on(k, d, net, kk, part, leader, t, lk)?;
+    let mut centred: Option<CentredPartials> = None;
+    for (part, leader) in parts {
+        let (p, c) = centred_on_with(k, d, net, kk, part, leader, t, lk, single)?;
+        if single {
+            centred = c;
+        }
         out = Some(match out {
             None => p,
             Some(h) => partials_hull(h, &p, lk),
         });
     }
-    out.ok_or_else(|| no_part_of_the_box(OP))
+    Ok((out.ok_or_else(|| no_part_of_the_box(OP))?, centred))
 }
 
 /// [`definition_partials_over_box`] on one part `s x t` (`s` on the leader's piece
 /// `leader`).
 #[allow(clippy::too_many_arguments)]
-fn centred_on(
+fn centred_on_with(
     k: &Kernel,
     d: &mut GnDefFace<'_>,
     net: &Nurbs,
@@ -824,10 +863,11 @@ fn centred_on(
     leader: usize,
     t: Ivl,
     lk: usize,
-) -> Result<Partials<Ivl>> {
+    keep_centred: bool,
+) -> Result<(Partials<Ivl>, Option<CentredPartials>)> {
     let (wide, crossed) = partials_on(k, d, net, kk, s, leader, t, lk + 1, lk)?;
     if crossed {
-        return Ok(wide);
+        return Ok((wide, None));
     }
     let (sm, tm) = (s.mid(), t.mid());
     let (mid, _) = partials_on(k, d, net, kk, Ivl::from(sm), leader, Ivl::from(tm), lk, lk)?;
@@ -870,5 +910,22 @@ fn centred_on(
             out.set(a, b, V3 { x, y, z });
         }
     }
-    Ok(out)
+    let extra = if keep_centred && d.b[0] != 0.0 && d.b[1] != 0.0 {
+        let pm = (Ivl::from(sm) - Ivl::from(d.a[0])) / Ivl::from(d.b[0]);
+        let qm = (Ivl::from(tm) - Ivl::from(d.a[1])) / Ivl::from(d.b[1]);
+        let (u_mid, v_mid) = if d.swapped { (qm, pm) } else { (pm, qm) };
+        let ok = u_mid.lo.is_finite()
+            && u_mid.hi.is_finite()
+            && v_mid.lo.is_finite()
+            && v_mid.hi.is_finite();
+        ok.then_some(CentredPartials {
+            mid,
+            wide,
+            u_mid,
+            v_mid,
+        })
+    } else {
+        None
+    };
+    Ok((out, extra))
 }

@@ -241,7 +241,8 @@
 
 use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
 use crate::blend::fillet_section::definition_box::{
-    definition_enclosable, definition_partials_over_box, gn_def_face_of,
+    definition_enclosable, definition_partials_over_box, definition_partials_over_box_centred,
+    gn_def_face_of, CentredPartials, GnDefFace,
 };
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{as_b_spline, span, Nurbs};
@@ -848,16 +849,52 @@ impl Use {
 
     /// The net's `N_w` over the box `u x v`, enclosed: [`Use::n_w_direct`], and, over a box of
     /// one knot cell, also the centred form (the mean value theorem on the cell's polynomial),
-    /// `N_w(m) + N_w,u(box) (u - m_u) + N_w,v(box) (v - m_v)`, the two intersected. The direct
-    /// enclosure's width grows with the box as fast as the interval basis' does (each basis
-    /// interval times a point, the dependency between them lost); the centred form's grows as
-    /// the partials' true size times the box, its own looseness only multiplied by the box's
-    /// half widths. With `T_u = A_u w - A w_u` and `T_v = A_v w - A w_v`, `N_w = T_u x T_v`,
-    /// `N_w,u = T_u,u x T_v + T_u x T_v,u` and `N_w,v` alike, where
-    /// `T_u,u = A_uu w - A w_uu`, `T_u,v = A_uv w + A_u w_v - A_v w_u - A w_uv`,
-    /// `T_v,u = A_uv w + A_v w_u - A_u w_v - A w_uv` and `T_v,v = A_vv w - A w_vv`; for
-    /// constant weights `N_w = A_u x A_v`, `N_w,u = A_uu x A_v + A_u x A_uv` and `N_w,v` alike.
+    /// `N_w(m) + N_w,u(box) (u - m_u) + N_w,v(box) (v - m_v)`, the two intersected. When `u x v`
+    /// is already at rounding width around a point and `direct` is already tight, `direct` is
+    /// returned directly without computing second partials.
     pub fn n_w(&self, u: Ivl, v: Ivl) -> Result<I3> {
+        let tiny_box = |x: Ivl| x.hi - x.lo <= 1.0e-12 * (1.0 + x.lo.abs().max(x.hi.abs()));
+        if tiny_box(u) && tiny_box(v) {
+            let direct = self.n_w_direct(u, v)?;
+            let n_lo = norm(direct).lo;
+            if n_lo > 0.0 {
+                let w_max = (direct[0].hi - direct[0].lo)
+                    .max(direct[1].hi - direct[1].lo)
+                    .max(direct[2].hi - direct[2].lo);
+                if w_max <= 1.0e-9 * n_lo {
+                    return Ok(direct);
+                }
+            }
+        }
+        Ok(self.n_w_with_partials(u, v)?.0)
+    }
+
+    /// Single-cell weight `w(u, v)` evaluated over `(u, v)` on knot cell `(ku, kv)`.
+    fn weight_on_cell(&self, u: Ivl, v: Ivl, ku: usize, kv: usize) -> Result<Ivl> {
+        let n = &self.net;
+        let refuse = || invalid("a net's degenerate knots");
+        let (bu, _) = basis(&n.u, ku, n.p, u).ok_or_else(refuse)?;
+        let (bv, _) = basis(&n.v, kv, n.q, v).ok_or_else(refuse)?;
+        let mut w = Ivl::from(0.0);
+        for (a, fu) in bu.iter().enumerate() {
+            for (c, fv) in bv.iter().enumerate() {
+                let i = (ku + a).checked_sub(n.p).ok_or_else(refuse)?;
+                let j = (kv + c).checked_sub(n.q).ok_or_else(refuse)?;
+                let at = 4 * (i * n.nv + j) + 3;
+                let wt = n
+                    .pw
+                    .get(at)
+                    .copied()
+                    .ok_or_else(|| invalid("a net's control point"))?;
+                w = w + *fu * *fv * Ivl::from(wt);
+            }
+        }
+        Ok(w)
+    }
+
+    /// [`Use::n_w`] together with its single-cell normal and weight partials `(du, dv, w, wu, wv, cell)`
+    /// when `u x v` stays inside one knot cell and has non-zero width.
+    fn n_w_with_partials(&self, u: Ivl, v: Ivl) -> Result<(I3, Option<NwPartials>)> {
         let direct = self.n_w_direct(u, v)?;
         let n = &self.net;
         let (us, vs) = (
@@ -866,17 +903,18 @@ impl Use {
         );
         let point = u.lo == u.hi && v.lo == v.hi;
         let ([ku], [kv]) = (us.as_slice(), vs.as_slice()) else {
-            return Ok(direct);
+            return Ok((direct, None));
         };
         if point {
-            return Ok(direct);
+            return Ok((direct, None));
         }
         let (mu, mv) = (u.mid(), v.mid());
         let at_m = self.n_w_direct(Ivl::from(mu), Ivl::from(mv))?;
         let [a, au, av, auu, auv, avv] = self.second(u, v, Some((*ku, *kv)))?;
         let xyz = |h: [Ivl; 4]| [h[0], h[1], h[2]];
+        let (w, wu, wv) = (a[3], au[3], av[3]);
         let (du, dv) = if self.rational {
-            let (w, wu, wv, wuu, wuv, wvv) = (a[3], au[3], av[3], auu[3], auv[3], avv[3]);
+            let (wuu, wuv, wvv) = (auu[3], auv[3], avv[3]);
             let lin = |p: [Ivl; 4], s: Ivl, q: [Ivl; 4], t: Ivl| {
                 let (p, q) = (xyz(p), xyz(q));
                 [
@@ -917,11 +955,22 @@ impl Use {
                 a
             }
         };
-        Ok([
+        let enclosed = [
             meet(direct[0], centred[0]),
             meet(direct[1], centred[1]),
             meet(direct[2], centred[2]),
-        ])
+        ];
+        Ok((
+            enclosed,
+            Some(NwPartials {
+                n_u: du,
+                n_v: dv,
+                w,
+                wu,
+                wv,
+                cell: (*ku, *kv),
+            }),
+        ))
     }
 
     /// `W^m N_w` at `t` (unsigned), enclosed; `None` where the pcurve's weight is not proved
@@ -994,6 +1043,25 @@ impl Use {
         let Some(def) = &self.definition else {
             return Ok(Margin::Bounded(0.0));
         };
+        let mut d = match gn_def_face_of(k, def) {
+            Ok(d) => d,
+            Err(e) => {
+                return if e.is_unported_or_cancelled() {
+                    Err(e)
+                } else {
+                    Ok(Margin::NotEnclosed)
+                };
+            }
+        };
+        self.margin_with(k, s0, s1, &mut d)
+    }
+
+    /// [`Use::margin`] reusing a caller-owned [`GnDefFace`] so solved stations are cached
+    /// across pieces and subdivisions. When both the definition and the net stay on a single
+    /// smooth piece over the box, also evaluates the centred mean-value bound on
+    /// `g = scale_w * (S_def,u x S_def,v) - N_w_net` to cancel the surface's own curvature
+    /// rotation to first order.
+    fn margin_with(&self, k: &Kernel, s0: f64, s1: f64, d: &mut GnDefFace<'_>) -> Result<Margin> {
         let Some(UvBox { u, v, .. }) = self.uv_box(Ivl::new(s0, s1))? else {
             // not bounded over the whole piece: a smaller piece may be
             return Ok(Margin::Loose);
@@ -1008,19 +1076,78 @@ impl Use {
                 Ok(Margin::NotEnclosed)
             }
         };
-        let mut d = match gn_def_face_of(k, def) {
-            Ok(d) => d,
+        let (parts, centred) = match definition_partials_over_box_centred(
+            k, d, n, ku, kv, u.lo, u.hi, v.lo, v.hi, 1,
+        ) {
+            Ok(p) => p,
             Err(e) => return not_enclosed(e),
         };
-        let parts =
-            match definition_partials_over_box(k, &mut d, n, ku, kv, u.lo, u.hi, v.lo, v.hi, 1) {
-                Ok(p) => p,
-                Err(e) => return not_enclosed(e),
-            };
         let (su, sv) = (parts.at(1, 0), parts.at(0, 1));
-        let def_n = cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]);
-        let net_n = self.n_w(u, v)?;
-        Ok(angle_between(def_n, net_n).map_or(Margin::Loose, Margin::Bounded))
+        let su3 = [su.x, su.y, su.z];
+        let sv3 = [sv.x, sv.y, sv.z];
+        let def_n = cross(su3, sv3);
+        let (net_n, nw_parts) = self.n_w_with_partials(u, v)?;
+        let mut best = angle_between(def_n, net_n);
+
+        if let (
+            Some(CentredPartials {
+                mid,
+                wide,
+                u_mid,
+                v_mid,
+            }),
+            Some(NwPartials {
+                n_u,
+                n_v,
+                w,
+                wu,
+                wv,
+                cell: (cku, ckv),
+            }),
+        ) = (centred, nw_parts)
+        {
+            if w.is_positive()
+                && u_mid.lo >= u.lo
+                && u_mid.hi <= u.hi
+                && v_mid.lo >= v.lo
+                && v_mid.hi <= v.hi
+            {
+                let (su_m, sv_m) = (mid.at(1, 0), mid.at(0, 1));
+                let d_mid = cross([su_m.x, su_m.y, su_m.z], [sv_m.x, sv_m.y, sv_m.z]);
+                let (suu, suv, svv) = (wide.at(2, 0), wide.at(1, 1), wide.at(0, 2));
+                let suu3 = [suu.x, suu.y, suu.z];
+                let suv3 = [suv.x, suv.y, suv.z];
+                let svv3 = [svv.x, svv.y, svv.z];
+                let d_u = add3(cross(suu3, sv3), cross(su3, suv3));
+                let d_v = add3(cross(suv3, sv3), cross(su3, svv3));
+                let n_mid = self.n_w_direct(u_mid, v_mid)?;
+                let w_mid = self.weight_on_cell(u_mid, v_mid, cku, ckv)?;
+                let (scale_w_mid, scale_w, scale_w_u, scale_w_v) = if self.rational {
+                    let wm2 = w_mid * w_mid;
+                    let w2 = w * w;
+                    let w3 = w2 * w;
+                    let four_w3 = Ivl::from(4.0) * w3;
+                    (wm2 * wm2, w2 * w2, four_w3 * wu, four_w3 * wv)
+                } else {
+                    (w_mid * w_mid, w * w, Ivl::from(0.0), Ivl::from(0.0))
+                };
+                let g_mid = sub3(scale(d_mid, scale_w_mid), n_mid);
+                let g_u = sub3(add3(scale(def_n, scale_w_u), scale(d_u, scale_w)), n_u);
+                let g_v = sub3(add3(scale(def_n, scale_w_v), scale(d_v, scale_w)), n_v);
+                let (du, dv) = (u - u_mid, v - v_mid);
+                let g_box = add3(g_mid, add3(scale(g_u, du), scale(g_v, dv)));
+                let g_hi = norm(g_box).hi;
+                let denom = norm(net_n).lo.max(norm(scale(def_n, scale_w)).lo);
+                // Since g = a - b with a = scale_w * d and b = net_n, |g| < max(|a|, |b|)
+                // guarantees a . b > 0 (acute) and sin(angle(a, b)) <= |g| / max(|a|, |b|).
+                if denom > 0.0 && g_hi.is_finite() && g_hi < denom {
+                    let sin = (Ivl::from(g_hi) / Ivl::from(denom)).hi.min(1.0);
+                    let by_diff = det::asin(sin) * (1.0 + 8.0 * UNIT);
+                    best = Some(best.map_or(by_diff, |prev| prev.min(by_diff)));
+                }
+            }
+        }
+        Ok(best.map_or(Margin::Loose, Margin::Bounded))
     }
 
     /// Where in `(s0, s1)` the pcurve meets a knot line of the net its box over the part
@@ -1180,6 +1307,18 @@ fn split(pts: &[[Ivl; 3]], l: Ivl, left: bool) -> Vec<[Ivl; 3]> {
         lasts.reverse();
         lasts
     }
+}
+
+/// Single-cell partials of `N_w` and the surface weight `w` over a box, returned by
+/// [`Use::n_w_with_partials`] so [`Use::margin_with`] can form the centred normal-difference
+/// bound without evaluating [`Use::second`] a second time.
+struct NwPartials {
+    n_u: I3,
+    n_v: I3,
+    w: Ivl,
+    wu: Ivl,
+    wv: Ivl,
+    cell: (usize, usize),
 }
 
 /// The pcurve's box over a piece or at a point, as [`Use::uv_box`] gives it.
@@ -1807,6 +1946,23 @@ pub fn decide(
     let Some(mut pair) = Pair::of(k, b, e)? else {
         return Ok(None);
     };
+    let def_a_surf = pair.a.definition.take();
+    let def_c_surf = pair.c.definition.take();
+    fn build_def<'a>(
+        k: &Kernel,
+        def: &'a Option<Surface>,
+    ) -> Result<Option<Option<GnDefFace<'a>>>> {
+        let Some(def) = def.as_ref() else {
+            return Ok(None);
+        };
+        match gn_def_face_of(k, def) {
+            Ok(d) => Ok(Some(Some(d))),
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(Some(None)),
+        }
+    }
+    let mut def_a = build_def(k, &def_a_surf)?;
+    let mut def_c = build_def(k, &def_c_surf)?;
     let mut undecided: Option<Tangency> = None;
     // points since the cancel token was last polled; full, so the first point polls
     let mut since_poll = POLL_POINTS;
@@ -1836,37 +1992,120 @@ pub fn decide(
                 break;
             }
             let Part { s0, s1, .. } = part;
-            let kind = pair.margin(k, s0, s1)?;
+            let ma = match &mut def_a {
+                None => Margin::Bounded(0.0),
+                Some(None) => Margin::NotEnclosed,
+                Some(Some(d)) => pair.a.margin_with(k, s0, s1, d)?,
+            };
+            let mc = match &mut def_c {
+                None => Margin::Bounded(0.0),
+                Some(None) => Margin::NotEnclosed,
+                Some(Some(d)) => pair.c.margin_with(k, s0, s1, d)?,
+            };
+            let kind = match (ma, mc) {
+                (Margin::Bounded(a), Margin::Bounded(c)) => {
+                    Margin::Bounded((a + c) * (1.0 + gamma(1)))
+                }
+                (Margin::NotEnclosed, _) | (_, Margin::NotEnclosed) => Margin::NotEnclosed,
+                _ => Margin::Loose,
+            };
             let margin = kind.angle();
+            let mid = 0.5 * (s0 + s1);
+            // When the definition is not enclosed on this box, `margin == pi` makes both a
+            // tangent proof and a witness impossible: halve immediately within the budget
+            // without spending Chebyshev evaluations on an internal split.
+            if kind == Margin::NotEnclosed {
+                poll(k, &mut since_poll)?;
+                if part.unenclosed < MAX_UNENCLOSED_SPLITS && mid > s0 && mid < s1 {
+                    let unenclosed = part.unenclosed + 1;
+                    let (depth, splits) = (part.depth, part.splits);
+                    stack.push(Part {
+                        s0: mid,
+                        s1,
+                        depth,
+                        splits,
+                        unenclosed,
+                    });
+                    stack.push(Part {
+                        s0,
+                        s1: mid,
+                        depth,
+                        splits,
+                        unenclosed,
+                    });
+                    continue;
+                }
+            }
             let t = Ivl::new(s0, s1);
             let one_cell = pair.a.one_cell(t)? && pair.c.one_cell(t)?;
-            let decided = if one_cell {
-                let mut nodes = Vec::new();
-                for t in chebyshev(s0, s1, pair.nodes) {
+            let can_split = if one_cell {
+                part.splits < MAX_SPLITS
+            } else {
+                part.depth < MAX_CELL_DEPTH
+            };
+            // When `margin > max_angle` and this part can still split, `angle + margin <= max_angle`
+            // is impossible (angle >= 0). Avoid evaluating all `D + 1` Chebyshev nodes: if a
+            // witness is still mathematically possible (`pi - margin > max_angle`), test the
+            // midpoint for an early crease witness and then split directly.
+            let decided = if margin > max_angle && kind != Margin::NotEnclosed && can_split && mid > s0 && mid < s1 {
+                poll(k, &mut since_poll)?;
+                if std::f64::consts::PI - margin > max_angle {
+                    let pt = pair.node(mid)?;
+                    if pt.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
+                        counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
+                        return Ok(Some(Tangency::NotTangent));
+                    }
+                }
+                None
+            } else if one_cell {
+                // On a single cell with a usable margin, a single interval-box evaluation
+                // often certifies smoothness directly, avoiding `D + 1` Chebyshev point solves.
+                let fast_ok = if margin <= max_angle && pair.nodes > 2 {
                     poll(k, &mut since_poll)?;
-                    nodes.push(pair.node(t)?);
+                    pair.points += 1;
+                    match (pair.a.f_box(t)?, pair.c.f_box(t)?) {
+                        (Some(fa), Some(fc)) => {
+                            box_bound(cross(fa, fc), dot(fa, fc))
+                                .filter(|&angle| angle + margin <= max_angle)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                if fast_ok.is_some() {
+                    fast_ok
+                } else {
+                    let mut nodes = Vec::new();
+                    for t in chebyshev(s0, s1, pair.nodes) {
+                        poll(k, &mut since_poll)?;
+                        nodes.push(pair.node(t)?);
+                    }
+                    // a witness
+                    if nodes
+                        .iter()
+                        .filter_map(|n| n.angle_lo)
+                        .any(|angle| angle - margin > max_angle)
+                    {
+                        // the witness piece's points count too, its nodes with them
+                        let points = pair.points.saturating_add(nodes.len());
+                        counts.points = counts.points.saturating_add(points);
+                        return Ok(Some(Tangency::NotTangent));
+                    }
+                    let degree = (pair.nodes - 1) as f64;
+                    // D^2 exact (D <= MAX_DEGREE), the product one rounding: gamma_2 covers it
+                    let eta = node_error(s0, s1) * degree * degree * (1.0 + gamma(2));
+                    part_bound(&nodes, pair.lebesgue, eta)
                 }
-                // a witness
-                if nodes
-                    .iter()
-                    .filter_map(|n| n.angle_lo)
-                    .any(|angle| angle - margin > max_angle)
-                {
-                    // the witness piece's points count too, its nodes with them
-                    let points = pair.points.saturating_add(nodes.len());
-                    counts.points = counts.points.saturating_add(points);
-                    return Ok(Some(Tangency::NotTangent));
-                }
-                let degree = (pair.nodes - 1) as f64;
-                // D^2 exact (D <= MAX_DEGREE), the product one rounding: gamma_2 covers it
-                let eta = node_error(s0, s1) * degree * degree * (1.0 + gamma(2));
-                part_bound(&nodes, pair.lebesgue, eta)
             } else {
                 // the piece meets a knot line: F is not one polynomial on it. Its enclosure
                 // over the whole piece (the hull over the cells it meets) bounds it directly
                 poll(k, &mut since_poll)?;
-                let mid = pair.node(0.5 * (s0 + s1))?;
-                if mid.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
+                let mid_node = pair.node(mid)?;
+                if mid_node
+                    .angle_lo
+                    .is_some_and(|angle| angle - margin > max_angle)
+                {
                     // the witness piece's points count too, its midpoint with them
                     counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
                     return Ok(Some(Tangency::NotTangent));
@@ -1883,7 +2122,6 @@ pub fn decide(
                 // within its own budget, as an enclosure over a box can fail and hold on its
                 // halves; past it, undecided (exit: never Tangent)
                 bound if kind == Margin::NotEnclosed => {
-                    let mid = 0.5 * (s0 + s1);
                     if part.unenclosed < MAX_UNENCLOSED_SPLITS && mid > s0 && mid < s1 {
                         let unenclosed = part.unenclosed + 1;
                         let (depth, splits) = (part.depth, part.splits);
@@ -1903,16 +2141,10 @@ pub fn decide(
                         });
                     } else {
                         counts.not_enclosed += 1;
-                        note(bound, margin, 0.5 * (s0 + s1));
+                        note(bound, margin, mid);
                     }
                 }
                 bound => {
-                    let mid = 0.5 * (s0 + s1);
-                    let can_split = if one_cell {
-                        part.splits < MAX_SPLITS
-                    } else {
-                        part.depth < MAX_CELL_DEPTH
-                    };
                     // a part whose box meets a knot line only in its rounding at an end (a line
                     // through the pcurve's knot): a sixteenth cut off that end, so the rest is one
                     // cell at once and the end part shrinks four halvings' worth per cut; any
