@@ -1,0 +1,1 @@
+blend: a plate's full round is built where one of its rounds ends at a corner whose third edge stays sharp, instead of refused (#30470)
