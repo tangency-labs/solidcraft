@@ -232,7 +232,7 @@ fn create(app: &mut SolveApp, mut params: Value) -> bool {
     {
         params["name"] = json!(name);
     }
-    match app.run("drawing.create", params) {
+    match app.run("drawing.create", crate::prefs::drawing_started_in_app(app, params)) {
         Ok(_) => {
             app.drawing_workspace.return_to = None;
             crate::drawing_sheet_page::fit(app);

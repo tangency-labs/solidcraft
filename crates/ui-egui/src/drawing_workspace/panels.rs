@@ -16,6 +16,7 @@ use solidcraft_engine::geom::{
     drawing_view::{NamedView, Scale},
     title_block::{self, TitleBlock},
 };
+use solidcraft_engine::paper_words;
 use solidcraft_engine::render::VisualStyle;
 use solidcraft_theme::Tokens;
 use std::sync::LazyLock;
@@ -796,8 +797,10 @@ pub(super) struct AddSheet {
 
 const SIZES: &[PaperSize] =
     &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::A5, PaperSize::Letter, PaperSize::AnsiB];
-static STANDARD_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::default_block);
-static COMPACT_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::compact_block);
+// The built-in blocks with their labels in English, as a 0.49.0 drawing saved them: a block is built
+// in whether its labels are built-in messages or that English ([`paper_words::in_english`]).
+static STANDARD_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(|| paper_words::in_english(&title_block::default_block()));
+static COMPACT_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(|| paper_words::in_english(&title_block::compact_block()));
 
 pub(super) fn valid_sheet_name(name: &str) -> bool {
     name.is_empty() || (!name.trim().is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control))
@@ -869,8 +872,8 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
                     tr!("ui.drawing_panel.compact"),
                 ];
                 let inherited = match &after.title_block {
-                    Some(block) if *block == *STANDARD_TITLE_BLOCK => choices[1],
-                    Some(block) if *block == *COMPACT_TITLE_BLOCK => choices[3],
+                    Some(block) if paper_words::in_english(block) == *STANDARD_TITLE_BLOCK => choices[1],
+                    Some(block) if paper_words::in_english(block) == *COMPACT_TITLE_BLOCK => choices[3],
                     Some(_) => choices[0],
                     None => choices[2],
                 };
@@ -1389,8 +1392,8 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let none = tr!("ui.drawing_panel.none");
     let compact = tr!("ui.drawing_panel.compact");
     let current = match sheet.title_block.as_ref() {
-        Some(block) if *block == *STANDARD_TITLE_BLOCK => built_in,
-        Some(block) if *block == *COMPACT_TITLE_BLOCK => compact,
+        Some(block) if paper_words::in_english(block) == *STANDARD_TITLE_BLOCK => built_in,
+        Some(block) if paper_words::in_english(block) == *COMPACT_TITLE_BLOCK => compact,
         Some(_) => tr!("ui.graphics_custom"),
         None => none,
     };

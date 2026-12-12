@@ -4275,6 +4275,69 @@ fn a_labels_parts_are_typed_over_hidden_and_moved() {
     assert_eq!(*s.drawing("test").unwrap(), before);
 }
 
+/// A new label's words print in the drawing's language (#19884): `VUE A`, and a detail's `DÉTAIL B`
+/// over its `ÉCHELLE`; a change of the language reprints them. Words someone typed print as typed in
+/// every language, saved as plain text, as a 0.49.0 drawing saved its `VIEW` and `SCALE`.
+#[test]
+fn a_labels_words_print_in_the_drawings_language_and_typed_ones_as_typed() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [150.0, 150.0]}));
+    let (_, top) = create(&mut s, PROJECTED, json!({"parent": ids::encode(front), "side": "above", "place": {"at": [150.0, 230.0]}}));
+    let region =
+        json!({"parent": ids::encode(front), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 5.0}}, "place": {"at": [300.0, 100.0]}});
+    let (_, detail) = create(&mut s, DETAIL, region);
+    let text = |s: &mut Session, view: u64| inspect_view(s, view)["label"]["text"].as_str().unwrap_or_default().to_string();
+    assert_eq!(text(&mut s, top), "VIEW A", "English by default");
+    run(&mut s, "drawing.set", json!({"language": "fr"}));
+    assert_eq!(text(&mut s, top), "VUE A");
+    assert!(text(&mut s, detail).starts_with("DÉTAIL B\nÉCHELLE "), "{}", text(&mut s, detail));
+    run(&mut s, "drawing.set", json!({"language": "de"}));
+    assert_eq!((text(&mut s, top).as_str(), inspect_view(&mut s, top)["label"]["words"].clone()), ("ANSICHT A", json!("ANSICHT")));
+    assert!(text(&mut s, detail).starts_with("EINZELHEIT B\nMASSSTAB "), "{}", text(&mut s, detail));
+
+    edit_view(&mut s, top, json!({"label": {"words": "VIEW"}}));
+    edit_view(&mut s, detail, json!({"label": {"words": "Schnitt", "scale_words": "M"}}));
+    for language in ["de", "fr", "en"] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        assert_eq!(text(&mut s, top), "VIEW A", "{language}");
+        assert!(text(&mut s, detail).starts_with("Schnitt B\nM "), "{language}: {}", text(&mut s, detail));
+    }
+    let label = serde_json::to_value(saved(&s, top).label).unwrap();
+    assert_eq!((&label["words"], &label["scale_words"]), (&json!("VIEW"), &json!({"message": "drawing.paper.view_label.scale"})), "{label}");
+}
+
+/// A zh-CN drawing prints its built-in words in Chinese, from @garatzio's report on #19884 (0.57.0
+/// printed them in English): a section of a 1:1 front view, on a sheet that also holds a 1:2 pictorial
+/// view, so its label gives its scale (`A-A` over `比例 1:1`), and the part template's title block
+/// Scale label and note: the three words the report found in English. None of them is left in English.
+#[test]
+fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "axis": "X"}));
+    run(&mut s, "drawing.create", json!({"name": "W", "template": "iso-a3-part", "language": "zh-CN"}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [120.0, 160.0]}));
+    create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:2", "position_mm": [340.0, 240.0]}));
+    let line = json!({"kind": "full", "points": [[20.0, -30.0], [20.0, 30.0]], "arrows": "left"});
+    let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [280.0, 160.0]}}));
+    assert_eq!(inspect_view(&mut s, cut)["label"]["text"], json!("A-A\n比例 1:1"));
+
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let scene = crate::drawing_scene::extract(&mut s, sheet).unwrap().scene;
+    let words: Vec<String> = scene
+        .groups
+        .iter()
+        .flat_map(|group| &group.items)
+        .filter_map(|item| if let solidcraft_geom::paper::Item::Text(run) = item { Some(run.text.clone()) } else { None })
+        .collect();
+    for english in ["SCALE", "Scale", "Unless stated"] {
+        assert!(!words.iter().any(|word| word.contains(english)), "{english} printed in English: {words:?}");
+    }
+    assert!(words.iter().any(|word| word == "比例"), "the Scale cell's label: {words:?}");
+    assert!(words.iter().any(|word| word.starts_with("除非另有说明")), "the template's note: {words:?}");
+}
+
 /// [`three_views`] in `projection`, with a view projected above the front view and lined up at y 220:
 /// the session, and the front view's, the right view's and that view's ids.
 fn lined_up_views(projection: Projection) -> (Session, [u64; 3]) {
@@ -6765,7 +6828,8 @@ fn a_turned_view_turns_its_box_and_what_lines_up_with_it_is_placed_apart() {
     for (given, kept) in kept_cases {
         edit_view(&mut s, top, json!({"rotation": given}));
         assert_eq!(saved(&s, top).rotation, kept, "{given}");
-        let text = s.drawing("test").unwrap().label_text(top).unwrap_or_default();
+        let d = s.drawing("test").unwrap();
+        let text = d.label_text(top, &|words| crate::paper_words::resolve(&d.language, words)).unwrap_or_default();
         assert!(!text.contains(" 0°") && !text.contains("360°"), "{given}: {text}");
     }
     let why = edit_refused(&mut s, top, json!({"rotation": "30"}));

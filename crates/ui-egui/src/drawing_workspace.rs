@@ -704,7 +704,11 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
         .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())))
         .and_then(|c| c["text"].as_str().map(str::to_owned));
     let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
-    let title = cell.label.as_ref().map_or(cell.name.as_str(), |label| label.text.as_str()).to_owned();
+    // Titled as the sheet prints the cell's label, in the drawing's language.
+    let title = cell
+        .label
+        .as_ref()
+        .map_or_else(|| cell.name.clone(), |label| solidcraft_engine::paper_words::resolve(&drawing.language, &label.text).into_owned());
     let mut overrides = serde_json::Map::new();
     overrides.insert(cell.name.clone(), serde_json::json!(&text));
     let params = serde_json::json!({"sheet": encode(sheet), "title_block_overrides": overrides});
@@ -3043,6 +3047,29 @@ mod tests {
         let drawing = h.app.session.drawing("drawing.inspect").unwrap();
         assert_eq!(drawing.sheets.len(), 1);
         assert_eq!(active_sheet(&h.app), Some(drawing.sheets[0].id));
+    }
+
+    /// With the app in French, the sheet the first-sheet form makes is a French drawing (#19884):
+    /// its title block's built-in labels print in French, as the app shows its words.
+    #[test]
+    fn a_blank_sheet_made_in_french_is_a_french_drawing() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:first:blank"}})).unwrap();
+        h.frames(3);
+        let french = solidcraft_ui_text::Locale::for_language("fr");
+        h.step(&serde_json::json!({"widget": french.text("cmd.drawing_create")})).unwrap();
+        h.frames(4);
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.language, "fr");
+        let block = drawing.sheets[0].title_block.as_ref().unwrap();
+        let title = block.cells.iter().find(|cell| cell.name == "title").and_then(|cell| cell.label.as_ref()).unwrap();
+        let printed = solidcraft_engine::paper_words::resolve(&drawing.language, &title.text);
+        assert_eq!((&*printed, french.text("drawing.paper.cell.title")), ("Titre", "Titre"));
     }
 
     #[test]

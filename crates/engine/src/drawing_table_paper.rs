@@ -92,15 +92,17 @@ pub(crate) fn drawing_space(sheet: &Sheet) -> Aabb2 {
     border.unwrap_or_else(|| Aabb2 { min: Vec2::ZERO, max: sheet.sheet.size_mm().unwrap_or(Vec2::ZERO) })
 }
 
-/// `record` of `d` placed in drawing space `space`, its words measured in `lettering`.
+/// `record` of `d` placed in drawing space `space`, its words measured in `lettering`, its built-in
+/// headings in the drawing's language ([`crate::paper_words`]).
 pub(crate) fn place(s: &Session, d: &Drawing, record: &SheetTable, space: Aabb2, lettering: &PaperFonts) -> std::result::Result<Placed, Unplaced> {
     let rows = rows_of(s, d, record).map_err(Unplaced::Failed)?;
     let table = &record.table;
     let words = Words::default();
     let measure = |text: &str, cap_mm: f64| words.width(lettering, text, cap_mm);
-    let sized = table.layout(&rows, Vec2::ZERO, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
+    let laid = |corner| table.layout(&rows, corner, &measure, &|heading| crate::paper_words::resolve(&d.language, heading));
+    let sized = laid(Vec2::ZERO).map_err(|e| Unplaced::Failed(e.to_string()))?;
     let corner = corner_of(record.place, table.heading, sized.outline.size(), space);
-    let layout = table.layout(&rows, corner, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
+    let layout = laid(corner).map_err(|e| Unplaced::Failed(e.to_string()))?;
     if words.pending.get() {
         return Err(Unplaced::Pending);
     }
@@ -216,9 +218,10 @@ fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result
     let mut tree = Tree::new(&s.doc, &state);
     let request = bom::Request { mass: shows_mass(&record.table), ..list.request() };
     // With its members, so each balloon finds its row.
-    let listed = bom::list_with(&mut tree, &request, true).map_err(|e| e.to_string())?;
+    let mut listed = bom::list_with(&mut tree, &request, true).map_err(|e| e.to_string())?;
     let reading = d.balloons_by_list();
     let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
+    names_in(&d.language, &mut listed.rows);
     let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
     let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), &hardware);
     for row in &mut rows {
@@ -226,6 +229,24 @@ fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result
         row.fields.insert(BALLOONED.to_string(), count.to_string());
     }
     Ok(rows)
+}
+
+/// `rows` and the rows under them, each name as a drawing written in `language` prints it
+/// ([`crate::paper_words::given_name`]): a design never named reads "Sans titre" in French, as its tab
+/// does. Each name before a row joins them, so one of several is still read whole. As deep as the list
+/// is, which `bom` weighs the same way.
+fn names_in(language: &str, rows: &mut [bom::Row]) {
+    for row in rows {
+        for name in &mut row.names {
+            // Only a default name changes.
+            let printed = match crate::paper_words::given_name(language, name.as_str()) {
+                std::borrow::Cow::Owned(printed) => printed,
+                std::borrow::Cow::Borrowed(_) => continue,
+            };
+            *name = printed;
+        }
+        names_in(language, &mut row.children);
+    }
 }
 
 /// Whether a column shows a row's mass, which is what makes a list weigh its parts.
