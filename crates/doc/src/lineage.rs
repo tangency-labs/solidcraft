@@ -154,12 +154,13 @@ impl Lineage {
         if history.operands != inputs.len() {
             return None;
         }
-        // From the last operand back: each one's operands come in at its place.
-        for (k, input) in inputs.iter().enumerate().rev() {
-            if let Err(e) = history.substitute(k, &input.history) {
-                log::debug!("no lineage: {e}");
-                return None;
-            }
+        // Each operand's operands come in at its place, all in one pass (#28865).
+        let inners: Vec<&History> = inputs.iter().map(|input| &input.history).collect();
+        #[cfg(test)]
+        COMPOSED.with(|c| c.set(c.get() + history.faces.len() + history.edges.len()));
+        if let Err(e) = history.substitute_all(&inners) {
+            log::debug!("no lineage: {e}");
+            return None;
         }
         let operands: Vec<Arc<Operand>> = inputs.iter().flat_map(|l| l.operands.iter().cloned()).collect();
         (history.operands == operands.len()).then_some(Lineage { history, operands, cap_pieces: Vec::new(), pieces: None })
@@ -277,6 +278,13 @@ impl Lineage {
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Face and edge entries [`Lineage::from_history`] handed to [`History::substitute_all`] on
+    /// this thread, which composes each once.
+    pub(crate) static COMPOSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A body made during a feature, with its lineage (`None`: not known; it is then named from
