@@ -471,6 +471,15 @@ impl ConicSection {
 /// `|F| / |grad F|` of `t_1^2 - 4 w^2 t_0 t_2` from the barycentric coordinates `t` and their
 /// gradients `g` ([`ConicSection::distance`]).
 fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
+    // A weight whose `4 w^2` under- or overflows (1e-170, 1e170): `F / k` and `grad F / k`
+    // have the same quotient, and are `F` and `grad F` of `t_1 / 2w` and its gradient with
+    // `k = 1` (weight 1/2), so the weight's exponent goes into `t_1` instead of being lost
+    // (#30695 review).
+    if !(4.0 * weight * weight).is_normal() && weight.is_normal() {
+        let h = 2.0 * weight;
+        let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
+        return first_order([t0, t1 / h, t2], [g0, g1 / h, g2], 0.5);
+    }
     if let Some(d) = first_order_at(t, g, weight) {
         return d;
     }
@@ -5577,6 +5586,33 @@ mod tests {
             assert!(
                 d.is_finite() && (d - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
                 "forms of {a:e}: {d}"
+            );
+        }
+    }
+
+    /// #30695 review: the unit sweep `x`, `1 - x - y`, `y` with weight 1e-170, queried at
+    /// (0.5, 0.5, 0), where the affine values are (0.5, 0, 0.5): `|F| = k / 4` and
+    /// `|grad F| = k / sqrt 2`, so the estimate is sqrt(2) / 4, about 0.353553, at any weight.
+    /// `4 w^2` underflowed to zero, and the estimate was 0. The same at weight 1e170, where it
+    /// overflows.
+    #[test]
+    fn a_sweep_s_distance_holds_when_its_weight_squared_under_or_overflows() {
+        for weight in [1e-170, 1e170] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight,
+            };
+            let d = sweep.distance(Vec3::new(0.5, 0.5, 0.0));
+            let want = std::f64::consts::SQRT_2 / 4.0;
+            assert!(
+                (d - want).abs() < 1e-12,
+                "weight {weight:e}: {d} against {want}"
             );
         }
     }
