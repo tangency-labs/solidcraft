@@ -362,12 +362,92 @@ fn curve_pick_error(locale: Locale, text: &str) -> Option<String> {
     None
 }
 
+/// The engine keeps save warnings in English; translate the known save-cache and
+/// file-size notes here, keeping any unrecognized reason (for example a body-cache
+/// refusal detail) verbatim.
+fn save_warning(locale: Locale, text: &str) -> Option<String> {
+    const PREFIX: &str = "Model cache not saved: ";
+    const MIDDLE: &str = "; opening this design will rebuild its model.";
+    if let Some(rest) = text.strip_prefix(PREFIX)
+        && let Some((english_reason, after)) = rest.split_once(MIDDLE)
+        && after.is_empty()
+    {
+        let reason = match english_reason {
+            "there are no evaluated bodies to cache" => tr!(locale, "diagnostic.save_cache_reason.no_evaluated_bodies").to_string(),
+            "a sketch is being edited" => tr!(locale, "diagnostic.save_cache_reason.sketch_being_edited").to_string(),
+            "temporary component placements are active (for example an exploded view)" => {
+                tr!(locale, "diagnostic.save_cache_reason.temporary_placements").to_string()
+            }
+            "the cache could not fit or be encoded within the design file budget" => tr!(locale, "diagnostic.save_cache_reason.budget").to_string(),
+            _ => english_reason.strip_prefix("feature ").and_then(|name| name.strip_suffix(" has an error")).map_or_else(
+                || english_reason.to_string(),
+                |feature| tr!(locale, "diagnostic.save_cache_reason.feature_error", feature = &locale.given_name(feature)).to_string(),
+            ),
+        };
+        return Some(tr!(locale, "diagnostic.save_cache_not_saved", reason = &reason).to_string());
+    }
+    const PARTIAL: &str = "Model cache saved partially: ";
+    if let Some(rest) = text.strip_prefix(PARTIAL) {
+        const ERROR_SUFFIX: &str = " has an error and was left out of the cache; opening this design will re-evaluate only that feature.";
+        if let Some(feature) = rest.strip_prefix("feature ").and_then(|r| r.strip_suffix(ERROR_SUFFIX)) {
+            return Some(tr!(locale, "diagnostic.save_cache_partial", feature = &locale.given_name(feature)).to_string());
+        }
+        const MANY_MIDDLE: &str = " features with errors (including ";
+        if let Some((count, rest)) = rest.split_once(MANY_MIDDLE)
+            && count.bytes().all(|c| c.is_ascii_digit())
+            && let Some((feature, after)) = rest.split_once(") were left out of the cache; opening this design will re-evaluate only those features.")
+            && after.is_empty()
+        {
+            return Some(tr!(locale, "diagnostic.save_cache_partial_many", count = count, feature = &locale.given_name(feature)).to_string());
+        }
+    }
+    const LIMIT_ON_DISK: &str = " MB, over the ";
+    const LIMIT_SUFFIX: &str = " MB \"Largest file to open\" limit:";
+    if let Some(rest) = text.strip_prefix("Saved, but the design is ")
+        && let Some((size, rest)) = rest.split_once(LIMIT_ON_DISK)
+        && let Some((limit, after)) = rest.split_once(LIMIT_SUFFIX)
+        && size.bytes().all(|c| c.is_ascii_digit())
+        && limit.bytes().all(|c| c.is_ascii_digit())
+    {
+        let guidance = save_limit_guidance(locale, after);
+        return Some(format!("{}{}", tr!(locale, "diagnostic.save_limit_on_disk", size = size, limit = limit), guidance));
+    }
+    if let Some(rest) = text.strip_prefix("Design saved. Reopening it requires a higher file-size limit for its unpacked contents.") {
+        let guidance = save_limit_guidance(locale, rest);
+        return Some(format!("{}{}", tr!(locale, "diagnostic.save_limit_unpacked"), guidance));
+    }
+    None
+}
+
+/// The localized equivalent of `solidcraft_io::limits::how_to_raise()` appended to save-limit
+/// warnings: the original leading space is kept before a localized clause.
+fn save_limit_guidance(locale: Locale, after: &str) -> String {
+    if after.is_empty() {
+        return String::new();
+    }
+    const DESKTOP: &str = " Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).";
+    const WEB_TAB: &str = " the web app can't open larger files: a browser tab can't hold them";
+    const WEB_DESKTOP: &str = " The web app can't open larger files; the desktop app can raise the limit.";
+    if let Some(rest) = after.strip_prefix(DESKTOP) {
+        format!(" {}", tr!(locale, "diagnostic.save_limit_raise_desktop")) + rest
+    } else if let Some(rest) = after.strip_prefix(WEB_TAB) {
+        format!(" {}", tr!(locale, "diagnostic.save_limit_web_tab")) + rest
+    } else if let Some(rest) = after.strip_prefix(WEB_DESKTOP) {
+        format!(" {}", tr!(locale, "diagnostic.save_limit_web_desktop")) + rest
+    } else {
+        after.to_string()
+    }
+}
+
 impl LocaleNames for Locale {
     fn given_name(self, text: &str) -> String {
         default_name(self, text).unwrap_or_else(|| solidcraft_ui_text::bidi::visual(text).into_owned())
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = save_warning(self, text) {
+            return message;
+        }
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
         }
@@ -1056,6 +1136,35 @@ mod tests {
                 assert_ne!(hint, english, "{language}: the hint must be translated");
             }
         }
+    }
+
+    #[test]
+    fn save_cache_warnings_read_in_the_interface_language() {
+        install();
+        let messages = [
+            "Model cache not saved: there are no evaluated bodies to cache; opening this design will rebuild its model.",
+            "Model cache not saved: feature Fillet {1} has an error; opening this design will rebuild its model.",
+            "Model cache saved partially: feature Fillet {1} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
+            "Model cache saved partially: 3 features with errors (including Fillet {1}) were left out of the cache; opening this design will re-evaluate only those features.",
+            "Saved, but the design is 12 MB, over the 10 MB \"Largest file to open\" limit: Raise the limit in Preferences > General > Largest file to open, or start SolidCraft with --max-file-size (for example --max-file-size 2GB).",
+            "Design saved. Reopening it requires a higher file-size limit for its unpacked contents. The web app can't open larger files; the desktop app can raise the limit.",
+        ];
+        for message in messages {
+            assert_eq!(Locale::for_language("en").diagnostic(message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(message);
+                assert_ne!(translated, message, "{language}: the save warning must be translated");
+                assert!(!translated.contains("Model cache") && !translated.contains("opening this design"), "{language}: {translated}");
+            }
+        }
+        let zh = Locale::for_language("zh").diagnostic(messages[0]);
+        assert!(zh.contains("没有可缓存的已求值实体") && zh.contains("重新构建模型"), "{zh}");
+        // Unknown cache refusals keep their detail verbatim rather than being masked.
+        let other =
+            "Model cache not saved: a body could not be stored exactly: native body encoding failed; opening this design will rebuild its model.";
+        let translated = Locale::for_language("zh").diagnostic(other);
+        assert!(translated.contains("native body encoding failed"), "{translated}");
+        assert!(translated.starts_with("模型缓存未保存："), "{translated}");
     }
 
     #[test]
