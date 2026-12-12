@@ -931,11 +931,17 @@ impl<'a> Tree<'a> {
 
     /// What one body weighs, in grams: its volume, measured once for the model
     /// ([`ModelBody::volume`]), scaled by a body offset as the offset scales what is drawn (a
-    /// damaged file's scaled offset weighs what is drawn).
+    /// damaged file's scaled offset weighs what is drawn). A sheet's perforation holes, which its
+    /// body does not have, come off it, as the physical properties take them off; holes that
+    /// can't be worked out leave the mass unknown.
     fn measure(&self, body: &ModelBody) -> Weighed {
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
+        let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
+            Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
+            None => 0.0,
+        };
         // A negative volume (a body inside out) is unknown, never a negative mass.
-        body.volume().map(|v| v * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
+        body.volume().map(|v| (v - holes) * scale).filter(|v| *v >= 0.0).map(|v| (v * self.doc.density(&body.name) / 1000.0, 1))
     }
 }
 
