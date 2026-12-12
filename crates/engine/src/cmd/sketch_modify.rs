@@ -6091,6 +6091,12 @@ fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, 
             VerticalPoints { p, q } => HorizontalPoints { p, q },
             DistanceX { p, q, value } => DistanceY { p, q, value },
             DistanceY { p, q, value } => DistanceX { p, q, value },
+            PointCircleDistance { p, c, value, inside, far, axis } if !axis.is_aligned() => {
+                PointCircleDistance { p, c, value, inside, far, axis: axis.quarter_turned() }
+            }
+            CircleCircleDistance { a, b, value, circles, axis } if !axis.is_aligned() => {
+                CircleCircleDistance { a, b, value, circles, axis: axis.quarter_turned() }
+            }
             LineAngle { l, value } => {
                 let turned = (value + angle + PI).rem_euclid(TAU) - PI;
                 c.kind = LineAngle { l, value: turned };

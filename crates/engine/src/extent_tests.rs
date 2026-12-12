@@ -2844,3 +2844,69 @@ fn a_pattern_count_can_be_edited_after_the_design_is_reopened() {
     assert_removed(before, volume_of(&mut o, "b"), SECTOR_6_13_FOUR);
     let _ = std::fs::remove_file(&path);
 }
+
+/// Both halves of a split keep the cut face under one name, so a To pick on it is on two bodies.
+/// The two faces lie on one plane, so the extrude ends there whichever half it reads: a circle
+/// of radius 3 sketched 15 mm away builds a 15 mm cylinder (#31138). It was refused, saying the
+/// face "no longer exists as it was picked", though it was picked a moment before.
+#[test]
+fn extrude_to_the_cut_face_of_a_split_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1", "offset": -5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [17, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "to": [10, 17, 5], "operation": "new", "body_name": "Pin"}));
+    let volume = volume_of(&mut s, "Pin");
+    let expected = PI * 9.0 * 15.0;
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
+
+/// The extrude still ends on the cut face when a body made before the split later gets a face
+/// through the same point: a block whose top is raised from z = 4 to z = 5 under the To point.
+/// The build looked the end up again as the nearest face over all bodies, and at a tie the
+/// earlier body won, so the block's top, a face along the extrusion, could become the end.
+#[test]
+fn extrude_to_the_cut_face_of_a_split_keeps_it_when_another_body_reaches_the_point() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "stop_height", "expression": "4 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [8, 15, 0], "length": 4, "width": 4, "height": "stop_height", "body_name": "Stop"}));
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new", "body_name": "Block"}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S1", "offset": -5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [17, 5], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S1", "to": [10, 17, 5], "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "parameters.change", json!({"name": "stop_height", "expression": "5 mm"}));
+    let volume = volume_of(&mut s, "Pin");
+    let expected = PI * 9.0 * 15.0;
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
+
+/// A revolve To the cut face of a split turns to the picked point, as it does to a construction
+/// point there: a ring section (radius 20 to 25, 5 high) about Z to [10, 10, 5] on the cut face
+/// x = 10 turns 45° one way or 315° the other. It was refused, saying the face "no longer exists
+/// as it was picked", because both halves keep the cut face's name (#31138).
+#[test]
+fn revolve_to_the_cut_face_of_a_split_turns_to_it() {
+    let ring = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[20, 0], [25, 0], [25, 5], [20, 5]], "closed": true}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let mut point = Session::default();
+    ring(&mut point);
+    run(&mut point, "construct.point.vertex", json!({"point": {"point": [10, 10, 5]}, "name": "Stop"}));
+    run(&mut point, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": {"construct_point": "Stop"}, "body_name": "Arc"}));
+    let expected = volume_of(&mut point, "Arc");
+    let turned = |degrees: f64| PI * (625.0 - 400.0) * 5.0 * degrees / 360.0;
+    assert!([45.0, 315.0].iter().any(|d| (expected - turned(*d)).abs() < 1e-3 * expected), "to the point: {expected}");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    ring(&mut s);
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [10, 10, 5], "operation": "new", "body_name": "Arc"}));
+    let volume = volume_of(&mut s, "Arc");
+    assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
