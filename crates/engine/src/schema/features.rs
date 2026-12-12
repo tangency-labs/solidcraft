@@ -2435,6 +2435,10 @@ fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "cone_tip")
 }
 
+fn start_on_face<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "start_on_face")
+}
+
 /// Thread's `to_bottom`: true or false, and `null` is left out, with the handler's message.
 fn thread_to_bottom<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     match Value::deserialize(d)? {
@@ -2645,6 +2649,13 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub cone_tip: Option<bool>,
+    /// False keeps the start older designs' modelled grooves have, on the world axes; true starts
+    /// the groove on the y axis of the frame the face's cylinder was built on, so it turns with
+    /// the part.
+    /// Default: true.
+    #[serde(default, deserialize_with = "start_on_face", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub start_on_face: Option<bool>,
     /// A modelled internal thread only (`modeled: true`): at a blind hole's bottom the groove
     /// runs down to the bottom, its last turn trimmed at the bottom's plane, instead of stopping
     /// clear of it. A square end only: not with `ease_out`. Default: false.
