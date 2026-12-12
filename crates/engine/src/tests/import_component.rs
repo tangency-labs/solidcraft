@@ -2233,3 +2233,27 @@ fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
     assert!(old.model.state().bodies.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #31156: naming every body (the Browser's Export… on the top row) writes the same assembly as
+/// naming none; a narrower choice stays a plain set of bodies.
+#[test]
+fn step_export_of_every_body_keeps_the_assembly() {
+    let dir = temp_dir("export-all-bodies");
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "PartA"}));
+    run(&mut s, "solid.box", json!({"body_name": "BodyA", "length": 20, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "PartB"}));
+    run(&mut s, "solid.box", json!({"body_name": "BodyB", "length": 10, "width": 10, "height": 10}));
+
+    let step = |s: &mut Session, file: &str, bodies: Value| {
+        let path = dir.join(file);
+        run(s, "file.export", json!({"path": path.to_string_lossy(), "bodies": bodies}));
+        std::fs::read_to_string(path).unwrap()
+    };
+    let all = step(&mut s, "all.step", json!(["BodyB", "BodyA"]));
+    assert!(all.contains("PRODUCT('PartA'") && all.contains("PRODUCT('PartB'"), "component names kept");
+    assert!(all.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"));
+    let one = step(&mut s, "one.step", json!(["BodyA"]));
+    assert!(!one.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE"), "one body is not the whole design");
+}
