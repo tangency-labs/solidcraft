@@ -1586,6 +1586,9 @@ pub(crate) struct EntryDialog {
     validation_gate: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
     /// Its first result has been shown: later previews leave the user's camera alone.
     preview_drawn: bool,
+    /// The package picture (`x-solidcraft-image` at the root of the input schema) drawn under
+    /// the fields, explaining them.
+    pub(crate) diagram: Option<String>,
 }
 
 struct FileJob {
@@ -1928,6 +1931,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         note: false,
     });
     let no_preview = !entry.offers_preview();
+    let diagram = entry.input_schema.get(solidcraft_engine::plugin::swatches::IMAGE_KEY).and_then(Value::as_str).map(str::to_owned);
     app.plugin_menu.dialogs.push(EntryDialog {
         id,
         label: command_title(&plugin, entry),
@@ -1968,6 +1972,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         revalidated: false,
         picker_fields: Vec::new(),
         prefill_extra: None,
+        diagram,
         validation: Default::default(),
         preview_validation: Default::default(),
         #[cfg(test)]
@@ -3260,6 +3265,34 @@ fn dialog_window_id(dialog: &EntryDialog, remember_position: bool) -> egui::Id {
     if remember_position { id.with((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.session)) } else { id.with(dialog.id) }
 }
 
+/// The texture of an entry's diagram picture, once the package's artwork is loaded.
+fn diagram_texture(ctx: &egui::Context, plugin: &Listed, rel: &str) -> Option<egui::load::SizedTexture> {
+    let Some(artwork) = plugin.swatches.get() else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        return None;
+    };
+    artwork.pictures.get(rel).map(|picture| picture.texture(ctx))
+}
+
+/// How tall an entry's diagram is drawn: the picture across the card's width, and at most three
+/// quarters of that width tall.
+fn diagram_height(texture: egui::load::SizedTexture) -> f32 {
+    let t = solidcraft_theme::Tokens::get();
+    let width = t.form_card_width - 2.0 * t.space_12;
+    (width * texture.size.y / texture.size.x.max(1.0)).min(t.form_card_width * 0.75)
+}
+
+/// The diagram picture as large as its band allows, centred, in its own proportions.
+fn paint_diagram(ui: &mut egui::Ui, texture: egui::load::SizedTexture, height: f32) {
+    let t = solidcraft_theme::Tokens::get();
+    let (band, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+    let band = band.shrink2(egui::vec2(t.space_12, 0.0));
+    let scale = (band.width() / texture.size.x.max(1.0)).min(band.height() / texture.size.y.max(1.0));
+    let rect = egui::Rect::from_center_size(band.center(), texture.size * scale);
+    ui.painter().image(texture.id, rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    crate::scenario::publish_rect("plugin_dialog:diagram", rect);
+}
+
 /// The docked feature card a dialog is drawn in, where built-in tools draw theirs: the card, its
 /// drag key, how far it was dragged and where it docks. None when the view has no room for one.
 /// The drag belongs to the window: with "remember position" a reopened entry keeps it.
@@ -3356,6 +3389,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
         valid: ready.is_ok(),
         applying: running,
     };
+    let diagram = dialog.diagram.as_deref().and_then(|rel| diagram_texture(ctx, &dialog.plugin, rel));
     let window_id = dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position);
     let docked_card = docked.then(|| docked_card(app, ctx, window_id, &title)).flatten();
     let mut draw = |ui: &mut egui::Ui| {
@@ -3378,6 +3412,11 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
             }
         }
         browse = body(app, ui, dialog, ready.as_ref().err(), &mut picker, &mut claim);
+        // Under the fields and scrolled with them, as built-in dialogs show their pictures: a
+        // short window keeps the fields in view.
+        if let Some(texture) = diagram {
+            paint_diagram(ui, texture, diagram_height(texture));
+        }
         if dialog.files_output {
             render(
                 ui,
