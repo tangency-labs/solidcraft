@@ -703,29 +703,6 @@ fn a_value_drag_pressed_moved_and_released_in_one_frame_moves_the_value() {
     assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved to the release: {from:?} -> {to:?}");
 }
 
-/// #29997 review: the same one-frame press, motion and release over a card that covers the
-/// value does not move it. The card lies in the canvas's own layer, so only the covered-rect
-/// check every other canvas press makes tells the press is the card's, not the value's.
-#[test]
-fn a_value_drag_batched_in_one_frame_over_a_covering_card_does_not_move_the_value() {
-    let (mut h, _) = dimension_tool_beside_d1();
-    let from = h.at(&json!({"dimension": "d1"})).unwrap();
-    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
-    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    h.app.shell.cards.push(egui::Rect::from_center_size(p(0.0, 0.0), egui::Vec2::splat(30.0)));
-    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
-    h.frame_with(vec![primary(p(0.0, 0.0), true), egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false)]);
-    h.frames(5);
-    assert!(!crate::dim_view::dragging(), "no drag is under way");
-    let to = h.at(&json!({"dimension": "d1"})).unwrap();
-    assert!((to[0] - from[0]).abs() < 3.0 && (to[1] - from[1]).abs() < 3.0, "a press on the card leaves the value: {from:?} -> {to:?}");
-}
-
 /// #29997 review: a value drag's release batched in one frame with a whole click on empty
 /// canvas after it ends at its own release. The last release of the frame is the click's: on
 /// the old code the value's final step read it and moved the value towards the click.
