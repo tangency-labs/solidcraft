@@ -1397,7 +1397,7 @@ pub fn outside(s: &Session, drawing: &Drawing, views: &[u64], cmd: &str) -> Resu
     for &id in views {
         let view = drawing.view(id).ok_or_else(|| bad(cmd, format!("no view {}", ids::encode(id))))?;
         let placed = on_sheet_from(&mut sessions, drawing, id, cmd)?;
-        if leaves(sheet(drawing, view.sheet, cmd)?, &placed, cmd)? {
+        if leaves(paper(drawing, view.sheet, cmd)?.as_ref(), &placed, cmd)? {
             out.push((id, placed));
         }
     }
@@ -1407,6 +1407,11 @@ pub fn outside(s: &Session, drawing: &Drawing, views: &[u64], cmd: &str) -> Resu
 /// Sheet `id` of `drawing`.
 pub fn sheet<'a>(drawing: &'a Drawing, id: u64, cmd: &str) -> Result<&'a Sheet> {
     drawing.sheets.iter().find(|s| s.id == id).map(|s| &**s).ok_or_else(|| bad(cmd, format!("no sheet {}", ids::encode(id))))
+}
+
+/// The sheet's drawing context with its drafting border resolved for layout.
+pub(crate) fn paper<'a>(drawing: &'a Drawing, id: u64, cmd: &str) -> Result<std::borrow::Cow<'a, Sheet>> {
+    drawing.resolved_sheet(sheet(drawing, id, cmd)?).map_err(|error| bad(cmd, error.to_string()))
 }
 
 /// Where a sheet's views belong: inside `space` and off `block`. One rule for the views [`outside`]

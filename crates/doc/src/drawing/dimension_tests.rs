@@ -680,6 +680,18 @@ fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
     assert_eq!(reading_label(LabelKind::Length, 1e13, "mm", 1), "10000000000000.0");
 }
 
+#[test]
+fn a_profile_formats_half_way_dimensions_on_their_decimal_digits() {
+    use crate::display_units::DecimalMarker;
+
+    let number = NumberFormat { marker: DecimalMarker::Comma, trailing_zeros: false, ..NumberFormat::default() };
+    let label = |kind, value, places| profiled_label(kind, value, "in", places, LengthFormat::Decimal, number);
+    assert_eq!(label(LabelKind::Length, 9.525, 2), "0,38");
+    assert_eq!(label(LabelKind::Length, 12.7, 2), "0,5");
+    assert_eq!(label(LabelKind::Angle, 7.5_f64.to_radians(), 0), "8°");
+    assert_eq!(label(LabelKind::Angle, 22.5_f64.to_radians(), 2), "22,50°");
+}
+
 /// Fractional inches change a length only where the unit is the inch. The decimal format, and
 /// every other unit and an angle under the fractional one, read exactly as `reading_label` does.
 #[test]

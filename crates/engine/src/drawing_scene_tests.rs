@@ -259,6 +259,7 @@ fn labels(record: &Sheet) -> Set {
         &Lettering {
             units: String::new(),
             length_format: Default::default(),
+            number: Default::default(),
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
@@ -731,6 +732,42 @@ fn a_sheets_frame_prints_its_zone_labels_and_size() {
     s.doc_mut().put_drawing(Arc::new(d));
     let SheetScene { scene, .. } = built(&s, sheet);
     assert_eq!(frame_text(&scene), Vec::<String>::new());
+}
+
+#[test]
+fn asme_sheet_zones_have_six_millimetre_labels() {
+    for (paper, standard, expected_mm) in
+        [("a3", None, 3.5), ("ansi_b", None, 3.5), ("ansi_b", Some("asme"), 6.0), ("a3", Some("asme"), 6.0), ("ansi_b", Some("iso"), 3.5)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20}));
+        run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": paper}}, "omit_first_sheet_title_block": true}));
+        if let Some(standard) = standard {
+            run(&mut s, "drawing.gdt.standard", json!({"standard": standard}));
+        }
+        let sheet = s.drawing("test").unwrap().sheets[0].id;
+        let scene = built(&s, sheet).scene;
+        scene.validate().unwrap();
+        assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&scene));
+
+        let labels: Vec<_> = scene
+            .groups
+            .iter()
+            .filter(|group| group.kind == ObjectKind::DrawingBorder)
+            .flat_map(|group| &group.items)
+            .filter_map(|item| match item {
+                Item::Text(run) if run.text.len() == 1 => Some(run),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.iter().any(|run| run.text == "A"), "{paper}: missing zone letter A");
+        assert!(labels.iter().any(|run| run.text == "1"), "{paper}: missing zone number 1");
+        for run in labels {
+            let font = scene.fonts.iter().find(|font| font.id == run.font).unwrap();
+            let height_mm = run.scale * f64::from(font.metrics.cap_height);
+            assert!((height_mm - expected_mm).abs() < 1e-9, "{paper} zone {}: expected {expected_mm} mm, got {height_mm} mm", run.text);
+        }
+    }
 }
 
 /// A view in `visible_hidden` is drawn as its snapshot is, its hidden lines dashed under its outline,
