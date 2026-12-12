@@ -61,6 +61,7 @@ use serde_json::Value;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
+use solidcraft_geom::drawing_view::ScaleNotation;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
@@ -116,7 +117,7 @@ use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{View, ViewLetters};
+use view::{OwnScale, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -209,6 +210,13 @@ pub struct Drawing {
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
+    /// How its view labels and title blocks write a scale: `1:24`, or `1/2" = 1'-0"`. Saved only when
+    /// it isn't the ratio, so a template carries the choice.
+    #[serde(default, skip_serializing_if = "ScaleNotation::is_default")]
+    pub scale_notation: ScaleNotation,
+    /// Its own scales ([`OwnScale`]), offered with the presets and written by their names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scales: Vec<OwnScale>,
     /// In order, each behind its own `Arc`, so an undo step shares every sheet it didn't change.
     pub sheets: Vec<Arc<Sheet>>,
     /// By id ([`Drawing::add_views`]), each behind its own `Arc`, as the sheets are.
@@ -290,6 +298,8 @@ const RECORD_FIELDS: &[&str] = &[
     "text_height",
     "tangent_edges",
     "view_letters",
+    "scale_notation",
+    "scales",
     "sheets",
     "views",
     "dimensions",
@@ -546,6 +556,8 @@ impl Drawing {
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
             view_letters: ViewLetters::default(),
+            scale_notation: ScaleNotation::default(),
+            scales: Vec::new(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
             dimensions: Vec::new(),
@@ -987,6 +999,7 @@ impl Drawing {
             require(is_length_unit(unit), || "the drawing's unit is not a length unit (such as `mm` or `in`)".into())?;
         }
         require(self.length_format.validate().is_ok(), || "the drawing's length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into())?;
+        self.check_own_scales()?;
         for record in &self.sketches {
             require(self.sketch_sheet(record).is_some(), || "drawing sketch owner is not one of this drawing's sheets or views".into())?;
         }
@@ -1302,6 +1315,10 @@ struct DrawingWire<'a> {
     tangent_edges: Option<crate::drawing_view::TangentEdges>,
     #[serde(default)]
     view_letters: ViewLetters,
+    #[serde(default)]
+    scale_notation: ScaleNotation,
+    #[serde(default)]
+    scales: Vec<OwnScale>,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
     views: Vec<Arc<View>>,
@@ -1366,6 +1383,8 @@ impl DrawingWire<'_> {
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
             view_letters: self.view_letters,
+            scale_notation: self.scale_notation,
+            scales: self.scales,
             sheets: self.sheets,
             views: self.views,
             dimensions: self.dimensions,

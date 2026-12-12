@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use solidcraft_doc::drawing::{Units, Updates};
 use solidcraft_geom::cell::Projection;
+use solidcraft_geom::drawing_view::ScaleNotation;
 use solidcraft_geom::revision::Numbering;
 
 use super::check::whole;
@@ -129,6 +130,39 @@ pub struct DrawingSetParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub fraction_denominator: Option<u8>,
+    /// How its view labels and title blocks write a scale: `ratio` (1:24) or `architectural` (1/2" = 1'-0").
+    #[serde(default, deserialize_with = "scale_notation", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "scale_notation_schema")]
+    pub scale_notation: Option<ScaleNotation>,
+    /// Its own scales, all of them (`[]`: none): offered with the presets, written by their names.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<OwnScaleParam>")]
+    pub scales: Option<Vec<OwnScaleParam>>,
+}
+
+/// A scale of the drawing's own, as `drawing.set` takes it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct OwnScaleParam {
+    /// The scale as a view takes it: `1:2`, `0.5`, `1/2` or `6" = 1'-0"`.
+    pub scale: String,
+    /// What it is written as in view labels and the title block (`HALF SIZE`); none: the drawing's notation.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// `scale_notation` as given: ratio or architectural.
+fn scale_notation<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ScaleNotation>, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?).map(Some).map_err(|_| D::Error::custom(whole("`scale_notation` is ratio or architectural")))
+}
+
+fn scale_notation_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "description": "How view labels and title blocks write a scale: ratio (1:24) or architectural (1/2\" = 1'-0\", ratio where a scale has no such form).",
+        "type": "string",
+        "enum": ["ratio", "architectural"]
+    })
 }
 
 /// `units` as given: `follow_model`, or a length unit the drawing's rules check.

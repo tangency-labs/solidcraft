@@ -1,0 +1,98 @@
+{
+  "en": {
+    "ui.drawing_panel.add_scale": "Add scale",
+    "ui.drawing_panel.scale_architectural": "Inches to the foot",
+    "ui.drawing_panel.scale_name": "Name",
+    "ui.drawing_panel.scale_notation": "Write scales as",
+    "ui.drawing_panel.scale_preset": "Preset",
+    "ui.drawing_panel.scale_ratio": "Ratio",
+    "ui.drawing_panel.scale_typed": "As typed",
+    "ui.drawing_panel.scales": "Scales",
+    "ui.drawing_settings.own_scales_help": "Your own scales are offered with the presets wherever a scale is chosen. A scale with a name is written by its name, such as HALF SIZE.",
+    "ui.drawing_settings.scale_notation_help": "View labels and the title block write a scale as 1:24, or as 1/2\" = 1'-0\". With inches to the foot, a view placed without a scale fits at an architectural scale."
+  },
+  "de": {
+    "ui.drawing_panel.add_scale": "Maßstab hinzufügen",
+    "ui.drawing_panel.scale_architectural": "Zoll pro Fuß",
+    "ui.drawing_panel.scale_name": "Name",
+    "ui.drawing_panel.scale_notation": "Maßstäbe schreiben als",
+    "ui.drawing_panel.scale_preset": "Vorgabe",
+    "ui.drawing_panel.scale_ratio": "Verhältnis",
+    "ui.drawing_panel.scale_typed": "Wie eingegeben",
+    "ui.drawing_panel.scales": "Maßstäbe",
+    "ui.drawing_settings.own_scales_help": "Eigene Maßstäbe werden überall, wo ein Maßstab gewählt wird, neben den Vorgaben angeboten. Ein Maßstab mit Namen wird mit seinem Namen geschrieben, etwa HALBE GRÖSSE.",
+    "ui.drawing_settings.scale_notation_help": "Ansichtsbeschriftungen und Schriftfeld schreiben einen Maßstab als 1:24 oder als 1/2\" = 1'-0\". Mit Zoll pro Fuß wird eine Ansicht ohne Maßstab in einen architektonischen Maßstab eingepasst."
+  },
+  "ar": {
+    "ui.drawing_panel.add_scale": "إضافة مقياس",
+    "ui.drawing_panel.scale_architectural": "بوصات لكل قدم",
+    "ui.drawing_panel.scale_name": "الاسم",
+    "ui.drawing_panel.scale_notation": "كتابة المقاييس بصيغة",
+    "ui.drawing_panel.scale_preset": "مقياس جاهز",
+    "ui.drawing_panel.scale_ratio": "نسبة",
+    "ui.drawing_panel.scale_typed": "كما كُتب",
+    "ui.drawing_panel.scales": "المقاييس",
+    "ui.drawing_settings.own_scales_help": "تُعرض مقاييسك الخاصة مع المقاييس الجاهزة أينما يُختار مقياس. يُكتب المقياس الذي له اسم باسمه، مثل HALF SIZE.",
+    "ui.drawing_settings.scale_notation_help": "تكتب تسميات المساقط وجدول العنوان المقياس بصيغة 1:24 أو 1/2\" = 1'-0\". مع البوصات لكل قدم، يُلاءَم المسقط الموضوع دون مقياس على مقياس معماري."
+  },
+  "he": {
+    "ui.drawing_panel.add_scale": "הוספת קנה מידה",
+    "ui.drawing_panel.scale_architectural": "אינצ'ים לרגל",
+    "ui.drawing_panel.scale_name": "שם",
+    "ui.drawing_panel.scale_notation": "כתיבת קני מידה כ",
+    "ui.drawing_panel.scale_preset": "קבוע מראש",
+    "ui.drawing_panel.scale_ratio": "יחס",
+    "ui.drawing_panel.scale_typed": "כפי שהוקלד",
+    "ui.drawing_panel.scales": "קני מידה",
+    "ui.drawing_settings.own_scales_help": "קני המידה שלך מוצעים לצד הקבועים מראש בכל מקום שבו בוחרים קנה מידה. קנה מידה עם שם נכתב בשמו, למשל HALF SIZE.",
+    "ui.drawing_settings.scale_notation_help": "תוויות המבטים וטבלת הכותרת כותבות קנה מידה כ־1:24 או כ־1/2\" = 1'-0\". עם אינצ'ים לרגל, מבט שמוצב ללא קנה מידה מותאם לקנה מידה אדריכלי."
+  },
+  "ja": {
+    "ui.drawing_panel.add_scale": "尺度を追加",
+    "ui.drawing_panel.scale_architectural": "フィートあたりのインチ",
+    "ui.drawing_panel.scale_name": "名前",
+    "ui.drawing_panel.scale_notation": "尺度の表記",
+    "ui.drawing_panel.scale_preset": "プリセット",
+    "ui.drawing_panel.scale_ratio": "比率",
+    "ui.drawing_panel.scale_typed": "入力どおり",
+    "ui.drawing_panel.scales": "尺度",
+    "ui.drawing_settings.own_scales_help": "独自の尺度は、尺度を選ぶすべての場所でプリセットと一緒に表示されます。名前のある尺度は、HALF SIZE のようにその名前で表記されます。",
+    "ui.drawing_settings.scale_notation_help": "ビューのラベルと表題欄は尺度を 1:24 または 1/2\" = 1'-0\" と表記します。フィートあたりのインチでは、尺度を指定せずに配置したビューは建築尺度に合わせられます。"
+  },
+  "ko": {
+    "ui.drawing_panel.add_scale": "축척 추가",
+    "ui.drawing_panel.scale_architectural": "피트당 인치",
+    "ui.drawing_panel.scale_name": "이름",
+    "ui.drawing_panel.scale_notation": "축척 표기",
+    "ui.drawing_panel.scale_preset": "사전 설정",
+    "ui.drawing_panel.scale_ratio": "비율",
+    "ui.drawing_panel.scale_typed": "입력한 대로",
+    "ui.drawing_panel.scales": "축척",
+    "ui.drawing_settings.own_scales_help": "사용자 축척은 축척을 고르는 모든 곳에서 사전 설정과 함께 제공됩니다. 이름이 있는 축척은 HALF SIZE처럼 이름으로 표기됩니다.",
+    "ui.drawing_settings.scale_notation_help": "뷰 레이블과 표제란은 축척을 1:24 또는 1/2\" = 1'-0\"로 표기합니다. 피트당 인치를 쓰면 축척 없이 배치한 뷰가 건축 축척에 맞춰집니다."
+  },
+  "vi": {
+    "ui.drawing_panel.add_scale": "Thêm tỷ lệ",
+    "ui.drawing_panel.scale_architectural": "Inch trên foot",
+    "ui.drawing_panel.scale_name": "Tên",
+    "ui.drawing_panel.scale_notation": "Ghi tỷ lệ dạng",
+    "ui.drawing_panel.scale_preset": "Tỷ lệ có sẵn",
+    "ui.drawing_panel.scale_ratio": "Tỷ số",
+    "ui.drawing_panel.scale_typed": "Như đã nhập",
+    "ui.drawing_panel.scales": "Tỷ lệ",
+    "ui.drawing_settings.own_scales_help": "Các tỷ lệ riêng của bạn được đưa ra cùng các tỷ lệ có sẵn ở mọi nơi chọn tỷ lệ. Tỷ lệ có tên được ghi bằng tên của nó, ví dụ HALF SIZE.",
+    "ui.drawing_settings.scale_notation_help": "Nhãn hình chiếu và khung tên ghi tỷ lệ dạng 1:24 hoặc 1/2\" = 1'-0\". Với inch trên foot, hình chiếu đặt mà không có tỷ lệ sẽ được khớp theo một tỷ lệ kiến trúc."
+  },
+  "zh": {
+    "ui.drawing_panel.add_scale": "添加比例",
+    "ui.drawing_panel.scale_architectural": "英寸对英尺",
+    "ui.drawing_panel.scale_name": "名称",
+    "ui.drawing_panel.scale_notation": "比例写法",
+    "ui.drawing_panel.scale_preset": "预设",
+    "ui.drawing_panel.scale_ratio": "比值",
+    "ui.drawing_panel.scale_typed": "按输入",
+    "ui.drawing_panel.scales": "比例",
+    "ui.drawing_settings.own_scales_help": "在每处选择比例的地方，你自己的比例都会与预设一起列出。有名称的比例按名称书写，例如 HALF SIZE。",
+    "ui.drawing_settings.scale_notation_help": "视图标签和标题栏将比例写作 1:24 或 1/2\" = 1'-0\"。选择英寸对英尺时，未给比例而放置的视图会按建筑比例适配。"
+  }
+}

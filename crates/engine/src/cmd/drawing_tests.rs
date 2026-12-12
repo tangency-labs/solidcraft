@@ -720,6 +720,54 @@ fn a_drawing_chooses_decimal_or_fractional_inches() {
     assert!(e.contains("needs length_format fractional_inch"), "{e}");
 }
 
+/// A drawing writes its scales as ratios unless told to write them as inches to the foot, and keeps
+/// scales of its own: `drawing.set` sets both in one undo step, refusing a scale it can't read or a
+/// drawing's rule broken with nothing changed, and `drawing.inspect` reads them back with how each is
+/// written. With inches to the foot a view placed with no scale fits at an architectural scale.
+#[test]
+fn a_drawing_writes_architectural_scales_and_keeps_its_own() {
+    use solidcraft_geom::drawing_view::{ARCHITECTURAL, ScaleNotation};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 2400, "width": 600, "height": 900, "body_name": "Cabinet"}));
+    run(&mut s, "drawing.create", json!({"name": "Cabinet", "template": "iso-a3-part", "units": "in"}));
+    assert_eq!(run(&mut s, "drawing.inspect", json!({}))["scale_notation"], json!("ratio"));
+    let steps = s.undo.len();
+    let set = json!({"scale_notation": "architectural", "scales": [{"scale": "6\" = 1'-0\"", "name": "HALF SIZE"}, {"scale": "1:3"}]});
+    let inspected = run(&mut s, "drawing.set", set);
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert_eq!(inspected["scale_notation"], json!("architectural"));
+    assert_eq!(
+        inspected["scales"],
+        json!([{"scale": "1:2", "name": "HALF SIZE", "written": "HALF SIZE"}, {"scale": "1:3", "name": "", "written": "1:3"}])
+    );
+    let (steps, before) = (s.undo.len(), open_one(&s));
+    for (p, why) in [
+        (json!({"scale_notation": "imperial"}), "ratio or architectural"),
+        (json!({"scales": [{"scale": "half"}]}), "`scales`"),
+        (json!({"scales": [{"scale": "1:2"}, {"scale": "2:4"}]}), "twice"),
+        (json!({"scales": [{"scale": "1:2", "size": 1}]}), "unknown field"),
+    ] {
+        let e = refused(&mut s, "drawing.set", p.clone());
+        assert!(e.contains(why), "{p}: {e}");
+        assert!(Arc::ptr_eq(&open_one(&s), &before) && s.undo.len() == steps, "{p}: nothing changed");
+    }
+    // A 2400 mm cabinet on A3 fits at none of 1:1 to 1:4; among the architectural scales it takes one of them.
+    run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front"}));
+    let d = open_one(&s);
+    let scale = d.views[0].settings.scale.unwrap();
+    assert!(ARCHITECTURAL.contains(&scale), "{scale}");
+    assert!(d.write_scale(scale).ends_with("= 1'-0\""), "{}", d.write_scale(scale));
+    assert_eq!(d.scale_notation, ScaleNotation::Architectural);
+    // The view's choices are the drawing's own and its notation's presets.
+    let id = ids::encode(d.views[0].id);
+    let choices = run(&mut s, "drawing.view.inspect", json!({"view": id}))["choices"]["scale"].clone();
+    for scale in ["1:2", "1:3", "1:24", "1:48"] {
+        assert!(choices.as_array().unwrap().contains(&json!(scale)), "{scale} in {choices}");
+    }
+    run(&mut s, "drawing.set", json!({"scales": []}));
+    assert!(open_one(&s).scales.is_empty(), "[] clears them");
+}
+
 /// The model's commands run with a drawing open or not, and the drawing's only while one is:
 /// running a command and listing it say so. A model step taken with the drawing open is the
 /// model's (undo in the drawing leaves it), and the drawing stays open.

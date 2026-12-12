@@ -5,12 +5,12 @@ use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::drawing::{
     Drawing,
     fold::Axonometry,
-    view::{Beside, kept_turn},
+    view::{Beside, kept_turn, same_scale},
 };
 use solidcraft_engine::doc::drawing_view::ViewDirection;
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::geom::Vec3Geom;
-use solidcraft_engine::geom::drawing_view::{NamedView, ProjectedSide};
+use solidcraft_engine::geom::drawing_view::{NamedView, ProjectedSide, Scale};
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_engine::geom::paper::Scene;
 use solidcraft_engine::render::VisualStyle;
@@ -36,7 +36,6 @@ pub(super) const ISOMETRIC_ORIENTATIONS: [(NamedView, &str, &str); 4] = [
 ];
 
 const QUARTER_TURNS: [(f64, &str); 4] = [(0.0, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
-const SCALES: [&str; 5] = ["1:4", "1:2", "1:1", "2:1", "4:1"];
 const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidden];
 
 /// Parse an angle typed in degrees (with an optional `°` or `deg` suffix), normalized to
@@ -137,7 +136,8 @@ pub(super) struct Placement {
     owner: (u64, u64, u64),
     orientation: NamedView,
     angle: String,
-    scale: usize,
+    /// The scale a base view is placed at, paper:model.
+    scale: Scale,
     style: usize,
     parent: Option<u64>,
     /// The occurrence path a base view draws (`None`: the whole design).
@@ -154,7 +154,7 @@ impl Placement {
             owner: (app.session.uid, app.session.drawing("drawing.view.base").ok()?.id, super::active_sheet(app)?),
             orientation: NamedView::Front,
             angle: "0".into(),
-            scale: 2,
+            scale: Scale::new(1.0, 1.0).ok()?,
             style: 0,
             parent: None,
             source: None,
@@ -198,8 +198,8 @@ impl Placement {
         Some(ViewDirection::rotated(self.orientation, degrees))
     }
 
-    fn scale(&self) -> &str {
-        SCALES.get(self.scale).copied().unwrap_or("1:1")
+    fn scale(&self) -> String {
+        self.scale.to_string()
     }
 
     fn style(&self) -> VisualStyle {
@@ -237,7 +237,7 @@ impl Placement {
 
     /// Draws the Base View fields. When a chip, quarter-turn or committed angle should take effect
     /// now, returns the placed base view (if any) with that named view and in-plane turn.
-    pub(super) fn fields(&mut self, ui: &mut egui::Ui, doc: &Document) -> Option<(Option<u64>, NamedView, f64)> {
+    pub(super) fn fields(&mut self, ui: &mut egui::Ui, doc: &Document, drawing: Option<&Drawing>) -> Option<(Option<u64>, NamedView, f64)> {
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
         ui_kit::text(
             ui,
@@ -271,7 +271,17 @@ impl Placement {
             let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.model"), "base_view_model", &mut chosen, &labels);
             self.source = choices.get(chosen).and_then(|(_, path)| path.clone());
-            ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut self.scale, &SCALES);
+            // The presets of the drawing's notation and its own scales, as the drawing writes them.
+            let mut scales = super::panels::scale_choices(drawing);
+            if !scales.iter().any(|(scale, _)| same_scale(*scale, self.scale)) {
+                scales.insert(0, (self.scale, self.scale.to_string()));
+            }
+            let mut chosen = scales.iter().position(|(scale, _)| same_scale(*scale, self.scale)).unwrap_or_default();
+            let labels: Vec<&str> = scales.iter().map(|(_, label)| label.as_str()).collect();
+            ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut chosen, &labels);
+            if let Some((scale, _)) = scales.get(chosen) {
+                self.scale = *scale;
+            }
             let styles = ["ui.drawing_panel.visible", "ui.drawing_panel.hidden"].map(tr_by_id);
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "base_view_style", &mut self.style, &styles);
         });

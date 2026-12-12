@@ -404,7 +404,7 @@ fn snapshot(s: &mut Session, p: &Value) -> Result<Value> {
     let position = request.position_mm.map_or(paper * 0.5, |p| p.0);
     let (scale, fitted) = match settings.scale {
         Some(scale) => (scale, false),
-        None => (fit(&extents, shown, position, Room { space: border, block: None }, CMD)?, true),
+        None => (fit(&extents, shown, position, Room { space: border, block: None }, PRESETS, CMD)?, true),
     };
     let frame = crate::drawing_view::frame(basis, scale, &extents.model, position, CMD)?;
     let boundary = frame.boundary(&shown).map_err(|e| bad(CMD, e.to_string()))?;
@@ -853,7 +853,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         }),
         choices: ChoicesResult {
             visual_style: VisualStyle::ALL.iter().map(|s| snake_name(*s)).collect(),
-            scale: PRESETS.iter().map(ToString::to_string).collect(),
+            scale: d.scale_choices().iter().map(ToString::to_string).collect(),
         },
         param_warnings: Vec::new(),
     };
@@ -1758,10 +1758,11 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
         view.settings.scale = Some(match measured {
             Some((set, extents)) => {
                 let shown = crate::drawing_view::drawn_box(&mut sessions, &drawn, &set, &extents);
+                let presets = staged.scale_notation.presets();
                 match request.position_mm {
-                    Some(_) => fit(&extents, shown, position, room, BASE)?,
+                    Some(_) => fit(&extents, shown, position, room, &presets, BASE)?,
                     None => {
-                        let (scale, at) = fit_unplaced(&extents, shown, middle, room, BASE)?;
+                        let (scale, at) = fit_unplaced(&extents, shown, middle, room, &presets, BASE)?;
                         position = at;
                         scale
                     }
@@ -2204,6 +2205,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         }
         Ok(true)
     };
+    let presets = record.scale_notation.presets();
     let (scale, chosen, fitted) = match request.scale {
         Some(scale) => {
             let (factor, grid) = (scale.0.factor(), grid(scale.0.factor()));
@@ -2222,7 +2224,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
                 // A caller's own gap_mm is kept or refused, with no cap.
                 Some(_) => {
                     let mut found = None;
-                    for scale in PRESETS.iter().copied() {
+                    for scale in presets.iter().copied() {
                         let Some((middles, _)) = spread(&grid(scale.factor()), room, floor) else { continue };
                         if let Some(staged) = place(scale, middles)? {
                             found = Some((scale, staged));
@@ -2231,10 +2233,10 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
                     }
                     found
                 }
-                None => self_scaled(grid, room, width, place)?,
+                None => self_scaled(grid, room, width, &presets, place)?,
             };
             let (scale, staged) = found.ok_or_else(|| {
-                let presets = format!("from {} to {}", PRESETS.first().map(Scale::to_string).unwrap_or_default(), PRESETS.last().map(Scale::to_string).unwrap_or_default());
+                let presets = format!("from {} to {}", presets.first().map(Scale::to_string).unwrap_or_default(), presets.last().map(Scale::to_string).unwrap_or_default());
                 let kept = match request.gap_mm {
                     Some(gap) => format!("{gap} mm from its border and title block and twice that apart"),
                     None => format!("even {DEFAULT_GAP_MM} mm apart with no room round them"),
@@ -2408,9 +2410,10 @@ fn self_scaled<T>(
     grid: impl Fn(f64) -> Grid,
     room: Room,
     width: f64,
+    presets: &[Scale],
     mut place: impl FnMut(Scale, [Vec2; 4]) -> Result<Option<T>>,
 ) -> Result<Option<(Scale, T)>> {
-    let capped = || PRESETS.iter().copied().filter(|scale| grid(scale.factor()).size[0].x <= MAX_VIEW_SHARE * width);
+    let capped = || presets.iter().copied().filter(|scale| grid(scale.factor()).size[0].x <= MAX_VIEW_SHARE * width);
     let mut tight = None;
     for scale in capped() {
         let Some(middles) = packed(&grid(scale.factor()), room, DEFAULT_GAP_MM) else { continue };
@@ -2491,9 +2494,10 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
         let model = flat.model;
         let room = Room::on(crate::drawing_view::sheet(&staged, sheet, FLAT)?, FLAT)?;
         let extents = Extents { model, error_mm: 0.0, bodies: 1 };
+        let presets = staged.scale_notation.presets();
         let (scale, at) = match request.position_mm {
-            Some(_) => (fit(&extents, model, position, room, FLAT)?, position),
-            None => fit_unplaced(&extents, model, middle, room, FLAT)?,
+            Some(_) => (fit(&extents, model, position, room, &presets, FLAT)?, position),
+            None => fit_unplaced(&extents, model, middle, room, &presets, FLAT)?,
         };
         view.settings.scale = Some(scale);
         view.place = ViewPlace::At([at.x, at.y]);
@@ -2880,7 +2884,7 @@ fn direction(basis: &Plane) -> ViewResult {
 /// room inside the border, a band in, is twice the distance from the position to the nearer side, each way,
 /// for the box round the model's middle that holds what shows; that box at a smaller preset, if need be, is
 /// a band off the title block.
-fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -> Result<Scale> {
+fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, presets: &[Scale], cmd: &str) -> Result<Scale> {
     let room = room.inset(BAND_MM);
     let border = room.space;
     let off = shown.center() - extents.model.center();
@@ -2891,10 +2895,10 @@ fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -
         let half = size * scale.factor() / 2.0;
         room.clear_of_block(&Aabb2 { min: position - half, max: position + half })
     };
-    let largest = Scale::fit(size, within);
-    largest.and_then(|largest| PRESETS.iter().copied().filter(|s| s.factor() <= largest.factor()).find(clear)).ok_or_else(|| {
+    let largest = Scale::fit_among(size, within, presets);
+    largest.and_then(|largest| presets.iter().copied().filter(|s| s.factor() <= largest.factor()).find(clear)).ok_or_else(|| {
         let name = |s: Option<&Scale>| s.map(|s| s.to_string()).unwrap_or_default();
-        let presets = format!("from {} to {}", name(PRESETS.first()), name(PRESETS.last()));
+        let presets = format!("from {} to {}", name(presets.first()), name(presets.last()));
         let off_block = if room.block.is_some() { " and title block" } else { "" };
         bad(
             cmd,
@@ -2909,11 +2913,11 @@ fn fit(extents: &Extents, shown: Aabb2, position: Vec2, room: Room, cmd: &str) -
 /// middle of the room above (or below) the title block, or of the room beside it, holds it at a larger preset
 /// (#29386: on A4 the block reaches the middle). The first place at the largest scale wins, so a view the middle
 /// holds as well as anywhere stays there. Refused as [`fit`] refuses at the middle when no place holds it.
-fn fit_unplaced(extents: &Extents, shown: Aabb2, middle: Vec2, room: Room, cmd: &str) -> Result<(Scale, Vec2)> {
-    let at_middle = fit(extents, shown, middle, room, cmd);
+fn fit_unplaced(extents: &Extents, shown: Aabb2, middle: Vec2, room: Room, presets: &[Scale], cmd: &str) -> Result<(Scale, Vec2)> {
+    let at_middle = fit(extents, shown, middle, room, presets, cmd);
     let mut best = at_middle.as_ref().ok().map(|scale| (*scale, middle));
     for place in beside_block(room) {
-        let Ok(scale) = fit(extents, shown, place, room, cmd) else { continue };
+        let Ok(scale) = fit(extents, shown, place, room, presets, cmd) else { continue };
         if best.is_none_or(|(most, _)| scale.factor() > most.factor()) {
             best = Some((scale, place));
         }
