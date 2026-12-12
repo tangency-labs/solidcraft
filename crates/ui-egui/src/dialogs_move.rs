@@ -919,10 +919,12 @@ fn is_grounded(app: &SolveApp, id: u64) -> bool {
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
+/// A grounded component carries the parts joined to it the same way (`carried_group`), so the
+/// preview and a move left for Capture Position take them along, not only the captured result.
 fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
     let mut expanded: Vec<Vec<u64>> = Vec::new();
     for path in places {
-        let group = app.session.drag_group(path).unwrap_or_else(|_| vec![path.clone()]);
+        let group = app.session.carried_group(path).unwrap_or_else(|_| vec![path.clone()]);
         for member in group {
             if let Some(&occ) = member.last()
                 && !expanded.iter().any(|p| p.last() == Some(&occ))

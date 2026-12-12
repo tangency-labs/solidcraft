@@ -70,6 +70,10 @@ pub(super) fn label(source: &str, resolved: &str) -> Text {
 }
 
 fn heading(app: &SolveApp, name: &str) -> Text {
+    // A tab the person renamed reads as its tab does.
+    if let Some(given) = app.toolbar_custom.tab_names.get(name) {
+        return Text::User(given.clone());
+    }
     let raw = workspace::tab_label(name);
     let caption = toolbar::ribbon_label(app, name);
     catalog_label(&workspace::word_cased(raw), &caption).unwrap_or_else(|| label(raw, &caption))

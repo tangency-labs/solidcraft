@@ -307,7 +307,9 @@ Tool calls read, write and delete files only inside the server's folders:
   your own folders).
 
 The CLI removes its own scratch folder if it is empty when the MCP command returns, including
-after a startup error. A nonempty scratch folder is kept, so saved files are not deleted.
+after a startup error. On Windows the folder also goes when the server is stopped any other way
+(a client that ends it, a closed terminal), if it is empty then. A nonempty scratch folder is
+kept, so saved files are not deleted.
 
 The working folder the server was started in does not count by itself, so `~/.ssh`, `~/.aws`,
 `~/.bashrc` and other dotfiles are never in reach by default. stderr lists the folders at
@@ -802,7 +804,16 @@ body has its `name` and only the figures that moved, each with its new value and
 `error` instead. `problems` lists a body that no longer encloses a volume, a body that can no longer
 be measured and a feature that fails now and did not before (a parameter change can break a later
 feature); `valid` is true when there are none. `warnings` holds the command's own `warning`, `note`
-and `notice`, and the measure's notes on the bodies it touched. Figures are equal within the
+and `notice`, and the measure's notes on the bodies it touched. When the command adds a solid body
+or moves or resizes one in a design of two or more solids, `hint` names the check of those bodies
+against the rest, for example `Box2 was added or moved; pictures cannot show whether parts overlap:
+check fit with inspect.interference {"against":"*","bodies":["Box2"]}` (more than eight bodies: the
+whole design, `inspect.interference {}`). The hint is read off the figures; nothing is intersected
+until the call is made. Each overlap that call finds has an `intent`: `unintended` (a mistake: move,
+resize or combine the bodies) or `intended: ` and why (`combined by <feature>` when a Combine takes
+both bodies, `thread engagement (M6)`, or `declared (<reason>)` after
+`exclude_pairs: [[a, b, "reason"]]`, which declares the overlap intended for the rest of the
+session). Figures are equal within the
 tolerance of `batch`'s `report` (relative 1e-9, absolute 1e-9) and given to six decimals. A command
 that keeps no undo step (a read, a view change) gets no `delta`, and a failed command gets none (it
 leaves the design as it was). A body keeps its measure once worked out, so on a design measured at

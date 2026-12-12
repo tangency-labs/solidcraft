@@ -2478,9 +2478,12 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // a few ten-thousandths of a millimetre deep) is its NURBS form, exactly: the face
                 // keeps that, on the range and trims it already carries. So is a torus no reading
                 // gives: its tube shows too short an arc for SMLib's test to find it, and the
-                // arrays' own numbers are not proved on the form.
-                None if ty == SURFACE_CONE_I || ty == SURFACE_TORUS_I => Surface::from(nurbs),
-                None => return Err(Error::Solidcore(format!("flat arrays: face {i}: a NURBS form that is not its analytic surface"))),
+                // arrays' own numbers are not proved on the form. So, unlike upstream, is a sphere
+                // or cylinder SMLib's test does not find in its form: the test scales its zero with
+                // the form's distance from the origin, so a wall a thousandth of a millimetre about
+                // its axis is found at the origin and not 100 m from it; the form is the face
+                // exactly, on the range and trims it carries.
+                None => Surface::from(nurbs),
             }
         } else if ty == SURFACE_SPHERE_I {
             let j = i_sphere;

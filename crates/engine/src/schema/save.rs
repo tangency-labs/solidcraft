@@ -222,6 +222,11 @@ pub struct SaveResult {
     /// the file will say. Also the last of `warnings`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_warning: Option<String>,
+    /// The bodies the design shows, by their shown names (each placement of a component by its
+    /// own), whose print faces (`body.print_face`) the file was written without, because print
+    /// faces are not kept (#11512); the design on screen keeps them. Empty when it has none or
+    /// they are kept.
+    pub print_faces_left_out: Vec<String>,
     /// A newer file: what could not be kept, one item each, when something could not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_kept: Option<Vec<String>>,
