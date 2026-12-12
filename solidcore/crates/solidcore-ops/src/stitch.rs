@@ -571,15 +571,20 @@ pub fn merge_faces_with(
 }
 
 /// Most vertices one [`join_edges_at`] takes.
-const MAX_JOINS: usize = 4096;
+pub const MAX_JOINS: usize = 4096;
 
 /// A copy of `body` with the two edges at each record vertex `vertices` names (`order`: the
-/// record's) joined into one edge, the vertex taken out: only where those two edges alone meet
-/// there and run on as one curve, and joining them grows no tolerance (the kernel's
-/// `remove_topological_joins`, `SmBrep::RemoveTopologicalEdgesAndVertices` on those vertices
-/// alone). Every other face, edge and vertex stays as it is, and so does `body`. With the
-/// result's history in its record order: each face the one it was, a joined edge from both
-/// edges.
+/// record's) joined into one edge, the vertex taken out, where the kernel finds the vertex
+/// redundant (`IsTopologicalVertex`): only those two edges meet there, it marks no pole or seam,
+/// and the edges run on into each other there. Two straight edges must lie in one line, to the
+/// kernel's angle tolerance (`tol::ANG_TOL_DEG`); two other edges must end there at the same
+/// parameter of their curves with their tangents within that angle, so pieces of one curve split
+/// at a point join, and a line running on tangent into an arc joins only where those parameters
+/// happen to agree. Joining grows no
+/// tolerance (the kernel's `remove_topological_joins`, `SmBrep::RemoveTopologicalEdgesAndVertices`
+/// on those vertices alone). Every other face, edge and vertex stays as it is, and so does
+/// `body`. With the result's history in its record order: each face the one it was, a joined
+/// edge from both edges.
 ///
 /// For an application that sews a face along part of a longer edge: Surface Extend's side
 /// lengthened along part of the edge of the face next to it (tangency-labs/solidcraft#30988)
@@ -587,8 +592,8 @@ const MAX_JOINS: usize = 4096;
 ///
 /// # Errors
 /// [`Error::Argument`] for no vertices, more than [`MAX_JOINS`] or an index past the vertices;
-/// [`Error::Unsupported`] where a vertex is not joined (more than two edges meet there, they
-/// turn there, or joining them would grow a tolerance); the kernel's.
+/// [`Error::Unsupported`] where a vertex is not joined (it is not redundant, as above, or joining
+/// its edges would grow a tolerance); the kernel's.
 pub fn join_edges_at(body: &Body, order: &Order, vertices: &[usize]) -> Result<(Body, History)> {
     if vertices.is_empty() || vertices.len() > MAX_JOINS {
         return Err(Error::Argument);
@@ -1113,11 +1118,10 @@ mod tests {
         );
     }
 
-    /// A square sheet's corner, where its two edges turn, is no join: refused, the sheet as it
-    /// was (one face, four edges, four vertices). No vertex, or one past the list, is a bad ask.
-    #[test]
-    fn a_corner_where_the_edges_turn_is_not_joined() {
-        all_fixes();
+    /// The square sheet [0, 10]^2 in z = 0 (one face, four edges, four vertices), each edge
+    /// `split` (by its index in the kernel's list) cut at the middle of its interval: a vertex
+    /// put there, on the edge's own line. With the record indices of those vertices.
+    fn square(split: &[usize]) -> (Body, Vec<usize>) {
         let mut k = Kernel::default();
         let p = Plane::new(
             Point3::new(0.0, 0.0, 0.0),
@@ -1126,15 +1130,47 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
         );
-        let (b, _) =
+        let (mut b, _) =
             solidcore::topology::brep::sheet::sheet_on(&mut k, Surface::from(p), 1e-6).unwrap();
-        let order = Order {
-            split_edges: 0,
-            faces: b.face_list().to_vec(),
-            edges: b.edge_list().to_vec(),
-            vertices: b.vertex_list().to_vec(),
-        };
+        let edges = b.edge_list().to_vec();
+        let corners = b.vertex_list().to_vec();
+        for &i in split {
+            let e = edges[i];
+            let t = b.edge(e).unwrap().interval.mid();
+            b.set_editing_enabled(true);
+            with_kernel_callbacks(&mut k, &mut b, |k, b, env| {
+                solidcore::topology::brep::p9::make_vertex_split_edge(
+                    k,
+                    b,
+                    e,
+                    t,
+                    env,
+                    &crate::split::curve_ref,
+                )
+            })
+            .unwrap();
+            b.set_editing_enabled(false);
+            b.refresh_cached_topology();
+        }
         let sheet = Body::new(b);
+        let cut = sheet
+            .own_order()
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| !corners.contains(v))
+            .map(|(i, _)| i)
+            .collect();
+        (sheet, cut)
+    }
+
+    /// A corner of the square, where its two edges turn, is no join: refused, the sheet as it
+    /// was. No vertex, or one past the list, is a bad ask.
+    #[test]
+    fn a_corner_where_the_edges_turn_is_not_joined() {
+        all_fixes();
+        let (sheet, _) = square(&[]);
+        let order = sheet.own_order();
         assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
         assert!(matches!(
             join_edges_at(&sheet, &order, &[0]),
@@ -1149,5 +1185,35 @@ mod tests {
             Some(Error::Argument)
         );
         assert_eq!(sheet.counts().unwrap(), [1, 4, 4]);
+    }
+
+    /// A straight edge cut in two is joined back where it was cut: one face (kept, the sheet's
+    /// own), four edges, four vertices; the joined edge comes from both pieces, every other
+    /// edge from itself. Two cut edges are joined in one call. The sheet itself is unchanged.
+    #[test]
+    fn a_straight_edge_cut_in_two_is_joined_again() {
+        all_fixes();
+        let (sheet, cut) = square(&[0]);
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        let order = sheet.own_order();
+        assert_eq!(cut.len(), 1);
+        let (joined, history) = join_edges_at(&sheet, &order, &cut).unwrap();
+        assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
+        assert_eq!(sheet.counts().unwrap(), [1, 5, 5]);
+        assert_eq!(history.faces.len(), 1);
+        assert_eq!(
+            history.faces[0].origins,
+            vec![crate::history::FaceOrigin::Face(0)]
+        );
+        let mut from: Vec<usize> = history.edges.iter().map(Vec::len).collect();
+        from.sort_unstable();
+        assert_eq!(from, vec![1, 1, 1, 2], "{:?}", history.edges);
+
+        let (two, cut) = square(&[0, 2]);
+        assert_eq!(two.counts().unwrap(), [1, 6, 6]);
+        let order = two.own_order();
+        assert_eq!(cut.len(), 2);
+        let (joined, _) = join_edges_at(&two, &order, &cut).unwrap();
+        assert_eq!(joined.counts().unwrap(), [1, 4, 4]);
     }
 }

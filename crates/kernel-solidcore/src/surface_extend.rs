@@ -56,7 +56,7 @@ use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
 use crate::surface_trim::TrimKeep;
-use crate::surfaces::{Canonical, Parts};
+use crate::surfaces::Parts;
 use crate::{KernelError, Result, SplitTool, record};
 
 /// Most edge picks.
@@ -238,29 +238,40 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// each face extended alone and the faces that shared edges sewn back together, each the face it
 /// was. Faces whose lengthened sides part (no longer one edge) are refused.
 ///
-/// A side lengthened along part of the edge of a face that does not grow ([`Along`]) is sewn
-/// to that face along the longer stretch: the face's two edges where the side ended are joined
-/// into one first ([`rest_piece`]), and the sewing splits it where the side now ends
-/// ([`crate::surfaces::sheet_of_split`]); [`sewn_along`] checks the result. Only for an
+/// A side lengthened across a crease onto a face that does not grow ([`Along`]) runs on along
+/// that face's edge: the face's side and the edge running on from it are joined into one first
+/// ([`rest_pieces`], before any face is extended; where they do not run on as one, the crease is
+/// refused as it always was), the sewing splits that edge where the side now ends
+/// ([`crate::surfaces::sheet_of_split`]), and [`sewn_along`] checks the result. Only for an
 /// extension by its own distance (`exact`): one built long to be trimmed back to a target would
-/// run past that face's edge before it is trimmed, and is refused.
+/// run past that face's edge before it is trimmed, and is refused as not supported yet.
 fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64, mode: ExtendMode, exact: bool) -> Result<(Body, Vec<usize>)> {
     if body.face_count() == 1 {
         return Ok((one_face(body, at, distance, mode)?, vec![0]));
     }
     let r = body.record();
-    let Grown { faces: grow, along } = grown(body, r, picked)?;
+    let Grown { faces: grow, along, crease: mut first } = grown(body, r, picked)?;
+    if let (Some(c), true) = (first, along.is_empty()) {
+        return Err(crease(c.side, c.cont));
+    }
+    // The faces that do not grow first, in every group, so that a crease is refused before any
+    // face is extended, naming the first in `grown`'s order that fails.
+    let groups = connected_faces(r);
+    let mut rests = Vec::with_capacity(groups.len());
+    for faces in &groups {
+        let rest: Vec<(usize, bool)> = faces.iter().filter(|f| !grow.contains_key(f)).map(|f| (*f, false)).collect();
+        rests.push(if rest.is_empty() { Vec::new() } else { rest_pieces(r, &rest, &along, &mut first)? });
+    }
+    if let Some(c) = first {
+        return Err(crease(c.side, c.cont));
+    }
     if !along.is_empty() && !exact {
         return Err(KernelError::Invalid(
             "not supported yet: extending up to a target along part of an edge of the face next to it (extend it by a distance)".into(),
         ));
     }
     let mut shells = Vec::new();
-    for faces in connected_faces(r) {
-        let rest: Vec<(usize, bool)> = faces.iter().filter(|f| !grow.contains_key(f)).map(|f| (*f, false)).collect();
-        // The faces that do not grow first, so a side that can't run along a face's edge is
-        // refused before any face is extended.
-        let kept = if rest.is_empty() { None } else { Some(rest_piece(r, &rest, &along)?) };
+    for (faces, kept) in groups.iter().zip(rests) {
         let mut pieces = Vec::new();
         for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
             let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
@@ -273,26 +284,41 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
     }
     // Only faces that shared an edge are sewn together: an extension that reaches another part
     // of the body leaves the two as they are, each face its own.
-    let split = !along.is_empty();
-    let out = if shells.len() == 1 {
-        let pieces = shells.into_iter().flatten().collect();
-        if split { crate::surfaces::sheet_of_split(pieces, &[body])? } else { crate::surfaces::sheet_of(pieces, true, &[body])? }
+    if along.is_empty() {
+        let out = if shells.len() == 1 {
+            crate::surfaces::sheet_of(shells.into_iter().flatten().collect(), true, &[body])?
+        } else {
+            let mut joined = Vec::new();
+            for pieces in shells {
+                if pieces.len() > 1 {
+                    joined.push(crate::surfaces::sewn(pieces)?);
+                } else {
+                    joined.extend(pieces);
+                }
+            }
+            crate::surfaces::sheet_of(joined, false, &[body])?
+        };
+        if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count()) {
+            return Err(parted());
+        }
+        return Ok((out, grow.into_keys().collect()));
+    }
+    let (out, splits) = if shells.len() == 1 {
+        crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body])?
     } else {
-        let mut joined = Vec::new();
+        let (mut joined, mut splits) = (Vec::new(), Vec::new());
         for pieces in shells {
             if pieces.len() > 1 {
-                joined.push(if split { crate::surfaces::sewn_split(pieces)? } else { crate::surfaces::sewn(pieces)? });
+                let (piece, made) = crate::surfaces::sewn_split(pieces)?;
+                joined.push(piece);
+                splits.extend(made);
             } else {
                 joined.extend(pieces);
             }
         }
-        crate::surfaces::sheet_of(joined, false, &[body])?
+        (crate::surfaces::sheet_of(joined, false, &[body])?, splits)
     };
-    if split {
-        sewn_along(body, &out, &along)?;
-    } else if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count()) {
-        return Err(parted());
-    }
+    sewn_along(body, &out, &along, &grow, &splits)?;
     Ok((out, grow.into_keys().collect()))
 }
 
@@ -303,81 +329,6 @@ fn parted() -> KernelError {
     )
 }
 
-/// The faces `rest` of `r` (those that do not grow) as one piece to sew back, each with its
-/// history (kept). Where a lengthened side runs on along part of an edge of one of them
-/// (`along`), that face's side and the edge running on from it are joined into one edge first
-/// (the side is free in the piece, the face that grows being left out of it), so that the
-/// sewing splits it again where the side now ends ([`join_along`]).
-fn rest_piece(r: &brep::Brep, rest: &[(usize, bool)], along: &[Along]) -> Result<(brep::Brep, Vec<FaceProv>)> {
-    let c = Parts::of(r, rest)?.canonical()?;
-    let kept = c
-        .faces
-        .iter()
-        .map(|p| rest.get(*p).map(|(f, _)| record::from_face(0, *f, Change::Kept)))
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| failed("sew", "a face of the rest of the body is missing"))?;
-    let here: Vec<&Along> = along.iter().filter(|a| rest.iter().any(|(f, _)| *f == a.neighbour)).collect();
-    if here.is_empty() {
-        return Ok((c.brep, kept));
-    }
-    let mut joins = Vec::with_capacity(here.len());
-    for a in &here {
-        let v = piece_vertex(&c, a)?;
-        if !joins.contains(&v) {
-            joins.push(v);
-        }
-    }
-    join_along(c.brep, &kept, &joins, &here)
-}
-
-/// The vertex of the piece `c` where the side of `a` meets the neighbour's edge running on from
-/// it: the one vertex the two edges share.
-fn piece_vertex(c: &Canonical, a: &Along) -> Result<usize> {
-    let ends = |e: usize| {
-        c.edges
-            .iter()
-            .position(|p| *p == e)
-            .and_then(|i| c.brep.edges.get(i))
-            .map(|edge| edge.vertices)
-            .ok_or_else(|| failed("sew", format!("edge {e} is missing from the faces beside the extension")))
-    };
-    let (side, cont) = (ends(a.side)?, ends(a.cont)?);
-    let shared: Vec<u32> = side.into_iter().filter(|v| cont.contains(v)).collect();
-    match shared.as_slice() {
-        [v] => Ok(*v as usize),
-        _ => Err(KernelError::Invalid(format!(
-            "not supported yet: extending along edge {}, which meets the edge {} of the face next to it at both its ends",
-            a.side, a.cont
-        ))),
-    }
-}
-
-/// The piece `piece` (faces with the histories `kept`) with the two edges at each of its
-/// vertices `joins` joined into one (solidcore's [`solidcore_ops::stitch::join_edges_at`]), and
-/// each face's history. A vertex where they do not run on as one curve (they turn there, or a
-/// third edge meets them) is the crease refused as before: the side would run past the face
-/// beside it, which must grow too (`along`, the sides of the piece, name the edges).
-fn join_along(piece: brep::Brep, kept: &[FaceProv], joins: &[usize], along: &[&Along]) -> Result<(brep::Brep, Vec<FaceProv>)> {
-    let body = Body::from_record(piece)?;
-    let form = body.ops_body().ok_or_else(|| failed("join", "the kernel could not take the faces beside the extension"))?;
-    let (ops, order) = &*form;
-    let (joined, edit) = solidcore_ops::stitch::join_edges_at(ops, order, joins).map_err(|e| match (e, along.first()) {
-        (solidcore_ops::Error::Unsupported(_), Some(a)) => crease(a.side, a.cont),
-        (e, _) => failed("join", e.to_string()),
-    })?;
-    let (record, _) = joined.to_record().map_err(|e| failed("join", e.to_string()))?;
-    let faces = edit
-        .faces
-        .iter()
-        .map(|f| match f.origins.as_slice() {
-            [solidcore_ops::history::FaceOrigin::Face(i)] => kept.get(*i).cloned(),
-            _ => None,
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| failed("join", "a face beside the extension is no longer the face it was"))?;
-    Ok((record, faces))
-}
-
 /// The refusal of a side lengthened along a crease (edge `side`) onto a face that does not grow
 /// past its edge `cont` continuing the grown one.
 fn crease(side: usize, cont: usize) -> KernelError {
@@ -386,13 +337,163 @@ fn crease(side: usize, cont: usize) -> KernelError {
     ))
 }
 
-/// Each side `along` names, lengthened along part of an edge of the face next to it, sewn to that
-/// face along the whole of it in `out` (the faces of `body`, extended and sewn back): refused
-/// where the side runs on past the end of that edge (the grown face's side is split where the
-/// edge ends, one edge more round the face) or off it (the two faces share no edge). The faces
-/// are those of `body`; the face next to it keeps as many edges as it had, or one fewer where the
-/// side now reaches the end of its edge, and nothing else changes.
-fn sewn_along(body: &Body, out: &Body, along: &[Along]) -> Result<()> {
+/// A face's faces with their histories, as [`crate::surfaces::sheet_of`] takes them.
+type Piece = (brep::Brep, Vec<FaceProv>);
+
+/// The faces `rest` of `r` (each with whether to turn it over) as one piece, each face kept.
+fn kept_piece(r: &brep::Brep, rest: &[(usize, bool)]) -> Result<Piece> {
+    let c = Parts::of(r, rest)?.canonical()?;
+    let kept = c
+        .faces
+        .iter()
+        .map(|p| rest.get(*p).map(|(f, _)| record::from_face(0, *f, Change::Kept)))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| failed("sew", "a face of the rest of the body is missing"))?;
+    Ok((c.brep, kept))
+}
+
+/// The faces `rest` of `r` (those of one group that do not grow) as the pieces to sew back, each
+/// face kept: one piece, as before, unless a lengthened side runs on along part of an edge of
+/// some of them (`along`). Those faces are then a piece of their own, with each such side and
+/// the edge running on from it joined into one edge ([`join_along`]; the side is free in the
+/// piece, the face that grows being left out of it), so that the sewing splits it again where
+/// the side now ends; the rest of them stay a piece as they are. Where a side and its edge do not
+/// run on as one, the crease is noted in `first`, the first in [`grown`]'s order kept, and no
+/// piece of those faces is given.
+fn rest_pieces(r: &brep::Brep, rest: &[(usize, bool)], along: &[Along], first: &mut Option<Crease>) -> Result<Vec<Piece>> {
+    let here: Vec<&Along> = along.iter().filter(|a| rest.iter().any(|(f, _)| *f == a.neighbour)).collect();
+    if here.is_empty() {
+        return Ok(vec![kept_piece(r, rest)?]);
+    }
+    let (beside, others): (Vec<(usize, bool)>, Vec<(usize, bool)>) = rest.iter().copied().partition(|(f, _)| here.iter().any(|a| a.neighbour == *f));
+    let mut pieces = Vec::with_capacity(2);
+    if !others.is_empty() {
+        pieces.push(kept_piece(r, &others)?);
+    }
+    let (piece, kept) = kept_piece(r, &beside)?;
+    match join_along(r, piece, &kept, &here)? {
+        Ok(joined) => pieces.push(joined),
+        Err(c) => {
+            if first.is_none_or(|f| c.order < f.order) {
+                *first = Some(c);
+            }
+        }
+    }
+    Ok(pieces)
+}
+
+/// Whether two points are the same to the bit: a vertex copied, not computed.
+fn same_point(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+/// The piece `piece` (faces of `r` with the histories `kept`) with each side of `along` and the
+/// edge running on from it joined into one edge at the side's end (solidcore's
+/// [`solidcore_ops::stitch::join_edges_at`]), and each face's history; or the crease of the
+/// first side, in [`grown`]'s order, whose edges are not joined there (they turn, a third edge
+/// meets them, or joining them would grow a tolerance).
+fn join_along(r: &brep::Brep, piece: brep::Brep, kept: &[FaceProv], along: &[&Along]) -> Result<std::result::Result<Piece, Crease>> {
+    let mut sides: Vec<(&Along, usize)> = Vec::with_capacity(along.len());
+    for a in along {
+        let p = r.vertices.get(a.at as usize).map(|v| v.point).ok_or_else(|| failed("sew", format!("no vertex {}", a.at)))?;
+        let v = piece
+            .vertices
+            .iter()
+            .position(|x| same_point(x.point, p))
+            .ok_or_else(|| failed("sew", format!("vertex {} is missing from the faces beside the extension", a.at)))?;
+        sides.push((*a, v));
+    }
+    sides.sort_by_key(|(a, _)| a.order);
+    let mut vertices: Vec<usize> = Vec::with_capacity(sides.len());
+    for (_, v) in &sides {
+        if !vertices.contains(v) {
+            vertices.push(*v);
+        }
+    }
+    if vertices.len() > solidcore_ops::stitch::MAX_JOINS {
+        return Err(KernelError::Invalid("too many sides run along the faces next to them".into()));
+    }
+    let Ok((record, edit)) = joined_at(&piece, &vertices)? else {
+        // Which side's edges are not joined: the first alone that is not (or, where each is
+        // alone, the first).
+        for (a, v) in &sides {
+            if joined_at(&piece, &[*v])?.is_err() {
+                return Ok(Err(a.crease()));
+            }
+        }
+        return match sides.first() {
+            Some((a, _)) => Ok(Err(a.crease())),
+            None => Err(failed("sew", "no side to join")),
+        };
+    };
+    let faces = edit
+        .faces
+        .iter()
+        .map(|f| match f.origins.as_slice() {
+            [solidcore_ops::history::FaceOrigin::Face(i)] => kept.get(*i).cloned(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| joining("a face beside the extension is no longer the face it was"))?;
+    Ok(Ok((record, faces)))
+}
+
+/// What [`joined_at`] gives: the joined record and the edit's history, or `Err(())` where
+/// solidcore does not join the edges.
+type Joined = std::result::Result<(brep::Brep, solidcore_ops::history::History), ()>;
+
+/// `piece` with the two edges at each of its record's `vertices` joined, and the edit's history;
+/// `Err(())` where solidcore does not join them (or cannot take the piece).
+fn joined_at(piece: &brep::Brep, vertices: &[usize]) -> Result<Joined> {
+    crate::guard("Extend", || {
+        let body = Body::from_record(piece.clone())?;
+        let Some(form) = body.ops_body() else { return Ok(Err(())) };
+        let (ops, order) = &*form;
+        match solidcore_ops::stitch::join_edges_at(ops, order, vertices) {
+            Ok((joined, edit)) => {
+                let (record, _) = joined.to_record().map_err(|e| joining(e.to_string()))?;
+                Ok(Ok((record, edit)))
+            }
+            Err(
+                e @ (solidcore_ops::Error::Cancelled
+                | solidcore_ops::Error::Reentered
+                | solidcore_ops::Error::OutOfFuel { .. }
+                | solidcore_ops::Error::Internal(_)),
+            ) => Err(joining(e.to_string())),
+            Err(_) => Ok(Err(())),
+        }
+    })
+}
+
+/// A failure joining the edges beside an extension.
+fn joining(e: impl std::fmt::Display) -> KernelError {
+    KernelError::Failed(format!("extend: joining the edges beside the extension: {e}"))
+}
+
+/// The points of the vertices of face `f` of `r`, as stored.
+fn face_points(r: &brep::Brep, f: usize) -> Vec<[f64; 3]> {
+    let mut out = Vec::new();
+    for l in r.faces.get(f).map(|face| face.loops.as_slice()).unwrap_or_default() {
+        let vertices: Vec<u32> = match l {
+            brep::Loop::Edges { edges } => edges.iter().filter_map(|u| r.edges.get(u.edge as usize)).flat_map(|e| e.vertices).collect(),
+            brep::Loop::Vertex { vertex } => vec![*vertex],
+        };
+        out.extend(vertices.into_iter().filter_map(|v| r.vertices.get(v as usize)).map(|v| v.point));
+    }
+    out
+}
+
+/// `out` (the faces of `body`, those of `grow` extended, sewn back with the edges split where
+/// another piece's vertex lies inside them, `splits`) checked for each side `along` names,
+/// lengthened along part of an edge of the face next to it:
+/// - the faces are those of `body`;
+/// - the grown face and the face next to it share an edge: else the side left that face's edge;
+/// - no edge of a grown face was split, but at one of that face's own vertices (a vertex its
+///   extension left out, put back where another face meets it): else the side ran on past the
+///   end of that face's edge (or past a vertex on it where another edge meets it);
+/// - the edges two faces share are as many as before: fewer, and extensions parted; more, and
+///   one met a face it did not share an edge with.
+fn sewn_along(body: &Body, out: &Body, along: &[Along], grow: &BTreeMap<usize, BTreeSet<usize>>, splits: &[crate::surfaces::Split]) -> Result<()> {
     if out.face_count() != body.face_count() {
         return Err(parted());
     }
@@ -405,8 +506,6 @@ fn sewn_along(body: &Body, out: &Body, along: &[Along]) -> Result<()> {
             .ok_or_else(|| failed("sew", format!("face {f} is missing from the extended body")))
     };
     let (r, o) = (body.record(), out.record());
-    let mut lost = 0usize;
-    let mut seen = BTreeSet::new();
     for a in along {
         let (f, g) = (now(a.face)?, now(a.neighbour)?);
         let shared = o.edges.iter().any(|e| e.uses.iter().any(|u| u.face as usize == f) && e.uses.iter().any(|u| u.face as usize == g));
@@ -416,31 +515,28 @@ fn sewn_along(body: &Body, out: &Body, along: &[Along]) -> Result<()> {
                 a.side, a.cont
             )));
         }
-        if outer_len(o, f) != outer_len(r, a.face) {
-            return Err(KernelError::Invalid(format!(
-                "the extension runs past the end of the face next to it: lengthened, edge {} runs on past the end of that face's edge {} (extend it at most to that end)",
-                a.side, a.cont
-            )));
-        }
-        let (was, is) = (outer_len(r, a.neighbour), outer_len(o, g));
-        if is > was || is + 1 < was {
-            return Err(parted());
-        }
-        if seen.insert(a.neighbour) {
-            lost += was - is;
+    }
+    for split in splits {
+        for &f in split.faces.iter().filter(|f| grow.contains_key(*f)) {
+            if face_points(r, f).into_iter().any(|p| same_point(p, split.at)) {
+                continue;
+            }
+            return Err(match along.iter().find(|a| a.face == f) {
+                Some(a) => KernelError::Invalid(format!(
+                    "the extension runs past the end of the face next to it: lengthened, edge {} runs on past the end of that face's edge {}, or past a vertex on it where another edge meets it (extend it at most to there)",
+                    a.side, a.cont
+                )),
+                None => parted(),
+            });
         }
     }
-    if out.edge_count() + lost != body.edge_count() {
-        return Err(parted());
-    }
-    Ok(())
-}
-
-/// How many edges go round face `f`'s outer loop in `r` (0 for none).
-fn outer_len(r: &brep::Brep, f: usize) -> usize {
-    match r.faces.get(f).and_then(|face| face.loops.first()) {
-        Some(brep::Loop::Edges { edges }) => edges.len(),
-        _ => 0,
+    let sewn = |b: &brep::Brep| b.edges.iter().filter(|e| e.uses.len() == 2).count();
+    match sewn(o).cmp(&sewn(r)) {
+        std::cmp::Ordering::Less => Err(parted()),
+        std::cmp::Ordering::Greater => Err(KernelError::Invalid(
+            "not supported yet: the extension meets a face it shared no edge with, besides the one it runs along (extend it less)".into(),
+        )),
+        std::cmp::Ordering::Equal => Ok(()),
     }
 }
 
@@ -468,36 +564,57 @@ fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
 /// may run on along that face's edge past its end ([`grown`], [`continued`]).
 #[derive(Clone, Copy, Debug)]
 struct Along {
+    /// Where it comes among the creased sides, in [`grown`]'s order.
+    order: usize,
     /// The face that grows.
     face: usize,
     /// The side it lengthens, an edge it shares with `neighbour`.
     side: usize,
     /// The face next to it, which does not grow.
     neighbour: usize,
-    /// The neighbour's edge that meets the side where the side ends, round its outer loop.
+    /// The neighbour's edge that meets the side at `at`, round its outer loop.
+    cont: usize,
+    /// The vertex where the side ends, which the extension moves on along `cont`.
+    at: u32,
+}
+
+impl Along {
+    fn crease(&self) -> Crease {
+        Crease { order: self.order, side: self.side, cont: self.cont }
+    }
+}
+
+/// A creased side that refuses the extension: where it comes in [`grown`]'s order, the side, and
+/// the edge of the face next to it that would have to grow too ([`crease`]).
+#[derive(Clone, Copy, Debug)]
+struct Crease {
+    order: usize,
+    side: usize,
     cont: usize,
 }
 
-/// What [`grown`] finds: the boundary edges each face grows past (by face), and the sides
-/// lengthened along a crease onto a face that does not grow.
+/// What [`grown`] finds: the boundary edges each face grows past (by face), the sides lengthened
+/// along a crease onto a face that does not grow, and the first crease onto a face that grows
+/// but not past the edge continuing the grown one.
 struct Grown {
     faces: BTreeMap<usize, BTreeSet<usize>>,
     along: Vec<Along>,
+    crease: Option<Crease>,
 }
 
 /// The boundary edges each face grows past (by face): the `picked` ones (edge, face), and those
 /// that continue a grown edge across a side it lengthens onto a face meeting its own tangent
 /// there (solidcore's exact test, [`crate::blend::smooth_joins`]). A side lengthening along a
-/// crease onto a face that grows, but not past the edge continuing the grown one, is refused: the
-/// extension would run past that face. Onto a face that does not grow at all it is an [`Along`]:
-/// whether the side can run on along that face's edge is told when the faces are sewn back
-/// ([`continued`]), and refused as the crease where it can't.
+/// crease onto a face that grows, but not past the edge continuing the grown one, is a crease
+/// that refuses the extension (it would run past that face). Onto a face that does not grow at
+/// all it is an [`Along`]: whether the side can run on along that face's edge is told when the
+/// faces are sewn back ([`continued`]), and refused as the crease where it can't.
 fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown> {
     let mut smooth: BTreeMap<usize, bool> = BTreeMap::new();
     let mut grow: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     let mut todo = picked.to_vec();
-    // (face, the face next to it, its edge that must grow, the creased side between): checked
-    // once all have grown.
+    // (face, the face next to it, its edge that must grow, the creased side between, the vertex
+    // where the side ends): checked once all have grown.
     let mut creased = Vec::new();
     let mut count = 0usize;
     while let Some((e, f)) = todo.pop() {
@@ -533,19 +650,21 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown
             if is_smooth {
                 todo.push((cont, g));
             } else {
-                creased.push((f, g, cont, side));
+                creased.push((f, g, cont, side, at));
             }
         }
     }
-    let mut along = Vec::new();
-    for (f, g, cont, side) in creased {
+    let (mut along, mut crease) = (Vec::new(), None);
+    for (order, (f, g, cont, side, at)) in creased.into_iter().enumerate() {
         match grow.get(&g) {
             Some(edges) if edges.contains(&cont) => {}
-            Some(_) => return Err(crease(side, cont)),
-            None => along.push(Along { face: f, side, neighbour: g, cont }),
+            Some(_) => {
+                crease.get_or_insert(Crease { order, side, cont });
+            }
+            None => along.push(Along { order, face: f, side, neighbour: g, cont, at }),
         }
     }
-    Ok(Grown { faces: grow, along })
+    Ok(Grown { faces: grow, along, crease })
 }
 
 fn record_edge(r: &brep::Brep, e: usize) -> Result<&brep::Edge> {
@@ -1300,6 +1419,95 @@ mod tests {
         assert!(e.to_string().contains("leaves the face next to it"), "{e}");
         let e = extend_surface(&s, &side, &natural(25.0)).unwrap_err();
         assert!(e.to_string().contains("past the end"), "{e}");
+    }
+
+    /// Up to a target across a real crease is refused as the crease, as before (#30988 keeps the
+    /// L's refusal): the L of two planes, one top edge up to the plane z = 30, and up to a sheet
+    /// across the top. Along part of an edge, up to a target is not supported yet: the issue's
+    /// wall up to a sheet standing at x = 15.
+    #[test]
+    fn up_to_a_target_across_a_crease_is_still_the_crease() {
+        let l =
+            vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }, Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) }];
+        let s = crate::extrude_sheet(&Plane::XY, &[l], 0.0, 20.0).unwrap();
+        let tool = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 30.0), Vec3::Z).unwrap());
+        let e = extend_surface(&s, &[Vec3::new(5.0, 0.0, 20.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap_err();
+        assert!(e.to_string().contains("crease"), "{e}");
+        let lid = patch_region(
+            &Plane { origin: Vec3::new(0.0, 0.0, 30.0), ..Plane::XY },
+            &Region2 {
+                outer: Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(15.0, -5.0), Vec2::new(15.0, 15.0), Vec2::new(-5.0, 15.0)]),
+                holes: vec![],
+            },
+        )
+        .unwrap();
+        let e = extend_surface(&s, &[Vec3::new(5.0, 0.0, 20.0)], &with(ExtendMode::Natural, ExtendLimit::UpToBody(&lid), true)).unwrap_err();
+        assert!(e.to_string().contains("crease"), "{e}");
+
+        let s = sewn_up(&floor(&FLOOR), &wall(0.0, 10.0));
+        let stop = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(15.0, 15.0), b: Vec2::new(15.0, 25.0) }]], -5.0, 15.0).unwrap();
+        let e = extend_surface(&s, &[Vec3::new(10.0, 20.0, 5.0)], &with(ExtendMode::Natural, ExtendLimit::UpToBody(&stop), true)).unwrap_err();
+        assert!(e.to_string().contains("not supported yet"), "{e}");
+    }
+
+    /// A wall whose top edge is two edges (the wall a plane face of five sides, a vertex at
+    /// x = 5 on its top): pushed 5 it grows along the floor's edge, 550, its bottom sewn from
+    /// x = 0 to 15; pushed 12 it would overhang the floor's corner by 2: refused, though its
+    /// face may come out with another number of edges than it had.
+    #[test]
+    fn a_wall_of_five_sides_grows_along_an_edge_and_no_further() {
+        let w = patch_region(
+            &Plane { origin: Vec3::new(0.0, 20.0, 0.0), ..Plane::XZ },
+            &Region2 {
+                outer: Loop2::polygon(&[
+                    Vec2::new(0.0, 0.0),
+                    Vec2::new(10.0, 0.0),
+                    Vec2::new(10.0, -10.0),
+                    Vec2::new(5.0, -10.0),
+                    Vec2::new(0.0, -10.0),
+                ]),
+                holes: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(edges(&w), 5);
+        let s = sewn_up(&floor(&FLOOR), &w);
+        let at = [Vec3::new(10.0, 20.0, 5.0)];
+        let out = extend_surface(&s, &at, &natural(5.0)).unwrap();
+        assert!(rel(area(&out), 550.0) < 1e-9, "{}", area(&out));
+        assert!(edge_between(&out, Vec3::new(0.0, 20.0, 0.0), Vec3::new(15.0, 20.0, 0.0), 2));
+        let e = extend_surface(&s, &at, &natural(12.0)).unwrap_err();
+        assert!(e.to_string().contains("past the end"), "{e}");
+    }
+
+    /// A wall over the middle of the floor's back edge, x 5…15 of 0…20, both its sides pushed
+    /// 3: two sides run along the one floor edge, each joined where it ended and split where it
+    /// now ends: the wall 16 × 10, 400 + 160 = 560, as many edges as before (9), its bottom sewn
+    /// from x = 2 to 18.
+    #[test]
+    fn a_wall_in_the_middle_of_an_edge_grows_both_ways_along_it() {
+        let s = sewn_up(&floor(&FLOOR), &wall(5.0, 15.0));
+        assert_eq!(edges(&s), 9);
+        let out = extend_surface(&s, &[Vec3::new(5.0, 20.0, 5.0), Vec3::new(15.0, 20.0, 5.0)], &natural(3.0)).unwrap();
+        assert!(rel(area(&out), 560.0) < 1e-9, "{}", area(&out));
+        assert_eq!((out.face_count(), edges(&out)), (2, 9));
+        assert!(edge_between(&out, Vec3::new(2.0, 20.0, 0.0), Vec3::new(18.0, 20.0, 0.0), 2));
+    }
+
+    /// A curved face grows along part of a flat face's edge: the parabolic B-spline sheet
+    /// z = x²/20 (0 ≤ x, y ≤ 10) lying on the top edge of a wall in the plane x = 0 (y 0…20,
+    /// z −10…0), its edge x = 0 on the wall's top over y 0…10, a right-angle crease. Its free
+    /// edge y = 10 pushed 5: the spline swept on to y = 15, 15 · s(10), and the wall's 200: its
+    /// edge x = 0 sewn to the wall's top from y = 0 to 15.
+    #[test]
+    fn a_curved_face_grows_along_part_of_a_flat_face_s_edge() {
+        let w = crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(0.0, 20.0) }]], -10.0, 0.0).unwrap();
+        let s = sewn_up(&parabola(), &w);
+        let out = extend_surface(&s, &[Vec3::new(5.0, 10.0, 1.25)], &natural(5.0)).unwrap();
+        let want = 15.0 * parabola_arc(10.0) + 200.0;
+        assert!(rel(area(&out), want) < 1e-4, "{} vs {want}", area(&out)); // (measured on meshes)
+        assert_eq!((out.face_count(), edges(&out)), (2, edges(&s)));
+        assert!(edge_between(&out, Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 15.0, 0.0), 2));
     }
 
     /// Up to a whole body: a square sheet extended in x under a stair of two risers, x = 15 for

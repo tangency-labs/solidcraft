@@ -4213,7 +4213,8 @@ mod tests {
     /// #30988, the issue's script: a 20 × 20 floor and a wall 10 tall standing on its back edge
     /// over x 0…10, stitched into one body; the wall's free side x = 10 pushed 5 grows the wall
     /// along the floor's edge: 400 + 150 = 550, one body of two faces and eight edges, the wall's
-    /// bottom sewn to the floor from x = 0 to 15. Tangent gives the same; reopening too.
+    /// bottom sewn to the floor from x = 0 to 15. Tangent gives the same; reopening too. Pushed
+    /// 12 it would overhang the floor's corner: refused.
     #[test]
     fn extend_a_wall_along_part_of_the_floor_s_edge() {
         let mut s = Session::default();
@@ -4247,6 +4248,12 @@ mod tests {
             assert!((area(&cold, "Sheet") - 550.0).abs() < 1e-6, "{mode}");
             run(&mut s, "edit.undo", json!({}));
         }
+        // 12 would run on 2 past the floor's corner: refused, nothing added.
+        let before = s.doc.features.len();
+        let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[10, 20, 5]], "distance": 12})).unwrap_err().to_string();
+        assert!(e.contains("past the end"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "Sheet") - 500.0).abs() < 1e-6);
     }
 
     /// Extend up to a whole body: the sheet 0…10 × 0…10 extended in x under two blocks made one

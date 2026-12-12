@@ -991,6 +991,12 @@ fn carried(h: &History, c: &Canonical, offsets: &Offsets, operands: usize, face:
 /// on another's edge is a vertex of both and the sheets sew there (`Brep::split_edges`); `c`'s
 /// maps carried through.
 fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Canonical> {
+    without_t_junctions_noted(c, offsets, tol).map(|(c, _)| c)
+}
+
+/// [`without_t_junctions`], with each split it made: the edge of `c` it split (its index in `c`
+/// as it came in) and the point of the vertex it split it at.
+fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Result<(Canonical, Vec<(usize, [f64; 3])>)> {
     let r = &c.brep;
     let input_of_edge: Vec<Option<usize>> = c.edges.iter().map(|p| owner(offsets, *p, 1).map(|(k, _)| k)).collect();
     let mut input_of_vertex: Vec<Option<usize>> = vec![None; r.vertices.len()];
@@ -1003,6 +1009,7 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
     }
     let point = |v: u32| r.vertices.get(v as usize).map(|x| Vec3::new(x.point[0], x.point[1], x.point[2]));
     let mut splits: Vec<(u32, f64)> = Vec::new();
+    let mut noted: Vec<(usize, [f64; 3])> = Vec::new();
     for (e, (edge, ke)) in r.edges.iter().zip(&input_of_edge).enumerate() {
         let Ok(curve) = ExactCurve::read(edge.parameters()) else { continue };
         let ends: Vec<Vec3> = edge.vertices.iter().filter_map(|v| point(*v)).collect();
@@ -1025,11 +1032,14 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
             }
             if let Some(t) = nearest_parameter(&curve, edge.interval, p).filter(|(_, d)| *d <= tol).map(|(t, _)| t) {
                 splits.push((index(e)?, t));
+                if let Some(x) = r.vertices.get(v) {
+                    noted.push((e, x.point));
+                }
             }
         }
     }
     if splits.is_empty() {
-        return Ok(c);
+        return Ok((c, noted));
     }
     let split = solidcraft_geom::brep::split_edges(r, &splits, &crate::record_geometry::RecordGeometry)
         .map_err(|e| failed(format!("stitch: splitting edges at the other sheets' vertices: {e}")))?;
@@ -1037,7 +1047,7 @@ fn without_t_junctions(c: Canonical, offsets: &Offsets, tol: f64) -> Result<Cano
         split.faces.iter().map(|f| c.faces.get(*f as usize).copied().ok_or_else(|| failed("stitch: a face reference"))).collect::<Result<_>>()?;
     let edges =
         split.edges.iter().map(|e| c.edges.get(*e as usize).copied().ok_or_else(|| failed("stitch: an edge reference"))).collect::<Result<_>>()?;
-    Ok(Canonical { brep: split.brep, faces, edges })
+    Ok((Canonical { brep: split.brep, faces, edges }, noted))
 }
 
 /// Samples along an edge for finding the points of it near a vertex.
@@ -1418,36 +1428,69 @@ pub(crate) fn sewn(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<Face
     Ok((body.record().clone(), faces))
 }
 
+/// An edge split where another piece's vertex lies inside it, as [`sheet_of_split`] sews: the
+/// faces whose edge it was (operand faces, as the pieces' histories name them) and the point of
+/// the vertex it was split at.
+#[derive(Clone, Debug)]
+pub(crate) struct Split {
+    pub faces: Vec<usize>,
+    pub at: [f64; 3],
+}
+
 /// [`sheet_of`] sewn, each piece's edges first split where another piece's vertex lies inside
-/// them (within the sewing tolerance), as [`stitch`] splits them: a side sewn along part of a
-/// longer edge of another piece (Surface Extend's side lengthened along part of the edge of the
-/// face next to it, #30988).
-pub(crate) fn sheet_of_split(pieces: Vec<(Brep, Vec<FaceProv>)>, operands: &[&Body]) -> Result<Body> {
+/// them (within the sewing tolerance), as [`stitch`] splits them, and the splits made: a side
+/// sewn along part of a longer edge of another piece (Surface Extend's side lengthened along part
+/// of the edge of the face next to it, #30988). Not [`sheet_of`]'s own way: splitting there would
+/// sew pieces today's results leave apart where one's corner lies on another's edge.
+pub(crate) fn sheet_of_split(pieces: Vec<(Brep, Vec<FaceProv>)>, operands: &[&Body]) -> Result<(Body, Vec<Split>)> {
     let counts = record::counts(operands);
-    let (c, faces) = split_joined(&pieces)?;
+    let (c, faces, splits) = split_joined(&pieces)?;
     let (body, sewn) = stitch_joined(&c.brep, faces)?;
-    Ok(record::attach(body, &counts, sewn, &[]))
+    Ok((record::attach(body, &counts, sewn, &[]), splits))
 }
 
 /// [`sewn`] with [`sheet_of_split`]'s splits.
-pub(crate) fn sewn_split(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<(Brep, Vec<FaceProv>)> {
-    let (c, faces) = split_joined(&pieces)?;
+pub(crate) fn sewn_split(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<((Brep, Vec<FaceProv>), Vec<Split>)> {
+    let (c, faces, splits) = split_joined(&pieces)?;
     let (body, faces) = stitch_joined(&c.brep, faces)?;
     let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
-    Ok((body.record().clone(), faces))
+    Ok(((body.record().clone(), faces), splits))
 }
 
 /// The pieces joined into one record, each edge split where another piece's vertex lies inside
-/// it within the tolerance [`stitch_joined`] sews at ([`without_t_junctions`]), and the history
-/// of each face (`None` where that can't be told).
-fn split_joined(pieces: &[(Brep, Vec<FaceProv>)]) -> Result<(Canonical, Option<Vec<FaceProv>>)> {
+/// it within the tolerance [`stitch_joined`] sews at ([`without_t_junctions`]), the history of
+/// each face (`None` where that can't be told) and the splits made.
+fn split_joined(pieces: &[(Brep, Vec<FaceProv>)]) -> Result<(Canonical, Option<Vec<FaceProv>>, Vec<Split>)> {
     let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = parts.canonical()?;
     let tol = c.brep.tolerance * 10.0;
-    let c = without_t_junctions(c, &offsets, tol)?;
-    let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
-    Ok((c, faces))
+    // Each edge's faces, as the pieces' histories name them, before the splits renumber them.
+    let prov = |p: usize| owner(&offsets, p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i));
+    let edge_faces: Vec<Vec<usize>> = c
+        .brep
+        .edges
+        .iter()
+        .map(|e| {
+            let mut faces: Vec<usize> = e
+                .uses
+                .iter()
+                .filter_map(|u| c.faces.get(u.face as usize).and_then(|p| prov(*p)))
+                .flat_map(|h| h.origins.iter())
+                .filter_map(|o| match o {
+                    FaceOrigin::Face { face, .. } => Some(*face),
+                    _ => None,
+                })
+                .collect();
+            faces.sort_unstable();
+            faces.dedup();
+            faces
+        })
+        .collect();
+    let (c, noted) = without_t_junctions_noted(c, &offsets, tol)?;
+    let splits = noted.into_iter().map(|(e, at)| Split { faces: edge_faces.get(e).cloned().unwrap_or_default(), at }).collect();
+    let faces = c.faces.iter().map(|p| prov(*p).cloned()).collect();
+    Ok((c, faces, splits))
 }
 
 /// A surface extruded from chains of sketch segments on `plane`: each chain (open, or closed such
