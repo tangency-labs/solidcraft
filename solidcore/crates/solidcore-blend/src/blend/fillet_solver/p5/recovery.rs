@@ -507,26 +507,26 @@ impl Recovery<'_> {
     /// where E's far end has three edges: E, the tangent edge T rolled over (between the rail's
     /// old face and `x`) and N (between `x` and E's other face, the end face)
     /// ([`side_edgeuse_across_rolled_edge`]). A vertex on a side edge of `x` already, or with
-    /// no such continuation, is left as it is.
+    /// no such continuation, is left as it is. Whether it was re-pointed.
     ///
     /// [`side_edgeuse_across_rolled_edge`]: crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge
     ///
     /// # Errors
     ///
     /// Those of the topology walks and the tangency test.
-    fn side_edge_across_rolled_edge(&mut self, vertex: VertexId, x: FaceId) -> Result<()> {
+    fn side_edge_across_rolled_edge(&mut self, vertex: VertexId, x: FaceId) -> Result<bool> {
         let record = self.fillets.fillet_vertex(vertex)?;
         if record.point_class() != PointClassType::Edgeuse {
-            return Ok(());
+            return Ok(false);
         }
         let Some(EntityRef::Edgeuse(side_eu)) = record.point_class_object() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(side_edge) = eu::edge(self.target, side_eu)? else {
-            return Ok(());
+            return Ok(false);
         };
         if edge::faces(self.target, side_edge, None)?.contains(&x) {
-            return Ok(());
+            return Ok(false);
         }
         let tol = self.solver.solver().tangency_tolerance;
         let (start, end) = crate::topology::vertex::edge_vertex_pair(self.target, side_edge)?;
@@ -549,9 +549,9 @@ impl Recovery<'_> {
             self.fillets
                 .fillet_vertex_mut(vertex)?
                 .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(on_x)));
-            return Ok(());
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn split_rail(
@@ -1303,6 +1303,9 @@ impl Recovery<'_> {
             }
             if first || last {
                 let mut solved_corner: Option<(FilletCornerId, VertexId)> = None;
+                // the end solved there was carried across the rolled edge onto the edge
+                // between the face rolled onto and the end face (#15767)
+                let mut solved_across_rolled_edge = false;
                 for which in 0..2 {
                     let rail = caller(
                         self.fillets.geom(current_geom)?.rail(which),
@@ -1334,9 +1337,10 @@ impl Recovery<'_> {
                         // Not upstream (#15767): this rail rolled onto face X; its end on a
                         // side edge of the face it rolled off lies past that edge's end, on
                         // the edge between X and the end face beyond the rolled-over edge
-                        if let Some(x) = *get(&adjacent, which)? {
-                            self.side_edge_across_rolled_edge(vertex, x)?;
-                        }
+                        let across = match *get(&adjacent, which)? {
+                            Some(x) => self.side_edge_across_rolled_edge(vertex, x)?,
+                            None => false,
+                        };
                         // Not upstream (#15767): the other rail's end at that corner is solved
                         // from the rolled end's ball, whose points lie on the geometry's new
                         // offsets; its own point's UVs are on the offset the roll-over replaced
@@ -1374,10 +1378,54 @@ impl Recovery<'_> {
                             && self.fillets.fillet_vertex(vertex)?.mate(0).is_none()
                         {
                             solved_corner = Some((corner, vertex));
+                            solved_across_rolled_edge = across;
                             continue;
                         }
                     }
                     break;
+                }
+                // Not upstream (#29742): where the end solved there was carried across the
+                // rolled edge, the End's rail rolled onto the face beyond just before it, and
+                // the other rail's end at that corner, where its rail crosses the end face's
+                // surface past the end of its side edge (`SM_FV_RAIL_X_EXTENDED_EDGEUSE`),
+                // lies on the rail as the ball before the roll-over traced it. The geometry
+                // traced again below runs from the solved end's ball, so its rail crosses that
+                // surface elsewhere: the end is found again on it after the trace
+                // (`CalcRailIntEndSurface`), as an End's at a smooth vertex is, and the end rib
+                // then runs between points of the surface traced again. An end solved on its
+                // own side edge leaves the other where it was
+                if let (Some((corner, _)), true) = (solved_corner, solved_across_rolled_edge) {
+                    if geom_type == FilletGeomType::TangentRollover
+                        && !keeps_round
+                        && (hits.iter().any(|h| h.tangent) || last)
+                    {
+                        for which in 0..2 {
+                            let rail = caller(
+                                self.fillets.geom(current_geom)?.rail(which),
+                                Solver::FilletGeomWithoutRail {
+                                    fillet_geom: current_geom,
+                                    side: which,
+                                },
+                            )?;
+                            let vertex = if last {
+                                self.end(rail)?
+                            } else {
+                                self.start(rail)?
+                            };
+                            let record = self.fillets.fillet_vertex(vertex)?;
+                            if record.fillet_vertex_type() != FilletVertexType::RailXExtendedEdgeuse
+                                || record.fillet_corner() != Some(corner)
+                                || !record.is_processed()
+                                || end_vertices.contains(&vertex)
+                            {
+                                continue;
+                            }
+                            self.fillets
+                                .fillet_vertex_mut(vertex)?
+                                .set_status(FilStatus::Unprocessed);
+                            end_vertices.push(vertex);
+                        }
+                    }
                 }
             }
             if keeps_round {

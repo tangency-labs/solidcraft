@@ -53,7 +53,8 @@ fn measure_opaque_overdraw() -> Result<(), Box<dyn std::error::Error>> {
     // on, as by default, where every opaque face is shaded by `finished`; and the library's "Steel -
     // Satin PBR" (sRGB 158, 164, 172, metallic 1, roughness 0.4), whose brushed metal costs more to
     // shade. The finish is bit 1 of `sky.w`, beside the world's up, as the modeling viewport sends it.
-    let satin = Material { base: [0.342, 0.371, 0.411], metallic: 1.0, roughness: 0.4, ior: 1.5, pbr: true, two_sided: false, turn: None };
+    let satin =
+        Material { base: [0.342, 0.371, 0.411], metallic: 1.0, roughness: 0.4, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
     let finishes = [("finish off", None, false), ("plain", None, true), ("satin steel", Some(satin), true)];
     let (samples, warm) = if info.device_type == wgpu::DeviceType::Cpu { (12, 3) } else { (200, 500) };
     // A pair of timestamps for each frame, all resolved once the frames are drawn: on Metal, a

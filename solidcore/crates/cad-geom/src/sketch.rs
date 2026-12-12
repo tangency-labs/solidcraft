@@ -479,12 +479,67 @@ pub fn along(v: Vec2, d: Vec2) -> f64 {
     crate::vec_geom::Vec2Geom::dot(v, d)
 }
 
+/// The end of the segment from `a` to `b` that `p` lies clearly past along the segment, or `None`
+/// when `p` lies beside it: between the perpendiculars through its ends, and a tenth of its length
+/// past them, so it takes a clear pull past an end to leave. A dimension's text placed beside a
+/// line measures the line itself; pulled past an end it measures something else (the sketch
+/// Dimension tool's horizontal or vertical distance, a drawing cylinder's diameter). `None` too
+/// where `a` and `b` coincide or `p` can't be read along the segment.
+pub fn end_passed(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
+    let d = b - a;
+    let len = crate::vec_geom::Vec2Geom::len(d);
+    let along = crate::vec_geom::Vec2Geom::dot(p - a, d) / len;
+    let margin = len / 10.0;
+    if !along.is_finite() || (-margin..=len + margin).contains(&along) {
+        None
+    } else if along < 0.0 {
+        Some(a)
+    } else {
+        Some(b)
+    }
+}
+
 /// `p` slid along the line from `a` to `b` by half the gap between them: a step on the scale of
 /// the line's own points, so that what reads a point's slide only to second order changes by a
 /// measurable amount. `None` where `a` and `b` coincide.
 pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
     let d = line_direction(a, b)?;
     Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
+}
+
+/// How far apart `a` and `b` are and the unit direction from `a` towards `b` it is measured in.
+/// Along the unit direction `dir` when one is given (a horizontal or vertical dimension): the
+/// size of their offset along it, in `dir` or its reverse, whichever faces `b` (`dir` where they
+/// are level along it). Without `dir`: the distance between them, along the line from `a` to
+/// `b` (+x where they coincide).
+pub fn apart_along(a: Vec2, b: Vec2, dir: Option<Vec2>) -> (f64, Vec2) {
+    match dir {
+        Some(d) => {
+            let offset = crate::vec_geom::Vec2Geom::dot(b - a, d);
+            (offset.abs(), if offset < 0.0 { -d } else { d })
+        }
+        None => (
+            crate::vec_geom::Vec2Geom::dist(a, b),
+            line_direction(a, b).unwrap_or(Vec2::X),
+        ),
+    }
+}
+
+/// The first of `points` that lies farthest back along the unit direction `dir`, and the first
+/// that lies farthest forward: the two ends of their reach along it. `None` for no points.
+pub fn extent_along(points: &[Vec2], dir: Vec2) -> Option<(Vec2, Vec2)> {
+    let at = |p: &Vec2| crate::vec_geom::Vec2Geom::dot(*p, dir);
+    let mut ends: Option<(Vec2, Vec2)> = None;
+    for p in points {
+        ends = Some(match ends {
+            None => (*p, *p),
+            Some((back, front)) => (
+                if at(p) < at(&back) { *p } else { back },
+                if at(p) > at(&front) { *p } else { front },
+            ),
+        });
+    }
+    ends
 }
 
 /// The sine of how far past the side, square to the other entity, a click on a circle or arc
@@ -537,9 +592,43 @@ pub fn far_half_from_circle(
     on_far_half(centre, other, at, radius.max(other_radius))
 }
 
+/// For a dimension along `dir` (a unit axis) between a circle centred at `centre` and another
+/// centred at `other`: whether a click at `at` on the first picks its far edge along the axis,
+/// the extreme point on the side of its centre away from the other one (the leftmost or the
+/// rightmost, the lowest or the highest). `None` when the side cannot be told: the centres, or
+/// the click and the centre, line up across the axis within round-off.
+pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<bool> {
+    let toward = crate::vec_geom::Vec2Geom::dot(other - centre, dir);
+    let click = crate::vec_geom::Vec2Geom::dot(at - centre, dir);
+    let roundoff = 8.0 * f64::EPSILON * (len2d(centre) + len2d(other) + len2d(at));
+    let tiny = 1e-9 + roundoff;
+    if !(toward.is_finite() && click.is_finite()) || toward.abs() <= tiny || click.abs() <= tiny {
+        return None;
+    }
+    Some((toward < 0.0) != (click < 0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Along the 10 long segment from (0, 0) to (0, 10), a point is beside it from y = -1 to
+    /// y = 11 (a tenth of its length past each end), whatever its x; past that it is past the end
+    /// it is nearer. Coinciding ends have no beside and no past.
+    #[test]
+    fn a_point_beside_a_segment_or_past_one_of_its_ends() {
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0));
+        for y in [-1.0, 0.0, 5.0, 10.0, 11.0] {
+            assert_eq!(
+                end_passed(a, b, Vec2::new(-30.0, y)),
+                None,
+                "beside at y = {y}"
+            );
+        }
+        assert_eq!(end_passed(a, b, Vec2::new(3.0, -1.5)), Some(a));
+        assert_eq!(end_passed(a, b, Vec2::new(-3.0, 11.5)), Some(b));
+        assert_eq!(end_passed(a, a, Vec2::new(0.0, 50.0)), None);
+    }
 
     /// From a line along y = -10, the far half of the circle of radius 5 at the origin is its
     /// upper half; a click on its side, or a hair past it, is on the near half, and a line
@@ -595,6 +684,79 @@ mod tests {
             10.0,
             Vec2::new(-1.0, 0.0)
         ));
+    }
+
+    /// (1, 2) and (4, 6) are 5 apart, 3 apart along x and 4 along y; measured back from (4, 6)
+    /// the direction turns to face (1, 2). Level points measure along +x, coinciding points 0.
+    #[test]
+    fn how_far_apart_two_points_are_along_an_axis() {
+        let (a, b) = (Vec2::new(1.0, 2.0), Vec2::new(4.0, 6.0));
+        let (d, u) = apart_along(a, b, None);
+        assert!((d - 5.0).abs() < 1e-12 && (u.x - 0.6).abs() < 1e-15 && (u.y - 0.8).abs() < 1e-15);
+        assert_eq!(apart_along(a, b, Some(Vec2::X)), (3.0, Vec2::X));
+        assert_eq!(apart_along(a, b, Some(Vec2::Y)), (4.0, Vec2::Y));
+        assert_eq!(apart_along(b, a, Some(Vec2::X)), (3.0, -Vec2::X));
+        assert_eq!(
+            apart_along(a, Vec2::new(1.0, 9.0), Some(Vec2::X)),
+            (0.0, Vec2::X)
+        );
+        assert_eq!(apart_along(a, a, None), (0.0, Vec2::X));
+    }
+
+    /// Along x, of (3, 0), (-2, 5), (7, 1) and (-2, -4) the first farthest back is (-2, 5) and
+    /// the farthest forward (7, 1); no points have no reach.
+    #[test]
+    fn the_side_of_a_click_along_an_axis_picks_the_far_edge() {
+        // A circle at (0, 0), the other at (4, 20): along x the other lies to the right, so a
+        // click right of the centre is the near (rightmost) edge, left of it the far one.
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(4.0, 20.0));
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(5.0, 0.0), Vec2::X),
+            Some(false)
+        );
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(-5.0, 0.0), Vec2::X),
+            Some(true)
+        );
+        // Seen from the other circle, the first lies to the left: its rightmost point is far.
+        assert_eq!(
+            far_side_along(b, a, Vec2::new(7.0, 20.0), Vec2::X),
+            Some(true)
+        );
+        assert_eq!(
+            far_side_along(b, a, Vec2::new(1.0, 20.0), Vec2::X),
+            Some(false)
+        );
+        // Along y the other lies above.
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(0.0, -5.0), Vec2::Y),
+            Some(true)
+        );
+        // Centres one above the other, or a click straight above the centre: no side along x.
+        assert_eq!(
+            far_side_along(a, Vec2::new(0.0, 20.0), Vec2::new(5.0, 0.0), Vec2::X),
+            None
+        );
+        assert_eq!(far_side_along(a, b, Vec2::new(0.0, 5.0), Vec2::X), None);
+    }
+
+    #[test]
+    fn the_reach_of_points_along_a_direction() {
+        let points = [
+            Vec2::new(3.0, 0.0),
+            Vec2::new(-2.0, 5.0),
+            Vec2::new(7.0, 1.0),
+            Vec2::new(-2.0, -4.0),
+        ];
+        assert_eq!(
+            extent_along(&points, Vec2::X),
+            Some((Vec2::new(-2.0, 5.0), Vec2::new(7.0, 1.0)))
+        );
+        assert_eq!(
+            extent_along(&points, Vec2::Y),
+            Some((Vec2::new(-2.0, -4.0), Vec2::new(-2.0, 5.0)))
+        );
+        assert_eq!(extent_along(&[], Vec2::X), None);
     }
 
     /// A line from (1, 2) to (4, 6) runs along (0.6, 0.8); (5, 5) reaches 7 along it, and a

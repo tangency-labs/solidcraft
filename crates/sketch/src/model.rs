@@ -694,13 +694,18 @@ pub enum ConstraintKind {
     /// centres: the gap between them, how far they overlap, or the narrowest gap between the
     /// inner one and the outer one, as `circles` says ([`TwoCircles`]). Zero is tangency in each
     /// case. `circles` can also take either circle to its far edge, up to the overall extent of
-    /// the two. Arcs are measured to their whole circles.
+    /// the two. Arcs are measured to their whole circles. With a horizontal or vertical `axis`
+    /// the same edges are measured along x or y instead: between the circles' leftmost and
+    /// rightmost points, or their lowest and highest, as `circles` takes them at their offset
+    /// along that axis.
     CircleCircleDistance {
         a: usize,
         b: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "TwoCircles::is_apart")]
         circles: TwoCircles,
+        #[serde(default, skip_serializing_if = "crate::dims::LinearAxis::is_aligned")]
+        axis: crate::dims::LinearAxis,
     },
     Length {
         l: usize,
