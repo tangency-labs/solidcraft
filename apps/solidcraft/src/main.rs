@@ -339,8 +339,17 @@ impl eframe::App for App {
         self.solve.session.crash_journal = solidcraft_engine::crash::enabled();
         // The OS closing the window (Alt+F4, Cmd+Q, the window manager): ask about unsaved
         // designs first; the window closes once they are answered (`quit_requested`).
-        if ctx.input(|i| i.viewport().close_requested()) && !self.solve.ready_to_quit() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        // macOS's own quit (the Dock's Quit, another app's quit event) closes no window: it comes
+        // here from the application delegate, which held it back because something was unsaved.
+        #[cfg(target_os = "macos")]
+        let asked_to_quit = open_documents::take_quit();
+        #[cfg(not(target_os = "macos"))]
+        let asked_to_quit = false;
+        if (closing || asked_to_quit) && !self.solve.ready_to_quit() {
+            if closing {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             if !self.solve.quit_requested {
                 solidcraft_ui_egui::documents::request_quit(&mut self.solve);
             }
@@ -404,6 +413,10 @@ impl eframe::App for App {
         self.nav_bridge.tick(&mut self.solve, ctx);
         // After the bridge: it names its own app for Preferences first.
         self.openaxis.tick(&mut self.solve, ctx);
+        // What macOS's own quit finds when it comes between two frames. Once the quit is decided
+        // (Don't Save, a signal), nothing is left to ask about.
+        #[cfg(target_os = "macos")]
+        open_documents::set_unsaved(!self.solve.quit_requested && solidcraft_ui_egui::documents::any_unsaved(&self.solve));
         if self.solve.ready_to_quit() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if self.solve.quit_requested {

@@ -3859,6 +3859,11 @@ fn dirty(app: &SolveApp, i: usize) -> bool {
     app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| asks(&s.session))
 }
 
+/// Whether quitting now would ask about a design ([`request_quit`]).
+pub fn any_unsaved(app: &SolveApp) -> bool {
+    (0..app.docs.count()).any(|i| dirty(app, i))
+}
+
 /// A tab's name: the file a saved design was opened or saved as (without its extension), so a
 /// Save As shows the new name; an unsaved design, or one renamed since it was saved, shows its
 /// design name. The Browser's top row shows the same name (#7267).
