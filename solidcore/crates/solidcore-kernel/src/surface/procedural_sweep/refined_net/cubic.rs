@@ -5,17 +5,19 @@
 //! Then `q = K/L`, with affine `K = r - m`, `L = 1 + r m`, is the tangent of
 //! half the angle from the midpoint. Multiplying the parent angular coordinates and
 //! their denominator by positive `L` preserves their values. As
-//! `K² + L² = (1 + m²)(1 + r²)`, the numerator for
-//! `2(q - q³/3)` over that same denominator is a cubic polynomial.
+//! `K² + L² = (1 + m²)(1 + r²)`, the homogeneous numerator of the lift
+//! about the midpoint is proportional to `2 L² K + (4/3 + a) K³`.
+//! This approximates `2 atan(q)` by `(2 q + (4/3 + a) q³)/(1 + q²)`.
 //!
 //! The subarc scale makes `scale * L = sqrt((1+r²)/(1+tau²))` at each
 //! endpoint by symmetry about the midpoint. Thus adjacent arcs agree on the
 //! original homogeneous angular chart after a common endpoint scaling.
-//! An affine numerator correction restores the endpoint lifts exactly.
-//! The alternating-series error is at most `2 |q|⁵/5`. The uncorrected
-//! weight is at most one at the ends, and the weight everywhere is at least
-//! `(1+tau²)^(-3/2)` because `scale * L` is affine and positive.
-//! This gives `turn_bound`, including the correction.
+//! Interpolating the endpoint numerator errors makes the endpoint lifts exact.
+//! The cubic coefficient adjustment `a = -2 rho²/5`, for `rho >= |q|`,
+//! reduces the error after that interpolation. The Taylor remainder bounds
+//! the uncorrected turn error by `2 rho⁵/5`. The weight is at most one at
+//! either end and at least `(1+tau²)^(-3/2)` throughout. For short subarcs,
+//! bounding the corrected numerator directly also captures cancellation.
 
 use super::{atan, bad, Ivl, Result};
 use crate::blend::fillet_section::interval::{sin_cos_certified, tan_certified};
@@ -62,6 +64,105 @@ pub(super) fn turn_bound(parent_tau: Ivl, rho: Ivl) -> Ivl {
     (Ivl::from(2.0) * rho.square() * rho.square() * rho / Ivl::from(5.0)) * (one + denom_reciprocal)
 }
 
+/// Geometry of one subarc in the original angular chart.
+struct Arc {
+    tau: Ivl,
+    left: Ivl,
+    right: Ivl,
+    middle: Ivl,
+    scale: Ivl,
+    radius: f64,
+    adjustment: Ivl,
+}
+
+impl Arc {
+    fn new(tau: Ivl, left: Ivl, right: Ivl) -> Option<Self> {
+        let one = Ivl::from(1.0);
+        let norm = |r: Ivl| (one + r.square()).sqrt();
+        let il = one / norm(left);
+        let ir = one / norm(right);
+        // Equal endpoint angles about the midpoint.
+        let middle = (left * il + right * ir) / (il + ir);
+        let ll = one + middle * left;
+        let lr = one + middle * right;
+        if !(ll.lo > 0.0 && lr.lo > 0.0) {
+            return None;
+        }
+        let radius = ((left - middle) / ll)
+            .mag()
+            .max(((right - middle) / lr).mag());
+        if !(radius.is_finite() && radius <= 0.5) {
+            return None;
+        }
+        let scale = norm(left) / (ll * norm(tau));
+        let adjustment = Ivl::from(-2.0) / Ivl::from(5.0) * Ivl::from(radius).square();
+        Some(Self {
+            tau,
+            left,
+            right,
+            middle,
+            scale,
+            radius,
+            adjustment,
+        })
+    }
+
+    fn ell(&self, r: Ivl) -> Ivl {
+        Ivl::from(1.0) + r * self.middle
+    }
+
+    fn weight(&self, r: Ivl, ell: Ivl) -> Ivl {
+        let one = Ivl::from(1.0);
+        self.scale * ell * (one + r.square()) / (one + self.tau.square())
+    }
+
+    /// Outward enclosure of the exact lift numerator minus its cubic approximation.
+    /// Multiplying the alternating series for `2 atan(q)` by `1+q²` yields
+    /// `2q + 4q³/3 - 4q⁵(1/15 - q²/35 + q⁴/63 - ...)`. The exact weight identity
+    /// cancels `1+q²`; the remaining cubic factor is `-K³`.
+    fn numerator_error(&self, k: Ivl, q: Ivl) -> Ivl {
+        let one = Ivl::from(1.0);
+        let q2 = q.square();
+        let lower = one / Ivl::from(15.0) - q2 / Ivl::from(35.0);
+        let upper = lower + q2.square() / Ivl::from(63.0);
+        let series = Ivl::new(lower.lo, upper.hi);
+        let scale = self.scale / ((one + self.middle.square()) * (one + self.tau.square()));
+        (Ivl::from(0.0) - k * k.square()) * (Ivl::from(4.0) * q2 * series + self.adjustment) * scale
+    }
+
+    fn correction(&self, r: Ivl) -> Ivl {
+        let k = r - self.middle;
+        self.numerator_error(k, k / self.ell(r))
+    }
+
+    fn tight_bound(&self, endpoints: [Ivl; 2]) -> Option<f64> {
+        const CELLS: u32 = 32;
+        let [start, end] = endpoints;
+        let slope = end - start;
+        let mut bound = 0.0_f64;
+        for i in 0..CELLS {
+            let t = Ivl::new(
+                f64::from(i) / f64::from(CELLS),
+                f64::from(i + 1) / f64::from(CELLS),
+            );
+            let r = self.left + t * (self.right - self.left);
+            let ell = self.ell(r);
+            let weight = self.weight(r, ell);
+            if !(weight.is_finite() && weight.lo > 0.0 && ell.lo > 0.0) {
+                return None;
+            }
+            // q is increasing in r. Intersect its interval evaluation with the
+            // already certified range before using the alternating expansion.
+            let k = r - self.middle;
+            let q = k / ell;
+            let q = Ivl::new(q.lo.max(-self.radius), q.hi.min(self.radius));
+            let numerator_error = self.numerator_error(k, q);
+            bound = bound.max(((numerator_error - (start + t * slope)) / weight).mag());
+        }
+        bound.is_finite().then_some(bound)
+    }
+}
+
 pub(super) fn subdivisions(
     taus: &[f64],
     pitch: f64,
@@ -73,9 +174,34 @@ pub(super) fn subdivisions(
         .ok_or_else(|| bad("missing station spans"))?;
     let tau = Ivl::from(taus.iter().copied().fold(0.0, f64::max));
     let rise = Ivl::from(pitch.abs()) / Ivl::from(std::f64::consts::TAU);
+    let mut distinct = Vec::new();
+    distinct
+        .try_reserve_exact(taus.len())
+        .map_err(|_| bad("cannot allocate screw subdivision inputs"))?;
+    distinct.extend_from_slice(taus);
+    distinct.sort_by(f64::total_cmp);
+    distinct.dedup();
+    // Larger parent arcs usually provide the limiting bound, so test them first.
     for n in 1..=max_pieces {
         let rho = tan_certified(tau / Ivl::from(n as f64));
         if (rise * turn_bound(tau, rho)).hi <= budget {
+            return Ok(n);
+        }
+        let fits = |tau| {
+            let tau = Ivl::from(tau);
+            let turn = |i| {
+                tau * (Ivl::from(2.0) * (Ivl::from(i as f64) / Ivl::from(n as f64))
+                    - Ivl::from(1.0))
+            };
+            (0..n).all(|i| {
+                Arc::new(tau, turn(i), turn(i + 1)).is_some_and(|arc| {
+                    let ends = [arc.correction(arc.left), arc.correction(arc.right)];
+                    arc.tight_bound(ends)
+                        .is_some_and(|bound| (rise * Ivl::from(bound)).hi <= budget)
+                })
+            })
+        };
+        if distinct.iter().copied().rev().all(fits) {
             return Ok(n);
         }
     }
@@ -94,20 +220,12 @@ pub(super) fn subarc(
     let two = Ivl::from(2.0);
     let turn_a = tau * (two * a - one);
     let turn_b = tau * (two * b - one);
-    let norm = |r: Ivl| (one + r.square()).sqrt();
-    let inv_a = one / norm(turn_a);
-    let inv_b = one / norm(turn_b);
-    // tan((atan(turn_a)+atan(turn_b))/2), giving equal end angles.
-    let m = (turn_a * inv_a + turn_b * inv_b) / (inv_a + inv_b);
-    let ell_at = |r: Ivl| one + m * r;
-    let ell_a = ell_at(turn_a);
-    let ell_b = ell_at(turn_b);
-    if !(ell_a.lo > 0.0 && ell_b.lo > 0.0) {
-        return Err(bad(
-            "cubic screw subarc must have a positive angular denominator",
-        ));
-    }
-    let normalizer = norm(turn_a) / (ell_a * norm(tau));
+    let arc = Arc::new(tau, turn_a, turn_b)
+        .ok_or_else(|| bad("cubic screw lift requires a short regular angular interval"))?;
+    let m = arc.middle;
+    let ell_a = arc.ell(turn_a);
+    let ell_b = arc.ell(turn_b);
+    let normalizer = arc.scale;
     let r = linear(turn_a, turn_b);
     let ell = linear(ell_a, ell_b);
     let k = linear(turn_a - m, turn_b - m);
@@ -134,41 +252,34 @@ pub(super) fn subarc(
     let ell2 = multiply_linears(ell, ell);
     let k2 = multiply_linears(k, k);
     let centre = parent + two * atan(m);
-    let constant = two * normalizer / ((one + m.square()) * denominator);
+    let constant = normalizer / ((one + m.square()) * denominator);
     let lift = add(
         scale(weight, centre),
         scale(
             add(
-                multiply_quadratic_by_linear(ell2, k),
-                scale(multiply_quadratic_by_linear(k2, k), two / Ivl::from(3.0)),
+                scale(multiply_quadratic_by_linear(ell2, k), two),
+                scale(
+                    multiply_quadratic_by_linear(k2, k),
+                    Ivl::from(4.0) / Ivl::from(3.0) + arc.adjustment,
+                ),
             ),
             constant,
         ),
     );
 
-    // The correction forces exact height at both ends. The homogeneous weights
-    // are equal on either side of a subarc boundary by the angle symmetry above.
-    let correction = |r: Ivl, ell: Ivl| {
-        let q = (r - m) / ell;
-        let actual = parent + two * atan(r);
-        let approx = centre + two * (q - q.square() * q / Ivl::from(3.0));
-        let end_weight = (one + r.square()) / denominator * normalizer * ell;
-        (actual - approx) * end_weight
-    };
-    let [correction_start, correction_slope] =
-        linear(correction(turn_a, ell_a), correction(turn_b, ell_b));
+    // Correct the very rational lift represented by the control columns.
+    let endpoints @ [start, end] = [arc.correction(turn_a), arc.correction(turn_b)];
+    let [correction_start, correction_slope] = linear(start, end);
     let corrected = add(lift, [correction_start, correction_slope, zero, zero]);
     let lift = bernstein(scale(corrected, lambda));
     let weight = bernstein(weight);
     if weight.iter().any(|w| !w.is_finite() || w.lo <= 0.0) {
         return Err(bad("cubic screw subarc has an uncertified control weight"));
     }
-    let rho = ((turn_a - m) / ell_a)
-        .mag()
-        .max(((turn_b - m) / ell_b).mag());
-    if !rho.is_finite() || rho > 0.5 {
-        return Err(bad("cubic screw lift requires a short angular interval"));
-    }
+    let coarse = turn_bound(tau, Ivl::from(arc.radius)).hi;
+    let bound = arc
+        .tight_bound(endpoints)
+        .map_or(coarse, |tight| tight.min(coarse));
     let [c0, c1, c2, c3] = cos;
     let [s0, s1, s2, s3] = sin;
     let [w0, w1, w2, w3] = weight;
@@ -200,6 +311,26 @@ pub(super) fn subarc(
                 lift: h3,
             },
         ],
-        turn_bound(tau, Ivl::from(rho)).hi,
+        bound,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cubic_lift_matches_the_screw_at_both_ends() {
+        let tau = Ivl::from(0.2);
+        let left = Ivl::from(0.2);
+        let right = Ivl::from(0.6);
+        let parent = Ivl::from(0.7);
+        let rise = Ivl::from(-0.9);
+        let two = Ivl::from(2.0);
+        let ([first, _, _, last], _) = subarc(left, right, parent, tau, rise).unwrap();
+        for (u, column) in [(left, first), (right, last)] {
+            let expected = rise * (parent + two * atan(tau * (two * u - Ivl::from(1.0))));
+            assert!((column.lift / column.weight - expected).mag() < 1e-12);
+        }
+    }
 }
