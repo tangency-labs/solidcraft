@@ -280,6 +280,22 @@ impl FacesBody {
         }
         out
     }
+
+    /// `err`, the refusal of a feature on the picks, said for a pick on coincident faces of
+    /// several bodies. Two bodies that hold a face under one name (the halves of a split both
+    /// keep the cut face) leave the pick unable to say which to use, and the feature then lost
+    /// "the reference ... as it was picked"; it names the bodies and `body` instead.
+    pub fn explain(&self, err: crate::EngineError) -> crate::EngineError {
+        let Some((pt, tied)) = &self.tie else { return err };
+        if solidcraft_doc::reselect_parts(&err.to_string()).is_none() {
+            return err;
+        }
+        let at = [pt.x, pt.y, pt.z].map(short_number).join(", ");
+        crate::EngineError::Other(format!(
+            "the face at [{at}] is on {} at once and they hold a face of the same name there (the halves of a split, for one), so the pick cannot say which to use: name one with `body`",
+            and_list(tied)
+        ))
+    }
 }
 
 /// A coordinate for a message: at most three decimals, without trailing zeros.

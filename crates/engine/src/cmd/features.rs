@@ -7814,9 +7814,13 @@ pub(super) fn faces_body(s: &Session, p: &Value, faces: &[Vec3]) -> super::face:
 }
 
 /// [`add_feature`] for a feature on picked faces: its result warns when a pick was shared by
-/// bodies touching flush ([`super::face::FacesBody::warn`]).
+/// bodies touching flush ([`super::face::FacesBody::warn`]), and a refusal that lost the face
+/// because of that says so ([`super::face::FacesBody::explain`]).
 pub(super) fn add_face_feature(picked: &super::face::FacesBody, s: &mut Session, p: &Value, kind: FeatureKind) -> Result<Value> {
-    add_feature(s, p, kind).map(|out| picked.warn(out))
+    match add_feature(s, p, kind) {
+        Ok(out) => Ok(picked.warn(out)),
+        Err(e) => Err(picked.explain(e)),
+    }
 }
 
 fn shell(s: &mut Session, p: &Value) -> Result<Value> {
