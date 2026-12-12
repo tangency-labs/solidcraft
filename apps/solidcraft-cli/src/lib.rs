@@ -15,7 +15,7 @@
 //! solidcraft-cli bench-assistant --connect 127.0.0.1:PORT [--token T] --base-url URL --model NAME [--tasks 1,2,5] [--repeat N]
 //!                                 [--timeout-s 300] [--json out.json] [--markdown out.md]
 //!                                                             the standard Assistant model test (#4851) on a running app
-//! solidcraft-cli snapshot <script.json|design> [--in design|part.step] --out shot.png [--width W] [--height H] [--view iso|front|top|…|NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent] [--quality LEVEL]
+//! solidcraft-cli snapshot <script.json|design> [--in design|part.step] --out shot.png [--width W] [--height H] [--view iso|front|top|…|NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent] [--labels bodies] [--quality LEVEL]
 //!                                                             [--body NAME:opacity=0.3,color=#rrggbb]... [--tool NAME]... [--section z=27] [--param NAME=EXPR]... [--params-file FILE.json]
 //! solidcraft-cli exec [--in design.sc|part.step] [--save FILE] <command> [json-params] run one command on an empty design or --in
 //! solidcraft-cli commands [FILTER] [--schemas]              the command registry as JSON, with --schemas each command's JSON Schemas
@@ -95,7 +95,7 @@ const USAGE_BENCH_AGENT: &str = "  solidcraft-cli bench-agent [--scale F] [--sav
 /// `bench-assistant`'s lines in the usage.
 const USAGE_BENCH_ASSISTANT: &str = "  solidcraft-cli bench-assistant --connect 127.0.0.1:PORT [--token T] --base-url URL --model NAME [--tasks 1,2,5] [--repeat N] [--timeout-s 300] [--json out.json] [--markdown out.md]\n";
 /// `snapshot`'s lines in the usage.
-const USAGE_SNAPSHOT: &str = "  solidcraft-cli snapshot <script.json|design> [--in design.sc|part.step] --out shot.png [--width W] [--height H] [--view NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent]\n      [--body NAME:opacity=0.3,color=#rrggbb]... [--tool NAME]... [--section z=27] [--quality coarse|normal|fine|ultra]\n      [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli snapshot --in <design.sc|part.step> --out shot.png ...\n      (as with run, --in starts from a design and the script runs on top of it; an option snapshot doesn't take is an error;\n       --param NAME=EXPR and --params-file FILE.json override existing parameters of the design before any script runs, without\n       touching the file, as in run and eval;\n       --view: iso, front, back, top, bottom, left, right, or the name of a view saved in the design with view.save;\n       --camera: {target: [x,y,z], yaw, pitch, distance, fov?} in mm and radians, as the MCP screenshot takes it (docs/mcp.md);\n       --no-grid and --no-axes leave the ground grid (on Z 0) and the origin's axes out of the picture;\n       --transparent: a transparent background instead of the gradient: alpha 0 where nothing is drawn,\n         the model opaque, its anti-aliased edges and see-through bodies partly so; drawn twice (over black\n         and over white), so it takes about twice as long; the grid and the axes stay unless left out;\n       --body: how one body is drawn, as appearance.assign takes it: opacity 0-1 (below 1 is see-through, so what is inside\n         it shows) and color #rrggbb, either or both, once per body;\n       --tool: draw this body solid in the tool colour and every other body see-through, so a cut's or a join's tool body\n         is visible inside the material it meets; NAME may also be a part inserted by parts.insert or file.insert_step, or\n         one of its placements, by the name it was given: the bodies inside it are drawn; a later --body overrides it;\n       --section: cut the model as inspect.section does, so the inside shows: z=27 (the plane through that world\n         coordinate, keeping the smaller side), add ,flip to keep the other side, or XY, XZ, YZ, or its own JSON;\n       --quality: the display quality the bodies are meshed at, as the app's setting (default normal))\n";
+const USAGE_SNAPSHOT: &str = "  solidcraft-cli snapshot <script.json|design> [--in design.sc|part.step] --out shot.png [--width W] [--height H] [--view NAME | --camera JSON] [--no-grid] [--no-axes] [--transparent] [--labels bodies]\n      [--body NAME:opacity=0.3,color=#rrggbb]... [--tool NAME]... [--section z=27] [--quality coarse|normal|fine|ultra]\n      [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli snapshot --in <design.sc|part.step> --out shot.png ...\n      (as with run, --in starts from a design and the script runs on top of it; an option snapshot doesn't take is an error;\n       --param NAME=EXPR and --params-file FILE.json override existing parameters of the design before any script runs, without\n       touching the file, as in run and eval;\n       --view: iso, front, back, top, bottom, left, right, or the name of a view saved in the design with view.save;\n       --camera: {target: [x,y,z], yaw, pitch, distance, fov?} in mm and radians, as the MCP screenshot takes it (docs/mcp.md);\n       --no-grid and --no-axes leave the ground grid (on Z 0) and the origin's axes out of the picture;\n       --transparent: a transparent background instead of the gradient: alpha 0 where nothing is drawn,\n         the model opaque, its anti-aliased edges and see-through bodies partly so; drawn twice (over black\n         and over white), so it takes about twice as long; the grid and the axes stay unless left out;\n       --labels bodies: put body names or numbers on the model and list labelled, unlabelled and hidden bodies in the JSON reply;\n       --body: how one body is drawn, as appearance.assign takes it: opacity 0-1 (below 1 is see-through, so what is inside\n         it shows) and color #rrggbb, either or both, once per body;\n       --tool: draw this body solid in the tool colour and every other body see-through, so a cut's or a join's tool body\n         is visible inside the material it meets; NAME may also be a part inserted by parts.insert or file.insert_step, or\n         one of its placements, by the name it was given: the bodies inside it are drawn; a later --body overrides it;\n       --section: cut the model as inspect.section does, so the inside shows: z=27 (the plane through that world\n         coordinate, keeping the smaller side), add ,flip to keep the other side, or XY, XZ, YZ, or its own JSON;\n       --quality: the display quality the bodies are meshed at, as the app's setting (default normal))\n";
 /// `render`'s lines in the usage.
 const USAGE_RENDER: &str = "  solidcraft-cli render <script.json|design> --out image.png [--setup NAME] [--width W] [--height H] [--transparent] [--overwrite] [--timeout SECONDS]\n      [--progressive] [--samples N] [--max-depth N] [--seed N] [--exposure EV] [--lighting FILE.json] [--environment FILE.json] [--tone-map reinhard|aces_fitted] [--legacy-memory-admission]\n      --legacy-memory-admission skips available-RAM checks; fixed shared/host budgets and allocation limits still apply.\n";
 /// `exec`'s lines in the usage.
@@ -314,19 +314,31 @@ pub const SHORT_COMMIT: &str = env!("SOLIDCRAFT_SHORT_COMMIT");
 /// The UTC build date, `YYYY-MM-DD` (build_stamp.rs).
 pub const BUILD_DATE: &str = env!("SOLIDCRAFT_BUILD_DATE");
 
-/// A program's arguments as text. One that is not valid Unicode (a file name in an older encoding on
-/// Linux, a lone UTF-16 surrogate on Windows) has its bad parts replaced by `�`, where
-/// `std::env::args` would stop the program: a file of that name is then reported missing like any
-/// other.
-pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<String> {
-    args.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+/// A program's arguments as text, or why one can't be: an argument that is not valid Unicode (a
+/// file name in an older encoding on Linux, a lone UTF-16 surrogate on Windows) is refused, where
+/// `std::env::args` would stop the program. It is not read with `�` in its bad part: as a file
+/// name, that is another file, which a write would overwrite. The refusal shows it that way.
+pub fn text_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<String>, String> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string().map_err(|bad| {
+                format!("the argument `{}` is not valid Unicode, so it can't be used (`\u{FFFD}` marks the part that isn't)", bad.to_string_lossy())
+            })
+        })
+        .collect()
 }
 
 pub fn run() -> ExitCode {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(COMMIT);
-    let mut args: Vec<String> = text_arguments(std::env::args_os().skip(1));
+    let mut args: Vec<String> = match text_arguments(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(e) => {
+            solidcraft_engine::note!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     // The app bundle's `solidcraft-cli` starts the app's own executable with `--cli`, so one
     // binary serves both the window and the CLI.
     if args.first().is_some_and(|arg| arg == "--cli") {
@@ -1901,16 +1913,32 @@ fn install_renderer() {
 }
 
 fn cmd_snapshot(args: &[String]) -> Result<(), String> {
+    use solidcraft_engine::capture;
+
     install_renderer();
     known_args(
         "snapshot",
         args,
-        &["--in", "--out", "--width", "--height", "--view", "--camera", "--body", "--tool", "--section", "--quality", "--param", "--params-file"],
+        &[
+            "--in",
+            "--out",
+            "--width",
+            "--height",
+            "--view",
+            "--camera",
+            "--body",
+            "--tool",
+            "--section",
+            "--quality",
+            "--param",
+            "--params-file",
+            "--labels",
+        ],
         &["--no-grid", "--no-axes", "--transparent"],
         true,
     )?;
     // A snapshot writes one picture. Only --body, --tool and --param take several values.
-    for option in ["--in", "--out", "--width", "--height", "--view", "--camera", "--section", "--quality"] {
+    for option in ["--in", "--out", "--width", "--height", "--view", "--camera", "--section", "--quality", "--labels"] {
         if args.iter().filter(|a| a.as_str() == option).count() > 1 {
             return Err(format!("snapshot: {option} may be given only once; use a separate call for each picture"));
         }
@@ -1920,6 +1948,11 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         return Err(usage());
     }
     let out = flag(args, "--out").ok_or("snapshot needs --out FILE.png")?;
+    let label_bodies = match flag(args, "--labels") {
+        Some("bodies") => true,
+        Some(mode) => return Err(format!("snapshot: --labels must be `bodies`, not `{mode}`")),
+        None => false,
+    };
     let size = |name: &str, default: u32| match flag(args, name) {
         None => Ok(default),
         Some(x) => x.parse().ok().filter(|n| (16..=8192).contains(n)).ok_or_else(|| format!("{name} must be 16 to 8192 pixels, not `{x}`")),
@@ -1970,15 +2003,21 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
     };
     let guides = Guides { grid: !args.iter().any(|a| a == "--no-grid"), axes: !args.iter().any(|a| a == "--no-axes") };
     let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).map_err(|e| e.to_string())?;
-    // `--transparent`: drawn over black and over white and the alpha recovered; else once, as before.
-    let png = if args.iter().any(|a| a == "--transparent") {
-        solidcraft_engine::capture::png_transparent(&mut scene, &cam, w, h)?
+    let transparent = args.iter().any(|a| a == "--transparent");
+    let (png, labels) = if label_bodies {
+        let (png, labels) = capture::png_with_body_labels(&s, &mut scene, &cam, w, h, transparent)?;
+        (png, Some(labels))
+    } else if transparent {
+        (capture::png_transparent(&mut scene, &cam, w, h)?, None)
     } else {
-        solidcraft_engine::capture::png(&scene, &cam, w, h)?
+        (capture::png(&scene, &cam, w, h)?, None)
     };
     std::fs::write(out, &png.bytes).map_err(|e| format!("{out}: {e}"))?;
     let mut reply = json!({"path": out, "width": w, "height": h, "bytes": png.bytes.len(), "renderer": png.renderer});
-    if let Some(w) = solidcraft_engine::capture::warning(png.renderer) {
+    if let Some(labels) = labels {
+        labels.write_to(&mut reply);
+    }
+    if let Some(w) = capture::warning(png.renderer) {
         solidcraft_engine::note!("warning: {w}");
         reply["warning"] = json!(w);
     }
@@ -2595,23 +2634,26 @@ mod tests {
         read_session, skipped_body_lines,
     };
 
-    /// An argument that is not valid Unicode is read with `�` in place of its bad part, never a
-    /// crash (`std::env::args` panics on it); the others are read as given.
+    /// An argument that is not valid Unicode is refused, by name, never a crash (`std::env::args`
+    /// panics on it) and never read with `�` in its bad part, which as a file to write would be
+    /// another file. Arguments that are all Unicode are read as given.
     #[test]
-    fn an_argument_that_is_not_unicode_is_read_with_a_replacement_character() {
+    fn an_argument_that_is_not_unicode_is_refused_not_read_as_another_name() {
         #[cfg(unix)]
         let bad = {
             use std::os::unix::ffi::OsStringExt;
-            std::ffi::OsString::from_vec(b"caf\xe9.sc".to_vec())
+            std::ffi::OsString::from_vec(b"caf\xe9.json".to_vec())
         };
         #[cfg(windows)]
         let bad = {
             use std::os::windows::ffi::OsStringExt;
-            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x73, 0x63])
+            std::ffi::OsString::from_wide(&[0x63, 0x61, 0x66, 0xD800, 0x2E, 0x6A, 0x73, 0x6F, 0x6E])
         };
         assert!(bad.to_str().is_none(), "the argument must not be Unicode");
-        let read = super::text_arguments(["info".into(), bad, "--json".into()]);
-        assert_eq!(read, ["info", "caf\u{FFFD}.sc", "--json"]);
+        let refused = super::text_arguments(["eval".into(), "valid.sc".into(), "--json-out".into(), bad]).unwrap_err();
+        assert!(refused.contains("`caf\u{FFFD}.json` is not valid Unicode"), "{refused}");
+        let read = super::text_arguments(["eval".into(), "café.sc".into(), "--json-out".into(), "out.json".into()]);
+        assert_eq!(read.unwrap(), ["eval", "café.sc", "--json-out", "out.json"]);
     }
 
     /// The leading `--kernel`, `--kernel-route` and `--kernel-fallback` are the CLI's; a
