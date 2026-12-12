@@ -119,6 +119,30 @@ fn a_face_picked_on_a_placed_component_is_read_where_it_is_shown() {
     assert_eq!(s.model.state().surface_sheets.len(), 1);
 }
 
+/// The surface point Measure Sheet Metal Body gives is where the body is shown, for every placement
+/// of its component: the L of `a_modelled_l_measures_its_thickness_and_bend_radius` in a component
+/// moved 50 along x and 30 along z (shown x 50 … 110, z 30 … 130), and its mirror image across XY
+/// (z −130 … −30). Each point lies on the outside, y = 0, inside the placement's box, and picked
+/// again as `face` it reads the same side. The point was the component's own (z 0 … 100), off the
+/// body as shown, and picked again it named no face of it.
+#[test]
+fn the_surface_point_of_a_placed_body_is_where_the_body_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    modelled_l(&mut s);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 30]}));
+    run(&mut s, "component.mirror", json!({"components": ["Part"], "plane": "XY"}));
+    for (name, z) in [("Section", 30.0..=130.0), ("Section (Part:2)", -130.0..=-30.0)] {
+        let m = run(&mut s, "sheet.measure_body", json!({"body": name}));
+        let at: Vec<f64> = m["surface"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+        assert!(matches!(at.as_slice(), [x, y, z_at] if (50.0..=110.0).contains(x) && y.abs() < 1e-9 && z.contains(z_at)), "{name}: {m}");
+        let again = run(&mut s, "sheet.measure_body", json!({"body": name, "face": m["surface"].clone()}));
+        assert!(again["surface"][1].as_f64().is_some_and(|y| y.abs() < 1e-9), "{name}: {again}");
+        assert!((again["thickness_mm"].as_f64().unwrap_or(f64::NAN) - 2.0).abs() < 1e-9, "{name}: {again}");
+    }
+}
+
 /// A list of faces given as anything but a list is refused, the design left as it was: Convert's
 /// `faces`, `skip` and `engrave`, and Recognize's `skip`. A face name given alone as `faces` was
 /// dropped, and with no face picked Convert took the whole body.
