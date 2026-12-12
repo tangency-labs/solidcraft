@@ -52,6 +52,7 @@ use crate::nurbs::b_spline_curve::p3::{DerivedOverrides, EdgeEnds};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::validation::EDGE_CURVE_SPACE;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{
@@ -364,7 +365,7 @@ fn edge_curve_check(
         c,
         list,
         level,
-        geometry_key(20001, e.index()),
+        geometry_key(EDGE_CURVE_SPACE, e.index()),
         geometry_key(20004, e.index()),
         None,
         Some(ends),

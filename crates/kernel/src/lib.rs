@@ -98,12 +98,13 @@ pub mod measure;
 mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
-    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, draft, extrude,
-    extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback,
-    loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, offset_faces, revolve,
-    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
-    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, wedge,
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
+    delete_faces_grown, draft, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each,
+    fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails,
+    mirror_symmetric, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell,
+    sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep,
+    sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep,
+    wedge,
 };
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
@@ -125,8 +126,33 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep,
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
 };
+
+/// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
+/// dropped.
+#[cfg(feature = "solidcore")]
+pub type FilletOverflowScope = solidcraft_kernel_solidcore::OverflowScopeHandle;
+/// What [`fillet_overflow_scope`] holds (the stub build makes no fillet).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct FilletOverflowScope;
+
+/// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
+/// lone constant round bigger than a face beside its edge does at that face's far edge (#30466).
+/// With none held a fillet rolls past it ([`FilletOverflow::RollPast`]), as before the choice.
+#[must_use = "the overflow holds only while the scope is kept"]
+pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::fillet_overflow_scope(overflow)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = overflow;
+        FilletOverflowScope
+    }
+}
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
@@ -186,7 +212,8 @@ pub mod validity;
 
 pub use axes::{
     AxialPiece, AxisSpread, CommonAxis, axial_face_section, common_axis, extended_levels, face_neighbours, faces_about_axis, meeting_levels,
-    meeting_levels_on_axis, points_round_axis, revolved_face_section, same_exact_surface, same_surface, turns_about, walls_draft_to,
+    meeting_levels_on_axis, points_round_axis, revolution_axis, revolved_face_section, same_exact_surface, same_surface, turns_about, walls_draft_to,
+    weld_section_ends,
 };
 pub use continuity::{Builds, built_by, continuity_levels};
 pub use measure::{

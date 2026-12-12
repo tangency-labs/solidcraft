@@ -175,8 +175,10 @@ pub fn edit_constraint(app: &SolveApp, id: u64) -> Option<Dialog> {
 /// The two picks and their snaps.
 fn picks(app: &SolveApp, inputs: &[SelInput]) -> Option<[(Sel, SnapPt); 2]> {
     let pick = |i: usize| -> Option<(Sel, SnapPt)> {
-        let sel = inputs.get(i)?.items.first()?.clone();
-        let snap = picked_snap(app, &sel)?;
+        let input = inputs.get(i)?;
+        let sel = input.items.first()?.clone();
+        let from_centre = input.from_face.iter().any(|(x, kind, _)| x == &sel && *kind == solidcraft_engine::snap::SnapKind::Centre);
+        let snap = if from_centre { snap_in(app, input, &sel)? } else { picked_snap(app, &sel)? };
         Some((sel, snap))
     };
     Some([pick(0)?, pick(1)?])
@@ -196,7 +198,12 @@ struct Refs {
 fn refs(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Option<Refs> {
     if let Some(id) = editing(f, inputs) {
         let j = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
-        return Some(Refs { shapes: [RefShape::of(&j.a.snap), RefShape::of(&j.b.snap)], parts: [j.a.part(), j.b.part()], params: None });
+        let st = app.session.model.state();
+        return Some(Refs {
+            shapes: [RefShape::of_in(&st, &j.a.snap), RefShape::of_in(&st, &j.b.snap)],
+            parts: [j.a.part(), j.b.part()],
+            params: None,
+        });
     }
     let [(_, a), (_, b)] = picks(app, inputs)?;
     Some(Refs { shapes: [shape(&a), shape(&b)], parts: [part_of(&a), part_of(&b)], params: Some([a.param, b.param]) })

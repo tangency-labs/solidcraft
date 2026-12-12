@@ -539,3 +539,88 @@ fn a_cylinders_and_its_holes_sizes_come_in() {
     assert!(read.iter().zip([20.0, 20.0]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
     assert_eq!(skipped_for(&reply, "unmeasurable"), ["Height"], "{reply}");
 }
+
+/// #29581: a sketch's distance from a point to a line, and between two circles. A plate from (0, 0)
+/// through (100, 0) and (80, 40) to (0, 40) with holes 10 across at (20, 20), 16 across at (50, 20)
+/// and 8 across at (70, 20), extruded 10. The top-left corner is 160 / sqrt(5) = 71.5541753 from the
+/// slanted side; the first two holes' edges are 30 - 5 - 8 = 17 apart, and the far edges of the
+/// first and the third 50 + 5 + 4 = 59. On the top view the point's distance comes in along the
+/// slanted side's square, and the circles' are skipped: that view sees them face on, where a
+/// drawing has no dimension between two circles' edges. On the front view the circles' come in
+/// between their walls' silhouettes, near and far as the sketch takes their edges. A ring beside
+/// it, 30 across at (200, 20) with a hole 10 across at (205, 20), has the narrowest wall between
+/// them dimensioned, 15 - 5 - 5 = 5: on the front view it comes in between the inner circle's far
+/// silhouette and the outer's near one, whichever the sketch names first.
+#[test]
+fn a_point_to_line_and_a_circle_to_circle_distance_come_in() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let lines = json!({"points": [[0, 0], [100, 0], [80, 40], [0, 40]], "closed": true, "infer": false, "ids": ["bottom", "slant", "top", "left"]});
+    run(&mut s, "sketch.line", lines);
+    run(&mut s, "sketch.dimension", json!({"entities": ["left.start", "slant"], "type": "distance"}));
+    for (id, center, radius) in [("near_hole", [20, 20], 5), ("next_hole", [50, 20], 8), ("far_hole", [70, 20], 4)] {
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius, "id": id}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": ["near_hole", "next_hole"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["near_hole", "far_hole"], "far": ["near_hole", "far_hole"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 10, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [200, 20], "radius": 15, "id": "ring_outside"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [205, 20], "radius": 5, "id": "ring_inside"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["ring_inside", "ring_outside"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Ring", "distance": 10, "body_name": "Ring"}));
+    let [to_line, gap, overall]: [String; 3] = dimensions_of(&s, "Plate").try_into().unwrap();
+    let record = |s: &mut Session, reply: &Value, i: usize| {
+        run(s, "drawing.dimension.inspect", json!({"dimension": reply["added"][i]["dimension"]}))["record"]["kind"].clone()
+    };
+
+    let top = view(&mut s, json!("top"), [120.0, 180.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Plate"}));
+    let read = added(&mut s, &reply);
+    assert!(read.len() == 1 && read[0].0 == to_line && near(read[0].1, 160.0 / 5f64.sqrt()), "{reply}");
+    assert!(record(&mut s, &reply, 0)["linear"]["direction"].get("along").is_some(), "{reply}");
+    assert_eq!(skipped_for(&reply, "not_supported"), [gap.clone(), overall.clone()], "{reply}");
+    let why = reply["skipped"].as_array().unwrap().iter().find(|k| k["reason"] == "not_supported").unwrap()["why"].as_str().unwrap().to_string();
+    assert!(why.contains("face on"), "{why}");
+
+    let front = view(&mut s, json!("front"), [120.0, 80.0]);
+    let reply = brought(&mut s, &front, json!({"sketch": "Plate"}));
+    let read = added(&mut s, &reply);
+    assert!(read.len() == 2 && read[0].0 == gap && near(read[0].1, 17.0) && read[1].0 == overall && near(read[1].1, 59.0), "{read:?} {reply}");
+    let sides = |kind: &Value| [kind["silhouettes"]["a"]["side"].clone(), kind["silhouettes"]["b"]["side"].clone()];
+    assert_eq!(sides(&record(&mut s, &reply, 0)), [json!("near"), json!("near")]);
+    assert_eq!(sides(&record(&mut s, &reply, 1)), [json!("far"), json!("far")]);
+    assert_eq!(skipped_for(&reply, "already_shown"), [to_line], "{reply}");
+
+    let ring = brought(&mut s, &front, json!({"sketch": "Ring"}));
+    let read = added(&mut s, &ring);
+    assert!(read.len() == 1 && near(read[0].1, 5.0), "{read:?} {ring}");
+    let mut sides = sides(&record(&mut s, &ring, 0)).map(|side| side.as_str().unwrap_or_default().to_string());
+    sides.sort();
+    assert_eq!(sides, ["far", "near"], "{ring}");
+}
+
+/// A sketch's dimension between two circles along x is skipped with its reason: the drawing has no
+/// dimension between two walls along an axis yet, so it does not bring in the aligned gap instead.
+/// A plate 100 by 40 with holes 10 across at (20, 15) and 8 across at (50, 25), extruded 10: the
+/// holes' edges are 30 - 5 - 4 = 21 apart along x.
+#[test]
+fn a_circle_to_circle_distance_along_x_is_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 40]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [20, 15], "radius": 5, "id": "left_hole"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 25], "radius": 4, "id": "right_hole"}));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["left_hole", "right_hole"], "type": "horizontal"}));
+    assert!(near(r["measured"].as_f64().unwrap(), 21.0), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 10, "body_name": "Plate"}));
+    let [gap]: [String; 1] = dimensions_of(&s, "Plate").try_into().unwrap();
+    let front = view(&mut s, json!("front"), [120.0, 80.0]);
+    let reply = brought(&mut s, &front, json!({"sketch": "Plate"}));
+    assert_eq!(skipped_for(&reply, "not_supported"), [gap], "{reply}");
+    let why = reply["skipped"].as_array().unwrap().iter().find(|k| k["reason"] == "not_supported").unwrap()["why"].as_str().unwrap().to_string();
+    assert!(why.contains("along x or y"), "{why}");
+}

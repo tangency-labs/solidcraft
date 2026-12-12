@@ -47,7 +47,7 @@ const IDLE: f64 = 0.1;
 /// Scrolls looked at before giving up: a trackpad user is never asked.
 const MAX_SCROLLS: u8 = 3;
 /// How long the notice stays when nobody points at it.
-pub(crate) const SHOW_SECONDS: f64 = 30.0;
+pub(crate) use crate::ui_kit::present::notices::OFFER_SECONDS as SHOW_SECONDS;
 
 /// What the browser's hints say about a small point-mode step, before any timing.
 pub fn hint(delta_y: f64, wheel_delta_y: Option<f64>) -> Option<Verdict> {
@@ -177,13 +177,6 @@ impl Action {
             Self::Dismiss => "ui.browser_wheel_hint_dismiss",
         }
     }
-
-    pub(crate) fn kind(self) -> crate::viewport::ToastKind {
-        match self {
-            Self::Zoom => crate::viewport::ToastKind::Primary,
-            Self::Dismiss => crate::viewport::ToastKind::Dismiss,
-        }
-    }
 }
 
 /// Handles of the notice for scripts: its rect, its buttons in order and its close.
@@ -224,7 +217,7 @@ pub(crate) fn due(app: &mut SolveApp, ctx: &egui::Context) -> Option<String> {
     }
     let now = ctx.input(|i| i.time);
     let since = *app.wheel_hint.since.get_or_insert(now);
-    if !(now - since).is_finite() || now - since >= SHOW_SECONDS {
+    if crate::ui_kit::present::notices::expired(since, now, SHOW_SECONDS) {
         app.wheel_hint.hidden = true;
         return None;
     }
@@ -239,8 +232,8 @@ pub(crate) fn left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The notice was drawn at `rect`: a pointer on it keeps it up.
 pub(crate) fn keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.wheel_hint.since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.wheel_hint.since = Some(now);
     }
 }
 

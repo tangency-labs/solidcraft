@@ -167,6 +167,19 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
             }
+            FeatureKind::Split { body, keep_name_at: Some(point), .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
+                // Use the target body's frame even when the split lives in a different component.
+                if let Some(FeatureKind::Split { keep_name_at: Some(saved), .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
+                    point.0 = saved.0;
+                    if moved_bodies.contains(body.as_ref())
+                        && let Some(target) = s.model.state_before(f.id).body(body.as_ref())
+                    {
+                        let owner = s.doc.model_body_component(target);
+                        let delta = mat_mul(&to_dest, &s.doc.component_transform(owner));
+                        point.0 = solidcraft_doc::apply_point(&delta, point.0);
+                    }
+                }
+            }
             _ => {}
         }
     }

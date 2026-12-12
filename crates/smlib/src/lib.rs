@@ -38,8 +38,12 @@ pub use ops::Hole;
 pub use ops::HoleEdge;
 pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
+pub use ops::Overflow;
+pub use ops::OverflowScope;
 pub use ops::PickedFace;
 pub use ops::Turn;
+pub use ops::overflow;
+pub use ops::overflow_scope;
 
 /// Why an SMLib call failed.
 #[derive(Clone, Debug, PartialEq)]
