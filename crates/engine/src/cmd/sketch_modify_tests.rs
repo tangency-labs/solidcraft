@@ -9995,27 +9995,6 @@ fn a_hover_on_a_large_sketch_tests_far_fewer_corners() {
     assert!(before >= 50 * after, "before {before}, after {after}");
 }
 
-#[test]
-#[ignore = "bench: cargo test -p solidcraft-engine --lib cmd::sketch_modify::tests::bench_offset_leaves_out_corner_tests -- --ignored --nocapture"]
-fn bench_offset_leaves_out_corner_tests() {
-    let (polygon, sides, stray, apart) = polygon_among_lines(120, 1500);
-    let (line, lines) = zigzag(400);
-    let few = sides[..3].to_vec();
-    let scenarios: [(&str, &Sketch, &[String], &str, bool); 5] = [
-        ("120-gon picked among 1500 lines, hover its stray", &polygon, sides.as_slice(), stray.as_str(), true),
-        ("120-gon picked among 1500 lines, hover a line apart", &polygon, sides.as_slice(), apart.as_str(), true),
-        ("3 sides picked, hover the stray", &polygon, few.as_slice(), stray.as_str(), true),
-        ("400-line zigzag, 1 pick, hover the far end", &line, &lines[..1], lines[399].as_str(), true),
-        ("120-gon picked, Chain off, hover the stray", &polygon, sides.as_slice(), stray.as_str(), false),
-    ];
-    println!("| Scenario | Before | After | Speedup |");
-    println!("|---|---:|---:|---:|");
-    for (name, sk, picks, id, use_chain) in scenarios {
-        let (_, before, after) = measure(sk, picks, id, use_chain);
-        println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
-    }
-}
-
 /// Refs #10830: the posted ellipse-offset band must keep whole walls and accept its
 /// outer top edge's 1 mm chamfer, rather than splitting it into hundreds of edges.
 #[test]
@@ -10046,4 +10025,25 @@ fn ellipse_offset_band_keeps_whole_walls_and_chamfers() {
     check(&mut s, 4, band_volume);
     run(&mut s, "solid.chamfer", json!({"edges":[[106,0,10]],"distance":"1 mm"}));
     check(&mut s, 5, band_volume - ((perimeter + 12.0 * pi) / 2.0 - pi / 3.0));
+}
+
+#[test]
+#[ignore = "bench: cargo test -p solidcraft-engine --lib cmd::sketch_modify::tests::bench_offset_leaves_out_corner_tests -- --ignored --nocapture"]
+fn bench_offset_leaves_out_corner_tests() {
+    let (polygon, sides, stray, apart) = polygon_among_lines(120, 1500);
+    let (line, lines) = zigzag(400);
+    let few = sides[..3].to_vec();
+    let scenarios: [(&str, &Sketch, &[String], &str, bool); 5] = [
+        ("120-gon picked among 1500 lines, hover its stray", &polygon, sides.as_slice(), stray.as_str(), true),
+        ("120-gon picked among 1500 lines, hover a line apart", &polygon, sides.as_slice(), apart.as_str(), true),
+        ("3 sides picked, hover the stray", &polygon, few.as_slice(), stray.as_str(), true),
+        ("400-line zigzag, 1 pick, hover the far end", &line, &lines[..1], lines[399].as_str(), true),
+        ("120-gon picked, Chain off, hover the stray", &polygon, sides.as_slice(), stray.as_str(), false),
+    ];
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---:|---:|---:|");
+    for (name, sk, picks, id, use_chain) in scenarios {
+        let (_, before, after) = measure(sk, picks, id, use_chain);
+        println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
+    }
 }
