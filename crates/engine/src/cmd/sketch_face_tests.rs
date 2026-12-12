@@ -1459,3 +1459,30 @@ fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
         assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
     }
 }
+
+/// Refs #2351: after a boss splits the ring boundary, picks at other azimuths
+/// must still find the same planar annulus (the comment's #4732 construction).
+#[test]
+fn raised_ring_accepts_sketches_around_its_circumference_after_a_boss() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Profile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[65,0],[65,-15],[50,-15],[50,-5],[0,-5]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis":"Z","body_name":"Body1"}));
+    run(&mut s, "sketch.create", json!({"plane":{"face":[60,0,15]},"name":"OnRing"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[57.5,0],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"OnRing","distance":5,"operation":"join"}));
+    for point in [[-30, 52, 15], [-30, -52, 15]] {
+        let id = run(&mut s, "sketch.create", json!({"plane":{"face":point}}))["sketch"].as_u64().unwrap();
+        assert!((s.model.state().sketch(id).unwrap().plane.origin.z - 15.0).abs() < 1e-6);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // Disc r65 x 5 + annulus r50..65 x 10 + boss r2 x 5.
+    let expected = std::f64::consts::PI
+        * (cad_geom::det::powi(65.0_f64, 2) * 5.0 + (cad_geom::det::powi(65.0_f64, 2) - cad_geom::det::powi(50.0_f64, 2)) * 10.0 + 4.0 * 5.0);
+    assert!((exact_volume(&s, "Body1") - expected).abs() < 1e-6 * expected);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["closed"], json!(true));
+    assert!(timeline_errors(&s).is_empty());
+}
