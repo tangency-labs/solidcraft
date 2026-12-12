@@ -61,6 +61,8 @@ mod watchdog;
 #[cfg(any(target_os = "windows", test))]
 mod window_fit;
 mod winit_pointers;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
@@ -356,6 +358,9 @@ impl eframe::App for App {
             None => &*frame,
         };
         self.come_forward.tick(ctx, window);
+        // X11: the pen and mouse devices for the raw input stream, once the window is there.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.pointers.attach_x11(window);
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -471,7 +476,7 @@ impl eframe::App for App {
         if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
-        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take());
+        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
