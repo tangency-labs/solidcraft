@@ -319,10 +319,27 @@ pub struct LineHitResult {
     pub distance_mm: f64,
 }
 
+/// A place of a flat pattern view's flat a point names (#19754): a straight edge, a bend line or a
+/// round cut-out.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FlatHitResult {
+    pub view: String,
+    /// The sheet metal body whose flat the view draws.
+    pub body: String,
+    /// `{edge: [x, y]}`, `{bend: [x, y]}` or `{hole: [x, y]}`: a point on it (a hole's centre) in the
+    /// flat's own millimetres, as `drawing.dimension.add`'s flat kinds take a place.
+    #[schemars(with = "serde_json::Value")]
+    pub place: serde_json::Value,
+    pub distance_mm: f64,
+}
+
 /// What `drawing.scene.line` returns: the line, or null when the point names none.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetLineResult {
     pub line: Option<LineHitResult>,
+    /// On a flat pattern view, which draws no model lines: the place of its flat the point names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat: Option<FlatHitResult>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
