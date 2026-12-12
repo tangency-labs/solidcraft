@@ -7,11 +7,18 @@
 //! the form the view saved them in, and Apply with no change sends nothing (#30849). Ticking one
 //! body inside a component that was left out whole leaves out its siblings one by one, and the
 //! sub-components whose bodies are all unticked whole.
+//!
+//! The Drawing Browser's eyes under each view (#30220) read and write the same lists.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::json;
 use solidcraft_engine::doc::drawing::view::{MAX_PATH_IDS, MAX_PATHS};
-use solidcraft_engine::doc::drawing_view::HiddenBody;
+use solidcraft_engine::doc::drawing_view::{HiddenBodies, HiddenBody, OccurrencePaths, Shows};
+use solidcraft_engine::doc::ids;
+use solidcraft_engine::drawing_view::Filter;
+
+use crate::SolveApp;
 
 /// One body of the list: where it is placed, its definition's name, and whether it is ticked.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,6 +39,53 @@ pub(super) enum Row {
 
 /// The lists a view's settings take: `hide` (occurrence paths) and `hide_bodies`.
 pub(super) type Lists = (Vec<Vec<u64>>, Vec<HiddenBody>);
+
+/// What a view's list is read from: the model's revision and the view's source, `hide`, `hide_bodies` and `shows`.
+/// Hide in This View, an eye in the Drawing Browser, Undo or a model change reads the list again.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ReadFrom {
+    pub revision: u64,
+    pub source: Option<OccurrencePaths>,
+    pub hide: Option<OccurrencePaths>,
+    pub hide_bodies: Option<HiddenBodies>,
+    pub shows: Shows,
+}
+
+/// A body of a view's source as `drawing.view.inspect` lists it: where it is placed, its definition's name, and whether
+/// the view draws it now (with Shows set to "As shown in the design", false for a body the design hides).
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Listed {
+    pub path: Vec<u64>,
+    pub body: String,
+    pub drawn: bool,
+}
+
+/// The bodies `drawing.view.inspect` says view `view`'s design places, those its source `source` keeps, in the
+/// design's order. None when the view can't be read.
+pub(super) fn listed(app: &mut SolveApp, view: u64, source: Option<&[Vec<u64>]>) -> Option<Vec<Listed>> {
+    let read = app.session.execute("drawing.view.inspect", &json!({"view": ids::encode(view)})).ok()?;
+    let filter = Filter::new(source, &[], &[]);
+    let listed: Vec<Listed> = read["bodies"]
+        .as_array()?
+        .iter()
+        .filter_map(|body| {
+            let path = serde_json::from_value::<Vec<u64>>(body["path"].clone()).ok()?;
+            let name = body["body"].as_str()?.to_owned();
+            let drawn = body["drawn"].as_bool().unwrap_or(true);
+            Some(Listed { path, body: name, drawn })
+        })
+        .filter(|listed| filter.keeps(&listed.path, &listed.body))
+        .collect();
+    Some(listed)
+}
+
+/// The list for `listed`, ticked as `hide` and `hide_bodies` leave them. A component is named as the Browser names its
+/// occurrence.
+pub(super) fn bodies(app: &SolveApp, listed: &[Listed], hide: &[Vec<u64>], hide_bodies: &[HiddenBody]) -> Bodies {
+    let session = &app.session;
+    let name = |path: &[u64]| session.occurrence_placement(path).map(|placement| placement.name).unwrap_or_default();
+    Bodies::new(listed.iter().map(|l| (l.path.clone(), l.body.clone())).collect(), hide, hide_bodies, name)
+}
 
 #[derive(Debug)]
 pub(super) struct Bodies {
