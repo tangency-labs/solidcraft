@@ -370,6 +370,7 @@ impl PanelController for VisibleSpecimen {
                 Vec::new()
             },
             menu_heading: None,
+            own_backings: false,
         }
     }
     fn measure(&self, _owner: &ContentOwner, _models: &dyn PanelModels, spec: &PanelSpec) -> PanelResult<Arc<dyn HostContentMetrics>> {

@@ -351,6 +351,7 @@ fn image_tool_presentation(app: &SolveApp) -> Option<crate::panel_runtime::Panel
         attention: false,
         actions: Vec::new(),
         menu_heading: None,
+        own_backings: false,
     })
 }
 
@@ -507,6 +508,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
             attention: false,
             actions: Vec::new(),
             menu_heading: None,
+            own_backings: false,
         });
     }
     let active = app.session.active_sketch?;
@@ -527,6 +529,7 @@ pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime
         attention: !solved,
         actions: Vec::new(),
         menu_heading: None,
+        own_backings: false,
     })
 }
 

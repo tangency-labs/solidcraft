@@ -22,6 +22,9 @@ pub struct PanelContext {
     pub preview_geometry: bool,
     pub direction: Direction,
     pub motion: Motion,
+    /// The host drew no card behind the panel, as its presentation asked
+    /// ([`PanelPresentation::own_backings`]): the content draws its own backings.
+    pub own_backings: bool,
 }
 impl PanelContext {
     pub fn validate(&self) -> PanelResult<()> {
@@ -179,6 +182,11 @@ pub struct PanelPresentation {
     /// Already localised. With one, the actions listed in the panel's ⋯ menu sit under this
     /// heading, and each on/off one shows a check mark.
     pub menu_heading: Option<String>,
+    /// No card behind the panel: what its content draws stands on the view with backings of its own
+    /// (the Browser's rows, with floating panels). The host keeps the card where the panel sits in a
+    /// window's side card, a strip or a single row, and tells the content which it did
+    /// ([`PanelContext::own_backings`]).
+    pub own_backings: bool,
 }
 impl PanelPresentation {
     pub fn validate(&self) -> PanelResult<()> {

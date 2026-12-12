@@ -921,3 +921,94 @@ fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
         assert!(badge.right() <= count.left(), "{label}: badge {badge:?} overlaps the count {count:?}");
     }
 }
+
+/// Every shape `shapes` holds, those inside a `Shape::Vec` too.
+fn flat_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<egui::Shape> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(inner) => inner.iter().for_each(|s| walk(s, out)),
+            other => out.push(other.clone()),
+        }
+    }
+    let mut out = Vec::new();
+    shapes.iter().for_each(|clipped| walk(&clipped.shape, &mut out));
+    out
+}
+
+/// With no card behind the Browser, each row stands on a backing of its own, only as wide as what it
+/// shows and moved in with its depth, in a floating card's colour (so the theme's panel Opacity is
+/// what makes it see-through). Its highlight and Cut outline go on that backing, painted once. A
+/// row on a card paints no backing, and its highlight fills the whole row as before.
+#[test]
+fn a_row_with_its_own_backing_hugs_its_name_and_carries_its_highlight() {
+    let ctx = egui::Context::default();
+    let input = || RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 100.0))), ..Default::default() };
+    let soft = |ctx: &egui::Context| solidcraft_theme::TabAccent::current(ctx).soft;
+    let row = Row {
+        label: "Housing",
+        name: true,
+        depth: 2,
+        eye: Some(true),
+        eye_left: true,
+        selected: true,
+        cut: true,
+        own_backing: true,
+        ..Default::default()
+    };
+    solidcraft_ui_registry::clear_handles();
+    let mut band = Rect::NOTHING;
+    let out = crate::test_support::raw_frame(&ctx, input(), |ui| {
+        ui.set_width(300.0);
+        band = tree_row(ui, ui.scope_id().with("Housing"), &row).rect.unwrap_or(Rect::NOTHING);
+    });
+    let backing = solidcraft_ui_registry::rect_of("row_backing:Housing").expect("the row has its own backing");
+    let shapes = flat_shapes(&out.shapes);
+    let fills: Vec<(Rect, egui::Color32)> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) => Some((rect.rect, rect.fill)),
+            _ => None,
+        })
+        .collect();
+    assert!(fills.contains(&(backing, crate::panel_host_frame(&ctx, true).fill)), "the backing is a floating card's colour: {fills:?}");
+    assert_eq!(crate::row_backing_fill(&ctx), crate::panel_host_frame(&ctx, true).fill);
+    let lit: Vec<_> = fills.iter().filter(|(_, fill)| *fill == soft(&ctx)).collect();
+    assert_eq!(lit, vec![&(backing, soft(&ctx))], "the selection is painted once, on the backing");
+    let dashes: Vec<Rect> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::LineSegment { stroke, .. } if stroke.width == 1.2 => Some(shape.visual_bounding_rect()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !dashes.is_empty() && dashes.iter().all(|dash| backing.expand(1.0).contains_rect(*dash)),
+        "the Cut outline is on the backing: {dashes:?}"
+    );
+    let name = shapes
+        .iter()
+        .find_map(|shape| match shape {
+            egui::Shape::Text(text) if text.galley.text() == "Housing" => Some(shape.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("the name is drawn");
+    assert!(backing.contains_rect(name), "the backing {backing:?} holds the name {name:?}");
+    assert!(backing.left() > band.left() + 2.0 * 14.0 - 6.0, "moved in with its depth: {backing:?} in {band:?}");
+    assert!(backing.right() < name.right() + 24.0, "as wide as what it shows: {backing:?}, name {name:?}");
+
+    solidcraft_ui_registry::clear_handles();
+    let on_card = Row { own_backing: false, ..row };
+    let out = crate::test_support::raw_frame(&ctx, input(), |ui| {
+        ui.set_width(300.0);
+        band = tree_row(ui, ui.scope_id().with("Housing"), &on_card).rect.unwrap_or(Rect::NOTHING);
+    });
+    assert!(solidcraft_ui_registry::rect_of("row_backing:Housing").is_none(), "on a card, no backing of its own");
+    let lit: Vec<Rect> = flat_shapes(&out.shapes)
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.fill == soft(&ctx) => Some(rect.rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lit, vec![band], "on a card the selection fills the whole row, once");
+}

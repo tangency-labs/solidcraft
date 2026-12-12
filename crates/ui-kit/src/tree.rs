@@ -76,6 +76,9 @@ pub struct Row<'a> {
     pub dim: bool,
     /// What Cut has marked, until Paste moves it: the row has a dashed outline.
     pub cut: bool,
+    /// No card behind the rows: the row stands on a backing of its own in the panel's colour, only
+    /// as wide as what it shows, and its highlight and outline go on that backing.
+    pub own_backing: bool,
     pub color: Option<Color32>,
     /// Draw the icon in this one colour instead of its artwork (a sketch's solve state, #7245).
     pub icon_ink: Option<Color32>,
@@ -206,6 +209,12 @@ pub fn eye_drag_id() -> egui::Id {
     egui::Id::unique("sc_tree_eye_drag")
 }
 
+/// The colour of a row's own backing ([`Row::own_backing`]) and of the header above such rows: a
+/// floating panel card's, so the theme's panel Opacity makes them see-through as it does the card.
+pub fn row_backing_fill(ctx: &egui::Context) -> Color32 {
+    crate::panel_host_frame(ctx, true).fill
+}
+
 /// The badge on a row icon's lower right corner: a small circle standing past the icon's edge, kept
 /// clear of the icon by a ring in the panel colour, with the glyph centred in it. A faded row fades
 /// its badge with its label.
@@ -272,11 +281,10 @@ pub(crate) fn tree_row_with_badges(
     // off; the row under the pointer still counts, so a drop lands on it.
     let dragged_over = egui::DragAndDrop::has_any_payload(ui.ctx()) && ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
     let mut out = RowResp { rect: Some(r), row_id: Some(id), hovered: resp.hovered() || dragged_over, ..Default::default() };
-    if row.selected {
-        ui.painter().rect_filled(r, if row.compact { 0 } else { t.radius_sm.saturating_sub(1) }, solidcraft_theme::TabAccent::current(ui.ctx()).soft);
-    } else if resp.hovered() || row.mark == Mark::Here {
-        ui.painter().rect_filled(r, t.radius_sm.saturating_sub(1), t.hover);
-    }
+    // The row's backing, highlight and Cut outline go under everything else it draws. They are
+    // painted once, at the end, when what they fill is known: the whole row, or only as far as
+    // what it shows when it has a backing of its own.
+    let under = ui.painter().add(egui::Shape::Noop);
     // A lit item (selected, or under the pointer in the 3D view): a bar down the left of its row,
     // and a fainter, thinner one on each row leading to it, so the bars trace its branch.
     let bar = match if row.compact { Mark::None } else { row.mark } {
@@ -295,6 +303,8 @@ pub(crate) fn tree_row_with_badges(
         ui.painter().rect_filled(Rect::from_min_size(pos2(left, r.top() + t.space_2), vec2(COLOUR_BAR_W, r.height() - 4.0)), t.radius_sm / 4, colour);
     }
     let mut x = r.left() + if row.compact { t.space_8 + row.depth as f32 * t.space_14 } else { 2.0 + row.depth as f32 * INDENT };
+    // Where a backing of its own starts: at the row's first control, so it moves in with its depth.
+    let ink_left = x;
     let cy = r.top() + row_height / 2.0;
     // Where the row's depth puts it, whatever controls it has.
     solidcraft_ui_registry::publish_handle(&format!("indent:{handle}"), pos2(x, cy));
@@ -517,11 +527,6 @@ pub(crate) fn tree_row_with_badges(
     let elided = galley.elided;
     solidcraft_ui_registry::publish_rect(&format!("row_label:{handle}"), Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()));
     ui.painter().with_clip_rect(ui.painter().clip_rect().intersect(r)).galley(pos2(x, cy - galley.size().y / 2.0), galley, col);
-    if row.cut {
-        let inside = r.shrink2(vec2(t.space_2, t.space_2));
-        let corners = [inside.left_top(), inside.right_top(), inside.right_bottom(), inside.left_bottom(), inside.left_top()];
-        ui.painter().add(egui::Shape::dashed_line(&corners, Stroke::new(1.2, t.text_dim), 4.0, 3.0));
-    }
     out.label_left = Some(x);
     let mut bx = (x + lw + 6.0 + name_action_width).min(if eye_end && row.eye.is_some() { end } else { r.right() } - 16.0);
     for b in row.badges {
@@ -547,6 +552,48 @@ pub(crate) fn tree_row_with_badges(
         out.action = resp.clicked() && action_click;
         solidcraft_ui_registry::publish_handle(&format!("action:{handle}"), action_r.center());
     }
+    let (lit, radius) = if row.own_backing {
+        // From the first control to the last thing the row shows: its name and the badges and
+        // button after it, or the eye, actions and marks at the row's end.
+        let mut ink_right = x + lw + name_action_width;
+        if !row.badges.is_empty() {
+            ink_right = ink_right.max(bx - 3.0);
+        }
+        if row.eye.is_some() && (row.compact || eye_end) {
+            ink_right = ink_right.max(eye_r.right());
+        }
+        if !row.actions.is_empty() {
+            ink_right = ink_right.max(action_left + action_width * row.actions.len() as f32);
+        }
+        if right < end {
+            ink_right = ink_right.max(end);
+        }
+        let inset = t.space_2.min(r.height() / 4.0);
+        let backing = Rect::from_min_max(
+            pos2((ink_left - t.space_4).max(r.left()), r.top() + inset),
+            pos2((ink_right + t.space_6).min(r.right()).max(ink_left), r.bottom() - inset),
+        );
+        solidcraft_ui_registry::publish_rect(&format!("row_backing:{handle}"), backing);
+        (backing, t.control_radius)
+    } else {
+        (r, if row.selected && row.compact { 0 } else { t.radius_sm.saturating_sub(1) })
+    };
+    let mut under_shapes = Vec::new();
+    if row.own_backing {
+        under_shapes.push(egui::Shape::rect_filled(lit, radius, row_backing_fill(ui.ctx())));
+    }
+    if row.selected {
+        under_shapes.push(egui::Shape::rect_filled(lit, radius, solidcraft_theme::TabAccent::current(ui.ctx()).soft));
+    } else if resp.hovered() || row.mark == Mark::Here {
+        under_shapes.push(egui::Shape::rect_filled(lit, radius, t.hover));
+    }
+    if row.cut {
+        let inside = lit.shrink(t.space_2);
+        let corners = [inside.left_top(), inside.right_top(), inside.right_bottom(), inside.left_bottom(), inside.left_top()];
+        under_shapes.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.2, t.text_dim), 4.0, 3.0));
+    }
+    // A lone highlight stays a shape of its own, as a row on a card always painted it.
+    ui.painter().set(under, if under_shapes.len() == 1 { under_shapes.remove(0) } else { egui::Shape::Vec(under_shapes) });
     solidcraft_ui_registry::publish_handle(&format!("row:{handle}"), r.center());
     let tip = match hover_on {
         0 if action_hover => row.action.map(|(_, tip)| solidcraft_ui_text::tr_label(tip)),

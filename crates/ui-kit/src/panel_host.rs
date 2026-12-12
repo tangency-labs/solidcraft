@@ -35,9 +35,11 @@ pub fn panel_host_surface<R>(
     palette: Option<&Tokens>,
     body: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
 ) -> R {
-    panel_host_surface_reaching(ui, id, bounds, floating, 0.0, fill, palette, body)
+    panel_host_surface_reaching(ui, id, bounds, floating, 0.0, Some(fill), palette, body)
 }
 
+/// `fill`: the card's colour, or None for no card at all (no fill, outline or inset), for a panel
+/// whose content draws its own backings ([`crate::panel_runtime::PanelPresentation::own_backings`]).
 #[allow(clippy::too_many_arguments)]
 pub fn panel_host_surface_reaching<R>(
     ui: &mut egui::Ui,
@@ -45,14 +47,14 @@ pub fn panel_host_surface_reaching<R>(
     bounds: egui::Rect,
     floating: bool,
     reach: f32,
-    fill: egui::Color32,
+    fill: Option<egui::Color32>,
     palette: Option<&Tokens>,
     body: impl FnOnce(&mut egui::Ui, egui::Rect) -> R,
 ) -> R {
     let _tokens = palette.map(|tokens| solidcraft_theme::scoped_panel_tokens(*tokens));
     let container = panel_host_container(ui.ctx(), floating);
     let mut frame = panel_host_frame(ui.ctx(), floating);
-    frame.fill = fill;
+    frame.fill = fill.unwrap_or(egui::Color32::TRANSPARENT);
     let clip = ui.clip_rect().intersect(bounds);
     // egui clips to rectangles. This inscribed rectangle keeps arbitrary content
     // fills inside the rounded frame without changing any header hit target.
@@ -63,7 +65,9 @@ pub fn panel_host_surface_reaching<R>(
     let paint = |ui: &mut egui::Ui| {
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(bounds));
         child.set_clip_rect(clip);
-        container.paint_background(child.painter(), frame, bounds - frame.total_margin());
+        if fill.is_some() {
+            container.paint_background(child.painter(), frame, bounds - frame.total_margin());
+        }
         if let Some(tokens) = palette {
             let visuals = child.visuals_mut();
             visuals.override_text_color = Some(tokens.text);
@@ -74,7 +78,9 @@ pub fn panel_host_surface_reaching<R>(
             }
         }
         let result = body(&mut child, content_clip);
-        Container::paint_inset_clipped(child.painter(), bounds, frame, clip);
+        if fill.is_some() {
+            Container::paint_inset_clipped(child.painter(), bounds, frame, clip);
+        }
         result
     };
     if floating {
