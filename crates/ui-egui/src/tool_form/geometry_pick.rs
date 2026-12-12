@@ -1,6 +1,6 @@
 //! One field for geometry picked in the viewport, including the optional chain and item list.
 use crate::ui_kit::{self as kit, BackingTooltipExt as _};
-use solidcraft_panel_layout::form::{GeometryPick, PickOutcome};
+use solidcraft_ui_intent::form::{GeometryPick, PickOutcome};
 
 /// The same accessible selection status for ordinary and inline geometry pickers.
 pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: kit::Selection, enabled: bool) -> egui::Response {

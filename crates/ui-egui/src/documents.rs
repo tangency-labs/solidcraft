@@ -1442,15 +1442,59 @@ fn apply_recalled_view(app: &mut SolveApp, view: &DesignView) {
     apply_view(app, view);
     (app.ui.perspective, app.ui.up_axis) = projection;
     show_look(app, view);
-    // The remembered camera is shown as it was left. The framing the open asked for, the app's
-    // first one in a new session, and the one the open makes once its parts are meshed would each
-    // keep its direction but change its zoom and centre (#23271).
     if view.kind == ViewKind::Model && view.spec.is_some() {
-        app.pending_fit = None;
-        app.fitted = true;
-        crate::open_meshing::keep_camera(app);
-        app.docs.camera_recalled = true;
+        keep_opened_camera(app);
     }
+}
+
+/// A design just opened from its file comes up at its own Home view (Set Current View as Home,
+/// saved with it), as whoever set it left it for the next person to open it, not at the iso view
+/// (#28968). The views it is remembered with ([`design_opened`]) come after this and win.
+pub(crate) fn show_opened_home(app: &mut SolveApp) {
+    let Some(home) = own_home(&app.session, app.ui.up_axis) else { return };
+    app.cam = home;
+    keep_opened_camera(app);
+}
+
+/// The design's own Home view, when it has one a view can be drawn from, seen as it was set in
+/// the world's up axis `up` of whoever opens it: one set with Y up, opened where Z is up, shows
+/// the same picture instead of being turned to the iso view by the change of up axis, and the
+/// opener's up axis stays theirs.
+fn own_home(session: &Session, up: solidcraft_viewport::UpAxis) -> Option<Camera> {
+    let home = solidcraft_engine::view::home_view(session).filter(Camera::is_valid)?;
+    if home.up == up {
+        return Some(home);
+    }
+    let (right, _, back) = home.basis();
+    let turned = Camera { up, ..home };
+    turned.with_frame(right, back).filter(Camera::is_valid)
+}
+
+/// A design opened in a tab behind the shown one comes up at its own Home view when it is shown,
+/// as one opened in front does ([`show_opened_home`]), instead of being framed then.
+fn home_when_shown(slot: &mut DocSlot, up: solidcraft_viewport::UpAxis) {
+    if let Some(home) = own_home(&slot.session, up) {
+        slot.cam = home;
+        slot.fit = false;
+    }
+}
+
+/// [`home_when_shown`] for the design just opened behind, in the tab of session `uid`.
+pub(crate) fn opened_behind(app: &mut SolveApp, uid: u64) {
+    let up = app.ui.up_axis;
+    if let Some(slot) = app.docs.slots.iter_mut().flatten().find(|slot| slot.session.uid == uid) {
+        home_when_shown(slot, up);
+    }
+}
+
+/// The camera an opened design shows now is shown as it is. The framing the open asked for, the
+/// app's first one in a new session, and the one the open makes once its parts are meshed would
+/// each keep its direction but change its zoom and centre (#23271).
+fn keep_opened_camera(app: &mut SolveApp) {
+    app.pending_fit = None;
+    app.fitted = true;
+    crate::open_meshing::keep_camera(app);
+    app.docs.camera_recalled = true;
 }
 
 /// Run `draw` with the Model view `id` standing in for the shown one: its camera and analyses are
@@ -2905,12 +2949,15 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
         let result = {
-            let SolveApp { docs, personal_materials, preferences, .. } = app;
+            let SolveApp { docs, personal_materials, preferences, ui, .. } = app;
             let Some(slot) = docs.slots.get_mut(at).and_then(Option::as_mut) else {
                 return Err("background tab unavailable".into());
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
             let mut reply = slot.session.execute(id, &params).map_err(|e| e.to_string())?;
+            if id == "doc.open" {
+                home_when_shown(slot, ui.up_axis);
+            }
             if id == "file.new"
                 && let Some(obj) = reply.as_object_mut()
             {
@@ -5725,7 +5772,7 @@ mod tests {
         assert!(title_commands(&mut a).is_empty(), "unchanged frames send no command");
         a.session.execute("component.rename", &json!({"component": 0, "name": "Bracket"})).unwrap();
         assert_eq!(title_commands(&mut a), ["Bracket * — SolidCraft"]);
-        let path = std::env::temp_dir().join(format!("solidcraft-window-title-{}.solidcraft", std::process::id()));
+        let path = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-window-title-{}.solidcraft", std::process::id()));
         let path = path.to_string_lossy().into_owned();
         a.session.execute("file.save", &json!({"path": path})).unwrap();
         let saved = a.session.doc.name.clone();
@@ -5798,7 +5845,7 @@ mod tests {
     #[test]
     fn reopening_saved_design_preserves_dirty_session_and_view() {
         let mut a = super::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        let path = std::env::temp_dir().join(format!("solidcraft-reopen-{}.solidcraft", std::process::id()));
+        let path = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-reopen-{}.solidcraft", std::process::id()));
         let path = path.to_string_lossy().into_owned();
         a.session.execute("file.save", &serde_json::json!({"path": path})).unwrap();
         a.session.execute("solid.box", &serde_json::json!({"length": 10, "width": 12, "height": 14})).unwrap();
@@ -6459,7 +6506,7 @@ mod tests {
     /// although it was never saved as a design. Changed, it asks again.
     #[test]
     fn an_opened_step_file_closes_without_asking_until_it_is_changed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-close-step-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-close-step-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let step = dir.join("Block.step");
         let mut maker = solidcraft_engine_app::session();
@@ -6956,7 +7003,7 @@ mod tests {
     /// one that can't be read says so and opens nothing. Dropped elsewhere they do what they did.
     #[test]
     fn files_dropped_on_the_tab_bar_open_in_new_tabs_there() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-drop-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-tab-drop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let plate = dir.join("plate.sc");
         let mut saved = solidcraft_engine_app::session();
@@ -7052,7 +7099,7 @@ mod tests {
     /// past the last tab it goes at the end, and a place that is no whole number is refused.
     #[test]
     fn doc_open_with_a_tab_place_opens_a_new_tab_there() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-open-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-tab-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut paths = Vec::new();
         for name in ["first", "last"] {
@@ -7089,7 +7136,7 @@ mod tests {
     /// after the active tab where `new_tab` alone would put it.
     #[test]
     fn doc_open_with_a_tab_place_and_new_tab_opens_at_the_place() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-and-new-tab-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-tab-and-new-tab-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("first.sc");
         let mut s = solidcraft_engine_app::session();
@@ -8173,12 +8220,12 @@ mod tests {
     /// preference is off.
     #[test]
     fn a_design_gets_its_remembered_views_back_when_the_preference_is_on() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-documents-views-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-documents-views-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.preferences.show_design_view_switcher = true;
-        let path = std::env::temp_dir().join("solidcraft-remembered.scd").to_string_lossy().into_owned();
+        let path = solidcraft_engine::io::vfs::temp_dir().join("solidcraft-remembered.scd").to_string_lossy().into_owned();
         h.app.session.path = Some(path.clone());
         h.app.run("sketch.create", json!({"plane": "XY", "name": "Sketch1"})).unwrap();
         h.frames(2);
@@ -8580,7 +8627,7 @@ mod tests {
     #[test]
     fn a_scoped_caller_neither_sees_nor_shows_a_design_from_outside_its_folders() {
         use solidcraft_engine::io::vfs::{self, PathScope};
-        let base = std::env::temp_dir().join(format!("solidcraft-doc-list-scope-{}", std::process::id()));
+        let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-doc-list-scope-{}", std::process::id()));
         let (inside, outside) = (base.join("inside"), base.join("outside"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -8638,7 +8685,7 @@ mod tests {
     /// open, and a failed open leaves the tabs and the shown design as they were.
     #[test]
     fn doc_open_with_new_tab_keeps_the_open_design() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-doc-open-tab-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-doc-open-tab-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sheet.solidcraft").to_string_lossy().into_owned();
         let mut saved = solidcraft_engine_app::session();
@@ -8723,7 +8770,7 @@ mod tests {
 
         let mut a = app();
         a.preferences.save_prompt_one_at_a_time = true;
-        let file = std::env::temp_dir().join(format!("solidcraft-quit-save-{}.solidcraft", std::process::id()));
+        let file = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-quit-save-{}.solidcraft", std::process::id()));
         let _ = std::fs::remove_file(&file);
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         a.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
@@ -8765,7 +8812,7 @@ mod tests {
     /// reason said, and the launch after that reopens normally again.
     #[test]
     fn reopen_plan_skips_what_killed_the_last_session() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-reopen-plan-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-reopen-plan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("part.solidcraft");
@@ -8808,7 +8855,7 @@ mod tests {
         assert!(!a.quit_requested && a.docs.quitting.is_none() && a.session.is_dirty());
 
         // A picked file: saved, then quit.
-        let file = std::env::temp_dir().join(format!("solidcraft-quit-saveas-{}.solidcraft", std::process::id()));
+        let file = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-quit-saveas-{}.solidcraft", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let to = file.to_string_lossy().to_string();
         a.services.pick_save = Some(Box::new(move |_: &str, _: &[&str]| Box::pin(std::future::ready(Some(to.clone())))));
@@ -8923,7 +8970,46 @@ mod tests {
         assert!(c.origin_shown() && c.session.visibility == a.session.visibility);
     }
 
-    /// The Origin visibility preference on Automatic: the Origin shows until the design has a body, and
+    /// The Origin visibility preference on Automatic hides the Origin as the first sketch starts, once its plane is
+    /// picked, not when it is finished. Cancelling that sketch shows it again; the other settings are not touched.
+    #[test]
+    fn an_automatic_origin_hides_as_the_first_sketch_starts() {
+        let mut a = app();
+        a.preferences.hide_origin = crate::prefs::OriginDisplay::Automatic;
+        a.start("sketch.create");
+        assert!(a.origin_shown() && a.origin_visible(), "choosing the plane still shows it");
+        assert_eq!(crate::viewport::origin_planes(&a).len(), 3);
+        a.dialog = None;
+        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(!a.origin_shown(), "the first sketch hides it as it starts");
+        a.run("sketch.cancel", json!({})).unwrap();
+        assert!(a.origin_shown(), "cancelling it leaves the Origin as it was");
+        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        a.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        assert!(!a.origin_shown());
+        a.run("sketch.finish", json!({})).unwrap();
+        assert!(!a.origin_shown(), "finishing it keeps it hidden");
+        a.run("timeline.roll_to", json!({"position": 0})).unwrap();
+        assert!(a.origin_shown(), "rolled back before the sketch");
+        a.run("timeline.roll_to", json!({})).unwrap();
+        assert!(!a.origin_shown());
+        a.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+        a.run("sketch.cancel", json!({})).unwrap();
+        assert!(!a.origin_shown(), "cancelling a later sketch changes nothing");
+        a.set_origin_shown(true);
+        a.run("sketch.create", json!({"plane": "XZ"})).unwrap();
+        assert!(a.origin_shown(), "the Browser's eye wins");
+        let mut shown = app();
+        shown.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
+        shown.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(shown.origin_shown(), "Shown keeps it");
+        let mut hidden = app();
+        hidden.preferences.hide_origin = crate::prefs::OriginDisplay::Hidden;
+        hidden.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(!hidden.origin_shown(), "Hidden keeps it hidden");
+    }
+
+    /// The Origin visibility preference on Automatic: the Origin shows until the design has a body (or a sketch), and
     /// again when the body is undone or rolled back. It saves nothing in the design, the Browser's
     /// eye wins over it, and each design decides by its own bodies.
     #[test]
@@ -8931,10 +9017,6 @@ mod tests {
         let mut a = app();
         a.preferences.hide_origin = crate::prefs::OriginDisplay::Automatic;
         assert!(a.origin_shown(), "an empty design shows it");
-        a.run("sketch.create", json!({"plane": "XY"})).unwrap();
-        a.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
-        a.run("sketch.finish", json!({})).unwrap();
-        assert!(a.origin_shown(), "a sketch is not a body");
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         assert!(!a.origin_shown(), "the first body hides it");
         assert!(crate::viewport::origin_planes(&a).is_empty() && crate::viewport::origin_axes(&a).is_empty());
@@ -8951,7 +9033,7 @@ mod tests {
         assert!(!a.origin_shown(), "editing the first body leaves it hidden");
         crate::dialogs::cancel(&mut a);
         assert!(!a.origin_shown());
-        a.run("timeline.roll_to", json!({"position": 1})).unwrap();
+        a.run("timeline.roll_to", json!({"position": 0})).unwrap();
         assert!(a.origin_shown(), "rolled back before the body");
         a.run("timeline.roll_to", json!({})).unwrap();
         assert!(!a.origin_shown());
@@ -9849,7 +9931,7 @@ mod tests {
     #[test]
     fn a_closed_tab_is_freed_off_the_window_thread_after_its_autosave_and_work_are_let_go() {
         let timeout = std::time::Duration::from_secs(10);
-        let dir = std::env::temp_dir().join(format!("solidcraft-close-free-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-close-free-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut a = app();
         let mut closing = solidcraft_engine_app::session();

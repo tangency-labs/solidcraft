@@ -1135,7 +1135,7 @@ impl SavedModel {
                 .into_iter()
                 .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo { aliases, synonyms, bounds, verified, former })
                 .collect();
-            names.push(Arc::new(Names { faces: Arc::new(faces), info }));
+            names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
             let sketch: solidcraft_sketch::Sketch = serde_json::from_value(parse(s.get("sketch"))?).map_err(|_| bad("saved model: sketch"))?;
@@ -1316,6 +1316,13 @@ impl SavedModel {
             let w = 1usize.saturating_add((t.body.len().saturating_add(t.designation.len())) / 64);
             thread_weight.push(thread_weight.last().copied().unwrap_or(0).saturating_add(w));
         }
+        // Each reference to a body clones its names, so long ones count by the 64 bytes.
+        let mut body_weight = vec![0usize];
+        for b in &model_bodies {
+            let text = [Some(b.name.len()), b.source_name.as_ref().map(|s| s.len()), b.split_from.as_ref().map(|s| s.len())];
+            let w = text.into_iter().flatten().fold(0usize, usize::saturating_add) / 64;
+            body_weight.push(body_weight.last().copied().unwrap_or(0).saturating_add(w));
+        }
         let records = list("states")?;
         // What every state holds, counted from its runs and its sketch-key set before any is
         // built (a hostile file cannot make the states clone more than MAX_HELD items).
@@ -1324,6 +1331,12 @@ impl SavedModel {
                 for run in s.get(key).and_then(Json::as_array).ok_or_else(|| bad("saved model: state"))? {
                     held = held.saturating_add(run.get(1).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX));
                 }
+            }
+            // A body's text, by its run; a run past the list is refused where it is read.
+            for run in s.get("bodies").and_then(Json::as_array).into_iter().flatten() {
+                let at = |i: usize| run.get(i).and_then(Json::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                let weight = |n: usize| body_weight.get(n.min(model_bodies.len())).copied().unwrap_or(usize::MAX);
+                held = held.saturating_add(weight(at(0).saturating_add(at(1))).saturating_sub(weight(at(0))));
             }
             // These are cloned deeply into every state: count a marking's text and a face
             // entry's points, so short runs of large records cannot exhaust memory.
@@ -1457,6 +1470,7 @@ impl SavedModel {
                 grown_pick: BTreeMap::new(),
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
+                mating: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.

@@ -56,6 +56,7 @@ fn a_sketch_pattern_drags_its_second_spacing_square_to_the_first() {
 #[test]
 fn a_solid_pattern_shows_the_second_arrow_once_it_has_a_second_direction() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.run(&json!([
         {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}},
         {"call": "ui.view", "params": {"view": "iso"}},
@@ -120,6 +121,7 @@ fn a_pattern_of_features_puts_its_arrow_on_the_patterned_feature() {
 #[test]
 fn inch_pattern_arrows_follow_bare_primary_and_secondary_distances() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
     h.app.run("document.units", json!({"units":"in"})).unwrap();
     h.run(&json!([
@@ -151,6 +153,7 @@ fn inch_pattern_arrows_follow_bare_primary_and_secondary_distances() {
 #[test]
 fn a_solid_pattern_spacing_arrow_dragged_past_zero_goes_negative() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.run(&json!([
         {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}},
         {"call": "ui.view", "params": {"view": "iso"}},
@@ -186,6 +189,7 @@ fn a_solid_pattern_spacing_arrow_dragged_past_zero_goes_negative() {
 #[test]
 fn a_centred_extent_arrow_shows_its_own_side_and_turns_with_flip() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.run(&json!([
         {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}},
         {"call": "ui.view", "params": {"view": "iso"}},
@@ -245,6 +249,7 @@ fn a_reopened_pattern_along_a_slanted_first_direction_keeps_its_arrow() {
 #[test]
 fn a_solid_pattern_second_direction_boxes_stay_while_their_text_is_incomplete() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.run(&json!([
         {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}},
         {"call": "ui.view", "params": {"view": "iso"}},
@@ -275,6 +280,7 @@ fn a_solid_pattern_second_direction_boxes_stay_while_their_text_is_incomplete() 
 #[test]
 fn floating_pattern_fields_clear_the_primary_and_secondary_spacing_and_extent_grips() {
     let mut h = Harness::new();
+    h.app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     h.app.home.open = false;
     h.call("ui.resize", json!({"width":1600,"height":1200}));
     h.call("ui.prefs", json!({"language":"en","look_at_anim":false}));

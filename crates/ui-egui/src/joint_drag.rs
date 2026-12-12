@@ -167,18 +167,10 @@ fn on_the_design(app: &SolveApp) -> bool {
 }
 
 /// Begin a drag on the part under `p` when joints place it and leave it free to move (it is
-/// neither grounded nor fixed to what is). True when the press is on such a part. Parts move only
-/// in Assemble mode (#28099): outside it the press starts no drag and the part stays put (Drive
-/// Joints and the joint's own handles still move it).
+/// neither grounded nor fixed to what is). True when the press is on such a part. This works in and
+/// out of Assemble mode: only loose moves (`occurrence_drag`) wait for the mode (#28099), and a
+/// part its joints hold moves only as far as they allow, so it never leaves its place by accident.
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
-    let began = begin(app, proj, p);
-    if began && !app.session.assembling() {
-        app.viewport.joint_drag = None;
-    }
-    began
-}
-
-fn begin(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
     let Some(path) = crate::dialogs_assembly::placement_of_body(s, &body) else { return false };
@@ -578,18 +570,20 @@ mod tests {
         (h, end, a, b)
     }
 
-    /// Outside Assemble mode (#28099) a drag on the hinged arm moves nothing: no joint drag, no undo
-    /// step, the arm where it was.
+    /// Outside Assemble mode a drag on the hinged arm still turns it about its hinge, in one undo
+    /// step: only loose moves wait for the mode (#28099).
     #[test]
-    fn outside_assemble_mode_a_drag_on_a_jointed_part_moves_nothing() {
+    fn outside_assemble_mode_a_jointed_part_turns_about_its_joint() {
         let (mut h, end, a, b) = hinged_arm();
         run(&mut h, "assemble.finish", json!({}));
+        assert!(!h.app.session.assembling());
         let undo = h.app.session.undo.len();
         press_and_move(&mut h, a, b);
-        assert!(h.app.viewport.joint_drag.is_none(), "no joint drag");
+        assert!(h.app.viewport.joint_drag.is_some(), "a joint drag");
         release(&mut h, b);
-        assert!(arm_at(&h, end).dist(end) < 1e-9, "{:?}", arm_at(&h, end));
-        assert_eq!(h.app.session.undo.len(), undo);
+        let moved = arm_at(&h, end);
+        assert!(moved.dist(Vec3::new(0.0, 55.0, 10.0)) < 1.0, "{moved:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1);
     }
 
     /// Press at `a` and move to `b` in 12 frames, holding the button there.

@@ -233,11 +233,15 @@ fn is_k_factor_unfold(s: &str) -> bool {
     UnfoldMethod::parse(s) == Some(UnfoldMethod::KFactor)
 }
 
+/// The built-in steel rule's name. A feature may name it (`sheet.flange`'s `rule`) in a design
+/// that does not hold it.
+pub const STEEL_RULE_NAME: &str = "Steel (mm)";
+
 impl SheetRule {
     /// Default: Steel (mm), 2.5 mm, K 0.44, bend radius = Thickness.
     pub fn steel() -> SheetRule {
         SheetRule {
-            name: "Steel (mm)".into(),
+            name: STEEL_RULE_NAME.into(),
             thickness: "2.5 mm".into(),
             k_factor: "0.44".into(),
             bend_radius: "Thickness".into(),
@@ -485,13 +489,36 @@ const MAX_SHEET_THICKNESS: f64 = 1e4;
 pub(crate) const MIN_CORNER_GAP: f64 = 0.01;
 
 impl Document {
-    /// A rule by name, the active one, or the default steel rule.
+    /// A rule by name, the active one, or the default steel rule. The built-in steel rule's name
+    /// is that rule even where the design has rules of its own, unless one of them has its name.
     pub fn sheet_rule(&self, name: Option<&str>) -> SheetRule {
         let want = name.or(self.sheet.active.as_deref());
-        want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n))
-            .or_else(|| self.sheet.rules.first())
-            .cloned()
-            .unwrap_or_else(SheetRule::steel)
+        if let Some(rule) = want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n)) {
+            return rule.clone();
+        }
+        if want == Some(STEEL_RULE_NAME) {
+            return SheetRule::steel();
+        }
+        self.sheet.rules.first().cloned().unwrap_or_else(SheetRule::steel)
+    }
+
+    /// The names of the sheet metal features whose rule `sheet_rule` finds is `name`: those that
+    /// name it, and those that name none while it is the rule they fall back to.
+    pub fn sheet_rule_users(&self, name: &str) -> Vec<String> {
+        self.features
+            .iter()
+            .filter_map(|f| {
+                let rule = match &f.kind {
+                    crate::FeatureKind::SheetBase { rule, .. }
+                    | crate::FeatureKind::SheetContour { rule, .. }
+                    | crate::FeatureKind::SheetConvert { rule, .. }
+                    | crate::FeatureKind::SheetSurfaceConvert { rule, .. }
+                    | crate::FeatureKind::SheetRecognize { rule, .. } => rule,
+                    _ => return None,
+                };
+                (self.sheet_rule(rule.as_deref()).name == name).then(|| f.name.clone())
+            })
+            .collect()
     }
 
     /// Evaluate a rule: `Thickness` in its expressions is the rule's thickness, even where the

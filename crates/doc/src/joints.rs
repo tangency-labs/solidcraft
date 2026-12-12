@@ -18,7 +18,7 @@ use cad_geom::det;
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::LazyCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -658,6 +658,26 @@ impl ModelState {
                 out.push(b.name.as_str());
             }
         }
+        if let Snap::Axis { axis, .. } = &o.snap
+            && let AxisRef::Target(AxisTarget::Geo { geo }) = axis.as_ref()
+        {
+            let body_name: Option<&str> = match geo {
+                crate::construct::GeoRef::Edge { at, name } => name
+                    .as_deref()
+                    .and_then(|n| crate::construct::named_edge_pick(self, *at, n).map(|(b, ..)| b))
+                    .or_else(|| crate::construct::saved_edge(self, *at, name).map(|(b, _)| b))
+                    .and_then(|b| self.body(&b))
+                    .map(|b| b.name.as_str()),
+                crate::construct::GeoRef::Face { .. } => crate::construct::face_pick(self, geo).ok().map(|(b, _)| b.name.as_str()),
+                crate::construct::GeoRef::PlacedEdge { body, .. } => self.body(body).map(|b| b.name.as_str()),
+                _ => None,
+            };
+            if let Some(name) = body_name
+                && !out.contains(&name)
+            {
+                out.push(name);
+            }
+        }
         out
     }
 }
@@ -901,6 +921,27 @@ impl RefShape {
             Snap::Edge { .. } => RefShape::Edge,
             Snap::Point { .. } | Snap::SketchPoint { .. } => RefShape::Point,
         }
+    }
+
+    /// The shape of a joint origin's snap against the current model state: a circular or arc edge
+    /// axis carrying a rim centre (`pick: Some(_)`) counts as [`RefShape::Round`] so `Insert`
+    /// accepts it while continuing to reject datum axes and straight edges.
+    pub fn of_in(st: &ModelState, snap: &Snap) -> RefShape {
+        if let Snap::Axis { axis, pick: Some(_), .. } = snap
+            && let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Edge { at, name } }) = axis.as_ref()
+        {
+            let found = name
+                .as_deref()
+                .and_then(|n| crate::construct::named_edge_pick(st, *at, n).map(|(b, e, _)| (b, e)))
+                .or_else(|| crate::construct::saved_edge(st, *at, name));
+            if let Some((body, edge)) = found
+                && let Some(b) = st.body(&body)
+                && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
+            {
+                return RefShape::Round;
+            }
+        }
+        RefShape::of(snap)
     }
 }
 
@@ -1808,7 +1849,21 @@ fn axis_ref(doc: &Document, st: &ModelState, occurrence: u64, side: (u64, &[u64]
         }
         AxisRef::Target(AxisTarget::Geo { geo }) => {
             let ctx = crate::construct::Ctx { doc, vals: params.values(), st, depth: 0, component: comp };
-            crate::construct::line(&ctx, geo)
+            let (origin, dir) = crate::construct::line(&ctx, geo)?;
+            let offset = match geo {
+                crate::construct::GeoRef::Edge { at, name } => name
+                    .as_deref()
+                    .and_then(|n| crate::construct::named_edge_pick(st, *at, n).map(|(b, ..)| b))
+                    .or_else(|| crate::construct::saved_edge(st, *at, name).map(|(b, _)| b))
+                    .and_then(|b| st.body(&b))
+                    .and_then(|b| doc.model_body_offset(b)),
+                crate::construct::GeoRef::Face { .. } => crate::construct::face_pick(st, geo).ok().and_then(|(b, _)| doc.model_body_offset(b)),
+                _ => None,
+            };
+            Ok(match offset {
+                Some(m) => (apply_point(m, origin), apply_vector(m, dir)),
+                None => (origin, dir),
+            })
         }
     }
 }
@@ -3981,14 +4036,41 @@ fn snap_names(doc: &Document, snap: &Snap, out: &mut Vec<String>) {
     }
 }
 
+/// What the conflicts of one solve ask of the design, looked up once for all of them: searching
+/// it for each conflict made a solve of many take seconds. Where an id comes more than once, the
+/// name is the first's and any of them grounds it, as a search finds.
+struct ConflictLookups<'a> {
+    names: HashMap<u64, &'a str>,
+    grounded: HashSet<u64>,
+    joints: HashSet<u64>,
+}
+
+impl<'a> ConflictLookups<'a> {
+    fn of(doc: &'a Document) -> Self {
+        let mut names = HashMap::new();
+        for o in &doc.occurrences {
+            names.entry(o.id).or_insert(o.name.as_str());
+        }
+        let grounded = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
+        ConflictLookups { names, grounded, joints: doc.assembly.joints.iter().map(|j| j.id).collect() }
+    }
+
+    fn name(&self, occurrence: u64) -> Option<String> {
+        self.names.get(&occurrence).map(|n| (*n).to_string())
+    }
+
+    /// [`both_held`] of `j`.
+    fn both_held(&self, j: &Joint) -> Option<String> {
+        held_why(j, |o| self.grounded.contains(&o), |o| self.name(o))
+    }
+}
+
 /// The loop behind the conflict of closing joint `j`: its joints, occurrences and origins, named.
-fn conflict_detail(doc: &Document, tree: &Tree, j: &Joint, kind: ConflictKind, why: &str) -> ConflictDetail {
-    let occ_name = |o: u64| -> String {
-        if o == 0 { "root".to_string() } else { doc.occurrences.iter().find(|x| x.id == o).map_or_else(|| o.to_string(), |x| x.name.clone()) }
-    };
+fn conflict_detail(doc: &Document, found: &ConflictLookups, tree: &Tree, j: &Joint, kind: ConflictKind, why: &str) -> ConflictDetail {
+    let occ_name = |o: u64| -> String { if o == 0 { "root".to_string() } else { found.name(o).unwrap_or_else(|| o.to_string()) } };
     let (occ_ids, mut joint_ids) = loop_members(tree, j.id);
     // The rigid groups' own joints have no id of the design's to be addressed by: left out.
-    joint_ids.retain(|id| doc.assembly.joints.iter().any(|x| x.id == *id));
+    joint_ids.retain(|id| found.joints.contains(id));
     let joints: Vec<(u64, String)> =
         joint_ids.iter().map(|id| (*id, tree.joints.get(id).map_or_else(|| id.to_string(), |x| x.name.clone()))).collect();
     let occurrences: Vec<(u64, String)> = occ_ids.iter().map(|o| (*o, occ_name(*o))).collect();
@@ -4022,14 +4104,17 @@ fn conflict_detail(doc: &Document, tree: &Tree, j: &Joint, kind: ConflictKind, w
 /// occurrences (`None` otherwise): "both its parts are grounded (Bin:1, Cover:1), so it can move
 /// neither".
 pub fn both_held(doc: &Document, j: &Joint) -> Option<String> {
-    let (a, b) = (j.a.occurrence, j.b.occurrence);
     let grounded = |o: u64| doc.occurrences.iter().any(|x| x.id == o && x.grounded);
+    held_why(j, grounded, |o| doc.occurrences.iter().find(|x| x.id == o).map(|x| x.name.clone()))
+}
+
+/// [`both_held`], with the design's occurrences asked for as the caller has them.
+fn held_why(j: &Joint, grounded: impl Fn(u64) -> bool, named: impl Fn(u64) -> Option<String>) -> Option<String> {
+    let (a, b) = (j.a.occurrence, j.b.occurrence);
     if a == b || !(a == 0 || grounded(a)) || !(b == 0 || grounded(b)) {
         return None;
     }
-    let name = |o: u64| {
-        if o == 0 { "the root".to_string() } else { doc.occurrences.iter().find(|x| x.id == o).map_or_else(|| o.to_string(), |x| x.name.clone()) }
-    };
+    let name = |o: u64| if o == 0 { "the root".to_string() } else { named(o).unwrap_or_else(|| o.to_string()) };
     let held = if a == 0 || b == 0 { "held in place" } else { "grounded" };
     Some(format!("both its parts are {held} ({}, {}), so it can move neither", name(a), name(b)))
 }
@@ -4109,6 +4194,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
             }
         }
     }
+    let found = LazyCell::new(|| ConflictLookups::of(doc));
     for id in &closing {
         let Some(j) = tree.joints.get(id) else { continue };
         let (Some(ta), Some(tb)) = (placed.get(&j.a.occurrence), placed.get(&j.b.occurrence)) else { continue };
@@ -4118,12 +4204,12 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
         if dt > CONFLICT_MM || da > CONFLICT_RAD {
             // Two grounded parts (or a grounded part and the root) close a loop with nothing on
             // it to move: that, not the other joints, is why it doesn't hold (#12867).
-            let held_by = both_held(doc, j);
+            let held_by = found.both_held(j);
             let why =
                 held_by.clone().unwrap_or_else(|| format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()));
             if analysis != Analysis::Placement {
                 let kind = if held_by.is_some() { ConflictKind::BothPartsHeld } else { ConflictKind::OverConstrainedLoop };
-                sol.conflict_details.push(conflict_detail(doc, &tree, j, kind, &why));
+                sol.conflict_details.push(conflict_detail(doc, &found, &tree, j, kind, &why));
             }
             sol.conflicts.push((j.id, j.name.clone(), why));
         } else if stuck.contains(id) {
@@ -4131,7 +4217,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
             // driven a full turn ends where it started).
             let why = "the loop can't stay closed on the way to these values";
             if analysis != Analysis::Placement {
-                sol.conflict_details.push(conflict_detail(doc, &tree, j, ConflictKind::LoopCannotStayClosed, why));
+                sol.conflict_details.push(conflict_detail(doc, &found, &tree, j, ConflictKind::LoopCannotStayClosed, why));
             }
             sol.conflicts.push((j.id, j.name.clone(), why.into()));
         }
@@ -4826,7 +4912,10 @@ pub use reach::ball_values_from_rotation_vector;
 
 #[path = "joints_face.rs"]
 mod face;
-pub use face::{between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
+pub use face::{
+    between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at, round_end_at,
+    round_ends_at, round_face_end_near,
+};
 #[path = "joints_relations.rs"]
 mod relations;
 

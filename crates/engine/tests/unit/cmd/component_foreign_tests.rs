@@ -302,6 +302,80 @@ fn components_pasted_at_the_origin_keep_their_own_origins() {
     assert!(is_b.min.dist(was_b.min + shift) < 1e-6 && is_b.max.dist(was_b.max + shift) < 1e-6, "{was_b:?} vs {is_b:?}");
 }
 
+/// A sheet metal part pasted from another design keeps the thickness of its rule: the rule
+/// comes along where this design would give it another, and this design's default stays.
+#[test]
+fn a_sheet_metal_part_brings_its_rule_from_another_design() {
+    let mut source = design("Bracket");
+    let (part, at) = created(&mut source, "Sheet");
+    run(&mut source, "parameters.add", json!({"name": "gauge", "expression": "6 mm"}));
+    run(&mut source, "sheet.manage_rules", json!({"name": "Thick", "thickness": "gauge", "active": true}));
+    run(&mut source, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 10]}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "sheet.flange", json!({"sketch": "Base"}));
+    assert!((volume(&mut source, part) - 1800.0).abs() < 1e-6);
+    run(&mut source, "component.activate", json!({"component": 0}));
+    let pasted = |s: &mut Session| {
+        run(s, "component.paste_from_design", json!({}));
+        let id = s.doc.components.iter().rfind(|c| c.name.starts_with("Sheet")).unwrap().id;
+        assert!((volume(s, id) - 1800.0).abs() < 1e-6);
+    };
+
+    // The rule's parameter comes with it.
+    let mut s = design("Frame");
+    s.foreign_copy = copied(&source, vec![at]);
+    pasted(&mut s);
+    assert_eq!(s.doc.sheet_rule(None).name, "Steel (mm)", "this design's default stays");
+    assert!(s.doc.param("gauge").is_some());
+
+    // A different rule and parameter of those names here stay as they are.
+    let mut s = design("Other");
+    run(&mut s, "parameters.add", json!({"name": "gauge", "expression": "1 mm"}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "3 mm", "active": true}));
+    s.foreign_copy = copied(&source, vec![at]);
+    pasted(&mut s);
+    assert_eq!(s.doc.sheet_rule(None).thickness, "3 mm");
+    assert_eq!(s.doc.sheet_rule(Some("Thick (2)")).thickness, "gauge_2");
+
+    // Pasted again, the same rule serves: no second copy of it.
+    run(&mut source, "sheet.manage_rules", json!({"name": "Thick", "thickness": "6 mm"}));
+    let mut s = design("Again");
+    s.foreign_copy = copied(&source, vec![at]);
+    pasted(&mut s);
+    pasted(&mut s);
+    assert_eq!(s.doc.sheet.rules.len(), 2);
+
+    // A part here still names a deleted rule: the pasted one does not take its name.
+    // `sheet.manage_rules` refuses to delete a rule a part uses, so the rule goes as it went from
+    // a design saved before that refusal.
+    let mut s = design("Deleted");
+    let (own, _) = created(&mut s, "Own");
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "3 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Plate", "rule": "Thick"}));
+    s.doc_mut().sheet.rules.retain(|r| r.name != "Thick");
+    s.refresh();
+    let before = volume(&mut s, own);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    pasted(&mut s);
+    assert!((volume(&mut s, own) - before).abs() < 1e-6);
+
+    // A rule that reads a parameter of a feature left behind is refused by name.
+    run(&mut source, "component.create", json!({"name": "Block"}));
+    run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 2}));
+    let outside = source.doc.features.last().unwrap().param_names[0].clone();
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "sheet.manage_rules", json!({"name": "Thick", "bend_radius": outside}));
+    let mut s = design("Outside");
+    s.foreign_copy = copied(&source, vec![at]);
+    let refused = s.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains(&format!("reads {outside}")), "{refused}");
+}
+
 /// A physical material the copied design defines comes along with the bodies made of it, so
 /// they weigh what they did. A different material of that name here stays as it is.
 #[test]
