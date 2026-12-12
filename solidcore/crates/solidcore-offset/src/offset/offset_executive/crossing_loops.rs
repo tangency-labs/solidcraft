@@ -82,12 +82,12 @@ use crate::geom::object::NotifyOperation;
 use crate::geom::point_set::PointContainment;
 use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::ANG_TOL_DEG;
-use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{are_same, brep_zone_tol_3d, SmallTopoType};
 use crate::geom::vector2d::Point2;
 use crate::intersect::api_intersectors::intersect_faces_read_only;
 use crate::intersect::point_class::{live_owned_surface_global_point_solve, PointClassType};
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO};
+use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -1273,13 +1273,12 @@ impl OffsetExecutive {
                 eu3::get_or_create_uv_trim_curve(kernel, b, edgeuse, false, false, true)?.status?;
                 let uv = present(eu::uv_trim_curve(b, edgeuse)?.0.cloned(), EU_NO_UV)?;
                 let e = edge_of(b, edgeuse)?;
-                // (not upstream) the trim spans its edge's interval to the effective zero the
-                // kernel holds parameter intervals to: a plate edge of a bored part runs over
-                // [6.5e-16, 40] and its trim over [2e-31, 40], the same span to rounding
-                if !uv
-                    .natural_interval()
-                    .are_equal(&b.edge(e)?.interval, EFF_ZERO)
-                {
+                // (not upstream, solidcraft#31543) the trim spans its edge's interval as the
+                // kernel compares a pcurve's interval with its edge's elsewhere
+                // (`trim_curve_spans`: each end to the scaled zero), not bit for bit: a plate
+                // edge of a bored part ran over [6.5e-16, 40] and its trim over [2e-31, 40]
+                let (trim, edge) = (uv.natural_interval(), b.edge(e)?.interval);
+                if !(are_same(trim.min(), edge.min()) && are_same(trim.max(), edge.max())) {
                     return Err(trim_interval_mismatch());
                 }
                 loop_of.push(ll);
