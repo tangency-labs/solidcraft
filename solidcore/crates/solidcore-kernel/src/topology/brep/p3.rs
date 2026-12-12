@@ -3584,7 +3584,11 @@ fn delete_face_in(
 ///
 /// Returns `(deleted_edges, deleted_vertices)` in first-seen order so callers can
 /// prune mate tables without repeating entity walks.
-pub(crate) fn delete_faces_batch(
+///
+/// # Errors
+///
+/// Returns topology or notification errors from face, wire-edge, vertex, or shell updates.
+pub fn delete_faces_batch(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,

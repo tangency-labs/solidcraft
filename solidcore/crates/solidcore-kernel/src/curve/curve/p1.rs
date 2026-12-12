@@ -1919,6 +1919,19 @@ fn drop_point_fast<O: Copy>(
             charge_query_work(k, Some(512 + 24), OP_GLOBAL)?;
             l.drop_point_fast(interval, op, point, tol, target_distance, handle)
         }
+        CurveKind::BSpline(_) => {
+            if let Some(l) = curve.single_linear_span(interval) {
+                charge_query_work(k, Some(512 + 24), OP_GLOBAL)?;
+                l.drop_point_fast(interval, op, point, tol, target_distance, handle)
+            } else {
+                Err(SolidError::curve(
+                    "curve::curve::p1::drop_point_fast",
+                    CurveFailure::FastDropUnavailable {
+                        reason: FastDropBlock::CurveKind,
+                    },
+                ))
+            }
+        }
         CurveKind::Ellipse(e) => e.drop_point_fast(
             k,
             interval,

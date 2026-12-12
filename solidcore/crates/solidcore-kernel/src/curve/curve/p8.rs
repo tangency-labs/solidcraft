@@ -1160,14 +1160,40 @@ impl Curve {
             analytic: [None, None],
         };
 
-        // special case: Line/Line, Line/Ellipse, Ellipse/Ellipse intersections
-        if self.is_analytic() && other.is_analytic() {
+        // special case: Line/Line, Line/Ellipse, Ellipse/Ellipse intersections,
+        // plus Line/Line pairs where one or both sides are a single degree-1 B-spline span.
+        let self_linear = (!same_curve && !self.is_analytic())
+            .then(|| self.single_linear_span(interval).map(Self::from))
+            .flatten();
+        let other_linear = (!same_curve && !other.is_analytic())
+            .then(|| other.single_linear_span(other_interval).map(Self::from))
+            .flatten();
+        let promoted_line_pair = (self_linear.is_some() || other_linear.is_some())
+            && matches!(
+                self_linear.as_ref().unwrap_or(self).kind(),
+                CurveKind::Line(_)
+            )
+            && matches!(
+                other_linear.as_ref().unwrap_or(other).kind(),
+                CurveKind::Line(_)
+            );
+        if (self.is_analytic() && other.is_analytic()) || promoted_line_pair {
+            let a_analytic = if promoted_line_pair {
+                self_linear.as_ref().unwrap_or(self)
+            } else {
+                self
+            };
+            let b_analytic = if promoted_line_pair {
+                other_linear.as_ref().unwrap_or(other)
+            } else {
+                other
+            };
             // get Line/Line intersection
             let r = analytic_curve_intersect(
                 k,
-                AnalyticOperand::Curve(self),
+                AnalyticOperand::Curve(a_analytic),
                 interval,
-                AnalyticOperand::Curve(other),
+                AnalyticOperand::Curve(b_analytic),
                 other_interval,
                 dist_tol,
                 contact_tol,

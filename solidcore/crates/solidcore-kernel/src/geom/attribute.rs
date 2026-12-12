@@ -1381,6 +1381,16 @@ impl AttributeStore {
         self.lists.get(&obj).cloned().unwrap_or_default()
     }
 
+    /// Whether `h` is live and attached to `obj`'s attribute list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `h` is not live.
+    pub fn has_attribute(&self, obj: ObjectKey, h: AttributeHandle) -> Result<bool> {
+        let _ = self.attr(h, "geom::attribute::AttributeStore::has_attribute")?;
+        Ok(self.lists.get(&obj).is_some_and(|list| list.contains(&h)))
+    }
+
     /// `FindAttribute(lAttributeID)`: the first attribute in the object's list with
     /// that id.
     #[must_use]

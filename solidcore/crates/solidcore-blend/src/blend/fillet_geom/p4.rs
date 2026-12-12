@@ -650,6 +650,12 @@ pub trait IntersectionTopologyContext {
     /// # Errors
     /// Missing attribute or unresolvable users.
     fn attribute_edges(&self) -> Result<Vec<EdgeId>>;
+    /// Whether `edge` is a live user of the executive's edge attribute.
+    /// # Errors
+    /// Missing attribute or unresolvable users.
+    fn has_attribute_edge(&self, edge: EdgeId) -> Result<bool> {
+        Ok(self.attribute_edges()?.contains(&edge))
+    }
     /// Attach the marker, run the body, and clean up on every return. Rail scopes
     /// also restore the previous editing flag after the body.
     /// # Errors
@@ -2870,7 +2876,6 @@ impl FilletBrep {
             for rail in rails {
                 let face = self.fillet_edge(rail)?.original_face();
                 let managed_edge = self.fillet_edge(rail)?.fillet_brep_edge();
-                let users = context.attribute_edges()?;
                 let curve = self
                     .brep()
                     .edge(rail)?
@@ -2884,7 +2889,7 @@ impl FilletBrep {
                 let (Some(face), Some(managed_edge)) = (face, managed_edge) else {
                     continue;
                 };
-                if !users.contains(&managed_edge) {
+                if !context.has_attribute_edge(managed_edge)? {
                     continue;
                 }
                 context.with_rail_base(target, solver_id, ii, |context, target| {
@@ -2938,13 +2943,15 @@ impl FilletBrep {
             })?;
             let face = self.fillet_edge(edge)?.original_face();
             let managed_edge = self.fillet_edge(edge)?.fillet_brep_edge();
-            let users = context.attribute_edges()?;
             let Some(face) = face else {
                 continue;
             };
-            let Some(managed_edge) = managed_edge.filter(|edge| users.contains(edge)) else {
+            let Some(managed_edge) = managed_edge else {
                 continue;
             };
+            if !context.has_attribute_edge(managed_edge)? {
+                continue;
+            }
             context.with_face_scope(
                 target,
                 face,

@@ -1943,6 +1943,11 @@ impl Curve {
         desired_accuracy: f64,
         owner_zone_tol_3d: Option<f64>,
     ) -> Result<f64> {
+        if let Some(line) = self.single_linear_span(interval) {
+            let p0 = line.evaluate_point(interval.min());
+            let p1 = line.evaluate_point(interval.max());
+            return Ok(p0.distance(p1));
+        }
         // Now compute a reasonable a chord height tolerance based on
         // approximate total size of the curve.
         // Sample at 5 points to get an Idea of how big the curve is.
