@@ -4133,7 +4133,7 @@ fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reo
     assert!(rec.native, "frozen valid body must set native: true");
     let st = s.model.state();
     let mb = st.body("Block").unwrap();
-    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(None)));
+    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(solidcraft_kernel::Checked::Passed)));
 
     let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
     let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();

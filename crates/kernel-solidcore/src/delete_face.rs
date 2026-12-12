@@ -890,10 +890,11 @@ fn stopped() -> bool {
 /// (the edit's first operand) as it was; an edge unless its history takes it whole from one edge
 /// of `input` with the same curve, interval, tolerance, number of uses and end vertices. An
 /// unchanged edge between faces whose surfaces the edit keeps passes the check again. The whole
-/// check where `result` has no history to say which. A check that cannot run is the error why,
-/// never a pass.
+/// check where `result` has no history to say which. A check that cannot run, or does not run
+/// because SMLib refuses `result` ([`crate::validation::Checked::gate`]), is the error why, never
+/// a pass.
 fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validation::CheckFailure>> {
-    let Some(history) = result.history() else { return crate::validation::failing_check(result) };
+    let Some(history) = result.history() else { return crate::validation::failing_check(result)?.gate() };
     let (before, after) = (input.record(), result.record());
     let mut faces: BTreeSet<usize> = history
         .faces
@@ -922,7 +923,7 @@ fn checked_locally(input: &Body, result: &Body) -> Result<Option<crate::validati
         }
     }
     let faces: Vec<usize> = faces.into_iter().collect();
-    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)? {
+    if let Some(failure) = crate::validation::failing_check_local(result, &faces, &edges)?.gate()? {
         return Ok(Some(failure));
     }
     crossing_loop(result, &faces)
@@ -2004,7 +2005,7 @@ mod tests {
         for radius in [6.0, 12.0] {
             assert_eq!(healed.classify_point(Vec3::new(radius, 0.0, 8.0)).unwrap(), crate::PointClass::OnBoundary);
         }
-        assert!(crate::failing_check(&healed).unwrap().is_none());
+        assert!(crate::failing_check(&healed).unwrap().passed());
         let expected = 8.0 * (12.0 * 12.0 - 6.0 * 6.0) * std::f64::consts::PI;
         let measured = healed.volume_at(1e-8).unwrap();
         assert!((measured - expected).abs() < 1e-6, "{measured} vs {expected}");
@@ -2458,7 +2459,7 @@ mod tests {
         let round = faces_where(&rounded, |p| ((p.x - 2.0).det_hypot(p.y + 24.5) - 2.0).abs() < 1e-2);
         assert_eq!(round.len(), 1, "{round:?}");
         let back = delete_faces(&rounded, &round).unwrap();
-        assert!(crate::failing_check(&back).unwrap().is_none(), "{:?}", crate::failing_check(&back));
+        assert!(crate::failing_check(&back).unwrap().passed(), "{:?}", crate::failing_check(&back));
         let want = 37.0 * 26.0 / 2.0 * 50.0 + 20.0 * 5.0 * 26.0;
         assert!((volume(&back) - want).abs() < 1e-9 * want, "{} against {want}", volume(&back));
     }
@@ -2561,7 +2562,7 @@ mod tests {
         assert!((pocketed.volume_at(1e-8).unwrap() - pocket_plate_volume()).abs() < 1e-6, "{}", pocketed.volume_at(1e-8).unwrap());
         let round = pocket_round(&pocketed, 3.0, 17.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
 
         let width = |x: f64| {
             let top = (15.0 + (25.0 - (x - 5.0).det_powi(2)).max(0.0).sqrt()).min(19.0);
@@ -2599,7 +2600,7 @@ mod tests {
         let pocketed = plate_with_a_pocket();
         let round = pocket_round(&pocketed, 3.0, 3.0);
         let healed = delete_faces(&pocketed, &round).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         assert_eq!(healed.face_count() + 1, pocketed.face_count());
         let want = pocket_plate_volume() - (4.0 - std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
@@ -2670,6 +2671,21 @@ mod tests {
         assert!(delete_faces(&pocketed, &round).is_ok());
     }
 
+    /// The pocket round at (3, 3), which heals when SMLib's check of the heal runs and passes, is
+    /// refused where SMLib's check does not run on the healed part (SMLib refuses it): a heal
+    /// nobody checked is never kept as if it passed, and the wedge it then tries is not kept
+    /// either, for the same reason.
+    #[test]
+    fn a_planar_heal_smlib_does_not_check_is_refused() {
+        let pocketed = plate_with_a_pocket();
+        let round = pocket_round(&pocketed, 3.0, 3.0);
+        let err = crate::validation::with_check_refused(|| delete_faces(&pocketed, &round)).unwrap_err();
+        let why = err.to_string();
+        assert!(why.contains("could not be checked against the rest of the part"), "{why}");
+        assert!(why.contains("SMLib's check did not run") && why.contains("refused for a test"), "{why}");
+        assert!(delete_faces(&pocketed, &round).is_ok(), "checked, the heal is kept as before");
+    }
+
     /// The round at (3, 17), whose planar heal fails its check and is closed by the wedge
     /// ([`deleting_a_pocket_round_whose_sharp_corner_breaks_through_the_side`]), is refused where
     /// the wedge's loop check cannot run. The planar heal's result fails SMLib's local check
@@ -2730,7 +2746,7 @@ mod tests {
     fn deleting_an_inner_round_of_a_bracket_restores_its_sharp_corner() {
         let bracket = rounded_bracket(10.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let want = 18560.0 - 40.0 * (100.0 - 25.0 * std::f64::consts::PI);
         assert!((healed.volume_at(1e-8).unwrap() - want).abs() < 1e-6, "{} against {want}", healed.volume_at(1e-8).unwrap());
     }
@@ -2753,7 +2769,7 @@ mod tests {
     fn deleting_an_inner_round_whose_sharp_corner_lies_past_the_outer_round_leaves_the_two_legs() {
         let bracket = rounded_bracket(18.0);
         let healed = delete_faces(&bracket, &inner_round(&bracket)).unwrap();
-        assert!(crate::failing_check(&healed).unwrap().is_none(), "{:?}", crate::failing_check(&healed));
+        assert!(crate::failing_check(&healed).unwrap().passed(), "{:?}", crate::failing_check(&healed));
         let edge = |u: f64| (u * (324.0 - u * u).sqrt() + 324.0 * (u / 18.0).det_asin()) / 2.0;
         let meet = -(128.0f64.sqrt());
         let lobe = 14.0 * (meet + 14.0) - (edge(meet) - edge(-14.0));
