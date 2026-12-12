@@ -2577,6 +2577,58 @@ fn shared_session_allows_document_activate_and_close_while_per_tab_refuses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A turn that opened saved designs behind the shown one closes them all by `document` at its end,
+/// the last one opened included: that is the tab the turn is attached to, and closing it was
+/// refused as "an Assistant turn is working on it" while every other tab closed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_closes_every_background_tab_it_opened_including_its_own() {
+    for shared in [false, true] {
+        let (mut app, tools_tx) = app_in_a_turn();
+        let ctx = egui::Context::default();
+        app.agent_chat.running_kind = Some(agents::Kind::Acp);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = shared;
+        let main_id = app.session.document_id.clone();
+        let mut opened = Vec::new();
+        for _ in 0..3 {
+            let mut design = solidcraft_engine::Session::default();
+            design.mark_saved();
+            opened.push(design.document_id.clone());
+            crate::documents::open_tab_behind(&mut app, design).unwrap();
+            // As a design the turn opens behind the shown one: the turn goes on in that tab.
+            let tab = app.docs.slot(app.docs.active + 1).expect("opened tab").tab;
+            crate::agent_chat::rebind_turn_to_background_tab(&mut app, tab);
+        }
+        let turn = app.agent_chat.active_turn().unwrap();
+
+        let pump = |app: &mut SolveApp, rx: Receiver<Value>| -> Value {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                pump_tools(app);
+                app.poll_control_jobs(&ctx);
+                app.drain_control(&ctx);
+                if let Ok(v) = rx.try_recv() {
+                    return v;
+                }
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for assistant tool reply");
+                std::thread::yield_now();
+            }
+        };
+        for id in &opened {
+            let params = json!({"document_id": id, "then_activate": main_id});
+            let closed = pump(&mut app, ask(&tools_tx, "engine.execute", json!({"document": id, "command": "document.close", "params": params})));
+            assert_eq!(closed["ok"], true, "shared {shared}: {closed}");
+            assert_eq!(closed["result"]["closed_document_id"], json!(id), "shared {shared}: {closed}");
+        }
+        assert_eq!(app.docs.count(), 1, "shared {shared}");
+        assert_eq!(app.session.document_id, main_id, "shared {shared}");
+        assert_eq!(app.docs.closing_busy, None, "shared {shared}: no confirmation is asked");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "shared {shared}: the turn goes on");
+        assert_eq!(app.agent_chat.target_tab(), Some(app.docs.current_tab()), "shared {shared}: in the tab shown");
+    }
+}
+
 /// With `agent_shared_session` enabled (Part of #23624), `component.edit_in_place` and
 /// `component.finish_edit` execute mid-turn without deferring or cancelling the active turn, and
 /// update the parent assembly's linked component; per-tab mode still defers them until turn end.

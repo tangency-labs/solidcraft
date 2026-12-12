@@ -1,1 +1,0 @@
-split: trace cylinder intersections from a grazing boundary corner so the crossing reaches the corner
