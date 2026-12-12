@@ -1502,7 +1502,10 @@ fn match_junction(
         return Err(not_one());
     };
     // the curvature vector `(d1 x d2) x d1 / |d1|^4`, the same either way along the curve
-    let curvature = |d1: Vec3, d2: Vec3, speed: f64| d1.cross(d2).cross(d1) / speed.powi(4);
+    let curvature = |d1: Vec3, d2: Vec3, speed: f64| {
+        let square = speed * speed;
+        d1.cross(d2).cross(d1) / (square * square)
+    };
     // both unit tangents pointing from the survivor into the deleted curve
     let s_out = if survivor_end { s_unit } else { -s_unit };
     let d_in = if deleted_end { -d_unit } else { d_unit };
@@ -5992,10 +5995,7 @@ mod tests {
             arc,
             true,
         );
-        assert!(
-            crate::topology::vertex::is_topological_vertex_between_curves(&k, &mut b, joint)
-                .unwrap()
-        );
+        assert!(vertex::is_topological_vertex_between_curves(&k, &mut b, joint).unwrap());
         let original = brep_bytes(&k, &b);
         remove_topological_joins_between_curves(&mut k, &mut b, &[joint]).unwrap();
         assert!(b.vertex(joint).is_ok());
