@@ -18,6 +18,168 @@ use super::*;
 /// The seed every test drawing's ids come from.
 const SEED: u64 = 3890;
 
+#[test]
+fn a_drawing_keeps_an_independent_complete_profile_copy() {
+    let mut original = plate();
+    let saved = Arc::make_mut(&mut original.profile);
+    saved.version = 17;
+    saved.length_decimals = 4;
+    let mut copy = original.clone();
+    Arc::make_mut(&mut copy.profile).length_decimals = 6;
+    assert_eq!(original.profile.length_decimals, 4);
+    assert_eq!(copy.profile.length_decimals, 6);
+    assert_eq!(original.profile.differs_from_library(), Some((17, 1)));
+    for drawing in [original, copy] {
+        let value = file(&drawing);
+        let text = drawing.to_json().unwrap();
+        assert_eq!(*Drawing::from_json(&text).unwrap().profile, *drawing.profile);
+        assert_eq!(*Drawing::from_value(value.clone()).unwrap().profile, *drawing.profile);
+        let mut old = value;
+        old["format"] = json!(DRAWING.format_string(1));
+        old.as_object_mut().unwrap().remove("format_pending");
+        assert_eq!(*Drawing::from_value(old).unwrap().profile, *drawing.profile);
+    }
+}
+
+#[test]
+fn a_drawing_without_a_profile_gets_the_frozen_legacy_record() {
+    use crate::display_units::{DecimalMarker, Ties};
+    let legacy = crate::drafting_profile::DraftingProfile::legacy();
+    assert_eq!((&*legacy.id, legacy.version, &*legacy.name, &*legacy.edition), ("iso_decimal_point", 1, "ISO, decimal point", "ISO 129-1:2018"));
+    assert_eq!((legacy.length_decimals, legacy.angle_decimals, legacy.tolerance_decimals), (2, 2, 2));
+    assert_eq!(
+        (legacy.number.marker, legacy.number.groups, legacy.number.leading_zero, legacy.number.trailing_zeros, legacy.number.ties),
+        (DecimalMarker::Point, false, true, true, Ties::HalfEven)
+    );
+    assert_eq!(legacy.repeat, crate::tolerance::Repeat::Times);
+    assert!(legacy.general_tolerance.is_none());
+    let mut value = file(&plate());
+    value.as_object_mut().unwrap().remove("profile");
+    assert_eq!(*Drawing::from_json(&value.to_string()).unwrap().profile, legacy);
+    assert_eq!(*Drawing::from_value(value.clone()).unwrap().profile, legacy);
+    value["format"] = json!(DRAWING.format_string(1));
+    value.as_object_mut().unwrap().remove("format_pending");
+    let loaded = Drawing::from_json(&value.to_string()).unwrap();
+    assert_eq!(*loaded.profile, legacy);
+    assert_eq!(file(&loaded)["profile"], json!(legacy), "the whole legacy copy is written");
+}
+
+#[test]
+fn an_invalid_drawing_profile_is_refused_by_both_load_paths_and_save() {
+    let value = file(&plate());
+    for bad in [
+        Value::Null,
+        json!(["iso_decimal_point", 1, "ISO, decimal point", "ISO 129-1:2018", {}, 2, 2, 2, "times"]),
+        {
+            let mut p = value["profile"].clone();
+            p["number"] = json!(["point", false, true, true, "half_even"]);
+            p
+        },
+        {
+            let mut p = value["profile"].clone();
+            p["general_tolerance"] = json!({"by_decimals":["mm",[{"decimals":2,"deviation":0.1}],null]});
+            p
+        },
+        {
+            let mut p = value["profile"].clone();
+            p["general_tolerance"] = json!({"by_decimals":{"unit":"mm","linear":[[2,0.1]],"angle":null}});
+            p
+        },
+        json!("iso_decimal_point"),
+        json!({}),
+        {
+            let mut p = value["profile"].clone();
+            p["version"] = json!(0);
+            p
+        },
+        {
+            let mut p = value["profile"].clone();
+            p["length_decimals"] = json!(255);
+            p
+        },
+        {
+            let mut p = value["profile"].clone();
+            p["future"] = json!(true);
+            p
+        },
+        {
+            let mut p = value["profile"].clone();
+            p["number"]["future_rounding"] = json!({"mode":"review-only","nested":[1,{"unit":"mm"}]});
+            p
+        },
+    ] {
+        let mut v = value.clone();
+        v["profile"] = bad;
+        assert!(Drawing::from_json(&v.to_string()).is_err());
+        assert!(Drawing::from_value(v.clone()).is_err());
+        v["format"] = json!(DRAWING.format_string(1));
+        v.as_object_mut().unwrap().remove("format_pending");
+        assert!(Drawing::from_json(&v.to_string()).is_err());
+    }
+    let mut d = plate();
+    Arc::make_mut(&mut d.profile).version = 0;
+    assert!(d.validate().is_err() && d.to_json().is_err());
+}
+
+#[test]
+fn a_newer_drawing_profile_is_retained_whole_without_a_false_readable_copy() {
+    let mut value = file(&plate());
+    value["profile"]["future_count_position"] = json!("after");
+    let records = [
+        value["profile"].clone(),
+        json!(["iso_decimal_point", 1, "ISO, decimal point", "ISO 129-1:2018", {}, 2, 2, 2, "times"]),
+        {
+            let mut p = value["profile"].clone();
+            p.as_object_mut().unwrap().remove("future_count_position");
+            p["number"] = json!(["point", false, true, true, "half_even"]);
+            p
+        },
+        {
+            let mut p = value["profile"].clone();
+            p.as_object_mut().unwrap().remove("future_count_position");
+            p["number"]["future_rounding"] = json!({"mode":"review-only","nested":[1,{"unit":"mm"}]});
+            p
+        },
+    ];
+    for record in records {
+        value["profile"] = record;
+        for pending in [false, true] {
+            let mut future = value.clone();
+            if pending {
+                let mut applied = DRAWING.pending_names();
+                applied.push("future-profile-fields".into());
+                future["format_pending"] = json!(applied);
+            } else {
+                future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+            }
+            for mut d in [Drawing::from_json(&future.to_string()).unwrap(), Drawing::from_value(future.clone()).unwrap()] {
+                assert!(d.drafting_profile().unwrap_err().to_string().contains("newer SolidCraft"));
+                assert_eq!(file(&d)["profile"], value["profile"]);
+                d.name = "Other edits remain possible".into();
+                assert_eq!(file(&d)["profile"], value["profile"]);
+                let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+                assert_eq!(file(&reopened)["profile"], value["profile"]);
+                assert!(reopened.drafting_profile().is_err());
+                Arc::make_mut(&mut d.profile).version = 7;
+                assert!(d.validate().is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn template_instances_keep_independent_profile_snapshots() {
+    let mut d = plate();
+    Arc::make_mut(&mut d.profile).length_decimals = 4;
+    let saved = template::from_drawing(&d).unwrap();
+    let mut ids = IdSource::seeded(901);
+    let mut a = template::instantiate(&saved, "A", &BTreeSet::new(), &mut ids).unwrap();
+    let b = template::instantiate(&saved, "B", &BTreeSet::new(), &mut ids).unwrap();
+    Arc::make_mut(&mut a.profile).length_decimals = 6;
+    assert_eq!((d.profile.length_decimals, saved.profile.length_decimals, b.profile.length_decimals), (4, 4, 4));
+    assert_eq!(read(&file(&a)).unwrap().profile.length_decimals, 6);
+}
+
 /// A profile of its own: ISO 5457's filing margin and trimming marks, which the built-in leaves off.
 fn own_border() -> DrawingBorderProfile {
     DrawingBorderProfile { filing_margin: true, trimming_mark_mm: Some([10.0, 5.0]), ..DrawingBorderProfile::iso() }

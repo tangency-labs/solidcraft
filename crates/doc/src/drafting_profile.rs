@@ -47,6 +47,49 @@ impl Default for DraftingProfile {
 }
 
 impl DraftingProfile {
+    /// A saved or commanded profile is an object, including its nested struct records.
+    /// Serde's positional struct arrays are not this wire format: future representations must
+    /// remain unreadable and retained, rather than being silently normalized on save.
+    pub fn from_record(value: serde_json::Value) -> Result<Self> {
+        let object = value.as_object().ok_or_else(|| invalid("a drafting profile is an object"))?;
+        if object.get("number").is_some_and(|number| !number.is_object()) {
+            return Err(invalid("a drafting profile's number format is an object"));
+        }
+        if let Some(serde_json::Value::Object(tolerance)) = object.get("general_tolerance") {
+            for record in tolerance.values() {
+                let record = record.as_object().ok_or_else(|| invalid("a general tolerance record is an object"))?;
+                for key in ["linear", "ranges"] {
+                    if let Some(serde_json::Value::Array(rows)) = record.get(key)
+                        && rows.iter().any(|row| !row.is_object())
+                    {
+                        return Err(invalid("a general tolerance row is an object"));
+                    }
+                }
+            }
+        }
+        let profile: Self = serde_json::from_value(value).map_err(|e| invalid(&format!("invalid drafting profile: {e}")))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    /// Metadata for drawings saved before profiles. Kept literal, independent of later library
+    /// defaults. Merely storing this record does not change a drawing's rendered numbers.
+    pub fn legacy() -> Self {
+        use crate::display_units::Ties;
+        Self {
+            id: "iso_decimal_point".into(),
+            version: 1,
+            name: "ISO, decimal point".into(),
+            edition: "ISO 129-1:2018".into(),
+            number: NumberFormat { marker: DecimalMarker::Point, groups: false, leading_zero: true, trailing_zeros: true, ties: Ties::HalfEven },
+            length_decimals: 2,
+            angle_decimals: 2,
+            tolerance_decimals: 2,
+            repeat: Repeat::Times,
+            general_tolerance: GeneralTolerance::None,
+        }
+    }
+
     fn new(id: &str, name: &str, edition: &str, number: NumberFormat, repeat: Repeat) -> DraftingProfile {
         DraftingProfile {
             id: id.into(),

@@ -192,6 +192,10 @@ pub struct Drawing {
     /// The font family its text is set in, by name; empty: the built-in font.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub font: String,
+    /// A complete understood copy; consumers use [`Self::drafting_profile`] because an opaque
+    /// newer profile has a legacy placeholder here. No formatting defaults are wired yet.
+    #[serde(default = "legacy_profile", deserialize_with = "profile_record")]
+    pub profile: Arc<crate::drafting_profile::DraftingProfile>,
     /// The ISO 128 line group its lines are drawn in, unless a sheet or a view chooses another
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
@@ -272,6 +276,15 @@ pub struct Drawing {
     pub load_warnings: Vec<String>,
 }
 
+fn legacy_profile() -> Arc<crate::drafting_profile::DraftingProfile> {
+    Arc::new(crate::drafting_profile::DraftingProfile::legacy())
+}
+
+fn profile_record<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Arc<crate::drafting_profile::DraftingProfile>, D::Error> {
+    let value = Value::deserialize(d)?;
+    crate::drafting_profile::DraftingProfile::from_record(value).map(Arc::new).map_err(serde::de::Error::custom)
+}
+
 /// The fields a drawing's record has: anything else in a file is a newer build's.
 const RECORD_FIELDS: &[&str] = &[
     "format",
@@ -286,6 +299,7 @@ const RECORD_FIELDS: &[&str] = &[
     "updates",
     "language",
     "font",
+    "profile",
     "line_group",
     "text_height",
     "tangent_edges",
@@ -542,6 +556,7 @@ impl Drawing {
             updates: Updates::default(),
             language: language.into(),
             font: String::new(),
+            profile: Arc::new(crate::drafting_profile::DraftingProfile::default()),
             line_group: LineGroup::DEFAULT,
             text_height: DEFAULT_TEXT_MM,
             tangent_edges: None,
@@ -570,6 +585,15 @@ impl Drawing {
         };
         drawing.validate()?;
         Ok(drawing)
+    }
+
+    /// The understood saved profile. A newer opaque profile is retained for saving, never
+    /// reported or used as if the temporary legacy placeholder were the author's profile.
+    pub fn drafting_profile(&self) -> Result<&crate::drafting_profile::DraftingProfile> {
+        if self.newer_file.as_ref().is_some_and(|file| file.has_unread_profile()) {
+            return Err(DocError::Invalid("the drafting profile was saved by a newer SolidCraft; update SolidCraft to read or edit it".into()));
+        }
+        Ok(&self.profile)
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
@@ -979,6 +1003,7 @@ impl Drawing {
         require(is_language_tag(&self.language), || {
             format!("the language is not a BCP 47 tag of 2 to {MAX_LANGUAGE_CHARS} characters (such as `en` or `en-GB`)")
         })?;
+        self.profile.validate()?;
         solidcraft_sketch::check_family(&self.font).map_err(|e| DocError::Invalid(format!("the drawing's font: {e}")))?;
         require(TEXT_HEIGHT_MM.contains(&self.text_height), || {
             format!("the drawing's text height is {} to {} mm", TEXT_HEIGHT_MM.start(), TEXT_HEIGHT_MM.end())
@@ -1294,6 +1319,8 @@ struct DrawingWire<'a> {
     language: String,
     #[serde(default)]
     font: String,
+    #[serde(default = "legacy_profile", deserialize_with = "profile_record")]
+    profile: Arc<crate::drafting_profile::DraftingProfile>,
     #[serde(default)]
     line_group: LineGroup,
     #[serde(default = "default_text_mm")]
@@ -1362,6 +1389,7 @@ impl DrawingWire<'_> {
             updates: self.updates,
             language: self.language,
             font: self.font,
+            profile: self.profile,
             line_group: self.line_group,
             text_height: self.text_height,
             tangent_edges: self.tangent_edges,
