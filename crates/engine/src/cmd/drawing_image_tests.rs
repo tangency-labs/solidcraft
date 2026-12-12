@@ -394,3 +394,70 @@ fn placed_images_can_be_selected_and_deleted_with_shared_commands() {
     assert!(s.drawing("test").unwrap().has_object(id_a));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Explicit shared selection deletes a table and an image together. Its balloon survives,
+/// shared bytes stay on the other sheet, and one Undo/Redo restores the complete drawing.
+#[test]
+fn a_table_and_an_image_delete_together_with_one_undo_step() {
+    let bytes = png(32, 32);
+    let (dir, file) = on_disk("table-and-image-shared-delete", &bytes);
+    let (mut s, _, _, balloon, drawing) = crate::cmd::delete::sheet_objects();
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let table = s.execute("drawing.table.add", &json!({"sheet": first, "kind": "parts_list"})).unwrap()["table"].clone();
+    let table_id = ids::decode(table.as_str().unwrap()).unwrap();
+    s.execute("drawing.balloon.edit", &json!({"balloon": ids::encode(balloon), "set": {"parts_list": table}})).unwrap();
+    s.execute("drawing.sheet.add", &json!({"name": "Other"})).unwrap();
+    let second = ids::encode(s.drawing("test").unwrap().sheets[1].id);
+    let add = |s: &mut Session, sheet: &str| s.execute(ADD, &json!({"sheet": sheet, "file": file, "rect_mm": RECT})).unwrap()["image"].clone();
+    let a = add(&mut s, &first);
+    let b = add(&mut s, &second);
+    let a_id = ids::decode(a.as_str().unwrap()).unwrap();
+    let b_id = ids::decode(b.as_str().unwrap()).unwrap();
+    let before = s.drawing("test").unwrap().clone();
+    assert_eq!((before.tables.len(), before.sheet_images.len(), before.images.len()), (1, 2, 1));
+    assert_eq!(before.balloons.by_id(balloon).unwrap().parts_list, Some(table_id));
+    let kept = before.sheet_images.by_id(b_id).unwrap();
+    let asset = kept.image;
+    assert_eq!(before.sheet_images.by_id(a_id).unwrap().image, asset);
+    assert_eq!(before.images.by_id(asset).unwrap().data.to_vec(), bytes);
+
+    // Choose explicit IDs: this integration check does not decide the Select All default.
+    let item = |object: &Value| json!({"type": "drawing", "drawing": ids::encode(drawing), "object": object});
+    let items = json!([item(&table), item(&a)]);
+    s.execute("select.set", &json!({"items": items})).unwrap();
+    assert_eq!(s.selection.len(), 2);
+    let (doc, selection, undo, redo) = (s.doc.clone(), s.selection.clone(), s.undo.len(), s.redo.len());
+    let dry = s.execute("selection.delete", &json!({"items": items, "dry_run": true})).unwrap();
+    assert_eq!(dry["tables"], json!([table]));
+    assert_eq!(dry["images"], json!([a]));
+    assert!(Arc::ptr_eq(&doc, &s.doc));
+    assert_eq!(s.selection, selection);
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo));
+
+    let deleted = s.execute("selection.delete", &json!({"items": items})).unwrap();
+    assert_eq!(deleted, dry);
+    assert!(s.selection.is_empty());
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(s.undo.last().unwrap().part, Some(drawing));
+    assert!(s.redo.is_empty());
+    let after = s.drawing("test").unwrap().clone();
+    assert!(after.tables.by_id(table_id).is_none());
+    assert!(after.sheet_images.by_id(a_id).is_none());
+    assert_eq!(after.sheet_images.by_id(b_id).unwrap(), kept);
+    assert_eq!((after.sheet_images.len(), after.images.len()), (1, 1));
+    assert_eq!(after.images, before.images);
+    assert_eq!(after.balloons.by_id(balloon).unwrap().parts_list, None);
+    assert_eq!(after.views, before.views);
+    assert_eq!(after.dimensions, before.dimensions);
+    after.validate().unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!(s.undo.len(), undo);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.drawing("test").unwrap(), &after);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert!(s.redo.is_empty());
+    assert!(s.selection.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}

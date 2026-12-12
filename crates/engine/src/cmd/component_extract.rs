@@ -644,10 +644,19 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
             }
         }
         if let FeatureKind::Sketch { plane, sketch } = &f.kind {
-            // Nor does a construction plane that belongs outside it (#30330).
-            if let Some(id) = construction_under(plane).filter(|id| !inside.contains(id) && !carried.contains(id)) {
-                let used = source.feature(id).map_or("a construction plane", |p| p.name.as_str());
-                return Err(bad(cmd, format!("{} is drawn on {used}, which stays outside {name}", f.name)));
+            // Nor does a construction plane that belongs outside it (#30330), also under one
+            // of its own: each plane is made before what is built on it, so the chain ends.
+            let mut next = construction_under(plane);
+            while let Some(id) = next {
+                let used = source.feature(id);
+                if !inside.contains(&id) && !carried.contains(&id) {
+                    let used = used.map_or("a construction plane", |p| p.name.as_str());
+                    return Err(bad(cmd, format!("{} is drawn on {used}, which stays outside {name}", f.name)));
+                }
+                next = match used.map(|u| &u.kind) {
+                    Some(FeatureKind::ConstructionPlane { plane }) => construction_under(plane).filter(|under| *under < id),
+                    _ => None,
+                };
             }
             for link in sketch.links.iter().filter(|link| !link.frozen) {
                 let outside = link
@@ -1101,7 +1110,7 @@ impl Before {
 /// design's mesh bodies, which the Mesh Import feature beside them holds. A component with fewer
 /// bodies is no copy of it.
 fn linked_bodies<'a>(s: &Session, state: &'a ModelState, linked: u64, link: &DesignLink) -> Vec<&'a ModelBody> {
-    let meshes = link_mesh_feature(s, linked, link.feature).map(|(id, _)| id);
+    let meshes = link_mesh_feature(s, linked, link).map(|(id, _)| id);
     state.bodies.iter().filter(|b| b.feature == link.feature || Some(b.feature) == meshes).collect()
 }
 
@@ -1678,7 +1687,7 @@ fn bring_history(
     };
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     let old_state = s.model.state();
-    let mesh = link_mesh_feature(s, comp, link.feature).map(|(f, _)| f);
+    let mesh = link_mesh_feature(s, comp, link).map(|(f, _)| f);
     let linked = |b: &ModelBody| b.feature == link.feature || Some(b.feature) == mesh;
     let old_bodies: Vec<&ModelBody> = old_state.bodies.iter().filter(|b| linked(b)).collect();
     if s.doc.feature(link.feature).is_some_and(|f| f.made_component.is_some()) {
@@ -3082,6 +3091,20 @@ mod tests {
         assert!(s.execute("component.extract", &json!({"component": "Part A", "path": file})).is_err());
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30330: the same when the sketch's plane is the component's own but built on an outside one.
+    #[test]
+    fn a_sketch_on_a_plane_built_on_an_outside_plane_is_refused_by_name() {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Ref plane"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+        run(&mut s, "construct.plane.offset", json!({"base": "Ref plane", "offset": 5, "name": "Local"}));
+        run(&mut s, "sketch.create", json!({"plane": "Local"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        assert_eq!(s.extract_refusal(part).as_deref(), Some("Sketch1 is drawn on Ref plane, which stays outside Part A"));
     }
 
     /// #25099: a sketch on a fixed plane that projects another component's body reads it too, so

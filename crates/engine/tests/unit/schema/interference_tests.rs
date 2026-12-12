@@ -134,7 +134,10 @@ fn interference_replies_with_its_schema() {
     let r = s.execute("inspect.interference", &json!({"bodies": ["C1", "C2"]})).unwrap_or_default();
     let hit = &r["interferences"][0];
     assert_eq!((&r["count"], &hit["a"], &hit["b"]), (&json!(1), &json!("C1"), &json!("C2")), "{r}");
-    assert_eq!(keys(hit), BTreeSet::from(["a", "a_part", "b", "b_part", "volume_mm3", "area_mm2", "bbox", "center"]), "{r}");
+    // Each hit also says whether the overlap is meant to be there: nothing here combines or
+    // declares the two cylinders, so theirs is not.
+    assert_eq!(keys(hit), BTreeSet::from(["a", "a_part", "b", "b_part", "volume_mm3", "area_mm2", "bbox", "center", "intent"]), "{r}");
+    assert_eq!(hit["intent"], "unintended", "{r}");
     assert!(hit["volume_mm3"].as_f64().is_some_and(|v| v > 0.0) && keys(&hit["bbox"]) == BTreeSet::from(["min", "max"]), "{r}");
     let slowest = &r["slowest"][0];
     assert_eq!(keys(slowest), BTreeSet::from(["a", "b", "ms", "boolean_ms", "tessellate_ms"]), "{r}");

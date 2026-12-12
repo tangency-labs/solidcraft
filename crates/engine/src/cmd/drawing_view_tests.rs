@@ -5108,6 +5108,10 @@ fn bend_lines_are_long_dashes_with_one_and_two_dots_in_every_group() {
             width_mm: d,
             pattern: Some(Dashes { lengths_mm: bend_dashes_mm(up, group), phase_mm: 0.0 }),
         });
+        // Chain lines, so the page and the files colour them as centre lines (#18989).
+        for item in &items {
+            assert_eq!(solidcraft_io::paper::line_role(ObjectKind::View, item.into()), solidcraft_io::paper::LineRole::Centre, "{group:?}");
+        }
         let scene = Scene::new(Vec2::new(1189.0, 841.0), vec![Group { object: 1, kind: ObjectKind::View, items: items.to_vec() }]);
         scene.validate().unwrap_or_else(|e| panic!("{group:?}: {e}"));
     }
@@ -5719,6 +5723,21 @@ fn a_flat_view_writes_a_bend_note_along_its_bend_line() {
     assert!(start.x < line.center().x && start.x > line.min.x, "it starts left of the middle, on the line: {start:?} {line:?}");
     in_the_model(&mut s, "bend_note.delete", json!({"id": note}));
     assert_eq!(flat_texts(&s, id), Vec::new(), "the note deleted: its text is gone");
+}
+
+/// A flat view writes its bend notes' radius in the drawing's units, as the flat DXF does: the
+/// plate's 1 mm bend radius reads R0.0394 on a drawing in inches (1 / 25.4 = 0.03937), not R1, and
+/// R1 again once the drawing is back in millimetres.
+#[test]
+fn a_flat_views_bend_note_reads_its_radius_in_the_drawings_units() {
+    let mut s = sheet_plate();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1"}));
+    in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    let written = |s: &Session| flat_texts(s, id).into_iter().map(|(text, ..)| text).collect::<String>();
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_eq!(written(&s), "B1 UP 90° R0.0394");
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    assert_eq!(written(&s), "B1 UP 90° R1");
 }
 
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and

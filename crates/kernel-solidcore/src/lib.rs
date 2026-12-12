@@ -130,6 +130,8 @@ mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
 #[cfg(test)]
+mod issue_29948_tests;
+#[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
 mod issue_674_tests;
@@ -732,8 +734,10 @@ pub use surface_kind::EdgeCircle;
 pub use surface_kind::FaceLabel;
 pub use surface_kind::FaceSurface;
 pub use surface_kind::FaceSurfaceKind;
+pub use surface_kind::RimCircle;
 pub use surface_kind::RoundFeature;
 pub use surface_kind::axial_face_section;
+pub use surface_kind::circle_edge_at;
 pub use surface_kind::common_axis;
 pub use surface_kind::edge_circle;
 pub use surface_kind::extended_levels;
@@ -748,12 +752,14 @@ pub use surface_kind::meeting_levels;
 pub use surface_kind::meeting_levels_on_axis;
 pub use surface_kind::points_round_axis;
 pub use surface_kind::revolved_face_section;
+pub use surface_kind::rim_circle;
 pub use surface_kind::same_exact_surface;
 pub use surface_kind::same_face_record_surface;
 pub use surface_kind::same_record_surface;
 pub use surface_kind::same_surface;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
+pub use surface_kind::weld_section_ends;
 pub use surface_offset::offset_surface;
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
@@ -847,8 +853,10 @@ pub use tspline::nurbs_region_sheet_with_planar_support;
 pub use tspline::nurbs_sheet;
 pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
+pub use validation::Checked;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::NotChecked;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;

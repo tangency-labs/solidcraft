@@ -1487,58 +1487,276 @@ fn a_sliver_between_two_lines_on_the_same_vertices_meshes_closed() {
 #[test]
 fn a_line_run_out_of_a_face_and_back_bounds_nothing() {
     for patch in [false, true] {
-        let what = if patch { "a rational spline face" } else { "a plane face" };
-        let mut b = record(&make_box([0.0; 3], [10.0, 20.0, 30.0]).expect("box"));
-        let (spur, tip) = (b.edges.len() as u32, b.vertices.len() as u32);
-        let face = &mut b.faces[0];
-        let (plane, _) = super::surface::eval_surface(&face.surface, face.domain).expect("a plane");
-        let [[u0, u1], [v0, v1]] = face.domain;
-        let brep::Loop::Edges { edges } = &mut face.loops[0] else { panic!("edges") };
-        let (next, last) = (&edges[0], edges.last().expect("four edges"));
-        // Each use's ends in (u, v), in the loop's order.
-        let ends = |oe: &brep::OrientedEdge| {
-            let brep::Curve2::Spline { points, .. } = &oe.pcurve else { panic!("a line's pcurve") };
-            let (a, b) = (points[0], *points.last().expect("points"));
-            if oe.forward { (a, b) } else { (b, a) }
+        let what = if patch {
+            "a rational spline face"
+        } else {
+            "a plane face"
         };
-        let ((corner, after), (before, _)) = (ends(next), ends(last));
-        let corner_vertex = b.edges[next.edge as usize].vertices[usize::from(!next.forward)];
-        let out = [0, 1].map(|d| corner[d] + 0.1 * (2.0 * corner[d] - before[d] - after[d]));
-        let at = |q: [f64; 2]| {
-            let p = plane.derivs(q[0], q[1]).expect("evaluates").0;
-            [p.x, p.y, p.z]
-        };
-        let run = |forward| brep::OrientedEdge { edge: spur, forward, pcurve: straight([0.0, 1.0], corner, out) };
-        edges.splice(0..0, [run(true), run(false)]);
-        let used = |position, upper| brep::EdgeUseRef { face: 0, r#loop: 0, position, upper };
-        b.edges.push(brep::Edge {
-            curve: brep::Curve::Line { start: at(corner), end: at(out) },
-            nurbs: None,
-            interval: [0.0, 1.0],
-            vertices: [corner_vertex, tip],
-            uses: vec![used(0, false), used(1, true)],
-            ..b.edges[0].clone()
-        });
-        b.vertices.push(brep::Vertex { point: at(out), ..b.vertices[0].clone() });
-        let (du, dv) = (u1 - u0, v1 - v0);
-        let wide = [[u0 - du, u1 + du], [v0 - dv, v1 + dv]];
-        b.faces[0].domain = wide;
-        if patch {
-            on_a_patch(&mut b.faces[0], wide);
-        }
+        let (b, _, _) = box_with_retraced_line([0.1; 2], patch);
         let _ = meshes_as_the_box(&b, what);
     }
+}
+
+fn box_with_retraced_line(fraction: [f64; 2], patch: bool) -> (brep::Brep, [f64; 3], [f64; 3]) {
+    let mut b = record(&make_box([0.0; 3], [10.0, 20.0, 30.0]).expect("box"));
+    let (spur, tip) = (b.edges.len() as u32, b.vertices.len() as u32);
+    let face = &mut b.faces[0];
+    let (plane, _) = super::surface::eval_surface(&face.surface, face.domain).expect("a plane");
+    let [[u0, u1], [v0, v1]] = face.domain;
+    let brep::Loop::Edges { edges } = &mut face.loops[0] else {
+        panic!("edges")
+    };
+    let (next, last) = (&edges[0], edges.last().expect("four edges"));
+    // Each use's ends in (u, v), in the loop's order.
+    let ends = |oe: &brep::OrientedEdge| {
+        let brep::Curve2::Spline { points, .. } = &oe.pcurve else {
+            panic!("a line's pcurve")
+        };
+        let (a, b) = (points[0], *points.last().expect("points"));
+        if oe.forward { (a, b) } else { (b, a) }
+    };
+    let ((corner, after), (before, _)) = (ends(next), ends(last));
+    let corner_vertex = b.edges[next.edge as usize].vertices[usize::from(!next.forward)];
+    let out = [0, 1].map(|d| corner[d] + fraction[d] * (2.0 * corner[d] - before[d] - after[d]));
+    let at = |q: [f64; 2]| {
+        let p = plane.derivs(q[0], q[1]).expect("evaluates").0;
+        [p.x, p.y, p.z]
+    };
+    let run = |forward| brep::OrientedEdge {
+        edge: spur,
+        forward,
+        pcurve: straight([0.0, 1.0], corner, out),
+    };
+    edges.splice(0..0, [run(true), run(false)]);
+    let used = |position, upper| brep::EdgeUseRef {
+        face: 0,
+        r#loop: 0,
+        position,
+        upper,
+    };
+    b.edges.push(brep::Edge {
+        curve: brep::Curve::Line {
+            start: at(corner),
+            end: at(out),
+        },
+        nurbs: None,
+        interval: [0.0, 1.0],
+        vertices: [corner_vertex, tip],
+        uses: vec![used(0, false), used(1, true)],
+        ..b.edges[0].clone()
+    });
+    b.vertices.push(brep::Vertex {
+        point: at(out),
+        ..b.vertices[0].clone()
+    });
+    let start = at(corner);
+    let tip = at(out);
+    let (du, dv) = (u1 - u0, v1 - v0);
+    let wide = [[u0 - du, u1 + du], [v0 - dv, v1 + dv]];
+    b.faces[0].domain = wide;
+    if patch {
+        on_a_patch(&mut b.faces[0], wide);
+    }
+    (b, start, tip)
 }
 
 /// A slit inside the face that no triangle follows is missing, not outside it.
 #[test]
 fn a_slit_inside_a_face_needs_its_triangles() {
-    let fixed = |uvs: &[[f64; 2]]| uvs.iter().map(|q| Vec3::new(q[0], q[1], 0.0)).collect::<Vec<_>>();
+    let fixed = |uvs: &[[f64; 2]]| {
+        uvs.iter()
+            .map(|q| Vec3::new(q[0], q[1], 0.0))
+            .collect::<Vec<_>>()
+    };
     let square = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
     for (tip, follows) in [([1.0, 1.5], false), ([-1.0, -1.5], true)] {
         // The square's loop from its corner, run out to `tip` and back first.
         let uvs: Vec<[f64; 2]> = [square[0], tip].into_iter().chain(square).collect();
-        let ranges = [std::ops::Range { start: 0, end: uvs.len() }];
-        assert_eq!(super::closed_boundary(&ranges, &fixed(&uvs), &uvs, &[[0, 3, 4], [0, 4, 5]]), follows, "a slit to {tip:?}");
+        let ranges = [std::ops::Range {
+            start: 0,
+            end: uvs.len(),
+        }];
+        assert_eq!(
+            super::closed_boundary(&ranges, &fixed(&uvs), &uvs, &[[0, 3, 4], [0, 4, 5]]),
+            follows,
+            "a slit to {tip:?}"
+        );
     }
+}
+
+/// The same run into the face is a slit, so the mesh keeps two triangles along its tip.
+#[test]
+fn an_interior_retraced_line_has_two_sides() {
+    for patch in [false, true] {
+        let what = if patch {
+            "a rational spline face"
+        } else {
+            "a plane face"
+        };
+        let (b, corner, tip) = box_with_retraced_line([-0.1, -0.17], patch);
+        let w = meshes_as_the_box(&b, what);
+        let [x, y, z] = corner;
+        let corner = P::new(x, y, z);
+        let [x, y, z] = tip;
+        let tip = P::new(x, y, z);
+        let backwards = sub(corner, tip);
+        let mut uses = 0;
+        for (tri, face) in w.triangles.iter().zip(&w.tri_face) {
+            if *face != 0 {
+                continue;
+            }
+            for at in 0..3 {
+                let a = w.positions[tri[at] as usize];
+                let b = w.positions[tri[(at + 1) % 3] as usize];
+                let other = if length(sub(a, tip)) < 1e-9 {
+                    b
+                } else if length(sub(b, tip)) < 1e-9 {
+                    a
+                } else {
+                    continue;
+                };
+                let direction = sub(other, tip);
+                if length(cross(direction, backwards)) < 1e-9 && dot(direction, backwards) > 0.0 {
+                    uses += 1;
+                }
+            }
+        }
+        assert_eq!(
+            uses, 2,
+            "{what}: both sides of the interior edge end at its tip"
+        );
+    }
+}
+
+/// #20804: shared builder for the 15-face thin planar crescent solid used across crescent
+/// tessellation regression tests.
+fn thin_planar_crescent_brep() -> (brep::Brep, f64) {
+    use solidcore_ops::make_cone;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+
+    let (a, through, c) = (Vec2::new(30.0, 15.0), Vec2::new(28.5355551, 18.5355551), Vec2::new(25.0, 20.0));
+    let denom = 2.0 * (a.x * (through.y - c.y) + through.x * (c.y - a.y) + c.x * (a.y - through.y));
+    let (a2, t2, c2) = (a.x * a.x + a.y * a.y, through.x * through.x + through.y * through.y, c.x * c.x + c.y * c.y);
+    let ux = (a2 * (through.y - c.y) + t2 * (c.y - a.y) + c2 * (a.y - through.y)) / denom;
+    let uy = (a2 * (c.x - through.x) + t2 * (a.x - c.x) + c2 * (through.x - a.x)) / denom;
+    let center = Vec2::new(ux, uy);
+    let radius = ((a.x - ux) * (a.x - ux) + (a.y - uy) * (a.y - uy)).sqrt();
+    let ang = |q: Vec2| det::atan2(q.y - center.y, q.x - center.x);
+    let ccw_span = |from: f64, to: f64| (to - from).rem_euclid(std::f64::consts::TAU);
+    let start = ang(a);
+    let ccw = ccw_span(start, ang(through)) < ccw_span(start, ang(c));
+    let sweep = if ccw { ccw_span(start, ang(c)) } else { -ccw_span(ang(c), start) };
+
+    let profile = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(30.0, 0.0) },
+                Seg2::Line { a: Vec2::new(30.0, 0.0), b: a },
+                Seg2::Arc { center, radius, start, sweep },
+                Seg2::Line { a: c, b: Vec2::new(0.0, 20.0) },
+                Seg2::Line { a: Vec2::new(0.0, 20.0), b: Vec2::new(0.0, 0.0) },
+            ],
+        },
+        holes: Vec::new(),
+    };
+    let block = extrude_planar_regions(&Plane::YZ, &[profile], 0.0, 91.0).expect("extrude block");
+    let cutter = make_box([15.0, 22.0, 17.0], [10.0, 13.0, 8.0]).expect("cutter box");
+    let cone1 = make_cone([0.0, 0.0, 0.0], 5.0, 0.0, 3.0).expect("cone 1");
+    cone1.transform(&[[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [15.0, 25.0, 15.0, 1.0]]).expect("move cone 1");
+    let cutter = boolean(cutter, cone1, BooleanOp::Subtract).expect("cut cone 1").expect("cutter after cone 1");
+    let cone2 = make_cone([0.0, 0.0, 0.0], 5.0, 0.0, 3.0).expect("cone 2");
+    cone2.transform(&[[0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [25.0, 25.0, 15.0, 1.0]]).expect("move cone 2");
+    let cutter = boolean(cutter, cone2, BooleanOp::Subtract).expect("cut cone 2").expect("cutter after cone 2");
+    let solid = boolean(block, cutter, BooleanOp::Subtract).expect("cut block").expect("solid");
+
+    let brep = record(&solid);
+    assert_eq!(brep.faces.len(), 15, "expected thin crescent cut geometry with 15 faces");
+    let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for v in &brep.vertices {
+        for k in 0..3 {
+            min[k] = min[k].min(v.point[k]);
+            max[k] = max[k].max(v.point[k]);
+        }
+    }
+    let size = ((max[0] - min[0]) * (max[0] - min[0]) + (max[1] - min[1]) * (max[1] - min[1]) + (max[2] - min[2]) * (max[2] - min[2])).sqrt();
+    (brep, size)
+}
+
+/// Check consistent outward winding: positive signed enclosed volume and no triangle facing
+/// opposite its surface normals (allowing floating-point roundoff around zero for constant-axis
+/// boundary chord triangles orthogonal to an extruded cylinder's normal).
+fn assert_outward_normals(mesh: &Mesh, welded: &WeldedMesh, what: &str) {
+    let vol = enclosed_volume(welded);
+    assert!(vol > 0.0, "{what}: expected positive outward volume, got {vol}");
+    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        let [a, b, c] = corners(mesh, t);
+        let facet = cross(sub(b, a), sub(c, a));
+        let n = t
+            .iter()
+            .map(|&i| mesh.normals[i as usize])
+            .fold([0.0; 3], |s, n| [s[0] + n.x, s[1] + n.y, s[2] + n.z]);
+        let scale = (dot(facet, facet) * dot(n, n)).sqrt();
+        assert!(
+            dot(facet, n) >= -1e-6 * scale,
+            "{what}: triangle {t:?} of face {f} faces opposite its surface normal: facet {facet:?}, surface {n:?}"
+        );
+    }
+}
+
+/// #20804: a solid whose boolean cut leaves a thin planar crescent (where opposite boundary sides
+/// snap onto an exterior slit across a narrow band of chords) must mesh closed without boundary
+/// refusals across the affected chords (`0.0044`, `0.0051`, `0.0061`).
+#[test]
+fn thin_planar_crescent_meshes_without_boundary_refusal() {
+    let (brep, size) = thin_planar_crescent_brep();
+    let chord = 0.0061;
+    let (plan, stats) = meshed(&brep, &MeshSpec::chord(chord), size, None);
+    assert!(stats.unmeshed.is_empty(), "chord {chord}: {:?}", stats.unmeshed);
+    let (mesh, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+    let (welded, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "chord {chord} welded: {refused:?}");
+    assert_closed(&welded, &format!("thin planar crescent at chord {chord}"));
+    assert_outward_normals(&mesh, &welded, &format!("thin planar crescent at chord {chord}"));
+}
+
+/// #20804: the same thin planar crescent solid on `PlanarFaces::Shaped` at chord `0.012` must
+/// resolve inside-out pinched tip lobes in `untangle` so every triangle has consistent outward
+/// winding with zero inverted edges.
+#[test]
+fn thin_planar_crescent_shaped_chord_0012_has_consistent_winding() {
+    let (brep, size) = thin_planar_crescent_brep();
+    let chord = 0.012;
+    let (plan, stats) = meshed(&brep, &MeshSpec::chord(chord), size, None);
+    assert!(stats.unmeshed.is_empty(), "chord {chord}: {:?}", stats.unmeshed);
+    let (mesh, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "chord {chord}: {refused:?}");
+    let (welded, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "chord {chord} welded: {refused:?}");
+    assert_closed(&welded, &format!("thin planar crescent at chord {chord}"));
+    assert_outward_normals(&mesh, &welded, &format!("thin planar crescent at chord {chord}"));
+
+    // Check exact bit-equality edge winding across the entire evaluated mesh too.
+    let mut bit_map: BTreeMap<[u64; 3], u32> = BTreeMap::new();
+    let mut bit_sides: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut vertex_id = |p: P| -> u32 {
+        let key = [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()];
+        let next = bit_map.len() as u32;
+        *bit_map.entry(key).or_insert(next)
+    };
+    for t in &mesh.triangles {
+        let vs = t.map(|i| vertex_id(mesh.positions[i as usize]));
+        for k in 0..3 {
+            let (a, b) = (vs[k], vs[(k + 1) % 3]);
+            let entry = bit_sides.entry((a.min(b), a.max(b))).or_default();
+            if a < b {
+                entry.0 += 1;
+            } else {
+                entry.1 += 1;
+            }
+        }
+    }
+    let bad = bit_sides.values().filter(|&&(fwd, bwd)| fwd != 1 || bwd != 1).count();
+    assert_eq!(bad, 0, "chord {chord}: {bad} bit-welded edges lack balanced (1, 1) winding");
 }
