@@ -318,6 +318,152 @@ pub trait Trims {
     fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String>;
 }
 
+/// Pcurves made by the kernel's existing bare-use trim construction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelTrims;
+
+impl Trims for KernelTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+        use solidcore_record::brep::Loop;
+        let (record, bare) = trim_sheet(face)?;
+        let (body, input) =
+            crate::Body::from_record_bare(&record, false, &bare).map_err(|e| e.to_string())?;
+        let (made, output) = body.to_record().map_err(|e| e.to_string())?;
+        let [made_face] = made.faces.as_slice() else {
+            return Err("trim construction did not keep one face".into());
+        };
+        let uses: Vec<_> = made_face
+            .loops
+            .iter()
+            .flat_map(|l| match l {
+                Loop::Edges { edges } => edges.as_slice(),
+                Loop::Vertex { .. } => &[],
+            })
+            .collect();
+        face.loops
+            .iter()
+            .map(|l| {
+                l.iter()
+                    .map(|u| {
+                        if let Some(pc) = &u.pcurve {
+                            return Ok(pc.clone());
+                        }
+                        let id = input
+                            .edges
+                            .get(u.edge as usize)
+                            .ok_or("input trim edge lost")?;
+                        let edge = output
+                            .edges
+                            .iter()
+                            .position(|e| e == id)
+                            .ok_or("output trim edge lost")?;
+                        uses.iter()
+                            .find(|m| m.edge as usize == edge && m.forward == u.forward)
+                            .map(|m| m.pcurve.clone())
+                            .ok_or_else(|| "trim use lost".into())
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn trim_sheet(
+    face: &TrimFace<'_>,
+) -> std::result::Result<(solidcore_record::brep::Brep, Vec<(u32, u32, u32)>), String> {
+    use solidcore_record::brep::{
+        self as b, EdgeUseRef, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex,
+    };
+    let mut edges: Vec<b::Edge> = face
+        .edges
+        .iter()
+        .map(|e| b::Edge {
+            curve: e.curve.clone(),
+            nurbs: e.nurbs.cloned(),
+            interval: e.interval,
+            vertices: e.vertices,
+            tolerance: e.tolerance,
+            uses: Vec::new(),
+        })
+        .collect();
+    let mut bare = Vec::new();
+    let mut loops = Vec::new();
+    for (li, l) in face.loops.iter().enumerate() {
+        let li = u32::try_from(li).map_err(|_| "too many loops")?;
+        let mut uses = Vec::new();
+        for (p, u) in l.iter().enumerate() {
+            let p = u32::try_from(p).map_err(|_| "too many uses")?;
+            let edge = edges.get_mut(u.edge as usize).ok_or("edge reference")?;
+            edge.uses.push(EdgeUseRef {
+                face: 0,
+                r#loop: li,
+                position: p,
+                upper: !u.forward,
+            });
+            let pcurve = match &u.pcurve {
+                Some(pc) => pc.clone(),
+                None => {
+                    bare.push((0, li, p));
+                    // Not read: the use goes without a trim (`Body::from_record_bare`).
+                    Curve2::Spline {
+                        knots: vec![
+                            edge.interval[0],
+                            edge.interval[0],
+                            edge.interval[1],
+                            edge.interval[1],
+                        ],
+                        points: vec![[0.0; 2]; 2],
+                    }
+                }
+            };
+            uses.push(OrientedEdge {
+                edge: u.edge,
+                forward: u.forward,
+                pcurve,
+            });
+        }
+        loops.push(Loop::Edges { edges: uses });
+    }
+    let vertices = face
+        .vertices
+        .iter()
+        .enumerate()
+        .map(|(i, &point)| Vertex {
+            point,
+            tolerance: face
+                .vertex_tolerances
+                .get(i)
+                .copied()
+                .unwrap_or(face.tolerance),
+        })
+        .collect();
+    let record = b::Brep {
+        version: b::VERSION,
+        tolerance: face.tolerance,
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        faces: vec![b::Face {
+            surface: face.surface.clone(),
+            nurbs: face.nurbs.cloned(),
+            domain: face.domain,
+            loops,
+        }],
+        edges,
+        vertices,
+    };
+    Ok((record, bare))
+}
+
 /// For each loop of a face on `surface`, the pcurve of each of its edge uses, in order, within
 /// `tolerance` mm (or the use's own edge tolerance where larger) of the edge when lifted onto
 /// the surface ([`solidcore::eval::pcurve::pcurves`]).

@@ -1824,3 +1824,33 @@ fn tight_corner_concave_and_convex_step_export_and_reimport_match_faces_and_volu
         assert!((got_vol - want_vol).abs() <= 1e-8 * want_vol, "{name}: re-imported volume {got_vol} vs {want_vol}");
     }
 }
+
+#[test]
+fn cylinder_cross_hole_reads_back_with_kernel_trims() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{Body, BooleanOp, CheckLevel, make_cylinder};
+    use solidcore_step::write::product::{ExportBody, Header, bodies};
+
+    let post = make_cylinder([0.0; 3], 15.0, 40.0).unwrap();
+    let drill = make_cylinder([0.0, 0.0, -20.0], 4.0, 40.0).unwrap();
+    drill.transform(&[[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 20.0, 1.0]]).unwrap();
+    let part = boolean(post, drill, BooleanOp::Subtract).unwrap().unwrap();
+    assert!(part.check(CheckLevel::All).unwrap().is_valid());
+    // Integral of the two cylinders' overlapping cross sections; see the derivation
+    // in the change's report. One ppm allows the geometric integration's error.
+    let expected = 26_779.895_418;
+    let tolerance = expected * 1e-6;
+    assert!((part.volume(1e-9).unwrap() - expected).abs() < tolerance);
+    let (record, _) = part.to_record().unwrap();
+    let text = bodies(
+        vec![ExportBody { name: "cross hole".into(), record: &record, color: None, faces: Vec::new(), layer: String::new() }],
+        &Header::default(),
+    )
+    .unwrap();
+    let read = solidcore_step::topology::read_solids(&p21::parse(&text).unwrap());
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    assert_eq!(read.solids.len(), 1);
+    let (body, _) = Body::from_record(&read.solids[0].brep, false).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert!((body.volume(1e-9).unwrap() - expected).abs() < tolerance);
+}
