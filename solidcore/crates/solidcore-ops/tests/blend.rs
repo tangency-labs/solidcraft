@@ -20615,3 +20615,115 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         );
     }
 }
+
+/// A plate 60 x 40 x 20 (x -30..30, y -20..20, z 0..20) with a channel 10 wide (y -5..5) cut
+/// in from above, from x -20 to its end wall x 20: its floor z 3 turns up into the end wall
+/// through a quarter-circle cove of radius `cove` (centre x 20 - `cove`, z 3 + `cove`), so on
+/// each side wall the floor's edge runs on tangentially into the cove's edge. The channel's
+/// profile is drawn on the wall y -5 and swept to y 5.
+fn cove_channel(cove: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let plate = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 20.0]).unwrap();
+    let at = |x: f64, z: f64| [x, -5.0, z];
+    let x0 = 20.0 - cove;
+    let profile = [
+        Curve::Line {
+            start: at(20.0, 21.0),
+            end: at(-20.0, 21.0),
+        },
+        Curve::Line {
+            start: at(-20.0, 21.0),
+            end: at(-20.0, 3.0),
+        },
+        Curve::Line {
+            start: at(-20.0, 3.0),
+            end: at(x0, 3.0),
+        },
+        Curve::Arc {
+            center: at(x0, 3.0 + cove),
+            axis: [0.0, -1.0, 0.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: cove,
+            start: -PI / 2.0,
+            end: 0.0,
+        },
+        Curve::Line {
+            start: at(20.0, 3.0 + cove),
+            end: at(20.0, 21.0),
+        },
+    ];
+    let channel = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(plate, channel, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// #30373: the channel of [`cove_channel`] (cove 2.5) and its mirror image in y = 0, the same
+/// solid, with both upright edges where the end wall meets the side walls rounded r, then one
+/// floor edge rounded r alone (the round ends where its edge runs on into the cove). Each of
+/// the four floor rounds (either side of either body) is the same round reflected, so they
+/// build alike: one closed valid solid each, of one volume. Before the fix the mirror's y -5
+/// floor round (the image of the channel's y 5 one) was refused as larger than its faces
+/// (`NoRoom`): its side wall's rail, judged first
+/// (the rails' order follows the edge's direction), crossed the cove's cylinder continued at
+/// two points equally far from the edge's end (x = 17.5 -+ sqrt(r (5 - r)), z = 3 + r), and
+/// rounding picked the one past the cove's short edge, though its floor rail's side, the
+/// tangent seam into the cove, rules that end out of the end-face judgment.
+///
+/// The floor round runs the whole floor edge (x -20 to 17.5) square to it, so it adds at least
+/// its constant section, (1 - pi / 4) r^2, over 37.5.
+#[test]
+fn a_floor_round_running_on_into_a_cove_builds_alike_on_both_sides_of_a_mirrored_channel() {
+    use solidcore_ops::affine::reflection;
+    all_fixes();
+    let mirror = reflection([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
+    for r in [2.0, 2.25] {
+        let mut volumes = Vec::new();
+        for mirrored in [false, true] {
+            for side in [5.0, -5.0] {
+                let body = cove_channel(2.5);
+                if mirrored {
+                    body.transform(&mirror).unwrap();
+                }
+                for y in [5.0, -5.0] {
+                    let e = edge_at(&body, [20.0, y, 12.75]);
+                    blend(&body, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+                }
+                let before = volume(&body);
+                let floor = edge_at(&body, [-1.25, side, 3.0]);
+                let made = blend(&body, Blend::Round, &[floor], &[r], &[], Corners::Filled);
+                assert!(
+                    made.is_ok(),
+                    "r {r}, mirrored {mirrored}, side {side}: {made:?}"
+                );
+                assert_eq!(
+                    body.solid_count().unwrap(),
+                    1,
+                    "r {r}, mirrored {mirrored}, side {side}"
+                );
+                assert!(
+                    body.check(CheckLevel::All).unwrap().is_valid(),
+                    "r {r}, mirrored {mirrored}, side {side}"
+                );
+                let added = volume(&body) - before;
+                let section = (1.0 - PI / 4.0) * r * r;
+                assert!(
+                    added > section * 37.5,
+                    "r {r}, mirrored {mirrored}, side {side}: added {added}"
+                );
+                volumes.push(volume(&body));
+            }
+        }
+        for v in &volumes {
+            assert!(rel(*v, volumes[0]) < 1e-9, "r {r}: {volumes:?}");
+        }
+    }
+}
