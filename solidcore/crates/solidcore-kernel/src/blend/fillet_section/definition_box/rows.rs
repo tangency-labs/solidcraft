@@ -1,24 +1,31 @@
 //! A round's definition read by its rows, for the mass enclosure (not upstream, #13644).
 //!
 //! A round of one radius between NURBS faces ([`super::definition_enclosable`]) is, over its
-//! `(s, t)`, the rational quadratic arc `S = A / W` with `A = H0(s) B0(t) + H1(s) B1(t) +
-//! H2(s) B2(t)` and `W = B0(t) + w(s) B1(t) + B2(t)` in the quadratic Bernstein basis: the
-//! rows `H0 = rho1 - o`, `H1 = w (P1 - o)`, `H2 = rho2 - o` about a fixed point `o`, and
-//! `w = cos(theta / 2)` ([`arc_rows`]). The rows depend on s alone, so they are enclosed once
-//! per leaf (a part of s inside one piece of the net and one piece of the leader), and the
-//! partials over any box of the leaf follow from them in rounded interval arithmetic, with
-//! no further enclosure of the feet:
+//! `(s, t)`, the ball's centre plus a rational quadratic arc about it, `S = m(s) + A / W`
+//! with `A = H0(s) B0(t) + H1(s) B1(t) + H2(s) B2(t)` and `W = B0(t) + w(s) B1(t) + B2(t)`
+//! in the quadratic Bernstein basis: the rows `H0 = rho1 - m`, `H1 = w (P1 - m)`,
+//! `H2 = rho2 - m` about the centre `m(s)` itself, and `w = cos(theta / 2)` ([`arc_rows`]).
+//! About the centre every row is a radius long, whatever the leaf's length: taken about a
+//! fixed point, the three rows share the centre's travel `m(s) - o` over a box's s, which the
+//! interval quotient does not cancel, and the partials across the arc are then as wide as
+//! that travel, not as the radius (a round of radius 0.1 along a long edge had no cell's
+//! normal proved off zero until the cell was a fraction of the radius long). The centre and
+//! the rows depend on s alone, so they are enclosed once per leaf (a part of s inside one
+//! piece of the net and one piece of the leader), and the partials over any box of the leaf
+//! follow from them in rounded interval arithmetic, with no further enclosure of the feet:
 //!
-//! - at the leaf's middle `s_m`, the rows' Taylor coefficients to order `MAX_S - 1`, from the
-//!   feet's series there;
-//! - over the leaf, the rows' coefficients to order `MAX_S`, from Taylor models of the feet's
+//! - at the leaf's middle `s_m`, the centre's and the rows' Taylor coefficients to order
+//!   `MAX_S - 1`, from the feet's series there;
+//! - over the leaf, their coefficients to order `MAX_S`, from Taylor models of the feet's
 //!   series centred at `s_m` ([`centred_tm_n`]): their ranges hold each coefficient at every s
-//!   of the leaf;
+//!   of the leaf (the rails less the centre taken on the models, which keeps what they
+//!   share);
 //! - over a box's s, each coefficient by Taylor's theorem about `s_m`, the top one's term
 //!   from its range over the leaf (the Lagrange remainder), met with that range;
 //! - over the box's t, the Taylor coefficients of the quotient `A / W` by the recursion of a
-//!   rational function's derivatives (Piegl and Tiller, A4.4), in interval arithmetic: they
-//!   hold the partials at every point of the box.
+//!   rational function's derivatives (Piegl and Tiller, A4.4), in interval arithmetic, and
+//!   the centre's added to those of order 0 in t: they hold the partials at every point of
+//!   the box.
 //!
 //! Taylor's theorem takes the definition smooth over the leaf: where the feet's box crosses
 //! a face's knot line, they are enclosed on the faces' pieces the net's piece holds,
@@ -36,9 +43,9 @@ use super::super::certificate::{
 };
 use super::super::form::binom;
 use super::super::interval::{cmax, cmin, Ivl};
-use super::super::series::{VSer, MAX_S, V3};
+use super::super::series::{GnScalar, VSer, MAX_S, V3};
 use super::super::station::{knot, span, Nurbs, Partials};
-use super::super::tay::TayN;
+use super::super::tay::{TayN, TayScalar};
 use super::super::taylor_model::Tm;
 use super::{
     box_st, def_piece_at, definition_partials_naive, leader_parts, partials_on, DefPiece,
@@ -81,16 +88,21 @@ const ROUNDED_ULPS: f64 = 1024.0;
 /// weight), by order in s (normalized: the `i`-th derivative over `i!`).
 type Rows<const N: usize> = [[[Ivl; N]; 4]; 3];
 
-/// The rows of a proved leaf.
+/// The ball's centre's coefficients: by component, by order in s (normalized).
+type Centre<const N: usize> = [[Ivl; N]; 3];
+
+/// The centre and the rows of a proved leaf.
 #[derive(Clone, Debug)]
 struct Proved {
     /// The leaf's middle `s_m`.
     mid: f64,
-    /// The point the rows are about.
-    o: [f64; 3],
-    /// The rows' coefficients at `s_m`.
+    /// The centre's coefficients at `s_m`.
+    centre_at: Centre<AT>,
+    /// The centre's coefficients over the leaf.
+    centre_over: Centre<OVER>,
+    /// The rows' coefficients at `s_m`, about the centre.
     at: Rows<AT>,
-    /// The rows' coefficients over the leaf.
+    /// The rows' coefficients over the leaf, about the centre.
     over: Rows<OVER>,
 }
 
@@ -400,7 +412,7 @@ impl Proved {
         b: [f64; 2],
         swapped: bool,
     ) -> Option<Partials<Ivl>> {
-        let local = self.over_s(s - Ivl::from(self.mid))?;
+        let (centre, local) = self.over_s(s - Ivl::from(self.mid))?;
         let st = quotient(&local, t, lk)?;
         // to (u, v): d^i / dp^i = i! b^i times the normalized coefficient
         let fact = |slope: f64| {
@@ -417,22 +429,18 @@ impl Proved {
         for (i, row) in st.iter().enumerate() {
             for (j, c) in row.iter().enumerate().take((lk + 1).saturating_sub(i)) {
                 let scale = *fs.get(i)? * *ft.get(j)?;
+                // the centre moves with s alone
+                let mut c = *c;
+                if j == 0 {
+                    for (x, m) in c.iter_mut().zip(&centre) {
+                        *x = *x + *m.get(i)?;
+                    }
+                }
                 let [x, y, z] = c.map(|x| x * scale);
                 let (a, bb) = if swapped { (j, i) } else { (i, j) };
                 out.set(a, bb, V3 { x, y, z });
             }
         }
-        let p = out.at(0, 0);
-        let [ox, oy, oz] = self.o.map(Ivl::from);
-        out.set(
-            0,
-            0,
-            V3 {
-                x: p.x + ox,
-                y: p.y + oy,
-                z: p.z + oz,
-            },
-        );
         let finite = (0..=lk).all(|a| {
             (0..=lk - a).all(|bb| {
                 let c = out.at(a, bb);
@@ -442,27 +450,38 @@ impl Proved {
         finite.then_some(out)
     }
 
-    /// The rows' coefficients at every s of `s_m + ds`: each by Taylor's theorem about
-    /// `s_m`, the top term from the top coefficient's range over the leaf, met with its own
-    /// range over the leaf; the top one that range. `None` where the two do not meet (both
-    /// hold the coefficient, so one is not an enclosure).
-    fn over_s(&self, ds: Ivl) -> Option<Rows<OVER>> {
+    /// The centre's and the rows' coefficients at every s of `s_m + ds` ([`taylor_over`]).
+    fn over_s(&self, ds: Ivl) -> Option<(Centre<OVER>, Rows<OVER>)> {
+        let mut centre = self.centre_over;
+        for (lq, aq) in centre.iter_mut().zip(&self.centre_at) {
+            taylor_over(lq, aq, ds)?;
+        }
         let mut local = self.over;
         for (lj, aj) in local.iter_mut().zip(&self.at) {
             for (lq, aq) in lj.iter_mut().zip(aj) {
-                let top = lq.last().copied()?;
-                for (a, x) in lq.iter_mut().enumerate().take(AT) {
-                    // sum over i of C(i, a) c_i ds^(i - a), the last from the top's range
-                    let mut h = top.mul_f64(binom(AT, a));
-                    for (i, c) in aq.iter().enumerate().skip(a).rev() {
-                        h = h * ds + c.mul_f64(binom(i, a));
-                    }
-                    *x = meet(h, *x)?;
-                }
+                taylor_over(lq, aq, ds)?;
             }
         }
-        Some(local)
+        Some((centre, local))
     }
+}
+
+/// A function's coefficients at every s of `s_m + ds`, in `over`, from those at `s_m` (`at`)
+/// and those over the leaf (`over`, as given): each by Taylor's theorem about `s_m`, the top
+/// term from the top coefficient's range over the leaf, met with its own range over the
+/// leaf; the top one that range. `None` where the two do not meet (both hold the
+/// coefficient, so one is not an enclosure).
+fn taylor_over(over: &mut [Ivl; OVER], at: &[Ivl; AT], ds: Ivl) -> Option<()> {
+    let top = over.last().copied()?;
+    for (a, x) in over.iter_mut().enumerate().take(AT) {
+        // sum over i of C(i, a) c_i ds^(i - a), the last from the top's range
+        let mut h = top.mul_f64(binom(AT, a));
+        for (i, c) in at.iter().enumerate().skip(a).rev() {
+            h = h * ds + c.mul_f64(binom(i, a));
+        }
+        *x = meet(h, *x)?;
+    }
+    Some(())
 }
 
 /// The interval both `x` and `y` hold, `None` where they do not meet.
@@ -477,8 +496,9 @@ fn square(x: Ivl) -> Ivl {
     m * m
 }
 
-/// The normalized Taylor coefficients (`d^(i+j) / ds^i dt^j` over `i! j!`) of `A / W - o`
-/// over the s of `rows` and every t of `t`, to total order `lk`, about no point: `A`'s and
+/// The normalized Taylor coefficients (`d^(i+j) / ds^i dt^j` over `i! j!`) of `A / W` (the
+/// arc about the ball's centre) over the s of `rows` and every t of `t`, to total order `lk`,
+/// about no point: `A`'s and
 /// `W`'s coefficients from the rows and the quadratic Bernstein basis's, then the quotient's
 /// by the recursion `W Q = A` (Piegl and Tiller, A4.4), with a point `c` near the box's
 /// value taken out and put back so the recursion works on small numbers. `None` where `W` is
@@ -632,34 +652,61 @@ fn prove(
     let Some(over) = feet(k, d, net, kk, piece, s, leader, AT)? else {
         return Ok(None);
     };
-    let o: [f64; 3] = from_fn(|q| at_mid.v.a.get(q).map_or(f64::NAN, |x| x.at(0, 0).mid()));
     let coeff =
         |v: &VSer<Ivl>, q: usize, i: usize| v.a.get(q).map_or_else(Ivl::whole, |x| x.at(i, 0));
     let [m0, m1, mc] = series(&at_mid);
     let [w0, w1, wc] = series(&over);
-    let at = |v: &VSer<Ivl>| {
-        from_fn(|q| TayN::<Ivl, AT> {
+    let at = |v: &VSer<Ivl>| -> [TayN<Ivl, AT>; 3] {
+        from_fn(|q| TayN {
             c: from_fn(|i| coeff(v, q, i)),
         })
     };
     let delta = (s - Ivl::from(mid)).mag();
-    let tm = |vm: &VSer<Ivl>, vo: &VSer<Ivl>| {
+    let tm = |vm: &VSer<Ivl>, vo: &VSer<Ivl>| -> [TayN<Tm, OVER>; 3] {
         from_fn(|q| {
             let c: [Ivl; AT] = from_fn(|i| coeff(vm, q, i));
             centred_tm_n::<OVER>(&c, coeff(vo, q, AT), AT, delta)
         })
     };
+    let (centre_at, centre_tm) = (at(mc), tm(mc, wc));
     let (Some(at), Some(over)) = (
-        arc_rows(&at(m0), &at(m1), &at(mc), o),
-        arc_rows::<Tm, OVER>(&tm(m0, w0), &tm(m1, w1), &tm(mc, wc), o),
+        rows_about(&at(m0), &at(m1), &centre_at),
+        rows_about(&tm(m0, w0), &tm(m1, w1), &centre_tm),
     ) else {
         return Ok(None);
     };
     let (at, over) = (pack(at, |x| x), pack(over, |x| x.range()));
-    let finite = o.iter().all(|x| x.is_finite())
+    let centre_at: Centre<AT> = centre_at.map(|x| x.c);
+    let centre_over: Centre<OVER> = centre_tm.map(|x| x.c.map(|c| c.range()));
+    let finite = centre_at.iter().flatten().all(|x| x.is_finite())
+        && centre_over.iter().flatten().all(|x| x.is_finite())
         && at.iter().flatten().flatten().all(|x| x.is_finite())
         && over.iter().flatten().flatten().all(|x| x.is_finite());
-    Ok(finite.then_some(Proved { mid, o, at, over }))
+    Ok(finite.then_some(Proved {
+        mid,
+        centre_at,
+        centre_over,
+        at,
+        over,
+    }))
+}
+
+/// The arc's rows about the ball's centre `m` ([`arc_rows`] of the rails less the centre,
+/// about the origin): the difference is taken in the ring, so on Taylor models it keeps
+/// what a rail and the centre share.
+fn rows_about<S: TayScalar + GnScalar, const N: usize>(
+    rho1: &[TayN<S, N>; 3],
+    rho2: &[TayN<S, N>; 3],
+    m: &[TayN<S, N>; 3],
+) -> Option<ArcRows<S, N>> {
+    let less = |rho: &[TayN<S, N>; 3]| -> [TayN<S, N>; 3] {
+        let mut out = *rho;
+        for (x, c) in out.iter_mut().zip(m) {
+            *x = *x - *c;
+        }
+        out
+    };
+    arc_rows(&less(rho1), &less(rho2), &[TayN::zero(); 3], [0.0; 3])
 }
 
 /// An enclosure's rails' and the ball centre's series.
