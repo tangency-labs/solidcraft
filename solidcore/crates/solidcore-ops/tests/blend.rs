@@ -15293,6 +15293,51 @@ fn a_pocket_floor_round_past_a_boss_s_seam_builds_like_its_mirror_image() {
     }
 }
 
+/// #30374: [`pocket_with_boss`]'s floor rounded r 0.4, 0.5 and 0.55, below the 0.70 mm piece
+/// that the boss's seam at 35.13 degrees cuts off its floor edge. The piece is longer than
+/// the round, but it lies in the corner the round makes with the side wall's: the ball
+/// touching the floor, the boss and the side wall at y = 4 has its centre at 6 + r from the
+/// boss's axis and 4 - r from the wall, so it touches the boss at
+/// atan2(4 - r, sqrt((6 + r)^2 - (4 - r)^2)) = 34.23, 32.58 and 31.78 degrees from the
+/// pocket's axis, short of the seam, and the corner's round runs on past the seam into the
+/// piece that the piece's own round does not reach. It was refused (too large, with no place
+/// or size; at 0.55 a size of 0.5046 that 0.5 did not build either). Where the floor edges
+/// meet at the corner at 48.19 degrees (the boss's tangent there, 41.81 degrees from the
+/// pocket's axis, against the wall), the ball against both walls reaches cot(24.09 degrees)
+/// = 2.236 r along each, past the piece (0.6996) from r 0.313. The round now joins the boss's
+/// two faces as #23833's test does, and each radius rounds the body as its mirror image does,
+/// with the same counts and the same added volume within the bound of that test (four times the
+/// body's tolerance times [`POCKET_WITH_BOSS_AREA`]).
+#[test]
+fn a_pocket_floor_round_whose_corner_runs_past_a_boss_s_seam_builds_like_its_mirror_image() {
+    all_fixes();
+    let bound = 4.0 * 1e-5 * POCKET_WITH_BOSS_AREA;
+    for r in [0.4, 0.5, 0.55] {
+        let mut added = Vec::new();
+        // (the boss's wall, the floor loop's edges)
+        for (wall, n) in [(-15.0, 5), (15.0, 4)] {
+            let case = format!("r {r}, the boss on x = {wall}, its seam at 35.13 degrees");
+            let (b, picks) = pocket_with_boss(wall, 35.13);
+            assert_eq!(picks.len(), n, "{case}: the floor loop's edges");
+            let before = b.volume(1e-10).unwrap();
+            blend(&b, Blend::Round, &picks, &vec![r; n], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: the floor does not round: {e:?}"));
+            assert!(b.is_manifold_solid().unwrap(), "{case}");
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {report}");
+            // 4 rounds, as with the seam in the wall (#23833's test)
+            assert_eq!(b.counts().unwrap(), [15, 32, 20], "{case}: after");
+            added.push(b.volume(1e-10).unwrap() - before);
+        }
+        assert!(
+            (added[0] - added[1]).abs() <= bound,
+            "r {r}: the seam side added {}, the mirror image {}",
+            added[0],
+            added[1]
+        );
+    }
+}
+
 /// #23833's plate with its floor loop chamfered 1 along the walls and 0.5 along the floor
 /// (`chamfer_sides`, the first distance along each edge's wall, the face whose outward normal
 /// points least up; for the boss's two pieces, the two faces its seam splits). With the seam at
