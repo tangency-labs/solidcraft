@@ -2133,6 +2133,15 @@ fn bodies_hidden(app: &SolveApp) -> bool {
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/bodies") || groups.iter().any(|g| k.ends_with(g.as_str())))
 }
 
+/// Show All Sketches would bring a sketch back: one still here but hidden itself, or a Sketches
+/// folder or group of sketches hidden. The id of a sketch that is gone does not count.
+fn sketches_hidden(app: &SolveApp) -> bool {
+    let s = &app.session;
+    let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "sketches").map(|g| format!("/g{}", g.id)).collect();
+    s.visibility.hidden_sketches.iter().any(|id| s.doc.feature(*id).is_some())
+        || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/sketches") || groups.iter().any(|g| k.ends_with(g.as_str())))
+}
+
 /// A category row whose entries open in a flyout.
 fn group(label: &str, icon: &str, children: Vec<Item>) -> Item {
     let mut item = act(&format!("ui.group.{}", label.to_lowercase()), label, icon).on(children.iter().any(|c| c.enabled));
@@ -2311,6 +2320,10 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     }
     if id == 0 {
         v.push(cmd(app, "browser.visibility", app.tr("ui.hide_all_sketches")).with(json!({ "folder": "sketches", "visible": false })));
+        // The matching way back at the same scope, shown when a sketch is hidden (#31115).
+        if sketches_hidden(app) {
+            v.push(cmd(app, "browser.visibility", tr!(app, "ui.show_all_sketches")).with(json!({ "folder": "sketches", "visible": true })));
+        }
     }
     if let Some(item) = isolate_component_item(app, id, &bodies) {
         v.push(item);

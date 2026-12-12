@@ -4574,6 +4574,69 @@ fn full_revolve_closes_a_circular_arc_at_the_axis() {
     );
 }
 
+/// The chord is the rotation axis. The first arc endpoint is exact, while the
+/// other falls short of its joint by 1e-10 mm in the input circle's coordinates.
+#[test]
+fn full_revolve_closes_a_circular_arc_with_two_axis_ends() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::eval_surface::ExactSurface;
+
+    rig_fixes();
+    let profile = [
+        Curve::Arc {
+            center: [0.0; 3],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI / 2.0 - 2e-11,
+        },
+        line([0.0, 5.0, 0.0], [5.0, 0.0, 0.0]),
+    ];
+    let body = revolve(&profile, [5.0, 0.0, 0.0], [-1.0, 1.0, 0.0], TAU, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    // The chord sweeps no face. The wall has a single seam between its two poles.
+    assert_eq!(body.counts().unwrap(), [1, 1, 2]);
+    {
+        let native = body.kernel();
+        let face = native.face(*native.face_list().first().unwrap()).unwrap();
+        assert!(matches!(
+            face.surface.as_ref().unwrap().kind(),
+            SurfaceKind::SurfOfRevolution(_)
+        ));
+    }
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let wall = record.faces.first().unwrap();
+    let [[u0, u1], [v0, v1]] = wall.domain;
+    let surface = ExactSurface::new(&wall.surface).unwrap();
+    let rounding = 32.0 * f64::EPSILON * 5.0;
+    let poles = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]].map(|uv| {
+        assert!(surface.pole(uv).unwrap().into_iter().any(|pole| pole));
+        let p = surface.point(uv).unwrap();
+        assert!((p.x + p.y - 5.0).abs() <= rounding && p.z.abs() <= rounding);
+        p
+    });
+    // Projection cannot increase the distance to the joint. The shortened
+    // endpoint misses it by at most the missing arc length, 5 * 2e-11 mm.
+    assert!(poles.iter().any(|p| (p.x - 5.0).abs() <= rounding));
+    assert!(poles.iter().any(|p| (p.y - 5.0).abs() <= 1e-10 + rounding));
+
+    // At distance x along the chord from its midpoint, the radius is
+    // sqrt(25 - x*x) - d with d = 5/sqrt(2). Integrate pi times its square
+    // from -d to d. The missing end angle affects only the pole within the
+    // body tolerance, smaller than the accuracy bound for the volume.
+    let d = 5.0 / 2.0_f64.sqrt();
+    let expected = 25.0 * PI * d * (5.0 / 3.0 - PI / 2.0);
+    let volume = body.volume(1e-9).unwrap();
+    assert!(
+        (volume - expected).abs() < 1e-8 * expected,
+        "{volume} != {expected}"
+    );
+}
+
 /// Regression for #30535: revolving a whole circle (or closed square) lying in a plane square
 /// to the axis a full turn must be refused, matching partial turns and never returning a
 /// broken zero-volume body.
