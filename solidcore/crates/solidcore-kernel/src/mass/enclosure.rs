@@ -4014,8 +4014,8 @@ impl<'a> Work<'a> {
     /// A bound on the 3D length of a closing segment on face `face`: along a side of the net
     /// whose control points are nearly one point (a pole), from their spread
     /// ([`side_length`]); else from the partials over its box. On a face read by its
-    /// definition the segment `a` to `z` is cut into parts, each from the partials over
-    /// its own box ([`Work::cut_sum`]).
+    /// definition the segment `a` to `z` is taken from the definition's partials over its
+    /// box, cut where they are not enclosed over it ([`Work::cut_sum`]).
     fn segment_length(
         &self,
         face: usize,
@@ -4033,7 +4033,7 @@ impl<'a> Work<'a> {
             };
             let ([au, av], [zu, zv]) = (a, z);
             return self
-                .cut_sum(0.0, 1.0, true, |l0, l1| {
+                .cut_sum(0.0, 1.0, |l0, l1| {
                     let (u, v) = (over(l0, l1, au, zu), over(l0, l1, av, zv));
                     Ok(self.partials_over_lk1(face, u, v)?.map(|[_, su, sv]| {
                         Ivl::from(mag3([su.x, su.y, su.z])) * Ivl::from(width(u))
@@ -4674,8 +4674,7 @@ impl<'a> Work<'a> {
     /// Cached bound on `int |g(u, s)| ds` from `a` to `b` for every `u` in `u`.
     fn g_integral_cached(&self, face_idx: usize, u: Ivl, a: f64, b: f64) -> Result<f64> {
         let (a, b) = (a.min(b), a.max(b));
-        let narrow = self.definition(face_idx).is_some();
-        self.cut_sum(a, b, narrow, |s0, s1| self.g_part(face_idx, u, s0, s1))?
+        self.cut_sum(a, b, |s0, s1| self.g_part(face_idx, u, s0, s1))?
             .map(|sum| sum.hi)
             .ok_or(SolidError::Unsupported {
                 operation: OP,
@@ -4683,43 +4682,30 @@ impl<'a> Work<'a> {
             })
     }
 
-    /// The sum of `part` over `[a, b]` cut into parts: a part is cut where `part` is `None`
-    /// (not enclosed over it) and, where `narrow`, while its halves' sum is below three
-    /// quarters of its own (each cut's sum bounds the whole as well: a definition's
-    /// partials over a long box widen far past their values, its arc's weights over all of
-    /// its t); `None` where a part is not enclosed after 16 cuts.
+    /// The sum of `part` over `[a, b]`, a part cut in halves where `part` is `None` (not
+    /// enclosed over it); `None` where a part is not enclosed after 16 cuts. Every use
+    /// multiplies the sum by a few roundings' width (a point's enclosure, a closing
+    /// segment between two enclosed ends), so a part is not cut to narrow its bound.
     fn cut_sum(
         &self,
         a: f64,
         b: f64,
-        narrow: bool,
         part: impl Fn(f64, f64) -> Result<Option<Ivl>>,
     ) -> Result<Option<Ivl>> {
         let mut sum = Ivl::from(0.0);
         let mut stack = vec![(a, b, 0u32)];
         while let Some((s0, s1, depth)) = stack.pop() {
             self.k.check_cancelled(OP)?;
-            let m = 0.5 * (s0 + s1);
-            let can_cut = depth < 16 && s0 < m && m < s1;
-            match part(s0, s1)? {
-                Some(whole) => {
-                    if narrow && can_cut {
-                        if let (Some(x), Some(y)) = (part(s0, m)?, part(m, s1)?) {
-                            if (x + y).hi < 0.75 * whole.hi {
-                                stack.push((m, s1, depth + 1));
-                                stack.push((s0, m, depth + 1));
-                                continue;
-                            }
-                        }
-                    }
-                    sum = sum + whole;
-                }
-                None if can_cut => {
-                    stack.push((m, s1, depth + 1));
-                    stack.push((s0, m, depth + 1));
-                }
-                None => return Ok(None),
+            if let Some(x) = part(s0, s1)? {
+                sum = sum + x;
+                continue;
             }
+            let m = 0.5 * (s0 + s1);
+            if depth >= 16 || !(s0 < m && m < s1) {
+                return Ok(None);
+            }
+            stack.push((m, s1, depth + 1));
+            stack.push((s0, m, depth + 1));
         }
         Ok(Some(sum))
     }
