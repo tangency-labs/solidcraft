@@ -29,6 +29,36 @@ fn a_modelled_l_measures_its_thickness_and_bend_radius() {
     assert!(m["surface"][1].as_f64().is_some_and(|y| y.abs() < 1e-9), "{m}");
 }
 
+/// The surface point Measure Sheet Metal Body gives lies inside one face of the sheet's surface,
+/// off its edges, so given back as `face` it names that face again and reads the same point: on
+/// the L, inside its outside leg (y = 0, x 4 … 60, z 0 … 100); on a 60 × 20 plate 1.6 thick,
+/// inside its top or its bottom. The point was the middle of the face's first edge, which the
+/// face shares with the face next to it (the L's at x = 4, the bend's tangent line): given back,
+/// the face found there was whichever rounding put first.
+#[test]
+fn the_surface_point_is_inside_its_face_and_reads_the_same_face_again() {
+    let point = |m: &Value| -> Vec<f64> { m["surface"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+    let inside = |v: f64, lo: f64, hi: f64| lo + 1e-6 < v && v < hi - 1e-6;
+    let mut l = Session::default();
+    modelled_l(&mut l);
+    let mut plate = Session::default();
+    run(&mut plate, "solid.box", json!({"length": 60, "width": 20, "height": 1.6, "corner": [0, 0, 0], "body_name": "Plate"}));
+    for (s, name, t) in [(&mut l, "Section", 2.0), (&mut plate, "Plate", 1.6)] {
+        let m = run(s, "sheet.measure_body", json!({"body": name}));
+        let at = point(&m);
+        let on_face = match at.as_slice() {
+            [x, y, z] if name == "Section" => y.abs() < 1e-9 && inside(*x, 4.0, 60.0) && inside(*z, 0.0, 100.0),
+            [x, y, z] => (z.abs() < 1e-9 || (z - 1.6).abs() < 1e-9) && inside(*x, 0.0, 60.0) && inside(*y, 0.0, 20.0),
+            _ => false,
+        };
+        assert!(on_face, "{name}: {m}");
+        let again = run(s, "sheet.measure_body", json!({"body": name, "face": m["surface"].clone()}));
+        let back = point(&again);
+        assert!(back.len() == 3 && back.iter().zip(&at).all(|(a, b)| (a - b).abs() < 1e-9), "{name}: {m} then {again}");
+        assert!((again["thickness_mm"].as_f64().unwrap_or(f64::NAN) - t).abs() < 1e-9, "{name}: {again}");
+    }
+}
+
 /// `new_rule` makes a rule of the body's 2 mm and R 2, its K-factor the active rule's (0.44),
 /// and the sheet takes it: the body comes back as it was, its volume unchanged, and its flat is
 /// the outside lengths less one deduction, 40 + 60 − (2·4·tan 45° − (π/2)(2 + 0.44·2)), 100
