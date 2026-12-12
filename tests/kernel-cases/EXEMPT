@@ -782,6 +782,7 @@ timeline.dependents               a listing of dependents
 timeline.export_script            writes the history as a script
 timeline.inspect                  a listing of the timeline
 timeline.play                     plays the history back in the view: no new geometry
+timeline.relations                a listing of parents and children; tested in crates/engine/src/cmd/timeline_relations_tests.rs
 timeline.rename                   a feature name
 timeline.rename_group             a group name
 timeline.roll_to_end              a marker move; tested in crates/engine/src/cmd/edit_tests.rs

@@ -7240,6 +7240,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "sketch.toggle_diameter",
     "sketch.toggle_driven",
     "tab.view.move_to_window",
+    "timeline.relations",
     "view.ambient_occlusion",
     "view.angle_readout",
     "view.layout",

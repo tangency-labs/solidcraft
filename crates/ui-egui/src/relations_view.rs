@@ -567,12 +567,16 @@ fn canvas(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut RelationsView, heigh
     {
         let v = View::of(&cam, was);
         if v.scale.is_finite() && v.scale > 0.0 {
-            cam = camera(rect, [cam.target.x as f32, cam.target.y as f32], v.scale);
-            if view.resizing {
-                // The graph stays where it was on screen while the canvas moves under it.
-                let moved = rect.center() - was.center();
-                cam.pan(-f64::from(moved.x), -f64::from(moved.y), f64::from(rect.height().max(1.0)));
-            }
+            let centre = if view.resizing {
+                // The graph point the new canvas centre was over in the old canvas: the graph stays
+                // where it was on screen while the canvas moves under it.
+                let at = rect.center() - was.min;
+                let (on, _) = cam.ray(f64::from(at.x), f64::from(at.y), f64::from(was.width()), f64::from(was.height()));
+                [on.x as f32, on.y as f32]
+            } else {
+                [cam.target.x as f32, cam.target.y as f32]
+            };
+            cam = camera(rect, centre, v.scale);
             // Made smaller by the app's window, not the user: a graph that no longer fits is
             // fitted again rather than cut off at the sides.
             if !view.resizing {
