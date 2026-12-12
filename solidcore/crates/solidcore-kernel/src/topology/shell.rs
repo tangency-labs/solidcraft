@@ -3023,7 +3023,10 @@ mod tests {
         );
         let error = attempt.status.unwrap_err();
         match error.topology_failure() {
-            Some(TopologyFailure::HitAtRayStart { distance, tolerance }) => {
+            Some(TopologyFailure::HitAtRayStart {
+                distance,
+                tolerance,
+            }) => {
                 assert!(distance.abs() < EFF_ZERO, "{error}");
                 assert_eq!(*tolerance, 6.0 * EFF_ZERO);
             }
