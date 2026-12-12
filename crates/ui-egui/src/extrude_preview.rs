@@ -1,4 +1,5 @@
 //! Straight extrusion feedback from existing display triangles, without a scratch design.
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,7 +60,7 @@ impl StraightPreview {
             }
         }
         if app.session.doc.units != "mm"
-            || ["distance2", "start_offset", "from", "to", "to_offset", "to2", "to_offset2", "through_all2", "thin"]
+            || ["distance2", "start_offset", "from", "to", "to_offset", "to2", "to_offset2", "through_all2", "thin", "to_next"]
                 .iter()
                 .any(|key| params.get(*key).is_some())
             || params.get("through_all").and_then(Value::as_bool) == Some(true)
@@ -177,6 +178,7 @@ impl StraightPreview {
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
             plates: Vec::new(),
+            members: Vec::new(),
             replaced: Vec::new(),
             outlines: Vec::new(),
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),
@@ -185,6 +187,7 @@ impl StraightPreview {
             layer: None,
             joints: Vec::new(),
             plugin_view: None,
+            align_motion: None,
         }))
     }
 }
@@ -317,7 +320,7 @@ fn prepare(app: &SolveApp, inputs: &[Sel]) -> Option<Cached> {
     } else {
         return None;
     }
-    let bounds = state.bodies.iter().fold(Aabb3::EMPTY, |bounds, body| bounds.union(&body.mesh().bounds()));
+    let bounds = crate::preview::state_bounds(&state);
     Some(Cached { document: app.session.doc.clone(), revision: app.session.revision, inputs: inputs.to_vec(), surfaces, bounds })
 }
 
@@ -344,7 +347,7 @@ fn walls(edges: &[[Vec3; 2]], normal: Vec3, vertex: &dyn Fn(Vec3) -> bool) -> Op
     // The turn at the start of edge `i`.
     let turn = |i: usize| -> Option<f64> {
         let p = prev.get(i).copied().flatten()?;
-        Some(dirs.get(p)?.dot(*dirs.get(i)?).clamp(-1.0, 1.0).acos())
+        Some(dirs.get(p)?.dot(*dirs.get(i)?).clamp(-1.0, 1.0).det_acos())
     };
     let corner: Vec<bool> = (0..edges.len())
         .map(|i| {
@@ -569,6 +572,38 @@ mod tests {
         h.app.run("occurrence.move", json!({"occurrence":made["occurrence"],"translate":[-20,0,0]})).unwrap();
         h.app.run("occurrence.copy", json!({"component":made["component"],"translate":[30,0,0]})).unwrap();
         assert!(preview.compute(&h.app, &commands, colors).is_none());
+    }
+
+    /// Made on the window's thread at each pick, the feedback reads the box around the whole
+    /// design and makes no mesh of a placed part for it: a moved copy of the part's every
+    /// triangle, one for each placement.
+    #[test]
+    fn a_pick_makes_no_mesh_of_the_placed_parts() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length":4,"width":3,"height":5,"body_name":"Stock"})).unwrap();
+        let pin = h.app.run("component.create", json!({"name":"Pin","grounded":false})).unwrap()["component"].clone();
+        h.app.run("solid.box", json!({"length":4,"width":4,"height":4,"corner":[20,0,0],"body_name":"Pin"})).unwrap();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        for i in 1..4 {
+            h.app.run("occurrence.copy", json!({"component":pin,"translate":[0, 30 * i, 0]})).unwrap();
+        }
+        let world = h.app.session.world_state().unwrap();
+        let face =
+            world.body("Stock").unwrap().body.faces(0.001).unwrap().into_iter().find(|face| face.plane_normal.is_some_and(|n| n.z > 0.99)).unwrap();
+        h.app.session.selection = vec![Sel::Face { body: "Stock".into(), index: face.index, point: face.centroid }];
+        h.app.start("solid.extrude");
+        if let Kind::Extrude { distance, operation, auto_op, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+            *distance = "2".into();
+            *operation = 0;
+            *auto_op = false;
+        }
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let placed: Vec<_> = world.bodies.iter().filter(|b| b.placed_definition().is_some() && b.cached_mesh().is_none()).collect();
+        assert!(!placed.is_empty(), "the copies are drawn from the pin's own triangles");
+        let colors = Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let bounds = StraightPreview::default().compute(&h.app, &commands, colors).unwrap().unwrap().bounds;
+        assert!(bounds.min.dist(Vec3::ZERO) < 1e-6 && bounds.max.dist(Vec3::new(24.0, 94.0, 7.0)) < 1e-6, "{bounds:?}");
+        assert!(placed.iter().all(|b| b.cached_mesh().is_none()), "no moved copy is made");
     }
 
     /// #3254: a zero distance is refused at once, with the error the extrusion itself gives,

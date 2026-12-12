@@ -90,7 +90,8 @@ const DEFAULTS_HELP =
   'Add one line to the description: `Changes a default: no`, or ' +
   '`Changes a default: yes — <what>, old behaviour kept behind preference <name>`, or ' +
   '`Changes a default: yes — <what>, approved by the owner` (needs the owner-approved label). ' +
-  '(UX defaults only; a kernel result change is \'no\'.)';
+  '(UX defaults only: a kernel result change, a bug fix or a new button, command or tool is \'no\', ' +
+  'unless it replaces, moves or rearranges UI people already use.)';
 
 function isBot(user) {
   return !!user && (user.type === 'Bot' || BOT_LOGINS.has(user.login) || /\[bot\]$/.test(user.login || ''));

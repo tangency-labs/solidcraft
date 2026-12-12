@@ -1,21 +1,19 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::view::SetBy;
+use solidcraft_engine::doc::drawing::view::{SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
-    table::{Kind, MassFormat, PartsList},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges};
+use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges, ViewDirection};
 use solidcraft_engine::drawing_view::Filter;
 
 use super::view_bodies::{Bodies, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
-    drawing_view::Scale,
-    table::Heading,
+    drawing_view::{NamedView, Scale},
     title_block::{self, TitleBlock},
 };
 use solidcraft_engine::render::VisualStyle;
@@ -39,17 +37,29 @@ pub(super) enum Tool {
     Datum(Option<u64>),
     PartsList(Option<u64>),
     Export,
-    Detail,
+    /// The Detail View tool, or the card of a placed detail view.
+    Detail(Option<u64>),
+    Break,
 }
 
 impl Tool {
+    /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
+    /// tool moved to a card is listed here.
+    pub(super) fn carded(self) -> bool {
+        matches!(self, Self::PartsList(_) | Self::Detail(_))
+    }
+
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::Export | Self::Detail => None,
-            Self::Edit(object) | Self::Dimension(object) | Self::Note(object) | Self::Gdt(object) | Self::Datum(object) | Self::PartsList(object) => {
-                object
-            }
+            Self::Base | Self::Projected | Self::Export | Self::Break => None,
+            Self::Edit(object)
+            | Self::Dimension(object)
+            | Self::Note(object)
+            | Self::Gdt(object)
+            | Self::Datum(object)
+            | Self::PartsList(object)
+            | Self::Detail(object) => object,
         }
     }
 
@@ -64,7 +74,8 @@ impl Tool {
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
             "drawing.export" => Some(Self::Export),
-            "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail),
+            "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail(None)),
+            "drawing.view.break" => Some(Self::Break),
             _ => None,
         }
     }
@@ -80,7 +91,9 @@ impl Tool {
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
             Self::Export => tr!("ui.drawing_export.title"),
-            Self::Detail => tr!("ui.drawing_detail.title"),
+            Self::Detail(None) => tr!("ui.drawing_detail.title"),
+            Self::Detail(Some(_)) => tr!("ui.drawing_detail.edit_title"),
+            Self::Break => tr!("cmd.drawing.view.break"),
         }
     }
 }
@@ -141,7 +154,7 @@ pub(super) fn footer(ui: &mut egui::Ui, tool: Tool) -> bool {
 
 /// The tool's panel. A control that already works returns its command, which the caller runs
 /// (the panel only reads the app).
-pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option<(&'static str, serde_json::Value)> {
+pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
     let drawing = app.session.drawing("drawing.inspect").ok().map(|drawing| drawing.as_ref());
     let sheet = active_sheet(app);
     caption(ui, "ui.drawing_panel.planned");
@@ -150,10 +163,8 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail => {}
-        Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
+        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::PartsList(_) | Tool::Export | Tool::Detail(_) | Tool::Break => {}
     }
-    None
 }
 
 fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
@@ -165,19 +176,13 @@ fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
         } else {
             caption(ui, "ui.drawing_panel.face_pick");
             ui.horizontal_wrapped(|ui| {
-                for (index, label) in [
-                    tr!("ui.front"),
-                    tr!("ui.top"),
-                    tr!("ui.right"),
-                    tr!("ui.drawing_panel.left"),
-                    tr!("ui.bottom"),
-                    tr!("ui.back"),
-                    tr!("ui.drawing_panel.iso"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    ui_kit::button(ui, label, if index == 0 { Button::SmallSelected } else { Button::Small });
+                for (index, &(_, _, label)) in super::placement::PRINCIPAL_ORIENTATIONS.iter().enumerate() {
+                    ui_kit::button(ui, tr(label), if index == 0 { Button::SmallSelected } else { Button::Small });
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for &(_, _, label) in &super::placement::ISOMETRIC_ORIENTATIONS {
+                    ui_kit::button(ui, tr(label), Button::Small);
                 }
             });
             choice(ui, tr!("ui.drawing_panel.saved_view"), 0, &[tr!("ui.drawing_panel.none")]);
@@ -203,31 +208,38 @@ fn scale(ui: &mut egui::Ui, scale: Option<String>) {
     }
 }
 
+fn visual_style_labels() -> [&'static str; VisualStyle::ALL.len()] {
+    VisualStyle::ALL.map(|style| match style {
+        VisualStyle::Visible => tr!("ui.drawing_panel.visible"),
+        VisualStyle::VisibleHidden => tr!("ui.drawing_panel.hidden"),
+        VisualStyle::Shaded => tr!("ui.drawing_panel.shaded"),
+        VisualStyle::ShadedVisible => tr!("ui.drawing_panel.shaded_visible"),
+        VisualStyle::ShadedVisibleHidden => tr!("ui.drawing_panel.shaded_hidden"),
+        VisualStyle::UnlitVisible => tr!("ui.drawing_panel.unlit_visible"),
+    })
+}
+
 fn visual_style(ui: &mut egui::Ui, label: &str, style: VisualStyle) {
-    let options = [
-        "ui.drawing_panel.visible",
-        "ui.drawing_panel.hidden",
-        "ui.drawing_panel.shaded",
-        "ui.drawing_panel.shaded_visible",
-        "ui.drawing_panel.shaded_hidden",
-    ]
-    .map(tr);
     let selected = VisualStyle::ALL.iter().position(|candidate| *candidate == style).unwrap_or_default();
-    choice(ui, label, selected, &options);
+    choice(ui, label, selected, &visual_style_labels());
 }
 
 pub(super) struct ViewEdit {
     view: u64,
+    /// Chosen named orientation for a base view (`None` for non-base views or an unreplaced custom direction).
+    orientation: Option<NamedView>,
+    /// In-plane rotation angle in degrees for a base view's orientation.
+    angle: String,
     scale: String,
     style: VisualStyle,
     /// Whether it draws tangent edges, as the Tangent edges tick shows it (#26524).
     tangent: TangentEdges,
     /// The state of its assembly it sets itself; none: its parent's.
     exploded: Option<Exploded>,
-    /// The view's scale, visual style, tangent edges and assembly state the fields above were read
-    /// from. When an Apply, an undo or another command changes them, the fields are read again, so
-    /// OK never writes back a value the view no longer has.
-    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>),
+    /// The view's scale, visual style, tangent edges, assembly state and base orientation the
+    /// fields above were read from. When an Apply, an undo or another command changes them, the
+    /// fields are read again, so OK never writes back a value the view no longer has.
+    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>),
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -375,6 +387,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             None => drawing.views.iter().find(|view| Some(view.sheet) == sheet).map(|view| view.as_ref()),
         }?;
         let has_parent = view.kind.parent().is_some();
+        let base_direction = match &view.kind {
+            ViewKind::Base { view: direction, .. } => Some(*direction),
+            _ => None,
+        };
         // A base view that sets nothing draws the assembly: there's no parent to follow.
         let exploded = if has_parent { view.settings.exploded } else { Some(view.settings.exploded.unwrap_or_default()) };
         drawing.resolve_view(view.id).ok().map(|settings| {
@@ -388,11 +404,11 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 shows: settings.shows.value,
             };
             let display = (settings.visual_style.value, settings.tangent_edges.value);
-            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded)
+            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction)) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -403,18 +419,28 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         .map(|drawing| solidcraft_engine::drawing_hardware_callout::holes(&app.session, drawing, view))
         .unwrap_or_default();
     let mut callout = None;
-    let read = (scale, style, tangent, exploded);
-    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| ViewEdit {
-        view,
-        scale: scale.to_string(),
-        style,
-        tangent,
-        exploded,
-        read,
-        bodies: None,
-        inherited: false,
-        shows: ShowsChoice::All,
-        read_from: None,
+    let mut orient_apply = false;
+    let mut current_direction = base_direction;
+    let read = (scale, style, tangent, exploded, base_direction);
+    let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
+        let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
+            Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
+            None => (None, "0".into()),
+        };
+        ViewEdit {
+            view,
+            orientation,
+            angle,
+            scale: scale.to_string(),
+            style,
+            tangent,
+            exploded,
+            read,
+            bodies: None,
+            inherited: false,
+            shows: ShowsChoice::All,
+            read_from: None,
+        }
     });
     if edit.read_from.as_ref() != Some(&from) {
         edit.bodies = if flat { None } else { read_bodies(app, view, &from) };
@@ -426,15 +452,16 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let app_has_exploded = !app.session.doc.assembly.exploded.is_empty();
     let mut exploded_index = exploded_choices.iter().position(|(choice, _)| *choice == edit.exploded).unwrap_or_default();
     let styles = VisualStyle::ALL;
-    let labels = [
-        tr!("ui.drawing_panel.visible"),
-        tr!("ui.drawing_panel.hidden"),
-        tr!("ui.drawing_panel.shaded"),
-        tr!("ui.drawing_panel.shaded_visible"),
-        tr!("ui.drawing_panel.shaded_hidden"),
-    ];
+    let labels = visual_style_labels();
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
+        let mut valid = true;
+        if base_direction.is_some() {
+            ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
+            let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
+            valid &= pick.valid;
+            orient_apply = pick.apply;
+        }
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.display"));
         let row = ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "drawing:edit:style", &mut index, &labels);
         crate::scenario::publish_handle("drawing:edit:style", row.rect.right_center() - egui::vec2(12.0, 0.0));
@@ -459,7 +486,12 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
-        let mut valid = edit.scale.trim().parse::<Scale>().is_ok();
+        let scale_read = edit.scale.trim().parse::<Scale>().is_ok();
+        valid &= scale_read;
+        // Say why Apply is greyed out, as the bodies checks below do.
+        if !scale_read {
+            ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+        }
         if !flat {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
             let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);
@@ -515,6 +547,16 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if cancel {
         return true;
     }
+    if orient_apply
+        && let Some(named) = edit.orientation
+        && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
+    {
+        let next = ViewDirection::rotated(named, degrees);
+        if current_direction != Some(next) && super::placement::apply_orientation(app, view, named, degrees) {
+            current_direction = Some(next);
+            edit.read.4 = Some(next);
+        }
+    }
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
         if let Err(error) = app.run("drawing.hardware_callout.add", params) {
@@ -524,6 +566,13 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     let mut settings = serde_json::Map::new();
+    if let Some(original) = current_direction
+        && let Some(named) = edit.orientation
+        && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
+        && original.named_and_angle() != Some((named, degrees))
+    {
+        settings.insert("view".into(), json!(ViewDirection::rotated(named, degrees)));
+    }
     if let Ok(value) = edit.scale.trim().parse::<Scale>()
         && value != scale
     {
@@ -734,81 +783,6 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
     }
 }
 
-/// A saved list's Press-in hardware box works now: ticking it returns `drawing.table.edit`.
-fn parts_list(
-    ui: &mut egui::Ui,
-    drawing: Option<&Drawing>,
-    sheet: Option<u64>,
-    selected: Option<u64>,
-    source: &str,
-) -> Option<(&'static str, serde_json::Value)> {
-    let stored = drawing.and_then(|drawing| {
-        drawing
-            .tables
-            .iter()
-            .find(|table| matches!(table.kind, Kind::PartsList(_)) && selected.map_or_else(|| Some(table.sheet) == sheet, |id| table.id == id))
-    });
-    let fallback = drawing.and_then(|drawing| {
-        let of =
-            drawing.sheets.iter().find(|candidate| Some(candidate.id) == sheet).and_then(|sheet| sheet.documents).or_else(|| {
-                drawing.sources.first().map(|source| solidcraft_engine::doc::drawing::SheetComponent { source: source.id, component: 0 })
-            })?;
-        Some(
-            Kind::PartsList(PartsList {
-                of,
-                view: Default::default(),
-                group: Default::default(),
-                fold: false,
-                purchased_contents: false,
-                mass: MassFormat::default(),
-                hardware: true,
-            })
-            .default_table(),
-        )
-    });
-    let table = stored.map(|stored| &stored.table).or(fallback.as_ref());
-    // A list not drawn yet starts with its hardware rows; one saved says what it has.
-    let was = stored.is_none_or(|stored| matches!(&stored.kind, Kind::PartsList(list) if list.hardware));
-    let mut hardware = was;
-    let mut command = None;
-    ui.add_enabled_ui(false, |ui| {
-        choice(ui, tr!("ui.drawing_panel.model"), 0, &[source]);
-        segments(
-            ui,
-            tr!("ui.drawing_panel.heading"),
-            usize::from(table.is_some_and(|table| table.heading == Heading::Bottom)),
-            &[tr!("ui.top"), tr!("ui.bottom")],
-        );
-        text(ui, tr!("ui.drawing_panel.row_height"), &format!("{} mm", table.map_or(7.0, |table| table.row_height_mm)));
-        ui_kit::section_heading(ui, tr!("ui.drawing_panel.columns"));
-        if let Some(table) = table {
-            for column in &table.columns {
-                let mut width = column.width_mm.map_or_else(|| tr!("ui.drawing_panel.auto").to_owned(), |value| format!("{value} mm"));
-                ui_kit::row(ui, &column.heading, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut printed = column.printed;
-                        ui_kit::checkbox(ui, "", &mut printed);
-                        ui_kit::text_field(ui, &mut width, "");
-                    });
-                });
-            }
-        }
-    });
-    // Only a list that is drawn has a record to change; a new one starts with the rows.
-    ui.add_enabled_ui(stored.is_some(), |ui| {
-        ui_kit::checkbox(ui, tr!("ui.drawing_panel.press_in_hardware"), &mut hardware);
-    });
-    if let Some(stored) = stored.filter(|_| hardware != was) {
-        command = Some((
-            "drawing.table.edit",
-            serde_json::json!({"table": solidcraft_engine::doc::ids::encode(stored.id), "set": {"list": {"press_in_hardware": hardware}}}),
-        ));
-    }
-    ui_kit::section_heading(ui, tr!("ui.drawing_panel.items"));
-    pending(ui, tr!("ui.drawing_panel.renumber"));
-    command
-}
-
 #[derive(Clone)]
 pub(super) struct AddSheet {
     pub(super) document: u64,
@@ -820,7 +794,8 @@ pub(super) struct AddSheet {
     title_block: usize,
 }
 
-const SIZES: &[PaperSize] = &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::Letter, PaperSize::AnsiB];
+const SIZES: &[PaperSize] =
+    &[PaperSize::A4, PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0, PaperSize::A5, PaperSize::Letter, PaperSize::AnsiB];
 static STANDARD_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::default_block);
 static COMPACT_TITLE_BLOCK: LazyLock<TitleBlock> = LazyLock::new(title_block::compact_block);
 
@@ -833,6 +808,7 @@ fn size_name(size: PaperSize) -> String {
         PaperSize::AnsiB => tr!("ui.drawing_first.tabloid").to_owned(),
         PaperSize::Letter => tr!("ui.drawing_panel.letter").to_owned(),
         PaperSize::Legal => tr!("ui.drawing_panel.legal").to_owned(),
+        other if PaperSize::GOST_EXTENDED.contains(&other) => format!("{other:?}").replace('x', " × "),
         other => format!("{other:?}"),
     }
 }
@@ -926,6 +902,12 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
         if !form.name.is_empty() {
             params["name"] = json!(form.name);
         }
+        // The new sheet documents what the sheet it follows does, so its title block shows the same
+        // design (#19009). A linked design's file can't be read yet, so as on a new drawing of it the
+        // sheet documents nothing. The command itself leaves a new sheet's documents to the caller.
+        if let Some(documents) = after.documents.filter(|documents| drawing.own_source() == Some(documents.source)) {
+            params["documents"] = json!({"source": ids::encode(documents.source), "component": documents.component});
+        }
         match form.title_block {
             1 => params["title_block"] = json!("built-in"),
             2 => params["title_block"] = Value::Null,
@@ -952,7 +934,7 @@ pub(super) fn add_window(app: &mut SolveApp, ctx: &egui::Context, mut form: AddS
 
 #[derive(Clone)]
 pub(super) struct PaperChoice {
-    size: usize,
+    size: Option<PaperSize>,
     orientation: usize,
     short: String,
     long: String,
@@ -963,15 +945,15 @@ impl PaperChoice {
         let (size, short, long) = match paper.size {
             SheetSize::Standard(size) => {
                 let (short, long) = size.sides_mm();
-                (SIZES.iter().position(|&candidate| candidate == size).unwrap_or(SIZES.len()), short, long)
+                (Some(size), short, long)
             }
-            SheetSize::Custom { sides_mm: [a, b] } => (SIZES.len(), a.min(b), a.max(b)),
+            SheetSize::Custom { sides_mm: [a, b] } => (None, a.min(b), a.max(b)),
         };
         Self { size, orientation: usize::from(paper.orientation == Orientation::Portrait), short: short.to_string(), long: long.to_string() }
     }
 
     pub(super) fn selected(&self) -> Option<Paper> {
-        let size = if let Some(&size) = SIZES.get(self.size) {
+        let size = if let Some(size) = self.size {
             SheetSize::Standard(size)
         } else {
             SheetSize::Custom { sides_mm: [self.short.trim().parse().ok()?, self.long.trim().parse().ok()?] }
@@ -1006,12 +988,23 @@ impl PaperChoice {
                     captions.push(tr!("ui.drawing_first.any_size").to_owned());
                     1.0
                 };
-                ui_kit::AspectTile { id, label, aspect, selected: self.size == index }
+                ui_kit::AspectTile { id, label, aspect, selected: self.size == SIZES.get(index).copied() }
             })
             .collect::<Vec<_>>();
-        if let Some(index) = ui_kit::aspect_grid_with_captions(ui, &tiles, &captions, 4) {
-            self.size = index;
+        if let Some(index) = ui_kit::aspect_grid_with_captions(ui, &tiles, &captions, 3) {
+            self.size = SIZES.get(index).copied();
         }
+        let extended = tr!("ui.drawing_panel.gost_extended");
+        let current = self.size.filter(|size| !SIZES.contains(size)).map(size_caption).unwrap_or_else(|| extended.to_owned());
+        ui.add_space(Tokens::get().space_8);
+        let picker = ui_kit::dropdown_menu(ui, "drawing_gost_extended", &current, |ui| {
+            for &size in PaperSize::GOST_EXTENDED {
+                if paper_option(ui, "drawing:paper-size", size, self.size == Some(size)) {
+                    self.size = Some(size);
+                }
+            }
+        });
+        crate::scenario::publish_target("drawing:paper-size:extended", picker.rect);
         ui.add_space(Tokens::get().space_16);
         ui_kit::section_heading(ui, tr!("ui.orientation"));
         ui_kit::segmented(
@@ -1024,11 +1017,22 @@ impl PaperChoice {
                 ..Default::default()
             },
         );
-        if self.size == SIZES.len() {
+        if self.size.is_none() {
             ui_kit::text_row(ui, tr!("ui.drawing_first.short_side"), &mut self.short, "");
             ui_kit::text_row(ui, tr!("ui.drawing_first.long_side"), &mut self.long, "");
         }
     }
+}
+
+fn paper_option(ui: &mut egui::Ui, target: &str, size: PaperSize, selected: bool) -> bool {
+    let caption = size_caption(size);
+    let option = ui_kit::list_picker(ui, &caption, &caption, selected);
+    crate::scenario::publish_target(&format!("{target}:{size:?}"), option.rect);
+    if option.clicked() {
+        ui.close();
+        return true;
+    }
+    false
 }
 
 pub(super) fn sheet_columns(ui: &mut egui::Ui, choice: &mut PaperChoice, fields: impl FnOnce(&mut egui::Ui, Option<Paper>)) {
@@ -1104,16 +1108,42 @@ fn change_sheet(app: &mut SolveApp, sheet: u64, key: &str, value: Value) {
     let mut params = json!({"sheet": ids::encode(sheet)});
     params[key] = value;
     match app.run("drawing.sheet.set", params) {
-        Ok(reply) => {
-            let views = reply["outside"].as_array().into_iter().flatten().filter_map(|view| ids::decode(view["view"].as_str()?)).collect::<Vec<_>>();
-            app.drawing_workspace.sheet_notice = app.session.open_drawing.filter(|_| !views.is_empty()).map(|drawing| SheetNotice {
-                owner: (app.session.uid, drawing, sheet),
-                revision: app.session.revision,
-                views,
-            });
-        }
+        Ok(reply) => note_outside(app, sheet, &reply),
         Err(error) => app.set_status(error, true),
     }
+}
+
+/// Keeps the views a reply lists as `outside` (`drawing.sheet.set`, `drawing.template.apply`) that
+/// are on `sheet`, so Sheet Settings warns about them until the next change.
+pub(super) fn note_outside(app: &mut SolveApp, sheet: u64, reply: &Value) {
+    let listed = reply["outside"].as_array().into_iter().flatten().filter_map(|view| ids::decode(view["view"].as_str()?));
+    let views: Vec<u64> = match app.session.drawing("drawing.inspect") {
+        Ok(drawing) => listed.filter(|id| drawing.views.iter().any(|view| view.id == *id && view.sheet == sheet)).collect(),
+        Err(_) => Vec::new(),
+    };
+    app.drawing_workspace.sheet_notice = app.session.open_drawing.filter(|_| !views.is_empty()).map(|drawing| SheetNotice {
+        owner: (app.session.uid, drawing, sheet),
+        revision: app.session.revision,
+        views,
+    });
+}
+
+/// The warning box about views left outside the drawing area, as Sheet Settings and Apply Drawing
+/// Template show it: how many, then what `add` puts under that.
+pub(super) fn outside_box<R>(ui: &mut egui::Ui, count: usize, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let t = Tokens::get();
+    let message = tr!("ui.drawing_settings.outside", count = &count.to_string());
+    let container = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Panel);
+    let frame =
+        container.edge_frame(t.pref_note_fill).stroke(t.control_border_stroke(t.pref_note)).corner_radius(t.radius_md).inner_margin(t.space_12);
+    let area = ui.available_rect_before_wrap();
+    container
+        .show_frame(ui, frame, area, |ui| {
+            ui.set_width((area.width() - 2.0 * t.space_12).max(0.0));
+            ui.label(egui::RichText::new(message).strong().color(t.pref_note));
+            add(ui)
+        })
+        .inner
 }
 
 fn sheet_notice(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet: &Sheet) {
@@ -1121,32 +1151,22 @@ fn sheet_notice(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet:
     if notice.owner != (app.session.uid, drawing.id, sheet.id) || notice.revision != app.session.revision {
         return;
     }
-    let t = Tokens::get();
-    let message = tr!("ui.drawing_settings.outside", count = &notice.views.len().to_string());
-    let container = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Panel);
-    let frame =
-        container.edge_frame(t.pref_note_fill).stroke(t.control_border_stroke(t.pref_note)).corner_radius(t.radius_md).inner_margin(t.space_12);
-    let area = ui.available_rect_before_wrap();
-    let picked = container
-        .show_frame(ui, frame, area, |ui| {
-            ui.set_width((area.width() - 2.0 * t.space_12).max(0.0));
-            ui.label(egui::RichText::new(message).strong().color(t.pref_note));
-            ui.label(tr!("ui.drawing_settings.unmoved"));
-            ui.horizontal_wrapped(|ui| {
-                let mut picked = None;
-                for (index, view) in drawing.views.iter().filter(|view| view.sheet == sheet.id).enumerate() {
-                    if notice.views.contains(&view.id) {
-                        let label = tr!("ui.drawing_settings.view", number = &(index + 1).to_string());
-                        if ui_kit::button(ui, label, Button::Small).clicked() {
-                            picked = Some(view.id);
-                        }
+    let picked = outside_box(ui, notice.views.len(), |ui| {
+        ui.label(tr!("ui.drawing_settings.unmoved"));
+        ui.horizontal_wrapped(|ui| {
+            let mut picked = None;
+            for (index, view) in drawing.views.iter().filter(|view| view.sheet == sheet.id).enumerate() {
+                if notice.views.contains(&view.id) {
+                    let label = tr!("ui.drawing_settings.view", number = &(index + 1).to_string());
+                    if ui_kit::button(ui, label, Button::Small).clicked() {
+                        picked = Some(view.id);
                     }
                 }
-                picked
-            })
-            .inner
+            }
+            picked
         })
-        .inner;
+        .inner
+    });
     if let Some(view) = picked {
         super::edit_object(app, "view", view);
     }
@@ -1167,6 +1187,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
+            title_block_design_field(app, ui, &drawing, sheet);
 
             next_sheet_section(ui, "ui.drawing_panel.screen");
             ui_kit::row(ui, tr!("ui.sheet_page.colour"), |ui| crate::drawing_sheet_page::colour_choice(app, ui));
@@ -1175,6 +1196,31 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.separator();
         settings_note(ui, "ui.drawing_settings.immediate");
     });
+}
+
+/// Whether the sheet reads the design (`documents`): its title block and notes show its part
+/// number, material, mass and Design Properties. A new drawing's sheets do; ticking it on a sheet
+/// made before sets it to the drawing's own design, unticking it leaves the title block and notes
+/// to their own text (`drawing.sheet.set`). It can't be ticked on a drawing whose design can't be
+/// read (only a linked one, or none).
+fn title_block_design_field(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing, sheet: &Sheet) {
+    next_sheet_section(ui, "ui.drawing_panel.title_block");
+    // Only the design itself can be read: a linked design's file can't be yet, and a drawing with
+    // no source has none. Unticking stays open, so a sheet that reads one can stop.
+    let design = drawing.own_source();
+    let mut reads = sheet.documents.is_some();
+    let enabled = reads || design.is_some();
+    let check = ui.add_enabled_ui(enabled, |ui| ui_kit::checkbox(ui, tr!("ui.drawing_panel.title_reads_design"), &mut reads)).inner;
+    crate::scenario::publish_target("drawing:settings:title_reads_design", check.rect);
+    let toggled = check.changed();
+    settings_note(ui, "ui.drawing_panel.title_reads_design_help");
+    if toggled {
+        let documents = match (reads, design) {
+            (true, Some(source)) => json!({"source": ids::encode(source), "component": 0}),
+            _ => Value::Null,
+        };
+        change_sheet(app, sheet.id, "documents", documents);
+    }
 }
 
 fn next_sheet_section(ui: &mut egui::Ui, key: &'static str) {
@@ -1282,12 +1328,11 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let picker = ui_kit::row(ui, tr!("ui.drawing_panel.size"), |ui| {
         ui_kit::dropdown_menu(ui, "drawing_sheet_size", &selected, |ui| {
             for size in PaperSize::ALL {
-                let caption = size_caption(size);
-                let option = ui_kit::list_picker(ui, &caption, &caption, sheet.sheet.size == SheetSize::Standard(size));
-                crate::scenario::publish_target(&format!("drawing:settings:paper:{size:?}"), option.rect);
-                if option.clicked() {
+                if PaperSize::GOST_EXTENDED.first() == Some(&size) {
+                    ui_kit::section_heading(ui, tr!("ui.drawing_panel.gost_extended"));
+                }
+                if paper_option(ui, "drawing:settings:paper", size, sheet.sheet.size == SheetSize::Standard(size)) {
                     new_size = Some(size);
-                    ui.close();
                 }
             }
         })

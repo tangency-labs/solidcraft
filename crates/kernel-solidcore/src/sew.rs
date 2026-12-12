@@ -10,6 +10,7 @@
 //! body from. No tolerance stitching is involved: two sheets of material meeting along one
 //! geometric edge keep an edge each.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
@@ -17,11 +18,11 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
 
 use crate::face_flux::face_flux;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Curve2};
 use solidcraft_geom::Ring;
-use solidcraft_kernel_services::brep::eval::SurfaceEval;
 
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
@@ -394,16 +395,21 @@ fn ruled_pcurve(e: &PartEdge, degree: usize, knots: &[f64], rows: [&[[f64; 3]]; 
             None
         }
         b::Curve::Line { start, end } => {
+            // The nearest corner within the tolerance, not the first: a row shorter than the
+            // tolerance (a bend's side face at a tiny angle) has both its corners near each end
+            // of it, and a ruling then seemed to run along the face, not across it (#29826).
             let corner = |p: &[f64; 3]| -> Option<[f64; 2]> {
+                let mut best: Option<(f64, [f64; 2])> = None;
                 for (v, row) in [0.0, 1.0].into_iter().zip(rows) {
-                    if row.first().is_some_and(|q| near(p, q)) {
-                        return Some([0.0, v]);
-                    }
-                    if row.last().is_some_and(|q| near(p, q)) {
-                        return Some([n, v]);
+                    for (u, q) in [(0.0, row.first()), (n, row.last())] {
+                        let Some(q) = q.filter(|q| near(p, q)) else { continue };
+                        let d = v3(*p).dist(v3(*q));
+                        if best.is_none_or(|(b, _)| d < b) {
+                            best = Some((d, [u, v]));
+                        }
                     }
                 }
-                None
+                best.map(|(_, c)| c)
             };
             let (s, z) = (corner(start)?, corner(end)?);
             (s[0] == z[0] && s[1] != z[1]).then(|| Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![s, z] })
@@ -471,14 +477,14 @@ fn revolved(a: Vec3, b: Vec3, origin: Vec3, axis: Vec3) -> std::result::Result<b
     }
     // The cone widens along its z.
     let z = if slope > 0.0 { k } else { k * -1.0 };
-    Ok(b::Surface::Cone { frame: frame(z)?, radius_at_origin: ra.len(), half_angle: slope.abs().atan() })
+    Ok(b::Surface::Cone { frame: frame(z)?, radius_at_origin: ra.len(), half_angle: slope.abs().det_atan() })
 }
 
 /// Whether the surface's natural normal at the probe point faces the probe's outward
 /// direction (true without a probe, or where the point cannot be found on the surface).
 fn outward(surface: &b::Surface, probe: Option<(Vec3, Vec3)>) -> bool {
     let Some((p, out)) = probe else { return true };
-    let Ok(s) = SurfaceEval::new(surface) else { return true };
+    let Ok(s) = ExactSurface::new(surface) else { return true };
     let Some((_, su, sv)) = s.project(p, None, f64::INFINITY).and_then(|uv| s.derivs(uv[0], uv[1])) else { return true };
     su.cross(sv).dot(out) >= 0.0
 }
@@ -512,7 +518,7 @@ fn arc_curve(a: Vec3, b: Vec3, mid: Vec3) -> Result<(b::Curve, [f64; 2])> {
     let y = n.cross(x).normalized().ok_or_else(fail)?;
     let angle = |p: Vec3| {
         let r = p - c;
-        r.dot(y).atan2(r.dot(x)).rem_euclid(std::f64::consts::TAU)
+        r.dot(y).det_atan2(r.dot(x)).rem_euclid(std::f64::consts::TAU)
     };
     let end = angle(b);
     if !(end > 0.0) {
@@ -621,7 +627,7 @@ fn edge_sheets(faces: &[FaceSpec], group: &[(EdgeUse, Vec3, Vec3)]) -> Result<[[
         let face = faces.get(u.0).ok_or_else(|| fail("edge contact"))?;
         let (into, turn, ccw) = leaving(face, *u, *a, *b, t).ok_or_else(|| fail("unsupported edge contact"))?;
         let r: Vec3 = *reference.get_or_insert(into);
-        let angle = r.cross(into).dot(t).atan2(r.dot(into)).rem_euclid(std::f64::consts::TAU);
+        let angle = r.cross(into).dot(t).det_atan2(r.dot(into)).rem_euclid(std::f64::consts::TAU);
         rays.push((*u, key(*a), turn, ccw, if angle > std::f64::consts::TAU - SAME_WAY { 0.0 } else { angle }));
     }
     rays.sort_by(|p, q| p.4.total_cmp(&q.4));
@@ -1032,7 +1038,7 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
             }
         }
         let made = assemble(Parts { vertices, edges, faces: out, tolerance: tol }, true)?;
-        let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| KernelError::smlib("sew: SMLib", e))?;
+        let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| crate::smlib_error("sew: SMLib", e))?;
         let (body, order) = crate::native::body_from_smlib_ordered(&smlib)?;
         // The face of `faces` each face of the body was built from: record face `c` is SMLib's
         // face `c`, which the order places in the body.
@@ -1548,7 +1554,9 @@ fn align_coaxial_frames(faces: &mut [PartFace], edges: &[PartEdge], tol: f64) {
                         }
                     })
                     .collect();
-                solidcraft_kernel_services::brep::form::extent(&aligned, &boundary)
+                solidcore_ops::eval_surface::extent(&aligned, &boundary, tol)
+                    .ok()
+                    .flatten()
                     .and_then(|ex| solidcraft_kernel_services::brep::form::turn_quarters(&aligned, ex, 0.0))
                     .is_some_and(|q| q <= 4)
             })
@@ -1673,7 +1681,8 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
                     .iter()
                     .map(|l| l.iter().filter_map(|&(e, forward, _)| labels.get(e as usize).map(|(c, i)| (c, *i, forward))).collect())
                     .collect();
-                let extent = solidcraft_kernel_services::brep::form::extent(&f.surface, &boundary)
+                let extent = solidcore_ops::eval_surface::extent(&f.surface, &boundary, tol)
+                    .map_err(|e| fail(format!("face {fi}: {e}")))?
                     .ok_or_else(|| fail(format!("face {fi}: its boundary is not on its surface")))?;
                 Some(
                     solidcraft_kernel_services::brep::form::surface(&f.surface, extent)
@@ -1715,7 +1724,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
         for &f in g {
             let (Some(face), Some(pc), Some(ls), Some(dom)) = (faces.get(f), pcs.get(f), loops.get(f), domains.get(f)) else { continue };
             let on = face_forms.get(f).and_then(Option::as_ref).unwrap_or(&face.surface);
-            let s = SurfaceEval::new(on).map_err(|e| KernelError::Failed(format!("sew: face {f}: {e}")))?;
+            let s = ExactSurface::new(on).map_err(|e| KernelError::Failed(format!("sew: face {f}: {e}")))?;
             let uses: Vec<Vec<(&Curve2, bool)>> = pc.iter().zip(ls).map(|(c, l)| c.iter().zip(l).map(|(c, u)| (c, u.1)).collect()).collect();
             let flux = face_flux(&s, dom[1][0], &uses, field).ok_or_else(|| KernelError::Failed(format!("sew: face {f} cannot be evaluated")))?;
             sum += if face.forward { flux } else { -flux };
@@ -1912,6 +1921,7 @@ fn domain_of(surface: &b::Surface, pcs: &[Vec<Curve2>]) -> Option<[[f64; 2]; 2]>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn quad(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> FaceSpec {
         FaceSpec {
@@ -2036,8 +2046,8 @@ mod tests {
             assert!(body.validity().is_empty(), "{o:?}");
             // The circular segment added to the slab (the measure follows flat arcs by chords).
             let r = (36.0 + bow * bow) / (2.0 * bow);
-            let half = (6.0 / r).asin();
-            let segment = r * r * (half - half.sin() * half.cos());
+            let half = (6.0 / r).det_asin();
+            let segment = r * r * (half - half.det_sin() * half.det_cos());
             let want = (360.0 + segment) * 2.0;
             let got = crate::measure(&body).unwrap().volume;
             assert!((got - want).abs() < 1e-4 * want, "{o:?} {bow}: {got} vs {want}");
@@ -2251,7 +2261,7 @@ mod tests {
         // `n` control points bulging out from (4, 0) to (4, 3) at height `z`.
         let arch = |n: usize, z: f64| -> Vec<Vec3> {
             let at = |i: usize| i as f64 / (n - 1) as f64;
-            (0..n).map(|i| Vec3::new(4.0 + (std::f64::consts::PI * at(i)).sin(), 3.0 * at(i), z)).collect()
+            (0..n).map(|i| Vec3::new(4.0 + (std::f64::consts::PI * at(i)).det_sin(), 3.0 * at(i), z)).collect()
         };
         for top in [degree(0, &ctrl), degree(MAX_CHAIN_DEGREE + 1, &arch(MAX_CHAIN_DEGREE + 2, 2.0)), degree(4, &fifth)] {
             assert!(sew(&bulged_box(bulge(0.0), top)).is_err());
@@ -2270,8 +2280,8 @@ mod tests {
         // (-300, -200, 5) lies 2e-6 mm out of it; summed about the boundary's mean it lies
         // within 1e-14 mm.
         let turned = |about_z: f64, about_x: f64| {
-            let (sz, cz) = about_z.sin_cos();
-            let (sx, cx) = about_x.sin_cos();
+            let (sz, cz) = about_z.det_sin_cos();
+            let (sx, cx) = about_x.det_sin_cos();
             // The x, y and z axes turned about x, then about z.
             (Vec3::new(cz, sz, 0.0), Vec3::new(-sz * cx, cz * cx, sx), Vec3::new(sz * sx, -cz * sx, cx))
         };
@@ -2292,7 +2302,7 @@ mod tests {
                     // (The measure sums about the origin: it is good to about 1e-14 of the
                     // distance cubed, which three metres out is more than the thinnest slabs hold.)
                     let (got, want) = (crate::measure(&body).unwrap().volume, width * 60.0);
-                    assert!((got - want).abs() < 1e-5 * want + 1e-14 * o.len().powi(3) + 1e-9, "{tag}: {got} vs {want}");
+                    assert!((got - want).abs() < 1e-5 * want + 1e-14 * o.len().det_powi(3) + 1e-9, "{tag}: {got} vs {want}");
                 }
             }
         }
@@ -2323,7 +2333,7 @@ mod tests {
     fn coaxial_cones_sharing_circle_edges_sew_at_non_quarter_sweeps() {
         // Cross-section from #21829: outer cone (60, 0) -> (30, 40), inner cone (59.2, -0.6) -> (29.2, 39.4).
         let pt = |r: f64, z: f64, deg: f64| {
-            let (s, c) = deg.to_radians().sin_cos();
+            let (s, c) = deg.to_radians().det_sin_cos();
             Vec3::new(r * c, r * s, z)
         };
         let arc = |r: f64, z: f64, a0: f64, a1: f64| EdgeSpec::Arc { a: pt(r, z, a0), b: pt(r, z, a1), mid: pt(r, z, 0.5 * (a0 + a1)) };
@@ -2417,6 +2427,31 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    /// #29826: a ruled face narrower than the sew tolerance along one row (a bend's side face at
+    /// 0.01°: 8.7e-5 mm wide at the bottom, 1.4e-4 mm at the top, tolerance 1.2e-4 mm). Each end
+    /// of the ruling at its far side is within the tolerance of both bottom corners: it is placed
+    /// at the nearest one, so it runs across the face, from (n, 0) to (n, 1), and the ruling at
+    /// the near side from (0, 0) to (0, 1).
+    #[test]
+    fn a_ruling_of_a_face_narrower_than_the_tolerance_lies_at_its_nearest_corners() {
+        let tol = 1.2155207633411819e-4;
+        let (x, y0) = (138.125979, -133.390452083);
+        let row = |z: f64, width: f64| -> Vec<[f64; 3]> { (0..=7).map(|i| [x, y0 - width * f64::from(i) / 7.0, z]).collect() };
+        let (bottom, top) = (row(0.0, 8.726e-5), row(0.3, 1.3962e-4));
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let n = 1.0;
+        let edge =
+            |start: [f64; 3], end: [f64; 3]| PartEdge { curve: b::Curve::Line { start, end }, nurbs: None, interval: [0.0, 1.0], vertices: [0, 1] };
+        let ends = |c: Curve2| match c {
+            Curve2::Spline { points, .. } => (points[0], points[points.len() - 1]),
+            other => panic!("not a spline: {other:?}"),
+        };
+        let far = ruled_pcurve(&edge(bottom[7], top[7]), 7, &knots, [&bottom, &top], tol).map(ends);
+        assert_eq!(far, Some(([n, 0.0], [n, 1.0])));
+        let near = ruled_pcurve(&edge(top[0], bottom[0]), 7, &knots, [&bottom, &top], tol).map(ends);
+        assert_eq!(near, Some(([0.0, 1.0], [0.0, 0.0])));
     }
 
     fn make_test_part_edge(v0: u32, v1: u32) -> PartEdge {

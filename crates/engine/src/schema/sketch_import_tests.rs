@@ -58,7 +58,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<InsertAirfoilParams>(),
         &["angle", "at", "chord", "flip", "format", "name", "path", "pivot", "plane", "sketch", "text", "tolerance"],
     );
-    assert_keys(input_schema_for::<ExportDxfParams>(), &["join", "layer", "layers", "path", "sketch", "units"]);
+    assert_keys(input_schema_for::<ExportDxfParams>(), &["curves", "join", "layer", "layers", "path", "sketch", "units"]);
     assert_keys(input_schema_for::<DrawingBoundsParams>(), &["dpi", "fit", "format", "path", "text"]);
 }
 

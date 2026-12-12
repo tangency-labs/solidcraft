@@ -16,7 +16,7 @@ use solidcraft_doc::drawing::balloon::balloons_by_row;
 use solidcraft_doc::drawing::length_format::{DEFAULT_DENOMINATOR, LengthFormat};
 use solidcraft_doc::drawing::table::Kind;
 use solidcraft_doc::drawing::view::{Diagonal, MAX_VIEW_DEPTH, View, ViewKind};
-use solidcraft_doc::drawing::{self, Drawing, Source, template};
+use solidcraft_doc::drawing::{self, Drawing, SheetComponent, Source, template};
 use solidcraft_doc::drawing_view::ViewDirection;
 use solidcraft_doc::ids;
 use solidcraft_geom::cell::Warning;
@@ -46,7 +46,7 @@ const TEMPLATE_SAVE_CONTRACT: TypedContract<TemplateSaveParams> = TypedContract:
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("drawing.create", "Create Drawing", crate::checked!("drawing.create", create)).any_part().icon("new").doc_only().contract(&CREATE_CONTRACT).params(
-        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model) → as drawing.inspect",
+        "name?: the drawing's name (default: the design's); template?: a built-in's name (drawing.template.list; default iso-a3-part for a part, iso-a2-assembly for an assembly, a design that places components) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); first_sheet_name?: override the first sheet's name; first_sheet_paper?: override its {size, orientation, dpi}; omit_first_sheet_title_block?: true to start the first sheet without its template title block; standard_views?: true to place the front, top, right and isometric views at a fitted scale on the first sheet; language?: the drawing's content language, a BCP 47 tag (default: the template's, en for the built-ins); units?: \"follow_model\" or one length unit such as \"mm\" (default: the template's); projection?: first or third (angle) (default: the template's, third for the built-ins); font?: the font family its text is set in, by name (default: the template's, the built-in font for the built-ins); text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: the template's, 3.5 for the built-ins); line_group?: the ISO 128 line group its lines are drawn in, by its wide line, one of 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2 (default: the template's, 0.5 for the built-ins); tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly unless a view chooses (default: the template's, hide for the built-ins); source?: another design file to draw instead of this design, which may then be empty: a design file's path of at most 4096 bytes, kept relative to this design's folder when saved. A template with a parts list requires the current design. Adds a drawing of this design (or of the file) made from the template, with ids of its own, and opens it (one undo step of the model) → as drawing.inspect",
     ),
     CommandSpec::new("drawing.template.apply", "Apply Drawing Template", crate::checked!("drawing.template.apply", template_apply))
         .in_drawing()
@@ -55,7 +55,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TEMPLATE_APPLY_CONTRACT)
         .output(output_schema_for::<TemplateApplyResult>)
         .params(
-            "template: a built-in's name (drawing.template.list) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); dry_run?: true to answer without changing anything. Each sheet takes the paper, drawing border and title block of the template's sheet in its place (its last for sheets past its own); text typed over a cell stays while the new block has a text cell of that name. Nothing moves → changed: [{sheet, paper, border, title_block, lost: [cells whose typed text is dropped]}] for each sheet that changes, outside: the views on a restyled sheet that fall outside its drawing space or over its title block (as drawing.sheet.set lists them), dry_run. One undo step, none when nothing changes.",
+            "template: a built-in's name (drawing.template.list) or a .scdwgt template file (drawing.template.save; a .scdwg drawing file or a .json template file is read too); dry_run?: true to answer without changing anything. Each sheet takes the paper, drawing border and title block of the template's sheet in its place (its last for sheets past its own); text typed over a cell stays while the new block has a text cell of that name. The sketches and notes of its sheet format (drawing.template.import) give way to the template's; others stay. Nothing moves → changed: [{sheet, paper, border, title_block, format?, lost: [cells whose typed text is dropped]}] for each sheet that changes, outside: the views on a restyled sheet that fall outside its drawing space or over its title block (as drawing.sheet.set lists them), dry_run. One undo step, none when nothing changes.",
         ),
     CommandSpec::new("drawing.template.save", "Save as Drawing Template", crate::checked!("drawing.template.save", template_save))
         .in_drawing()
@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .doc_only()
         .contract(&SET_CONTRACT)
-        .params("name?, language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. One undo step."),
+        .params("name?, language?: a BCP 47 tag, units?: \"follow_model\" or one length unit such as \"mm\", projection?: first or third (angle), which every projected view follows, updates?: automatic, or deferred: its views follow a changed model only on drawing.update, font?: the font family its text is set in, by name, never a file (\"\": the built-in font). text_height?: the height its dimension texts are set at, in millimetres, 1 to 50 (default: 3.5); a dimension may still set a height of its own. line_group?: the ISO 128 line group its lines are drawn in, by its wide line: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2; a sheet or a view may choose another. tangent_edges?: hide or show, whether its views draw edges where faces meet smoothly (a view's own choice wins). revision_numbering?: {start: 0 or 1}, the number new revisions count from: rows already there stay as typed. view_letters_reuse?: whether a deleted view's letter is given again (true, the default) or never (false). length_format?: how a dimension writes a length: decimal (the default), or fractional_inch, as 1 3/8 where the drawing's unit is the inch; fraction_denominator?: 2, 4, 8, 16 (the default), 32 or 64, what fractional_inch rounds to. One undo step."),
     CommandSpec::new("drawing.properties", "Drawing Properties", properties).in_drawing().icon("settings").noundo().doc_only().params(
         "→ metadata: the drawing's properties as saved (other tools' keys too); properties: project, part_number, revision, author, organization, description, material, finish and license, each its text or null. The design properties' rules (document.metadata).",
     ),
@@ -213,6 +213,13 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The design it is in, unless it draws another design's file.
     let source = d.allocate_id(&mut s.ids).map_err(fail)?;
+    // The first sheet documents the design it draws, so its title block shows the design's title,
+    // material and mass (#19009). A linked design's file can't be read yet, so it documents nothing.
+    if linked.is_none()
+        && let Some(sheet) = d.sheets.first_mut()
+    {
+        Arc::make_mut(sheet).documents = Some(SheetComponent { source, component: 0 });
+    }
     d.sources.push(Source { id: source, path: linked });
     if d.tables.iter().any(|table| matches!(table.kind, Kind::PartsList(_))) {
         s.drawn(&d, source).map_err(|why| bad(cmd, why.to_string()))?;
@@ -224,6 +231,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(units) = request.units {
         d.units = units;
+    }
+    if let Some(text_height) = request.text_height {
+        d.text_height = text_height;
     }
     if let Some(font) = font(cmd, request.font.as_deref())? {
         d.font = font.to_string();
@@ -295,6 +305,7 @@ fn template_apply(s: &mut Session, p: &Value) -> Result<Value> {
             paper: c.paper,
             border: c.border,
             title_block: c.title_block,
+            format: c.format,
             lost: c.lost.clone(),
         })
         .collect();
@@ -581,6 +592,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
         "language": d.language,
         "font": d.font,
         "line_group": d.line_group,
+        "text_height": d.text_height,
         "tangent_edges": d.tangent_edges.unwrap_or_default(),
         "view_letters": d.view_letters,
         "length_format": d.length_format,
@@ -702,6 +714,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(font) = font(cmd, request.font.as_deref())? {
             d.font = font.to_string();
         }
+        if let Some(text_height) = request.text_height {
+            d.text_height = text_height;
+        }
         if let Some(numbering) = request.revision_numbering {
             Arc::make_mut(&mut d.revisions).numbering = numbering;
         }
@@ -718,7 +733,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The drawing's length format after `drawing.set` names a `format` and a `denominator`, either or
 /// both. Naming only a denominator changes the fraction of a drawing that is already fractional.
-fn length_format(cmd: &str, now: LengthFormat, format: Option<&str>, denominator: Option<u8>) -> Result<LengthFormat> {
+pub(super) fn length_format(cmd: &str, now: LengthFormat, format: Option<&str>, denominator: Option<u8>) -> Result<LengthFormat> {
     let fractional = |denominator: u8| {
         let next = LengthFormat::FractionalInch { denominator };
         next.validate().map(|()| next).map_err(|why| crate::params::bad(cmd, why))

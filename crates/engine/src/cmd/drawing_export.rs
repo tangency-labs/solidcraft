@@ -16,7 +16,7 @@ use solidcraft_doc::ids;
 use solidcraft_geom::paper::line::LineKind;
 use solidcraft_geom::paper::{GridReport, Group, MAX_RECORDS, Pictures, Prepared, Scene};
 use solidcraft_io::MAX_DRAWING_BYTES;
-use solidcraft_io::paper::{DPI, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
+use solidcraft_io::paper::{DPI, Lines, PaperColour, PdfMetadata, PdfOptions, PdfPictures, PngColour, PngOptions};
 
 use super::CommandSpec;
 use crate::drawing_pictures::SheetPictures;
@@ -42,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Export Sheet", cr
     .doc_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<ExportResult>)
-    .params("sheet: id or name; format?: svg (default) | png | pdf | dxf (millimetres, layers VISIBLE, THIN, HIDDEN, DASHED, TEXT and FILL, each entity at its line's weight; pictures are left out and counted in report.pictures_left_out); pdf only: text?: text (default: real text in an embedded font, selectable and searchable, with the same look) | outlines (glyph outlines only, no text in the file), sheets?: [id or name, ...], one page each in that order (a pdf given neither sheet nor sheets holds every sheet, in the drawing's order), each page the sheet's paper size, its lines and text vector, shaded views and images embedded; path?: a file with the format's extension, required for png and pdf (else the reply holds an svg's or dxf's text, at most 64 MiB); png only: dpi?: 25 to 2400 (default the sheet's own), colour?: grey (default) | black_white | rgb | transparent; paper?: white (default) | blueprint | prussian_blue, whose png is rgb; stamp?: bool (pdf, svg and png; default true for pdf, false for svg and png; refused for dxf): a small provenance line in each sheet's bottom left corner, or above its title block where the line would run into it (`<design> | Rev <revision> | ID <12 hex> | Prov <12 hex> | Signed: <signer's name> (key <last 8 hex of its fingerprint>)`, never the user id's email address; `Unsigned` for a design with no signature), on a PROVENANCE layer, and in a pdf (XMP and Info entries) or svg (<metadata>) the full design hash, provenance head, drawing, revision, signer fingerprint and SolidCraft version, which file.verify_export checks → {sheet, pages? (a pdf's sheets), format, bytes, path | svg | dxf, report: {widths_snapped, pieces_merged, pixels?: [width, height], pictures_left_out?}, stamp?: {design, drawing?, revision?, design_hash, provenance_head?, signer?, signer_fingerprint?, version, line}, stamp_note? (why a stamp asked for is not in the file), views: [{view, status: drawn|placeholder|failed, reason?, stats?}]}. The sheet as drawing.scene draws it: its drawing border, each image on it, then each view's lines, then centre annotations, parts lists and revision tables, then its title block's lines. Refused, naming them, while any view or sketch on the sheet failed or any fill failed or lost its boundary or any image won't decode; a placeholder view draws nothing. Omitted centre annotations are listed in annotation_failures with their reasons. What lies outside a sheet written is listed in outside_sheet: [{kind: outside_sheet, sheet, object: {kind, id}, why}], as drawing.check lists it for those sheets, in page order (a view outside its sheet's drawing space or over its title block; a dimension, centre annotation, balloon, image or table off the paper); the file is written all the same. A view of another configuration evaluates a copy of the design; the design is unchanged."),
+    .params("sheet: id or name; format?: svg (default) | png | pdf | dxf (millimetres, layers VISIBLE, THIN, HIDDEN, DASHED, TEXT and FILL, each entity at its line's weight; pictures are left out and counted in report.pictures_left_out); pdf only: text?: text (default: real text in an embedded font, selectable and searchable, with the same look) | outlines (glyph outlines only, no text in the file), sheets?: [id or name, ...], one page each in that order (a pdf given neither sheet nor sheets holds every sheet, in the drawing's order), each page the sheet's paper size, its lines and text vector, shaded views and images embedded; path?: a file with the format's extension, required for png and pdf (else the reply holds an svg's or dxf's text, at most 64 MiB); new_file?: true refuses an existing destination (default false); png only: dpi?: 25 to 2400 (default the sheet's own), colour?: grey (default) | black_white | rgb | transparent; paper?: white (default) | blueprint | prussian_blue, whose png is rgb; stamp?: bool (pdf, svg and png; default true for pdf, false for svg and png; refused for dxf): a small provenance line in each sheet's bottom left corner, or above its title block where the line would run into it (`<design> | Rev <revision> | ID <12 hex> | Prov <12 hex> | Signed: <signer's name> (key <last 8 hex of its fingerprint>)`, never the user id's email address; `Unsigned` for a design with no signature), on a PROVENANCE layer, and in a pdf (XMP and Info entries) or svg (<metadata>) the full design hash, provenance head, drawing, revision, signer fingerprint and SolidCraft version, which file.verify_export checks → {sheet, pages? (a pdf's sheets), format, bytes, path | svg | dxf, report: {widths_snapped, pieces_merged, pixels?: [width, height], pictures_left_out?}, stamp?: {design, drawing?, revision?, design_hash, provenance_head?, signer?, signer_fingerprint?, version, line}, stamp_note? (why a stamp asked for is not in the file), views: [{view, status: drawn|placeholder|failed, reason?, stats?}]}. The sheet as drawing.scene draws it: its drawing border, each image on it, then each view's lines, then centre annotations, parts lists and revision tables, then its title block's lines. Refused, naming them, while any view or sketch on the sheet failed or any fill failed or lost its boundary or any image won't decode; a placeholder view draws nothing. Omitted centre annotations are listed in annotation_failures with their reasons. What lies outside a sheet written is listed in outside_sheet: [{kind: outside_sheet, sheet, object: {kind, id}, why}], as drawing.check lists it for those sheets, in page order (a view outside its sheet's drawing space or over its title block; a dimension, centre annotation, balloon, image or table off the paper); the file is written all the same. A view of another configuration evaluates a copy of the design; the design is unchanged."),
     CommandSpec::new(PRINT, "Print Drawing", crate::checked!("drawing.print", print))
         .at("DRAWING REVIEW", "OUTPUT")
         .icon("export")
@@ -155,7 +155,7 @@ fn chosen_sheets(d: &Drawing, request: &ExportParams) -> Result<Vec<u64>> {
 /// print it at actual size.
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PrintParams = crate::schema::read(PRINT, p)?;
-    let mut params = serde_json::json!({"format": "pdf"});
+    let mut params = serde_json::json!({"format": "pdf", "lines": request.lines, "line_colours": request.line_colours});
     if let Some(path) = request.path {
         params["path"] = Value::String(path);
     }
@@ -196,6 +196,7 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
     let sheets = chosen_sheets(&d, &request)?;
     let sheet = sheets[0];
     let paper: Option<PaperColour> = request.paper.into();
+    let lines: Lines = request.lines.with(request.line_colours);
     let png = match request.format {
         ExportFormat::Svg => None,
         ExportFormat::Pdf => {
@@ -237,6 +238,9 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
         return Err(bad(CMD, "`dpi` and `colour` are for png only"));
     }
     let extension = request.format.extension();
+    if request.new_file && request.path.is_none() {
+        return Err(bad(CMD, "`new_file` needs a `path`"));
+    }
     // A PNG or PDF is a file: it is written to one, never put in the reply as text.
     if request.path.is_none() && bytes_out.is_none() && matches!(request.format, ExportFormat::Png | ExportFormat::Pdf) {
         return Err(bad(CMD, format!("a {} is written to a file: give `path`", if request.format == ExportFormat::Png { "PNG" } else { "PDF" })));
@@ -284,7 +288,9 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             // Each stroke is read against its own view's line group, or its sheet's.
             let sheet_group = d.sheets.iter().find(|s| s.id == sheet).and_then(|s| s.line_group).unwrap_or(d.line_group);
             let wide = |object: u64| {
-                let group = d.resolve_view(object).map_or(sheet_group, |view| view.line_group.value);
+                // A placed symbol's lines are in the line group of the view it is anchored to, else the sheet's.
+                let view = d.placed_symbols.by_id(object).and_then(|placed| placed.anchor.view()).unwrap_or(object);
+                let group = d.resolve_view(view).map_or(sheet_group, |view| view.line_group.value);
                 LineKind::Visible.width_mm(group)
             };
             let (dxf, report) = solidcraft_io::paper::paper_dxf(prepared, &wide).map_err(|e| bad(CMD, e.to_string()))?;
@@ -306,6 +312,7 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             let (pdf, reports) = solidcraft_io::paper::paper_pdf_pages_with_metadata(
                 &scenes,
                 &options,
+                lines,
                 Some(PdfPictures { pages: &sources, dpi: DEFAULT_DPI }),
                 metadata,
             )
@@ -318,7 +325,8 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             (pdf, grid, None)
         }
         (_, None) => {
-            let (svg, grid) = solidcraft_io::paper::paper_svg_on(prepared, paper, &pictures[0], DEFAULT_DPI).map_err(|e| bad(CMD, e.to_string()))?;
+            let (svg, grid) =
+                solidcraft_io::paper::paper_svg_on(prepared, paper, lines, &pictures[0], DEFAULT_DPI).map_err(|e| bad(CMD, e.to_string()))?;
             let svg = match &stamp {
                 Some((stamp, _)) => stamp.into_svg(svg),
                 None => svg,
@@ -329,7 +337,8 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
             // Bounded only for the reply: a file may be as large as the sheet needs.
             let limit = if request.path.is_some() { usize::MAX } else { MAX_DRAWING_BYTES };
             let mut held = Held { bytes: Vec::new(), limit };
-            let written = solidcraft_io::paper::paper_png(prepared, options, &pictures[0], &mut held).map_err(|e| bad(CMD, e.to_string()))?;
+            let written =
+                solidcraft_io::paper::paper_png_with(prepared, options, lines, &pictures[0], &mut held).map_err(|e| bad(CMD, e.to_string()))?;
             (held.bytes, written.grid, Some(written.pixels))
         }
     };
@@ -343,7 +352,13 @@ fn export_reply(s: &mut Session, p: &Value, bytes_out: Option<&mut Vec<u8>>, act
         (Some(path), _) => {
             // Checked again just before writing, as the view DXF does.
             solidcraft_io::vfs::check(&path).map_err(|e| EngineError::Other(e.to_string()))?;
-            solidcraft_io::write_atomic(Path::new(&path), &document, false).map_err(|e| EngineError::Other(e.to_string()))?;
+            let file = Path::new(&path);
+            let written = if request.new_file {
+                solidcraft_io::safe_write::create_atomic(file, &document)
+            } else {
+                solidcraft_io::write_atomic(file, &document, false)
+            };
+            written.map_err(|e| EngineError::Other(e.to_string()))?;
             (Some(path), None)
         }
         (None, Some(out)) => {

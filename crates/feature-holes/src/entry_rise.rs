@@ -6,8 +6,9 @@
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
-use solidcore_record::brep::{MAX_SPLINE_DEGREE, Surface};
+use solidcraft_kernel::api::record::brep::{MAX_SPLINE_DEGREE, Surface};
 use solidcraft_kernel::probe::{self, BodyProbe, SurfaceEval};
 use solidcraft_math::prelude::*;
 
@@ -227,7 +228,7 @@ pub fn analytic_surface_normal(surf: AnalyticSurface, p: [f64; 3]) -> Option<[f6
             let (ap, ax) = (v3(apex), v3(axis));
             let v = pt - ap;
             let out = (v - ax * v.dot(ax)).normalized()?;
-            (out * half_angle.cos() - ax * half_angle.sin()).normalized().map(arr)
+            (out * half_angle.det_cos() - ax * half_angle.det_sin()).normalized().map(arr)
         }
         AnalyticSurface::Sphere { center, .. } => (pt - v3(center)).normalized().map(arr),
         AnalyticSurface::Torus { center, axis, major, .. } => {
@@ -257,7 +258,7 @@ pub fn analytic_nearest_dist(surf: AnalyticSurface, p: [f64; 3]) -> Option<f64> 
             let v = pt - ap;
             let z = v.dot(ax);
             let r = (v - ax * z).len();
-            let (sa, ca) = half_angle.sin_cos();
+            let (sa, ca) = half_angle.det_sin_cos();
             let along = z * ca + r * sa;
             if along <= 0.0 { Some(v.len()) } else { Some((r * ca - z * sa).abs()) }
         }
@@ -267,7 +268,7 @@ pub fn analytic_nearest_dist(surf: AnalyticSurface, p: [f64; 3]) -> Option<f64> 
             let z = v.dot(ax);
             let r = (v - ax * z).len();
             let dr = r - major;
-            Some((dr.hypot(z) - minor).abs())
+            Some((dr.det_hypot(z) - minor).abs())
         }
     }
 }
@@ -345,7 +346,7 @@ fn cylinder_entry_rise(origin: Vec3, axis: Vec3, radius: f64, foot: Vec3, face_n
     let n_u = n.dot(u0);
     let n_v = n.dot(v0);
     let n_a = n.dot(axis).abs();
-    let r_uv = n_u.hypot(n_v);
+    let r_uv = n_u.det_hypot(n_v);
     if !(r_uv > 1e-9) {
         return 0.0;
     }
@@ -424,7 +425,7 @@ fn cone_entry_rise(
         return 0.0;
     };
     let v0 = axis.cross(u0);
-    let (sa, ca) = half_angle.sin_cos();
+    let (sa, ca) = half_angle.det_sin_cos();
     let g0 = axis * ca + u0 * sa;
     let t0 = v_foot.dot(g0).max(0.0);
     let n_rad0 = u0 * ca - axis * sa;
@@ -440,7 +441,7 @@ fn cone_entry_rise(
         _ => t0 + r_reach * 100.0,
     };
     let eval = |theta: f64| -> f64 {
-        let (st, ct) = theta.sin_cos();
+        let (st, ct) = theta.det_sin_cos();
         let u = u0 * ct + v0 * st;
         let fn_theta = (u * ca - axis * sa) * sign;
         if fn_theta.dot(n) < -1e-9 {
@@ -506,9 +507,9 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
     let sign = if face_n.dot(sn0) >= 0.0 { 1.0 } else { -1.0 };
 
     let eval_at = |theta: f64, phi: f64| -> Option<(f64, f64, f64)> {
-        let (st, ct) = theta.sin_cos();
+        let (st, ct) = theta.det_sin_cos();
         let u_theta = u0 * ct + v0 * st;
-        let (sp, cp) = phi.sin_cos();
+        let (sp, cp) = phi.det_sin_cos();
         let fn_pt = (u_theta * cp + axis * sp) * sign;
         let fn_n = fn_pt.dot(n);
         if fn_n < -1e-9 {
@@ -523,7 +524,7 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
 
     let bound_r = r_reach + minor + 1e-9;
     let best_for_theta = |theta: f64| -> Option<(f64, f64)> {
-        let (st, ct) = theta.sin_cos();
+        let (st, ct) = theta.det_sin_cos();
         let u_theta = u0 * ct + v0 * st;
         let p_c = center + u_theta * major - foot;
         let p_c_n = p_c.dot(n);
@@ -533,7 +534,7 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
         }
         let e1_n = u_theta.dot(n);
         let e2_n = axis.dot(n);
-        let l_mer = e1_n.hypot(e2_n);
+        let l_mer = e1_n.det_hypot(e2_n);
         let mut best_h = -1.0_f64;
         let mut best_phi = 0.0_f64;
         if l_mer <= 1e-12 {
@@ -549,7 +550,7 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
             }
             return (best_h >= 0.0).then_some((best_h, best_phi));
         }
-        let phi_m = e2_n.atan2(e1_n);
+        let phi_m = e2_n.det_atan2(e1_n);
         let phi_peak = if sign > 0.0 { phi_m } else { phi_m + core::f64::consts::PI };
         let w_m = (u_theta * e2_n - axis * e1_n) / l_mer;
         // `w_m` is already unit, so `dq · w_m = p_c · w_m - sign * minor * sin(delta)`.
@@ -560,8 +561,8 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
         if !(s_lo <= s_hi) {
             return None;
         }
-        let d_lo = s_lo.clamp(-1.0, 1.0).asin();
-        let d_hi = s_hi.clamp(-1.0, 1.0).asin();
+        let d_lo = s_lo.clamp(-1.0, 1.0).det_asin();
+        let d_hi = s_hi.clamp(-1.0, 1.0).det_asin();
         let mut first_valid: Option<f64> = None;
         let mut last_valid: Option<f64> = None;
         for i in 0..=32 {
@@ -610,10 +611,10 @@ fn torus_entry_rise(center: Vec3, axis: Vec3, major: f64, minor: f64, foot: Vec3
     };
 
     let delta_lin = (2.0 * (r_reach + minor) / major).min(core::f64::consts::PI);
-    let delta_sqrt = ((1.0 - 2.0 * (r_reach + minor) / major).clamp(-1.0, 1.0)).acos().max(delta_lin);
+    let delta_sqrt = ((1.0 - 2.0 * (r_reach + minor) / major).clamp(-1.0, 1.0)).det_acos().max(delta_lin);
     let mut best_val = 0.0_f64;
     let mut best_theta = 0.0_f64;
-    let mut best_phi = sn0.dot(axis).atan2(sn0.dot(u0));
+    let mut best_phi = sn0.dot(axis).det_atan2(sn0.dot(u0));
     let mut best_step = delta_lin / 16.0;
     for (lo, hi, steps, step_scale) in [
         (-delta_lin, delta_lin, 32usize, 2.0 * delta_lin / 32.0),
@@ -705,7 +706,7 @@ pub fn ray_sample_ring(foot: [f64; 3], n: [f64; 3], r_reach: f64, ring: f64, cou
     let denom = count as f64;
     for k in 0..count {
         let ang = core::f64::consts::TAU * (k as f64) / denom;
-        let (sa, ca) = ang.sin_cos();
+        let (sa, ca) = ang.det_sin_cos();
         out.push(arr(ft + (x * ca + y * sa) * rad));
     }
     out
@@ -749,7 +750,7 @@ pub fn ray_curved_entry_rise_in_brep(probe: &mut dyn BodyProbe, face: usize, foo
         let rad = r_reach * ring;
         for k_i in 0..16 {
             let ang = core::f64::consts::TAU * f64::from(k_i) / 16.0;
-            let (sa, ca) = ang.sin_cos();
+            let (sa, ca) = ang.det_sin_cos();
             let h = fire(ft + (x * ca + y * sa) * rad);
             if h > best {
                 best = h;
@@ -761,7 +762,7 @@ pub fn ray_curved_entry_rise_in_brep(probe: &mut dyn BodyProbe, face: usize, foo
     if hit_on_rim && best > 0.0 {
         let step = core::f64::consts::TAU / 16.0;
         let refined = golden_section_max(best_ang - step, best_ang + step, 10, |ang| {
-            let (sa, ca) = ang.sin_cos();
+            let (sa, ca) = ang.det_sin_cos();
             fire(ft + (x * ca + y * sa) * r_reach)
         });
         best = best.max(refined);
@@ -968,7 +969,7 @@ pub fn spline_face_entry_rise(
         let rad = r_reach * ring;
         for k_i in 0..24 {
             let ang = core::f64::consts::TAU * f64::from(k_i) / 24.0;
-            let (sa, ca) = ang.sin_cos();
+            let (sa, ca) = ang.det_sin_cos();
             let target = (x * ca + y * sa) * rad;
             let (mut u, mut v) = (u0, v0);
             for _ in 0..5 {
@@ -1115,10 +1116,6 @@ pub fn spline_face_entry_rise(
             }
             let mut visited = 0usize;
             while let Some(patch) = stack.pop() {
-                visited += 1;
-                if visited > MAX_PATCHES {
-                    break;
-                }
                 let Some((min_x, max_x, min_y, max_y, max_h)) = patch_bounds_in_hole(&patch.net, ft, x, y, n_v) else {
                     continue;
                 };
@@ -1141,6 +1138,12 @@ pub fn spline_face_entry_rise(
                 };
                 if cx * cx + cy * cy > r_sq {
                     continue;
+                }
+                // Only patches that survive the rejections above count against the cap, so a face with
+                // thousands of spans that are cheap to reject still reaches the hole's patches.
+                visited += 1;
+                if visited > MAX_PATCHES {
+                    break;
                 }
                 let um = 0.5 * (patch.ua + patch.ub);
                 let vm = 0.5 * (patch.vc + patch.vd);
@@ -1213,7 +1216,7 @@ pub fn entry_lump_reentry(body: &mut dyn BodyProbe, origin: [f64; 3], normal: [f
         let rad = reach * ring;
         for idx in 0..16 {
             let ang = core::f64::consts::TAU * f64::from(idx) / 16.0;
-            let (sa, ca) = ang.sin_cos();
+            let (sa, ca) = ang.det_sin_cos();
             samples.push(o + (x * ca + y * sa) * rad);
         }
     }
@@ -1329,5 +1332,59 @@ mod tests {
         let bez = blossom_span_1d(&uk, pu, 9, uk[9], uk[10], &poles).unwrap();
         assert_eq!(bez.len(), pu + 1);
         assert!(ctrl.len() == 17 * 4 && vk.len() == 8);
+    }
+
+    /// A probe that puts every point on the face and sees no rays.
+    struct WholeFaceProbe;
+
+    struct NoClassifier;
+
+    impl probe::PointMaterial for NoClassifier {
+        fn material_at(&mut self, _p: [f64; 3], _tolerance: f64) -> Option<bool> {
+            None
+        }
+    }
+
+    impl BodyProbe for WholeFaceProbe {
+        fn zone_tolerance(&mut self) -> f64 {
+            1e-6
+        }
+        fn ray_hits(&mut self, _origin: [f64; 3], _direction: [f64; 3]) -> Option<Vec<probe::ProbeHit>> {
+            Some(Vec::new())
+        }
+        fn outward_normal(&mut self, _face: usize, _p: [f64; 3]) -> Option<[f64; 3]> {
+            None
+        }
+        fn lies_on_face(&mut self, _face: usize, _p: [f64; 3], _tolerance: f64) -> bool {
+            true
+        }
+        fn classifier(&mut self) -> Box<dyn probe::PointMaterial + '_> {
+            Box::new(NoClassifier)
+        }
+        fn wall_scan(&mut self, _q: &solidcraft_kernel::api::WallQuery) -> Option<solidcraft_kernel::api::WallScan> {
+            None
+        }
+    }
+
+    #[test]
+    fn spline_bump_on_a_face_with_more_spans_than_the_patch_cap_gives_its_rise() {
+        // Degree-1 plate of 60 x 40 = 2400 spans (more than MAX_PATCHES), flat but for a narrow hat
+        // of height 0.5 at control point (1, 1). The hat's spans are popped last and the polar
+        // samples all miss it, so counting every popped span stopped the walk before reaching it.
+        let (su, sv, step) = (60usize, 40usize, 0.02);
+        let knots = |spans: usize| {
+            let mut k = vec![0.0, 0.0];
+            k.extend((1..spans).map(|i| i as f64 / spans as f64));
+            k.extend([1.0, 1.0]);
+            k
+        };
+        let z = |i: usize, j: usize| if (i, j) == (1, 1) { 0.5 } else { 0.0 };
+        let points = (0..=su).map(|i| (0..=sv).map(|j| [step * i as f64, step * j as f64, z(i, j)]).collect()).collect();
+        let surface = Surface::Spline { u_knots: knots(su), v_knots: knots(sv), points };
+        let eval = probe::surface_eval(&surface).expect("evaluable spline");
+        let up = [0.0, 0.0, 1.0];
+        let rise = spline_face_entry_rise(&eval, &mut WholeFaceProbe, 0, [[0.0, 1.0], [0.0, 1.0]], [0.6, 0.4, 0.0], up, up, 0.8, 1e-4);
+        let rise = rise.expect("rise");
+        assert!((rise - 0.5).abs() < 1e-6, "rise {rise} should reach the hat height 0.5");
     }
 }

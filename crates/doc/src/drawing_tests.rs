@@ -56,7 +56,18 @@ pub(crate) fn plate() -> Drawing {
     let (assembly, bolt_sheet) = (d.sheets[0].id, d.sheets[1].id);
     let mut add = |d: &mut Drawing, sheet, kind, place, settings, reference_shown_percent| {
         let id = d.allocate_id(&mut id_source).unwrap();
-        d.add_views([Arc::new(View { id, sheet, kind, place, settings, reference_shown_percent, centre_marks: None, label: None, rotation: 0.0 })]);
+        d.add_views([Arc::new(View {
+            id,
+            sheet,
+            kind,
+            place,
+            settings,
+            reference_shown_percent,
+            centre_marks: None,
+            breaks: None,
+            label: None,
+            rotation: 0.0,
+        })]);
         id
     };
     let half = ViewOverrides { scale: Some("1:2".parse().unwrap()), ..ViewOverrides::default() };
@@ -70,13 +81,15 @@ pub(crate) fn plate() -> Drawing {
     let iso = ViewKind::Base { source: plate_id, view: ViewDirection::Named(NamedView::IsoFrontRight) };
     let full_size = ViewOverrides { scale: Some("1:1".parse().unwrap()), tangent_edges: Some(TangentEdges::Show), ..ViewOverrides::default() };
     add(&mut d, bolt_sheet, iso, ViewPlace::At([105.0, 148.5]), full_size, 5.0);
-    let corner = |edges: [&str; 2]| ModelPoint {
-        body: "Plate".into(),
-        origin_feature: 1,
-        edges: edges.map(String::from).to_vec(),
-        centre: false,
-        end_of_first: None,
-        path: Vec::new(),
+    let corner = |edges: [&str; 2]| {
+        ModelPoint::Body(crate::drawing::dimension::BodyPoint {
+            body: "Plate".into(),
+            origin_feature: 1,
+            edges: edges.map(String::from).to_vec(),
+            centre: false,
+            end_of_first: None,
+            path: Vec::new(),
+        })
     };
     let edge = |name: &str| ModelEdge { body: "Plate".into(), origin_feature: 1, name: name.into(), path: vec![3, 7] };
     let measures = [
@@ -103,10 +116,20 @@ pub(crate) fn plate() -> Drawing {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
-    d.balloons.add([Arc::new(Balloon { id, view: front, edge: edge("F1:front|F1:top"), at: [60.0, 45.0], parts_list: None, along: None })]);
+    d.balloons.add([Arc::new(Balloon {
+        id,
+        view: front,
+        edge: edge("F1:front|F1:top"),
+        at: [60.0, 45.0],
+        parts_list: None,
+        along: None,
+        tip: None,
+    })]);
     d.validate().unwrap();
     d
 }
@@ -362,6 +385,24 @@ fn a_drawings_line_group_is_always_saved_and_an_older_one_reads_0_5() {
     assert_eq!(read(&wider).unwrap().line_group, LineGroup::Mm0_7);
     for hostile in [json!("0.6"), json!(0.5), json!(null), json!(""), json!("Mm0_5"), json!({"wide": "0.5"})] {
         assert_ne!(refused(&d, |v| v["line_group"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A drawing always saves its dimension text height, so a later default never changes it, and an
+/// older drawing, which saved none, reads 3.5; anything but a height in 1 to 50 mm is refused.
+#[test]
+fn a_drawings_text_height_is_always_saved_and_an_older_one_reads_3_5() {
+    let d = bare();
+    let v = file(&d);
+    assert_eq!(v["text_height"], json!(3.5));
+    let mut older = v.clone();
+    older.as_object_mut().unwrap().remove("text_height");
+    assert_eq!(read(&older).unwrap().text_height, 3.5);
+    let mut taller = v;
+    taller["text_height"] = json!(7.0);
+    assert_eq!(read(&taller).unwrap().text_height, 7.0);
+    for hostile in [json!(0.5), json!(50.5), json!(null), json!("3.5"), json!([3.5])] {
+        assert_ne!(refused(&d, |v| v["text_height"] = hostile.clone()), "read", "{hostile}");
     }
 }
 
@@ -1094,7 +1135,13 @@ fn a_newer_drawing_refuses_a_sketch_edit_over_the_combined_entity_budget() {
     use solidcraft_sketch::{MAX_CONSTRAINTS, MAX_CURVES, MAX_POINTS, Sketch};
 
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 1000, owner: Owner::Sheet(d.sheets[0].id), name: "Editable sketch".into(), sketch: Sketch::new() }));
+    d.sketches.push(Arc::new(SheetSketch {
+        id: 1000,
+        owner: Owner::Sheet(d.sheets[0].id),
+        name: "Editable sketch".into(),
+        sketch: Sketch::new(),
+        format: false,
+    }));
     let mut saved = file(&d);
     saved["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
     // The readable origin and the unknown sketch entities together use the full budget.
@@ -1964,6 +2011,7 @@ fn staged_sheet_sketch_edit_checks_the_cumulative_entity_cap_before_solving() {
             owner: Owner::Sheet(d.sheets[0].id),
             name: format!("Sketch {i}"),
             sketch: payload.clone(),
+            format: false,
         }));
     }
     assert_eq!(d.sketches.len(), MAX_SHEET_SKETCHES);
@@ -2013,7 +2061,7 @@ fn sheet_sketch_validation_preserves_the_slot_work_allowance() {
     assert_eq!(sk.constraints.len(), 706);
     assert_eq!(4 * sk.constraints.len().pow(2) + sk.constraints.len() - 1, 1_994_449);
     let mut d = bare();
-    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk }));
+    d.sketches.push(Arc::new(SheetSketch { id: 41, owner: Owner::Sheet(d.sheets[0].id), name: "Slot".into(), sketch: sk, format: false }));
     // 705 ordinary charges plus 4*706^2 for the one slot: 1,994,449.
     d.validate().unwrap();
     let before = d.clone();

@@ -108,9 +108,8 @@ struct Refresh {
     /// changed since is dropped (showing it changes nothing).
     assembly: String,
     base: Arc<solidcraft_engine::doc::Document>,
-    /// The linked files as they were when the run started reading them.
-    stamps: Vec<(u64, crate::linked_source::Stamp)>,
-    done: Receiver<Result<Session, String>>,
+    /// The updated session paired with the linked files' disk stamps captured right before reading.
+    done: Receiver<Result<(Session, Vec<(u64, crate::linked_source::Stamp)>), String>>,
 }
 
 /// The edit in place of the tab shown, and one waiting for its part to open.
@@ -753,7 +752,7 @@ pub(crate) fn refreshing_assembly(app: &SolveApp) -> Option<String> {
 pub(crate) fn fake_refresh(app: &mut SolveApp, assembly: &str) {
     let (tx, done) = std::sync::mpsc::channel();
     std::mem::forget(tx);
-    app.edit_in_place.refresh = Some(Refresh { assembly: assembly.to_string(), base: app.session.doc.clone(), stamps: Vec::new(), done });
+    app.edit_in_place.refresh = Some(Refresh { assembly: assembly.to_string(), base: app.session.doc.clone(), done });
 }
 
 /// Update Links pressed while a part is edited in place: the assembly's tab reads its links again
@@ -773,14 +772,19 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         app.set_localized_status(tr!("ui.edit_in_place_assembly_closed", name = &name), true);
         return;
     };
+    // Unlike inspection-only `browser_links::refresh` (`scratch_for_links`), `component.update_links`
+    // needs the pre-update `Model` feature states for face rebinding and `take_refresh` merges back via
+    // `accept_computed`, so this path keeps `session.scratch()`.
     let mut scratch = session.scratch();
     // Link paths are kept relative to the design's own file.
     scratch.path.clone_from(&session.path);
     let base = session.doc.clone();
-    let stamps = crate::linked_source::stamps_of(&mut scratch, app.preferences.update_changed_links);
+    let track_stamps = app.preferences.update_changed_links;
     let (tx, done) = std::sync::mpsc::channel();
     let run = move || {
-        let r = scratch.execute("component.update_links", &json!({})).map(|_| scratch).map_err(|e| e.to_string());
+        // Capture disk stamps off the UI thread right before `component.update_links` reads files.
+        let stamps = crate::linked_source::stamps_of(&mut scratch, track_stamps);
+        let r = scratch.execute("component.update_links", &json!({})).map(|_| (scratch, stamps)).map_err(|e| e.to_string());
         let _ = tx.send(r);
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -790,7 +794,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
     }
     #[cfg(target_arch = "wasm32")]
     run();
-    app.edit_in_place.refresh = Some(Refresh { assembly, base, stamps, done });
+    app.edit_in_place.refresh = Some(Refresh { assembly, base, done });
     let name = app.edit_in_place.active.as_ref().map(|c| c.assembly_name.clone()).unwrap_or_default();
     app.set_localized_status(tr!("ui.edit_in_place_refreshing", name = &name), false);
 }
@@ -811,7 +815,7 @@ fn take_refresh(app: &mut SolveApp) {
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(tr!("ui.edit_in_place_refresh_stopped").to_string()),
     };
     let Some(r) = app.edit_in_place.refresh.take() else { return };
-    let mut computed = match result {
+    let (mut computed, stamps) = match result {
         Ok(computed) => computed,
         Err(e) => {
             app.set_status(e, true);
@@ -838,7 +842,7 @@ fn take_refresh(app: &mut SolveApp) {
     }
     // Every link was read as its file was when the run started: one saved since is read again
     // when the assembly's tab comes back.
-    crate::documents::record_stamps_at(app, &r.assembly, &r.stamps);
+    crate::documents::record_stamps_at(app, &r.assembly, &stamps);
     // Every edit of a part of this assembly, in the tab shown or another, is drawn around anew.
     let of_assembly = |c: &&mut PartContext| crate::documents::same_path(&c.assembly, &r.assembly);
     let placements: Vec<(u64, Vec<u64>)> =
@@ -924,7 +928,9 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
             return Err(tr!("ui.edit_in_place_not_saved").to_string());
         }
         let activated = if let Some((restore_id, restore_name)) = restore_needed {
-            app.session.execute("config.activate", &json!({"row": restore_id})).map_err(|e| {
+            // Finishing never leaves the part on a row the edit broke (#28994): refused, it stays
+            // on the link's row.
+            app.session.execute("config.activate", &json!({"row": restore_id, "refuse_failures": true})).map_err(|e| {
                 tr!(
                     lang,
                     "ui.edit_in_place_configuration_restore_failed",
@@ -946,7 +952,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
     if needs_restore_save {
         if save {
             let activated = if let Some((restore_id, restore_name)) = restore_needed {
-                app.session.execute("config.activate", &json!({"row": restore_id})).map_err(|e| {
+                app.session.execute("config.activate", &json!({"row": restore_id, "refuse_failures": true})).map_err(|e| {
                     tr!(
                         lang,
                         "ui.edit_in_place_configuration_restore_failed",
@@ -979,7 +985,7 @@ fn finish_with(app: &mut SolveApp, save: bool) -> Result<bool, String> {
             return Err(tr!("document.read_only_save").to_string());
         }
         let activated = if let Some((restore_id, restore_name)) = restore_needed {
-            app.session.execute("config.activate", &json!({"row": restore_id})).map_err(|e| {
+            app.session.execute("config.activate", &json!({"row": restore_id, "refuse_failures": true})).map_err(|e| {
                 tr!(
                     lang,
                     "ui.edit_in_place_configuration_restore_failed",

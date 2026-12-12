@@ -16,6 +16,7 @@
 //! | [`joint_frame`]   | The joint's frame: a plane whose normal is the joint's direction    |
 //! | [`groove_weld`]   | The weld: the groove's walls, its fill and its body                  |
 //! | [`groove_weld_over`] | The weld over one stretch of the joint                           |
+//! | [`groove_weld_to_part_end`] | The weld up to where one part ends (T208)                 |
 //! | [`Stretch`]       | A stretch of the joint that keeps one section                       |
 //! | [`GrooveWeld`]    | What [`groove_weld`] gives                                          |
 //! | [`WeldNote`]      | What the weld tool tells the user about a weld that built           |
@@ -35,8 +36,9 @@
 //! ([`groove_fillet_weld`]) is built at T joints only, over the whole joint. A joint whose section
 //! changes along it, or whose parts do not run alongside each other all along it, is refused
 //! with the stretches that keep one section ([`GrooveRefusal::SectionChanges`], brett19 on
-//! #18500, Q56); each one builds on its own ([`groove_weld_over`]). Building them all at once
-//! comes later. [`joint_frame`] reads one chain over the whole joint, so a groove face split
+//! #18500, Q56); each one builds on its own ([`groove_weld_over`]). Where the one stretch is
+//! just where both parts run alongside (a part ends square before the other), the saved weld
+//! builds it with a note ([`groove_weld_to_part_end`], T208). Building them all at once comes later. [`joint_frame`] reads one chain over the whole joint, so a groove face split
 //! along the joint into faces side by side is refused there ([`GrooveRefusal::ArrowFaceNotAtToe`]);
 //! [`groove_weld`] reads the chain piece by piece (brett19's point 7 on #22033). An outer face
 //! split along the joint into faces side by side is not covered: one outer face is picked, so
@@ -57,10 +59,13 @@
 //! A groove face whose end is not square to the joint (a plate end cut at an angle) is read where
 //! its whole section is present ([`groove_weld`]): past that the section shrinks, so the joint is
 //! refused with the stretch where every groove face is whole, which builds on its own, as for
-//! parts of different length (brett19's point 1 on #22033 review 5). A weld whose end follows the
-//! plate's end comes later. A J or U face reads its arc from an end square to the joint: one whose
+//! parts of different length (brett19's point 1 on #22033 review 5). A plate that ends square to
+//! the joint before the other is welded up to its end with a note ([`groove_weld_to_part_end`],
+//! T208); an end cut at an angle is still refused there, and a weld whose end follows such an end
+//! comes later. A J or U face reads its arc from an end square to the joint: one whose
 //! ends are both cut at an angle gives no section.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::affine;
 use solidcraft_kernel::api::UnitNormal;
@@ -285,7 +290,7 @@ fn picked(pick: &GroovePick<'_>, part: JointPart) -> Result<Vec<usize>> {
     if faces.is_empty() {
         return Err(GrooveRefusal::Invalid("no groove face picked"));
     }
-    if faces.iter().chain([&pick.outer]).any(|&f| f >= pick.part.record().faces.len()) {
+    if faces.iter().chain([&pick.outer]).any(|&f| f >= pick.part.topology().face_count()) {
         return Err(GrooveRefusal::Invalid("a groove or outer face the part does not have"));
     }
     if faces.contains(&pick.outer) {
@@ -566,13 +571,50 @@ pub struct Stretch {
 /// [`GrooveRefusal::Sliver`] where they are only just apart. The errors of the kernel calls otherwise, a
 /// fill's input the kernel refuses among them.
 pub fn groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
+    whole_joint(picks, options, false)
+}
+
+/// [`groove_weld`], except where one part ends before the other along the joint (T208): where the
+/// joint's one stretch is the stretch both parts' groove faces span, and each of its ends inside
+/// the joint is where a part's whole body ends (a square end), the weld is built over it, stopping
+/// where the shorter part ends, with a note naming the length built and the joint's. Any other
+/// joint as [`groove_weld`], refused with its stretches: a partial pick of a part's groove faces,
+/// and a plate end cut at an angle (the part reaches past where its section is whole) among them.
+///
+/// # Errors
+/// As [`groove_weld`].
+pub fn groove_weld_to_part_end(picks: [&GroovePick<'_>; 2], options: &FillOptions) -> Result<GrooveWeld> {
+    whole_joint(picks, options, true)
+}
+
+/// [`groove_weld`], and with `to_part_end` [`groove_weld_to_part_end`].
+fn whole_joint(picks: [&GroovePick<'_>; 2], options: &FillOptions, to_part_end: bool) -> Result<GrooveWeld> {
     let zone = zone_tolerance()?;
     let (picks, parts, through) = stem_first(picks)?;
     let joint = cut(picks, parts, through, zone)?;
-    match joint.stretches.as_slice() {
-        [(s, walls)] if s.from <= zone && s.to >= joint.end - joint.start - zone => build(picks, &joint, *s, walls, options, zone),
-        _ => Err(joint.refusal()),
+    let length = joint.end - joint.start;
+    let [(s, walls)] = joint.stretches.as_slice() else {
+        return Err(joint.refusal());
+    };
+    if s.from <= zone && s.to >= length - zone {
+        return build(picks, &joint, *s, walls, options, zone);
     }
+    let shared = joint.shared().is_some_and(|[lo, hi]| (s.from - lo).abs() <= zone && (s.to - hi).abs() <= zone);
+    // each end of the stretch inside the joint is where a part itself ends, not where its picked
+    // faces do (a partial pick; CodeRabbit on #27997)
+    let reach = joint.reach(picks);
+    let from_end = s.from <= zone || reach.iter().any(|r| (r[0] - s.from).abs() <= zone);
+    let to_end = s.to >= length - zone || reach.iter().any(|r| (r[1] - s.to).abs() <= zone);
+    if !(to_part_end && shared && from_end && to_end) {
+        return Err(joint.refusal());
+    }
+    let mut weld = build(picks, &joint, *s, walls, options, zone)?;
+    let built = s.to - s.from;
+    weld.own.push(WeldNote {
+        text: format!("a part ends before the other along the joint: the weld stops there, {built:.2} mm of the joint's {length:.2} mm"),
+        warning: false,
+    });
+    Ok(weld)
 }
 
 /// [`groove_weld`] over `over` only: a stretch of the joint, or a part of one, that keeps one
@@ -681,7 +723,7 @@ pub fn groove_weld_on_backing(picks: [&GroovePick<'_>; 2], options: &FillOptions
     if options.depth.is_some() || options.second_face.is_some() {
         return Err(GrooveRefusal::Invalid("a groove on a backing strip is filled whole from the strip: no depth or second face"));
     }
-    if backing.face >= backing.part.record().faces.len() {
+    if backing.face >= backing.part.topology().face_count() {
         return Err(GrooveRefusal::Invalid("a backing face the strip does not have"));
     }
     let (picks, parts, through) = stem_first(picks)?;
@@ -782,6 +824,32 @@ impl Joint {
     fn refusal(&self) -> GrooveRefusal {
         GrooveRefusal::SectionChanges { stretches: self.stretches.iter().map(|(s, _)| *s).collect() }
     }
+
+    /// The stretch both parts' groove faces span, from the joint's start (each part from its
+    /// faces' lowest start to their highest end), if they overlap: where the parts run alongside.
+    fn shared(&self) -> Option<[f64; 2]> {
+        let span = |reads: &[FaceRead]| reads.iter().map(|r| r.span).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1])]);
+        let ([a0, a1], [b0, b1]) = (span(&self.reads[0])?, span(&self.reads[1])?);
+        let [lo, hi] = [a0.max(b0) - self.start, a1.min(b1) - self.start];
+        (hi > lo).then_some([lo, hi])
+    }
+
+    /// How far each part reaches along the joint, from the joint's start: from its first vertex
+    /// to its last along `d`, over all its faces, picked or not.
+    fn reach(&self, picks: [&GroovePick<'_>; 2]) -> Vec<[f64; 2]> {
+        let o = point(self.frame.origin);
+        picks
+            .iter()
+            .filter_map(|p| {
+                p.part
+                    .record()
+                    .vertices
+                    .iter()
+                    .map(|v| affine::distance_along(o, self.d, v.point) - self.start)
+                    .fold(None, |r: Option<[f64; 2]>, a| Some(r.map_or([a, a], |[lo, hi]| [lo.min(a), hi.max(a)])))
+            })
+            .collect()
+    }
 }
 
 /// The joint between the two picks cut where each groove face's whole section starts and ends
@@ -790,7 +858,7 @@ impl Joint {
 /// groove faces, and only where it runs alongside the stem.
 fn cut(picks: [&GroovePick<'_>; 2], parts: [JointPart; 2], through: bool, zone: f64) -> Result<Joint> {
     let second = if through {
-        if picks[1].outer >= picks[1].part.record().faces.len() {
+        if picks[1].outer >= picks[1].part.topology().face_count() {
             return Err(GrooveRefusal::Invalid("a groove or outer face the part does not have"));
         }
         vec![picks[1].outer]
@@ -1808,17 +1876,17 @@ fn face_read(pick: &GroovePick<'_>, part: JointPart, face: usize, frame: &Plane,
     let tol = zone * ALLOWANCE;
     let o = point(frame.origin);
     let edges = pick.part.rim_edges(&[face])?;
-    let record = pick.part.record();
-    if !through && record.faces.get(face).is_some_and(|f| f.loops.len() > 1) {
+    let topology = pick.part.topology();
+    if !through && topology.face_loops(face).is_some_and(|loops| loops.len() > 1) {
         return Err(GrooveRefusal::GrooveFaceInterrupted { part, face });
     }
     let at = |p: [f64; 3]| Vec2::new(affine::distance_along(o, point(frame.x), p), affine::distance_along(o, point(frame.y), p));
     // each edge's two ends, in order along d
     let mut lines: Vec<(usize, [End; 2])> = Vec::new();
     for &e in &edges {
-        let Some(&[a, b]) = record.edges.get(e).map(|edge| &edge.vertices) else { continue };
-        let (Some(p), Some(q)) = (record.vertices.get(a as usize), record.vertices.get(b as usize)) else { continue };
-        let (p, q) = (p.point, q.point);
+        let Some([a, b]) = topology.edge_vertices(e) else { continue };
+        let (Some(p), Some(q)) = (pick.part.vertex_point(a as usize), pick.part.vertex_point(b as usize)) else { continue };
+        let (p, q) = (point(p), point(q));
         let (p, q) = ((affine::distance_along(o, d, p), at(p)), (affine::distance_along(o, d, q), at(q)));
         lines.push((e, if p.0 <= q.0 { [p, q] } else { [q, p] }));
     }
@@ -1901,14 +1969,11 @@ fn wall_of(reads: &[FaceRead], chain: &Chain, toe: Vec2, along: f64, zone: f64) 
 /// through its two vertices there (a toe drifting across the joint, T203). `None` for an edge
 /// with no two vertices.
 fn edge_at(part: &Body, edge: usize, piece: &Piece<'_>, along: f64) -> Result<Option<Vec2>> {
-    let record = part.record();
-    let Some(&[a, b]) = record.edges.get(edge).map(|e| &e.vertices) else { return Ok(None) };
-    let (Some(p), Some(q)) = (record.vertices.get(a as usize), record.vertices.get(b as usize)) else { return Ok(None) };
+    let Some([a, b]) = part.topology().edge_vertices(edge) else { return Ok(None) };
+    let (Some(p), Some(q)) = (part.vertex_point(a as usize), part.vertex_point(b as usize)) else { return Ok(None) };
+    let (p, q) = (point(p), point(q));
     let o = point(piece.frame.origin);
-    let (p, q) = (
-        (affine::distance_along(o, piece.d, p.point), piece.in_frame(p.point)),
-        (affine::distance_along(o, piece.d, q.point), piece.in_frame(q.point)),
-    );
+    let (p, q) = ((affine::distance_along(o, piece.d, p), piece.in_frame(p)), (affine::distance_along(o, piece.d, q), piece.in_frame(q)));
     if near(p.1, q.1, piece.zone * ALLOWANCE) || (q.0 - p.0).abs() <= piece.zone * ALLOWANCE {
         return Ok(Some(piece.in_frame(edge_middle(part, edge)?)));
     }
@@ -1928,7 +1993,7 @@ fn one_seg(pieces: &[PlanarPiece]) -> Option<Seg2> {
 pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
     match *s {
         Seg2::Arc { center, radius, start, sweep } => {
-            let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
+            let at = |t: f64| Vec2::new(center.x + radius * t.det_cos(), center.y + radius * t.det_sin());
             (at(start), at(start + sweep))
         }
         Seg2::Line { a, b } => (a, b),

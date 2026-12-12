@@ -7,11 +7,12 @@
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::Curves;
 use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::curves::{RationalCurveRef, RimPiece};
 use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{CurveAt, CurveOrder, CurveRefused, CurveSample};
+pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
@@ -21,6 +22,41 @@ use crate::stub::NO_KERNEL;
 use crate::{Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// A certified upper bound on the gap between two complete fitted rims, each its pieces in order:
+/// a rational restriction and the interval of the rim it covers. Each flag reverses the
+/// corresponding rim. `None` means the tolerance could not be certified.
+pub fn rational_rim_gap(
+    first: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    second: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    reversed: [bool; 2],
+    tolerance: f64,
+    work: &mut usize,
+) -> Result<Option<f64>, RimError> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rational_rim_gap(first, second, reversed, tolerance, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(RimError::Invalid(NO_KERNEL.into())),
+    }
+}
+
+/// Certify the fitted rim against a native unit-domain B-spline, accounting for rounding
+/// while inserting knots. Debits the caller's remaining work allowance.
+pub fn rational_rim_to_native_gap(
+    fitted: &mut dyn ExactSizeIterator<Item = RimPiece<'_>>,
+    native: RationalCurveRef<'_>,
+    reversed: [bool; 2],
+    tolerance: f64,
+    work: &mut usize,
+) -> Result<Option<f64>, RimError> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rational_rim_to_native_gap(fitted, native, reversed, tolerance, work),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(RimError::Invalid(NO_KERNEL.into())),
+    }
+}
 
 /// Where each piece (a curve over its interval) crosses `plane`, in the plane's coordinates.
 pub fn piece_plane_crossings(pieces: &[(&Curve, [f64; 2])], plane: &Plane) -> Result<Vec<Vec2>, CurveRefused> {
@@ -82,6 +118,17 @@ pub fn join_curves(a: &Curve, b: &Curve, tolerance: f64) -> Result<Curve, CurveR
     }
 }
 
+/// The elliptical arc a rational quadratic conic runs on, or `None`
+/// ([`Curves::conic_ellipse_arc`]).
+pub fn conic_ellipse_arc(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.conic_ellipse_arc(a, apex, b, w),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
 /// Planar Bézier `pieces` of one degree joined into one spline with the joints it does not need
 /// taken out, the moves' certified bounds adding up to at most `tolerance`
 /// ([`Curves::join_bezier_pieces`]).
@@ -91,6 +138,19 @@ pub fn join_bezier_pieces(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Cu
         Which::Solidcore => Solidcore.join_bezier_pieces(pieces, tolerance),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Loose planar Bézier `pieces` sorted into the chains that run on smoothly, each joined into
+/// one spline with the joints it does not need taken out ([`Curves::join_bezier_chains`]).
+pub fn join_bezier_chains(pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Vec<BezierChain> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.join_bezier_chains(pieces, tolerance),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            pieces.iter().enumerate().map(|(i, _)| BezierChain { pieces: vec![(i, false)], curve: Err(CurveRefused(NO_KERNEL.into())) }).collect()
+        }
     }
 }
 
@@ -172,6 +232,18 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64, Curv
     }
 }
 
+/// Exact length of the whole ellipse about `center` in the plane of unit `normal`, its major axis
+/// running to `major_end` and its minor radius `minor_radius`, so a caller measures one without
+/// naming the kernel's curve types.
+pub fn ellipse_length_in_plane(center: [f64; 3], major_end: [f64; 3], normal: [f64; 3], minor_radius: f64) -> Result<f64, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.ellipse_length_in_plane(center, major_end, normal, minor_radius),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
 /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length from
 /// its start (or from its end when `from_end` is `true`).
 pub fn point_at_arc_length(curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused> {
@@ -242,7 +314,7 @@ pub fn reversed_metadata(knots: &[f64], weights: &[f64]) -> (Vec<f64>, Vec<f64>)
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.reversed_metadata(knots, weights),
         #[cfg(not(feature = "solidcore"))]
-        // Until cad-nurbs holds it (LANE 2), the stub build reverses the knots itself, as solidcore
+        // Until solidcore-nurbs holds it (LANE 2), the stub build reverses the knots itself, as solidcore
         // does: the knots reversed and negated, the weights reversed.
         Which::Stub => (knots.iter().rev().map(|k| -k).collect(), weights.iter().rev().copied().collect()),
     }
@@ -543,6 +615,18 @@ pub fn spline_degree_reduced(s: &Spline) -> Option<Spline> {
 #[cfg(all(test, feature = "solidcore"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ellipse_length_is_its_routed_arc_length() {
+        use solidcraft_kernel_api::record::brep::Frame;
+        let (center, normal) = ([1.0, 2.0, 3.0], [0.0, 0.0, 1.0]);
+        // major axis along +Y, so the frame's y axis is the normal × it: -X
+        let ellipse = Curve::Ellipse { frame: Frame { origin: center, x_axis: [0.0, 1.0, 0.0], y_axis: [-1.0, 0.0, 0.0] }, radii: [7.0, 3.0] };
+        let len = ellipse_length_in_plane(center, [1.0, 9.0, 3.0], normal, 3.0).unwrap();
+        assert_eq!(len, arc_length(&ellipse, Some([0.0, std::f64::consts::TAU])).unwrap());
+        // equal radii make a circle, 2πr round
+        assert!((ellipse_length_in_plane(center, [6.0, 2.0, 3.0], normal, 5.0).unwrap() - 10.0 * std::f64::consts::PI).abs() < 1e-9);
+    }
 
     /// A routed spline answers through the one kernel that holds it: evaluated, split, cut into
     /// Bézier pieces, reduced and clamped.

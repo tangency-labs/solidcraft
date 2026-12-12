@@ -1,11 +1,12 @@
 //! Sheet metal: rules, Flange (base, edge, contour), Path Flange, Tab, Hem, Unfold/Refold, Convert to Sheet Metal,
 //! the flat pattern (outline, bend lines, bend table) and its DXF export.
 
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::hardware_catalog::{HOLE_TOLERANCE, HardwareKind, hardware_size, hardware_sizes_of};
-use solidcraft_doc::sheet::{self, SheetRule};
+use solidcraft_doc::sheet::{self, SheetRule, compact_number as compact};
 use solidcraft_doc::sheet_library as library;
 use solidcraft_doc::{BodyName, CornerJoinKind, SheetEdgeName, SketchId};
 use solidcraft_doc::{FacePick, Position};
@@ -14,7 +15,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, profiles, sketch_id};
+use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, sketch_id};
 use crate::params::{bad, bool_, expr, expr_problem, req_expr, str_, string_list, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::sheet::{
@@ -77,6 +78,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          the relief at the corners these flanges make (default: the rule's); \
          bend_relief_shape?: rectangular|obround|tear (the relief beside a bend's end where the sheet runs on past it; default: the rule's); \
          then?: [{angle?, height, flip?}] further bends (at most 16), each a flange on the far edge of the one before, flip: true turns that bend the other way (edge only); \
+         profile?: sketch (one closed profile on the flange's plane, bottom line on the edge: the flange's outline past the bend, its holes cut-outs, its stretch of the edge and its height; one plain edge) or profile_sketch?: true (draw that sketch first, a rectangle edge-long and `height` high on the flange's face, four joined lines with no constraints or dimensions; edit it to reshape the flange) (edge only); \
          type?: base|edge|contour (default from the inputs); name?, body_name? (the new body). \
          Thickness, K-factor and bend radius come from the rule (sheet.manage_rules); passing them here is refused, \
          and so is the corner or bend relief on a base or contour flange",
@@ -243,7 +245,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          left between the bend's sides, 180° less it; the bend table gives both, and a flange's `angle` is always the bend angle); \
          unfold_method?: k_factor|deduction|allowance (where the bends' K-factor comes from: k_factor, default, or worked out from \
          unfold_value, a press brake chart's 90° bend deduction or allowance for this thickness and radius); unfold_value? (length expression); \
-         active?: bool; delete?: bool; material?: text (the material the rule is for, a label saved with it); \
+         active?: bool; delete?: bool (refused while a sheet metal feature uses the rule); material?: text (the material the rule is for, a label saved with it); \
          gauge?: with material, a gauge (16 ga) or metric thickness (1.5 mm) of the standard library (sheet.rule_library): the rule takes its thickness and keeps its own bend radius; \
          its K-factor is the bend model's estimate at the rule's R/T for bend_method?: air|bottoming|coining (default air), said in notes, \
          unless k_factor is given; notes also say when the radius is under the material's published minimum",
@@ -363,6 +365,59 @@ pub(crate) fn then_list(v: Option<&Value>) -> std::result::Result<Vec<ThenStep>,
 /// How many panels each sheet made from surfaces has: what a feature added is past them.
 fn surface_panel_counts(s: &Session) -> std::collections::BTreeMap<String, usize> {
     s.model.state().surface_sheets.iter().map(|sk| (sk.body.clone(), sk.sheet.panels.len())).collect()
+}
+
+/// Draw the profile sketch a flange from a profile starts with (#3516): the flange `plain` would
+/// be, as a rectangle on its panel's face on the sheet's surface, its bottom line on the line the
+/// bend's anchor marks (the edge, for a flange in the default position), as long as the bend and
+/// as far out as the flange reaches: four lines joined at their corners and nothing else, no
+/// constraints or dimensions, so it is free to be drawn over. Returns the sketch's feature id.
+fn draw_profile_sketch(s: &mut Session, p: &Value, plain: FeatureKind, cmd: &str) -> Result<u64> {
+    // The plain flange, in a scratch copy: where its panel lies.
+    let mut probe = s.scratch();
+    let before = surface_panel_counts(&probe);
+    add_feature(&mut probe, &json!({}), plain)?;
+    let st = probe.model.state();
+    let frame = st
+        .surface_sheets
+        .iter()
+        .find_map(|sk| {
+            let from = before.get(&sk.body).copied().unwrap_or(sk.sheet.panels.len());
+            (from..sk.sheet.panels.len()).find_map(|panel| sk.profile_frame(panel))
+        })
+        .ok_or_else(|| bad(cmd, "the flange's profile sketch could not be placed"))?;
+    let (plane, len, high) = frame;
+    let (o, x, y) = (plane.origin, plane.x, plane.y);
+    let base = match str_(p, "name") {
+        Some(n) => format!("{n} Profile"),
+        None => "Flange Profile".to_string(),
+    };
+    // A second flange drawn the same way gets "Flange Profile 2", and so on: feature names are unique.
+    let taken = |n: &str| s.doc.features.iter().any(|f| f.name == n);
+    let name = if taken(&base) { (2..).map(|k| format!("{base} {k}")).find(|n| !taken(n)).unwrap_or(base) } else { base };
+    let checkpoint = s.checkpoint();
+    let drawn = (|| -> Result<u64> {
+        let made = s.execute(
+            "sketch.create",
+            &json!({"plane": {"origin": [o.x, o.y, o.z], "x_dir": [x.x, x.y, x.z], "y_dir": [y.x, y.y, y.z]}, "name": name}),
+        )?;
+        let sk = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the profile sketch was not made"))?;
+        // Four lines sharing their corners; `connect: false` keeps the corner at the sketch's
+        // origin from being made coincident with it.
+        s.execute("sketch.line", &json!({"points": [[0, 0], [len, 0], [len, high], [0, high]], "closed": true, "connect": false}))?;
+        s.execute("sketch.finish", &json!({}))?;
+        Ok(sk)
+    })();
+    match drawn {
+        Ok(sk) => {
+            s.drop_checkpoint(checkpoint);
+            Ok(sk)
+        }
+        Err(e) => {
+            s.restore_checkpoint(checkpoint)?;
+            Err(e)
+        }
+    }
 }
 
 /// Where to pick the far edges of the flanges the last feature made: a point on each, for the
@@ -548,6 +603,18 @@ fn sheet_body_in_active_component(s: &Session, p: &Value, cmd: &str) -> Result<O
     Ok(Some(name))
 }
 
+/// A length or an angle under `key` that may be left out: `None` when absent, null or blank (a
+/// dialog sends an empty field). A value given that is no number or expression (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out, which would build the rule's
+/// value or the default angle instead.
+fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<solidcraft_doc::Expr>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
+        given => expr(p, key).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+    }
+}
+
 fn flange(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.flange";
     let nested = p.get("base").filter(|b| b.is_object());
@@ -593,7 +660,8 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
         FlangeType::Base => {
             let sketch = feature_sketch(s, p, cmd)?;
             let rule = rule_param(s, p, cmd)?;
-            let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { profiles(p, cmd)? };
+            let profiles =
+                if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { super::feature_sketch_profiles(s, p, sketch, cmd)? };
             add_feature(s, p, FeatureKind::SheetBase { sketch: SketchId(sketch), profiles, rule, flip: bool_(p, "flip").unwrap_or(false) })
         }
         FlangeType::Contour => {
@@ -604,7 +672,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let distance = req_expr(cmd, p, "distance")?;
             check_expr(s, &distance, Kind::Length, cmd, "distance")?;
-            let radius = expr(p, "radius");
+            let radius = optional_expr(p, "radius", cmd)?;
             if let Some(r) = &radius {
                 check_expr(s, r, Kind::Length, cmd, "radius")?;
             }
@@ -648,9 +716,9 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let height = req_expr(cmd, p, "height")?;
             check_expr(s, &height, Kind::Length, cmd, "height")?;
-            let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+            let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "90 deg".into());
             check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-            let radius = expr(p, "radius");
+            let radius = optional_expr(p, "radius", cmd)?;
             if let Some(r) = &radius {
                 check_expr(s, r, Kind::Length, cmd, "radius")?;
             }
@@ -686,46 +754,103 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 ),
                 None => None,
             };
-            let corner_relief = expr(p, "corner_relief");
+            let corner_relief = optional_expr(p, "corner_relief", cmd)?;
             if let Some(c) = &corner_relief {
                 check_expr(s, c, Kind::Length, cmd, "corner_relief")?;
             }
             // How far the bends move out past their position; none is saved as nothing.
-            let offset = expr(p, "offset");
+            let offset = optional_expr(p, "offset", cmd)?;
             if let Some(o) = &offset {
                 check_expr(s, o, Kind::Length, cmd, "offset")?;
             }
-            let [start_setback, end_setback, start_extension, end_extension] = SET_BACKS.map(|key| expr(p, key));
+            let [start_setback, end_setback, start_extension, end_extension] = SET_BACKS.map(|key| optional_expr(p, key, cmd));
+            let (start_setback, end_setback, start_extension, end_extension) = (start_setback?, end_setback?, start_extension?, end_extension?);
             for (key, value) in SET_BACKS.iter().zip([&start_setback, &end_setback, &start_extension, &end_extension]) {
                 if let Some(v) = value {
                     check_expr(s, v, Kind::Length, cmd, key)?;
                 }
             }
             let flip = bool_(p, "flip").unwrap_or(false);
+            // The flange's profile sketch (#3516): one given by name, or a new one drawn for it.
+            let mut profile = match p.get("profile").filter(|v| !v.is_null()) {
+                Some(v) => Some(SketchId(sketch_id(s, Some(v), cmd, "profile")?)),
+                None => None,
+            };
+            let make_profile = bool_(p, "profile_sketch").unwrap_or(false);
+            if profile.is_some() || make_profile {
+                if profile.is_some() && make_profile {
+                    return Err(bad(cmd, "give `profile` (a sketch to use) or `profile_sketch: true` (draw one), not both"));
+                }
+                if edges.len() != 1 || edges.iter().any(|e| !e.segments.is_empty() || e.height.is_some() || e.angle.is_some()) {
+                    return Err(bad(cmd, "a flange from a profile sketch takes one edge, as a plain point, without segments"));
+                }
+                if !then.is_empty() {
+                    return Err(bad(cmd, "not supported yet: then on a flange from a profile sketch (bend its far edge in its own feature)"));
+                }
+                if height_from.is_some() {
+                    return Err(bad(cmd, "a flange from a profile sketch is as high as its profile: leave out height_from"));
+                }
+                if !corners.is_empty()
+                    || offset.is_some()
+                    || [&start_setback, &end_setback, &start_extension, &end_extension].iter().any(|e| e.is_some())
+                {
+                    return Err(bad(cmd, "not supported yet: corners, offset, setbacks or extensions on a flange from a profile sketch"));
+                }
+            }
+            let kind = |profile: Option<SketchId>| FeatureKind::SheetFlange {
+                edges: edges.clone(),
+                height: height.clone(),
+                angle: angle.clone(),
+                radius: radius.clone(),
+                position: position.clone(),
+                flip,
+                body: body.clone().map(BodyName),
+                corner_relief_shape: corner_relief_shape.clone(),
+                corner_relief: corner_relief.clone(),
+                height_from: height_from.clone(),
+                bend_relief_shape: bend_relief_shape.clone(),
+                profile,
+                corners: corners.clone(),
+                offset: offset.clone(),
+                start_setback: start_setback.clone(),
+                end_setback: end_setback.clone(),
+                start_extension: start_extension.clone(),
+                end_extension: end_extension.clone(),
+            };
             let mut before = surface_panel_counts(s);
-            let mut reply = add_feature(
-                s,
-                p,
-                FeatureKind::SheetFlange {
-                    edges,
-                    height,
-                    angle,
-                    radius: radius.clone(),
-                    position: position.clone(),
-                    flip,
-                    body: body.clone().map(BodyName),
-                    corner_relief_shape,
-                    corner_relief,
-                    height_from: height_from.clone(),
-                    bend_relief_shape: bend_relief_shape.clone(),
-                    corners,
-                    offset: offset.clone(),
-                    start_setback,
-                    end_setback,
-                    start_extension,
-                    end_extension,
-                },
-            )?;
+            // Drawing the profile, the sketch and the flange are one step to undo.
+            let undo_from = s.undo.len();
+            let checkpoint = make_profile.then(|| s.checkpoint());
+            if let Some(c) = checkpoint {
+                // The sketch is drawn whole or not at all (see `draw_profile_sketch`).
+                match draw_profile_sketch(s, p, kind(None), cmd) {
+                    Ok(sketch) => profile = Some(SketchId(sketch)),
+                    Err(e) => {
+                        s.drop_checkpoint(c);
+                        return Err(e);
+                    }
+                }
+            }
+            let mut reply = match (add_feature(s, p, kind(profile)), checkpoint) {
+                (Ok(made), checkpoint) => {
+                    if let Some(c) = checkpoint {
+                        s.drop_checkpoint(c);
+                    }
+                    made
+                }
+                // The sketch drawn for it goes with the flange that could not be made.
+                (Err(e), Some(c)) => {
+                    s.restore_checkpoint(c)?;
+                    return Err(e);
+                }
+                (Err(e), None) => return Err(e),
+            };
+            if make_profile && s.undo.len() > undo_from + 1 {
+                s.undo.truncate(undo_from + 1);
+                if let Some(first) = s.undo.last_mut() {
+                    first.label = "Flange".into();
+                }
+            }
             // The first bend owns the supplied name. Keep its identity and report the completed chain's result.
             let named_feature =
                 str_(p, "name").filter(|name| !name.trim().is_empty() && !then.is_empty()).map(|_| (reply["feature"].clone(), reply["name"].clone()));
@@ -747,6 +872,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         corner_relief_shape: None,
                         corner_relief: None,
                         height_from: height_from.clone(),
+                        profile: None,
                         bend_relief_shape: bend_relief_shape.clone(),
                         corners: Vec::new(),
                         offset: offset.clone(),
@@ -895,7 +1021,7 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
     let pitch = req_expr(cmd, p, "pitch")?;
     check_expr(s, &pitch, Kind::Length, cmd, "pitch")?;
-    let margin = expr(p, "margin");
+    let margin = optional_expr(p, "margin", cmd)?;
     if let Some(m) = &margin {
         check_expr(s, m, Kind::Length, cmd, "margin")?;
     }
@@ -907,7 +1033,10 @@ fn perforate(s: &mut Session, p: &Value) -> Result<Value> {
         None if p.get("profiles").is_some() => return Err(bad(cmd, "`profiles` picks the outline's profiles: it needs `sketch`")),
         None => None,
     };
-    let profiles = p.get("profiles").map(|_| profiles(p, cmd)).transpose()?;
+    let profiles = match sketch {
+        Some(SketchId(id)) if p.get("profiles").is_some() => Some(super::feature_sketch_profiles(s, p, id, cmd)?),
+        _ => None,
+    };
     add_feature(
         s,
         p,
@@ -957,7 +1086,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         bad(cmd, format!("the table has no {} in `{thread}`: its sizes are {} (docs/hardware-catalogue.md)", kind.label(), hardware_sizes_text(kind)))
     })?;
     // A stud's or a standoff's length is saved with the hardware; a nut has none.
-    let length = match (kind.has_length(), expr(p, "length")) {
+    let length = match (kind.has_length(), optional_expr(p, "length", cmd)?) {
         (true, None) => return Err(bad(cmd, format!("a {} needs its `length`", kind.label()))),
         (false, Some(_)) => return Err(bad(cmd, format!("a {} has no `length`", kind.label()))),
         (false, None) => None,
@@ -973,7 +1102,7 @@ fn hardware(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     // The mounting hole: the table's size, or another within the makers' tolerance over it.
-    let diameter = match expr(p, "diameter") {
+    let diameter = match optional_expr(p, "diameter", cmd)? {
         None => format!("{} mm", size.hole),
         Some(e) => {
             let e: solidcraft_doc::Expr = s.doc.with_design_unit(e.as_str(), Kind::Length).into();
@@ -1052,7 +1181,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
     let edges = points(p, "edges", cmd)?;
     let length = req_expr(cmd, p, "length")?;
     check_expr(s, &length, Kind::Length, cmd, "length")?;
-    let gap = expr(p, "gap");
+    let gap = optional_expr(p, "gap", cmd)?;
     if let Some(g) = &gap {
         check_expr(s, g, Kind::Length, cmd, "gap")?;
     }
@@ -1099,9 +1228,9 @@ fn bend_line(s: &Session, p: &Value, cmd: &str) -> Result<(Option<SketchId>, Opt
 fn fold(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.fold";
     let (sketch, curve, a, b) = bend_line(s, p, cmd)?;
-    let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "90 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let radius = expr(p, "radius");
+    let radius = optional_expr(p, "radius", cmd)?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1201,13 +1330,13 @@ fn bead(s: &mut Session, p: &Value) -> Result<Value> {
     check_expr(s, &depth, Kind::Length, cmd, "depth")?;
     let width = req_expr(cmd, p, "width")?;
     check_expr(s, &width, Kind::Length, cmd, "width")?;
-    let angle = expr(p, "angle");
+    let angle = optional_expr(p, "angle", cmd)?;
     if let Some(e) = &angle {
         check_expr(s, e, Kind::Angle, cmd, "angle")?;
     }
     let mut lengths = Vec::new();
     for key in ["crown_width", "base_radius", "crown_radius", "end_length", "margin"] {
-        let e = expr(p, key);
+        let e = optional_expr(p, key, cmd)?;
         if let Some(x) = &e {
             check_expr(s, x, Kind::Length, cmd, key)?;
         }
@@ -1248,7 +1377,7 @@ fn path_flange(s: &mut Session, p: &Value) -> Result<Value> {
     if curves.is_empty() || curves.len() > sheet::MAX_PATH_LINES {
         return Err(bad(cmd, format!("`curves` must list the path's lines (1…{})", sheet::MAX_PATH_LINES)));
     }
-    let radius = expr(p, "radius");
+    let radius = optional_expr(p, "radius", cmd)?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1266,9 +1395,9 @@ fn jog(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => "outside".to_string(),
         Some(v) => v.as_str().and_then(jog_measure).ok_or_else(|| bad(cmd, "`measure` must be outside, inside or faces"))?,
     };
-    let angle = expr(p, "angle").unwrap_or_else(|| "90 deg".into());
+    let angle = optional_expr(p, "angle", cmd)?.unwrap_or_else(|| "90 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
-    let radius = expr(p, "radius");
+    let radius = optional_expr(p, "radius", cmd)?;
     if let Some(r) = &radius {
         check_expr(s, r, Kind::Length, cmd, "radius")?;
     }
@@ -1305,7 +1434,7 @@ fn jog(s: &mut Session, p: &Value) -> Result<Value> {
 fn tab(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.tab";
     let sketch = feature_sketch(s, p, cmd)?;
-    let profiles = profiles(p, cmd)?;
+    let profiles = super::feature_sketch_profiles(s, p, sketch, cmd)?;
     add_feature(s, p, FeatureKind::SheetTab { sketch: SketchId(sketch), profiles, body: str_(p, "body").map(BodyName::from) })
 }
 
@@ -1530,6 +1659,19 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sheet.manage_rules";
     let name = sheet_rule_name(p.get("name").unwrap_or(&Value::Null)).map_err(|why| bad(cmd, why))?.to_string();
     if bool_(p, "delete").unwrap_or(false) {
+        // A feature that kept using a deleted rule would quietly take another rule's thickness.
+        let users = s.doc.sheet_rule_users(&name);
+        if !users.is_empty() && s.doc.sheet.rules.iter().any(|r| r.name == name) {
+            let shown = users.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            let more = if users.len() > 5 { format!(" and {} more", users.len() - 5) } else { String::new() };
+            return Err(bad(
+                cmd,
+                format!(
+                    "the sheet metal rule `{name}` is used by {shown}{more}: give them another rule first \
+                     (a feature that names no rule uses the active rule)"
+                ),
+            ));
+        }
         let doc = s.doc_mut();
         let before = doc.sheet.rules.len();
         doc.sheet.rules.retain(|r| r.name != name);
@@ -1765,10 +1907,14 @@ fn surfaces_of(s: &Session, p: &Value, cmd: &str) -> Result<solidcraft_doc::Surf
 
 /// The sheet metal body `body`, else the last one.
 fn surfaces_named(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcraft_doc::SurfaceSheet> {
-    let st = s.model.state();
+    sheet_named(&s.model.state(), body, cmd).cloned()
+}
+
+/// [`surfaces_named`]'s sheet in `st`, read where it is.
+fn sheet_named<'a>(st: &'a solidcraft_doc::ModelState, body: Option<&str>, cmd: &str) -> Result<&'a solidcraft_doc::SurfaceSheet> {
     match body {
-        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).cloned().ok_or_else(|| bad(cmd, format!("`{b}` is not a sheet metal body"))),
-        None => st.surface_sheets.last().cloned().ok_or_else(|| no_sheet_body(cmd)),
+        Some(b) => st.surface_sheets.iter().find(|x| x.body == b).ok_or_else(|| bad(cmd, solidcraft_doc::sheet::not_sheet_metal(b))),
+        None => st.surface_sheets.last().ok_or_else(|| no_sheet_body(cmd)),
     }
 }
 
@@ -1801,7 +1947,21 @@ fn surface_flat_json(sk: &solidcraft_doc::SurfaceSheet) -> Result<Value> {
     surface_flat_json_with_summary(sk, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many flats [`surface_flat_json_with_summary`] has worked out on this thread, for the perf tests.
+    static FLATS_WORKED_OUT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many flats this thread has worked out so far (outlines, bends, pockets and all), for the perf tests.
+#[cfg(test)]
+pub(crate) fn flats_worked_out() -> u64 {
+    FLATS_WORKED_OUT.with(std::cell::Cell::get)
+}
+
 fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
+    #[cfg(test)]
+    FLATS_WORKED_OUT.with(|n| n.set(n.get() + 1));
     let sk = &sk.shown();
     let loops: Vec<Ring<Vec2>> = sk.regions.iter().map(|r| r.outer.polyline(1e-3)).collect();
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
@@ -1851,7 +2011,7 @@ fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bo
             let n = sk.perforation_holes(p).len();
             json!({"feature": p.feature, "diameter": p.diameter, "pitch": p.pitch, "margin": p.margin,
                 "pattern": if p.square { "square" } else { "staggered" }, "count": n,
-                "open_area_mm2": n as f64 * std::f64::consts::PI * (p.diameter / 2.0).powi(2)})
+                "open_area_mm2": n as f64 * std::f64::consts::PI * (p.diameter / 2.0).det_powi(2)})
         })
         .collect();
     let roll_table: Vec<Value> = sk
@@ -2000,6 +2160,22 @@ pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<V
     at_design_rigor(s, || surface_flat_json(&sk))
 }
 
+/// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
+/// one), each as its feature and copy, in its order, without working out the rest of the flat (its outlines,
+/// bends, pockets, perforations and beads), which a drawing view's panel asks for on every frame. Refused
+/// when `flat_reply` is, and only then: its reply never fails once the body is read, as only the summary's
+/// outline fits can fail. Its `hardware` is this same list of the shown sheet's [`hardware_copies`], each
+/// written with its feature and copy as integers, which read back as they were; with none, it has no
+/// `hardware`, which reads as none.
+///
+/// [`hardware_copies`]: solidcraft_doc::SurfaceSheet::hardware_copies
+pub(crate) fn flat_hardware(s: &Session, body: Option<&str>, cmd: &str) -> Result<Vec<(u64, u32)>> {
+    let st = s.model.state();
+    let sk = sheet_named(&st, body, cmd)?;
+    sk.flat_matches_body()?;
+    Ok(at_design_rigor(s, || sk.shown().hardware_copies().into_iter().map(|(h, copy)| (h.feature, copy)).collect()))
+}
+
 /// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
 /// flat outline's and the DXF's arc fits are proved when it is on and sampled when it is off.
 fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
@@ -2102,13 +2278,6 @@ fn dxf_layer(
     file.declare_layer(name, color, linetype, None)
 }
 
-/// A number in a bend note: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
-fn compact(v: f64, digits: usize) -> String {
-    let t = format!("{v:.digits$}");
-    let t = t.trim_end_matches('0').trim_end_matches('.');
-    if t.is_empty() || t == "-0" { "0".into() } else { t.into() }
-}
-
 /// The note beside a bend line, `B1 UP 90° R2.5` (number, direction, angle as `display` reads
 /// it, inner radius): as high as `height`, centred half a height beside the middle of the line,
 /// parallel to it and readable from below or from the right. The radius is in the drawing's units.
@@ -2129,13 +2298,7 @@ fn bend_note(b: &solidcraft_doc::sheet::BendInfo, height: f64, display: sheet::A
         at: (b.start + b.end) * 0.5 + beside * (height * 0.5),
         height,
         angle_deg: angle,
-        text: format!(
-            "B{} {} {}° R{}",
-            b.index,
-            if b.up { "UP" } else { "DOWN" },
-            compact(display.of(b.angle_deg), 3),
-            compact(b.radius * units.scale(), digits)
-        ),
+        text: b.note(display, units.scale(), digits),
     }
 }
 
@@ -2659,30 +2822,9 @@ fn export_bend_table(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests;
 
 #[cfg(test)]
-#[path = "sheet_batch_cuts_tests.rs"]
-mod batch_cuts_tests;
-
-#[cfg(test)]
 #[path = "sheet_convert_tests.rs"]
 mod convert_tests;
 
 #[cfg(test)]
 #[path = "sheet_dxf_tests.rs"]
 mod dxf_tests;
-
-#[cfg(test)]
-#[path = "sheet_face_names_tests.rs"]
-mod face_names_tests;
-
-#[cfg(test)]
-#[path = "sheet_parity_tests.rs"]
-mod parity_tests;
-#[cfg(test)]
-#[path = "sheet_surface_jog_tests.rs"]
-mod surface_jog_tests;
-#[cfg(test)]
-#[path = "sheet_surface_tab_tests.rs"]
-mod surface_tab_tests;
-#[cfg(test)]
-#[path = "sheet_upgrade_tests.rs"]
-mod upgrade_tests;

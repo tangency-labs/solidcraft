@@ -76,7 +76,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, Some(corner)) => {
             let point = s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(ADD, why.to_string()))?;
-            if !point.centre {
+            if !point.is_centre() {
                 return Err(bad(ADD, "`corner` is the centre of the hole's circular edge, not a corner"));
             }
             Anchor::Corner { view, point }
@@ -91,9 +91,11 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         at: request.at,
         content: Content(vec![Part::Text(text)]),
         cap_mm: None,
+        wrap_mm: None,
         align: Some(HAlign::Left),
         branches: Vec::new(),
         hardware: Some(hole),
+        format: false,
     };
     if let Some(view) = note.anchor.view() {
         check_drawn(s, &record, view, note.references(), ADD)?;

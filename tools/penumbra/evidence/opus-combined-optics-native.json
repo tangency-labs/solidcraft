@@ -1,0 +1,39 @@
+{
+  "scope": "combined valid optical subset of original Opus on saved orthographic camera, diagnostic lighting",
+  "full_original_opus_rendered": false,
+  "original_geometry_modified": false,
+  "genuine_finite_lighting_supported": false,
+  "triangles": 192148,
+  "original_glass_bodies_rendered": 29,
+  "invalid_glass_bodies_excluded_explicitly": 1,
+  "opaque_original_bodies_rendered": 0,
+  "resolution": [
+    384,
+    216
+  ],
+  "samples": 24,
+  "capture_order_byte_identical_each_backend": true,
+  "coverage_pixels": 3229,
+  "coverage_pixel_exact_cross_backend": true,
+  "maximum_absolute_linear_rgb_cross_backend": 0.002999424934387207,
+  "linear_rgb_rmse_cross_backend_whole_image": 7.306377938220976e-06,
+  "refused_controls": [
+    "full 30-body optical set with source self-contact",
+    "duplicate body contact",
+    "punctual light with directional straight-shadow intent",
+    "combined inventory on the old single-body host"
+  ],
+  "prior_exports_byte_identical": 60,
+  "cpu_modules_and_origin_guard_tests": 18,
+  "gallery_sha256": "ab2628a9df886eed8340fb13cfb325a5f3a17c9a668e9da5f714e84c78c81254",
+  "backend_export_sha256": {
+    "radeon": {
+      "exr": "bceef1749590cd2d61857a11ffa373c6d61ddc75176d6a617d3645e33f1bdf6b",
+      "png": "340ad73e9f961786fcf68f2759b783277a9c3e5335f746897a7c1e2bbfc4e5ad"
+    },
+    "software": {
+      "exr": "a3a95336265da1824814b692d6a31b853aae9fe2350c666dcdebf94afd768ea3",
+      "png": "48cc0585f30c5676ac10b70fdf86bd2d28425b50e40bfc8531d5b81368aefd00"
+    }
+  }
+}

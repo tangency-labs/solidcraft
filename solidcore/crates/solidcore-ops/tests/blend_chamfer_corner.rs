@@ -16,7 +16,7 @@ mod common;
 use common::{all_fixes, built, edge_at};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::math::Point3;
-use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner};
 use solidcore_ops::{
@@ -201,6 +201,447 @@ fn top_chamfers_before_the_end_collision_match_the_octagon_slices() {
         assert_eq!(b.counts().unwrap(), counts);
         let v = b.volume(1e-10).unwrap();
         assert!((v - want).abs() <= 1e-9 * want, "s={s}: {v} vs {want}");
+    }
+}
+
+/// The middles of the four top edges of the `l` x `w` x `h` box at the origin.
+fn top_edges(l: f64, w: f64, h: f64) -> [[f64; 3]; 4] {
+    [
+        [l / 2.0, 0.0, h],
+        [l, w / 2.0, h],
+        [l / 2.0, w, h],
+        [0.0, w / 2.0, h],
+    ]
+}
+
+/// One chamfer call: its edges, each named by a point on it, and one distance for all of them
+/// or one each.
+type Group<'a> = (&'a [[f64; 3]], &'a [f64]);
+
+/// `b` chamfered one call per group of edges, checked valid: its volume and face count.
+fn chamfered(b: &Body, groups: &[Group]) -> (f64, usize) {
+    for &(points, sizes) in groups {
+        let picked: Vec<_> = points.iter().map(|&p| edge_at(b, p)).collect();
+        blend(b, Blend::Chamfer, &picked, sizes, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{groups:?}: {e:?}"));
+    }
+    assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{groups:?}");
+    (b.volume(1e-10).unwrap(), b.counts().unwrap()[0])
+}
+
+/// The `l` x `w` x `h` box at the origin chamfered at `d`, one call per group of edges (each
+/// edge named by a point on it), checked valid: its volume and face count.
+fn chamfered_box(l: f64, w: f64, h: f64, groups: &[&[[f64; 3]]], d: f64) -> (f64, usize) {
+    let b = make_box([0.0; 3], [l, w, h]).unwrap();
+    let d = [d];
+    let sized: Vec<Group> = groups.iter().map(|&g| (g, &d[..])).collect();
+    chamfered(&b, &sized)
+}
+
+/// The prism of height `h` over the polygon `corners` (anticlockwise) in z = 0, one side face
+/// per side of the polygon.
+fn prism(corners: &[[f64; 2]], h: f64) -> Body {
+    let n = corners.len();
+    let sides: Vec<Curve> = (0..n)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [a[0], a[1], h],
+                end: [b[0], b[1], h],
+            }
+        })
+        .collect();
+    extrude(
+        &sides,
+        [0.0, 0.0, -1.0],
+        h,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap()
+}
+
+/// What two chamfers of distances `a` and `b` meeting square at a box corner both take:
+/// `int_0^s (s - w)(l - w) dw = s^2 (3 l - s) / 6`, `s` the smaller distance and `l` the larger
+/// (the `P` of [`a_box_corner_s_unequal_chamfers_mitre_or_take_the_facet`]).
+fn pair(a: f64, b: f64) -> f64 {
+    let (s, l) = (a.min(b), a.max(b));
+    s * s * (3.0 * l - s) / 6.0
+}
+
+/// The union's correction at a box corner whose three edges are chamfered at `a`, `b` and `c`,
+/// mitred: `-P(s1, s3) - P(s2, s3) - (s1 + s2 - s3)^3 / 12`, the distances sorted, for
+/// `s3 < s1 + s2`. Sliced across the edge of `s3`, at depth `w` the other two take a rectangle
+/// `(s1 - w)(s2 - w)` (their pair, `P(s1, s2)`), of which the third takes all but the corner
+/// triangle past `s1 + s2 - 2 w > s3`; so the three share `P(s1, s2) - (s1 + s2 - s3)^3 / 12`,
+/// and inclusion and exclusion leave the above. Equal distances give `-d^3 + d^3 / 4`.
+fn corner_of_three(a: f64, b: f64, c: f64) -> f64 {
+    let mut s = [a, b, c];
+    s.sort_by(f64::total_cmp);
+    let k = s[0] + s[1] - s[2];
+    -pair(s[0], s[2]) - pair(s[1], s[2]) - k * k * k / 12.0
+}
+
+/// What the cube's upright chamfer at (20, 0) of distance `a` and its top chamfers of
+/// distances `[front, right, back, left]` take off: five prisms `s^2 / 2` times 20, less the
+/// pairs at the three top corners with no upright chamfer, with the corner of three at
+/// (20, 0, 20).
+fn upright_and_tops_take(a: f64, [f, r, bk, l]: [f64; 4]) -> f64 {
+    10.0 * (a * a + f * f + r * r + bk * bk + l * l) - pair(f, l) - pair(l, bk) - pair(bk, r)
+        + corner_of_three(f, r, a)
+}
+
+/// What chamfers of distance `d` on a box's edges remove, where the edges chamfered have
+/// total length `length`, `pairs` pairs of them meet at a corner and `triples` corners have
+/// all three edges chamfered, each corner mitred. Each chamfer is a prism `d^2 / 2` times its
+/// edge; two meeting at right angles overlap in `int_0^d (d - w)^2 dw = d^3 / 3`, three in
+/// `d^3 / 4` (`a_box_corner_s_three_chamfers_mitre_or_take_the_facet`): the union by
+/// inclusion and exclusion. Exact for `d` below half the shortest edge.
+fn chamfers_take(d: f64, length: f64, pairs: f64, triples: f64) -> f64 {
+    d * d * length / 2.0 - pairs * d * d * d / 3.0 + triples * d * d * d / 4.0
+}
+
+/// SolidCraft #16831: a 20 mm cube's upright edge chamfered first, then its four top edges.
+/// The top chamfers run as a chain from one end of the upright chamfer's short top edge round
+/// the top to the other, and the chain's two ends meet across that edge; this was refused
+/// with SMLib status 1001. Each order, and all five edges at once, build the same solid: five
+/// prisms (length 100), six pairs meeting (three at the corner of three, one at each other
+/// top corner) and one corner of three, so `8000 - 50 d^2 + 2 d^3 - d^3 / 4`: 7814 at d = 2,
+/// 7951.75 at d = 1, 7597.25 at d = 3, with eleven faces. The top edges picked in another
+/// order (which of the two meeting picks is built alone follows the order) build the same.
+#[test]
+fn top_chamfers_after_one_upright_chamfer_build_as_all_at_once() {
+    all_fixes();
+    let top = top_edges(20.0, 20.0, 20.0);
+    let turned = [top[2], top[1], top[3], top[0]];
+    let upright = [[20.0, 0.0, 10.0]];
+    let all = [upright[0], top[0], top[1], top[2], top[3]];
+    for (d, want) in [(2.0, 7814.0), (1.0, 7951.75), (3.0, 7597.25)] {
+        assert!((want - (8000.0 - chamfers_take(d, 100.0, 6.0, 1.0))).abs() <= 1e-12 * want);
+        for groups in [
+            &[&upright[..], &top[..]][..],
+            &[&upright, &turned],
+            &[&top, &upright],
+            &[&all],
+        ] {
+            let (v, faces) = chamfered_box(20.0, 20.0, 20.0, groups, d);
+            assert!(
+                (v - want).abs() <= 1e-9 * want,
+                "{groups:?} at {d}: {v} vs {want}"
+            );
+            assert_eq!(faces, 11, "{groups:?} at {d}");
+        }
+    }
+}
+
+/// The same on a 30 x 20 x 10 box, edges of three lengths: the upright edge at (30, 0), then
+/// the four top edges, in either order and all at once. Five prisms of length
+/// `30 + 20 + 30 + 20 + 10 = 110`, six pairs and one corner of three as on the cube:
+/// `6000 - 220 + 16 - 2 = 5794` at d = 2, eleven faces.
+#[test]
+fn a_long_box_s_top_chamfers_after_an_upright_chamfer_build_as_all_at_once() {
+    all_fixes();
+    let top = top_edges(30.0, 20.0, 10.0);
+    let upright = [[30.0, 0.0, 5.0]];
+    let all = [upright[0], top[0], top[1], top[2], top[3]];
+    let want = 6000.0 - chamfers_take(2.0, 110.0, 6.0, 1.0);
+    assert!((want - 5794.0).abs() <= 1e-12 * want);
+    for groups in [&[&upright[..], &top[..]][..], &[&top, &upright], &[&all]] {
+        let (v, faces) = chamfered_box(30.0, 20.0, 10.0, groups, 2.0);
+        assert!((v - want).abs() <= 1e-9 * want, "{groups:?}: {v} vs {want}");
+        assert_eq!(faces, 11, "{groups:?}");
+    }
+}
+
+/// One top edge chamfered after the upright edge it meets: the top chamfer ends on the upright
+/// chamfer's face, its rail on the top face reaching the far end of that face's short top edge.
+/// Two prisms of 40 overlapping in `8 / 3`: `8000 - 80 + 8 / 3 = 23768 / 3`, eight faces, as
+/// both at once and in the other order.
+#[test]
+fn one_top_chamfer_after_the_upright_one_builds_as_both_at_once() {
+    all_fixes();
+    let top = [[10.0, 0.0, 20.0]];
+    let upright = [[20.0, 0.0, 10.0]];
+    let both = [upright[0], top[0]];
+    let want = 8000.0 - chamfers_take(2.0, 40.0, 1.0, 0.0);
+    assert!((want - 23768.0 / 3.0).abs() <= 1e-12 * want);
+    for groups in [&[&upright[..], &top[..]][..], &[&top, &upright], &[&both]] {
+        let (v, faces) = chamfered_box(20.0, 20.0, 20.0, groups, 2.0);
+        assert!((v - want).abs() <= 1e-9 * want, "{groups:?}: {v} vs {want}");
+        assert_eq!(faces, 8, "{groups:?}");
+    }
+}
+
+/// Unequal distances after an earlier chamfer: the upright edge at (20, 0) chamfered at 2, then
+/// the top edge along x at 2 on the top face and 1 on the front face. The top chamfer takes
+/// `y / 2 + w < 1` (`w = 20 - z`), a prism of `20`; the upright one `u + y < 2`
+/// (`u = 20 - x`). They overlap in `int_0^2 (2 - y)(1 - y / 2) dy = 4 / 3`:
+/// `8000 - 40 - 20 + 4 / 3 = 23824 / 3`, eight faces.
+#[test]
+fn a_two_distance_top_chamfer_after_the_upright_one_builds() {
+    all_fixes();
+    let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+    blend(
+        &b,
+        Blend::Chamfer,
+        &[edge_at(&b, [20.0, 0.0, 10.0])],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let e = [edge_at(&b, [10.0, 0.0, 20.0])];
+    chamfer_sides_facing(&b, &e, 2.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let v = b.volume(1e-10).unwrap();
+    let want = 23824.0 / 3.0;
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+    assert_eq!(b.counts().unwrap()[0], 8);
+}
+
+/// Two upright edges of one side chamfered first, then the four top edges, and all six at
+/// once. Six prisms (length 120), two corners of three (three pairs each), two corners of two:
+/// `8000 - 240 + 64 / 3 - 4 = 23332 / 3`, twelve faces.
+#[test]
+fn top_chamfers_after_two_adjacent_upright_chamfers_build_as_all_at_once() {
+    all_fixes();
+    let top = top_edges(20.0, 20.0, 20.0);
+    let upright = [[20.0, 0.0, 10.0], [20.0, 20.0, 10.0]];
+    let all = [upright[0], upright[1], top[0], top[1], top[2], top[3]];
+    let want = 8000.0 - chamfers_take(2.0, 120.0, 8.0, 2.0);
+    assert!((want - 23332.0 / 3.0).abs() <= 1e-12 * want);
+    for groups in [&[&upright[..], &top[..]][..], &[&top, &upright], &[&all]] {
+        let (v, faces) = chamfered_box(20.0, 20.0, 20.0, groups, 2.0);
+        assert!((v - want).abs() <= 1e-9 * want, "{groups:?}: {v} vs {want}");
+        assert_eq!(faces, 12, "{groups:?}");
+    }
+}
+
+/// Three upright edges chamfered first, then the four top edges: the top chamfers' Ends meet
+/// across all three upright chamfers, a ring of three, built in three passes. Seven prisms
+/// (length 140), three corners of three and one of two (ten pairs):
+/// `8000 - 280 + 80 / 3 - 6 = 23222 / 3`, thirteen faces, as all seven at once. The top edges
+/// picked in another order (which run takes which pass follows the order) build the same.
+#[test]
+fn top_chamfers_after_three_upright_chamfers_build_as_all_at_once() {
+    all_fixes();
+    let top = top_edges(20.0, 20.0, 20.0);
+    let turned = [top[2], top[1], top[3], top[0]];
+    let upright = [[20.0, 0.0, 10.0], [20.0, 20.0, 10.0], [0.0, 20.0, 10.0]];
+    let all = [
+        upright[0], upright[1], upright[2], top[0], top[1], top[2], top[3],
+    ];
+    let want = 8000.0 - chamfers_take(2.0, 140.0, 10.0, 3.0);
+    assert!((want - 23222.0 / 3.0).abs() <= 1e-12 * want);
+    for groups in [
+        &[&upright[..], &top[..]][..],
+        &[&upright, &turned],
+        &[&top, &upright],
+        &[&all],
+    ] {
+        let (v, faces) = chamfered_box(20.0, 20.0, 20.0, groups, 2.0);
+        assert!((v - want).abs() <= 1e-9 * want, "{groups:?}: {v} vs {want}");
+        assert_eq!(faces, 13, "{groups:?}");
+    }
+}
+
+/// A top edge that goes alone onto a corner whose three edges are all chamfered: the cube's
+/// upright edge at (20, 0) chamfered first, then in one call the four top edges and the upright
+/// edge at (20, 20). The right top edge, picked after the front one, goes alone; its far end
+/// lands where the back top chamfer and the upright one at (20, 20) were mitred the pass
+/// before. Mirrored: the upright edge at (0, 0) in the call and the front top edge picked last,
+/// so it goes alone onto the left top chamfer and that upright one. Both are the solid of
+/// [`top_chamfers_after_two_adjacent_upright_chamfers_build_as_all_at_once`]: `23332 / 3`,
+/// twelve faces.
+#[test]
+fn a_top_edge_built_alone_ends_on_a_corner_of_three_chamfers() {
+    all_fixes();
+    let top = top_edges(20.0, 20.0, 20.0);
+    let first = [[20.0, 0.0, 10.0]];
+    let want = 8000.0 - chamfers_take(2.0, 120.0, 8.0, 2.0);
+    let back_corner = [top[0], top[1], top[2], top[3], [20.0, 20.0, 10.0]];
+    let front_corner = [top[1], top[2], top[3], [0.0, 0.0, 10.0], top[0]];
+    for second in [&back_corner, &front_corner] {
+        let (v, faces) = chamfered_box(20.0, 20.0, 20.0, &[&first, second], 2.0);
+        assert!((v - want).abs() <= 1e-9 * want, "{second:?}: {v} vs {want}");
+        assert_eq!(faces, 12, "{second:?}");
+    }
+}
+
+/// The same two calls asked for the Facet corner (#14244). At (20, 20, 20) in `back_corner`
+/// (at (0, 0, 20) in `front_corner`) all three edges are in the second call, so that corner is
+/// the Facet: the pick that goes alone is the other meeting top edge, whose far corner has an
+/// unpicked upright edge, so the corner of three stays in one pass. The corner at (20, 0, 20)
+/// meets the first call's chamfer and stays the mitre. So the solid is the Mitre one's less the
+/// Facet's tetrahedron `d^3 / 12` ([`a_box_corner_s_three_chamfers_mitre_or_take_the_facet`]):
+/// `23332 / 3 - 2 / 3 = 23330 / 3`, and the facet's face: thirteen faces. (Splitting that
+/// corner across passes gave the mitred solid, `23332 / 3` with twelve faces.)
+#[test]
+fn a_facet_corner_of_three_chamfers_is_not_split_across_passes() {
+    all_fixes();
+    let top = top_edges(20.0, 20.0, 20.0);
+    let want = 8000.0 - chamfers_take(2.0, 120.0, 8.0, 2.0) - 8.0 / 12.0;
+    assert!((want - 23330.0 / 3.0).abs() <= 1e-12 * want);
+    let back_corner = [top[0], top[1], top[2], top[3], [20.0, 20.0, 10.0]];
+    let front_corner = [top[1], top[2], top[3], [0.0, 0.0, 10.0], top[0]];
+    let facet = BlendOptions {
+        chamfer_corner: ChamferCorner::Facet,
+        ..BlendOptions::default()
+    };
+    for second in [back_corner, front_corner] {
+        let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+        let first = [edge_at(&b, [20.0, 0.0, 10.0])];
+        blend(&b, Blend::Chamfer, &first, &[2.0], &[], Corners::Filled).unwrap();
+        let e: Vec<_> = second.iter().map(|&p| edge_at(&b, p)).collect();
+        blend_with(&b, Blend::Chamfer, &e, &[2.0], &[], Corners::Filled, facet).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{second:?}");
+        let v = b.volume(1e-10).unwrap();
+        assert!((v - want).abs() <= 1e-9 * want, "{second:?}: {v} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], 13, "{second:?}");
+    }
+}
+
+/// The repro's top edges at distances other than the upright chamfer's 2, so the two meeting
+/// top chamfers' rails land inside the upright chamfer's short top edge (`L = 2 sqrt 2`) or
+/// past it, not on its far end: each reaches `b sqrt 2` along it. At 1.5 they overlap by
+/// `sqrt 2`, at 3 each passes the whole edge, at 1.001 they overlap by `2.8e-3`, just past the
+/// edge's collapse at 1; and at 2, 1, 2, 1 (front, right, back, left) the two meeting ones
+/// differ. In each pick order, and all at once, the solid is the union of the five chamfers
+/// ([`upright_and_tops_take`]): `8000 - 739 / 6 = 47261 / 6` at 1.5, `8000 - 1076 / 3 =
+/// 22924 / 3` at 3 and `8000 - 1607 / 12 = 94393 / 12` at 2, 1, 2, 1, with eleven faces. (At
+/// 1.0001, an overlap of `2.8e-4`, the passes are refused, "a blend past its faces lies on the
+/// body's boundary"; the joint construction refused it too, as it refuses every size here.)
+#[test]
+fn top_chamfers_of_other_distances_after_an_upright_chamfer_build_as_all_at_once() {
+    all_fixes();
+    let top = top_edges(20.0, 20.0, 20.0);
+    let upright = [[20.0, 0.0, 10.0]];
+    let all = [upright[0], top[0], top[1], top[2], top[3]];
+    let turned = [top[2], top[1], top[3], top[0]];
+    for (sizes, want) in [
+        ([1.5; 4], Some(47261.0 / 6.0)),
+        ([3.0; 4], Some(22924.0 / 3.0)),
+        ([2.0, 1.0, 2.0, 1.0], Some(94393.0 / 12.0)),
+        ([1.001; 4], None),
+    ] {
+        let closed = 8000.0 - upright_and_tops_take(2.0, sizes);
+        let want = want.unwrap_or(closed);
+        assert!((closed - want).abs() <= 1e-12 * want, "{sizes:?}");
+        let all_sizes = [2.0, sizes[0], sizes[1], sizes[2], sizes[3]];
+        let turned_sizes = [sizes[2], sizes[1], sizes[3], sizes[0]];
+        let orders: [&[Group]; 4] = [
+            &[(&upright[..], &[2.0][..]), (&top[..], &sizes[..])],
+            &[(&upright[..], &[2.0][..]), (&turned[..], &turned_sizes[..])],
+            &[(&top[..], &sizes[..]), (&upright[..], &[2.0][..])],
+            &[(&all[..], &all_sizes[..])],
+        ];
+        for groups in orders {
+            let b = make_box([0.0; 3], [20.0; 3]).unwrap();
+            let (v, faces) = chamfered(&b, groups);
+            assert!((v - want).abs() <= 1e-9 * want, "{groups:?}: {v} vs {want}");
+            assert_eq!(faces, 11, "{groups:?}");
+        }
+    }
+}
+
+/// An L prism 20 high over (0, 0) (20, 0) (20, 10) (10, 10) (10, 20) (0, 20): the upright edge
+/// at its outer corner (20, 10) chamfered at 2, then its six top edges. The top chamfers along
+/// x = 20 and along y = 10 meet across the upright chamfer's short top edge and the chain of the
+/// six links them, so the later of the two goes alone. Picked first, the one along x = 20
+/// stays and the one along y = 10 goes alone, so its corner with the chain at the inner corner
+/// (10, 10, 20), where the upright edge is concave, is built in turns; picked the other way
+/// round, the one along x = 20 goes alone and that inner corner is built jointly. Both, and
+/// the other orders, build the same solid: prisms `2 (20 + 80) = 200`, less seven pairs (the
+/// four outer top corners and three at (20, 10, 20)), plus that corner's `d^3 / 4`, plus at the
+/// inner corner the square of side `2 - w` at depth `w` both top chamfers take (the corner of
+/// [`an_l_block_s_inner_corner_of_three_chamfers_is_mitred`] without its concave chamfer),
+/// `d^3 / 3`: `6000 - 200 + 56 / 3 - 2 - 8 / 3 = 5814`, fifteen faces.
+#[test]
+fn top_chamfers_after_an_upright_chamfer_of_an_l_prism_do_not_follow_the_pick_order() {
+    all_fixes();
+    let section = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 10.0],
+        [10.0, 10.0],
+        [10.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let upright = [[20.0, 10.0, 10.0]];
+    // the top edges with the one along x = 20 picked first (the one along y = 10 goes alone),
+    // then with the one along y = 10 first (the one along x = 20 goes alone)
+    let x_first = [
+        [10.0, 0.0, 20.0],
+        [20.0, 5.0, 20.0],
+        [15.0, 10.0, 20.0],
+        [10.0, 15.0, 20.0],
+        [5.0, 20.0, 20.0],
+        [0.0, 10.0, 20.0],
+    ];
+    let y_first = [
+        x_first[0], x_first[2], x_first[1], x_first[3], x_first[4], x_first[5],
+    ];
+    let all = [
+        upright[0], x_first[0], x_first[1], x_first[2], x_first[3], x_first[4], x_first[5],
+    ];
+    let want = 6000.0 - chamfers_take(2.0, 100.0, 7.0, 1.0) - 8.0 / 3.0;
+    assert!((want - 5814.0).abs() <= 1e-12 * want);
+    for groups in [
+        &[&upright[..], &x_first[..]][..],
+        &[&upright, &y_first],
+        &[&x_first, &upright],
+        &[&all],
+    ] {
+        let b = prism(&section, 20.0);
+        let sized: Vec<Group> = groups.iter().map(|&g| (g, &[2.0][..])).collect();
+        let (v, faces) = chamfered(&b, &sized);
+        assert!((v - want).abs() <= 1e-9 * want, "{groups:?}: {v} vs {want}");
+        assert_eq!(faces, 15, "{groups:?}");
+    }
+}
+
+/// A 20 mm cube whose side x = 20 is two faces (its section drawn with a corner at (20, 10) on
+/// that straight side), so its top edge along x = 20 is two edges in line meeting at
+/// M = (20, 10, 20). The upright edge at (20, 0) chamfered first, then the five top edges with
+/// the front one first: the front edge and the half from (20, 0) meet across the upright
+/// chamfer's short top edge, and that half runs straight on at M. Taken out of its chain it
+/// was chamfered apart from the other half, its chamfer two faces in one plane (thirteen
+/// faces); it stays, and the front edge goes alone. In every order the solid is the repro's,
+/// `7814`, with the cube's eleven faces and the side's extra one: twelve.
+#[test]
+fn a_meeting_top_edge_that_runs_straight_on_stays_in_its_chain() {
+    all_fixes();
+    let section = [
+        [0.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 10.0],
+        [20.0, 20.0],
+        [0.0, 20.0],
+    ];
+    let upright = [[20.0, 0.0, 10.0]];
+    let tops = [
+        [10.0, 0.0, 20.0],
+        [20.0, 5.0, 20.0],
+        [20.0, 15.0, 20.0],
+        [10.0, 20.0, 20.0],
+        [0.0, 10.0, 20.0],
+    ];
+    let half_first = [tops[1], tops[0], tops[2], tops[3], tops[4]];
+    let all = [upright[0], tops[0], tops[1], tops[2], tops[3], tops[4]];
+    assert_eq!(prism(&section, 20.0).counts().unwrap()[0], 7);
+    let want = 7814.0;
+    for groups in [
+        &[&upright[..], &tops[..]][..],
+        &[&upright, &half_first],
+        &[&tops, &upright],
+        &[&all],
+    ] {
+        let b = prism(&section, 20.0);
+        let sized: Vec<Group> = groups.iter().map(|&g| (g, &[2.0][..])).collect();
+        let (v, faces) = chamfered(&b, &sized);
+        assert!((v - want).abs() <= 1e-9 * want, "{groups:?}: {v} vs {want}");
+        assert_eq!(faces, 12, "{groups:?}");
     }
 }
 
@@ -500,6 +941,68 @@ fn unequal_chamfers_at_a_vertex_beside_a_cylinder_build() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// A notch in a 28 x 28 x 12 block between a flat wall (`y = 0`) and a hollow cone wall (about
+/// the z line through (18, 0), radius 18 at the top face, half-angle 15 degrees, so
+/// `tan = 2 - sqrt 3`), the concave edge between the walls chamfered 1.
+fn cone_notch() -> Body {
+    let tan = 2.0 - 3.0_f64.sqrt();
+    let b = built(|k| {
+        let block = create_box(k, Point3::new(-14.0, -14.0, -12.0), 28.0, 28.0, 12.0)?;
+        let base = Point3::new(18.0, 0.0, -20.0);
+        let cone = create_cone(k, base, 18.0 + 20.0 * tan, 18.0 - 15.0 * tan, 35.0)?;
+        let half = create_box(k, Point3::new(-60.0, 0.0, -40.0), 120.0, 60.0, 60.0)?;
+        let notch = boolean_intersection(k, cone, half)?;
+        boolean_difference(k, block, notch)
+    });
+    let concave = edge_at(&b, [-5.0 * tan, 0.0, -5.0]);
+    let sizes = [1.0];
+    blend(&b, Blend::Chamfer, &[concave], &sizes, &[], Corners::Filled).unwrap();
+    b
+}
+
+/// [`cone_notch`], then the cone's top edge, convex, also chamfered 1. At the corner they share,
+/// the concave chamfer's face is extended past its edge; its straight rows' weights grow so fast
+/// that their length saturates, and the net grew past 30 GB. The second chamfer is a valid
+/// solid with less volume, or it is refused and the body is as it was.
+#[test]
+fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
+    all_fixes();
+    let b = cone_notch();
+    let before = b.volume(1e-8).unwrap();
+    // on the circle of radius 18 in the top face, at y = 6
+    let e = edge_at(&b, [18.0 - 288.0_f64.sqrt(), 6.0, 0.0]);
+    let second = blend(&b, Blend::Chamfer, &[e], &[1.0], &[], Corners::Filled);
+    let after = b.volume(1e-8).unwrap();
+    match second {
+        Ok(_) => assert!(after < before, "{after} vs {before}"),
+        Err(e) => assert!((after - before).abs() < 1e-6, "{e}: {after} vs {before}"),
+    }
+    b.check_solid().unwrap();
+}
+
+/// [`cone_notch`], then the flat wall's top edge chamfered `d`: it ends on the concave chamfer's
+/// face, continued along its straight rows. The prism it takes has the section `d^2 / 2` and
+/// runs from that face to the block's side at `x = 14`. The edge starts where the concave
+/// chamfer leaves it, 1 to 1.1 from the notch's corner at `x = 0` (the chamfer's width on the
+/// flat wall, measured square to the edge, which leans 15 degrees: at most `1 / cos 15` and the
+/// cone's bend), and the face leaves the edge at less than 45 degrees on either hand, so the
+/// prism's mean length is within `d` of the edge's, 12.9 to 13. One face is added.
+#[test]
+fn a_flat_wall_s_top_chamfer_ends_on_the_concave_chamfer_beside_a_cone() {
+    all_fixes();
+    for d in [0.1, 0.25, 0.5, 1.0] {
+        let b = cone_notch();
+        let (before, faces) = (b.volume(1e-10).unwrap(), b.counts().unwrap()[0]);
+        let e = edge_at(&b, [6.0, 0.0, 0.0]);
+        blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{d}: {e}"));
+        let length = (before - b.volume(1e-10).unwrap()) / (0.5 * d * d);
+        assert!((12.9 - d..=13.0 + d).contains(&length), "{d}: {length}");
+        assert_eq!(b.counts().unwrap()[0], faces + 1, "{d}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+    }
+}
+
 /// The pyramid of base 20 about (0, 0, 10): three of its four apex edges chamfered 1.5. The
 /// expected result is a solid; the brief gives no volume to pin, so only that it is one.
 #[test]
@@ -738,6 +1241,129 @@ fn unequal_convex_chamfers_at_an_l_block_s_inner_corner_are_refused_past_their_f
     .unwrap();
     assert_eq!(b.counts().unwrap()[0], 11);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The L block's upright (concave, size c) chamfered with one top edge at its top end (convex,
+/// size s), the other top edge there left sharp (SolidCraft #23136, case 2). In V's frame of
+/// [`an_l_block_s_inner_corner_of_three_chamfers_is_mitred`], with the convex edge along u, the
+/// concave chamfer adds the wedge `u, v > 0, u + v < c` the whole height, `20 c^2 / 2`, and the
+/// convex one takes the strip `v > w - s` along its edge, `L s^2 / 2` (L the edge's length). Its
+/// rail on the top meets the sharp edge's line at `P = (0, -s, 0)`, the concave chamfer's rail
+/// on the wall `u = 0` meets the sharp edge at `R = (0, c, 0)`, and the two rails on the wall
+/// `v = 0` cross at `X = (c, 0, s)`. The corner's face is the triangle P X R, in the plane
+/// `w = s u / c`. Over `v < 0` the strip ends on that plane, which leaves the tetrahedron P V X
+/// and the point s below V of it, `c s^2 / 6`; over `v > 0` the plane takes the tetrahedron
+/// V X R and that point's foot (c, 0, 0) of the wedge, `s c^2 / 6`. So the solid is
+/// `18000 + 10 c^2 - L s^2 / 2 + c s (s - c) / 6`, with three more faces. The same holds with
+/// the other top edge chamfered (L = 15).
+#[test]
+fn an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane() {
+    all_fixes();
+    for (convex_at, length, c, s) in [
+        ([30.0, 15.0, 20.0], 20.0, 2.0, 2.0),
+        ([20.0, 22.5, 20.0], 15.0, 1.5, 1.0),
+        ([30.0, 15.0, 20.0], 20.0, 0.5, 2.0),
+    ] {
+        let want = 18000.0 + 10.0 * c * c - length * s * s / 2.0 + c * s * (s - c) / 6.0;
+        let b = l_block();
+        let e = [[20.0, 15.0, 10.0], convex_at].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &e, &[c, s], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{convex_at:?} c {c} s {s}: {err:?}"));
+        let v = b.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "{convex_at:?} c {c} s {s}: {v} vs {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], 11, "{convex_at:?} c {c} s {s}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{convex_at:?} c {c} s {s}"
+        );
+    }
+}
+
+/// The L block's upright chamfered (size c) with the top edge along x at both its ends, the
+/// top edge at z = 20 and the bottom edge at z = 0: two corners of
+/// [`an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane`]
+/// that share the concave chamfer, the bottom one its mirror image in `z = 10`:
+/// `18000 + 10 c^2 - 2 (20 s^2 / 2 - c s (s - c) / 6)`, with five more faces.
+#[test]
+fn an_l_block_s_concave_chamfer_meets_a_convex_chamfer_at_both_its_ends() {
+    all_fixes();
+    let (c, s) = (2.0_f64, 1.5_f64);
+    let want = 18000.0 + 10.0 * c * c - 2.0 * (10.0 * s * s - c * s * (s - c) / 6.0);
+    let b = l_block();
+    let e = [[20.0, 15.0, 10.0], [30.0, 15.0, 20.0], [30.0, 15.0, 0.0]].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Chamfer, &e, &[c, s, s], &[], Corners::Filled).unwrap();
+    let v = b.volume(1e-10).unwrap();
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+    assert_eq!(b.counts().unwrap()[0], 13);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The pillar's foot of [`a_pillar_s_foot_corner_of_three_chamfers_is_mitred`] with its upright
+/// (convex, size c) and one foot edge (concave, size s) chamfered, the other foot edge left
+/// sharp: the L block's corner of
+/// [`an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane`]
+/// with material and space exchanged, the upright the L's upright and the foot edge its top
+/// edge (both 20 long). So the volume moves by the opposite of the L's:
+/// `14400 - 10 c^2 + 10 s^2 - c s (s - c) / 6`, with three more faces.
+#[test]
+fn a_pillar_s_upright_chamfer_and_one_foot_chamfer_are_closed_by_a_plane() {
+    all_fixes();
+    for (c, s) in [(2.0_f64, 2.0_f64), (1.5, 1.0), (0.5, 2.0)] {
+        let want = 14400.0 - 10.0 * c * c + 10.0 * s * s - c * s * (s - c) / 6.0;
+        let b = built(|k| {
+            let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 4.0)?;
+            let pillar = create_box(k, Point3::new(0.0, 0.0, 4.0), 20.0, 20.0, 20.0)?;
+            boolean_union(k, plate, pillar)
+        });
+        let faces = b.counts().unwrap()[0];
+        let e = [[20.0, 20.0, 14.0], [10.0, 20.0, 4.0]].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &e, &[c, s], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("c {c} s {s}: {err:?}"));
+        let v = b.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "c {c} s {s}: {v} vs {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], faces + 3, "c {c} s {s}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} s {s}");
+    }
+}
+
+/// A plate h thick with a slot 24 x 14 through it, the four edges of the slot's end wall
+/// chamfered at d = 1: four corners of
+/// [`an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane`]
+/// (tangency-labs/solidcore#3456). The uprights add `2 h d^2 / 2`, the top and the bottom edge
+/// take `2 * 14 d^2 / 2`, and with one size the corners add nothing: `864 h + h - 14`, with
+/// eight more faces. The uprights' chamfers keep their height h on the side walls, so a plate
+/// thinner than 4 d is no other case; past h = 2 d the end wall has no height left.
+#[test]
+fn a_slot_s_end_wall_is_chamfered_on_its_four_edges_in_a_thin_plate() {
+    all_fixes();
+    for h in [5.0, 4.0, 3.0, 2.2] {
+        let want = 864.0 * h + h - 14.0;
+        let b = built(|k| {
+            let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, h)?;
+            let slot = create_box(k, Point3::new(8.0, 8.0, -1.0), 24.0, 14.0, h + 2.0)?;
+            boolean_difference(k, plate, slot)
+        });
+        let faces = b.counts().unwrap()[0];
+        let e = [
+            [8.0, 8.0, h / 2.0],
+            [8.0, 22.0, h / 2.0],
+            [8.0, 15.0, 0.0],
+            [8.0, 15.0, h],
+        ]
+        .map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &e, &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("h {h}: {err:?}"));
+        let v = b.volume(1e-10).unwrap();
+        assert!((v - want).abs() <= 1e-9 * want, "h {h}: {v} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], faces + 8, "h {h}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "h {h}");
+    }
 }
 
 /// Past s = 1 the bands of two top chamfers reach past each other across the short top edge

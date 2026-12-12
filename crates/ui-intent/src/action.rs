@@ -32,6 +32,9 @@ pub enum UiAction {
     Dismiss {
         node: NodeId,
     },
+    RespondToNotice {
+        notice: NodeId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

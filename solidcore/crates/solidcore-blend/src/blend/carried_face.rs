@@ -195,6 +195,46 @@ pub fn past_edge_outline(
     Ok(band(length, ends, from, to))
 }
 
+/// How far the regions that keep a carried-on blend's added material reach, for added
+/// material whose exact box runs from `fill_min` to `fill_max` on a body of size `size`. That
+/// material touches the edge, so it stands no further off the face's plane or the edge's line
+/// than its own box is across: the room is that diagonal and a margin more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeepRoom {
+    /// How far from the face's plane and from the edge's line the kept regions reach: the box's
+    /// diagonal, plus a thousandth of the body's size, plus 1.
+    pub room: f64,
+    /// The thickness the face's sheet is thickened by, to both sides: twice the room.
+    pub thickness: f64,
+    /// The box past the edge's line runs from this (minus the room) to the room along the
+    /// face's normal.
+    pub below: f64,
+    /// The box the room around the added material's box spans: its corners, the room further
+    /// out each way.
+    pub block: [[f64; 3]; 2],
+}
+
+/// The [`KeepRoom`] of added material whose exact box runs from `fill_min` to `fill_max`, on a
+/// body of size `size`.
+#[must_use]
+pub fn keep_room(fill_min: [f64; 3], fill_max: [f64; 3], size: f64) -> KeepRoom {
+    let [x, y, z] = [
+        fill_min[0] - fill_max[0],
+        fill_min[1] - fill_max[1],
+        fill_min[2] - fill_max[2],
+    ];
+    let room = (x * x + y * y + z * z).sqrt() + size * 1e-3 + 1.0;
+    KeepRoom {
+        room,
+        thickness: 2.0 * room,
+        below: -room,
+        block: [
+            [fill_min[0] - room, fill_min[1] - room, fill_min[2] - room],
+            [fill_max[0] + room, fill_max[1] + room, fill_max[2] + room],
+        ],
+    }
+}
+
 impl CarriedFace {
     /// The outline of the region past the edge's line on the other face's side of it, out
     /// to `room` from the line ([`past_edge_outline`]).
@@ -343,6 +383,180 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         });
     }
     Ok(out)
+}
+
+/// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
+/// that face on past where it turns away ([`carried_loop`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CarriedLoop {
+    /// Every planar face of the body in the loop's plane, facing the way the loop's face does:
+    /// the outline the material a round adds is kept over.
+    pub faces: Vec<FaceId>,
+    /// A point of the plane: the origin of the slab's frame.
+    pub origin: Point3,
+    /// The frame's first unit direction, in the plane.
+    pub x: Vec3,
+    /// The frame's second unit direction, in the plane: `x` × `y` is the face's outward normal.
+    pub y: Vec3,
+    /// The slab's outline in (`x`, `y`) from `origin`: the body's extent seen along the normal,
+    /// and a margin of twice the round's reach and more.
+    pub outline: [[f64; 2]; 4],
+    /// The slab's extent along the outward normal: from behind the plane to the plane.
+    pub depth: [f64; 2],
+}
+
+/// How close two unit normals' dot product comes to 1 for the faces to lie on one plane.
+const SAME_PLANE: f64 = 1e-9;
+
+/// Where a round of the edges `edges` (a closed loop round a boss's foot), reaching `reach`
+/// from them, can be built with the flat face it rolls on carried on behind its plane: every
+/// edge has a use on a planar face of one plane (a coplanar cut can split the face, and a small
+/// face of the foot may face the other way), and the edges close on themselves, each vertex at
+/// two of them. Round a boss's foot the round adds material over that plane only, so keeping
+/// what it adds within the plane's faces loses nothing past the edges. `None` where that does
+/// not apply: fewer than two edges, no common plane, a vertex not at exactly two of the edges,
+/// or a body without size.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a reach that is not finite and positive; the evaluators'
+/// and the topology queries' errors.
+pub fn carried_loop(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    reach: f64,
+) -> Result<Option<CarriedLoop>> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "the reach is finite and positive",
+        ));
+    }
+    let mut edges = edges.to_vec();
+    edges.sort_unstable();
+    edges.dedup();
+    if edges.len() < 2 {
+        return Ok(None);
+    }
+    let bounds = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?;
+    let size = bounds.size().length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tol = size * 1e-6 + 1e-6;
+    let flat = (size * 1e-9).max(1e-9);
+    // Each edge's uses on planar faces: the outward normal at the edge's middle and a point of
+    // the plane (the edge's start).
+    let mut uses: Vec<Vec<(Vec3, Point3)>> = Vec::new();
+    for &e in &edges {
+        let Some(start) = edge::start_vertex(b, e)? else {
+            return Ok(None);
+        };
+        let at = vertex::point(b, start)?;
+        let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+            return Ok(None);
+        };
+        let Some(u1) = eu1::radial(b, u0)? else {
+            return Ok(None);
+        };
+        let t = b.edge(e)?.interval.evaluate(0.5);
+        let mut planes = Vec::new();
+        for u in [u0, u1] {
+            let (face, normal) = outward(k, b, u, t)?;
+            if plane_normal(k, b, face, flat)?.is_some() {
+                planes.push((normal, at));
+            }
+        }
+        uses.push(planes);
+    }
+    let on_plane = |a: (Vec3, Point3), c: (Vec3, Point3)| {
+        a.0.dot(c.0).abs() > 1.0 - SAME_PLANE && (c.1 - a.1).dot(a.0).abs() <= tol
+    };
+    let Some(first) = uses.first() else {
+        return Ok(None);
+    };
+    let Some((normal, origin)) = first.iter().copied().find(|&cand| {
+        uses.iter()
+            .all(|planes| planes.iter().any(|&p| on_plane(cand, p)))
+    }) else {
+        return Ok(None);
+    };
+    // A loop: each vertex at two of the edges (an edge closed on itself has none).
+    let mut at_vertex: std::collections::BTreeMap<crate::topology::VertexId, usize> =
+        std::collections::BTreeMap::new();
+    for &e in &edges {
+        let (Some(v0), Some(v1)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            return Ok(None);
+        };
+        if v0 != v1 {
+            *at_vertex.entry(v0).or_default() += 1;
+            *at_vertex.entry(v1).or_default() += 1;
+        }
+    }
+    if at_vertex.values().any(|&n| n != 2) {
+        return Ok(None);
+    }
+    // Every planar face of the body on that plane facing that way, read at one of its vertices.
+    let mut faces = Vec::new();
+    let vertices = b.vertex_list().to_vec();
+    for v in vertices {
+        let p = vertex::point(b, v)?;
+        if (p - origin).dot(normal).abs() > tol {
+            continue;
+        }
+        for f in vertex::faces(b, v)? {
+            if faces.contains(&f) || plane_normal(k, b, f, flat)?.is_none() {
+                continue;
+            }
+            if face_normal_at(k, b, f, p, tol)?.is_some_and(|n| n.dot(normal) > 1.0 - SAME_PLANE) {
+                faces.push(f);
+            }
+        }
+    }
+    if faces.is_empty() {
+        return Ok(None);
+    }
+    faces.sort_unstable();
+    let pick = if normal.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let x = pick - normal * pick.dot(normal);
+    let len = x.length();
+    if !(len > 0.0 && len.is_finite()) {
+        return Ok(None);
+    }
+    let x = x * (1.0 / len);
+    let y = normal.cross(x);
+    // The body's box seen along the normal, and a margin: the slab's size changes nothing but
+    // whether the round fits, as only the added material over the faces is kept.
+    let (lo, hi) = (bounds.min, bounds.max);
+    let (mut min, mut max) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for i in 0..8_u8 {
+        let c = Point3::new(
+            if i & 1 == 0 { lo.x } else { hi.x },
+            if i & 2 == 0 { lo.y } else { hi.y },
+            if i & 4 == 0 { lo.z } else { hi.z },
+        );
+        let d = c - origin;
+        let q = [d.dot(x), d.dot(y)];
+        min = [min[0].min(q[0]), min[1].min(q[1])];
+        max = [max[0].max(q[0]), max[1].max(q[1])];
+    }
+    let margin = 2.0 * reach + size * 1e-3 + 1.0;
+    let (a, z) = (
+        [min[0] - margin, min[1] - margin],
+        [max[0] + margin, max[1] + margin],
+    );
+    Ok(Some(CarriedLoop {
+        faces,
+        origin,
+        x,
+        y,
+        outline: [[a[0], a[1]], [z[0], a[1]], [z[0], z[1]], [a[0], z[1]]],
+        depth: [-(2.0 * reach + 1.0), 0.0],
+    }))
 }
 
 /// Outward unit normal of `face` at `p` (within `accept` of its surface), or `None` when the

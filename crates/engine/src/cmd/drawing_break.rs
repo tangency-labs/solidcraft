@@ -1,12 +1,16 @@
-//! Read-only W36 geometry preview, independent of the pending persistent view/session APIs.
+//! Preview view breaks on supplied lines or save them on an open drawing's view.
+use cad_values::Vec2;
 use serde_json::Value;
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::dimension::{Dimension, Resolved};
+use solidcraft_doc::drawing::view::ViewBreaks;
+use solidcraft_doc::ids;
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
-use solidcraft_geom::drawing_view::Scale;
-use solidcraft_kernel::api::record::Vec2;
+use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 
 use super::CommandSpec;
 use crate::params::bad;
-use crate::schema::drawing_break::{BreakBand, PreviewParams, PreviewResult};
+use crate::schema::drawing_break::{BreakBand, PreviewParams, PreviewResult, ViewBreakParams, ViewBreakResult};
 use crate::schema::{TypedContract, output_schema_for, run_checked_as};
 use crate::{Result, Session};
 
@@ -14,6 +18,8 @@ const ID: &str = "drawing.break.preview";
 const CONTRACT: TypedContract<PreviewParams> = TypedContract::new();
 const MAX_LINES: usize = 2000;
 const MAX_PIECES: usize = 20_000;
+const SAVE: &str = "drawing.view.break";
+const SAVE_CONTRACT: TypedContract<ViewBreakParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(ID, "Preview View Breaks", run)
@@ -23,7 +29,105 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .params("angle_rad: cut-line angle; shortening_axis?: [x,y] (default [1,0], normalized independently of the cut); scale: paper:model; breaks: [{start,end,gap_mm}] along the cut normal in original view-plane mm, gaps in paper mm along the shortening axis; lines?: [[[x,y],[x,y]]]; paper_points?: [[x,y]] → clipped straight lines, normal-coordinate paper gaps and inverse picks (null inside gaps); read-only preview, no drawing objects"),
+    CommandSpec::new(SAVE, "Break View", save)
+        .begins_edit()
+        .in_drawing()
+        .at("DRAWING LAYOUT", "VIEWS")
+        .icon("drawing_view_break")
+        .contract(&SAVE_CONTRACT)
+        .output(output_schema_for::<ViewBreakResult>)
+        .params("view, angle_rad, shortening_axis?: [x,y], breaks: [{start,end,gap_mm}] → {view,count,shortening_mm}. Replace the view's parallel breaks in one undo step. Coordinates along the cut normal are in model mm. Gaps are in paper mm. Pass an empty list to clear the breaks."),
 ];
+
+fn save(s: &mut Session, value: &Value) -> Result<Value> {
+    if value.get("breaks").and_then(Value::as_array).is_some_and(|bands| bands.len() > MAX_BREAKS) {
+        return Err(bad(SAVE, "a view can have at most 64 breaks"));
+    }
+    run_checked_as(s, value, SAVE, set_breaks)
+}
+
+fn set_breaks(s: &mut Session, value: &Value) -> Result<Value> {
+    let request: ViewBreakParams = crate::schema::read(SAVE, value)?;
+    let id = request.view.0;
+    let definition = ViewBreaks {
+        line_angle: request.angle_rad,
+        shortening_axis: request.shortening_axis,
+        bands: request.breaks.into_iter().map(|b| Band { start: b.start, end: b.end, gap_mm: b.gap_mm }).collect(),
+    };
+    let count = definition.bands.len();
+    let drawing = s.drawing(SAVE)?;
+    let at = drawing.view_index(id).ok_or_else(|| bad(SAVE, format!("the drawing has no view {}", ids::encode(id))))?;
+    let scale = drawing.resolve_view(id).map_err(|e| bad(SAVE, e.to_string()))?.scale.value;
+    let breaks = (count > 0).then_some(definition);
+    let mut candidate = (**drawing).clone();
+    let view = candidate.views.get_mut(at).ok_or_else(|| bad(SAVE, "the view is missing"))?;
+    let view = std::sync::Arc::make_mut(view);
+    let changed = view.breaks != breaks;
+    view.breaks = breaks;
+    let shortening_mm = view.break_map(scale).map_err(|e| bad(SAVE, e.to_string()))?.map_or(0.0, |map| map.shortening_mm());
+    if changed {
+        if count > 0 {
+            candidate.validate().map_err(|e| bad(SAVE, e.to_string()))?;
+            crate::drawing_scene::validate_broken_view(s, &candidate, id)?;
+            check_view_dimension_anchors(s, &candidate, id)?;
+        }
+        s.edit_drawing(SAVE, |drawing| {
+            *drawing = candidate;
+            Ok(())
+        })?;
+    }
+    serde_json::to_value(ViewBreakResult { view: ids::encode(id), count, shortening_mm }).map_err(|e| bad(SAVE, e.to_string()))
+}
+
+/// A cut must leave each resolved dimension anchor somewhere its extension line can attach.
+/// Read all of this view's dimensions together, in the same model state the view draws.
+fn check_view_dimension_anchors(s: &Session, drawing: &Drawing, view: u64) -> Result<()> {
+    let dimensions: Vec<_> = drawing.dimensions.iter().filter(|dimension| dimension.view == view).collect();
+    if dimensions.is_empty() {
+        return Ok(());
+    }
+    let wanted: Vec<_> = dimensions.iter().map(|dimension| (dimension.id, dimension.view)).collect();
+    let read = crate::drawing_view::ViewSessions::new(s)
+        .read_on(drawing, &wanted, solidcraft_doc::Document::resolve_dimensions)
+        .map_err(|why| bad(SAVE, why.to_string()))?;
+    if read.len() != dimensions.len() {
+        return Err(bad(SAVE, "not every dimension on the view could be read"));
+    }
+    let Some((frame, map)) = dimension_anchor_frame(drawing, view, SAVE)? else { return Ok(()) };
+    for (dimension, resolved) in dimensions.into_iter().zip(&read) {
+        check_anchors(dimension, resolved, &frame, &map, SAVE)?;
+    }
+    Ok(())
+}
+
+/// The renderer's anchor rule, without projection or font work: centring the temporary frame at
+/// the plane's origin changes no band membership. Lost dimensions have no resolved anchors.
+pub(super) fn check_dimension_anchors(drawing: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Result<()> {
+    let Some((frame, map)) = dimension_anchor_frame(drawing, dimension.view, cmd)? else { return Ok(()) };
+    check_anchors(dimension, resolved, &frame, &map, cmd)
+}
+
+fn dimension_anchor_frame(drawing: &Drawing, id: u64, cmd: &str) -> Result<Option<(ViewFrame, BreakMap)>> {
+    let record = drawing.view(id).ok_or_else(|| bad(cmd, "the dimension's view is missing"))?;
+    if record.breaks.is_none() {
+        return Ok(None);
+    }
+    let view = drawing.resolve_view(id).map_err(|why| bad(cmd, why.to_string()))?;
+    let Some(map) = record.break_map(view.scale.value).map_err(|why| bad(cmd, why.to_string()))? else { return Ok(None) };
+    let frame = ViewFrame::new(view.drawn(), view.scale.value, Vec2::ZERO, Vec2::ZERO).map_err(|why| bad(cmd, why.to_string()))?;
+    Ok(Some((frame, map)))
+}
+
+fn check_anchors(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, map: &BreakMap, cmd: &str) -> Result<()> {
+    for point in &resolved.points {
+        let retained =
+            solidcraft_feature_drawing::view_break::paper_point(frame, map, frame.to_paper(*point)).map_err(|why| bad(cmd, why.to_string()))?;
+        if retained.is_none() {
+            return Err(bad(cmd, format!("dimension {} has an anchor inside a removed break span", ids::encode(dimension.id))));
+        }
+    }
+    Ok(())
+}
 
 fn run(session: &mut Session, value: &Value) -> Result<Value> {
     // Refuse oversized arrays before the typed parse clones any input.
