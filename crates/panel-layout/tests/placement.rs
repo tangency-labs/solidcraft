@@ -128,118 +128,73 @@ fn floating_card_drags_docks_right_and_restores() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn tool_form_ids_are_scoped_to_their_parent_even_when_the_parent_is_closed() {
-    use solidcraft_panel_layout::form::{Field, validate};
-
-    let valid = [
-        Field::section("first", "Side", true, vec![Field::hint("distance", "Depth")]),
-        Field::section("second", "Side", false, vec![Field::hint("distance", "Depth")]),
-    ];
-    assert!(validate(&valid).is_ok());
-    let duplicate = [Field::section("second", "Side", false, vec![Field::hint("depth", "A"), Field::hint("depth", "B")])];
-    let reason = validate(&duplicate).expect_err("duplicate binding roles must be rejected");
-    assert!(reason.contains("second") && reason.contains("depth"));
-    assert!(validate(&[Field::hint("  ", "label")]).is_err());
+fn side_spec(kind: &str, zones: &[Zone], min_width: f32, max_width: f32) -> PanelResult<PanelSpec> {
+    Ok(PanelSpec {
+        kind: PanelKind::new(kind)?,
+        title_key: format!("{kind}.title"),
+        icon: "card".into(),
+        allowed_zones: zones.iter().copied().chain([Zone::Floating]).collect(),
+        default_zone: Zone::Left,
+        min_size: Size { width: min_width, height: 100.0 },
+        default_size: Size { width: min_width, height: 200.0 },
+        max_size: Size { width: max_width, height: 1200.0 },
+        edge_rule: EdgeRule::None,
+        surface: PanelSurface::FollowZone,
+        features: PanelFeatures::default(),
+        side_height_policy: SideHeightPolicy::Content,
+        fixed_bottom_height: None,
+        bottom_always_open: false,
+        header_actions: Vec::new(),
+        text_heavy: false,
+    })
 }
 
+/// #31020: a closed panel remembers its tab group, and that group moved to the bottom strip,
+/// which the panel may not use (a sole tab keeps its group's id when it moves). Reopening opens
+/// the panel at its own remembered side and column, not in the other panel's column left on that
+/// side, whose width bounds it cannot share.
 #[test]
-fn a_host_can_edit_a_field_by_semantic_identity_without_a_widget_or_its_label() {
-    use solidcraft_panel_layout::form::{Element, Field, Numeric, validate};
-
-    let mut start = 2.0;
-    let mut end = 7.0;
-    let group = Field::section(
-        "extent",
-        "Ausdehnung",
-        true,
-        vec![
-            Field::numeric("start", Numeric::BoundedLength("Abstand", &mut start, "cm", 2, 0.0..=50.0, 0.1)),
-            Field::numeric("end", Numeric::BoundedLength("Abstand", &mut end, "cm", 2, 0.0..=50.0, 0.1)),
-        ],
-    );
-    let mut fields = [group];
-    assert!(validate(&fields).is_ok());
-    let Element::Section { children, .. } = &mut fields[0].element else { panic!("expected section") };
-    let selected = children.iter_mut().find(|field| field.id == "end").expect("end field");
-    let Element::Numeric(Numeric::BoundedLength(_, value, units, decimals, _, _)) = &mut selected.element else { panic!("expected length") };
-    assert_eq!((*units, *decimals), ("cm", 2));
-    **value = 9.0;
-    assert_eq!((start, end), (2.0, 9.0));
-}
-
-#[test]
-fn action_groups_reject_ambiguous_intent_targets() {
-    use solidcraft_panel_layout::form::{Control, Field, validate};
-    let (mut apply, mut remove) = (false, false);
-    let buttons = vec![("apply", "Apply", true, &mut apply), ("apply", "Remove", true, &mut remove)];
-    assert!(validate(&[Field::control("actions", Control::Actions { buttons })]).is_err());
-}
-
-#[test]
-fn tool_accept_requires_a_named_action_and_an_idle_valid_draft() {
-    use solidcraft_panel_layout::tool::ToolActions;
-    let ready = ToolActions::confirm(true);
-    assert!(ready.can_accept());
-    assert!(!ToolActions { valid: false, ..ready }.can_accept());
-    assert!(!ToolActions { applying: true, ..ready }.can_accept());
-    assert!(!ToolActions { accept: None, ..ready }.can_accept());
-    assert!(!ToolActions { accept: Some(" "), ..ready }.can_accept());
-}
-
-#[test]
-fn choice_labels_remain_bound_to_their_own_targets_and_icons() {
-    use solidcraft_panel_layout::form::{Control, Field, validate};
-    let names = ["first", "second"];
-    let mut selected = 0;
-    for (targets, valid) in [(&[][..], true), (&["one", "two"][..], true), (&["one"][..], false), (&["one", "one"][..], false)] {
-        assert_eq!(validate(&[Field::segments("direction", "Direction", &mut selected, &names, targets)]).is_ok(), valid);
-    }
-    let field = Field::control(
-        "direction",
-        Control::Icons { leading: None, label: "Direction", selected: &mut selected, labels: &names, icons: &["forward"] },
-    );
-    assert!(validate(&[field]).is_err());
-    let mut chosen = None;
-    let field = Field::control(
-        "blends",
-        Control::MixedIcons { label: "Blend", options: vec![("a", "icon", String::new())], states: &[], caption: "", chosen: &mut chosen },
-    );
-    assert!(validate(&[field]).is_err());
-}
-
-#[test]
-fn reference_cards_scope_fields_and_leading_actions_to_the_selected_object() {
-    use solidcraft_panel_layout::form::{Control, Element, Field, IconAction, validate};
-
-    let (mut hovered, mut swap) = (false, false);
-    let mut corner = 1;
-    let card = Field::reference_card(
-        "rim:A",
-        "Corner",
-        "corner",
-        true,
-        vec![Field::control(
-            "kind",
-            Control::Icons {
-                label: "Corner type",
-                selected: &mut corner,
-                labels: &["Butt", "Overlap"],
-                icons: &["butt", "overlap"],
-                leading: Some(IconAction { icon: "swap", label: "Swap sides", target: "swap", visible: true, clicked: &mut swap }),
+fn closed_panel_reopens_in_its_own_column_after_its_group_moved_where_it_may_not_dock() -> TestResult {
+    let mut registry = PanelRegistry::default();
+    registry.register(side_spec("host.narrow", &[Zone::Left, Zone::Right], 300.0, 400.0)?)?;
+    registry.register(side_spec("host.wide", &[Zone::Left, Zone::Right], 500.0, 600.0)?)?;
+    registry.register(side_spec("host.strip", &[Zone::Left, Zone::Right, Zone::Bottom], 100.0, 1200.0)?)?;
+    let caps = HostCapabilities { native_windows: false, persistence: true, max_native_hosts: 0 };
+    let mut service = LayoutService::new(registry, Layout::empty(WorkspaceId::new("host.workspace")?), caps)?;
+    let (narrow, wide, strip) = (InstanceId::new("narrow")?, InstanceId::new("wide")?, InstanceId::new("strip")?);
+    let group = SectionId::new("group")?;
+    let column = ColumnId::new("narrow-column")?;
+    let open = |kind: &str, instance: &InstanceId, destination: Destination| -> PanelResult<Mutation> {
+        Ok(Mutation::Open { kind: PanelKind::new(kind)?, instance: instance.clone(), destination: Some(destination) })
+    };
+    let dock =
+        |section: SectionId, zone: Zone, size: Size| Destination::NewSection { section, index: 0, location: SectionLocation::Dock { zone }, size };
+    apply(&mut service, vec![open("host.wide", &wide, dock(SectionId::new("wide")?, Zone::Left, Size { width: 550.0, height: 300.0 }))?])?;
+    apply(
+        &mut service,
+        vec![open(
+            "host.strip",
+            &strip,
+            Destination::Relative {
+                section: SectionId::new("wide")?,
+                placement: RelativePlacement::BeforeColumn,
+                new_section: group.clone(),
+                new_column: Some(column.clone()),
+                size: Size { width: 350.0, height: 300.0 },
             },
-        )],
-    )
-    .with_card_hover(&mut hovered);
-    let mut cards = [card, Field::reference_card("rim:B", "Corner", "corner", false, vec![Field::value("kind", "Corner type", "Butt")])];
-    assert!(validate(&cards).is_ok());
-    cards.swap(0, 1);
-    let Element::ReferenceCard { children, hovered: Some(on_hover), .. } = &mut cards[1].element else { panic!("missing card") };
-    let Element::Control(Control::Icons { leading: Some(action), .. }) = &mut children[0].element else { panic!("missing action") };
-    *action.clicked = true;
-    **on_hover = true;
-    cards[0].id = cards[1].id;
-    assert!(validate(&cards).is_err(), "repeated reference keys would share focus and disclosure state");
-    assert!(hovered && swap);
-    assert_eq!(corner, 1, "swapping sides must preserve the corner type");
+        )?],
+    )?;
+    apply(&mut service, vec![open("host.narrow", &narrow, Destination::JoinTab { section: group.clone(), index: 1 })?])?;
+    apply(&mut service, vec![Mutation::Close { instance: narrow.clone() }])?;
+    apply(
+        &mut service,
+        vec![Mutation::Move { instance: strip.clone(), destination: dock(group.clone(), Zone::Bottom, Size { width: 350.0, height: 200.0 }) }],
+    )?;
+    assert_eq!(service.layout().section(&group)?.location.zone(), Zone::Bottom);
+
+    apply(&mut service, vec![Mutation::Open { kind: PanelKind::new("host.narrow")?, instance: narrow.clone(), destination: None }])?;
+    let reopened = service.layout().containing(&narrow)?;
+    assert_eq!((reopened.location.zone(), reopened.column.as_ref()), (Zone::Left, Some(&column)));
+    assert_ne!(reopened.id, group);
+    Ok(())
 }

@@ -703,6 +703,7 @@ impl<O: ClassObject> CurveClassification<O> {
         // `edge_solutions`)
         let mut source_cache = None;
         let mut source_support = OnceCell::new();
+        let mut source_hull = OnceCell::new();
         for edge in edges {
             if edge.seam.is_some() && self.source_reach().is_none() {
                 // read once, for the first seam
@@ -720,6 +721,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 options,
                 &mut source_cache,
                 &mut source_support,
+                &mut source_hull,
             )?;
             if !had_cache && source_cache.is_some() {
                 k.work_counters.add_edge_source_cache_built();
@@ -781,6 +783,7 @@ impl<O: ClassObject> CurveClassification<O> {
         // `edge_solutions`)
         let mut source_cache = None;
         let mut source_support = OnceCell::new();
+        let mut source_hull = OnceCell::new();
         for edge in edges {
             let (mut solutions, tolerance) = {
                 let working = match &lift {
@@ -808,6 +811,7 @@ impl<O: ClassObject> CurveClassification<O> {
                     options,
                     &mut source_cache,
                     &mut source_support,
+                    &mut source_hull,
                 )?;
                 if !had_cache && source_cache.is_some() {
                     k.work_counters.add_edge_source_cache_built();
@@ -831,6 +835,24 @@ impl<O: ClassObject> CurveClassification<O> {
                             Ok(Some(point)) => *solution = point,
                             Err(err) if err.is_cancelled() => return Err(err),
                             Ok(None) | Err(_) => {}
+                        }
+                    }
+                }
+                // not upstream (#15417): a run of the face's own edge along a neighbour
+                // edge to the vertex the two share is the contact they have at that vertex
+                if self.own_edge().is_some() {
+                    for solution in &mut solutions {
+                        if let Some(point) = super::shared_vertex_run::contact_at_shared_vertex(
+                            k,
+                            &*geometry,
+                            self,
+                            working,
+                            source_handle,
+                            edge,
+                            solution,
+                            tolerance,
+                        )? {
+                            *solution = point;
                         }
                     }
                 }
@@ -858,6 +880,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 )?;
                 if watched.wrote {
                     source_cache = None;
+                    source_hull = OnceCell::new();
                 }
             }
         }
@@ -883,6 +906,7 @@ impl<O: ClassObject> CurveClassification<O> {
         options: IntersectEdgesOptions,
         source_cache: &mut Option<CurveCache<Side>>,
         source_support: &mut OnceCell<Option<NativeSupport<'w>>>,
+        source_hull: &mut OnceCell<Option<(Point3, Point3)>>,
     ) -> Result<(Vec<Solution<O>>, f64)> {
         let target = curve(geometry, edge.curve)?;
         let edge_zone = edge.zone_tol_3d;
@@ -905,6 +929,19 @@ impl<O: ClassObject> CurveClassification<O> {
             if let Some(gap) = edge.face_gap {
                 if gap > tolerance {
                     tolerance = gap * 1.1;
+                }
+            }
+        }
+        // Certified 3D hull-box separation over each curve's active interval avoids
+        // building caches or running global curve-curve intersection for disjoint edges.
+        if !core::ptr::eq(target, working) && working.dim() == target.dim() {
+            let max_reach = max2(max2(tolerance, summed), contact_tol_3d(k));
+            let s_box = *source_hull.get_or_init(|| working.interval_hull_box(k, &self.interval()));
+            if let (Some((s_lo, s_hi)), Some((e_lo, e_hi))) =
+                (s_box, target.interval_hull_box(k, &edge.interval))
+            {
+                if crate::curve::curve::p6::boxes_apart(s_lo, s_hi, e_lo, e_hi, max_reach) {
+                    return Ok((Vec::new(), tolerance));
                 }
             }
         }
@@ -1944,16 +1981,21 @@ mod tests {
             ))
         };
         let up = Vec3::new(0., 1., 0.);
-        let far = |y: f64| line(Vec3::new(-10., y, 0.), Vec3::new(1., 0., 0.), 1.);
+        // Misses inside `source`'s control-point box `[0, 6] x [-1, 2]` so certified
+        // hull-box culling leaves them to the global solve and exercises cache reuse.
+        let near_miss = |x: f64| line(Vec3::new(x, 1.9, 0.), Vec3::new(1., 0., 0.), 0.5);
+        // A disjoint edge outside `source`'s hull box is culled without building a cache.
+        let far = line(Vec3::new(-10., 20., 0.), Vec3::new(1., 0., 0.), 1.);
         // misses and crossings in turn: reuse after misses, a rebuild after each hit
         let targets = vec![
-            far(20.),
+            far,
+            near_miss(0.5),
             line(Vec3::new(1., -5., 0.), up, 10.),
-            far(30.),
-            far(40.),
+            near_miss(2.0),
+            near_miss(3.5),
             line(Vec3::new(2.5, -5., 0.), up, 10.),
             line(Vec3::new(4., -5., 0.), up, 10.),
-            far(50.),
+            near_miss(4.5),
         ];
         let geometry = Edges { source, targets };
         let cc = CurveClassification::with_curve_interval(
@@ -1988,6 +2030,7 @@ mod tests {
                     IntersectEdgesOptions::default(),
                     cache,
                     support,
+                    &mut OnceCell::new(),
                 )
                 .unwrap()
             };
@@ -1996,7 +2039,11 @@ mod tests {
                 reused += 1;
             }
             let with_kept = solve(&mut kept, &mut kept_support);
-            assert!(kept.is_some());
+            if i == 0 {
+                assert!(kept.is_none(), "disjoint edge must not build source cache");
+            } else {
+                assert!(kept.is_some(), "edge {i} inside hull should build cache");
+            }
             assert_eq!(format!("{with_kept:?}"), format!("{fresh:?}"), "edge {i}");
             if !with_kept.0.is_empty() {
                 hits += 1;

@@ -111,6 +111,7 @@ mod keep_features;
 mod law_corners;
 mod original_merge;
 mod original_trim;
+mod outline_rims;
 mod overflow_first;
 mod piecewise;
 mod planar_bands;
@@ -1669,6 +1670,8 @@ pub(super) struct SessionSplitCorners<'a> {
     pub(super) executive: &'a FilletExecutive<FilletObject>,
     pub(super) corners: &'a mut [FilletCorner],
     pub(super) this: Option<(FilletCornerId, &'a mut FilletCorner)>,
+    /// The session's extended surfaces, as [`SessionRollOver`] holds them.
+    pub(super) extended: Option<&'a crate::blend::fillet_corner::p3::FilletExecutiveData>,
 }
 
 /// `GetFilletCornerOfVertex(vertex)` of the live executive (`None`: `NULL`).
@@ -1694,7 +1697,8 @@ impl SplitCorners for SessionSplitCorners<'_> {
         CornerLookup {
             table: Some(&*self.corners),
             this: self.this.as_ref().map(|(id, c)| (Some(*id), &**c)),
-            exec: None,
+            // only the extended surfaces: the corners are the table's
+            exec: self.extended,
         }
     }
     fn corner_mut(&mut self, id: FilletCornerId) -> Result<&mut FilletCorner> {
@@ -2761,6 +2765,9 @@ impl<'target> FilletSession<'target> {
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces
         self.sync_self_intersection_handler();
+        // (not upstream, #2541, #30466) a lone round's solver takes the rims it ends on, so
+        // it keeps the edges past a wall it is bigger than, before the corners trace it
+        self.end_round_on_outline(k)?;
         // (not upstream) a round rolls over its faces' smooth far edges, the whole length
         self.roll_over_tangent_edges(k)?;
         let SessionObjects {
@@ -3752,6 +3759,24 @@ impl<'target> FilletSession<'target> {
     /// refusal it had before the trim. Set it before [`Self::do_filleting`].
     pub fn set_concave_overflow_trim(&mut self, on: bool) {
         self.executive.concave_overflow_trim = on;
+    }
+
+    /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
+    /// (`true`: the ball touches the edge and stays tangent to the other face,
+    /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
+    /// at its crease (`false`, the default, how designs saved before #30466 were built, and
+    /// what a session nobody asks does: a reblend after a moved face, a sub-session).
+    ///
+    /// Whether it is on.
+    #[must_use]
+    pub fn keeps_edges(&self) -> bool {
+        self.executive.keep_edges
+    }
+
+    /// Sets it. Set it before
+    /// [`Self::create_corners`], which decides it.
+    pub fn set_keep_edges(&mut self, keep: bool) {
+        self.executive.keep_edges = keep;
     }
 
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
@@ -6955,6 +6980,10 @@ impl SessionObjects<'_> {
 struct SessionRollOver<'a> {
     corners: &'a mut [FilletCorner],
     executive: &'a FilletExecutive<FilletObject>,
+    /// Not upstream (#29742): the session's extended surfaces of the original faces, for the
+    /// corners the rollover's recovery reads (an End's rail end found again on its end
+    /// face's surface continued past its side edge); `None` where no corner is read.
+    extended: Option<&'a crate::blend::fillet_corner::p3::FilletExecutiveData>,
 }
 
 impl SessionRollOver<'_> {
@@ -7050,6 +7079,7 @@ impl crate::blend::fillet_solver::p5::RailClassificationContext for SessionRollO
             executive: self.executive,
             corners: self.corners,
             this: None,
+            extended: self.extended,
         })
     }
 }
@@ -7081,9 +7111,17 @@ impl RailClassificationAccess<FilletObject> for SessionObjects<'_> {
             .get_mut(id.0 as usize)
             .and_then(Option::as_mut)
             .ok_or_else(|| invalid("rollover solver is not live"))?;
+        // the recovery finds an End's rail end again on its end face continued (#29742)
+        let extended = (!self.extended_surfaces.is_empty()).then(|| {
+            crate::blend::fillet_corner::p3::FilletExecutiveData {
+                extended_surfaces_map: self.extended_surfaces.clone(),
+                ..Default::default()
+            }
+        });
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: extended.as_ref(),
         };
         let mut actual_adjusted = Vec::new();
         let result = crate::blend::fillet_solver::p1::RetainedRailOwnership::with_context(
@@ -7366,6 +7404,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: None,
         };
         FilletSolver::rails_fit_their_faces_judged_with_ops(
             live_solver_ops(solver),
@@ -7395,6 +7434,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: None,
         };
         let runs = FilletSolver::mixed_end_runs_with_ops(
             live_solver_ops(solver),
@@ -7457,6 +7497,7 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         let mut context = SessionRollOver {
             corners: &mut self.corners,
             executive,
+            extended: None,
         };
         let (fit, past_corner) = FilletSolver::end_sections_fit_their_faces_with_ops(
             live_solver_ops(solver),
@@ -12635,6 +12676,7 @@ mod rails_fit_seam_tests {
             let mut context = SessionRollOver {
                 corners: &mut objects.corners,
                 executive: &s.executive,
+                extended: None,
             };
             let (fit, crossings) = FilletSolver::rails_fit_their_faces_with_crossings_with_ops(
                 live_solver_ops(live),

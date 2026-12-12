@@ -947,8 +947,14 @@ pub struct SurfaceLoftParams {
     /// two rails each way is sized by the rails and `rail_fit` only decides a way they do not set.
     /// Where that sizing cannot keep every such plane and follow the rails, the sections turn
     /// as without the plane: a rail crossing a kept plane, two rails almost level (under 1/1000
-    /// of their distance) along a way they move apart, or two kept planes almost parallel
-    /// (within 1e-6 rad) that the rails size differently across and along (stretch).
+    /// of their distance) along a way they move apart, two kept planes almost parallel
+    /// (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k
+    /// times, under about 1e-3 times the square root of k) that the rails size differently
+    /// across and along them, or a section whose sizing would round past 1e-9 of the loft's
+    /// size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead
+    /// of the other, along the line the kept planes run along, by more than about a million
+    /// times the distance between the section's two guided points across that line; rails
+    /// that grow the section about a million times or more).
     #[serde(default)]
     pub rail_fit: Option<RailFitParam>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,

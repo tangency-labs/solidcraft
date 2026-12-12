@@ -815,6 +815,8 @@ pub struct Options {
     pub ease_out: Ease,
     /// A modelled internal thread runs down to a blind hole's bottom (#22616).
     pub to_bottom: bool,
+    /// A modelled thread's radial clearance, as typed (empty: none), #4087.
+    pub clearance: String,
     pub tip: ThreadTip,
     pub chamfer_angle: String,
     pub chamfer_depth: String,
@@ -836,6 +838,7 @@ impl Default for Options {
             offset: String::new(),
             ease_out: Ease::default(),
             to_bottom: false,
+            clearance: String::new(),
             tip: ThreadTip::default(),
             chamfer_angle: String::new(),
             chamfer_depth: String::new(),
@@ -1268,6 +1271,11 @@ pub(crate) fn rows(
         if *modeled && !o.ease_out.fade {
             render(host, [Field::toggle("to_bottom", "Run to the hole's bottom", &mut o.to_bottom)]);
         }
+        // A modelled thread's clearance moves its profile away from the material, so printed
+        // parts fit (#4087).
+        if *modeled {
+            enter |= render(host, [Field::expr("clearance", "ui.thread_clearance", &mut o.clearance, "")]);
+        }
     }
     data_section(host, doc, &evaluated_designation(doc, designation), internal.unwrap_or(false));
     (enter, reset)
@@ -1583,6 +1591,9 @@ pub(crate) fn put_params(p: &mut Value, length: &str, o: &Options, inputs: &[Sel
     if o.to_bottom && !o.ease_out.fade && p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
         p["to_bottom"] = json!(true);
     }
+    if p.get("modeled").and_then(Value::as_bool).unwrap_or(false) {
+        put(p, &[("clearance", o.clearance.as_str())]);
+    }
     if o.tip != ThreadTip::None {
         p["tip"] = json!(o.tip);
         put(p, &[("chamfer_angle", o.chamfer_angle.as_str()), ("chamfer_depth", o.chamfer_depth.as_str())]);
@@ -1633,6 +1644,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,
@@ -1679,6 +1691,7 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         offset: offset.as_ref().map(expr).unwrap_or_default(),
         ease_out: Ease::of(ease_out),
         to_bottom: *to_bottom,
+        clearance: clearance.as_ref().map(expr).unwrap_or_default(),
         tip: *tip,
         chamfer_angle: chamfer_angle.as_ref().map(expr).unwrap_or_default(),
         chamfer_depth: chamfer_depth.as_ref().map(expr).unwrap_or_default(),

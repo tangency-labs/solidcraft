@@ -97,6 +97,10 @@ impl Affine for Solidcore {
         ops::same_sense(direction, like)
     }
 
+    fn turn_between(&self, from: [f64; 3], to: [f64; 3]) -> Option<([f64; 3], f64)> {
+        ops::turn_between(from, to)
+    }
+
     fn chord_coordinates(&self, point: Vec2, leading_x: f64, trailing_x: f64) -> Result<Vec2, AffineRefused> {
         ops::chord_coordinates(point, leading_x, trailing_x).map_err(refused)
     }

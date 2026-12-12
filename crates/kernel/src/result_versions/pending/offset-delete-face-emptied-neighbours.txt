@@ -1,0 +1,1 @@
+offset: Delete Face also removes the neighbours the heal shrinks to nothing, so a pick it refused now builds (#16449)

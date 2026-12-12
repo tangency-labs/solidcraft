@@ -74,7 +74,7 @@
 //!   exact control point projection (tangency-labs/solidcore#3382). Not upstream.
 //! - **A straight edge ending on the axis.** A straight edge with one end within the
 //!   tolerance `eps` of the axis (its vertex sweeps no arc) is revolved from that end moved
-//!   onto the axis (`ends_on_axis`, which the full revolve uses for B-spline ends), so its
+//!   onto the axis (`ends_on_axis`, which the full revolve also uses for splines and arcs), so its
 //!   cone or plane closes to a point on its boundary, not a rounding error past or short of
 //!   it (tangency-labs/solidcraft#24712). An end only within a closed path's corner band is
 //!   not moved: the band's corner keeps [`cover_axis_chords`]. Not upstream.
@@ -86,6 +86,7 @@ use crate::curve::line::Line;
 use crate::error::sweep::SweepFailure;
 use crate::error::{Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified::distance;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p1::{line_closest_point, line_point_distance};
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
@@ -109,6 +110,7 @@ use super::topology_sweep::{SweepCheckType, SweepGeometryCreation};
 const OP_LINE: &str = "sweep::rotational_sweep_geometry::check_edge_curve_line";
 const OP_VERTS: &str = "sweep::rotational_sweep_geometry::check_edge_vertices_on_axis";
 const OP_ON_AXIS: &str = "sweep::rotational_sweep_geometry::check_edge_on_axis";
+const OP_AXIS_ENDS: &str = "sweep::rotational_sweep_geometry::ends_on_axis";
 const OP_ROT_SRF: &str = "sweep::rotational_sweep_geometry::create_rot_srf";
 const OP_CLOSED: &str =
     "sweep::rotational_sweep_geometry::RotationalSweepGeometry::is_sweep_closed";
@@ -393,6 +395,7 @@ pub(crate) fn ends_on_axis(
     axis_base: Point3,
     axis: Vec3,
     tolerance: f64,
+    axis_joints: &[f64],
 ) -> Result<Option<Curve>> {
     use crate::nurbs::b_spline_curve::p2::ControlPointForm;
     let off_axis = |end: Point3| {
@@ -401,33 +404,12 @@ pub(crate) fn ends_on_axis(
             .then(|| axis_base + line_closest_point(axis_base, axis, end) * axis)
     };
     let ends = curve.ends(k)?;
-    match curve.kind() {
-        CurveKind::BSpline(spline) => {
-            let count = spline.nurb_ref()?.cpts().len();
-            let rational = spline
-                .nurb_ref()?
-                .cpts()
-                .first()
-                .is_some_and(|c| c.w != crate::nurbs::math::NOW);
-            let form = if rational {
-                ControlPointForm::EuclideanRational
-            } else {
-                ControlPointForm::NonRational
-            };
-            let mut moved: Option<BSplineCurve> = None;
-            for (end, index) in [(ends.start, Some(0)), (ends.end, count.checked_sub(1))] {
-                let (Some(index), Some(foot)) = (index, off_axis(end)) else {
-                    continue;
-                };
-                let (point, weight) = spline.control_point(form, index)?;
-                // the end is that control point only where the curve is clamped
-                if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
-                    continue;
-                }
-                let target = moved.get_or_insert_with(|| spline.clone());
-                target.set_control_point(form, index, foot, weight)?;
-            }
-            Ok(moved.map(Curve::from))
+    let (spline, circle_normal) = match curve.kind() {
+        CurveKind::BSpline(spline) => (spline, None),
+        // A circular arc already has an exact rational spline. With weights fixed,
+        // each point moves by a convex combination of the moved control points.
+        CurveKind::Ellipse(arc) if arc.is_circle_class() && !axis_joints.is_empty() => {
+            (arc.base(), Some(arc.canonical().position.z_axis()))
         }
         CurveKind::Line(_) => {
             let near = |end: Point3| line_point_distance(axis_base, axis, end).0 < tolerance;
@@ -445,10 +427,138 @@ pub(crate) fn ends_on_axis(
                 end.unwrap_or(ends.end),
                 Some(&curve.natural_interval()),
             )?;
-            Ok(Some(Curve::from(line)))
+            return Ok(Some(Curve::from(line)));
         }
-        _ => Ok(None),
+        _ => return Ok(None),
+    };
+    let net = spline.nurb_ref()?;
+    if circle_normal.is_some() && !crate::nurbs::nurbs_crv::is_clamped(net.knots(), net.degree()) {
+        return Ok(None);
     }
+    let points = net.cpts();
+    let form = if points
+        .first()
+        .is_some_and(|c| c.w != crate::nurbs::math::NOW)
+    {
+        ControlPointForm::EuclideanRational
+    } else {
+        ControlPointForm::NonRational
+    };
+    let mut moved: Option<BSplineCurve> = None;
+    let mut snapped = [false; 2];
+    let endpoints = [
+        (ends.start, Some(0)),
+        (ends.end, points.len().checked_sub(1)),
+    ];
+    for ((end, index), snapped) in endpoints.into_iter().zip(&mut snapped) {
+        let (Some(index), Some(foot)) = (index, off_axis(end)) else {
+            continue;
+        };
+        if circle_normal.is_some() {
+            let parameter = line_closest_point(axis_base, axis, end);
+            let after = axis_joints.partition_point(|&joint| joint < parameter);
+            let before = after.checked_sub(1).and_then(|i| axis_joints.get(i));
+            let joined = before
+                .into_iter()
+                .chain(axis_joints.get(after))
+                .any(|&joint| {
+                    distance(end, axis_base + joint * axis)
+                        .at_most(tolerance)
+                        .is_yes()
+                });
+            if !joined {
+                continue;
+            }
+        }
+        let (point, weight) = spline.control_point(form, index)?;
+        if circle_normal.is_some() {
+            // At a unit weight the stored homogeneous coordinates equal the
+            // Euclidean coordinates, including after the displacement.
+            if weight != 1.0 || !distance(point, foot).at_most(tolerance).is_yes() {
+                continue;
+            }
+        } else if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
+            continue;
+        }
+        let target = moved.get_or_insert_with(|| spline.clone());
+        target.set_control_point(form, index, foot, weight)?;
+        *snapped = true;
+    }
+    if let (Some(normal), Some(spline)) = (circle_normal, &moved) {
+        if !circular_profile_has_one_side(k, spline, axis_base, axis, normal, snapped)? {
+            return Ok(None);
+        }
+    }
+    Ok(moved.map(Curve::from))
+}
+
+/// The earlier crossing check sees the original curve. Certify the meridian of
+/// the corrected circle too: a positive-weight spline stays in its control hull.
+/// A projected endpoint or an unchanged endpoint proved on the axis contributes
+/// zero. Enclose the signed side of the remaining homogeneous control points.
+fn circular_profile_has_one_side(
+    k: &Kernel,
+    spline: &BSplineCurve,
+    origin: Point3,
+    axis: Vec3,
+    normal: Vec3,
+    snapped: [bool; 2],
+) -> Result<bool> {
+    use cad_geom::interval::box3::{boxed, cross, dot, scale, subtract};
+    use cad_geom::interval::Ivl;
+
+    let origin_box = boxed([origin.x, origin.y, origin.z]);
+    let radial = cross(
+        boxed([axis.x, axis.y, axis.z]),
+        boxed([normal.x, normal.y, normal.z]),
+    );
+    let points = spline.nurb_ref()?.cpts();
+    let last = points.len().checked_sub(1);
+    let [start, end] = snapped;
+    let mut positive = true;
+    let mut negative = true;
+    for (index, point) in points.iter().enumerate() {
+        k.check_cancelled(OP_AXIS_ENDS)?;
+        if !(point.w > 0.0 && point.w.is_finite()) {
+            return Ok(false);
+        }
+        if (start && index == 0) || (end && Some(index) == last) {
+            continue;
+        }
+        let relative = subtract(
+            boxed([point.x, point.y, point.z]),
+            scale(origin_box, Ivl::from(point.w)),
+        );
+        let side = dot(relative, radial);
+        if side.lo < 0.0
+            && side.hi > 0.0
+            && (index == 0 || Some(index) == last)
+            && point.w == 1.0
+            && point_is_exactly_on_axis(Point3::new(point.x, point.y, point.z), origin, axis)
+        {
+            continue;
+        }
+        positive &= side.lo >= 0.0;
+        negative &= side.hi <= 0.0;
+    }
+    Ok(positive != negative)
+}
+
+/// Compare the two cross products exactly so cancellation in `point - origin`
+/// cannot mistake a nearby point for one on the axis.
+fn point_is_exactly_on_axis(point: Point3, origin: Point3, axis: Vec3) -> bool {
+    use crate::geom::expansion::{cross, is_zero, sub};
+
+    if point == origin && [point.x, point.y, point.z].into_iter().all(f64::is_finite) {
+        return true;
+    }
+    let (Some(point_cross), Some(origin_cross)) = (cross(point, axis), cross(origin, axis)) else {
+        return false;
+    };
+    point_cross
+        .iter()
+        .zip(&origin_cross)
+        .all(|(point, origin)| is_zero(&sub(point, origin)))
 }
 
 /// `sm_CheckEdgeOnAxis`: whether the edge is coincident with the rotation axis.
@@ -1113,9 +1223,14 @@ impl RotationalSweepGeometry {
         // matched to below, so the line is kept as it was where a moved end would lie
         // further than `eps` from the vertex its end was at
         if is_line && on_axis.start_on != on_axis.end_on {
-            if let Some(moved) =
-                ends_on_axis(k, &copied_orig_edge_curve, self.base_pt, self.axis, eps)?
-            {
+            if let Some(moved) = ends_on_axis(
+                k,
+                &copied_orig_edge_curve,
+                self.base_pt,
+                self.axis,
+                eps,
+                &[],
+            )? {
                 let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);
                 let vertex_at = |p: Point3| {
                     if (p - start_pt).length() <= (p - end_pt).length() {
@@ -1606,6 +1721,24 @@ mod tests {
     use crate::topology::{
         Edge, Edgeuse, EdgeuseId, EdgeuseOwner, Region, Shell, Vertex, Vertexuse, VertexuseOwner,
     };
+
+    #[test]
+    fn an_exact_pole_can_lie_away_from_the_axis_origin() {
+        let axis = Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap();
+        let origin = Point3::new(4.0, 1.0, 0.0);
+        assert!(point_is_exactly_on_axis(
+            Point3::new(5.0, 0.0, 0.0),
+            origin,
+            axis,
+        ));
+        assert!(!point_is_exactly_on_axis(
+            Point3::new(5.0, f64::EPSILON, 0.0),
+            origin,
+            axis,
+        ));
+        let tiny_offset = Point3::new(5.0, 0.0, 1e-300);
+        assert!(point_is_exactly_on_axis(tiny_offset, tiny_offset, axis));
+    }
 
     /// A wire edge on the segment `a` -> `b` (parameters `[0, 1]`), as
     /// `MakeShellVertex` + `MakeWireEdgeVertex` link it.

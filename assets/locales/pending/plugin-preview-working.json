@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.plugin_preview_working": "جارٍ إنشاء المعاينة…"
+  },
+  "de": {
+    "ui.plugin_preview_working": "Vorschau wird erstellt…"
+  },
+  "en": {
+    "ui.plugin_preview_working": "Generating preview…"
+  },
+  "fr": {
+    "ui.plugin_preview_working": "Création de l’aperçu…"
+  },
+  "he": {
+    "ui.plugin_preview_working": "יוצר תצוגה מקדימה…"
+  },
+  "ja": {
+    "ui.plugin_preview_working": "プレビューを作成中…"
+  },
+  "vi": {
+    "ui.plugin_preview_working": "Đang tạo bản xem trước…"
+  },
+  "zh": {
+    "ui.plugin_preview_working": "正在生成预览…"
+  }
+}

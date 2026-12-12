@@ -99,6 +99,7 @@ fn body(app: &SolveApp) -> String {
 #[test]
 fn empty_space_offers_view_items_and_greys_out_undo() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     app.session.undo.clear();
     let items = context_menu::items(&app, &Target::Viewport);
     assert!(!find(&items, "Undo").enabled, "nothing to undo");
@@ -311,6 +312,33 @@ fn a_selected_face_keeps_the_body_menu_beside_a_sketch_curve() {
     assert!(find(&items, "Press Pull").enabled);
     assert!(find(&items, "Edit Profile Sketch").enabled);
     assert!(!items.iter().any(|i| i.label == "Redefine Sketch Plane"), "the face menu, not the sketch menu");
+}
+
+/// With faces or edges of two bodies selected, Properties and Save As Mesh take both bodies, as
+/// Show/Hide and Opacity do.
+#[test]
+fn face_and_edge_menus_take_every_selected_body_for_properties_and_mesh() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("One", 0), ("Two", 20)] {
+        app.run("solid.box", json!({"body_name":name,"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new"})).unwrap();
+    }
+    let faces = json!([
+        {"type": "face", "body": "One", "index": 0, "point": [0, 0, 0]},
+        {"type": "face", "body": "Two", "index": 0, "point": [20, 0, 0]},
+    ]);
+    let edges = json!([
+        {"type": "edge", "body": "One", "point": [5, 0, 10]},
+        {"type": "edge", "body": "Two", "point": [25, 0, 10]},
+    ]);
+    let mut seen = Vec::new();
+    for (items, labels) in [(faces, &["Properties", "Save As Mesh"][..]), (edges, &["Save As Mesh"][..])] {
+        app.run("select.set", json!({ "items": items })).unwrap();
+        let menu = context_menu::items(&app, &Target::Viewport);
+        for label in labels {
+            seen.push(find(&menu, label).params.unwrap()["bodies"].clone());
+        }
+    }
+    assert_eq!(seen, vec![json!(["One", "Two"]); 3]);
 }
 
 /// A right-click on a face or edge that is part of a multi-selection keeps the whole selection:
@@ -885,6 +913,65 @@ fn browser_hide_applies_to_selected_components_and_occurrences() {
     assert_eq!(crate::browser::selected_occurrence_paths(&app, &[u64::MAX]), vec![vec![u64::MAX]]);
 }
 
+/// #30679: A component's Show/Hide reaches every instance of it, the way its Delete does; only
+/// a placement's own row keeps the per-instance eye.
+#[test]
+fn component_hide_reaches_every_instance() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Box"})).unwrap();
+    app.run("component.from_bodies", json!({"bodies":["Box"]})).unwrap();
+    let crate_id = app.session.doc.components.iter().map(|c| c.id).max().unwrap();
+    let crate_name = app.session.doc.components.iter().find(|c| c.id == crate_id).unwrap().name.clone();
+    for x in [30, 60] {
+        app.run("occurrence.copy", json!({"component":crate_name,"translate":[x,0,0]})).unwrap();
+    }
+    let paths: Vec<Vec<u64>> = app.session.doc.occurrences.iter().filter(|o| o.component == crate_id).map(|o| vec![o.id]).collect();
+    assert_eq!(paths.len(), 3, "the component sits in three placements");
+
+    // The component menu's Show/Hide hides all three, not just the first placement.
+    let menu = Target::Component { id: crate_id };
+    let hide = find(&context_menu::items(&app, &menu), "Show/Hide");
+    context_menu::run_item(&mut app, &hide, pos2(0.0, 0.0));
+    for path in &paths {
+        let bodies = app.session.occurrence_bodies(path, false).unwrap();
+        assert!(!bodies.is_empty(), "the placement {:?} holds bodies", path);
+        assert!(bodies.iter().all(|b| !app.session.body_visible(b)), "the instance at {:?} stays visible: {bodies:?}", path);
+    }
+
+    // And the same menu's Show brings all three back.
+    let show = find(&context_menu::items(&app, &menu), "Show/Hide");
+    context_menu::run_item(&mut app, &show, pos2(0.0, 0.0));
+    for path in &paths {
+        let bodies = app.session.occurrence_bodies(path, false).unwrap();
+        assert!(bodies.iter().all(|b| app.session.body_visible(b)), "the instance at {:?} stays hidden: {bodies:?}", path);
+    }
+}
+
+/// Export and Save As Mesh on a selected placement row take the bodies of every selected
+/// placement, as a selected body row does; a row outside the selection takes its own.
+#[test]
+fn placement_export_and_mesh_take_every_selected_placement() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    for name in ["Base", "Lid", "Pin"] {
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let paths: Vec<Vec<u64>> = app.session.doc.components.iter().map(|c| app.session.doc.first_path(c.id)).collect();
+    app.run("select.set", json!({"items": paths[..2].iter().map(|path| json!({"type":"occurrence","path":path})).collect::<Vec<_>>()})).unwrap();
+    let mut seen = Vec::new();
+    for row in [0, 2] {
+        let menu = context_menu::entries(&app, &Target::Occurrence { path: paths[row].clone() });
+        for id in ["ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+            let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+            seen.push(item.params.as_ref().unwrap()["bodies"].clone());
+        }
+    }
+    let (both, own) = (json!(["Base", "Lid"]), json!(["Pin"]));
+    assert_eq!(seen, [both.clone(), both.clone(), both, own.clone(), own.clone(), own]);
+}
+
 /// #27732: New Group on a component's menu makes a group for that component's bodies; no group
 /// holds components. So the menu of a row in a selection of several components or placements
 /// leaves New Group out, where it read as a way to group the selection and added an empty group
@@ -990,6 +1077,7 @@ fn component_and_occurrence_menus_cycle_shared_identification_color() {
 #[test]
 fn pick_runs_an_item_of_the_open_menu() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     assert!(context_menu::pick(&mut app, "Fit").is_err(), "no menu open");
     context_menu::open_for(&mut app, pos2(500.0, 400.0), Target::Viewport);
     assert!(context_menu::pick(&mut app, "Nope").is_err());
@@ -1103,6 +1191,18 @@ fn hide_all_sketches_from_the_design_menu_is_one_undo_step() {
 
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(shown(&app), [true, true]);
+
+    // #31115: with everything showing the menu keeps Show All Sketches away, as it does Show All
+    // Bodies; once hidden, the way back comes from the same menu at the same scope in one undo step.
+    let entries = context_menu::entries(&app, &Target::Component { id: 0 });
+    assert!(!entries.iter().any(|i| i.label == "Show All Sketches"));
+    act(&mut app, &Target::Component { id: 0 }, "Hide All Sketches");
+    let entries = context_menu::entries(&app, &Target::Component { id: 0 });
+    assert!(entries.iter().any(|i| i.label == "Show All Sketches"));
+    let undo = app.session.undo.len();
+    act(&mut app, &Target::Component { id: 0 }, "Show All Sketches");
+    assert_eq!(shown(&app), [true, true]);
+    assert_eq!(app.session.undo.len(), undo + 1);
 }
 
 #[test]
@@ -1672,6 +1772,50 @@ fn v_on_a_selected_profile_toggles_its_sketch() {
     assert!(crate::browser::sketch_visible(&app, sk), "and shows it again");
 }
 
+/// Show/Hide and Lock on a selected canvas row, and Show/Hide on a selected construction plane
+/// row, act on every selected one, as V and a joint row do, in one undo step. A row outside the
+/// selection acts only on itself.
+#[test]
+fn show_hide_and_lock_take_every_selected_canvas_and_construction_row() {
+    let mut app = sample_app();
+    let png = crate::scenario::image_file(&[
+        0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+        .iter()
+        .map(|plane| app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .collect();
+    app.tree.picked_canvases = canvases[..2].to_vec();
+    let state = |app: &SolveApp| app.session.doc.canvases.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>();
+    let row = Target::Canvas { id: canvases[0] };
+    for (label, after) in [("Show/Hide", (false, false)), ("Lock", (true, true))] {
+        let before = app.session.undo.len();
+        act(&mut app, &row, label);
+        assert_eq!(state(&app), [after, after, (true, false)], "{label}");
+        assert_eq!(app.session.undo.len(), before + 1, "{label} is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&app), [(true, false); 3], "{label} undone");
+        app.tree.picked_canvases = canvases[..2].to_vec();
+    }
+    act(&mut app, &Target::Canvas { id: canvases[2] }, "Lock");
+    assert_eq!(state(&app), [(true, false), (true, false), (true, true)], "a row outside the selection");
+    app.tree.picked_canvases.clear();
+    for offset in [5, 10, 15] {
+        app.run("construct.plane.offset", json!({"base": "XY", "offset": offset})).unwrap();
+    }
+    let planes: Vec<(u64, String)> = app.session.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| (f.id, f.name.clone())).collect();
+    app.run("select.set", json!({"items": planes[..2].iter().map(|(id, _)| json!({"type": "feature", "id": id})).collect::<Vec<_>>()})).unwrap();
+    let hidden = |app: &SolveApp| planes.iter().map(|(_, name)| app.session.visibility.hidden_origin.contains(name)).collect::<Vec<_>>();
+    let mut seen = Vec::new();
+    act(&mut app, &Target::Plane { id: planes[2].0 }, "Show/Hide");
+    seen.push(hidden(&app));
+    act(&mut app, &Target::Plane { id: planes[0].0 }, "Show/Hide");
+    seen.push(hidden(&app));
+    act(&mut app, &Target::Plane { id: planes[1].0 }, "Show/Hide");
+    seen.push(hidden(&app));
+    assert_eq!(seen, [[false, false, true], [true, true, true], [false, false, true]], "planes hidden after each Show/Hide");
+}
+
 /// A construction plane, axis or point picked as a feature (its Features row or its timeline
 /// step) shows and hides with V and with its Features row's menu, as from the Construction folder.
 #[test]
@@ -1721,6 +1865,29 @@ fn construction_picked_as_a_feature_shows_and_hides() {
         .map(|f| f.id)
         .unwrap();
     assert!(!context_menu::items(&app, &Target::Feature { id: other }).iter().any(|i| i.label == "Show/Hide"));
+}
+
+/// A selected curve or point of a sketch that is not being edited stands for its sketch on V,
+/// as a picked profile does.
+#[test]
+fn v_on_a_selected_sketch_curve_or_point_toggles_its_sketch() {
+    let mut app = sample_app();
+    let (sketch, curve, point) = {
+        let st = app.session.world_state().unwrap();
+        let ss = st.sketches.first().expect("the sample design has sketches");
+        let curve = ss.sketch.curves.first().expect("the sketch has curves").id.clone();
+        let point = ss.sketch.points.first().expect("the sketch has points").id.clone();
+        (ss.feature, curve, point)
+    };
+    for sel in [solidcraft_engine::Sel::ExternalSketchCurve { sketch, id: curve }, solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: point }]
+    {
+        crate::browser::set_sketch_visible(&mut app, sketch, true);
+        app.session.selection = vec![sel.clone()];
+        context_menu::toggle_visibility(&mut app);
+        assert!(!crate::browser::sketch_visible(&app, sketch), "V on {sel:?} hides its sketch");
+        context_menu::toggle_visibility(&mut app);
+        assert!(crate::browser::sketch_visible(&app, sketch), "and shows it again");
+    }
 }
 
 #[test]
@@ -2902,6 +3069,30 @@ fn a_browser_body_menu_keeps_every_selected_body() {
     }
 }
 
+/// Physical Material, Properties and Lock on a selected Browser row act on all selected bodies,
+/// as the row's Appearance and Move/Copy do; a row outside the selection acts only on itself.
+#[test]
+fn a_browser_body_menu_material_properties_and_lock_take_every_selected_body() {
+    for (clicked, expected) in [("Two", vec!["One", "Two"]), ("Other", vec!["Other"])] {
+        let mut app = appearance_selection_app(); // One and Two are selected.
+        let row = Target::Body { name: clicked.into() };
+        let items = context_menu::items(&app, &row);
+        for label in ["Physical Material", "Properties", "Lock"] {
+            assert_eq!(find(&items, label).params.unwrap()["bodies"], json!(expected), "{label} on {clicked}");
+        }
+        act(&mut app, &row, "Lock");
+        assert_eq!(app.session.visibility.locked_bodies, expected);
+    }
+    // With one of the two locked, the row locks the other too; then it unlocks both.
+    let mut app = appearance_selection_app();
+    app.session.visibility.locked_bodies.push("One".into());
+    let row = Target::Body { name: "One".into() };
+    act(&mut app, &row, "Lock");
+    assert_eq!(app.session.visibility.locked_bodies, ["One", "Two"]);
+    act(&mut app, &row, "Unlock");
+    assert!(app.session.visibility.locked_bodies.is_empty());
+}
+
 #[test]
 fn a_browser_move_cannot_include_a_locked_sibling() {
     let mut app = appearance_selection_app(); // One and Two are selected.
@@ -2915,7 +3106,8 @@ fn a_browser_move_cannot_include_a_locked_sibling() {
 /// Runs the Delete of `row`'s Browser menu as a click on it does, through its check and, when
 /// asked, its confirmation.
 fn delete_from_menu(h: &mut crate::scenario::Harness, row: &Target) {
-    let item = find(&context_menu::items(&h.app, row), "Delete");
+    // By id: the label counts the items when several go.
+    let item = context_menu::items(&h.app, row).into_iter().find(|i| i.id == "ui.delete").unwrap_or_else(|| panic!("no Delete on {row:?}"));
     assert!(item.enabled, "Delete on {row:?}");
     context_menu::run_item(&mut h.app, &item, pos2(0.0, 0.0));
     for _ in 0..40 {
@@ -2986,6 +3178,62 @@ fn browser_body_delete_takes_the_selection_as_the_del_key_does() {
     let delete = find(&context_menu::items(&h.app, &Target::Body { name: "Two".into() }), "Delete");
     assert_eq!(delete.params, Some(crate::delete::selection_params(&h.app)));
     assert_eq!(delete.params.as_ref().unwrap()["all_bodies"], json!(true));
+}
+
+/// #29449 for the other rows that can be selected several at a time: Delete on a selected
+/// construction plane, canvas or joint row deletes every selected one, as the Del key does; a row
+/// outside the selection deletes only itself.
+#[test]
+fn browser_plane_canvas_and_joint_delete_take_every_selected_row() {
+    let (mut h, _) = bodies_and_sketch();
+    for offset in [5, 10, 15] {
+        h.app.run("construct.plane.offset", json!({"base": "XY", "offset": offset})).unwrap();
+    }
+    let planes: Vec<_> = h.app.session.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| f.id).collect();
+    let picks: Vec<_> =
+        planes[..2].iter().map(|id| solidcraft_engine::browser_find::construction_sel(h.app.session.doc.feature(*id).unwrap())).collect();
+    h.app.session.selection = picks;
+    // What is left after each Delete, checked together at the end.
+    let mut left = Vec::new();
+    for row in [planes[2], planes[0]] {
+        delete_from_menu(&mut h, &Target::Plane { id: row });
+        left.push(planes.iter().filter(|id| h.app.session.doc.feature(**id).is_some()).count());
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(2);
+        h.app.session.selection =
+            planes[..2].iter().map(|id| solidcraft_engine::browser_find::construction_sel(h.app.session.doc.feature(*id).unwrap())).collect();
+    }
+
+    h.app.run("select.clear", json!({})).unwrap();
+    let png = crate::scenario::image_file(&[
+        0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+        .iter()
+        .map(|plane| h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .collect();
+    h.app.tree.picked_canvases = canvases[..2].to_vec();
+    delete_from_menu(&mut h, &Target::Canvas { id: canvases[0] });
+    left.push(h.app.session.doc.canvases.len());
+
+    // Two joints, between parts of their own.
+    for (name, x) in [("A", 100), ("B", 120), ("C", 140), ("D", 160)] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    for x in [105, 145] {
+        h.app.run("joint.create", json!({"type": "rigid", "a": {"face": [x, 5, 10]}, "b": {"face": [x + 20, 5, 0]}})).unwrap();
+    }
+    let joints: Vec<u64> = h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect();
+    assert_eq!(joints.len(), 2);
+    h.app.tree.picked_canvases.clear();
+    h.app.tree.picked_joints = joints.clone();
+    delete_from_menu(&mut h, &Target::Joint { id: joints[0] });
+    left.push(h.app.session.doc.assembly.joints.len());
+    // The plane outside the selection, a selected plane, a selected canvas, a selected joint.
+    assert_eq!(left, [2, 1, 1, 0], "{:?}", h.app.status);
 }
 
 /// #29449: Remove on a selected Browser body removes every selected body that is not locked, in
@@ -4306,4 +4554,25 @@ fn viewport_menu_builds_the_placement_table_once() {
     };
     assert_eq!(select(&mut h, &placed), 1);
     assert_eq!(select(&mut h, std::slice::from_ref(&root)), 0, "a root body has no table");
+}
+
+/// Two components can each hold a plane of one name. Show/Hide on the row of one that is not
+/// selected acts on that row alone, not on what is selected beside its namesake.
+#[test]
+fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
+    let mut app = sample_app();
+    app.run("component.create", json!({"name": "L", "activate": true})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"})).unwrap();
+    app.run("component.create", json!({"name": "R", "parent": 0, "activate": true})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 15, "name": "Upper"})).unwrap();
+    let mids: Vec<u64> = app.session.doc.features.iter().filter(|f| f.name == "Mid").map(|f| f.id).collect();
+    let upper = app.session.doc.find_feature("Upper").unwrap().id;
+    app.run("select.set", json!({"items": [{"type": "feature", "id": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
+    act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
+    assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
+    // The same with the namesake picked as a plane, which carries its feature id.
+    app.run("select.set", json!({"items": [{"type": "plane", "name": "Mid", "feature": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
+    act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
+    assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
 }

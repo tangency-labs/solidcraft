@@ -1,0 +1,9 @@
+{
+  "en": { "browser.joints_in": "Joints in {assembly}" },
+  "ar": { "browser.joints_in": "المفاصل في {assembly}" },
+  "he": { "browser.joints_in": "מפרקים ב-{assembly}" },
+  "ja": { "browser.joints_in": "{assembly} のジョイント" },
+  "nl": { "browser.joints_in": "Verbindingen in {assembly}" },
+  "vi": { "browser.joints_in": "Các khớp nối trong {assembly}" },
+  "zh": { "browser.joints_in": "{assembly} 中的关节" }
+}

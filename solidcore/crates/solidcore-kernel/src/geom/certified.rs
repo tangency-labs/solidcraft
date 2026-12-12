@@ -26,6 +26,77 @@ pub fn above(a: f64, b: f64) -> bool {
 /// The next double above and below `x`, shared with the applications: `solidcore-nurbs`.
 pub use solidcore_nurbs::{next_down, next_up};
 
+/// Directed enclosure of a rounded operation with finite inputs. If the
+/// operation overflowed, retain infinity on its exterior side and the
+/// largest finite value on its interior side.
+fn rounded_pair(x: f64) -> (f64, f64) {
+    (next_down(x), next_up(x))
+}
+
+/// Outward bounds for the exact sum of two finite doubles. When `TwoSum` is
+/// safe, its residual determines which side actually needs enlargement.
+#[must_use]
+pub fn sum_bounds(a: f64, b: f64) -> (f64, f64) {
+    if !a.is_finite() || !b.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    if a == 0.0 || b == 0.0 || a == -b {
+        let s = a + b;
+        return (s, s);
+    }
+    if a.abs().max(b.abs()) <= 1e300 {
+        let (s, e) = super::expansion::two_sum(a, b);
+        let lo = if e < 0.0 { next_down(s) } else { s };
+        let hi = if e > 0.0 { next_up(s) } else { s };
+        (lo, hi)
+    } else {
+        rounded_pair(a + b)
+    }
+}
+
+/// Outward bounds for the exact product of two finite doubles. A rounded
+/// zero from nonzero inputs retains an enclosure on the true sign side.
+#[must_use]
+pub fn product_bounds(a: f64, b: f64) -> (f64, f64) {
+    if !a.is_finite() || !b.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let p = a * b;
+    if a == 0.0 || b == 0.0 || a.abs() == 1.0 || b.abs() == 1.0 {
+        return (p, p);
+    }
+    if p == 0.0 {
+        return signed_underflow(a, b);
+    }
+    rounded_pair(p)
+}
+
+/// Outward bounds for the exact quotient of finite doubles with nonzero
+/// divisor. Division by exactly ±1 preserves the exact value.
+#[must_use]
+pub fn quotient_bounds(a: f64, b: f64) -> (f64, f64) {
+    if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let q = a / b;
+    if a == 0.0 || b.abs() == 1.0 {
+        return (q, q);
+    }
+    if q == 0.0 {
+        return signed_underflow(a, b);
+    }
+    rounded_pair(q)
+}
+
+fn signed_underflow(a: f64, b: f64) -> (f64, f64) {
+    let min_subnormal = f64::from_bits(1);
+    if a.is_sign_positive() == b.is_sign_positive() {
+        (0.0, min_subnormal)
+    } else {
+        (-min_subnormal, 0.0)
+    }
+}
+
 /// The answer of comparing a certified quantity with a tolerance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -376,5 +447,35 @@ mod tests {
         assert!((d.value - 0.5).abs() <= d.bound);
         let c = cross_length(a, b, 0.0, 0.0);
         assert!((c.value - 0.75_f64.sqrt()).abs() <= c.bound);
+    }
+}
+
+#[cfg(test)]
+mod scalar_enclosure_tests {
+    use super::{product_bounds, quotient_bounds, sum_bounds};
+
+    #[test]
+    fn underflow_still_encloses_nonzero_exact_result() {
+        let x = f64::from_bits((1023_u64 - 600) << 52);
+        let tiny = f64::from_bits(1);
+        assert_eq!(product_bounds(x, x), (0.0, tiny));
+        assert_eq!(product_bounds(-x, x), (-tiny, 0.0));
+        assert_eq!(quotient_bounds(tiny, 4.0), (0.0, tiny));
+        assert_eq!(quotient_bounds(-tiny, 4.0), (-tiny, 0.0));
+    }
+
+    #[test]
+    fn overflow_encloses_finite_exact_result_from_both_sides() {
+        let big = f64::MAX;
+        assert_eq!(sum_bounds(big, big), (big, f64::INFINITY));
+        assert_eq!(product_bounds(-big, 2.0), (f64::NEG_INFINITY, -big));
+        assert_eq!(quotient_bounds(big, 0.5), (big, f64::INFINITY));
+    }
+
+    #[test]
+    fn exact_cancellation_is_a_point_interval() {
+        assert_eq!(sum_bounds(1000.0, -1000.0), (0.0, 0.0));
+        assert_eq!(sum_bounds(0.5, 0.25), (0.75, 0.75));
+        assert_eq!(product_bounds(1.0, f64::MAX), (f64::MAX, f64::MAX));
     }
 }

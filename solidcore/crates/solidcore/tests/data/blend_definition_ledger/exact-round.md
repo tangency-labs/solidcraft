@@ -1,0 +1,1 @@
+#30689: a two-distance (conic) fillet built by its exact class, on a cylinder's or a cone's rim, has no stored definition: `ExactRound` holds a circular section or a chamfer's chord, and none holds a conic's weight.

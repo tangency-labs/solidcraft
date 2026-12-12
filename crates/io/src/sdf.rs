@@ -17,8 +17,8 @@ use solidcraft_geom::Mesh;
 use solidcraft_geom::prelude::*;
 
 use crate::urdf::{
-    BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind, metres,
-    num, token, triple, walk, xyz_rpy,
+    BodyMass, CollisionGeom, DECAL_LIFT_MM, Inertial, Names, Note, RobotOptions, RobotReport, Step, UrdfJoint, UrdfOptions, attr, image_kind, num,
+    token, triple, walk, xyz_rpy,
 };
 use crate::{IoError, MeshQuality, Result};
 
@@ -184,14 +184,16 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let mut visuals = String::new();
     let mut masses: Vec<BodyMass> = Vec::new();
     for (b, mesh) in &meshed {
-        let (positions, triangles) = crate::weld(&mesh.positions, &mesh.triangles, crate::weld_eps(&b.body));
-        let welded = Mesh { positions, triangles, ..Mesh::default() };
-        if welded.triangles.is_empty() {
+        let (positions, triangles, _) = crate::weld_body_mesh(&b.body, &mesh.positions, &mesh.triangles, false);
+        let (stl_mesh, has_facets, stl_closed) = crate::prepare_metres_stl(&b.body, &positions, &triangles);
+        let stl_bytes = crate::stl_binary(&[stl_mesh], &b.name);
+        if !has_facets || crate::stl_binary_facet_count(&stl_bytes) == 0 {
             warnings.push(format!("body `{}` has nothing to draw: left out", b.name));
             continue;
         }
+        let welded = Mesh { positions, triangles, ..Mesh::default() };
         let file = in_sub(MESHES, &names.file_with(&b.name, "stl"));
-        out.files.push((file.clone(), crate::stl_binary(&[metres(&welded)], &b.name)));
+        out.files.push((file.clone(), stl_bytes));
         let [r, g, bl] = b.body.color().unwrap_or(crate::GLB_DEFAULT_COLOR.map(|c| f32::from(c) / 255.0));
         let opacity = b.body.paint().map(|p| p.opacity).filter(|o| o.is_finite()).map_or(1.0, |o| o.clamp(0.0, 1.0));
         let colour = format!("{} {} {} 1", num(f64::from(r)), num(f64::from(g)), num(f64::from(bl)));
@@ -202,8 +204,8 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
             "      <visual name=\"{}\">\n        {geometry}\n        <material>\n          <ambient>{colour}</ambient>\n          <diffuse>{colour}</diffuse>\n          <specular>0 0 0 1</specular>\n        </material>{transparency}\n      </visual>\n",
             attr(&names.take(&format!("{}_visual", b.name))),
         );
-        match welded.mass_properties() {
-            Some(mp) => {
+        match (welded.mass_properties(), stl_closed) {
+            (Some(mp), true) => {
                 visuals += &format!(
                     "      <collision name=\"{}\">\n        {geometry}\n      </collision>\n",
                     attr(&names.take(&format!("{}_collision", b.name)))
@@ -213,7 +215,12 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
                 let rho = doc.density(b.definition_name()) * 1e-6;
                 masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|row| row.map(|x| x * rho))));
             }
-            None => warnings.push(format!("body `{}` is not a closed solid: it is drawn, with no collision or mass", b.name)),
+            (Some(mp), false) => {
+                let rho = doc.density(b.definition_name()) * 1e-6;
+                masses.push((rho * mp.volume, mp.centroid, mp.inertia.map(|row| row.map(|x| x * rho))));
+                warnings.push(format!("body `{}` has no closed STL mesh at 32-bit float precision: it is drawn, with no collision", b.name));
+            }
+            (None, _) => warnings.push(format!("body `{}` is not a closed solid: it is drawn, with no collision or mass", b.name)),
         }
         out.bodies += 1;
     }
@@ -761,5 +768,38 @@ mod tests {
         assert!(none.is_empty() && zero == 0);
         let (free, zero) = world_anchors(&links, &[0], false, &mut taken);
         assert!(free.is_empty() && zero == 0, "{free}");
+    }
+
+    #[test]
+    fn zero_facet_f32_mesh_is_omitted_from_sdf_files_and_collision() {
+        let base = Vec3::new(1e6, 1e6, 1e6);
+        let tiny_pos = [base, base + Vec3::new(0.01, 0.0, 0.0), base + Vec3::new(0.0, 0.01, 0.0), base + Vec3::new(0.0, 0.0, 0.01)];
+        let mut obj_tet = String::new();
+        for p in tiny_pos {
+            obj_tet += &format!("v {} {} {}\n", p.x, p.y, p.z);
+        }
+        for t in [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]] {
+            obj_tet += &format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1);
+        }
+        let imp = crate::mesh_import_feature(obj_tet.as_bytes(), "tiny.obj").unwrap();
+        let mut doc = Document::new("t");
+        let id = doc.add_feature(imp.kind, Some(&imp.name)).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(id).unwrap().error.is_none());
+        let world = model.state();
+        let pkg = sdf_model(
+            &doc,
+            &world,
+            &options(vec![SdfDecal {
+                name: "D".into(),
+                corners: [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 0.0)],
+                image: png(),
+            }]),
+        )
+        .unwrap();
+        assert_eq!(pkg.bodies, 0);
+        assert!(pkg.files.iter().all(|(path, _)| !path.ends_with(".stl")), "{:?}", pkg.files.iter().map(|(p, _)| p).collect::<Vec<_>>());
+        assert!(pkg.warnings.iter().any(|w| w.contains("has nothing to draw")), "{:?}", pkg.warnings);
     }
 }

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
-use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_mul};
+use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
 use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
@@ -75,11 +75,30 @@ struct CachedBody {
     /// shape), else the chord tolerance it was tessellated to.
     chord: f64,
     outlines: Outlines,
+    /// The axis it is a whole solid of revolution about, read when first asked for.
+    axis: Arc<OnceLock<Option<([f64; 3], [f64; 3])>>>,
 }
+
+/// Most faces read to find a body's axis of revolution.
+const MAX_AXIS_FACES: usize = 4096;
 
 impl CachedBody {
     fn outlines(&self) -> &[Outline] {
         self.outlines.get_or_init(|| outlines(&self.body))
+    }
+
+    /// A point on the axis it is a whole solid of revolution about and the axis's unit direction,
+    /// in its own frame ([`solidcraft_kernel::revolution_axis`]): turning it about that axis
+    /// leaves the space it fills as it was. `None` for any other body, a half cylinder or a cam
+    /// among them.
+    fn axis(&self) -> Option<([f64; 3], [f64; 3])> {
+        *self.axis.get_or_init(|| {
+            let faces = self.body.face_count();
+            if faces == 0 || faces > MAX_AXIS_FACES {
+                return None;
+            }
+            solidcraft_kernel::revolution_axis(&self.body).ok().flatten()
+        })
     }
 }
 
@@ -385,6 +404,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 size: body.body.size(),
                 chord,
                 outlines,
+                axis: Arc::default(),
             });
         }
     }
@@ -535,6 +555,13 @@ impl ContactGeometry {
         self.pairs.get(i).map(|(a, b, _, _)| (*a, *b))
     }
 
+    /// The size of the smaller body of pair `i`, which bounds where the two can meet (at least 1,
+    /// as [`ContactGeometry::scale`]).
+    pub(super) fn pair_size(&self, i: usize) -> f64 {
+        let size = |b: usize| self.bodies.get(b).map_or(0.0, |b| b.size);
+        self.pairs.get(i).map_or(1.0, |(a, b, _, _)| size(*a).min(size(*b)).max(1.0))
+    }
+
     /// Move the pairs of set members `take` picks into a geometry of their own (with the same
     /// bodies), leaving the rest here.
     pub(super) fn take_pairs(&mut self, take: impl Fn(&MemberKey, &MemberKey) -> bool) -> ContactGeometry {
@@ -567,6 +594,21 @@ impl ContactGeometry {
     /// takes a design and not the session because `travel` compares two.
     fn frame_in(body: &CachedBody, doc: &Document) -> Result<Mat> {
         path_frame(doc, &body.path, &body.offset)
+    }
+
+    /// Whether the two bodies of pair `i` sit otherwise relative to each other in `to` than in
+    /// `from`, read from their placements (no mesh): a pair that kept its relative placement
+    /// (parts fixed to each other, or both still) cannot have gone further into each other.
+    /// `true` when it can't be told.
+    pub(super) fn pair_moved(&self, i: usize, from: &Document, to: &Document) -> bool {
+        let Some((a, b)) = self.pair_bodies(i) else { return true };
+        let (Some(a), Some(b)) = (self.bodies.get(a), self.bodies.get(b)) else { return true };
+        let relative = |doc: &Document| Some(mat_mul(&solidcraft_doc::mat_inverse(&Self::frame_in(a, doc).ok()?)?, &Self::frame_in(b, doc).ok()?));
+        let (Some(p), Some(q)) = (relative(from), relative(to)) else { return true };
+        // The same placement gives the same frames to rounding. An absolute tolerance (unitless for
+        // the axes, mm for the offset), so rounding far from the origin errs towards checking a
+        // pair (an intersection more), never towards skipping one.
+        p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9)
     }
 
     fn bounds(&self, s: &Session) -> Result<Aabb3> {
@@ -856,8 +898,37 @@ impl ContactGeometry {
     /// How deep the bodies of each pair pass into each other in `s` (0 where they don't), in
     /// the order of the pairs. `work` adds up the cost, refused past `budget`.
     pub(super) fn depths(&self, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<f64>> {
+        Ok(self.depths_but(s, work, budget, |_| false)?.into_iter().map(|d| d.unwrap_or(0.0)).collect())
+    }
+
+    /// [`ContactGeometry::depths`] of the pairs `skip` does not take; `None` for those it takes,
+    /// which are not measured and cost nothing.
+    pub(super) fn depths_but(&self, s: &Session, work: &mut usize, budget: usize, skip: impl Fn(usize) -> bool) -> Result<Vec<Option<f64>>> {
         let placed = self.place(s)?;
-        (0..self.pairs.len()).map(|i| Ok(self.depth(i, &placed, work, budget)?.unwrap_or(0.0))).collect()
+        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { Ok(Some(self.depth(i, &placed, work, budget)?.unwrap_or(0.0))) }).collect()
+    }
+
+    /// Whether the bodies of pair `i` stand in `to` as they stood in `from` but for a turn of one
+    /// of them about its own axis of revolution (a shaft in its bearing): seen from the other body,
+    /// that axis has not moved by more than `tol`, and a point off it is as far from it and as far
+    /// along it. Such a turn leaves the pair's shape as it was, so it cannot take the bodies any
+    /// further into each other.
+    pub(super) fn turned_in_place(&self, i: usize, from: &Document, to: &Document, tol: f64) -> bool {
+        let Some((a, b, _, _)) = self.pairs.get(i) else { return false };
+        [(*a, *b), (*b, *a)].into_iter().any(|(me, other)| self.turned_about_own_axis(me, other, from, to, tol))
+    }
+
+    /// [`ContactGeometry::turned_in_place`] for body `me` turning, seen from body `other`.
+    fn turned_about_own_axis(&self, me: usize, other: usize, from: &Document, to: &Document, tol: f64) -> bool {
+        let (Some(body), Some(seen_from)) = (self.bodies.get(me), self.bodies.get(other)) else { return false };
+        let Some((on, dir)) = body.axis() else { return false };
+        // Where `me` stands in the other body's own frame.
+        let seen = |doc: &Document| -> Option<Mat> {
+            let (mine, theirs) = (Self::frame_in(body, doc).ok()?, Self::frame_in(seen_from, doc).ok()?);
+            Some(mat_mul(&mat_inverse(&theirs)?, &mine))
+        };
+        let (Some(x), Some(y)) = (seen(from), seen(to)) else { return false };
+        cad_geom::affine::turned_about_axis(&x, &y, on, dir, body.size.max(1.0), tol)
     }
 
     /// The set members pair `i` is between.
