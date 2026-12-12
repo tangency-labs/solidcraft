@@ -1011,6 +1011,24 @@ fn a_sketch_ellipse_measures_its_exact_distance_to_a_line() {
     assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate")), "{r}");
 }
 
+/// A sketch ellipse whose distance is the same all the way round can't have its search's bound
+/// closed within the split cap: a round ellipse of radius 10 against a circle of radius 20 about
+/// the same centre is 10 from it everywhere. The distance is still right, and the reply says it
+/// isn't proved, with how much lower it could be.
+#[test]
+fn a_sketch_ellipse_search_that_cannot_close_says_it_is_approximate() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor_radius": 10}))["curves"][0].as_str().unwrap().to_string();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    let c = c["curves"][0].as_str().unwrap_or_else(|| panic!("{c}")).to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let r = measure(&mut s, vec![json!({"type": "sketch_curve", "id": e}), json!({"type": "sketch_curve", "id": c})]);
+    assert!(close(&r["distance_mm"], 10.0, 1e-9), "{r}");
+    assert_eq!(r["closest_exact"], false, "{r}");
+    assert!(r["closest_note"].as_str().is_some_and(|n| n.starts_with("approximate") && n.contains("mm less")), "{r}");
+}
+
 /// #2668: a translated plate with an off-centre bore has a mass centre that moves away
 /// from the removed cylinder. Its volume, surface area and first moments are analytic.
 #[test]

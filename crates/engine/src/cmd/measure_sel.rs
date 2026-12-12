@@ -989,20 +989,33 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
         {
             out.set_closest(d, p, q);
         }
-        // A sketch ellipse comes nearest where the ellipse itself does (#22981). Against an item
-        // whose distance from a point it can't give exactly, the answer stays the polyline's and
-        // is marked approximate.
+        // A sketch ellipse comes nearest where the ellipse itself does (#22981). The answer is
+        // exact where the search proved it closest; where it stopped at its split cap first, or
+        // against an item whose distance from a point it can't give exactly (the answer then
+        // stays the polyline's), it is marked approximate.
         let ellipse = |x: &Item| if let Some(Exact::Ellipse(e)) = &x.exact { Some(*e) } else { None };
         if ellipse(a).is_some() || ellipse(b).is_some() {
             let found = match (ellipse(a), ellipse(b)) {
                 (Some(e), _) => ellipse_target(b, unbounded(1)).and_then(|t| cad_geom::ellipse_distance::closest(&e, &t)),
-                (None, Some(e)) => {
-                    ellipse_target(a, unbounded(0)).and_then(|t| cad_geom::ellipse_distance::closest(&e, &t)).map(|(d, p, q)| (d, q, p))
-                }
+                (None, Some(e)) => ellipse_target(a, unbounded(0))
+                    .and_then(|t| cad_geom::ellipse_distance::closest(&e, &t))
+                    .map(|c| cad_geom::ellipse_distance::Closest { on_ellipse: c.on_target, on_target: c.on_ellipse, ..c }),
                 (None, None) => None,
             };
             match found {
-                Some((d, p, q)) => out.set_closest(d, p, q),
+                Some(c) => {
+                    out.set_closest(c.distance, c.on_ellipse, c.on_target);
+                    if c.certified {
+                        out.closest_exact = None;
+                        out.closest_note = None;
+                    } else {
+                        out.closest_exact = Some(false);
+                        out.closest_note = Some(format!(
+                            "approximate: the search over the ellipse stopped before it could prove this closest; the true distance is at most {:.3e} mm less",
+                            c.gap
+                        ));
+                    }
+                }
                 None if out.distance_mm.is_some() => {
                     out.closest_exact = Some(false);
                     out.closest_note = Some("approximate, from the ellipse's drawn polyline".into());
