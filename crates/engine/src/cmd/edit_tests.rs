@@ -856,6 +856,45 @@ fn timeline_folders_are_command_backed_saved_undoable_and_follow_feature_ids() {
     assert!(s.doc.timeline_groups.is_empty());
 }
 
+/// `timeline.delete` and `timeline.suppress` with the history rolled back name, in `failing`, the
+/// features after the marker that they break, as `selection.delete` does (#3471). Before, only
+/// the features before the marker were checked, so the reply said nothing broke and the error
+/// marks turned up only once the history was rolled forward. With the marker before or after the
+/// feature, the reply is the one the same change at the end of the history gives.
+#[test]
+fn deleting_or_suppressing_in_a_rolled_back_history_names_the_features_after_the_marker_it_breaks() {
+    // A, B, C with the marker at `marker`: C cuts the plate A makes; B makes another body.
+    let design = |marker: Option<usize>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "A", "body_name": "Plate", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"name": "B", "body_name": "Other", "corner": [30, 0, 0], "length": 10, "width": 10, "height": 10}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "C", "corner": [2, 2, 2], "length": 3, "width": 3, "height": 3, "operation": "cut", "targets": "Plate"}),
+        );
+        if let Some(position) = marker {
+            run(&mut s, "timeline.roll_to", json!({"position": position}));
+        }
+        s
+    };
+    for (cmd, params) in [("timeline.delete", json!({"feature": "A"})), ("timeline.suppress", json!({"feature": "A", "suppressed": true}))] {
+        for marker in [None, Some(0), Some(1), Some(2)] {
+            let mut s = design(marker);
+            let reply = run(&mut s, cmd, params.clone());
+            run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+            let cut = s.doc.find_feature("C").map(|f| f.id).unwrap();
+            let error = s.model.result(cut).and_then(|r| r.error.clone()).expect("C fails without the plate it cuts");
+            assert_eq!(reply["failing"], json!([{"feature": "C", "error": error}]), "{cmd}, marker {marker:?}: {reply}");
+            // What breaks nothing says nothing, rolled back too.
+            let mut other = params.clone();
+            other["feature"] = json!("B");
+            let reply = run(&mut design(marker), cmd, other);
+            assert!(reply.get("failing").is_none(), "{cmd}, marker {marker:?}: {reply}");
+        }
+    }
+}
+
 /// #14884: deleting the last feature behind the rollback marker leaves the marker at the end of
 /// the history. Nothing is rolled back then, but the commands that move bodies, features and
 /// placements into a component still refused as if it were. While a feature is still behind the
@@ -4133,7 +4172,7 @@ fn remove_history_freezes_valid_body_as_native_records_with_zero_warnings_on_reo
     assert!(rec.native, "frozen valid body must set native: true");
     let st = s.model.state();
     let mb = st.body("Block").unwrap();
-    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(None)));
+    assert!(matches!(solidcraft_kernel::failing_check(&mb.body), Ok(solidcraft_kernel::Checked::Passed)));
 
     let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
     let archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
