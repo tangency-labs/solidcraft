@@ -80,6 +80,43 @@ pub trait Regions: Backend {
     /// read exactly, does not close or whose loops' places are not decided.
     fn plane_section_regions(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
 
+    /// The whole-turn cylinder wall that is face `face` (record order) of `body`, outside or bore,
+    /// measured to the body's length tolerance. An error for a mesh body, a face index past the
+    /// faces, and a face that is not such a wall (not a cylinder, a part of a turn, with openings
+    /// or split), in the kernel's words.
+    fn cylinder_wall(&self, body: &Self::Form, face: usize) -> Result<solidcore_record::cell_grid_wall::CylinderWall, Self::Error>;
+
+    /// The point `p` on the unrolled `wall`: x the arc length from the wall's angle zero along its
+    /// tangent, in `[0, 2 pi r)`, y the distance along the axis. An error, in the kernel's words,
+    /// for a refused wall, a point that is not finite and a point on the axis.
+    fn unroll_wall_point(&self, wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2], Self::Error>;
+
+    /// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
+    /// steps `v1`, `v2` on an unrolled wall goes round it once; `None` when no whole steps do. An
+    /// error, in the kernel's words, when the steps are parallel.
+    fn wall_closing_steps(&self, v1: [f64; 2], v2: [f64; 2], circumference: f64) -> Result<Option<[i64; 2]>, Self::Error>;
+
+    /// Whether cells can be cut into `wall` to `depth`, asked before any cell is known. An error,
+    /// in the kernel's words, for a refused wall and a depth the wall cannot take.
+    fn wall_takes_depth(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+    ) -> Result<(), Self::Error>;
+
+    /// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares
+    /// of side `size`) into the wall to `depth`: masters and their placements. The plan's `round`
+    /// and `warnings` are the caller's; with no cells only the wall is checked. An error, in the
+    /// kernel's words, for a refused wall, a depth the wall cannot take, a cell that is not a
+    /// rectangle along the wall and cells at an end of the wall that meets another face.
+    fn wall_sectors(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+        size: f64,
+        cells: &[solidcore_record::cell_grid_wall::WallCell],
+    ) -> Result<solidcore_record::cell_grid_wall::WallCellPlan, Self::Error>;
+
     /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided.
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool>;
 }

@@ -86,6 +86,58 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+/// The whole-turn cylinder wall that is face `face` (record order) of `body`, outside or bore,
+/// measured to the body's length tolerance. A mesh body, a face index past the faces and a face
+/// that is not such a wall are [`KernelError::Invalid`], the last in the kernel's words.
+/// solidcore's ([`solidcore_ops::cylinder_wall::wall_of_face`]).
+pub fn cylinder_wall(body: &Body, face: usize) -> Result<solidcore_record::cell_grid_wall::CylinderWall> {
+    let form = body.ops_body_result("cylinder wall", || KernelError::Invalid("a cell grid on a wall needs an exact body".into()))?;
+    let (ops, order) = &*form;
+    let tol = body.record().tolerance;
+    crate::guard("cylinder wall", || match solidcore_ops::cylinder_wall::wall_of_face(ops, order, face, tol) {
+        Ok(Ok(wall)) => Ok(wall),
+        Ok(Err(words)) => Err(KernelError::Invalid(words)),
+        Err(solidcore_ops::Error::Argument) => Err(KernelError::Invalid(format!("cylinder wall: the body has no face {face}"))),
+        Err(e) => Err(KernelError::Failed(format!("cylinder wall: {e}"))),
+    })
+}
+
+/// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
+/// steps `v1`, `v2` on an unrolled wall goes round it once; `None` when no whole steps do.
+/// Parallel steps are [`KernelError::Invalid`] in the kernel's words. solidcore's
+/// ([`solidcore_ops::cylinder_wall::closing_steps`]).
+pub fn wall_closing_steps(v1: [f64; 2], v2: [f64; 2], circumference: f64) -> Result<Option<[i64; 2]>> {
+    crate::guard("wall closing steps", || solidcore_ops::cylinder_wall::closing_steps(v1, v2, circumference).map_err(KernelError::Invalid))
+}
+
+/// The point `p` on the unrolled `wall`: x the arc length from the wall's angle zero along its
+/// tangent, in `[0, 2 pi r)`, y the distance along the axis. A refused wall, a point that is not
+/// finite and a point on the axis are [`KernelError::Invalid`] in the kernel's words. solidcore's
+/// ([`solidcore_ops::cylinder_wall::unroll_point`]).
+pub fn unroll_wall_point(wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2]> {
+    crate::guard("unroll wall point", || solidcore_ops::cylinder_wall::unroll_point(wall, p).map_err(KernelError::Invalid))
+}
+
+/// Whether cells can be cut into `wall` to `depth`, asked before any cell is known: the wall and
+/// the depth it must take. A refusal is [`KernelError::Invalid`] in the kernel's words.
+/// solidcore's ([`solidcore_ops::cylinder_wall::check_depth`]).
+pub fn wall_takes_depth(wall: &solidcore_record::cell_grid_wall::CylinderWall, depth: solidcore_record::cell_grid_wall::WallDepth) -> Result<()> {
+    crate::guard("wall depth", || solidcore_ops::cylinder_wall::check_depth(wall, depth).map_err(KernelError::Invalid))
+}
+
+/// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares of
+/// side `size`) into the wall to `depth`: masters and their placements; with no cells only the
+/// wall is checked. A refusal is [`KernelError::Invalid`] in the kernel's words. solidcore's
+/// ([`solidcore_ops::cylinder_wall::wall_sectors`]).
+pub fn wall_sectors(
+    wall: &solidcore_record::cell_grid_wall::CylinderWall,
+    depth: solidcore_record::cell_grid_wall::WallDepth,
+    size: f64,
+    cells: &[solidcore_record::cell_grid_wall::WallCell],
+) -> Result<solidcore_record::cell_grid_wall::WallCellPlan> {
+    crate::guard("wall sectors", || solidcore_ops::cylinder_wall::wall_sectors(wall, depth, size, cells).map_err(KernelError::Invalid))
+}
+
 /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided. solidcore's
 /// ([`solidcore_ops::prism::regions_overlap`]).
 #[must_use]

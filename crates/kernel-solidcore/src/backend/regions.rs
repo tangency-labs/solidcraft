@@ -38,6 +38,36 @@ impl Regions for Solidcore {
         crate::plane_section_regions(body, plane, tolerance)
     }
 
+    fn cylinder_wall(&self, body: &Body, face: usize) -> Result<solidcore_record::cell_grid_wall::CylinderWall> {
+        crate::cylinder_wall(body, face)
+    }
+
+    fn wall_closing_steps(&self, v1: [f64; 2], v2: [f64; 2], circumference: f64) -> Result<Option<[i64; 2]>> {
+        crate::wall_closing_steps(v1, v2, circumference)
+    }
+
+    fn unroll_wall_point(&self, wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2]> {
+        crate::unroll_wall_point(wall, p)
+    }
+
+    fn wall_takes_depth(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+    ) -> Result<()> {
+        crate::wall_takes_depth(wall, depth)
+    }
+
+    fn wall_sectors(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+        size: f64,
+        cells: &[solidcore_record::cell_grid_wall::WallCell],
+    ) -> Result<solidcore_record::cell_grid_wall::WallCellPlan> {
+        crate::wall_sectors(wall, depth, size, cells)
+    }
+
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
         crate::regions_overlap(a, b, eps)
     }
@@ -159,5 +189,62 @@ mod tests {
         let section = k.plane_section_regions(&body, &Plane { origin: Vec3::new(0.0, 0.0, 2.0), ..Plane::XY }, 1e-6).unwrap();
         assert!((section.iter().map(area).sum::<f64>() - 200.0).abs() < 1e-9);
         assert_eq!(k.regions_overlap(&square(0.0, 0.0, 4.0), &square(2.0, 2.0, 4.0), 1e-9), Some(true));
+    }
+
+    /// A rod of radius 5, 10 long: one face is its whole-turn outside wall with no facing wall,
+    /// the caps are refused in words, and a face past the faces is refused. A quarter turn round
+    /// the wall, 3 up, unrolls to (5 pi / 2, 3). A whole 2 mm cell cut 1 deep is one sector of
+    /// one master: section radii 5 - 1 and 5 + 1 (the overlap is 0.2 * 5), sweep 2 / 5; cut
+    /// through, the rod has no bore to reach.
+    #[test]
+    fn a_rods_wall_is_read_unrolled_and_cut_into_sectors() {
+        use solidcore_record::cell_grid_wall::{WallCell, WallDepth};
+        use solidcraft_kernel_api::KernelError;
+        let k = Solidcore;
+        let rod = crate::build::cylinder(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        let faces = rod.record().faces.len();
+        let mut walls = Vec::new();
+        for face in 0..faces {
+            match k.cylinder_wall(&rod, face) {
+                Ok(w) => walls.push(w),
+                Err(KernelError::Invalid(words)) => assert!(!words.is_empty()),
+                Err(e) => panic!("face {face}: {e:?}"),
+            }
+        }
+        let [wall] = walls.as_slice() else { panic!("{} walls", walls.len()) };
+        assert!((wall.radius - 5.0).abs() < 1e-9 && wall.convex);
+        assert!(((wall.z_hi - wall.z_lo).abs() - 10.0).abs() < 1e-9);
+        assert_eq!(wall.facing_radius, None);
+        assert!(k.cylinder_wall(&rod, faces).is_err());
+
+        let p = [0, 1, 2].map(|n| wall.axis_point[n] + 5.0 * wall.tangent[n] + 3.0 * wall.axis[n]);
+        let [x, y] = k.unroll_wall_point(wall, p).unwrap();
+        assert!((x - 2.5 * std::f64::consts::PI).abs() < 1e-9 && (y - 3.0).abs() < 1e-9, "{x} {y}");
+        assert_eq!(k.unroll_wall_point(wall, wall.axis_point), Err(KernelError::Invalid("the point is on the wall's axis".into())));
+
+        // 18 steps of 6.2 go round a wall 111.6 round; parallel steps are refused in words
+        assert_eq!(k.wall_closing_steps([6.2, 0.0], [0.0, 6.2], 18.0 * 6.2), Ok(Some([18, 0])));
+        assert_eq!(k.wall_closing_steps([6.2, 0.0], [0.0, 6.2], 100.0), Ok(None));
+        assert_eq!(k.wall_closing_steps([1.0, 2.0], [2.0, 4.0], 10.0), Err(KernelError::Invalid("the lattice's steps are parallel".into())));
+
+        let (x0, z0, s) = (1.0, (wall.z_lo + wall.z_hi) / 2.0 - 1.0, 2.0);
+        let c = [[x0, z0], [x0 + s, z0], [x0 + s, z0 + s], [x0, z0 + s]];
+        let cell = WallCell {
+            i: 0,
+            j: 0,
+            whole: true,
+            center: [x0 + s / 2.0, z0 + s / 2.0],
+            lines: (0..4).map(|n| [c[n], c[(n + 1) % 4]]).collect(),
+            area: s * s,
+        };
+        let plan = k.wall_sectors(wall, WallDepth::Blind(1.0), s, std::slice::from_ref(&cell)).unwrap();
+        assert_eq!((plan.masters.len(), plan.sectors.len()), (1, 1));
+        let m = &plan.masters[0];
+        assert!((m.section_lo[0] - 4.0).abs() < 1e-12 && (m.section_hi[0] - 6.0).abs() < 1e-12);
+        assert_eq!((m.section_hi[1] - m.section_lo[1], m.sweep), (2.0, 2.0 / 5.0));
+        assert_eq!(
+            k.wall_sectors(wall, WallDepth::Through, s, &[cell]),
+            Err(KernelError::Invalid("the body has no bore under this wall; give a `depth`".into()))
+        );
     }
 }
