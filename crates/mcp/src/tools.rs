@@ -237,8 +237,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              every result before it, whether the design really went back (rolled_back), the steps whose changes are in the \
              design (applied) and those never sent (not_run). Steps that all go through but leave a feature failing \
              that did not fail before the batch (a parameter change can) make an error that names it first (failing); \
-             the design stays as built (a dry run is still rolled back). The usual way to build a part: sketch, draw, dimension, \
-             finish, extrude, fillet… in one call. A long one (a polyline of hundreds of points) can be written to a JSON \
+             the design stays as built (a dry run is still rolled back). Build a part in small steps: a sketch and the feature made \
+             from it (sketch, draw, dimension, finish, extrude) fit in one call; check its result before the next feature. \
+             A long step list (a polyline of hundreds of points) can be written to a JSON \
              file and passed as `path` instead of `commands`. Give `expect` {volume_mm3, tol, bodies, bbox} with the numbers \
              you computed beforehand: after the last step the design is measured and compared, so no separate measure call is \
              needed; a mismatch is flagged as an error naming it, and the design is kept as built (unless `dry_run: true`). \
