@@ -561,8 +561,10 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
         Err(e) => e,
     };
     // Only a refusal asks the heals below, so no selection healed above changes.
-    if let Ok(Some(healed)) = guard("delete face", || heal_by_cone(body, faces)) {
-        return Ok(healed);
+    match guard("delete face", || heal_by_cone(body, faces)) {
+        Ok(Some(healed)) => return Ok(healed),
+        Err(e) if stopped() => return Err(e),
+        Ok(None) | Err(_) => {}
     }
     Err(match &refused {
         KernelError::Invalid(m) if m.ends_with(OPEN_GAP) => open_gap_with_faces_to_add(body, faces).unwrap_or(refused),
