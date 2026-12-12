@@ -557,10 +557,14 @@ mod desktop {
         let Some(rect) = app.viewport.rect.filter(|rect| rect.is_positive() && rect.is_finite()) else { return };
         let aspect = f64::from(rect.width()) / f64::from(rect.height()).max(1.0);
         let (near, far) = app.cam.clip(crate::viewport::scene_radius(app));
+        // Where the app may put its legend: the view less SolidCraft's floating cards and controls.
+        let free = crate::viewport_layout::free_rect(rect, &crate::shell::covered_rects(app)).shrink(8.0);
+        let clear = (free.is_positive() && rect.contains_rect(free)).then(|| [free.left() - rect.left(), free.top() - rect.top(), free.width(), free.height()]);
         let camera = craft_embed::protocol::Camera {
             view: app.cam.view().to_f32(),
             projection: app.cam.proj(aspect, near, far).to_f32(),
             reversed_z: false,
+            clear,
         };
         let shown = app.session.uid;
         let state = &mut app.embed_workspace.desktop;

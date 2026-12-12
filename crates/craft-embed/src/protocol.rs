@@ -42,6 +42,11 @@ pub struct Camera {
     pub view: [[f32; 4]; 4],
     pub projection: [[f32; 4]; 4],
     pub reversed_z: bool,
+    /// The part of the layer the host's own controls leave uncovered, `[x, y, width, height]` in
+    /// the layer's points: where the guest puts what it draws besides its scene (a legend). The
+    /// whole layer when absent.
+    #[serde(default)]
+    pub clear: Option<[f32; 4]>,
 }
 
 /// A part the guest can draw on its own.
