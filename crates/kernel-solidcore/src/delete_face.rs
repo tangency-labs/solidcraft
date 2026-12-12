@@ -3150,36 +3150,32 @@ mod tests {
         assert_eq!(err, crate::KernelError::Failed("cancelled".into()), "{err}");
     }
 
-    /// Stopped after `polls` checks for a stop, a Delete Face either finishes or gives the stop
-    /// as an error, never the refusal the pick would get without a heal that was cut short. Runs
-    /// the stop at one point after another until the work finishes.
-    fn a_stop_is_never_a_refusal(body: &crate::Body, faces: &[usize], plain: &str) {
+    /// `heal` stopped after 1, 2, ... checks for a stop, until it finishes: it either gives the
+    /// heal or the stop as an error, never `None` (no heal), which would leave the refusal.
+    fn a_stop_is_never_no_heal(heal: impl Fn() -> crate::Result<Option<crate::Body>>) {
         let mut polls = 1_u64;
-        let mut stopped_in_a_heal = 0;
+        let mut stopped_in_the_heal = 0;
         loop {
-            let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, || delete_faces(body, faces));
+            let (answer, spent) = solidcraft_smlib::stop::within_polls(polls, &heal);
             match (answer, spent) {
-                (Ok(_), false) => break,
-                (Ok(_), true) => {}
-                (Err(e), true) => {
-                    assert_ne!(e.to_string(), plain, "stopped at check {polls}: the stop came back as the refusal");
-                    stopped_in_a_heal += 1;
-                }
-                (Err(e), false) => panic!("refused without a stop: {e}"),
+                (Ok(Some(_)), false) => break,
+                (Ok(None), _) => panic!("stopped at check {polls}: no heal, as if it had failed"),
+                (Err(_), true) => stopped_in_the_heal += 1,
+                (Ok(Some(_)), true) => {}
+                (Err(e), false) => panic!("failed without a stop: {e}"),
             }
             polls = polls + 1 + polls / 8;
         }
-        assert!(stopped_in_a_heal > 0);
+        assert!(stopped_in_the_heal > 0);
     }
 
-    /// A stop at any check of the cone heal (its revolve, its boolean, its checks) stops the
-    /// Delete Face: it is not read as the plug failing, which would leave the plain refusal.
+    /// A stop at any check of the cone heal (its revolve, its boolean, its checks) is the heal's
+    /// answer: it is not read as the plug failing, which would leave the plain refusal.
     #[test]
     fn a_stop_during_the_cone_heal_is_not_a_refusal() {
         let chamfered = chamfered_hole(10.0);
         let wall = cylinder_faces(&chamfered);
-        let plain = super::heal_selection(&chamfered, &wall).unwrap_err().to_string();
-        a_stop_is_never_a_refusal(&chamfered, &wall, &plain);
+        a_stop_is_never_no_heal(|| super::heal_by_cone(&chamfered, &wall));
     }
 
     /// A hole in a 10 mm plate whose chamfered wall is deleted, with a block floating in the hole
