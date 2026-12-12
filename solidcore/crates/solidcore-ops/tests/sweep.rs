@@ -4727,7 +4727,9 @@ fn revolve_near_axis_profile_stays_valid_solid() {
         );
     }
 
-    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes.
+    // The sub-tolerance collapse also keeps the revolved solid valid without opt-in fixes
+    // (larger near-axis radii such as r = 1e-3 without `keep_exact_pcurves` are tracked
+    // separately in #31024).
     session::set_thread_fixes([]).unwrap();
     for r in [1.7e-6, 1e-6, 5e-7, 0.0] {
         let body = revolve(&four_line_profile(r), [0.0; 3], Z, TAU, true)
@@ -4740,6 +4742,12 @@ fn revolve_near_axis_profile_stays_valid_solid() {
         );
         assert!(body.is_manifold_solid().unwrap());
         assert_eq!(body.solid_count().unwrap(), 1);
+        let vol = body.volume(1e-7).unwrap();
+        let want = expected_volume(r);
+        assert!(
+            rel(vol, want) < 1e-6,
+            "no-fixes r={r:e}: volume {vol} != expected {want}"
+        );
     }
 }
 

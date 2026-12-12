@@ -1673,68 +1673,6 @@ fn make_face_with_curves_transfer_impl(
         return Err(null("loop counts exceed the curves"));
     }
 
-    let is_vertex_slot = |i: usize| vertex_slots.contains(&i);
-    let mut keep_slot = vec![false; total];
-    let mut scan_total = 0usize;
-    for &n in &loops {
-        let mut non_singular_dropped = 0usize;
-        let mut surviving = Vec::new();
-        for jj in 0..n {
-            let slot = scan_total + jj;
-            if is_vertex_slot(slot) {
-                continue;
-            }
-            let Some(curve) = curves_3d.get(slot).and_then(Option::as_ref) else {
-                continue;
-            };
-            let ivl = curve.natural_interval();
-            let is_degen = ignored(curve.is_degenerate(k, EFF_ZERO, None))?.unwrap_or(false);
-            let approx_len = curve.approximate_length(k, &ivl, 5, false)?.0;
-            if is_degen || approx_len < zone_tol {
-                if !is_degen {
-                    non_singular_dropped += 1;
-                }
-                continue;
-            }
-            if let Some(keep) = keep_slot.get_mut(slot) {
-                *keep = true;
-            }
-            surviving.push(slot);
-        }
-        // A loop that drops a non-singular short curve (rather than a true pole) and leaves
-        // only curves paired along seams encloses no area and would produce non-singular UV
-        // gaps; refuse before mutating the B-rep (#31024).
-        if non_singular_dropped > 0 && !surviving.is_empty() {
-            let mut all_paired = true;
-            for (i, &si) in surviving.iter().enumerate() {
-                let Some(ci) = curves_3d.get(si).and_then(Option::as_ref) else {
-                    all_paired = false;
-                    break;
-                };
-                let mut has_partner = false;
-                for (j, &sj) in surviving.iter().enumerate() {
-                    if i == j {
-                        continue;
-                    }
-                    if let Some(cj) = curves_3d.get(sj).and_then(Option::as_ref) {
-                        if curves_coincide_within_tol(k, ci, cj, zone_tol)? {
-                            has_partner = true;
-                            break;
-                        }
-                    }
-                }
-                if !has_partner {
-                    all_paired = false;
-                    break;
-                }
-            }
-            if all_paired {
-                return Err(Failure::new(OP, TopologyFailure::LoopCollapsesToSeam).into_error());
-            }
-        }
-        scan_total += n;
-    }
-
     // make the wire edges and vertices of every loop
     let mut sorted_loops: Vec<usize> = Vec::new();
     let mut edges: Vec<EdgeId> = Vec::new();
@@ -1746,11 +1684,12 @@ fn make_face_with_curves_transfer_impl(
         // (not upstream) the end vertex of the last edge made, which the next curve starts
         // at when a vertex slot stands between them
         let mut last_end: Option<VertexId> = None;
+        let is_vertex_slot = |i: usize| vertex_slots.contains(&i);
         for jj in 0..n {
             let slot = curve_total + jj;
             curve_owners.push(None);
-            if !keep_slot.get(slot).copied().unwrap_or(false) {
-                // vertex slot, degenerate curve, or curve shorter than zone_tol
+            if is_vertex_slot(slot) {
+                // a vertex: no edge, its neighbours share the vertex
                 degenerate += 1;
                 continue;
             }
@@ -1759,6 +1698,12 @@ fn make_face_with_curves_transfer_impl(
                 continue;
             };
             let ivl = curve.natural_interval();
+            let is_degen = ignored(curve.is_degenerate(k, EFF_ZERO, None))?.unwrap_or(false);
+            let approx_len = curve.approximate_length(k, &ivl, 5, false)?.0;
+            if is_degen || approx_len < zone_tol {
+                degenerate += 1;
+                continue;
+            }
 
             let (start_param, end_param, orient, mut l_orient) =
                 if *at(&orientations, slot)? == OrientType::Same {
@@ -3151,28 +3096,6 @@ pub fn merge_self_intersection_curves(
         }
     }
     Ok(new_edges)
-}
-
-/// Whether two boundary curves trace the same 3D path over their whole intervals within
-/// the edge-sharing deviation criterion (`tol * 1e-3`, matching `find_coincident_edge`),
-/// proved by [`Curve::proved_together`].
-fn curves_coincide_within_tol(k: &Kernel, a: &Curve, b: &Curve, tol: f64) -> Result<bool> {
-    let dev_tol = tol * 1.0e-3;
-    if !dev_tol.is_finite() || dev_tol <= 0.0 {
-        return Ok(false);
-    }
-    let ia = a.natural_interval();
-    let ib = b.natural_interval();
-    let a0 = a.evaluate_point(k, ia.evaluate(0.0))?;
-    let a1 = a.evaluate_point(k, ia.evaluate(1.0))?;
-    let b0 = b.evaluate_point(k, ib.evaluate(0.0))?;
-    let b1 = b.evaluate_point(k, ib.evaluate(1.0))?;
-    let forward = a0.distance(b0) <= tol && a1.distance(b1) <= tol;
-    let reversed = a0.distance(b1) <= tol && a1.distance(b0) <= tol;
-    if !forward && !reversed {
-        return Ok(false);
-    }
-    a.proved_together(k, &ia, b, &ib, dev_tol, &[])
 }
 
 #[cfg(test)]
@@ -4589,178 +4512,5 @@ mod tests {
             matches!(&r, Ok((faces, true)) if faces.is_empty()),
             "copy: {r:?}"
         );
-    }
-
-    #[test]
-    fn make_face_with_curves_rejects_sub_tolerance_cylinder_seam_collapse() {
-        use crate::geom::axis2_placement::Axis2Placement;
-        use crate::nurbs::b_spline_surface::SurfParamType;
-        use crate::surface::cone::Cone;
-        use crate::surface::sphere::Sphere;
-        use crate::surface::surface::Surface;
-
-        let mut k = Kernel::default();
-        let mut b = Brep::new_with_infinite_region().unwrap();
-        b.set_editing_enabled(true);
-        let region = b.infinite_region();
-        let mut records = crate::topology::topology::NotifyRecords::new();
-        let mut attrs = AttributeStore::default();
-        let mut env = ed::NotifyEnv {
-            records: &mut records,
-            attributes: &mut attrs,
-            context: None,
-            key_of: &crate::topology::loopuse::notify_ref,
-        };
-
-        // A cylinder whose top and bottom circles are both shorter than the B-rep zone
-        // tolerance drops both circles as non-singular short curves, leaving only the
-        // self-paired seam edge; make_face_with_curves must refuse it before mutating
-        // the B-rep (#31024).
-        let frame = Axis2Placement::IDENTITY;
-        let tiny_cyl = Surface::from(
-            Cone::create_canonical_bounded_cylinder(&k, &frame, 1e-6, 0.0, 360.0, 90.0).unwrap(),
-        );
-        let cyl_dom = tiny_cyl.natural_uv_domain_with_nurb(&k).unwrap();
-        let cyl_trims = tiny_cyl
-            .create_natural_uv_trim_curves(&k, &cyl_dom, SurfParamType::U, false)
-            .unwrap();
-        let cyl_input = FaceCurvesInput {
-            curves_3d: Some(cyl_trims.curves_3d.into_iter().map(Some).collect()),
-            uv_curves: Some(cyl_trims.uv_curves.into_iter().map(Curve::from).collect()),
-            orientations: cyl_trims.orients,
-            loops: vec![4],
-            ..Default::default()
-        };
-        let err = make_face_with_curves(
-            &mut k,
-            &mut b,
-            region,
-            cyl_input,
-            tiny_cyl,
-            &cyl_dom,
-            OrientType::Same,
-            None,
-            &face_ref,
-            &mut env,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.topology_failure(),
-            Some(&TopologyFailure::LoopCollapsesToSeam)
-        );
-        assert_eq!(
-            err.upstream_status(),
-            Some(crate::error::SM_ERR_INVALID_INPUT)
-        );
-        assert_eq!(err.kind(), crate::error::ErrorKind::InvalidInput);
-        assert_eq!(err.operation(), OP);
-        assert!(
-            b.edge_list().is_empty() && b.face_list().is_empty(),
-            "rejected face must not leave partial wire topology in the B-rep"
-        );
-
-        // Two degree-1 splines matching at endpoints and at x = 2, 4, 6 (t = 0.25, 0.5, 0.75)
-        // but diverging by 1.0 at odd x, joined by short connectors (< zone_tol): whole-curve
-        // coincidence must reject pairing them so this valid planar face is accepted.
-        {
-            use crate::nurbs::b_spline_curve::BSplineCurveForm;
-            use crate::primitive::api_curves::{
-                create_canonical_curve, create_line_segment, CanonicalCurveParams,
-            };
-            let knots: Vec<f64> = (0..=8).map(f64::from).collect();
-            let mults = [2, 1, 1, 1, 1, 1, 1, 1, 2];
-            let lower_pts: Vec<Point3> = (0..=8)
-                .map(|i| Point3::new(f64::from(i), 0.0, 0.0))
-                .collect();
-            let upper_pts: Vec<Point3> = (0..=8)
-                .rev()
-                .map(|i| Point3::new(f64::from(i), if i % 2 == 0 { 4e-6 } else { 1.0 }, 0.0))
-                .collect();
-            let lower = Curve::from(
-                create_canonical_curve(&CanonicalCurveParams {
-                    points: &lower_pts,
-                    knots: &knots,
-                    knot_multiplicities: &mults,
-                    weights: None,
-                    degree: 1,
-                    form: BSplineCurveForm::PolylineForm,
-                })
-                .unwrap(),
-            );
-            let right = Curve::from(
-                create_line_segment(Point3::new(8.0, 0.0, 0.0), Point3::new(8.0, 4e-6, 0.0))
-                    .unwrap(),
-            );
-            let upper = Curve::from(
-                create_canonical_curve(&CanonicalCurveParams {
-                    points: &upper_pts,
-                    knots: &knots,
-                    knot_multiplicities: &mults,
-                    weights: None,
-                    degree: 1,
-                    form: BSplineCurveForm::PolylineForm,
-                })
-                .unwrap(),
-            );
-            let left = Curve::from(
-                create_line_segment(Point3::new(0.0, 4e-6, 0.0), Point3::new(0.0, 0.0, 0.0))
-                    .unwrap(),
-            );
-            let saw_plane = Surface::from(Plane::create_canonical(&frame).unwrap());
-            let saw_dom = Extent2d::from_bounds(-1.0, -1.0, 9.0, 2.0);
-            let saw_input = FaceCurvesInput {
-                curves_3d: Some(vec![Some(lower), Some(right), Some(upper), Some(left)]),
-                orientations: vec![OrientType::Same; 4],
-                loops: vec![4],
-                ..Default::default()
-            };
-            let mut b_saw = Brep::new_with_infinite_region().unwrap();
-            b_saw.set_editing_enabled(true);
-            let saw_region = b_saw.infinite_region();
-            let saw_ok = make_face_with_curves(
-                &mut k,
-                &mut b_saw,
-                saw_region,
-                saw_input,
-                saw_plane,
-                &saw_dom,
-                OrientType::Same,
-                None,
-                &face_ref,
-                &mut env,
-            );
-            assert!(
-                saw_ok.is_ok(),
-                "valid sawtooth face with short end connectors must not be rejected: {saw_ok:?}"
-            );
-        }
-
-        // By contrast, a full sphere drops its two truly singular poles (is_degenerate == true)
-        // and keeps its self-paired seam edge; it must still succeed.
-        let sphere = Surface::from(Sphere::create_canonical(&k, &frame, 5.0).unwrap());
-        let sph_dom = sphere.natural_uv_domain_with_nurb(&k).unwrap();
-        let sph_trims = sphere
-            .create_natural_uv_trim_curves(&k, &sph_dom, SurfParamType::U, false)
-            .unwrap();
-        let sph_input = FaceCurvesInput {
-            curves_3d: Some(sph_trims.curves_3d.into_iter().map(Some).collect()),
-            uv_curves: Some(sph_trims.uv_curves.into_iter().map(Curve::from).collect()),
-            orientations: sph_trims.orients,
-            loops: vec![4],
-            ..Default::default()
-        };
-        let ok = make_face_with_curves(
-            &mut k,
-            &mut b,
-            region,
-            sph_input,
-            sphere,
-            &sph_dom,
-            OrientType::Same,
-            None,
-            &face_ref,
-            &mut env,
-        );
-        assert!(ok.is_ok(), "full sphere must still succeed: {ok:?}");
     }
 }
