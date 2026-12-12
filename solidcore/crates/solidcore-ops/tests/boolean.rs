@@ -3777,6 +3777,83 @@ fn two_solids_touching_along_an_edge_survive_a_round_trip_and_booleans() {
     }
 }
 
+/// An open sheet bounded by two half circles and two straight sides. The cubic form has
+/// the same parameterized line, with its control points at thirds.
+fn slot_sheet(a: [f64; 2], b: [f64; 2], cubic: bool) -> Body {
+    let theta = (b[1] - a[1]).atan2(b[0] - a[0]);
+    let r = 0.5;
+    let offset =
+        |[x, y]: [f64; 2], sign: f64| [x - sign * r * theta.sin(), y + sign * r * theta.cos(), 0.0];
+    let cap = |[x, y]: [f64; 2], start| Curve::Arc {
+        center: [x, y, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start,
+        end: start + PI,
+    };
+    let side = |start: [f64; 3], end: [f64; 3]| {
+        if cubic {
+            let points = [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]
+                .into_iter()
+                .map(|t| {
+                    [
+                        start[0] + t * (end[0] - start[0]),
+                        start[1] + t * (end[1] - start[1]),
+                        0.0,
+                        1.0,
+                    ]
+                })
+                .collect();
+            Curve::Nurbs {
+                degree: 3,
+                points,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            }
+        } else {
+            Curve::Line { start, end }
+        }
+    };
+    solidcore_ops::sweep::planar_faces(&[
+        cap(a, theta + PI / 2.0),
+        side(offset(a, -1.0), offset(b, -1.0)),
+        cap(b, theta - PI / 2.0),
+        side(offset(b, 1.0), offset(a, 1.0)),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn planar_slot_union_keeps_the_shared_round_end_with_straight_spline_sides() {
+    all_fixes();
+    for angle in [44.5_f64, 100.0, 134.5] {
+        let theta = angle.to_radians();
+        let end = [2.0 + 2.0 * theta.cos(), 2.0 * theta.sin()];
+        // Two 2 mm legs, a rounded termination, and the difference between the sector
+        // outside the bend and the triangular overlap inside it.
+        let half_angle = theta / 2.0;
+        let want = 4.0 + 0.25 * (PI + half_angle - half_angle.tan());
+        for (cubic_a, cubic_b) in [(false, false), (false, true), (true, false), (true, true)] {
+            let a = slot_sheet([0.0, 0.0], [2.0, 0.0], cubic_a);
+            let b = slot_sheet([2.0, 0.0], end, cubic_b);
+            assert!(a.check(CheckLevel::All).unwrap().is_valid());
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let result = boolean(a, b, BooleanOp::Union);
+            let union = result
+                .unwrap_or_else(|e| {
+                    panic!("{angle} degrees, cubic sides {cubic_a}/{cubic_b}: {e:?}")
+                })
+                .unwrap();
+            assert!(union.check(CheckLevel::All).unwrap().is_valid());
+            let area = union.area(1e-9).unwrap();
+            assert!(
+                near(area, want),
+                "{angle} degrees, cubic sides {cubic_a}/{cubic_b}: {area} != {want}"
+            );
+        }
+    }
+}
+
 /// An 80 x 75 x 48 block (x from 0, y from -75, z from 0) less a stadium through it along y:
 /// two half circles of radius 16 centred at x = 21 and 59, joined by flat sides 32 apart, its
 /// bottom side at z = `bottom`. The stadium's flat bottom meets each half circle at a vertex
