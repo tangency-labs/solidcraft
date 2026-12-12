@@ -578,10 +578,11 @@ fn corner(
 }
 
 /// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`geodesic_offset`]),
-/// within a tenth of `tol`: piece by piece between the curve's joints (its knots as many as its
-/// degree, where its parameter is only continuous: a rational circle's quarters), each piece
-/// interpolated on its own (an interpolating cubic across a joint does not converge to it),
-/// joined end to end on the curve's own parameters.
+/// within a tenth of `tol`: piece by piece between the curve's knots where it is at most once
+/// differentiable (as many as its degree less one: a rational circle's quarters, a cubic fit's
+/// Hermite joints), each piece interpolated on its own (an interpolating cubic does not converge
+/// across a jump in the curve's second derivative), joined end to end on the curve's own
+/// parameters.
 #[allow(clippy::too_many_arguments)]
 fn offset_by_pieces(
     k: &Kernel,
@@ -594,11 +595,13 @@ fn offset_by_pieces(
     tol: f64,
 ) -> Result<Curve> {
     let mut breaks = vec![ivl.min()];
-    if let CurveKind::BSpline(b) = curve.kind() {
-        let (knots, mults) = b.knots(None)?;
-        let degree = b.degree()?;
+    // the knots of the curve's own form (a conic's are its rational quarters'); a kind with none
+    // to read has no joints
+    if let (Ok((knots, mults)), Ok(degree)) = (curve.knots(k, Some(ivl)), curve.degree()) {
         for (kn, m) in knots.into_iter().zip(mults) {
-            if kn > ivl.min() && kn < ivl.max() && m >= degree {
+            // where the curve is at most once differentiable: an interpolating cubic converges
+            // to it only on either side
+            if kn > ivl.min() && kn < ivl.max() && m + 1 >= degree {
                 breaks.push(kn);
             }
         }
