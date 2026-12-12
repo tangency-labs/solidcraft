@@ -2567,6 +2567,15 @@ impl Dialog {
     /// Switch a pattern or Mirror dialog's Object Type (`0` Bodies, `1` Features, `2` Components),
     /// preserving each type's existing picks in `other_objects`.
     fn set_pattern_object_type(&mut self, s: &Session, ty: usize) {
+        // A pattern of components is spaced by distance, not up to a reference: leaving the
+        // reference pick behind would show a picker that changes nothing.
+        if ty == 2 && self.inputs.first().is_some_and(|i| i.accept != selection::OCCURRENCES) {
+            for direction in 0..PATTERN_REFERENCE_LABELS.len() {
+                if self.pattern_reference_input(direction).is_some() {
+                    set_pattern_reference(self, direction, false);
+                }
+            }
+        }
         let Some(inp) = self.inputs.first_mut() else { return };
         let cur = match inp.accept {
             selection::FEATURES => 1,
