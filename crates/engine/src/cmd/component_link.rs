@@ -261,10 +261,12 @@ fn left_out(doc: &Document, comp: u64, link: &DesignLink) -> bool {
 }
 
 /// The Mesh Import feature of the linked component `comp` in `doc` that holds the mesh bodies of
-/// the design `link` names, beside its Import feature ([`set_link_meshes`] makes it). Only a
-/// feature whose file name matches `link.path` counts: a mesh someone inserted in the component
-/// (an STL, a 3MF) names its own file and stays untouched on update or save. Relinking keeps the
-/// feature's file name in sync with `link.path`.
+/// the design `link` names, beside its Import feature ([`set_link_meshes`] makes it). Matches a
+/// feature whose file name matches `link.path` (or the link's Import feature file for session-only
+/// links), with a design-path fallback for 0.62.0 relinked saves whose `MeshImport.file` kept the
+/// previous design name. A mesh someone inserted in the component (an STL, a 3MF) names its own
+/// file and stays untouched on update or save. Relinking keeps the feature's file name in sync with
+/// `link.path`.
 fn mesh_feature_of(doc: &Document, comp: u64, link: &DesignLink) -> Option<u64> {
     link_mesh_feature_in(doc, comp, link).map(|(id, _)| id)
 }
@@ -279,7 +281,10 @@ fn file_name_str(path: &str) -> Option<&str> {
 /// its own file and moved into the linked component, #31094).
 fn is_link_mesh_file(doc: &Document, file: &str, link: &DesignLink) -> bool {
     if link.path.is_empty() {
-        return doc.feature(link.feature).is_some_and(|f| !f.name.is_empty() && f.name == file);
+        return doc.feature(link.feature).is_some_and(|f| match &f.kind {
+            FeatureKind::Import { file: import_file, .. } => file_name_str(import_file).is_some_and(|name| file_name_str(file) == Some(name)),
+            _ => false,
+        });
     }
     let Some(link_name) = file_name_str(&link.path) else {
         return false;
@@ -7465,6 +7470,10 @@ fn take_design(
     let mut unmatched_slots: Option<Vec<bool>> = None;
     let (old_names, other_bodies) = feature_body_context(s, link.feature);
     let mut unpinned_inherited = if old_names.is_empty() { realign_unpinned_inherited(&s.doc, &inherited, &sf.body_names) } else { None };
+    let cname = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
+    // Update the link's Mesh Import before overwriting `link.feature`'s Import.file (session-only
+    // links with empty `link.path` match their Mesh Import against the pre-relink Import.file).
+    set_link_meshes(s, comp, link, &cname, &file.display().to_string(), meshes)?;
     if let Some(f) = s.doc_mut().feature_mut(link.feature) {
         // Both name modes start by preserving surviving bodies' assembly names and overrides; `sync`
         // renames them to the new source's names below.
@@ -7517,8 +7526,6 @@ fn take_design(
         f.link_faces = faces;
     }
     remove_stale_body_properties(s.doc_mut(), link.feature, &removed, &other_bodies);
-    let cname = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
-    set_link_meshes(s, comp, link, &cname, &file.display().to_string(), meshes)?;
     s.doc_mut().links.insert(
         comp,
         DesignLink {
@@ -9532,6 +9539,131 @@ mod tests {
         run(&mut host, "component.relink", json!({"component": inline_comp, "path": v2}));
         assert!(host.doc.feature(inline_mesh).is_none(), "session link mesh should be removed on relink to meshless file");
         assert_eq!(host.doc.feature(host_handle).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap())), before_host_handle);
+    }
+
+    /// A design saved by 0.62.0 after relinking `a.sc` -> `b.sc` with identical meshes kept
+    /// `MeshImport.file` as `a.sc`. Update Links must still find and reuse/repair or remove that
+    /// feature so `b.sc` never gains a duplicate MeshImport (#31094).
+    #[test]
+    fn update_links_keeps_one_mesh_import_for_0_62_relinked_design() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a_sc, b_sc, chip_stl, chip2_stl, handle_stl) = (
+            dir.path().join("a.sc"),
+            dir.path().join("b.sc"),
+            dir.path().join("Chip.stl"),
+            dir.path().join("Chip2.stl"),
+            dir.path().join("Handle.stl"),
+        );
+        std::fs::write(&chip_stl, tetra_stl().replace("10", "20")).unwrap();
+        std::fs::write(&chip2_stl, tetra_stl().replace("10", "30")).unwrap();
+        std::fs::write(&handle_stl, tetra_stl()).unwrap();
+        let save_design = |path: &std::path::Path, length: f64, mesh: Option<&std::path::Path>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": length, "width": 20, "height": 2, "body_name": "Door"}));
+            if let Some(mesh) = mesh {
+                run(&mut s, "file.insert_mesh", json!({"path": mesh}));
+            }
+            run(&mut s, "file.save", json!({"path": path}));
+        };
+        let comp_mesh_ids = |s: &Session, comp: u64| -> Vec<u64> {
+            s.doc.features.iter().filter(|f| f.component == comp && matches!(f.kind, FeatureKind::MeshImport { .. })).map(|f| f.id).collect()
+        };
+
+        save_design(&a_sc, 10.0, Some(&chip_stl));
+        save_design(&b_sc, 12.0, Some(&chip_stl));
+
+        let mut assembly = Session::default();
+        let comp = run(&mut assembly, "component.insert_design", json!({"path": a_sc}))["component"].as_u64().unwrap();
+        run(&mut assembly, "component.relink", json!({"component": comp, "path": b_sc}));
+        let link_mesh_id = mesh_feature_of(&assembly.doc, comp, &assembly.doc.links[&comp]).unwrap();
+
+        // Simulate a 0.62.0 save: `link.path` is `b.sc`, while `MeshImport.file` stayed `a.sc`.
+        let set_stale_file = |s: &mut Session| {
+            if let Some(FeatureKind::MeshImport { file, .. }) = s.doc_mut().feature_mut(link_mesh_id).map(|f| &mut f.kind) {
+                *file = a_sc.display().to_string();
+            }
+        };
+        set_stale_file(&mut assembly);
+
+        // 1. Update with unchanged meshes repairs `file` to `b.sc` and keeps a single MeshImport.
+        save_design(&b_sc, 14.0, Some(&chip_stl));
+        run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!(comp_mesh_ids(&assembly, comp), vec![link_mesh_id]);
+        let FeatureKind::MeshImport { file, .. } = &assembly.doc.feature(link_mesh_id).unwrap().kind else { panic!() };
+        assert_eq!(file_name_str(file), Some("b.sc"));
+
+        // 2. Update with changed meshes replaces the same MeshImport without duplicating it.
+        set_stale_file(&mut assembly);
+        save_design(&b_sc, 16.0, Some(&chip2_stl));
+        run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!(comp_mesh_ids(&assembly, comp), vec![link_mesh_id]);
+        let FeatureKind::MeshImport { file, .. } = &assembly.doc.feature(link_mesh_id).unwrap().kind else { panic!() };
+        assert_eq!(file_name_str(file), Some("b.sc"));
+
+        // 3. Update when `b.sc` drops its mesh deletes the legacy link MeshImport while keeping a user mesh.
+        set_stale_file(&mut assembly);
+        let handle = run(&mut assembly, "file.insert_mesh", json!({"path": handle_stl}))["feature"].as_u64().unwrap();
+        run(&mut assembly, "component.move_features", json!({"features": [handle], "component": comp}));
+        save_design(&b_sc, 18.0, None);
+        run(&mut assembly, "component.update_links", json!({}));
+        assert_eq!(comp_mesh_ids(&assembly, comp), vec![handle]);
+    }
+
+    /// Unnamed session-only `component.insert_design` (`document` without `name`) stores
+    /// `"the design"` as `Import.file` and `MeshImport.file`. Relinking it to a source with or
+    /// without meshes replaces or removes the link's own MeshImport while leaving a user-moved
+    /// mesh untouched (#31094).
+    #[test]
+    fn relink_unnamed_session_link_replaces_or_removes_own_mesh_and_keeps_user_mesh() {
+        let dir = tempfile::tempdir().unwrap();
+        let (b_sc, chip_stl, chip2_stl, handle_stl) =
+            (dir.path().join("b.sc"), dir.path().join("Chip.stl"), dir.path().join("Chip2.stl"), dir.path().join("Handle.stl"));
+        std::fs::write(&chip_stl, tetra_stl().replace("10", "20")).unwrap();
+        std::fs::write(&chip2_stl, tetra_stl().replace("10", "30")).unwrap();
+        std::fs::write(&handle_stl, tetra_stl()).unwrap();
+        let save_b = |mesh: Option<&std::path::Path>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 2, "body_name": "Door"}));
+            if let Some(mesh) = mesh {
+                run(&mut s, "file.insert_mesh", json!({"path": mesh}));
+            }
+            run(&mut s, "file.save", json!({"path": b_sc}));
+        };
+
+        let mut src = Session::default();
+        run(&mut src, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "Part"}));
+        run(&mut src, "file.insert_mesh", json!({"path": chip_stl}));
+        let src_json = serde_json::to_string(&*src.doc).unwrap();
+
+        // Case 1: relink unnamed session link to a file WITH meshes.
+        save_b(Some(&chip2_stl));
+        let mut host = Session::default();
+        let comp = run(&mut host, "component.insert_design", json!({"document": &src_json}))["component"].as_u64().unwrap();
+        let session_mesh = mesh_feature_of(&host.doc, comp, &host.doc.links[&comp]).expect("unnamed session link mesh should be found");
+        let handle = run(&mut host, "file.insert_mesh", json!({"path": handle_stl}))["feature"].as_u64().unwrap();
+        run(&mut host, "component.move_features", json!({"features": [handle], "component": comp}));
+        let before_handle = host.doc.feature(handle).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap()));
+
+        run(&mut host, "component.relink", json!({"component": comp, "path": b_sc}));
+        let comp_meshes: Vec<_> =
+            host.doc.features.iter().filter(|f| f.component == comp && matches!(f.kind, FeatureKind::MeshImport { .. })).map(|f| f.id).collect();
+        assert_eq!(comp_meshes, vec![session_mesh, handle]);
+        let FeatureKind::MeshImport { file, .. } = &host.doc.feature(session_mesh).unwrap().kind else { panic!() };
+        assert_eq!(file_name_str(file), Some("b.sc"));
+        assert_eq!(host.doc.feature(handle).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap())), before_handle);
+
+        // Case 2: relink unnamed session link to a file WITHOUT meshes.
+        save_b(None);
+        let mut host2 = Session::default();
+        let comp2 = run(&mut host2, "component.insert_design", json!({"document": &src_json}))["component"].as_u64().unwrap();
+        let session_mesh2 = mesh_feature_of(&host2.doc, comp2, &host2.doc.links[&comp2]).expect("unnamed session link mesh should be found");
+        let handle2 = run(&mut host2, "file.insert_mesh", json!({"path": handle_stl}))["feature"].as_u64().unwrap();
+        run(&mut host2, "component.move_features", json!({"features": [handle2], "component": comp2}));
+        let before_handle2 = host2.doc.feature(handle2).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap()));
+
+        run(&mut host2, "component.relink", json!({"component": comp2, "path": b_sc}));
+        assert!(host2.doc.feature(session_mesh2).is_none(), "unnamed session link mesh should be removed on relink to meshless file");
+        assert_eq!(host2.doc.feature(handle2).map(|f| (f.component, serde_json::to_value(&f.kind).unwrap())), before_handle2);
     }
 
     /// A joint referencing a positional tie-numbered linked face (`F<id>:link:<hash>#<k>`) must
