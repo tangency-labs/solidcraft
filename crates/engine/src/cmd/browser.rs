@@ -476,6 +476,11 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     for child in d.browser_groups.iter_mut().filter(|c| c.parent == Some(id)) {
         child.parent = g.parent;
     }
+    // The holder's list may name an item of the group already (a folder order set while it was
+    // grouped): it comes out once, where the group was.
+    if let Some(list) = holder_list(d, g.component, &g.folder, g.parent) {
+        list.retain(|e| !inside.contains(e));
+    }
     if let Some(list) = holder_list(d, g.component, &g.folder, g.parent)
         && let Some(at) = list.iter().position(|e| *e == BrowserEntry::Group(id))
     {
@@ -6209,6 +6214,24 @@ mod tests {
         group(&mut s, &bodies[1]);
         run(&mut s, "browser.ungroup", json!({"group": first}));
         assert_eq!(group(&mut s, &bodies[2])["name"], "Group3");
+    }
+
+    /// A body that a folder order names while it sits in a group comes out of the group once on
+    /// ungroup, where the group was: it was listed twice until the design was opened again.
+    #[test]
+    fn ungrouping_an_item_the_folder_order_also_names_lists_it_once() {
+        let mut s = Session::default();
+        for x in [0, 20] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        }
+        let [a, b] = [names(&s)[0].clone(), names(&s)[1].clone()];
+        let g = run(&mut s, "browser.group", json!({"folder": "bodies", "items": [a.clone()]}))["group"].as_u64().unwrap();
+        run(&mut s, "browser.order", json!({"folder": "bodies", "order": [b.clone(), a.clone()]}));
+        run(&mut s, "browser.ungroup", json!({"group": g}));
+        let live = s.doc.ordered_entries(0, "bodies", None);
+        assert_eq!(live.iter().filter(|e| e.as_item() == Some(a.as_str())).count(), 1, "{live:?}");
+        let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(reopened.ordered_entries(0, "bodies", None), live, "the same order once opened again");
     }
 
     #[test]
