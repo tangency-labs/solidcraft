@@ -510,3 +510,83 @@ fn a_geodesic_end_is_the_ruling_end_and_carries_the_tangent() {
     }
     assert!(zs.iter().any(|z| *z > 6.0) && zs.iter().any(|z| *z < 4.0));
 }
+
+/// A geodesic shorter than the settling of its ends (a thousandth up the cylinder's ruling from
+/// its middle, at a tolerance of 0.02) runs all its length inside the box: it is that piece of
+/// the ruling, not refused as leaving the box at its start.
+#[test]
+fn a_geodesic_shorter_than_its_settling_runs_its_length() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 5.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        0.001,
+        0.02,
+    )
+    .unwrap();
+    let ivl = g.curve.natural_interval();
+    assert!((ivl.max() - 0.001).abs() <= 1e-12, "{ivl:?}");
+    let end = g.curve.evaluate_point(&k, ivl.max()).unwrap();
+    assert!(end.distance(Vec3::new(5.0, 0.0, 5.001)) <= 1e-9, "{end:?}");
+}
+
+/// A geodesic from a millionth below the wall's top, straight up, asked 100 000 long at a
+/// tolerance of 1e-7: its first steps (6250 long) cross the top a sixth of a billionth of the
+/// way along, nearer than the knots' margin; it still stops there, a millionth long.
+#[test]
+fn a_geodesic_a_sliver_from_the_box_stops_at_its_side() {
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let g = geodesic_from(
+        &k,
+        &s,
+        &dom,
+        Vec3::new(5.0, 0.0, 10.0 - 1e-6),
+        Vec3::new(0.0, 0.0, 1.0),
+        100_000.0,
+        1e-7,
+    )
+    .unwrap();
+    let ivl = g.curve.natural_interval();
+    assert!((ivl.max() - 1e-6).abs() <= 1e-8, "{ivl:?}");
+    let end = g.curve.evaluate_point(&k, ivl.max()).unwrap();
+    assert!(end.distance(Vec3::new(5.0, 0.0, 10.0)) <= 1e-8, "{end:?}");
+}
+
+/// The Runge-Kutta march polls the kernel at every step (its analytic evaluations take none):
+/// the helix 8 long polls at least once per step of its first settled shot (16 steps, doubled
+/// at least once), and a tank of fuel that runs out within the march stops the geodesic as out
+/// of fuel, a cancelled kernel as cancelled.
+#[test]
+fn the_march_polls_cancellation_and_fuel() {
+    use crate::kernel::CancelToken;
+    let mut k = Kernel::default();
+    let (s, dom) = wall(&mut k);
+    let a = std::f64::consts::FRAC_PI_6;
+    let shoot = |k: &Kernel| {
+        geodesic_from(
+            k,
+            &s,
+            &dom,
+            Vec3::new(5.0, 0.0, 1.0),
+            Vec3::new(0.0, det::cos(a), det::sin(a)),
+            8.0,
+            1e-7,
+        )
+    };
+    let count = CancelToken::after_polls(u64::MAX);
+    k.set_cancel_token(count.clone());
+    shoot(&k).unwrap();
+    let polls = count.polls().unwrap();
+    assert!(polls >= 48, "{polls}");
+    k.set_cancel_token(CancelToken::with_fuel(polls / 2));
+    assert!(matches!(shoot(&k), Err(SolidError::OutOfFuel { .. })));
+    let stop = CancelToken::new();
+    stop.cancel();
+    k.set_cancel_token(stop);
+    assert!(matches!(shoot(&k), Err(SolidError::Cancelled { .. })));
+}
