@@ -375,8 +375,8 @@ mod tests {
         entries.retain(|i| i.id != "-");
         // App menu 2 + Quit; File: New, New Drawing, New Part, New Assembly, New Drawing File, Open,
         // 1 recent, Clear, 3 inserts, Save, Save As, Save All, Revert, JSON, Verify Signature,
-        // 9 exports, Properties; Edit 2; Window 1; Help 7.
-        assert_eq!(entries.len(), 3 + 8 + 3 + 5 + 1 + 9 + 1 + 2 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
+        // 9 exports, Properties; Edit 2; Window 1; Help 8 (with Versions).
+        assert_eq!(entries.len(), 3 + 8 + 3 + 5 + 1 + 9 + 1 + 2 + 1 + 8, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
         for item in &entries {
             assert!(entry_of(&item.id, item.params.as_ref()).is_some(), "`{}` {:?} runs nothing", item.id, item.params);
         }
