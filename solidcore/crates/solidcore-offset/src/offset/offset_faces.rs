@@ -1638,6 +1638,7 @@ fn recut_drafted_flat(
     face: FaceId,
     point: crate::math::Vec3,
     plan: DraftRim,
+    definition: Option<&crate::offset::draft::definition::DraftDefinition>,
 ) -> Result<bool> {
     use crate::boolean::api_brep::boolean_with_options;
     use crate::boolean::merge::MergeOptions;
@@ -1872,6 +1873,14 @@ fn recut_drafted_flat(
     for a in wall_attributes {
         result.add_attribute(EntityRef::Face(section), a)?;
     }
+    if let Some(definition) = definition {
+        let face = result.face_mut(section)?;
+        let Some(surface) = face.surface.as_mut() else {
+            return Ok(false);
+        };
+        definition.recertify(k, surface)?;
+        surface.set_draft_definition(definition.clone());
+    }
     *b = result;
     Ok(true)
 }
@@ -1883,9 +1892,10 @@ fn apply_draft_rim(
     face: FaceId,
     point: crate::math::Vec3,
     plan: DraftRim,
+    definition: Option<&crate::offset::draft::definition::DraftDefinition>,
 ) -> Result<()> {
     if b.with_rollback_untouched(
-        |b| recut_drafted_flat(k, b, face, point, plan),
+        |b| recut_drafted_flat(k, b, face, point, plan, definition),
         |r| matches!(r, Ok(true)),
     )? {
         Ok(())
@@ -3296,14 +3306,18 @@ impl OffsetFacesExecutive {
         let SurfaceKind::Plane(plane) = surface.kind() else {
             return self.move_onto(k, b, faces, surfaces);
         };
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
         let point = plane.position().origin();
         let Some(plan) = draft_rim(k, b, *face, point, plane.evaluate_normal())? else {
             return self.move_onto(k, b, faces, surfaces);
         };
-        self.refusal = OffsetFacesRefusal::None;
-        self.reason.clear();
-        self.followed = 0;
-        apply_draft_rim(k, b, *face, point, plan)
+        let definition = match surface.procedural_blend() {
+            Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => Some(draft),
+            _ => None,
+        };
+        apply_draft_rim(k, b, *face, point, plan, definition)
     }
 
     /// [`Self::move_onto`] with `feature`, which the move passes whole
@@ -4590,8 +4604,7 @@ mod tests {
         b
     }
 
-    #[test]
-    fn a_certified_draft_rim_restores_the_body_on_late_chord_refusal() {
+    fn draft_rim_fixture() -> (Kernel, Brep, FaceId, Surface) {
         use crate::boolean::api_brep::boolean_difference;
         use crate::kernel::UpstreamFixes;
         use crate::offset::draft::{draft_surface, Draft};
@@ -4603,7 +4616,7 @@ mod tests {
         }
         let cylinder = create_cylinder(&mut k, Vec3::ZERO, 20.5, 36.0).unwrap();
         let cutter = create_box(&mut k, Point3::new(-30.0, 11.0, -5.0), 60.0, 20.0, 50.0).unwrap();
-        let mut b = boolean_difference(&mut k, cylinder, cutter).unwrap();
+        let b = boolean_difference(&mut k, cylinder, cutter).unwrap();
         let face = *b
             .face_list()
             .iter()
@@ -4621,6 +4634,56 @@ mod tests {
         )
         .unwrap();
         let surface = draft_surface(&k, &b, face, &draft).unwrap().unwrap();
+        (k, b, face, surface)
+    }
+
+    #[test]
+    fn draft_rim_classification_error_clears_previous_diagnostics() {
+        let (mut k, mut b, _, surface) = draft_rim_fixture();
+        let mut executive = OffsetFacesExecutive::new();
+        let _ = executive.refuse(OffsetFacesRefusal::Unsupported, "previous refusal", None);
+        executive.followed = 1;
+        let stamps = b.write_stamps();
+        assert!(executive
+            .move_draft_onto(&mut k, &mut b, &[FaceId::from_index(999)], vec![surface])
+            .is_err());
+        assert_eq!(executive.refusal(), OffsetFacesRefusal::None);
+        assert!(executive.reason().is_empty());
+        assert_eq!(executive.followed_blends(), 0);
+        assert_eq!(b.write_stamps(), stamps);
+    }
+
+    #[test]
+    fn draft_rim_keeps_a_certified_definition_on_the_recut_face() {
+        use crate::surface::procedural_blend::convert::{draft_rebuild, draft_to_record};
+
+        let (mut k, mut b, face, surface) = draft_rim_fixture();
+        let original = draft_to_record(&k, &surface).unwrap();
+        OffsetFacesExecutive::new()
+            .move_draft_onto(&mut k, &mut b, &[face], vec![surface])
+            .unwrap();
+        let mut records = b.face_list().iter().filter_map(|&f| {
+            let s = crate::topology::face::p2::surface(&b, f).unwrap()?;
+            s.procedural_blend()
+                .map(|_| draft_to_record(&k, s).unwrap())
+        });
+        let actual = records
+            .next()
+            .expect("the recut face lost its Draft definition");
+        assert!(records.next().is_none());
+        assert_eq!(actual.source, original.source);
+        assert_eq!(actual.outward, original.outward);
+        assert_eq!(actual.angle, original.angle);
+        assert_eq!(actual.neutral_origin, original.neutral_origin);
+        assert_eq!(actual.neutral_normal, original.neutral_normal);
+        assert_eq!(actual.pull, original.pull);
+        let rebuilt = draft_rebuild(&k, &actual).unwrap();
+        assert_eq!(draft_to_record(&k, &rebuilt).unwrap(), actual);
+    }
+
+    #[test]
+    fn a_certified_draft_rim_restores_the_body_on_late_chord_refusal() {
+        let (mut k, mut b, face, surface) = draft_rim_fixture();
         let SurfaceKind::Plane(plane) = surface.kind() else {
             panic!("the drafted flat must remain planar");
         };
@@ -4633,13 +4696,13 @@ mod tests {
         // ask for a chord endpoint off the cap. The unwrapped edit must reach Slice, which
         // takes its input B-rep; an earlier gate would leave the trial's faces in place.
         plan.ends[0].z -= 1.0;
-        assert!(!recut_drafted_flat(&mut k, &mut trial, face, point, plan).unwrap());
+        assert!(!recut_drafted_flat(&mut k, &mut trial, face, point, plan, None).unwrap());
         assert!(trial.face_list().is_empty(), "refused before slicing");
 
         let mut plan = draft_rim(&k, &b, face, point, normal).unwrap().unwrap();
         plan.ends[0].z -= 1.0;
         let stamps = b.write_stamps();
-        let refusal = apply_draft_rim(&mut k, &mut b, face, point, plan).unwrap_err();
+        let refusal = apply_draft_rim(&mut k, &mut b, face, point, plan, None).unwrap_err();
         assert!(matches!(
             refusal.offset_failure(),
             Some(OffsetFailure::ReachUncertified { face: refused }) if *refused == face
