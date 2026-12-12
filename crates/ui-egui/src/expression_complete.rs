@@ -158,6 +158,21 @@ fn visible_popup(ctx: &egui::Context, editor: egui::Id) -> Option<Popup> {
         .filter(|p| p.editor == editor && p.count > 0 && !p.dismissed && p.frame.saturating_add(1) >= ctx.cumulative_frame_nr())
 }
 
+/// A popup lies outside the draft row. Its click still belongs to the editor,
+/// whether press and release arrive together or on separate frames.
+pub(crate) fn picking_suggestion(ctx: &egui::Context, editor: egui::Id) -> bool {
+    let pending = editor.with("completion_picked_by_press");
+    if ctx.data(|d| d.get_temp::<bool>(pending)).is_some() && ctx.input(|i| i.pointer.primary_released()) {
+        return true;
+    }
+    pressed_suggestion(ctx, editor).is_some()
+}
+
+fn pressed_suggestion(ctx: &egui::Context, editor: egui::Id) -> Option<usize> {
+    let pos = ctx.input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten())?;
+    visible_popup(ctx, editor)?.rows.iter().position(|r| r.contains(pos))
+}
+
 /// Suppress the transient parser message only while browsing a prefix with children.
 pub(crate) fn navigating(ctx: &egui::Context, editor: egui::Id) -> bool {
     visible_popup(ctx, editor).is_some_and(|p| p.word.ends_with('.'))
@@ -210,9 +225,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     // A press on a suggestion takes the focus from the editor before the list can see it
     // clicked, and the editor then gives up what was typed (#3257). The press picks the
     // suggestion under it, and the editor gets its focus back below.
-    let pressed_row = ctx
-        .input(|i| i.pointer.primary_pressed().then(|| i.pointer.interact_pos()).flatten())
-        .and_then(|at| ctx.data(|d| d.get_temp::<Popup>(popup_id())).filter(|p| p.editor == resp.id)?.rows.iter().position(|r| r.contains(at)));
+    let pressed_row = pressed_suggestion(&ctx, resp.id);
     // Its release is a click away from the editor, which gives up the focus again: take it back,
     // and don't let the list take that release as a click on another row.
     let picked_by_press = resp.id.with("completion_picked_by_press");
@@ -379,7 +392,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + pick.chars().count()))));
     state.store(&ctx, resp.id);
     resp.request_focus();
-    if pressed_row.is_some() {
+    if pressed_row.is_some() && !ctx.input(|i| i.pointer.primary_released()) {
         ctx.data_mut(|d| d.insert_temp(picked_by_press, true));
     }
     // Do not leave the accepted popup owning Enter on the next frame.
@@ -565,6 +578,41 @@ mod tests {
         assert!(e.leaked.is_empty());
         assert_eq!(e.cursor(), e.text.chars().count());
         assert!(e.ctx.memory(|m| m.has_focus(e.id)));
+    }
+
+    #[test]
+    fn picking_a_parameter_keeps_the_add_row_open_for_more_arithmetic() {
+        for separate_frames in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap();
+            h.app.run("parameters.add", json!({"name":"servo.hole","expression":"4 mm"})).unwrap();
+            h.run(&json!([
+                {"start":"parameters.change"}, {"click":{"handle":"dialog:table:user:add"}},
+                {"text":"drill_fit"}, {"key":"Enter"}, {"text":"servo."}
+            ]))
+            .unwrap();
+            h.frames(4);
+            let pos = h.ctx.data(|d| d.get_temp::<Popup>(popup_id())).unwrap().rows[0].center();
+            h.app.synthetic.push(egui::Event::PointerMoved(pos));
+            h.frame();
+            for pressed in [true, false] {
+                h.app.synthetic.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                if separate_frames || !pressed {
+                    h.frame();
+                }
+            }
+            h.frames(3);
+            assert!(h.app.session.doc.param("drill_fit").is_none(), "completion must not commit the draft");
+            h.run(&json!([{"text":" + 0.2 mm"}, {"key":"Enter"}])).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.session.doc.param("drill_fit").unwrap().expr, "servo.hole + 0.2 mm");
+        }
     }
 
     #[test]
