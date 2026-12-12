@@ -146,14 +146,14 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
     if opts.mode == ExtendMode::Law && ruling_angle(opts.angle).is_none() {
         return Err(KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()));
     }
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::brep_record_ref(body)?;
     if opts.mode == ExtendMode::Law {
         // The usual refusals: edges between two faces, edges of holes.
-        let picked = picked_edges(&record, body.size(), at)?;
+        let picked = picked_edges(record, body.size(), at)?;
         let edges: BTreeSet<usize> = picked.iter().map(|(e, _)| *e).collect();
         return match opts.limit {
             ExtendLimit::Distance(d) => law(body, at, edges.len(), opts.angle, d),
-            ExtendLimit::UpTo(tool) => law_up_to(body, at, &record, &edges, opts.angle, tool),
+            ExtendLimit::UpTo(tool) => law_up_to(body, at, record, &edges, opts.angle, tool),
             ExtendLimit::UpToBody(target) => law_up_to_body(body, at, &edges, opts.angle, target),
             // Refused above: a strip leaving the surface has no point of its bounds to stop at.
             ExtendLimit::Bounds => Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
@@ -162,11 +162,11 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
     // A plane's straight edges pushed out with their neighbours lengthened: the exact planar
     // extension (what designs saved before the other modes build).
     if let (ExtendMode::Natural, ExtendLimit::Distance(d), true) = (opts.mode, opts.limit, opts.neighbours)
-        && plain_planar(&record)
+        && plain_planar(record)
     {
         return crate::surfaces::extend(body, at, d);
     }
-    let picked = picked_edges(&record, body.size(), at)?;
+    let picked = picked_edges(record, body.size(), at)?;
     match opts.limit {
         ExtendLimit::Bounds => {
             let faces: BTreeSet<usize> = picked.iter().map(|(_, f)| *f).collect();

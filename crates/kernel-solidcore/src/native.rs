@@ -158,7 +158,26 @@ pub fn brep_record(body: &Body) -> Result<solidcore_record::brep::Brep> {
     if body.mesh.is_some() {
         return Err(invalid("mesh bodies are source blobs, not B-rep"));
     }
+    #[cfg(test)]
+    RECORD_COPIES.with(|n| n.set(n.get() + 1));
     Ok(body.record().clone())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: how many records [`brep_record`] copied on this thread.
+    static RECORD_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`brep_record`] borrowed from the body rather than copied, for a caller that only reads it:
+/// the same record, the same refusal, and the read counted where it was asked, as there.
+#[track_caller]
+pub(crate) fn brep_record_ref(body: &Body) -> Result<&solidcore_record::brep::Brep> {
+    let _span = solidcraft_profile::span("kernel", "brep_record");
+    if body.mesh.is_some() {
+        return Err(invalid("mesh bodies are source blobs, not B-rep"));
+    }
+    Ok(body.record())
 }
 
 /// [`brep_record`] shared with the body rather than copied: the record the body holds.
@@ -746,5 +765,95 @@ mod tests {
         body.regularization_protected = true;
         let restored = decode_native_body(&encode_native_body(&body).unwrap()).unwrap();
         equal(&body, &restored);
+    }
+
+    /// #28645: the callers that only read a body's record borrow it ([`brep_record_ref`]) where
+    /// they copied it ([`brep_record`]).
+    mod borrowed_record {
+        use super::*;
+
+        fn copies() -> usize {
+            RECORD_COPIES.with(std::cell::Cell::get)
+        }
+
+        /// `edge_path` before #28645, on a copy of the record.
+        fn edge_path_copied(body: &Body, edge: usize) -> Result<Vec<crate::PathSeg>> {
+            let record = brep_record(body)?;
+            let e = record.edges.get(edge).ok_or_else(|| crate::KernelError::Invalid(format!("the body has no edge {edge}")))?;
+            crate::curve_path(e.parameters(), e.interval)
+        }
+
+        /// `validity`'s record check and `largest_gap` before #28645, on a copy of the record.
+        fn checks_copied(body: &Body) -> String {
+            let record = brep_record(body).map_err(|e| e.to_string());
+            let checked = record.as_ref().map_err(Clone::clone).and_then(|r| {
+                solidcore_ops::record_check::validate_built(r).map_err(|e| format!("structure: {e}"))?;
+                solidcore_ops::record_check::agreement(r).map_err(|e| format!("geometry: {e}"))
+            });
+            let gap = record.and_then(|r| solidcore_ops::record_check::largest_gap(&r).map_err(|e| e.to_string()));
+            let gap = gap.map(|g| g.map(|g| g.gap.to_bits()));
+            format!("{checked:?} {gap:?}")
+        }
+
+        fn checks(body: &Body) -> String {
+            let gap = crate::largest_gap(body).map(|g| g.map(f64::to_bits));
+            format!("{:?} {gap:?}", crate::validity(body).record)
+        }
+
+        fn bodies() -> Vec<Body> {
+            let cube = crate::box_solid(Vec3::ZERO, Vec3::new(40., 30., 10.)).unwrap();
+            let rounded = crate::fillet(&cube, &[Vec3::new(20., 0., 10.)], 2.).unwrap();
+            let mut out = vec![cube, rounded, crate::sphere(Vec3::ZERO, 12.).unwrap(), crate::torus(Vec3::ZERO, 20., 4.).unwrap()];
+            // Boxes with a hole somewhere in them, from a fixed seed.
+            let mut seed = 28645u64;
+            let mut next = || {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (seed >> 11) as f64 / (1u64 << 53) as f64
+            };
+            for _ in 0..4 {
+                let (l, w) = (20. + 40. * next(), 20. + 40. * next());
+                let plate = crate::box_solid(Vec3::ZERO, Vec3::new(l, w, 5. + 10. * next())).unwrap();
+                let at = Vec3::new(5. + (l - 10.) * next(), 5. + (w - 10.) * next(), -1.);
+                let bore = crate::cylinder(at, Vec3::Z, 1. + 2. * next(), 30.).unwrap();
+                out.push(crate::boolean(&plate, &bore, crate::BoolOp::Cut).unwrap().unwrap());
+            }
+            out
+        }
+
+        #[test]
+        fn read_only_callers_answer_as_before_without_copying_the_record() {
+            let mesh = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+            let mut bodies = bodies();
+            bodies.push(mesh);
+            let (mut old, mut new, mut expected) = (0, 0, 0);
+            for body in &bodies {
+                // A copy per edge read and one per check; none of a mesh body, refused first.
+                if !body.is_mesh() {
+                    expected += body.record().edges.len() + 2;
+                }
+                // The body's own record, not a copy; a mesh body refused in the same words.
+                match (brep_record_ref(body), brep_record(body)) {
+                    (Ok(r), Ok(copy)) => assert!(std::ptr::eq(r, body.record()) && *r == copy),
+                    (r, copy) => assert_eq!(format!("{:?}", r.map(|_| ())), format!("{:?}", copy.map(|_| ()))),
+                }
+                // Every edge, and one past the last.
+                for e in 0..=body.record().edges.len() {
+                    let before = copies();
+                    let was = format!("{:?}", edge_path_copied(body, e));
+                    old += copies() - before;
+                    let before = copies();
+                    assert_eq!(format!("{:?}", crate::edge_path(body, e)), was, "edge {e}");
+                    new += copies() - before;
+                }
+                let before = copies();
+                let was = checks_copied(body);
+                old += copies() - before;
+                let before = copies();
+                assert_eq!(checks(body), was);
+                new += copies() - before;
+            }
+            assert!(expected > 50, "{expected}");
+            assert_eq!((old, new), (expected, 0));
+        }
     }
 }

@@ -471,7 +471,7 @@ fn cut_by(x: &Body, tool: &SplitTool, keep: TrimKeep, extend: bool, name: &str) 
 /// A point in the middle of the boundary edge of `x` nearest the tool: of the record's edges
 /// that one face uses once, the one whose middle (half-way along its interval) is nearest.
 fn nearest_boundary_edge(x: &Body, side: &ToolSide) -> Result<Vec3> {
-    let record = crate::native::brep_record(x)?;
+    let record = crate::native::brep_record_ref(x)?;
     let mut best: Option<(f64, Vec3)> = None;
     for e in record.edges.iter().filter(|e| e.uses.len() == 1) {
         let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("trim: an edge's curve: {err}")))?;

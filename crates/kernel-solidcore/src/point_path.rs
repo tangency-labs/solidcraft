@@ -237,7 +237,7 @@ const MAX_EDGE_SEGS: usize = 1000;
 /// intersection curve, which the record holds only as its surfaces and a leader near it, is
 /// refused.
 pub fn edge_path(body: &Body, edge: usize) -> Result<Vec<PathSeg>> {
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::brep_record_ref(body)?;
     let e = record.edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {edge}")))?;
     curve_path(e.parameters(), e.interval)
 }

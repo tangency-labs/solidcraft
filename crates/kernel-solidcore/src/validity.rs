@@ -2,13 +2,14 @@
 //! result: the schema 4 record's structure and geometry (`Brep::validate`, `check_geometry`),
 //! and SMLib's own check of the same record.
 
-use crate::{Body, brep_record};
+use crate::Body;
+use crate::native::brep_record_ref;
 
 pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
 
 /// Runs every validity check this build has on `body`.
 pub fn validity(body: &Body) -> Validity {
-    let record = brep_record(body).map_err(|e| e.to_string());
+    let record = brep_record_ref(body).map_err(|e| e.to_string());
     let checked = record.as_ref().map_err(Clone::clone).and_then(|r| {
         solidcore_ops::record_check::validate_built(r).map_err(|e| format!("structure: {e}"))?;
         solidcore_ops::record_check::agreement(r).map_err(|e| format!("geometry: {e}"))
@@ -27,8 +28,8 @@ pub fn validity(body: &Body) -> Validity {
 /// The record cannot be made, or the check refuses it other than by a gap (a point it cannot
 /// evaluate, a loop that runs the wrong way).
 pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
-    let record = brep_record(body).map_err(|e| e.to_string())?;
-    solidcore_ops::record_check::largest_gap(&record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
+    let record = brep_record_ref(body).map_err(|e| e.to_string())?;
+    solidcore_ops::record_check::largest_gap(record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
 }
 
 fn smlib_validity(body: &Body) -> Option<SmlibCheck> {

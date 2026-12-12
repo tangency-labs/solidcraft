@@ -206,7 +206,7 @@ fn tool_history(tool: &Body, from: &[usize], face_group: &[usize], groups: &[Vec
             Some(FaceProv { origins, change })
         })
         .collect::<Option<Vec<_>>>()?;
-    let record = crate::native::brep_record(tool).ok()?;
+    let record = crate::native::brep_record_ref(tool).ok()?;
     let edges = record
         .edges
         .iter()

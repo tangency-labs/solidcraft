@@ -269,11 +269,11 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
         return patch_edges_crowned(body, at, spec.crown).map(|b| (b, PatchReport::default()));
     }
     body.require_brep("patch")?;
-    let record = crate::native::brep_record(body)?;
-    let chain = picked_loop(&record, at, pick_reach(body))?;
+    let record = crate::native::brep_record_ref(body)?;
+    let chain = picked_loop(record, at, pick_reach(body))?;
     let mut orders = vec![spec.continuity; chain.len()];
     for (p, g) in &spec.edges {
-        let e = nearest_edge(&record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let e = nearest_edge(record, *p, pick_reach(body)).ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let k = chain.iter().position(|c| c.0 == e).ok_or_else(|| KernelError::Invalid("a continuity pick is not on an edge of the loop".into()))?;
         if let Some(slot) = orders.get_mut(k) {
             *slot = *g;
@@ -282,7 +282,7 @@ pub fn patch_edges_report(body: &Body, at: &[Vec3], spec: &PatchSpec) -> Result<
     if spec.crown != 0.0 && orders.iter().all(|g| *g == Continuity::G0) {
         return Err(KernelError::Invalid("not supported yet: a crown on a patch through points with no g1 or higher edge".into()));
     }
-    general_fill(body, &record, &chain, &orders, &spec.points, spec.crown)
+    general_fill(body, record, &chain, &orders, &spec.points, spec.crown)
 }
 
 /// The general fill of the loop `chain` of the record's edges, edge `k` meeting the face beside it
@@ -380,13 +380,13 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     if chain.len() < 2 {
         return Err(KernelError::Invalid("a patch needs a loop of two or more edges".into()));
     }
-    let record = crate::native::brep_record(body)?;
+    let record = crate::native::brep_record_ref(body)?;
     let size = body.size().max(solidcraft_geom::LINEAR_TOL);
     let mut sides = Vec::with_capacity(chain.len());
     let mut beside = Vec::with_capacity(chain.len());
     for &(e, forward) in chain {
-        sides.push(Side::new(&record, e, forward)?);
-        beside.push(Beside::new(&record, e, forward, Continuity::G2, size)?);
+        sides.push(Side::new(record, e, forward)?);
+        beside.push(Beside::new(record, e, forward, Continuity::G2, size)?);
     }
     // A vertex of the loop is a corner where the loop turns there: the edge arriving and the one
     // leaving go different ways.
@@ -405,7 +405,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
         ts.iter()
             .map(|&t| {
                 let p = side.point(t).ok_or("an edge has no point there")?;
-                let across = face.across(&record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
+                let across = face.across(record, a + (z - a) * t).map_err(|e| e.to_string())?.ok_or("an edge has no tangent there")?;
                 let at_corner = t == 0.0 && corner.get(k).copied().unwrap_or(false);
                 Ok(Station { p, up: across.normal, across: Some(across), corner: at_corner, clash: false })
             })
@@ -415,7 +415,7 @@ pub(crate) fn matched_patch(body: &Body, chain: &[(usize, bool)], curvature_tol:
     let fill = solidcraft_geom::fill_matched::fill_matched(n, &mut stations, &spec).map_err(spline_error)?;
     let projection = Projection { origin: fill.fill.origin, axes: fill.fill.axes };
     let surface = crate::surfaces::spline_surface(&fill.fill.surface);
-    let made = patch_body(body, &record, chain, surface, fill.fill.counter_clockwise, &Pcurves::Projected(&projection), face_tolerance(body))?;
+    let made = patch_body(body, record, chain, surface, fill.fill.counter_clockwise, &Pcurves::Projected(&projection), face_tolerance(body))?;
     Ok((made, fill))
 }
 
@@ -690,13 +690,13 @@ pub fn patch_edges_crowned(body: &Body, at: &[Vec3], crown: f64) -> Result<Body>
 /// certainly planar (within [`planarity_tolerance`]), else the height field crowned by `crown`.
 /// What `crate::patch_edges` makes with `crown` 0.
 pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
-    let record = crate::native::brep_record(body)?;
-    let chain = picked_loop(&record, at, pick_reach(body))?;
+    let record = crate::native::brep_record_ref(body)?;
+    let chain = picked_loop(record, at, pick_reach(body))?;
     let mut sides = Vec::with_capacity(chain.len());
     for &(e, forward) in &chain {
-        sides.push(Side::new(&record, e, forward)?);
+        sides.push(Side::new(record, e, forward)?);
     }
-    let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match planar(&record, &chain, &mut sides, planarity_tolerance(body))? {
+    let (surface, ccw, pcurve): (b::Surface, bool, Option<Projection>) = match planar(record, &chain, &mut sides, planarity_tolerance(body))? {
         Some(plane) => (plane, true, None),
         None => {
             let tol = face_tolerance(body);
@@ -707,7 +707,7 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
                 // height field's bump.
                 Err(SplineError::Unsupported(_)) if crown == 0.0 => {
                     let orders = vec![Continuity::G0; chain.len()];
-                    return general_fill(body, &record, &chain, &orders, &[], 0.0).map(|(b, _)| b);
+                    return general_fill(body, record, &chain, &orders, &[], 0.0).map(|(b, _)| b);
                 }
                 Err(e) => return Err(spline_error(e)),
             };
@@ -719,7 +719,7 @@ pub(crate) fn patch_loop(body: &Body, at: &[Vec3], crown: f64) -> Result<Body> {
         Some(p) => Pcurves::Projected(p),
         None => Pcurves::Computed,
     };
-    patch_body(body, &record, &chain, surface, ccw, &pcurves, face_tolerance(body))
+    patch_body(body, record, &chain, surface, ccw, &pcurves, face_tolerance(body))
 }
 
 /// The closed loop of `record`'s edges picked by points on them (the edge nearest each, within
