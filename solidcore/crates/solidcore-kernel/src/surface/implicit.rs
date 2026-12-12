@@ -283,6 +283,13 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         if p > CONIC_DEGREE_MAX || q > CONIC_DEGREE_MAX {
             return Ok(false);
         }
+        // The residual scales the forms by a power of two near the largest; a nonzero one so
+        // much smaller that its scaled value is not a normal double would be read as zero, and
+        // a strip off the conic could pass (forms of 1 and 1e-200 against 1e200, #30695
+        // review). Such a section is not certified.
+        if !c.forms_survive_scaling() {
+            return Ok(false);
+        }
     }
     every_patch_on(form, c, OP_CONIC)
 }
@@ -392,6 +399,21 @@ impl ConicSection {
         self.distance_scaled(x, Some(sv))
     }
 
+    /// Whether every nonzero form and offset stays a normal double once scaled by the power of
+    /// two near the largest ([`lies_on_conic`]'s residual scales them so).
+    fn forms_survive_scaling(&self) -> bool {
+        let m = power_of_two_near(1.0 / self.largest_form());
+        let ok = |v: f64| v == 0.0 || (m * v).is_normal();
+        match *self {
+            Self::Sweep { forms, offsets, .. } => forms
+                .iter()
+                .flat_map(|v| [v.x, v.y, v.z])
+                .chain(offsets)
+                .all(ok),
+            Self::Turn { forms, .. } => forms.iter().flatten().copied().all(ok),
+        }
+    }
+
     /// The largest magnitude among the section's forms and offsets.
     fn largest_form(&self) -> f64 {
         match *self {
@@ -459,10 +481,13 @@ impl ConicSection {
                 // the radius as the length of `v x axis`, not of `v - axis z`: far along the
                 // axis that subtraction puts the axial rounding into the radial vector
                 // (#30695 review); scaled, so a radius past sqrt(f64::MAX) does not overflow
-                let rho = v
-                    .cross(axis)
-                    .length_and_unit()
-                    .map_or(0.0, |(length, _)| length);
+                let across = v.cross(axis);
+                // a cross product past f64::MAX is no zero radius: unscaled, the scaled
+                // retry in [`Self::distance`] takes it (#30695 review)
+                if !(across.x.is_finite() && across.y.is_finite() && across.z.is_finite()) {
+                    return f64::INFINITY;
+                }
+                let rho = across.length_and_unit().map_or(0.0, |(length, _)| length);
                 let sf = fit(forms
                     .iter()
                     .map(|[a, b, c]| (a * rho).abs() + (b * z).abs() + c.abs() * sv)
@@ -493,30 +518,34 @@ fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
         let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
         return first_order([t0, t1 / h, t2], [g0, g1 / h, g2], 0.5);
     }
-    if let Some(d) = first_order_at(t, g, weight) {
-        return d;
+    // `t` and `g` are each scaled by a power of two near their largest term, `a` and `b`,
+    // exactly, so no product over- or underflows: forms of 1e250 against a query of 1e-170
+    // put `t` near 1e80 and `g` near 1e250, which one common factor cannot bring both to 1
+    // (#30695 review). `F` scales by `a^2` and `grad F` by `a b`, so the quotient by `a / b`,
+    // which is divided out.
+    let largest_t = t.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+    let largest_g = g.iter().fold(0.0_f64, |m, v| {
+        m.max(v.x.abs().max(v.y.abs()).max(v.z.abs()))
+    });
+    let (a, b) = (
+        power_of_two_near(1.0 / largest_t),
+        power_of_two_near(1.0 / largest_g),
+    );
+    match first_order_at(t.map(|x| x * a), g.map(|v| v * b), weight) {
+        Some((f, grad)) if grad > 0.0 => f / grad * (b / a),
+        // no gradient: `F` itself, unscaled
+        Some((f, _)) => f / a / a,
+        None => f64::INFINITY,
     }
-    // A product past f64::MAX (forms of 1e154 and more): `F` and its gradient both scale with
-    // the square of a common factor of `t` and `g`, so their quotient does not. They are scaled
-    // by a power of two near the largest term, exactly, and only here, so every input the
-    // unscaled form represents keeps its value, small terms included (#30695 review).
-    let largest = t
-        .iter()
-        .map(|x| x.abs())
-        .chain(g.iter().map(|v| v.x.abs().max(v.y.abs()).max(v.z.abs())))
-        .fold(0.0_f64, f64::max);
-    let s = power_of_two_near(1.0 / largest);
-    first_order_at(t.map(|x| x * s), g.map(|v| v * s), weight).unwrap_or(f64::INFINITY)
 }
 
-/// [`first_order`] unscaled; `None` where `F` or its gradient's length overflows.
-fn first_order_at(t: [f64; 3], g: [Vec3; 3], weight: f64) -> Option<f64> {
+/// `|F|` and `|grad F|` of [`first_order`]'s terms; `None` where either overflows.
+fn first_order_at(t: [f64; 3], g: [Vec3; 3], weight: f64) -> Option<(f64, f64)> {
     let k = 4.0 * weight * weight;
     let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
     let f = t1 * t1 - k * t0 * t2;
     let gradient = g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k;
-    // a component that overflowed is no zero gradient: the caller scales and tries again
-    // (#30695 review)
+    // a component that overflowed is no zero gradient (#30695 review)
     if !(gradient.x.is_finite() && gradient.y.is_finite() && gradient.z.is_finite()) {
         return None;
     }
@@ -525,7 +554,7 @@ fn first_order_at(t: [f64; 3], g: [Vec3; 3], weight: f64) -> Option<f64> {
     if !(f.is_finite() && grad.is_finite()) {
         return None;
     }
-    Some(if grad > 0.0 { f.abs() / grad } else { f.abs() })
+    Some((f.abs(), grad))
 }
 
 impl PatchEquation for ConicSection {
@@ -5693,6 +5722,123 @@ mod tests {
         assert!(
             !lies_on_conic(&swept(6), &section).unwrap(),
             "a degree-5 net is not certified"
+        );
+    }
+
+    /// #30695 review: forms of 1e250 and 1e308 queried at (1e-170, 1e-170, 0). The affine
+    /// values are about (1e80, -2e80, 1e80) times `a / 1e250`, and the gradients about `a`:
+    /// `F = 2e160`, `|grad F| = 2 sqrt 2 e330` (for 1e250), so the estimate is about 7.07e-171
+    /// at either size. One common scale for both took the gradients to 1 and the values to
+    /// 1e-170, whose squares underflowed: the estimate was 0.
+    #[test]
+    fn a_sweep_s_distance_holds_for_a_tiny_query_against_huge_forms() {
+        for a in [1e250, 1e308] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(a, 0.0, 0.0),
+                    Vec3::new(-a, -a, 0.0),
+                    Vec3::new(0.0, a, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight: std::f64::consts::FRAC_1_SQRT_2,
+            };
+            let d = sweep.distance(Vec3::new(1e-170, 1e-170, 0.0));
+            assert!(
+                d.is_finite() && (d / 7.07e-171 - 1.0).abs() < 1e-2,
+                "forms of {a:e}: {d:e}"
+            );
+        }
+    }
+
+    /// #30695 review: the unit sweep at the origin, where the affine values are (0, 1, 0), so
+    /// the weight's term adds nothing to `F` or its gradient: the estimate is `1 / (2 sqrt 2)`
+    /// at any weight. At weight 1e170 the middle term, divided by `2 w`, was squared to zero.
+    #[test]
+    fn a_sweep_s_distance_holds_when_only_the_middle_form_is_active_at_a_huge_weight() {
+        for weight in [0.5, 1e170] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight,
+            };
+            let d = sweep.distance(Vec3::ZERO);
+            let want = 1.0 / (2.0 * std::f64::consts::SQRT_2);
+            assert!(
+                (d - want).abs() < 1e-12,
+                "weight {weight:e}: {d} against {want}"
+            );
+        }
+    }
+
+    /// #30695 review: a turn about (1, 1, 0) / sqrt 2 queried at (1.3e308, -1.3e308, 0), on
+    /// the plane through the origin square to the axis, so the axial coordinate is 0 and the
+    /// radius about 1.84e308. The cross product `v x axis` overflows before its length is
+    /// taken, and an overflowed one read as a zero radius gave the pole's estimate, 0. The
+    /// estimate scales with the query, so it must be 2^1000 times that of the query scaled
+    /// down by 2^1000.
+    #[test]
+    fn a_turn_s_distance_holds_when_its_cross_product_overflows() {
+        let turn = ConicSection::Turn {
+            origin: Vec3::ZERO,
+            axis: Vec3::new(1.0, 1.0, 0.0) * std::f64::consts::FRAC_1_SQRT_2,
+            forms: [[0.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 0.0, 1.0]],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let (big, down) = (1.3e308, det::powi(2.0, -1000));
+        let d = turn.distance(Vec3::new(big, -big, 0.0));
+        let want = turn.distance(Vec3::new(big * down, -big * down, 0.0)) / down;
+        assert!(
+            d.is_finite() && want > 0.0 && (d / want - 1.0).abs() < 1e-9,
+            "{d:e} against {want:e}"
+        );
+    }
+
+    /// #30695 review: a bilinear strip at y = 1e-200, x in [5e199, 1e200], z in [0, 1], against
+    /// the sweep `x / 1e200`, `1 - x / 1e200 - y / 1e-200`, `y / 1e-200` of weight sqrt(1/2).
+    /// The strip is off the conic (its residual runs from about -1 to -2), but the residual
+    /// scales the forms by the power of two near the largest, 1e200, and the x coefficient,
+    /// 1e-200, became 0: the strip was certified. It is not certified now.
+    #[test]
+    fn a_conic_check_refuses_forms_that_scaling_would_erase() {
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(1e-200, 0.0, 0.0),
+                Vec3::new(-1e-200, -1e200, 0.0),
+                Vec3::new(0.0, 1e200, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let points = [
+            Point3::new(5e199, 1e-200, 0.0),
+            Point3::new(5e199, 1e-200, 1.0),
+            Point3::new(1e200, 1e-200, 0.0),
+            Point3::new(1e200, 1e-200, 1.0),
+        ];
+        let strip = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })
+        .unwrap();
+        assert!(
+            !lies_on_conic(&strip, &section).unwrap(),
+            "a strip off the conic"
         );
     }
 
