@@ -64,6 +64,35 @@ fn drawn_from(mut s: Session, named: NamedView) -> (Session, u64) {
     (s, id)
 }
 
+#[test]
+fn asme_metric_dimensions_omit_trailing_zeros() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 20, "height": 0.5, "body_name": "Box"}));
+    run(
+        &mut s,
+        "drawing.create",
+        json!({
+            "units": "mm",
+            "projection": "third",
+            "first_sheet_paper": {"size": {"standard": "ansi_b"}, "orientation": "landscape"}
+        }),
+    );
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [100, 100]}));
+    let width = json!({"overall": {"body": "Box", "direction": "horizontal"}});
+    let height = json!({"overall": {"body": "Box", "direction": "vertical"}});
+    let dimension = run(&mut s, ADD, json!({"view": view["view"], "kind": width}));
+    reads(&dimension, 50.0, "50");
+    reads(&run(&mut s, ADD, json!({"view": view["view"], "kind": height})), 0.5, "0.5");
+    // A fractional override falls back to the profile's decimal presentation in millimetres.
+    let fractional = run(&mut s, ADD, json!({"view": view["view"], "kind": height, "length_format": "fractional_inch", "offset_mm": 20}));
+    assert_eq!(fractional["record"]["length_format"], json!({"fractional_inch": {"denominator": 16}}));
+    reads(&fractional, 0.5, "0.5");
+    let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
+    let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
+    assert!(group["items"].as_array().unwrap().iter().any(|item| item["text"] == "50"), "{group}");
+}
+
 /// The index of the box's edge from `a` to `b`, as `{body, index}` names it.
 fn edge_index(s: &Session, a: [f64; 3], b: [f64; 3]) -> usize {
     let (a, b) = (Vec3::from(a), Vec3::from(b));
@@ -1951,6 +1980,36 @@ fn an_overall_size_reads_the_width_of_a_plate_with_rounded_corners() {
         assert!(e.contains(why), "{e}");
     }
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// An overall size for a body name that doesn't exist says so and names the bodies there are; for
+/// the name of a feature, it says that is a feature; only a mesh body is refused as a mesh (#30345).
+#[test]
+fn an_overall_size_for_a_missing_body_names_the_bodies_there_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "name": "Part1", "body_name": "Box"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-overall-mesh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [150, 0, 0], "body_name": "Cube"}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = s.model.state();
+    let mesh = state.bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let mut refusal = |body: &str| refused(&mut s, json!({"view": v, "kind": {"overall": {"body": body}}}));
+    let missing = refusal("Missing1");
+    assert!(missing.contains("no body `Missing1`: the bodies are `Box`"), "{missing}");
+    assert!(!missing.contains("mesh") && !missing.contains("feature"), "{missing}");
+    let feature = refusal("Part1");
+    assert!(feature.contains("no body `Part1`: `Part1` is a feature, not a body; the bodies are `Box`"), "{feature}");
+    let meshed = refusal(&mesh);
+    assert!(meshed.contains(&format!("body `{mesh}` is a mesh body, which has no exact faces to measure")), "{meshed}");
+    reads(&add(&mut s, view, json!({"overall": {"body": "Box"}})), 80.0, "80.00");
 }
 
 /// A 40 x 30 x 1.5 mm plate, called Box, centred on the origin and turned 45° about Y in the model,
