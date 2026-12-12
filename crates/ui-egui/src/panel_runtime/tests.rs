@@ -15435,6 +15435,50 @@ fn production_preferences_without_a_panel_record_preserve_the_live_catalogue() {
     assert!(super::preferences::preferences_enabled(&h.app));
 }
 
+/// #31020: the Assistant was closed while it shared a tab group with History. History then moved
+/// to the bottom strip and kept the group's section id, as a sole tab does. The Assistant button
+/// must open the Assistant where it may dock, not try to join that bottom group and fail.
+#[test]
+fn production_assistant_reopens_where_it_may_dock_after_its_former_tab_group_moved_to_the_bottom() {
+    let mut h = production_content_harness(false, true);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let bottom = layout.containing(&id("history")).unwrap().clone();
+    assert_eq!(bottom.location.zone(), Zone::Bottom);
+    let group = layout.containing(&id("assistant")).unwrap().id.clone();
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::JoinTab { section: group.clone(), index: 1 },
+        }]))
+        .unwrap();
+    h.app.dispatch_panel_layout(transaction(vec![Mutation::Close { instance: id("assistant") }])).unwrap();
+    h.frames(2);
+    let index = h.app.panel_runtime().unwrap().layout().layout().sections.len() - 1;
+    h.app
+        .dispatch_panel_layout(transaction(vec![Mutation::Move {
+            instance: id("history"),
+            destination: Destination::NewSection {
+                section: group.clone(),
+                index,
+                location: SectionLocation::Dock { zone: Zone::Bottom },
+                size: bottom.size,
+            },
+        }]))
+        .unwrap();
+    h.frames(2);
+    assert_eq!(h.app.panel_runtime().unwrap().layout().layout().section(&group).unwrap().location.zone(), Zone::Bottom);
+    let column = h.app.panel_runtime().unwrap().layout().layout().instance(&id("assistant")).unwrap().memory.column.clone();
+    assert!(column.is_some());
+    h.app.status = None;
+    crate::agent_chat::toggle(&mut h.app);
+    h.frames(2);
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let zone = layout.containing(&id("assistant")).map(|section| section.location.zone());
+    assert!(matches!(zone, Ok(Zone::Left | Zone::Right)), "the Assistant reopens docked at a side, got {zone:?}; status {:?}", h.app.status);
+    assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "no refusal is shown: {:?}", h.app.status);
+    assert_eq!(layout.containing(&id("assistant")).unwrap().column, column, "it returns to its own remembered column");
+}
+
 #[test]
 fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_its_draft_and_queue() {
     let mut h = production_content_harness(false, true);

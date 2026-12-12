@@ -99,6 +99,7 @@ fn body(app: &SolveApp) -> String {
 #[test]
 fn empty_space_offers_view_items_and_greys_out_undo() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     app.session.undo.clear();
     let items = context_menu::items(&app, &Target::Viewport);
     assert!(!find(&items, "Undo").enabled, "nothing to undo");
@@ -912,6 +913,40 @@ fn browser_hide_applies_to_selected_components_and_occurrences() {
     assert_eq!(crate::browser::selected_occurrence_paths(&app, &[u64::MAX]), vec![vec![u64::MAX]]);
 }
 
+/// #30679: A component's Show/Hide reaches every instance of it, the way its Delete does; only
+/// a placement's own row keeps the per-instance eye.
+#[test]
+fn component_hide_reaches_every_instance() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new_body","body_name":"Box"})).unwrap();
+    app.run("component.from_bodies", json!({"bodies":["Box"]})).unwrap();
+    let crate_id = app.session.doc.components.iter().map(|c| c.id).max().unwrap();
+    let crate_name = app.session.doc.components.iter().find(|c| c.id == crate_id).unwrap().name.clone();
+    for x in [30, 60] {
+        app.run("occurrence.copy", json!({"component":crate_name,"translate":[x,0,0]})).unwrap();
+    }
+    let paths: Vec<Vec<u64>> = app.session.doc.occurrences.iter().filter(|o| o.component == crate_id).map(|o| vec![o.id]).collect();
+    assert_eq!(paths.len(), 3, "the component sits in three placements");
+
+    // The component menu's Show/Hide hides all three, not just the first placement.
+    let menu = Target::Component { id: crate_id };
+    let hide = find(&context_menu::items(&app, &menu), "Show/Hide");
+    context_menu::run_item(&mut app, &hide, pos2(0.0, 0.0));
+    for path in &paths {
+        let bodies = app.session.occurrence_bodies(path, false).unwrap();
+        assert!(!bodies.is_empty(), "the placement {:?} holds bodies", path);
+        assert!(bodies.iter().all(|b| !app.session.body_visible(b)), "the instance at {:?} stays visible: {bodies:?}", path);
+    }
+
+    // And the same menu's Show brings all three back.
+    let show = find(&context_menu::items(&app, &menu), "Show/Hide");
+    context_menu::run_item(&mut app, &show, pos2(0.0, 0.0));
+    for path in &paths {
+        let bodies = app.session.occurrence_bodies(path, false).unwrap();
+        assert!(bodies.iter().all(|b| app.session.body_visible(b)), "the instance at {:?} stays hidden: {bodies:?}", path);
+    }
+}
+
 /// Export and Save As Mesh on a selected placement row take the bodies of every selected
 /// placement, as a selected body row does; a row outside the selection takes its own.
 #[test]
@@ -935,6 +970,46 @@ fn placement_export_and_mesh_take_every_selected_placement() {
     }
     let (both, own) = (json!(["Base", "Lid"]), json!(["Pin"]));
     assert_eq!(seen, [both.clone(), both.clone(), both, own.clone(), own.clone(), own]);
+}
+
+/// Physical Material, Export, Save As Mesh and Send to Slicer on a component row among several
+/// picked components take the bodies of every picked component, as Show/Hide does; a row outside
+/// the selection takes its own, and Export names the file after the component only then.
+#[test]
+fn component_material_and_export_take_every_picked_component() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("Base", 0), ("Lid", 25), ("Pin", 50)] {
+        app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+    }
+    for name in ["Base", "Lid", "Pin"] {
+        app.run("component.from_bodies", json!({"bodies":[name]})).unwrap();
+    }
+    let ids: Vec<u64> = app.session.doc.components.iter().map(|c| c.id).collect();
+    app.tree.picked_components = ids[..2].to_vec();
+    let mut seen = Vec::new();
+    for row in [0, 2] {
+        let menu = context_menu::entries(&app, &Target::Component { id: ids[row] });
+        for id in ["ui.material", "ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+            let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+            seen.push(item.params.clone().unwrap());
+        }
+    }
+    let (both, own) = (json!({"bodies": ["Base", "Lid"]}), json!({"bodies": ["Pin"]}));
+    let own_export = json!({"bodies": ["Pin"], "component": ids[2]});
+    assert_eq!(seen, [both.clone(), both.clone(), both.clone(), both, own.clone(), own_export, own.clone(), own]);
+
+    // Base placed a second time: the picked rows take the bodies of that placement too, as
+    // Show/Hide does, so none is left out of the exported file.
+    let base = app.session.doc.components.iter().find(|c| c.id == ids[0]).unwrap().name.clone();
+    app.run("occurrence.copy", json!({"component": base, "translate": [0, 30, 0]})).unwrap();
+    app.tree.picked_components = ids[..2].to_vec();
+    let shown = crate::browser::selected_component_bodies(&app, ids[0]);
+    assert!(shown.len() > 2, "{shown:?}");
+    let menu = context_menu::entries(&app, &Target::Component { id: ids[0] });
+    for id in ["ui.material", "ui.export", "ui.saveMesh", "ui.sendToSlicer"] {
+        let item = menu.iter().flat_map(|i| std::iter::once(i).chain(&i.children)).find(|i| i.id == id).unwrap();
+        assert_eq!(item.params.as_ref().unwrap()["bodies"], json!(shown), "{id}");
+    }
 }
 
 /// #27732: New Group on a component's menu makes a group for that component's bodies; no group
@@ -1042,6 +1117,7 @@ fn component_and_occurrence_menus_cycle_shared_identification_color() {
 #[test]
 fn pick_runs_an_item_of_the_open_menu() {
     let mut app = sample_app();
+    app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
     assert!(context_menu::pick(&mut app, "Fit").is_err(), "no menu open");
     context_menu::open_for(&mut app, pos2(500.0, 400.0), Target::Viewport);
     assert!(context_menu::pick(&mut app, "Nope").is_err());
@@ -1155,6 +1231,18 @@ fn hide_all_sketches_from_the_design_menu_is_one_undo_step() {
 
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(shown(&app), [true, true]);
+
+    // #31115: with everything showing the menu keeps Show All Sketches away, as it does Show All
+    // Bodies; once hidden, the way back comes from the same menu at the same scope in one undo step.
+    let entries = context_menu::entries(&app, &Target::Component { id: 0 });
+    assert!(!entries.iter().any(|i| i.label == "Show All Sketches"));
+    act(&mut app, &Target::Component { id: 0 }, "Hide All Sketches");
+    let entries = context_menu::entries(&app, &Target::Component { id: 0 });
+    assert!(entries.iter().any(|i| i.label == "Show All Sketches"));
+    let undo = app.session.undo.len();
+    act(&mut app, &Target::Component { id: 0 }, "Show All Sketches");
+    assert_eq!(shown(&app), [true, true]);
+    assert_eq!(app.session.undo.len(), undo + 1);
 }
 
 #[test]

@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ORIGIN_CONTRACT)
         .output(output_schema_for::<MakeJointOriginResult>)
         .params(
-        "name?, export_frame?: bool (robot exports write it as a frame of its own), occurrence?: id|name (default: from the pick, or the named face's or sketch's component), path?: [occurrence ids from the root] (the placement picked on, ending at the occurrence: a part in a sub-assembly placed more than once is then on that copy; default: the occurrence's first placement, or with no occurrence the placement nearest the pick), face: [x,y,z] | \"<name>\" (centre of a planar face, or a round end of a round face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | faces: [[x,y,z],[x,y,z]] (two parallel planar faces of this part, one point on each: the plane midway between them, kept by the faces' names; optional snap?: a joint origin reference on the same occurrence whose resolved point is projected onto that midplane, e.g. a hole circle, face, edge, sketch point or named origin) | point: [x,y,z], z?: [x,y,z] | sketch: id|name, point: \"<point id or curve.center>\" | curve: \"<circle/arc/ellipse id>\" (a solved sketch point, z along the sketch's normal, re-resolved on every solve so it follows parameter changes) | plane: \"XY\"|\"XZ\"|\"YZ\"|\"o:<ids>/origin/<item>\"|\"<name>\" | axis: \"X\"|\"Y\"|\"Z\"|\"o:<ids>/origin/<item>\"|\"<name>\"; a circle's z?: [x,y,z] (a round edge's centre with the way out of it: its end by name when that is the frame it shows, else a point there); body?: the named face's body; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces and sketch points are kept by identity: the origin follows its face, circle or sketch point when the design changes",
+        "name?, export_frame?: bool (robot exports write it as a frame of its own), occurrence?: id|name (default: from the pick, or the named face's or sketch's component), path?: [occurrence ids from the root] (the placement picked on, ending at the occurrence: a part in a sub-assembly placed more than once is then on that copy; default: the occurrence's first placement, or with no occurrence the placement nearest the pick), face: [x,y,z] | \"<name>\" (centre of a planar face, or a round end of a round face) | circle: [x,y,z] | \"<name>\" (centre of a round end: a point on its wall or rim, the end's centre, or the round face's name as model.faces lists it) | edge: [x,y,z] (a point on an edge of a planar face: the edge's middle, z out of the face, y into it; on?: [x,y,z] a point on the face (default: the larger planar face beside the edge); corner?: [x,y,z] near one end: the corner there, x and y along its two edges into the face; found again by name, so it follows the face as it changes size; z?: [x,y,z] the frame's z instead of the face's normal, along the edge when it runs that way, x chosen from z: an edge or corner picked as it is, kept as a point where it can't be found by name) | faces: [[x,y,z],[x,y,z]] (two parallel planar faces of this part, one point on each: the plane midway between them, kept by the faces' names; optional snap?: a joint origin reference on the same occurrence whose resolved point is projected onto that midplane, e.g. a hole circle, face, edge, sketch point or named origin) | point: [x,y,z], z?: [x,y,z] | sketch: id|name, point: \"<point id or curve.center>\" | curve: \"<circle/arc/ellipse id>\" (a solved sketch point, z along the sketch's normal, re-resolved on every solve so it follows parameter changes) | plane: \"XY\"|\"XZ\"|\"YZ\"|\"o:<ids>/origin/<item>\"|\"<name>\" | axis: \"X\"|\"Y\"|\"Z\"|\"o:<ids>/origin/<item>\"|\"<name>\"; a circle's z?: [x,y,z] (the way out of the round edge, picked at its centre or on its rim or wall: its end by name when that is the frame it shows, else a point at its centre); body?: the named face's body; end?: \"<name>\" (a circle's end: the face across its rim there; default the end nearer the pick); x?: [x,y,z] (a direction, world) | \"<face name>\" | {face: [x,y,z]} (the frame's x: a direction, a plane's normal, or the way to another hole's axis; keeps a round origin's turn; a point's x is a direction, laid square to its z, default: chosen from z alone). Faces and sketch points are kept by identity: the origin follows its face, circle or sketch point when the design changes",
     ),
     CommandSpec::new("joint.origin_frame", "Export Origin as Frame", crate::checked!("joint.origin_frame", origin_frame))
         .icon("joint_origin")
@@ -93,7 +93,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&AS_BUILT_CONTRACT)
         .output(output_schema_for::<JointAddedResult>)
         .params(
-        "type, a: occurrence, b: occurrence (stay where they are); at?: joint origin (default: b's origin) — the joint's frame; one on a or b is kept on its face or hole there, so the joint follows it as the design changes; \
+        "type, a: occurrence, b: occurrence (stay where they are); at?: joint origin (default: b's origin) — the joint's frame; one on a or b is kept on its face or hole there, so the joint follows it as the design changes (a circle's: with the other part's hole or pin centred there on the same axis, if it has one); \
          name?; limits?: [[min, max] | null…]; quiet?: bool",
     ),
     CommandSpec::new("joint.rigid_group", "Rigid Group", crate::checked!("joint.rigid_group", rigid_group)).begins_edit()
@@ -755,12 +755,39 @@ pub(crate) fn occurrence_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result
         return Ok(o.id);
     }
     // A component name: its first occurrence.
-    s.doc
-        .resolve_component(&key)
-        .map_err(|error| bad(cmd, error.to_string()))?
-        .and_then(|c| s.doc.occurrence_of(c))
-        .map(|o| o.id)
-        .ok_or_else(|| bad(cmd, format!("no occurrence `{key}`")))
+    let named = s.doc.resolve_component(&key).map_err(|error| bad(cmd, error.to_string()))?.and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id);
+    match named {
+        Some(id) => Ok(id),
+        None => occurrence_on_path(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no occurrence `{key}`"))),
+    }
+}
+
+/// The occurrence a path from the top of the assembly names: occurrence names or ids with `/`
+/// between, each placed in the one before (`Frame:1/Stop:1`), as replies spell a nested
+/// occurrence. `None` when it is no such path. An occurrence id stands for its first placement,
+/// so a path through another copy of a sub-assembly is refused rather than taken as the first.
+fn occurrence_on_path(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> {
+    if !key.contains('/') {
+        return Ok(None);
+    }
+    let active: Vec<&solidcraft_doc::Occurrence> = s.doc.active_occurrences().collect();
+    let (mut component, mut path) = (0, Vec::new());
+    for step in key.split('/').map(str::trim) {
+        if path.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return Ok(None);
+        }
+        let Some(o) = active.iter().find(|o| o.parent == component && (o.name == step || o.id.to_string() == step)) else { return Ok(None) };
+        component = o.component;
+        path.push(o.id);
+    }
+    let Some(&id) = path.last() else { return Ok(None) };
+    if s.doc.occurrence_path(id).as_ref() != Some(&path) {
+        return Err(bad(
+            cmd,
+            format!("`{key}` is inside another copy of its sub-assembly: name the part by its first placement, or the copy itself"),
+        ));
+    }
+    Ok(Some(id))
 }
 
 /// The occurrence whose bodies are nearest a world point (0 = root bodies).
@@ -1556,11 +1583,13 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis:
     };
     let o = JointOrigin::new(occurrence, snap);
     // A round edge's centre with the z it was picked with: its end, by name, where that is the
-    // frame it shows; else a point there as before.
+    // frame it shows; else a point there as before. A pick on the rim or the wall stands for the
+    // centre of that end, as it does without z: the frame is looked for there, not at the pick.
     if what == "circle"
         && let Some(z) = given_z(v, &local_dir, cmd)?
     {
-        let at = local(world);
+        let picked = local(world);
+        let at = picked_end_centre(s, &o, picked, z).unwrap_or(picked);
         if let Snap::CircleCenter { x: Some(x @ (XRef::Reference { .. } | XRef::Planar { .. })), .. } = &o.snap {
             // This reference cannot become a point or a captured direction during centre recovery.
             let settled_wall = settle(s, o.clone(), v, cmd).ok();
@@ -1677,6 +1706,21 @@ fn given_z(v: &Value, local_dir: &dyn Fn(Vec3) -> Vec3, cmd: &str) -> Result<Opt
             .map(|z| Some(local_dir(z)))
             .ok_or_else(|| bad(cmd, "`z` is a direction [x, y, z]")),
     }
+}
+
+/// The centre of the round end a `circle` pick on a round face's rim or wall stands for (the end
+/// nearer the pick, component coordinates). `None` where the pick is an end's centre already, or
+/// not on a round face.
+fn picked_end_centre(s: &Session, o: &JointOrigin, pick: Vec3, z: Vec3) -> Option<Vec3> {
+    let Snap::CircleCenter { face: Some(face), end, .. } = &o.snap else { return None };
+    let st = s.model.state();
+    let component = component_of(s, o.occurrence);
+    if !joints::face_is_round(&s.doc, &st, component, pick, face) || !joints::round_ends_at(&s.doc, &st, component, pick, Some(z)).is_empty() {
+        return None;
+    }
+    let wall = Snap::CircleCenter { pick, face: Some(face.clone()), end: end.clone(), x: None };
+    let m = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(o.occurrence, wall)).ok()?;
+    Some(Vec3::new(m[3][0], m[3][1], m[3][2]))
 }
 
 /// Whether origin `o` resolves, now, to the frame at `at` with z along `z` (component coordinates;
@@ -2480,28 +2524,48 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // An origin on A or B is kept as it is on that side, so the joint follows its face or hole
     // as the design changes; the other side holds the frame where it is now.
-    let side = |occ: u64| -> Result<Snap> {
+    let held = |occ: u64| -> Result<JointOrigin> {
+        let frame = s.doc.frame_in_occurrence(occ, &w).ok_or_else(|| bad(cmd, "occurrence transform"))?;
+        Ok(JointOrigin::new(occ, frame))
+    };
+    let side = |occ: u64| -> Result<JointOrigin> {
         match &at {
-            Some(o) if o.occurrence == occ => Ok(o.snap.clone()),
-            _ => s.doc.frame_in_occurrence(occ, &w).ok_or_else(|| bad(cmd, "occurrence transform")),
+            Some(o) if o.occurrence == occ => Ok(o.clone()),
+            _ => held(occ),
         }
     };
-    let fa = side(oa)?;
-    let fb = side(ob)?;
+    let (mut a, mut b) = (side(oa)?, side(ob)?);
+    // A round origin on one side: the other side's own hole or pin centred there on the same
+    // axis is kept too, so the joint follows the holes of both parts.
+    let mut turn = None;
+    if let Some(o) = at.as_ref().filter(|o| matches!(o.snap, Snap::CircleCenter { .. }) && oa != ob) {
+        let other = if o.occurrence == oa { Some((ob, false)) } else { (o.occurrence == ob).then_some((oa, true)) };
+        if let Some((occ, on_a)) = other
+            && let Some((snap, flip, angle)) = coaxial_end(s, kind, occ, &w, on_a)
+        {
+            if on_a {
+                a = JointOrigin::new(occ, snap);
+            } else {
+                b = JointOrigin::new(occ, snap);
+            }
+            turn = Some((flip, angle));
+        }
+    }
     let id = s.doc_mut().allocate_id()?;
     let name = new_joint_name(s, p, kind);
     let n = kind.dofs().len();
+    let (flip, angle) = turn.unwrap_or((true, 0.0));
     let j = Joint {
         id,
         name,
         kind,
-        a: JointOrigin::new(oa, fa),
-        b: JointOrigin::new(ob, fb),
+        a,
+        b,
         values: vec![0.0; n],
         limits: limits_param(s, p, kind, cmd)?,
-        flip: true, // as built: the origins coincide as they are, not mated
+        flip, // as built (true): the origins coincide as they are, not mated
         offset: 0.0,
-        angle: 0.0,
+        angle,
         suppressed: false,
         exprs: JointExprs { limits: limit_exprs(p), ..Default::default() },
         offset_xy: [0.0; 2],
@@ -2513,6 +2577,37 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         dynamics: Vec::new(),
     };
     add_joint(s, j, p)
+}
+
+/// For an as-built joint whose round origin, at world frame `w`, is on the other side: the round
+/// end of occurrence `occ`'s own part centred at `w` on the same axis (its hole or pin there),
+/// with the flip and angle that keep both parts where they are. None when there is none, or
+/// when it would change how the joint moves: the motion runs in A's frame, so a new A side
+/// must leave it as it was (any for a rigid joint; one turned about z for a revolute, slider
+/// or cylindrical joint).
+fn coaxial_end(s: &Session, kind: JointKind, occ: u64, w: &solidcraft_doc::Mat, on_a: bool) -> Option<(Snap, bool, f64)> {
+    if kind.is_relation() {
+        return None;
+    }
+    let st = s.model.state();
+    let t = solidcraft_doc::mat_inverse(&joints::occurrence_world(&s.doc, occ))?;
+    let centre = solidcraft_doc::apply_point(&t, Vec3::new(w[3][0], w[3][1], w[3][2]));
+    let snap = joints::round_end_at(&s.doc, &st, component_of(s, occ), centre)?;
+    let found = s.doc.origin_world(&st, &JointOrigin::new(occ, snap.clone())).ok()?;
+    // B's joint frame in A's, as the parts sit now: a turn about z, mated or not.
+    let (fa, fb) = if on_a { (&found, w) } else { (w, &found) };
+    let r = solidcraft_doc::mat_mul(&solidcraft_doc::mat_inverse(fa)?, fb);
+    let flip = r[2][2] > 0.0;
+    let angle = r[0][1].det_atan2(r[0][0]);
+    // What the joint's flip and angle give (`joints::flip_of`), against what the parts have.
+    let (sn, c) = angle.det_sin_cos();
+    let z = if flip { 1.0 } else { -1.0 };
+    let want = [[c, sn, 0.0], [-sn * z, c * z, 0.0], [0.0, 0.0, z]];
+    let turned = want.iter().zip(&r).all(|(col, got)| col.iter().zip(got).all(|(a, b)| (a - b).abs() < 1e-8));
+    let at_centre = r[3].iter().take(3).all(|v| v.abs() < 1e-6);
+    let keeps_motion =
+        !on_a || kind == JointKind::Rigid || (flip && matches!(kind, JointKind::Revolute | JointKind::Slider | JointKind::Cylindrical));
+    (turned && at_centre && keeps_motion).then_some((snap, flip, angle))
 }
 
 fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
