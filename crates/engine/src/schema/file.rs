@@ -857,6 +857,21 @@ impl<'de> Deserialize<'de> for ExportParams {
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
         out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
+        // Read before MJCF, URDF and SDF return, so none of them takes `chord` silently, as the
+        // handler refuses it for them.
+        out.curved_faces = match m.get("curved_faces") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if v == "shaped" => Some(CurvedFacesParam::Shaped),
+            Some(Value::String(v))
+                if v == "chord" && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
+            {
+                Some(CurvedFacesParam::Chord)
+            }
+            Some(Value::String(v)) if v == "chord" => {
+                return Err(refuse("`curved_faces: chord` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+            }
+            Some(v) => return Err(refuse(format!("`curved_faces` must be shaped or chord, not {v}"))),
+        };
         if format == Format::Mjcf {
             // MJCF reads the robot keys alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
@@ -942,19 +957,6 @@ impl<'de> Deserialize<'de> for ExportParams {
                 return Err(refuse("`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
             }
             Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
-        };
-        out.curved_faces = match m.get("curved_faces") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(v)) if v == "shaped" => Some(CurvedFacesParam::Shaped),
-            Some(Value::String(v))
-                if v == "chord" && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
-            {
-                Some(CurvedFacesParam::Chord)
-            }
-            Some(Value::String(v)) if v == "chord" => {
-                return Err(refuse("`curved_faces: chord` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
-            }
-            Some(v) => return Err(refuse(format!("`curved_faces` must be shaped or chord, not {v}"))),
         };
         out.hierarchy = match m.get("hierarchy") {
             _ if format != Format::Glb => None,

@@ -3638,7 +3638,10 @@ fn plan_face(
             .filter_map(|t| Some(shape::smallest([at(t[0])?, at(t[1])?, at(t[2])?])))
             .fold(f64::INFINITY, f64::min)
             .to_degrees();
-        if !limits.is_empty() || smallest < shape.min_angle {
+        // A curved face meshed to the chord alone asks for no angle (#25950): only a limit it
+        // met is reported for it.
+        let wanted = if !planar && shape.curved == crate::CurvedFaces::Chord { 0.0 } else { shape.min_angle };
+        if !limits.is_empty() || smallest < wanted {
             stats.unshaped.push(crate::Unshaped {
                 face: fi,
                 smallest_angle: smallest,
