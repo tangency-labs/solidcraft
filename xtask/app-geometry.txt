@@ -639,7 +639,7 @@ crates/engine/src/cmd/measure_exact.rs:flat_patch dot=2
 crates/engine/src/cmd/measure_exact.rs:straight_along dot=1,normalized=1
 crates/engine/src/cmd/measure_sel.rs:arc_points cross=1
 crates/engine/src/cmd/measure_sel.rs:corner_cos dot=1,normalized=2
-crates/engine/src/cmd/measure_sel.rs:describe cross=3,dot=1,normalized=1,triangles=1
+crates/engine/src/cmd/measure_sel.rs:describe_as cross=3,dot=1,normalized=1,triangles=1
 crates/engine/src/cmd/measure_sel.rs:exact_min dot=2
 crates/engine/src/cmd/measure_sel.rs:face_slot triangles=1
 crates/engine/src/cmd/measure_sel.rs:face_tris triangles=1

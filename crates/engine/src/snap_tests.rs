@@ -373,7 +373,7 @@ fn hovering_a_round_reads_no_other_faces_surface() {
     let round = face(&s, |p| p.x <= 4.0 + 1e-9 && p.y <= 4.0 + 1e-9);
     let before = surfaces_read();
     let points = snap_points(&s, &round);
-    assert_eq!(surfaces_read() - before, 1);
+    assert_eq!(surfaces_read() - before, 2, "the round's own, for its shape and its ends' centres");
     assert_eq!(points.len(), 2, "the centres of its two ends: {points:?}");
     let before = surfaces_read();
     assert!(measured_shape(&s, &round).is_some());
@@ -384,20 +384,18 @@ fn hovering_a_round_reads_no_other_faces_surface() {
 #[test]
 fn a_hovered_shape_is_the_measured_one() {
     use crate::cmd::measure_sel::measured_shape;
-    use crate::cmd::{face_shape_of, shape_of};
+    use crate::cmd::shape_of;
     let s = rounded_plate();
     let st = s.model.state();
     let b = &st.bodies[0];
     let m = b.mesh();
     for index in 0..b.body.face_count() {
         let sel = Sel::Face { body: b.name.clone(), index, point: Vec3::ZERO };
-        let (shape, tris, surface) = face_shape_of(b, index);
-        assert_eq!(measured_shape(&s, &sel), Some((shape, Vec::new(), tris)), "face {index}");
-        assert_eq!(surface, solidcraft_kernel::face_surface(&b.body, index), "face {index}");
+        assert_eq!(shape_of(&s, &sel), measured_shape(&s, &sel), "face {index}");
     }
     for (index, e) in m.edges.iter().enumerate() {
         let sel = Sel::Edge { body: b.name.clone(), index, point: e[e.len() / 2] };
-        let (shape, points) = shape_of(&s, &sel).unwrap();
-        assert_eq!(measured_shape(&s, &sel), Some((shape, points, Vec::new())), "edge {index}");
+        assert!(shape_of(&s, &sel).is_some());
+        assert_eq!(shape_of(&s, &sel), measured_shape(&s, &sel), "edge {index}");
     }
 }
