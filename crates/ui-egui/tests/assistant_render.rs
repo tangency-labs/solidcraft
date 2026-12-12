@@ -1,6 +1,5 @@
 //! Render the actual Assistant panel with a public-safe transcript, without an agent or GPU.
-#[path = "support/raster.rs"]
-mod raster;
+use crate::raster;
 
 use std::collections::HashMap;
 
@@ -31,6 +30,7 @@ fn assistant_transcript_tools_and_approvals_fit_in_both_themes() {
                     pictures: vec![],
                     context: Default::default(),
                     files: vec!["plate-notes.txt".into()],
+                    quotes: vec![],
                 },
                 Item::Agent { thought: false, text: "I’ll update the width and check the selected edges before exporting.".into() },
                 Item::Tool {

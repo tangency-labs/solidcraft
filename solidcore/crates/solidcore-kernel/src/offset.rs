@@ -1,15 +1,5 @@
-//! Offsetting and shelling of solids and surfaces.
-//!
-//! Upstream: `SmOffsetExecutive`, `SmOffsetGeometryCreation`, `SmOffsetSurface`,
-//! `SmOffsetCurve` in `source/SMLib`, and the offset/shell entry points of
-//! `SM_API/SmApiBrep`.
+//! What of offsetting the layers below it name: the Bernstein forms of nets, the certified offset
+//! sheets and the draft's definition. The offset construction itself is `solidcore-offset`'s.
 
 pub mod construction;
-pub mod curve_on_surfaces;
 pub mod draft;
-pub mod offset_executive;
-pub mod offset_faces;
-pub mod offset_geometry_creation;
-pub mod shell_seams;
-pub mod thin_features;
-pub mod wall_room;

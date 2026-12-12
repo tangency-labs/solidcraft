@@ -38,7 +38,7 @@ pub enum SolverFailure {
     /// the routine cannot handle ([`ErrorKind::Unsupported`]); status `SM_ERR_NULL_POINTER`.
     CenterLineNotBSpline {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
     },
     /// The caller's classification context classed a point as on an edge with an object
     /// that is not an edge: the caller's input ([`ErrorKind::InvalidInput`]); status
@@ -60,7 +60,7 @@ pub enum SolverFailure {
     /// corner ([`ErrorKind::Unsupported`]).
     ClosedBlendDoesNotMeetItself {
         /// The corner's type.
-        corner_type: crate::blend::fillet_geom::p1::FilletCornerType,
+        corner_type: crate::blend::ids::FilletCornerType,
     },
     /// The corner point does not drop onto the side edge's curve: an empty search
     /// ([`ErrorKind::NotFound`]).
@@ -157,13 +157,13 @@ pub enum SolverFailure {
     /// ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`.
     FilletGeomWithoutCenterLine {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
     },
     /// The caller's fillet geometry has no rail on side `side`: the caller's solver set-up
     /// ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`.
     FilletGeomWithoutRail {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
         /// The rail side, 0 or 1.
         side: usize,
     },
@@ -171,13 +171,13 @@ pub enum SolverFailure {
     /// ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`.
     FilletGeomWithoutSolver {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
     },
     /// The caller's fillet geometry has no fillet surface: the caller's solver set-up
     /// ([`ErrorKind::InvalidInput`]); status `SM_ERR_NULL_POINTER`.
     FilletGeomWithoutSurface {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
     },
     /// The ball's centre has no foot on face `side`'s quadric: an empty search
     /// ([`ErrorKind::NotFound`]).
@@ -287,7 +287,7 @@ pub enum SolverFailure {
     /// needed: the caller's solver set-up ([`ErrorKind::InvalidInput`]).
     RailEdgeUseCount {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
         /// The rail side, 0 or 1.
         side: usize,
         /// The rail's edge uses.
@@ -305,7 +305,7 @@ pub enum SolverFailure {
     /// `SM_ERR_NULL_POINTER`.
     RailMateWithoutUvCurve {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
         /// The rail side, 0 or 1.
         side: usize,
     },
@@ -317,7 +317,7 @@ pub enum SolverFailure {
     /// handle ([`ErrorKind::Unsupported`]); status `SM_ERR_NULL_POINTER`.
     RailNotBSpline {
         /// The fillet geometry.
-        fillet_geom: crate::blend::fillet_geom::p1::FilletGeomId,
+        fillet_geom: crate::blend::ids::FilletGeomId,
         /// The rail side, 0 or 1.
         side: usize,
         /// The curve's kind (its type string).

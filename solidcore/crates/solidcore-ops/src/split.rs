@@ -137,6 +137,7 @@ impl Cut {
 }
 
 /// Cuts `face` where `tool` meets it ([`Cut`]).
+#[allow(deprecated)] // a face without a surface is the kernel's bare `SM_ERR`
 fn cut_face(
     k: &mut Kernel,
     b: &mut Brep,

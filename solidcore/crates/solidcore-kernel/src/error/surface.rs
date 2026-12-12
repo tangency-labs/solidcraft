@@ -471,6 +471,9 @@ pub enum SurfaceFailure {
     /// The canvas that encloses an analytic plane's boundary curves is degenerate or not
     /// finite. Class `failed`, status `SM_ERR`.
     PlaneCanvasNotFinite,
+    /// A frame-preserving plane offset gives a non-finite displacement.
+    /// [`ErrorKind::InvalidInput`], `SM_ERR_INVALID_INPUT`.
+    PlaneOffsetDisplacementNotFinite,
     /// The transformed plane's tangents cannot be measured: its NURB's evaluation cannot
     /// make them non-zero (they are below the surface's derivative limit; its error is the
     /// cause), or the squared length of a tangent or of their cross product is not above the
@@ -652,6 +655,9 @@ pub enum SurfaceFailure {
     /// The vector does not drop onto the surface's tangent plane: its 2D solve against the
     /// tangents failed (the solve's error is the cause). Class `failed`.
     VectorNotDropped,
+    /// The space curve does not provide usable knots for the wall trim on its interval.
+    /// [`ErrorKind::InvalidInput`], `SM_ERR_INVALID_INPUT`.
+    WallTrimRailKnotsIncompatible,
     /// A first derivative (tangent) of the curve or surface is of zero length where the
     /// routine needs its direction ([`ErrorKind::Degenerate`], `SM_ERR`).
     ZeroLengthTangent,
@@ -840,7 +846,9 @@ impl SurfaceFailure {
             | Self::NormalsCancel
             | Self::PlanarMaximumDomainInvalid
             | Self::PlanarMaximumDistanceNotFinite
-            | Self::RecordDoesNotRebuild => SM_ERR_INVALID_INPUT,
+            | Self::PlaneOffsetDisplacementNotFinite
+            | Self::RecordDoesNotRebuild
+            | Self::WallTrimRailKnotsIncompatible => SM_ERR_INVALID_INPUT,
             Self::OffSurface(_) | Self::PointOffSurface => SM_ERR_NOT_WITHIN_TOLERANCE,
             Self::OutsideDomain(_) | Self::PointOutsideSweep => SM_ERR_OUTSIDE_OF_DOMAIN,
             Self::PlanesLineNearlySingular => SM_ERR_WARNING,
@@ -900,6 +908,7 @@ impl SurfaceFailure {
             | Self::PlanarMaximumDomainInvalid
             | Self::PlanarMaximumDistanceNotFinite
             | Self::ParameterOutsideInterval { .. }
+            | Self::PlaneOffsetDisplacementNotFinite
             | Self::RadiusNotPositive
             | Self::RecordDoesNotRebuild
             | Self::ScaleNotUniform
@@ -913,7 +922,8 @@ impl SurfaceFailure {
             | Self::TreeNotOfSurfaceCache
             | Self::TrimmedCacheHasNoFace
             | Self::UnknownSurfaceType { .. }
-            | Self::UnknownVolumeType { .. } => ErrorKind::InvalidInput,
+            | Self::UnknownVolumeType { .. }
+            | Self::WallTrimRailKnotsIncompatible => ErrorKind::InvalidInput,
             Self::AtPole
             | Self::BSplineVolumeUnsupported
             | Self::CurveNotBSplineKind
@@ -1258,6 +1268,9 @@ impl core::fmt::Display for SurfaceFailure {
             Self::PlaneCanvasNotFinite => {
                 f.write_str("the analytic plane's bounding canvas is not finite")
             }
+            Self::PlaneOffsetDisplacementNotFinite => {
+                f.write_str("offset displacement must be finite")
+            }
             Self::PlaneTangentUnmeasurable => {
                 f.write_str("the transformed plane's tangents are outside what the kernel resolves")
             }
@@ -1364,6 +1377,9 @@ impl core::fmt::Display for SurfaceFailure {
             Self::VectorNotDropped => {
                 f.write_str("the vector does not drop onto the tangent plane")
             }
+            Self::WallTrimRailKnotsIncompatible => {
+                f.write_str("wall trim requires a finite space curve knot vector")
+            }
             Self::ZeroLengthTangent => f.write_str("a tangent has zero length"),
             Self::ZeroStepOutsideDomain => {
                 f.write_str("the guess is outside the domain and the step is zero")
@@ -1379,7 +1395,7 @@ impl core::fmt::Display for SurfaceFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a surface routine that fails with `failure`.
     #[must_use]
-    pub(crate) fn surface(operation: &'static str, failure: SurfaceFailure) -> Self {
+    pub fn surface(operation: &'static str, failure: SurfaceFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }
 
@@ -1473,6 +1489,14 @@ mod tests {
             (SurfaceFailure::Failed("x"), SM_ERR),
             (SurfaceFailure::Missing("x"), SM_ERR_NULL_POINTER),
             (SurfaceFailure::InvalidValue("x"), SM_ERR_INVALID_INPUT),
+            (
+                SurfaceFailure::PlaneOffsetDisplacementNotFinite,
+                SM_ERR_INVALID_INPUT,
+            ),
+            (
+                SurfaceFailure::WallTrimRailKnotsIncompatible,
+                SM_ERR_INVALID_INPUT,
+            ),
             (SurfaceFailure::OutsideDomain("x"), SM_ERR_OUTSIDE_OF_DOMAIN),
             (SurfaceFailure::OffSurface("x"), SM_ERR_NOT_WITHIN_TOLERANCE),
         ];
@@ -2486,5 +2510,44 @@ mod tests {
         const PINNED: &[(&str, usize)] = &[
         ];
         assert_pinned("surface phrase-cause sites", &crate_sites(&PHRASES), PINNED);
+    }
+
+    /// The surface routines decide on what an error is, not on its status number: their
+    /// library code calls none of `sm_status`, `upstream_status` and `is_status_answer`
+    /// (RFC 0024 step 2d) but in the files pinned here, whose counts only fall. The read
+    /// left in `surface/p4.rs` takes `SM_ERR` from the evaluator of every curve kind, whose
+    /// causes are not listed yet.
+    #[test]
+    fn the_surface_routines_read_no_status_but_the_pinned_ones() {
+        use super::super::bare_scan::{is_ident, library_code, library_files};
+        #[rustfmt::skip] // one file per line, so conversions in parallel merge cleanly
+        const PINNED: &[(&str, usize)] = &[
+            ("surface/surface/p4.rs", 1),
+        ];
+        let mut found: Vec<(String, usize)> = Vec::new();
+        for (rel, text) in library_files("surface", 20) {
+            let code = library_code(&text);
+            let reads = ["sm_status", "upstream_status", "is_status_answer"]
+                .iter()
+                .map(|name| {
+                    code.match_indices(name)
+                        .filter(|(at, _)| {
+                            let before = code.as_bytes().get(at.wrapping_sub(1)).copied();
+                            let after = code.as_bytes().get(at + name.len()).copied();
+                            !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+                        })
+                        .count()
+                })
+                .sum::<usize>();
+            if reads > 0 {
+                found.push((rel, reads));
+            }
+        }
+        let pinned: Vec<(String, usize)> =
+            PINNED.iter().map(|(f, n)| ((*f).to_owned(), *n)).collect();
+        assert_eq!(
+            found, pinned,
+            "status reads in the surface routines, by file"
+        );
     }
 }

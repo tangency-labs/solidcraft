@@ -34,7 +34,7 @@ use std::hash::{Hash, Hasher};
 /// keys) had: the bound holds for any contents not built from the keys themselves, which
 /// geometry is not.
 #[derive(Clone, Copy)]
-pub(crate) struct Digest {
+pub struct Digest {
     keys: [u64; 2],
     acc: [u64; 2],
     /// Bytes not yet taken as a coefficient, little-endian, and their count (under 4).
@@ -81,9 +81,15 @@ fn reduce(x: u64) -> u64 {
 /// 64-bit words of the fractional part of pi, reduced mod `P`.
 const KEYS: [u64; 2] = [0x043f_6a88_85a3_08d4, 0x1319_8a2e_0370_7344];
 
+impl Default for Digest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Digest {
     /// An empty digest.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             keys: KEYS,
             acc: [0; 2],
@@ -201,7 +207,8 @@ impl std::fmt::Write for Digest {
 
 /// A value with a content digest: writes its content into `d`, or answers `None` for a
 /// value that has none (see the module docs).
-pub(crate) trait Content {
+pub trait Content {
+    /// Writes the value's content into `d`; `None` for a value that has no digest.
     fn content(&self, d: &mut Digest) -> Option<()>;
 }
 

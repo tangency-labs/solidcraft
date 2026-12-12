@@ -14,11 +14,12 @@
 //! 2000 file without them). Layers can be dashed and a drawing can carry TEXT (for annotations).
 //! Group codes follow Autodesk's public DXF reference.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
 
-use solidcraft_kernel::api::record::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
+use cad_values::{Loop2, MAX_BEZIER_DEGREE, Seg2, Vec2};
 
 use crate::{IoError, Result};
 
@@ -68,6 +69,13 @@ pub struct DxfLayer {
 }
 
 impl DxfLayer {
+    /// The first character of `name` a DXF layer name cannot hold: a control character (a line
+    /// break ends the group value) or one DXF keeps for itself (`< > / \ " ' : ; ? * | = , ``), as
+    /// the export profile's layer names refuse them.
+    pub fn name_refusal(name: &str) -> Option<char> {
+        name.chars().find(|c| c.is_control() || matches!(c, '<' | '>' | '/' | '\\' | '"' | '\'' | ':' | ';' | '?' | '*' | '|' | '=' | ',' | '`'))
+    }
+
     /// A continuous layer.
     pub fn new(name: impl Into<String>, color: i16) -> DxfLayer {
         DxfLayer { name: name.into(), color, linetype: DxfLinetype::Continuous }
@@ -300,13 +308,13 @@ pub fn loop_lwpolyline_scaled(lp: &Loop2, scale: f64) -> DxfShape {
                 } else if sweep.abs() > std::f64::consts::PI + 1e-9 {
                     // Arc larger than 180°: split into two pieces.
                     let half = sweep * 0.5;
-                    let b = (half / 4.0).tan();
+                    let b = (half / 4.0).det_tan();
                     let p0 = (center + Vec2::from_angle(start) * radius) * scale;
                     let p1 = (center + Vec2::from_angle(start + half) * radius) * scale;
                     verts.push((p0, b));
                     verts.push((p1, b));
                 } else {
-                    let b = (sweep / 4.0).tan();
+                    let b = (sweep / 4.0).det_tan();
                     let p0 = (center + Vec2::from_angle(start) * radius) * scale;
                     verts.push((p0, b));
                 }
@@ -377,7 +385,7 @@ impl DxfShape {
                 let (minor, sweep) = (major.perp() * *ratio, if (t1 - t0 - TAU).abs() < 1e-12 { TAU } else { (t1 - t0).rem_euclid(TAU) });
                 out.extend((0..=128).map(|i| {
                     let t = t0 + sweep * i as f64 / 128.0;
-                    *c + *major * t.cos() + minor * t.sin()
+                    *c + *major * t.det_cos() + minor * t.det_sin()
                 }));
             }
             // A spline lies within the hull of its control points.
@@ -920,6 +928,7 @@ struct EntityView<'a> {
 /// Write owned geometry as AutoCAD 2000 using one group-code backend. Files from
 /// DxfFile::new() keep strict finite/encoded-geometry admission,1,024 layers,
 /// 1,000,000 entities/geometry values and 64 MiB output. Nothing relaxes those caps.
+/// (A paper scene's file goes through `write_scene_dxf_file`, its geometry values sized to the scene.)
 /// Explicit flat-pattern/current-view constructors instead retain their immutable
 /// checked producer contracts and legacy accepted geometry and text. Every file
 /// writes numbers by one rule, and none writes a non-finite number.
@@ -958,6 +967,20 @@ where
     write_dxf_file_limited_with_text_bounds(file, crate::MAX_DRAWING_BYTES, MAX_DXF_FILE_VALUES, text_bounds)
 }
 
+/// Write the file a paper scene made ([`crate::paper::paper_dxf`]) from its `pieces`: the path pieces
+/// it drew, a glyph's outline counted at each place it stands. The scene's own limits
+/// (`solidcraft_geom::paper::MAX_RECORDS`, a glyph's pieces) bound those pieces, and one piece is
+/// written as at most [`MAX_PIECE_VALUES`] units, so a valid scene is never refused for its
+/// geometry payload: the budget is `pieces` at that cost, and never less than [`write_dxf_file`]'s.
+/// The 64 MiB output limit and every other check stay as [`write_dxf_file`] has them.
+pub(crate) fn write_scene_dxf_file(file: &DxfFile<DxfShape>, pieces: usize) -> Result<String> {
+    if let Some(budget) = file.compatibility {
+        return export_compatibility::write(file, budget, None);
+    }
+    let values = pieces.saturating_mul(MAX_PIECE_VALUES).max(MAX_DXF_FILE_VALUES);
+    write_dxf_file_limited(file, crate::MAX_DRAWING_BYTES, values)
+}
+
 // Private tightening seam lets the resource boundary be checked with tiny original cases.
 fn write_dxf_file_limited(file: &DxfFile<DxfShape>, bytes: usize, values: usize) -> Result<String> {
     write_dxf_file_limited_with_text_bounds(file, bytes, values, |_| Err(IoError::Invalid("aligned DXF TEXT requires explicit layout bounds".into())))
@@ -971,7 +994,6 @@ where
         return Err(IoError::Invalid("not supported yet: writing SketchImport source records requires explicit owned conversion".into()));
     }
     let bytes = bytes.min(crate::MAX_DRAWING_BYTES);
-    let values = values.min(MAX_DXF_FILE_VALUES);
     if file.layers().len() > 1_024 || file.entities().len() > 1_000_000 {
         return Err(IoError::Invalid("DXF file metadata count exceeds the supported limit".into()));
     }
@@ -1084,6 +1106,11 @@ fn shape_preflight(shape: &DxfShape) -> Result<()> {
 }
 
 const ARC_EXTENT_SAMPLES: usize = 65;
+const ELLIPSE_EXTENT_SAMPLES: usize = 129;
+/// The most units one path piece is written as ([`path_shapes`]): an ellipse's extent samples. A
+/// piece in a bulged polyline costs at most 15 (an arc over half a turn is two edges), a spline
+/// piece at most 30 (degree 9), a recognized whole loop one entity for all its pieces.
+pub(crate) const MAX_PIECE_VALUES: usize = ELLIPSE_EXTENT_SAMPLES;
 
 fn shape_work(shape: &DxfShape) -> Result<usize> {
     match shape {
@@ -1110,7 +1137,7 @@ fn shape_work(shape: &DxfShape) -> Result<usize> {
         DxfShape::Line(..) | DxfShape::Circle { .. } => Ok(2),
         DxfShape::Polyline { points } => Ok(points.len()),
         DxfShape::Arc { .. } => Ok(ARC_EXTENT_SAMPLES),
-        DxfShape::Ellipse { .. } => Ok(129),
+        DxfShape::Ellipse { .. } => Ok(ELLIPSE_EXTENT_SAMPLES),
         DxfShape::Text { .. } => Ok(4),
         DxfShape::AlignedText { .. } => Ok(2),
         DxfShape::Spline { knots, ctrl, weights, .. } => ctrl
@@ -1767,6 +1794,7 @@ fn bezier_spline(pts: &[Vec2], weights: Option<Vec<f64>>) -> DxfShape {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn owned_lwpolyline_refuses_distinct_vertices_lost_at_wire_precision() {
         use super::*;
@@ -1784,7 +1812,7 @@ mod tests {
 
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
-    use solidcraft_kernel::api::record::{Loop2, Seg2};
+    use cad_values::{Loop2, Seg2};
 
     use super::*;
     use crate::dxf::{test_wire_entities as entities, test_wire_pairs as pairs, test_wire_table_records as table_records};
@@ -2217,7 +2245,7 @@ mod tests {
 
     fn ellipse_point(e: &DxfShape, t: f64) -> Vec2 {
         let DxfShape::Ellipse { c, major, ratio, .. } = e else { panic!("{e:?}") };
-        *c + *major * t.cos() + major.perp() * (*ratio * t.sin())
+        *c + *major * t.det_cos() + major.perp() * (*ratio * t.det_sin())
     }
 
     fn values(e: &(String, Vec<(i32, String)>), code: i32) -> Vec<f64> {
@@ -2297,7 +2325,7 @@ mod tests {
         assert!(degree_2(&conic(2.0), Some(vec![1.0, 2.0, 1.0])));
         assert!(degree_2(&conic(1.0 - 1e-9), Some(vec![1.0, 1.0 - 1e-9, 1.0])));
         // A quintic piece: six control points and twelve knots.
-        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
@@ -2308,13 +2336,13 @@ mod tests {
 
     #[test]
     fn a_bezier_is_a_spline_of_its_own_degree_over_all_its_control_points() {
-        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i * i) as f64);
         }
         // Every degree a Bézier piece can have, up to a G4 blend's 9: n + 1 control points, all of
         // them, and 2(n + 1) clamped knots.
-        for n in 4..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE as u8 {
+        for n in 4..=cad_values::MAX_BEZIER_DEGREE as u8 {
             let k = usize::from(n) + 1;
             let DxfShape::Spline { degree, knots, ctrl, weights } = seg_shape(&Seg2::Bezier { n, p: q }) else { panic!("degree {n}") };
             assert_eq!((degree, knots.len(), weights), (n, 2 * k, None), "degree {n}");
@@ -2466,7 +2494,7 @@ mod tests {
         let Geom2::Spline { pts, control: true, degree: 3 } = &back[5] else { panic!("{:?}", back[5]) };
         assert!(pts.iter().zip(&cubic).all(|(a, b)| a.dist(*b) < 1e-9) && pts.len() == 4);
         // A degree-9 Bézier (a G4 blend) comes back at its own degree over all ten points.
-        let mut q = [Vec2::ZERO; solidcraft_kernel::api::record::MAX_BEZIER_CTRL];
+        let mut q = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
         for (i, s) in q.iter_mut().enumerate() {
             *s = Vec2::new(i as f64, (i % 3) as f64);
         }
@@ -2837,7 +2865,7 @@ mod tests {
     fn lwpolyline_with_bulge_and_units_round_trip() {
         // Closed loop with a line and a 90° arc segment (bulge tan(pi / 8)).
         let sweep = FRAC_PI_2;
-        let bulge = (sweep / 4.0).tan();
+        let bulge = (sweep / 4.0).det_tan();
         let loop2 = Loop2 {
             segs: vec![
                 Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(0.0, 0.0) },
@@ -3069,6 +3097,36 @@ mod tests {
         file.push(file.default_layer(), DxfShape::Ellipse { c: Vec2::ZERO, major: Vec2::X, ratio: 0.5, t0: 0.0, t1: TAU }, None).unwrap();
         assert!(write_dxf_file_limited(&file, crate::MAX_DRAWING_BYTES, 194).is_ok());
         assert!(write_dxf_file_limited(&file, crate::MAX_DRAWING_BYTES, 193).is_err());
+    }
+
+    /// A paper scene's budget is its pieces at `MAX_PIECE_VALUES` each: no single piece, of any kind,
+    /// costs more as the polyline style writes it, alone or followed by itself reversed.
+    #[test]
+    fn no_path_piece_costs_more_than_the_scene_budget_allows() {
+        let arc = |sweep: f64| Seg2::Arc { center: Vec2::new(3.0, 4.0), radius: 2.5, start: 0.3, sweep };
+        let mut p = [Vec2::ZERO; MAX_BEZIER_DEGREE + 1];
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, if i % 2 == 0 { 0.0 } else { 1.0 });
+        }
+        let pieces = [
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(1.0, 2.0) },
+            arc(0.4),
+            arc(-3.0),
+            arc(5.5),
+            arc(TAU),
+            Seg2::Conic { a: Vec2::new(2.0, 0.0), apex: Vec2::new(2.0, 1.0), b: Vec2::new(0.0, 1.0), w: std::f64::consts::FRAC_1_SQRT_2 },
+            Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(1.0, 2.0), b: Vec2::new(2.0, 0.0), w: 1.0 },
+            Seg2::Conic { a: Vec2::ZERO, apex: Vec2::new(1.0, 2.0), b: Vec2::new(2.0, 0.0), w: 3.0 },
+            Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1.0, 2.0), p2: Vec2::new(2.0, -1.0), p3: Vec2::new(3.0, 0.0) },
+            Seg2::Bezier { n: MAX_BEZIER_DEGREE as u8, p },
+        ];
+        for seg in pieces {
+            for (path, count) in [(vec![seg], 1), (vec![seg, seg.reversed()], 2)] {
+                let shapes = path_shapes(DxfPath::Open(&path), DxfPathStyle::Polyline).unwrap();
+                let work = shapes.iter().map(|s| shape_work(s).unwrap()).sum::<usize>();
+                assert!(work <= count * MAX_PIECE_VALUES, "{seg:?}: {work} units for {count} pieces");
+            }
+        }
     }
 
     #[test]
@@ -3892,5 +3950,46 @@ mod tests {
         let mut file = DxfFile::new().unwrap();
         file.push(file.default_layer(), DxfShape::BulgedPolyline { vertices, closed: false }, None).unwrap();
         assert!(write_dxf_file(&file).unwrap_err().to_string().contains("distinct point"));
+    }
+
+    /// Each quarter of a turned ellipse away from the origin, either way round, is written as
+    /// an ELLIPSE (not a rational SPLINE) on that ellipse, and reads back as one.
+    #[test]
+    fn a_turned_ellipse_quarter_is_an_ellipse_entity() {
+        let (center, turn) = (Vec2::new(50.0, 30.0), 30f64.to_radians());
+        let u = Vec2::new(turn.det_cos(), turn.det_sin()) * 20.0;
+        let v = Vec2::new(-turn.det_sin(), turn.det_cos()) * 10.0;
+        let axes = [u, v, -u, -v];
+        let mut file = DxfFile::new().unwrap();
+        for i in 0..4 {
+            let quarter =
+                Seg2::Conic { a: center + axes[i], apex: center + axes[i] + axes[(i + 1) % 4], b: center + axes[(i + 1) % 4], w: FRAC_1_SQRT_2 };
+            for piece in [quarter, quarter.reversed()] {
+                let shape = seg_shape(&piece);
+                let DxfShape::Ellipse { c, major, ratio, t0, t1 } = shape else { panic!("quarter {i}: {shape:?}") };
+                assert!(c.dist(center) < 1e-12 && (major.len() - 20.0).abs() < 1e-12 && (ratio - 0.5).abs() < 1e-12, "{shape:?}");
+                let at = |t: f64| c + major * t.det_cos() + major.perp() * (ratio * t.det_sin());
+                // Counter-clockwise from t0 to t1: the quarter's own ends, in its turning order.
+                let (from, to) = if (piece.end() - piece.start()).cross(center - piece.start()) > 0.0 {
+                    (piece.start(), piece.end())
+                } else {
+                    (piece.end(), piece.start())
+                };
+                assert!(at(t0).dist(from) < 1e-12 && at(t1).dist(to) < 1e-12, "{shape:?} {piece:?}");
+            }
+            file.push(file.default_layer(), seg_shape(&quarter), None).unwrap();
+        }
+        let output = write_dxf_file(&file).unwrap();
+        assert_eq!(entities(&output).iter().filter(|(name, _)| name.as_str() == "ELLIPSE").count(), 4, "{output}");
+        let read = crate::read_dxf_file(&output).unwrap();
+        assert_eq!(read.entities().len(), 4);
+        for entity in read.entities() {
+            let (c, major, ratio) = match entity.geometry() {
+                DxfShape::Ellipse { c, major, ratio, .. } => (*c, major.len(), *ratio),
+                DxfShape::SourceEllipse { c, major_radius, ratio, .. } => (*c, *major_radius, *ratio),
+                other => panic!("read back as {other:?}"),
+            };
+            assert!(c.dist(center) < 1e-9 && (major - 20.0).abs() < 1e-9 && (ratio - 0.5).abs() < 1e-9, "{:?}", entity.geometry());
+        }
     }
 }

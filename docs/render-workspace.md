@@ -91,10 +91,11 @@ explicit job ID retains the single-job cancellation API. Opening a stage, editor
 or queue readout never starts a batch. The Shots strip reports running and waiting
 counts, and completed shots enter the same retained-result list.
 
-## Stage bar and floating docks
+## Stage bar and docks
 
-Render has no ribbon. A shared 88 pt two-row stage bar sits 8 pt to the right of
-the 104 × 88 pt workspace card, with matching top and bottom edges. The icon sits
+Render uses an 88 pt two-row stage bar alongside a 104 × 88 pt workspace selector.
+The Floating style separates the two cards by 8 pt. Compact joins them in a
+single band along the window edges, as in Design and Drawing. The icon sits
 above the Render label and Workspace caption. The header is 36 pt; the remaining
 52 pt contains the tools, centred vertically below a 1 pt divider. Numbered **Look**, **Light**, **Frame** and **Output** chips
 run `view.render_stage {stage: look|light|frame|output}`. The selection belongs to the
@@ -111,11 +112,11 @@ uses the existing explicit camera command for projection and the registered Save
 action opens the shared naming confirmation; Output shows the current
 size/format and directs edits to the Output Inspector. No completion ticks are inferred.
 
-The Browser and Inspector float in both shell layouts and share a top edge, 8 pt
-below the bar. Their default outer widths are 266 pt and 305 pt, with shared resize
-bounds. The Browser keeps the upper left card (up to ten compact scene rows); its
-stage panel fills the remaining height below it, ending 8 pt above the 48 pt Shots
-strip. Both cards share width and side preferences. Narrow windows shorten the
+The Browser and Inspector share a top edge. They sit 8 pt below the bar in
+Floating and meet it in Compact. Their default outer widths are 266 pt and
+305 pt, with shared resize bounds. The Browser keeps the upper left card (up to
+ten compact scene rows), and its stage panel fills the space between it and the
+48 pt Shots strip. Both cards share width and side preferences. Narrow windows shorten the
 Browser to reserve library space, then omit cards that cannot fit safely.
 
 Look hosts Appearances: search with the actual catalog count, In Design / Library /

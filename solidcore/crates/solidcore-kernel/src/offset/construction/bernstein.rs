@@ -173,14 +173,23 @@ impl Bernstein2 {
             return Err(invalid("Bernstein product degree too large"));
         }
         let mut out = vec![0.0; (du + 1) * (dv + 1)];
+        // the second factor's scaled coefficients, each the same product as in the loop below
+        // (`y C(du_b, ib) C(dv_b, jb)`, multiplied in that order), made once instead of once
+        // per coefficient of the first factor
+        let mut scaled = Vec::with_capacity(other.c.len());
+        for (ib, rb) in other.rows().enumerate() {
+            for (jb, &y) in rb.iter().enumerate() {
+                scaled.push(y * b.get(other.du, ib) * b.get(other.dv, jb));
+            }
+        }
+        let width = other.dv + 1;
         for (ia, ra) in self.rows().enumerate() {
             for (ja, &x) in ra.iter().enumerate() {
                 let x = x * b.get(self.du, ia) * b.get(self.dv, ja);
-                for (ib, rb) in other.rows().enumerate() {
-                    let row = (ia + ib) * (dv + 1);
-                    for (jb, &y) in rb.iter().enumerate() {
-                        let y = y * b.get(other.du, ib) * b.get(other.dv, jb);
-                        if let Some(slot) = out.get_mut(row + ja + jb) {
+                for (ib, rb) in scaled.chunks(width).enumerate() {
+                    let row = (ia + ib) * (dv + 1) + ja;
+                    if let Some(slots) = out.get_mut(row..row + rb.len()) {
+                        for (slot, &y) in slots.iter_mut().zip(rb) {
                             *slot += x * y;
                         }
                     }
@@ -431,6 +440,16 @@ impl Bernstein2 {
     /// The value at `(u, v)` (de Casteljau).
     #[must_use]
     pub fn eval(&self, u: f64, v: f64) -> f64 {
+        // up to degree STACK - 1 both ways on the stack (the same steps, no allocation)
+        const STACK: usize = 16;
+        if self.du < STACK && self.dv < STACK && self.c.len() == (self.du + 1) * (self.dv + 1) {
+            let mut column = [0.0; STACK];
+            let mut cur = [0.0; STACK];
+            for (slot, r) in column.iter_mut().zip(self.rows()) {
+                *slot = eval_1d_in(r, v, &mut cur);
+            }
+            return eval_1d_in(column.get(..=self.du).unwrap_or(&[]), u, &mut cur);
+        }
         let mut scratch = Vec::new();
         let column: Vec<f64> = self.rows().map(|r| eval_1d(r, v, &mut scratch)).collect();
         eval_1d(&column, u, &mut scratch)
@@ -460,13 +479,31 @@ fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
     (left, right)
 }
 
+/// [`eval_1d`] in the buffer `buf` (at least as long as `c`, else in a new one).
+fn eval_1d_in(c: &[f64], t: f64, buf: &mut [f64]) -> f64 {
+    match buf.get_mut(..c.len()) {
+        Some(cur) => {
+            for (slot, &x) in cur.iter_mut().zip(c) {
+                *slot = x;
+            }
+            casteljau(cur, t)
+        }
+        None => eval_1d(c, t, &mut Vec::new()),
+    }
+}
+
 /// The value at `t` of the Bernstein coefficients `c` (de Casteljau), reduced in place in
-/// `cur` (its contents are replaced; passed in so one buffer serves many calls). Each level
-/// replaces `cur[i]` by `(1 - t) cur[i] + t cur[i + 1]`, walking down from the end so each
-/// right neighbour is still the previous level's.
+/// `cur` (its contents are replaced; passed in so one buffer serves many calls).
 fn eval_1d(c: &[f64], t: f64, cur: &mut Vec<f64>) -> f64 {
     cur.clear();
     cur.extend_from_slice(c);
+    casteljau(cur, t)
+}
+
+/// de Casteljau's value at `t` of the coefficients in `cur`, overwriting them. Each level
+/// replaces `cur[i]` by `(1 - t) cur[i] + t cur[i + 1]`, walking down from the end so each
+/// right neighbour is still the previous level's.
+fn casteljau(cur: &mut [f64], t: f64) -> f64 {
     let mut len = cur.len();
     while len > 1 {
         len -= 1;
@@ -897,6 +934,73 @@ mod tests {
             }
         }
         Bernstein2::new(du, dv, c).unwrap()
+    }
+
+    /// The product, written as it was before its second factor's scaled coefficients were
+    /// made once: every coefficient of both factors scaled inside the loop.
+    fn mul_reference(a: &Bernstein2, o: &Bernstein2, b: &Binomials) -> Vec<f64> {
+        let (du, dv) = (a.du + o.du, a.dv + o.dv);
+        let mut out = vec![0.0; (du + 1) * (dv + 1)];
+        for (ia, ra) in a.rows().enumerate() {
+            for (ja, &x) in ra.iter().enumerate() {
+                let x = x * b.get(a.du, ia) * b.get(a.dv, ja);
+                for (ib, rb) in o.rows().enumerate() {
+                    let row = (ia + ib) * (dv + 1);
+                    for (jb, &y) in rb.iter().enumerate() {
+                        let y = y * b.get(o.du, ib) * b.get(o.dv, jb);
+                        if let Some(slot) = out.get_mut(row + ja + jb) {
+                            *slot += x * y;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, row) in out.chunks_mut(dv + 1).enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                *slot /= b.get(du, i) * b.get(dv, j);
+            }
+        }
+        out
+    }
+
+    /// The product is the same bits as the product computed with every coefficient scaled in
+    /// the loop, over degrees from constants to unequal (3, 5) by (4, 2) and ones (elevation).
+    #[test]
+    fn the_product_keeps_its_bits() {
+        let b = Binomials::new();
+        let wobble = |seed: f64| {
+            move |i: usize, j: usize| {
+                #[allow(clippy::cast_precision_loss)]
+                let (x, y) = (i as f64, j as f64);
+                det::sin(seed * (x + 1.3) * (y + 0.7))
+                    * det::powi(10f64, (i + 2 * j) as i32 % 5 - 2)
+                    + seed
+            }
+        };
+        for (da, db) in [
+            ((0, 0), (0, 0)),
+            ((0, 0), (2, 3)),
+            ((1, 0), (1, 1)),
+            ((3, 5), (4, 2)),
+            ((2, 2), (2, 2)),
+            ((6, 1), (0, 7)),
+        ] {
+            for seed in [0.37, -1.9, 12.25] {
+                let a = poly(da.0, da.1, wobble(seed));
+                let o = poly(db.0, db.1, wobble(seed * 0.5 + 0.1));
+                let ones = poly(db.0, db.1, |_, _| 1.0);
+                for other in [&o, &ones] {
+                    let got = a.mul(other, &b).unwrap();
+                    let want = mul_reference(&a, other, &b);
+                    let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(
+                        bits(got.coefficients()),
+                        bits(&want),
+                        "{da:?} {db:?} {seed}"
+                    );
+                }
+            }
+        }
     }
 
     const SAMPLES: [f64; 5] = [0.0, 0.2, 0.5, 0.7, 1.0];

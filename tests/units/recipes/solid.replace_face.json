@@ -1,0 +1,477 @@
+[
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "faces": [
+          [
+            "$V",
+            12,
+            25.4
+          ]
+        ],
+        "target": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            0,
+            0,
+            "2 in"
+          ]
+        }
+      }
+    },
+    "field": ".faces<ReplaceFaces>[]<FaceRef>",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.replace_face): invalid parameters for `solid.replace_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "faces": [
+          {
+            "point": [
+              "$V",
+              12,
+              25.4
+            ]
+          }
+        ],
+        "target": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            0,
+            0,
+            "2 in"
+          ]
+        }
+      }
+    },
+    "field": ".faces<ReplaceFaces>[]<FaceRef>.point",
+    "note": "a pick on the top face; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.replace_face): invalid parameters for `solid.replace_face`: a face is a point [x, y, z] on it, or its name from model.faces"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "faces": [
+          [
+            25.4,
+            25.4,
+            25.4
+          ]
+        ],
+        "target": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            0,
+            0,
+            "$V"
+          ]
+        }
+      }
+    },
+    "field": ".target<Plane>.origin",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "faces": [
+          [
+            50.8,
+            25.4,
+            12.7
+          ]
+        ],
+        "target": {
+          "normal": [
+            1,
+            0,
+            0
+          ],
+          "origin": {
+            "x": "$V",
+            "y": 0,
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".target<Plane>.origin<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "faces": [
+          [
+            25.4,
+            50.8,
+            12.7
+          ]
+        ],
+        "target": {
+          "normal": [
+            0,
+            1,
+            0
+          ],
+          "origin": {
+            "x": 0,
+            "y": "$V",
+            "z": 0
+          }
+        }
+      }
+    },
+    "field": ".target<Plane>.origin<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "faces": [
+          [
+            25.4,
+            25.4,
+            25.4
+          ]
+        ],
+        "target": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": {
+            "x": 0,
+            "y": 0,
+            "z": "$V"
+          }
+        }
+      }
+    },
+    "field": ".target<Plane>.origin<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "faces": [
+          [
+            25.4,
+            25.4,
+            25.4
+          ]
+        ],
+        "target": {
+          "normal": [
+            0,
+            0,
+            1
+          ],
+          "origin": [
+            0,
+            0,
+            "$V"
+          ]
+        }
+      }
+    },
+    "field": ".target<Plane>.origin<PointExpr3>[]",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.replace_face",
+      "params": {
+        "body": "A",
+        "faces": [
+          [
+            25.4,
+            12.7,
+            25.4
+          ]
+        ],
+        "target_face": [
+          90,
+          "$V",
+          50.8
+        ]
+      }
+    },
+    "field": ".target_face",
+    "note": "a pick on the top face of body B; the reading doesn't scale with it",
+    "read": {
+      "bbox": "z",
+      "stat": "max"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 50.8,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (solid.replace_face): invalid parameters for `solid.replace_face`: `plane` must be XY, XZ, YZ, a construction plane name or id, or {origin, normal} (origin coordinates may be length expressions)"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "A",
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "1 in",
+          "length": "2 in",
+          "width": "2 in"
+        }
+      },
+      {
+        "command": "solid.box",
+        "params": {
+          "body_name": "B",
+          "corner": [
+            "3 in",
+            0,
+            0
+          ],
+          "height": "2 in",
+          "length": "1 in",
+          "width": "1 in"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

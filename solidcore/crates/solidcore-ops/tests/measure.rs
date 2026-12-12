@@ -22,6 +22,63 @@ fn near(a: f64, b: f64, tol: f64) -> bool {
     (a - b).abs() <= tol * b.abs().max(1.0)
 }
 
+/// #25627 (stress corpus S3569): the cylinder r 20 x 60, its top rim rounded 2, a notch r 2.4
+/// cut down through the round, and an unequal chamfer (4 by 2) on the notch's edge, as
+/// SolidCraft 0.54.0 builds it (its exact B-rep, exported with `export-snapshot --record`).
+/// A translation changes no volume, area or inertia about the centroid, and moves the
+/// centroid by itself, so the body measures the same wherever it is moved: at 0, 1000, 5000
+/// and 10000 along x, to the integration's accuracy. Moved 10000, the mass properties
+/// failed with a bare status 1001. By hand, the volume lies between 74428.2 and 75292.8: the
+/// cylinder pi 20^2 60 = 75398.224, less the rim round's ring r^2 (1 - pi/4) 2 pi (20 -
+/// r (10 - 3 pi) / (3 (4 - pi))) = 105.461 (Pappus), less at most the notch pi 2.4^2 20 =
+/// 361.911 and the chamfer's 2 x 4 triangle all round, 4 2 pi 20 = 502.655.
+#[test]
+fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
+    use std::io::Read as _;
+    all_fixes();
+    let case = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_25627_notched_rim_chamfer.record.json.gz"
+    );
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(case).unwrap())
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: Brep = serde_json::from_str(&text).unwrap();
+    let (at_origin, _) = Body::from_record(&record, true).unwrap();
+    let here = at_origin.mass_properties(1e-8).unwrap();
+    assert!(
+        here.volume > 74428.2 && here.volume < 75292.8,
+        "volume {}",
+        here.volume
+    );
+    for x in [1000.0, 5000.0, 10000.0] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        b.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let m = b
+            .mass_properties(1e-8)
+            .unwrap_or_else(|e| panic!("moved {x}: {e:?} ({:?})", session::take_failure_detail()));
+        assert!(
+            near(m.volume, here.volume, 1e-8),
+            "moved {x}: volume {} at the origin {}",
+            m.volume,
+            here.volume
+        );
+        assert!(near(m.area, here.area, 1e-8), "moved {x}: area {}", m.area);
+        assert!(
+            near(m.centroid[0], here.centroid[0] + x, 1e-8),
+            "moved {x}: centroid {:?}",
+            m.centroid
+        );
+    }
+}
+
 #[test]
 fn a_box_mass_properties_are_its_closed_form() {
     all_fixes();
@@ -1510,9 +1567,11 @@ fn a_body_of_unknown_naming_is_refused_by_the_check() {
 /// - a cap of a radius-5 sphere (`|y|, |z| <= 1`): from `+x` its normals turn up to
 ///   `acos(sqrt(23) / 5)` at its corners, the end within 0.06 of it (whole, or split in two
 ///   at the sphere's seam, each half bounded over its own wider ball);
-/// - a whole tube and a whole sphere prove nothing; a bad index or direction is refused.
+/// - a whole tube and a whole sphere prove nothing across the axis; along it, a whole
+///   cylinder, frustum or pointed tip's side proves its one angle; a bad index or direction is refused.
 #[test]
 fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
+    use solidcore_ops::sweep::{revolve, Curve};
     all_fixes();
     let b = make_box([0.0, 0.0, 0.0], [1.0, 2.0, 3.0]).unwrap();
     let (_, order) = b.to_record().unwrap();
@@ -1622,6 +1681,60 @@ fn a_face_normal_angle_interval_holds_every_normal_s_angle() {
             }
         }
     }
+    // Along the axis a whole turn's normals all make one angle with it: a quarter turn on a
+    // cylinder; on a frustum of radius 10 at z = 0 to 5 at z = 10, atan(1 / 2) from square
+    // to the axis, up, so a quarter turn less that from up and a quarter turn more from down.
+    let tilt = 0.463_647_609_000_806_1;
+    for (whole, want) in [
+        (make_cylinder([0.0; 3], 5.0, 20.0).unwrap(), PI / 2.0),
+        (
+            solidcore_ops::make_cone([0.0; 3], 10.0, 5.0, 10.0).unwrap(),
+            PI / 2.0 - tilt,
+        ),
+    ] {
+        let (_, order) = whole.to_record().unwrap();
+        let side = (0..order.faces.len())
+            .find(|&f| whole.face_plane_normal(&order, f).unwrap().is_none())
+            .unwrap();
+        for (d, want) in [([0.0, 0.0, 1.0], want), ([0.0, 0.0, -1.0], PI - want)] {
+            let [lo, hi] = whole
+                .face_normal_angle_interval(&order, side, d)
+                .unwrap()
+                .unwrap();
+            assert!(
+                lo <= want && want <= hi && hi - lo < 1e-9,
+                "{lo} {hi} {want}"
+            );
+        }
+    }
+    // A pointed tip, (r, z) from (10, 10) to the apex (0, 20): from down its normals are
+    // all three eighths of a turn.
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 0.0, 10.0],
+        [0.0, 0.0, 20.0],
+    ];
+    let lines: Vec<Curve> = (0..pts.len())
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % pts.len()],
+        })
+        .collect();
+    let tip = revolve(&lines, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let (_, order) = tip.to_record().unwrap();
+    let got: Vec<_> = (0..order.faces.len())
+        .filter_map(|f| {
+            tip.face_normal_angle_interval(&order, f, [0.0, 0.0, -1.0])
+                .unwrap()
+        })
+        .collect();
+    let want = 0.75 * PI;
+    assert!(
+        got.iter()
+            .any(|&[lo, hi]| lo <= want && want <= hi && hi - lo < 1e-9),
+        "{got:?}"
+    );
 }
 
 /// `Body::curve_face_gap_bound` bounds a spline and a conic on a face near 0, bounds a lifted

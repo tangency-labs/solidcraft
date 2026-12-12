@@ -9,10 +9,12 @@
 //! `L = T_A · F_a` and the parent-side joint frame `L · M(q)`, the chain inverted (reversed, axes
 //! negated, so each URDF value still equals SolidCraft's).
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use solidcraft_doc::joints::{self, Assembly, Joint, JointDynamics, JointKind, JointOrigin};
 use solidcraft_doc::{
     CollisionShape, DesignLink, Document, FeatureKind, IDENTITY, MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, Mat, ModelState, Occurrence, PhysicalOverride,
@@ -20,7 +22,6 @@ use solidcraft_doc::{
 };
 use solidcraft_geom::Mesh;
 use solidcraft_geom::inertia::principal;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::{IoError, Result, export_mesh_noted, stl_binary, weld, weld_eps};
 
@@ -34,11 +35,14 @@ const DEFAULT_VELOCITY: f64 = 10.0;
 /// How far a decal's quad stands off its face on each side (mm): enough for a 24-bit depth
 /// buffer (Gazebo Classic, RViz) to keep it in front of the face from 10 m away, too little to
 /// see.
-const DECAL_LIFT_MM: f64 = 0.2;
+pub(crate) const DECAL_LIFT_MM: f64 = 0.2;
 /// Thinnest collision primitive (mm): URDF has no use for one of no size, as a flat body's would be.
 const MIN_SHAPE: f64 = 1e-3;
 /// More triangles than this in a collision mesh gets a warning: simulators slow down a lot.
 const COLLISION_TRIANGLE_WARNING: usize = 50_000;
+/// Total decal visuals emitted across all links (`placements × decals`): bounds memory and XML
+/// output when a heavily decaled component is placed many times (#21468).
+const MAX_LINK_DECALS: usize = MAX_PLACEMENTS;
 
 /// Choices for [`urdf`] (`file.export` parameters).
 #[derive(Clone, Debug, Default)]
@@ -57,6 +61,14 @@ pub struct UrdfOptions {
     /// What the robot formats share beyond the URDF's own choices: the pose and the expansion of
     /// linked designs. The default changes nothing.
     pub robot: RobotOptions,
+    /// Give every further placement of a component the joints inside it as joints of its own,
+    /// each free to move on its own, as a simulator wants each copy (SDF). False (URDF, MJCF):
+    /// the robot moves the first placement only, and holds each further one fixed where it is.
+    pub jointed_copies: bool,
+    /// Write each decal's quad as an OBJ mesh, the image it shows told to the format (the walk's
+    /// `decal_images`) to give as the visual's texture (SDF). False: a COLLADA mesh that names its
+    /// image itself.
+    pub decal_obj: bool,
 }
 
 /// The joint values a robot file starts from.
@@ -264,13 +276,7 @@ impl CollisionGeom {
     }
 }
 
-/// Mass (kg), centre of mass (mm, link frame) and inertia about it (kg m², link axes).
-#[derive(Clone, Copy, Debug)]
-pub struct Inertial {
-    pub mass: f64,
-    pub com: Vec3,
-    pub inertia: [[f64; 3]; 3],
-}
+pub use solidcraft_geom::inertia::Inertial;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -351,6 +357,8 @@ pub(crate) struct Walked {
     pub balls: BTreeSet<u64>,
     pub limited: BTreeSet<(u64, usize)>,
     pub report: RobotReport,
+    /// With [`UrdfOptions::decal_obj`]: each decal's mesh file and the image file it shows.
+    pub decal_images: BTreeMap<String, String>,
 }
 
 impl Walked {
@@ -422,7 +430,7 @@ pub(crate) fn translation(v: Vec3) -> Mat {
 
 /// Rotation by `a` about the unit axis `u` (Rodrigues), column-major like `Mat`.
 pub(crate) fn rotation(u: Vec3, a: f64) -> Mat {
-    let (s, c) = a.sin_cos();
+    let (s, c) = a.det_sin_cos();
     let t = 1.0 - c;
     let r = [
         [t * u.x * u.x + c, t * u.x * u.y - s * u.z, t * u.x * u.z + s * u.y],
@@ -552,15 +560,15 @@ impl Names {
 }
 
 /// One body's mass properties in its component's frame: (mass kg, centre mm, inertia kg mm²).
-pub(crate) type BodyMass = (f64, Vec3, [[f64; 3]; 3]);
+pub(crate) type BodyMass = solidcraft_geom::inertia::BodyMass;
 
-/// Match the assembly mass measurement: exact volume and centroid, with gyration
-/// from the standard inertia mesh. Export tessellation only affects visual/collision geometry.
+/// Use the same mass properties as the assembly report. Export tessellation only affects
+/// visual and collision geometry.
 pub(crate) fn measured_body_mass(doc: &Document, state: &ModelState, b: &solidcraft_doc::ModelBody) -> Result<Option<BodyMass>> {
     if !b.is_closed() {
         return Ok(None);
     }
-    let Some(mut moments) = crate::mass_properties(&b.body)? else {
+    let Some(mut moments) = crate::inertia_properties(&b.body)? else {
         return Err(IoError::Invalid("inertia mesh does not close".into()));
     };
     let (volume, centroid) =
@@ -599,26 +607,48 @@ struct Part {
 }
 
 /// The decals of component `c` (named `label` in file names) as COLLADA meshes, each with its
-/// image beside it: the mesh file names. A decal whose image is neither PNG nor JPEG, or whose
+/// image beside it: the mesh file names. With `obj`, each is an OBJ quad instead, and `images`
+/// is told which image file each mesh shows. A decal whose image is neither PNG nor JPEG, or whose
 /// corners give no plane, is left out with a warning.
-fn decal_files(decals: &[UrdfDecal], c: u64, prefix: &str, names: &mut Names, out: &mut UrdfPackage) -> Vec<String> {
+fn decal_files(
+    decals: &[UrdfDecal],
+    c: u64,
+    prefix: &str,
+    obj: bool,
+    names: &mut Names,
+    images: &mut BTreeMap<String, String>,
+    total: &mut usize,
+    out: &mut UrdfPackage,
+) -> Result<Vec<String>> {
     let mut files = Vec::new();
     for d in decals.iter().filter(|d| d.component == c) {
         let Some(ext) = image_kind(&d.image) else {
             out.warnings.push(format!("decal `{}`: its image is neither PNG nor JPEG: left out", d.name));
             continue;
         };
+        if *total >= MAX_LINK_DECALS {
+            return Err(IoError::Invalid(format!("URDF export has more than {MAX_LINK_DECALS} decals")));
+        }
         let image = names.file_with(&format!("{prefix}-{}", d.name), ext);
-        let Some(dae) = decal_dae(&d.name, &d.corners, &image) else {
+        let quad = if obj {
+            crate::sdf::decal_obj(&sanitise(&d.name, true), &d.corners).map(|q| (q, "obj"))
+        } else {
+            decal_dae(&d.name, &d.corners, &image).map(|q| (q, "dae"))
+        };
+        let Some((quad, kind)) = quad else {
             out.warnings.push(format!("decal `{}`: its corners lie on one line or are not finite: left out", d.name));
             continue;
         };
-        let mesh = names.file_with(&format!("{prefix}-{}", d.name), "dae");
+        *total += 1;
+        let mesh = names.file_with(&format!("{prefix}-{}", d.name), kind);
+        if obj {
+            images.insert(mesh.clone(), image.clone());
+        }
         out.meshes.push((image, d.image.clone()));
-        out.meshes.push((mesh.clone(), dae.into_bytes()));
+        out.meshes.push((mesh.clone(), quad.into_bytes()));
         files.push(mesh);
     }
-    files
+    Ok(files)
 }
 
 /// A decal image's file extension, from its first bytes.
@@ -671,11 +701,13 @@ fn parts(
     options: &UrdfOptions,
     scoped_to: &Scoped<'_>,
     names: &mut Names,
+    images: &mut BTreeMap<String, String>,
     out: &mut UrdfPackage,
 ) -> Result<BTreeMap<u64, Part>> {
     let (decals, expanded) = (scoped_to.decals, scoped_to.expanded);
     let mut used: BTreeSet<u64> = doc.occurrences.iter().map(|o| o.component).collect();
     used.insert(0);
+    let mut decal_total = 0usize;
     let mut parts = BTreeMap::new();
     for c in used {
         let label = if c == 0 { "base".to_string() } else { doc.components.iter().find(|x| x.id == c).map(|x| x.name.clone()).unwrap_or_default() };
@@ -686,7 +718,10 @@ fn parts(
         let mut fitted = Vec::new();
         let imported = expanded.get(&c).map(|e| &e.imported);
         for b in st.bodies.iter().filter(|b| doc.model_body_component(b) == c && !imported.is_some_and(|i| i.contains(&b.feature))) {
-            let (mut m, notes) = export_mesh_noted(&b.body, options.quality)?;
+            let (mut m, notes) = export_mesh_noted(&b.body, options.quality).map_err(|e| match e {
+                IoError::Kernel(k) => IoError::Invalid(format!("{}: {k}", b.name)),
+                other => other,
+            })?;
             out.warnings.extend(notes.into_iter().map(|n| format!("body `{}`: {n}", b.name)));
             if let Some(o) = doc.model_body_offset(b) {
                 for p in &mut m.positions {
@@ -739,7 +774,7 @@ fn parts(
                 }
             }
         }
-        let decals = decal_files(decals, c, &format!("{stem}-{label}"), names, out);
+        let decals = decal_files(decals, c, &format!("{stem}-{label}"), options.decal_obj, names, images, &mut decal_total, out)?;
         let saved = doc.components.iter().find(|x| x.id == c).and_then(|x| x.physical_override);
         let mut physical_override = saved.filter(PhysicalOverride::is_sane);
         if saved.is_some() && physical_override.is_none() {
@@ -817,16 +852,69 @@ struct Tree<'a> {
     root: usize,
     /// The occurrence ids of the placement the scope hangs on, before those of its own occurrences.
     base_path: Vec<u64>,
+    /// Occurrence id -> occurrence, built once per scope so lookups stay O(1).
+    occ_by_id: HashMap<u64, &'a Occurrence>,
+    /// Component id -> its first occurrence id (matching `Document::occurrence_of`).
+    first_occ_of_comp: HashMap<u64, u64>,
+    /// Occurrence count and name per component, built once per scope.
+    comp_counts: HashMap<u64, usize>,
+    comp_names: HashMap<u64, &'a str>,
+    /// Decal visual references emitted across links so far.
+    decal_visuals: usize,
+    /// Occurrences inserted into `placed` since the placement loop last drained them.
+    newly_placed: Vec<u64>,
 }
 
 impl<'a> Tree<'a> {
     fn world(&self, occ: u64) -> Mat {
-        if occ == 0 { IDENTITY } else { joints::occurrence_world(self.doc, occ) }
+        if occ == 0 {
+            return IDENTITY;
+        }
+        if !self.doc.assembly.poses.is_empty() {
+            return joints::occurrence_world(self.doc, occ);
+        }
+        let mut m = IDENTITY;
+        let mut cur = self.occurrence(occ);
+        for _ in 0..1000 {
+            let Some(o) = cur else { break };
+            m = mat_mul(&o.transform, &m);
+            if o.parent == 0 {
+                break;
+            }
+            cur = self.first_occ_of_comp.get(&o.parent).and_then(|&id| self.occurrence(id));
+        }
+        m
     }
 
     fn occurrence(&self, occ: u64) -> Option<&'a Occurrence> {
-        let doc = self.doc;
-        doc.occurrences.iter().find(|o| o.id == occ)
+        self.occ_by_id.get(&occ).copied()
+    }
+
+    fn canonical(&self, occ: u64) -> Vec<u64> {
+        let mut path = Vec::new();
+        let mut cur = self.occurrence(occ);
+        for _ in 0..1000 {
+            let Some(o) = cur else { break };
+            path.push(o.id);
+            if o.parent == 0 {
+                break;
+            }
+            cur = self.first_occ_of_comp.get(&o.parent).and_then(|&id| self.occurrence(id));
+        }
+        path.reverse();
+        path
+    }
+
+    fn take_decals(decal_visuals: &mut usize, part: Option<&Part>) -> Result<Vec<String>> {
+        let Some(p) = part.filter(|p| !p.decals.is_empty()) else {
+            return Ok(Vec::new());
+        };
+        let next = decal_visuals.saturating_add(p.decals.len());
+        if next > MAX_LINK_DECALS {
+            return Err(IoError::Invalid(format!("URDF export has more than {MAX_LINK_DECALS} decal visuals across links")));
+        }
+        *decal_visuals = next;
+        Ok(p.decals.clone())
     }
 
     /// A unique name for `raw`, behind the scope's placement path.
@@ -847,29 +935,44 @@ impl<'a> Tree<'a> {
 
     /// A link for placement `path` of `o`: its frame is `frame`, its component's meshes sit at
     /// `at` (both world). Named after the component when it is placed once, else the occurrence.
-    fn link(&mut self, o: &Occurrence, path: Vec<u64>, frame: &Mat, at: &Mat) -> Option<usize> {
-        let mesh_origin = mat_mul(&mat_inverse(frame)?, at);
-        let doc = self.doc;
-        let single = doc.occurrences.iter().filter(|x| x.component == o.component).count() == 1;
-        let raw = match doc.components.iter().find(|c| c.id == o.component) {
-            Some(c) if single => c.name.as_str(),
+    fn link(&mut self, o: &Occurrence, path: Vec<u64>, frame: &Mat, at: &Mat) -> Result<Option<usize>> {
+        let Some(inv) = mat_inverse(frame) else { return Ok(None) };
+        let mesh_origin = mat_mul(&inv, at);
+        let single = self.comp_counts.get(&o.component).copied() == Some(1);
+        let raw = match self.comp_names.get(&o.component) {
+            Some(&c) if single => c,
             _ => o.name.as_str(),
         };
         let path = if self.base_path.is_empty() { path } else { [self.base_path.as_slice(), path.as_slice()].concat() };
         let name = self.take(raw);
         let part = self.parts.get(&o.component);
+        let decals = Self::take_decals(&mut self.decal_visuals, part)?;
+        let (collision, inertial) = in_link(part, &mesh_origin);
         let link = Link {
             name,
             path,
             mesh_origin,
             visual: part.and_then(|p| p.visual.clone()),
-            collision: part.map(|p| p.collision.iter().map(|g| g.in_frame(&mesh_origin)).collect()).unwrap_or_default(),
+            collision,
             color: part.and_then(|p| p.color),
-            inertial: part.and_then(|p| link_inertial(p, &mesh_origin)).or(Some(token())),
-            decals: part.map(|p| p.decals.clone()).unwrap_or_default(),
+            inertial,
+            decals,
         };
         self.model.links.push(link);
-        Some(self.model.links.len() - 1)
+        Ok(Some(self.model.links.len() - 1))
+    }
+
+    /// Link `link` of a part of `component` with `frame` (world) as its frame, the component's
+    /// meshes at `at` (world): its meshes, collision and mass where they are in it. `None` when
+    /// `frame` has no inverse or there is no such link.
+    fn reframe(&mut self, link: usize, component: u64, frame: &Mat, at: &Mat) -> Option<()> {
+        let mesh_origin = mat_mul(&mat_inverse(frame)?, at);
+        let (collision, inertial) = in_link(self.parts.get(&component), &mesh_origin);
+        let l = self.model.links.get_mut(link)?;
+        l.mesh_origin = mesh_origin;
+        l.collision = collision;
+        l.inertial = inertial;
+        Some(())
     }
 
     /// `child` hangs on `parent` where it is (`origin`: parent link frame to child link frame).
@@ -928,28 +1031,39 @@ impl<'a> Tree<'a> {
         if to_base || o.parent == 0 {
             return Some((self.root, IDENTITY));
         }
-        let p = self.doc.occurrence_of(o.parent)?;
-        self.placed.get(&p.id).copied()
+        let p_id = self.first_occ_of_comp.get(&o.parent)?;
+        self.placed.get(p_id).copied()
     }
 
     /// Fix an occurrence where it is on its parent link.
-    fn fix(&mut self, occ: u64, to_base: bool) -> Option<usize> {
-        let o = self.occurrence(occ)?;
-        let (parent, parent_frame) = self.parent_link(o, to_base)?;
+    fn fix(&mut self, occ: u64, to_base: bool) -> Result<Option<usize>> {
+        let Some(o) = self.occurrence(occ) else { return Ok(None) };
+        let Some((parent, parent_frame)) = self.parent_link(o, to_base) else { return Ok(None) };
         let w = self.world(occ);
-        let origin = mat_mul(&mat_inverse(&parent_frame)?, &w);
-        let i = self.link(o, canonical(self.doc, occ), &w, &w)?;
+        let Some(inv) = mat_inverse(&parent_frame) else { return Ok(None) };
+        let origin = mat_mul(&inv, &w);
+        let path = self.canonical(occ);
+        let Some(i) = self.link(o, path, &w, &w)? else { return Ok(None) };
         self.fixed(parent, i, origin);
         self.placed.insert(occ, (i, w));
-        Some(i)
+        self.newly_placed.push(occ);
+        Ok(Some(i))
     }
 
     /// Breadth-first over the usable joints from the occurrences in `queue`.
-    fn traverse(&mut self, queue: &mut VecDeque<u64>, usable: &[(&Joint, Mat)], taken: &mut HashSet<u64>) {
+    fn traverse(
+        &mut self,
+        queue: &mut VecDeque<u64>,
+        usable: &[(&Joint, Mat)],
+        adj: &HashMap<u64, Vec<usize>>,
+        taken: &mut HashSet<u64>,
+    ) -> Result<()> {
         let values = joints::joint_values(&self.doc.assembly);
         while let Some(p) = queue.pop_front() {
-            for (j, fa) in usable {
-                if taken.contains(&j.id) || (j.a.occurrence != p && j.b.occurrence != p) {
+            let Some(indices) = adj.get(&p) else { continue };
+            for &idx in indices {
+                let (j, ref fa) = usable[idx];
+                if taken.contains(&j.id) {
                     continue;
                 }
                 taken.insert(j.id);
@@ -964,46 +1078,50 @@ impl<'a> Tree<'a> {
                     }
                     continue;
                 }
-                if self.attach(j, fa, p, child, values.get(&j.id).map(Vec::as_slice).unwrap_or(&[])).is_some() {
+                if self.attach(j, fa, p, child, values.get(&j.id).map(Vec::as_slice).unwrap_or(&[]))?.is_some() {
                     queue.push_back(child);
                 }
             }
         }
+        Ok(())
     }
 
     /// `child` on joint `j` from `p` (already in the tree): the joint's chain and the child's link.
-    fn attach(&mut self, j: &Joint, fa: &Mat, p: u64, child: u64, q: &[f64]) -> Option<()> {
+    fn attach(&mut self, j: &Joint, fa: &Mat, p: u64, child: u64, q: &[f64]) -> Result<Option<()>> {
         // A relation URDF can't write is fixed where it is: the child link's frame is the joint's.
         let (chain, m) = match steps(j.kind) {
             Some(chain) => (chain, joints::motion(j.kind, q)),
             None => {
-                self.notes.push(Note::Relation { joint: j.name.clone(), kind: j.kind });
-                self.skip(&j.name, format!("a {:?} relation has no joint in a robot file: written fixed where it is", j.kind), None);
+                self.relation(j);
                 (Vec::new(), IDENTITY)
             }
         };
         let child_on_b = j.a.occurrence == p;
-        // (parent-side joint frame, child link frame) in the world.
-        let (jf, lf) = if child_on_b {
-            let jf = mat_mul(&self.world(p), fa);
-            (jf, mat_mul(&jf, &m))
-        } else {
-            let lf = mat_mul(&self.world(child), fa);
-            (mat_mul(&lf, &m), lf)
-        };
-        let (parent_index, parent_frame) = self.placed.get(&p).copied()?;
-        let origin = mat_mul(&mat_inverse(&parent_frame)?, &jf);
-        let mut chain = chain;
-        if !child_on_b {
-            chain.reverse();
-            for s in &mut chain {
-                s.1 = -s.1;
-            }
-        }
-        let o = self.occurrence(child)?;
-        let child_index = self.link(o, canonical(self.doc, child), &lf, &self.world(child))?;
+        // (parent-side joint frame, child link frame) in the world, from the A side's frame.
+        let (jf, lf, chain) = hang_frames(&mat_mul(&self.world(j.a.occurrence), fa), &m, chain, child_on_b);
+        let Some((parent_index, parent_frame)) = self.placed.get(&p).copied() else { return Ok(None) };
+        let Some(inv) = mat_inverse(&parent_frame) else { return Ok(None) };
+        let origin = mat_mul(&inv, &jf);
+        let Some(o) = self.occurrence(child) else { return Ok(None) };
+        let path = self.canonical(child);
+        let Some(child_index) = self.link(o, path, &lf, &self.world(child))? else { return Ok(None) };
         self.placed.insert(child, (child_index, lf));
+        self.newly_placed.push(child);
         let joint_name = self.joint_names.get(&j.id).cloned().unwrap_or_else(|| j.name.clone());
+        self.chain(j, joint_name, parent_index, child_index, origin, chain);
+        Ok(Some(()))
+    }
+
+    /// A relation URDF can't write, fixed where it is: said in the notes and the report.
+    fn relation(&mut self, j: &Joint) {
+        self.notes.push(Note::Relation { joint: j.name.clone(), kind: j.kind });
+        self.skip(&j.name, format!("a {:?} relation has no joint in a robot file: written fixed where it is", j.kind), None);
+    }
+
+    /// Joint `j` from link `parent_index` to link `child_index`, through its steps `chain` from
+    /// the parent's side (none: fixed), the first at `origin` in the parent link's frame, the last
+    /// named `joint_name`; between each step and the next, a link with no placement.
+    fn chain(&mut self, j: &Joint, joint_name: String, parent_index: usize, child_index: usize, origin: Mat, chain: Vec<(Step, Vec3, usize)>) {
         // A relation is written fixed and reported as skipped: it is not also an expanded joint.
         if steps(j.kind).is_some() {
             self.expanded_joint(j, &joint_name);
@@ -1022,7 +1140,7 @@ impl<'a> Tree<'a> {
                 dynamics: JointDynamics::default(),
                 mimic: None,
             });
-            return Some(());
+            return;
         }
         let mut from = parent_index;
         let last = chain.len() - 1;
@@ -1043,10 +1161,7 @@ impl<'a> Tree<'a> {
                 });
                 self.model.links.len() - 1
             };
-            // A limit that is not finite (a hand-edited file) is no limit.
-            let limit =
-                j.limits.get(dof).copied().flatten().filter(|(lo, hi)| lo.is_finite() && hi.is_finite()).map(|(lo, hi)| (lo.min(hi), lo.max(hi)));
-            let limit = match (step, limit) {
+            let limit = match (step, finite_limit(j, dof)) {
                 (Step::Prismatic, None) => {
                     self.notes.push(Note::Unlimited { joint: j.name.clone() });
                     Some((-UNLIMITED_TRAVEL_MM, UNLIMITED_TRAVEL_MM))
@@ -1073,7 +1188,6 @@ impl<'a> Tree<'a> {
             });
             from = to;
         }
-        Some(())
     }
 
     /// Joint `j` of an expanded linked design came out as the file's `name`.
@@ -1090,7 +1204,7 @@ impl<'a> Tree<'a> {
 
     /// Every other placement of a nested occurrence (its parent component is placed several
     /// times): a copy fixed to its parent placement's link.
-    fn copies(&mut self, jointed: &HashSet<u64>) {
+    fn copies(&mut self, jointed: &HashSet<u64>) -> Result<()> {
         let mut copies: BTreeMap<Vec<u64>, (usize, Mat)> = BTreeMap::new();
         let placements = self.doc.placements();
         if placements.len() > MAX_PLACEMENTS || placements.iter().any(|p| p.1.len() > MAX_PLACEMENT_DEPTH) {
@@ -1100,17 +1214,17 @@ impl<'a> Tree<'a> {
         }
         for (_, path, w) in placements {
             let Some((&occ, parent_path)) = path.split_last() else { continue };
-            if path == canonical(self.doc, occ) {
+            if path == self.canonical(occ) {
                 continue;
             }
             let parent = match parent_path.last() {
                 None => Some((self.root, IDENTITY)),
-                Some(&p) if parent_path == canonical(self.doc, p).as_slice() => self.placed.get(&p).copied(),
+                Some(&p) if parent_path == self.canonical(p).as_slice() => self.placed.get(&p).copied(),
                 Some(_) => copies.get(parent_path).copied(),
             };
             let (Some((pi, pf)), Some(o)) = (parent, self.occurrence(occ)) else { continue };
             let Some(origin) = mat_inverse(&pf).map(|inv| mat_mul(&inv, &w)) else { continue };
-            let Some(i) = self.link(o, path.clone(), &w, &w) else { continue };
+            let Some(i) = self.link(o, path.clone(), &w, &w)? else { continue };
             self.fixed(pi, i, origin);
             copies.insert(path, (i, w));
             if jointed.contains(&occ)
@@ -1122,7 +1236,457 @@ impl<'a> Tree<'a> {
                 self.weld(i, "another placement of a nested component: fixed on its parent's link");
             }
         }
+        Ok(())
     }
+
+    /// [`Self::copies`] for a simulator ([`UrdfOptions::jointed_copies`]): every other placement
+    /// of a nested occurrence is a copy of its first placement's link (the same meshes, mass and
+    /// decals), hung as the design moves it. A copy inside an occurrence of a linked subassembly
+    /// (#5526) that its first placement is not in hangs on that occurrence's own joints when it is
+    /// flexible (those of `further`, [`Self::hang_own`]), and is fixed where it stands when it is
+    /// rigid, as the design moves it as one. Any other copy hangs on its parent the way the first
+    /// placement hangs on its own, through copies of the same joints, so that each copy moves on
+    /// its own ([`Self::mirror`]): the parent is the matching link of the same copy of the
+    /// sub-assembly when the joint is inside it, else the link the first placement hangs on (a
+    /// part outside the sub-assembly), at the copy's own place. A copy whose way back cannot be
+    /// followed is fixed on its parent placement's link, as [`Self::copies`] fixes it. Returns the
+    /// joints of `further` the model writes or reports (one that closes a loop). A copy's decals
+    /// count towards the decal visuals across links, as a link's do.
+    fn jointed_copies(&mut self, jointed: &HashSet<u64>, further: &[(Joint, Mat)]) -> Result<HashSet<u64>> {
+        let doc = self.doc;
+        // The joints of `further`, each with its sides' placements and its A side in the world.
+        let mut own = Own { joints: Vec::with_capacity(further.len()), values: joints::joint_values(&doc.assembly) };
+        for (j, fa) in further {
+            let (a, b, frame) = (self.side_path(&j.a), self.side_path(&j.b), mat_mul(&self.world(j.a.occurrence), fa));
+            own.joints.push(OwnJoint { joint: j, a, b, frame });
+        }
+        let mut used: HashSet<u64> = HashSet::new();
+        let placements = doc.placements();
+        if placements.len() > MAX_PLACEMENTS || placements.iter().any(|p| p.1.len() > MAX_PLACEMENT_DEPTH) {
+            self.notes.push(Note::Text(format!(
+                "the assembly is deeper than {MAX_PLACEMENT_DEPTH} levels or has more than {MAX_PLACEMENTS} placements: copies past that are left out"
+            )));
+        }
+        // The links and joints the walk has made so far: every one of them is placed already.
+        let (first_new_link, first_new_joint) = (self.model.links.len(), self.model.joints.len());
+        // Each placement's link by the path it stores (the scope's base path first), and each
+        // link's frame in the scope's world.
+        let mut by_path: HashMap<Vec<u64>, usize> = HashMap::new();
+        let mut frames: HashMap<usize, Mat> = HashMap::new();
+        by_path.insert(self.base_path.clone(), self.root);
+        frames.insert(self.root, IDENTITY);
+        for (&occ, &(i, f)) in &self.placed {
+            if occ != 0
+                && let Some(l) = self.model.links.get(i)
+            {
+                by_path.insert(l.path.clone(), i);
+            }
+            frames.insert(i, f);
+        }
+        let mut copies: Vec<CopyLink> = Vec::new();
+        for (_, path, w) in placements {
+            let Some(&occ) = path.last() else { continue };
+            let first_path = canonical(doc, occ);
+            if path == first_path {
+                continue;
+            }
+            let Some(&(first, first_frame)) = self.placed.get(&occ) else { continue };
+            // The copy's place from the first placement's: the same rigid move takes each link of
+            // the first to the copy's.
+            let Some(turn) = mat_inverse(&self.world(occ)).map(|inv| mat_mul(&w, &inv)) else { continue };
+            let Some(source) = self.model.links.get(first).cloned() else { continue };
+            let next = self.decal_visuals.saturating_add(source.decals.len());
+            if next > MAX_LINK_DECALS {
+                return Err(IoError::Invalid(format!("URDF export has more than {MAX_LINK_DECALS} decal visuals across links")));
+            }
+            self.decal_visuals = next;
+            let full = [self.base_path.as_slice(), path.as_slice()].concat();
+            let name = self.take(&occurrence_label(doc, &path));
+            self.model.links.push(Link { name, path: full.clone(), ..source });
+            let link = self.model.links.len() - 1;
+            by_path.insert(full, link);
+            frames.insert(link, mat_mul(&turn, &first_frame));
+            copies.push(CopyLink { path, first_path, first, turn, link, occ, at: w });
+        }
+        // A copy hangs once its parent is placed: in passes, so each joint follows its parent's.
+        let mut hung: HashSet<usize> = HashSet::new();
+        let mut pending = copies;
+        loop {
+            let before = pending.len();
+            let mut waiting = Vec::new();
+            for c in pending {
+                let made = Made { first_new_link, first_new_joint, by_path: &by_path, frames: &frames, hung: &hung };
+                let hang = match self.linked(&c) {
+                    Some(Linked::Flexible) => self.hang_own(&c, &made, &own, &mut used),
+                    Some(Linked::Rigid) => CopyHang::Fixed,
+                    None => self.mirror(&c, &made),
+                };
+                let held = match hang {
+                    CopyHang::Hung(frame) => {
+                        if let Some(frame) = frame {
+                            frames.insert(c.link, frame);
+                        }
+                        hung.insert(c.link);
+                        continue;
+                    }
+                    CopyHang::Waiting => {
+                        waiting.push(c);
+                        continue;
+                    }
+                    CopyHang::Held(held) => held,
+                    CopyHang::Fixed if jointed.contains(&c.occ) => Held::JointedCopy,
+                    CopyHang::Fixed => Held::Other,
+                };
+                // Fixed on its parent placement's link once that is hung, so it moves with it.
+                if parent_waits(&c, &self.base_path, first_new_link, &by_path, &hung) {
+                    waiting.push(c);
+                    continue;
+                }
+                self.fix_copy(&c, first_new_link, &by_path, &frames, &hung, held);
+                hung.insert(c.link);
+            }
+            if waiting.len() == before || waiting.is_empty() {
+                // What still waits waits on itself: fixed where it is on the scope's root.
+                for c in waiting {
+                    let held = if jointed.contains(&c.occ) { Held::JointedCopy } else { Held::Other };
+                    self.fix_on_root(&c, &frames, held);
+                    hung.insert(c.link);
+                }
+                break;
+            }
+            pending = waiting;
+        }
+        // A joint of `further` whose two sides hang by other joints closes a loop, as the walk
+        // finds one: left out and said so.
+        let base = self.base_path.clone();
+        let placed = |path: &[u64]| by_path.get(&[base.as_slice(), path].concat()).copied().filter(|&l| l < first_new_link || hung.contains(&l));
+        let loops: Vec<(&Joint, usize, usize, Mat)> = own
+            .joints
+            .iter()
+            .filter(|o| !used.contains(&o.joint.id))
+            .filter_map(|o| {
+                let (a, b) = (placed(o.a.as_slice())?, placed(o.b.as_slice())?);
+                let frame = mat_mul(&mat_inverse(frames.get(&a)?)?, &o.frame);
+                (a != b).then_some((o.joint, a, b, frame))
+            })
+            .collect();
+        for (j, a, b, frame) in loops {
+            self.notes.push(Note::Loop { joint: j.name.clone(), kind: j.kind, a, b, frame });
+            self.skip(&j.name, "closes a loop, which a robot tree does not hold".to_string(), Some(j.kind));
+            used.insert(j.id);
+        }
+        Ok(used)
+    }
+
+    /// The placement path from the scope of the part a joint side's snap is on.
+    fn side_path(&self, side: &JointOrigin) -> Vec<u64> {
+        let mut path = self.canonical(side.occurrence);
+        path.extend(side.inside.iter().copied());
+        path
+    }
+
+    /// Whether copy `c` is inside an occurrence of a linked subassembly (#5526) that its first
+    /// placement is not in: a flexible one moves its own copies of the linked design's parts by its
+    /// own joints, a rigid one moves them as one. `None` for any other copy.
+    fn linked(&self, c: &CopyLink) -> Option<Linked> {
+        let doc = self.doc;
+        let of_link = |occ: u64| self.occurrence(occ).is_some_and(|o| doc.links.get(&o.component).is_some_and(|l| l.tree.is_some()));
+        let occ = c.path.iter().copied().find(|&u| !c.first_path.contains(&u) && of_link(u))?;
+        Some(if flexible(doc, occ) { Linked::Flexible } else { Linked::Rigid })
+    }
+
+    /// Hang copy `c`, inside a flexible occurrence of a linked subassembly ([`Self::linked`]), on
+    /// that occurrence's own joints (`own`) as the design moves it: on the first whose other side
+    /// is hung, at its own value, under its own name. It waits while it is the B side of one whose
+    /// A side is a copy not hung yet, or one whose other side is grounded; else it is the side the
+    /// others hang on, fixed where it is, as the walk holds a group nothing grounds by its first
+    /// joint's A side. A grounded part stands where it is; a part no joint of its own moves is fixed
+    /// as any copy. `used` gains the joint it hangs on.
+    fn hang_own(&mut self, c: &CopyLink, made: &Made<'_>, own: &Own<'_>, used: &mut HashSet<u64>) -> CopyHang {
+        let Made { first_new_link, by_path, frames, hung, .. } = *made;
+        let doc = self.doc;
+        let grounded = |occ: u64| doc.occurrences.iter().any(|o| o.id == occ && o.grounded);
+        let mine: Vec<&OwnJoint<'_>> =
+            own.joints.iter().filter(|o| o.a != o.b && (o.a == c.path || o.b == c.path) && !used.contains(&o.joint.id)).collect();
+        if mine.is_empty() {
+            return CopyHang::Fixed;
+        }
+        if grounded(c.occ) {
+            return CopyHang::Held(Held::Grounded);
+        }
+        let mut wait = false;
+        for o in mine {
+            let child_on_b = o.b == c.path;
+            let (other, side) = if child_on_b { (&o.a, &o.joint.a) } else { (&o.b, &o.joint.b) };
+            let Some(&parent) = by_path.get(&[self.base_path.as_slice(), other.as_slice()].concat()) else { continue };
+            if parent >= first_new_link && !hung.contains(&parent) {
+                wait |= child_on_b || grounded(side.part());
+                continue;
+            }
+            let Some(into_parent) = frames.get(&parent).and_then(mat_inverse) else { continue };
+            let q = own.values.get(&o.joint.id).map(Vec::as_slice).unwrap_or(&[]);
+            let (chain, m) = steps(o.joint.kind).map_or((Vec::new(), IDENTITY), |chain| (chain, joints::motion(o.joint.kind, q)));
+            let (jf, lf, chain) = hang_frames(&o.frame, &m, chain, child_on_b);
+            // The copy's link takes the joint's frame, its meshes where the design has them.
+            let Some(component) = self.occurrence(c.occ).map(|x| x.component) else { return CopyHang::Fixed };
+            if self.reframe(c.link, component, &lf, &c.at).is_none() {
+                continue;
+            }
+            if steps(o.joint.kind).is_none() {
+                self.relation(o.joint);
+            }
+            let name = self.take(&o.joint.name);
+            self.chain(o.joint, name, parent, c.link, mat_mul(&into_parent, &jf), chain);
+            used.insert(o.joint.id);
+            return CopyHang::Hung(Some(lf));
+        }
+        if wait { CopyHang::Waiting } else { CopyHang::Held(Held::Anchor) }
+    }
+
+    /// Hang copy `c` as its first placement hangs ([`Self::jointed_copies`]).
+    fn mirror(&mut self, c: &CopyLink, made: &Made<'_>) -> CopyHang {
+        let Made { first_new_link, first_new_joint, by_path, frames, hung } = *made;
+        let doc = self.doc;
+        // The joints from the first placement's parent link down to it, through the links a joint
+        // of several steps makes on the way (which have no placement), parent first.
+        let mut chain: Vec<usize> = Vec::new();
+        let mut at = c.first;
+        let parent = loop {
+            if chain.len() > first_new_joint {
+                return CopyHang::Fixed;
+            }
+            let Some(k) = self.model.joints.iter().take(first_new_joint).position(|j| j.child == at) else { return CopyHang::Fixed };
+            chain.push(k);
+            let Some(p) = self.model.joints.get(k).map(|j| j.parent) else { return CopyHang::Fixed };
+            let placed = p == self.root || self.model.links.get(p).is_some_and(|l| !l.path.is_empty());
+            if placed {
+                break p;
+            }
+            at = p;
+        };
+        chain.reverse();
+        let Some(parent_path) = self.model.links.get(parent).and_then(|l| l.path.get(self.base_path.len()..)).map(<[u64]>::to_vec) else {
+            return CopyHang::Fixed;
+        };
+        let Some(copy_parent_path) = self.copy_of(&parent_path, c) else { return CopyHang::Fixed };
+        let Some(copy_parent) = by_path.get(&[self.base_path.as_slice(), copy_parent_path.as_slice()].concat()).copied() else {
+            return CopyHang::Fixed;
+        };
+        if copy_parent >= first_new_link && !hung.contains(&copy_parent) {
+            return CopyHang::Waiting;
+        }
+        // The first joint's frame in the copy's parent link. On the same parent as the first
+        // placement (a part outside the copied sub-assembly): moved to the copy's place. On the
+        // parent's own placement in the copy: where the first joint is on the first parent's
+        // placement, as each parent's mesh sits in its link.
+        let to_copy: Mat = if copy_parent == parent {
+            let Some(parent_frame) = frames.get(&parent).copied() else { return CopyHang::Fixed };
+            let Some(into_parent) = mat_inverse(&parent_frame) else { return CopyHang::Fixed };
+            mat_mul(&into_parent, &mat_mul(&c.turn, &parent_frame))
+        } else {
+            let mesh = |l: usize| self.model.links.get(l).map(|l| l.mesh_origin);
+            let (Some(copy_mesh), Some(first_mesh)) = (mesh(copy_parent), mesh(parent)) else { return CopyHang::Fixed };
+            let Some(from_first_mesh) = mat_inverse(&first_mesh) else { return CopyHang::Fixed };
+            mat_mul(&copy_mesh, &from_first_mesh)
+        };
+        // What tells this copy's joints apart from the first placement's: the copy of the
+        // sub-assembly it is in (`Panel_2` of `Panel_2/Switch_1`).
+        let differs = c.path.iter().zip(&c.first_path).position(|(a, b)| a != b).unwrap_or(0);
+        let label = occurrence_label(doc, c.path.get(..=differs).unwrap_or(&c.path));
+        let last = chain.len().saturating_sub(1);
+        let mut from = copy_parent;
+        for (k, &index) in chain.iter().enumerate() {
+            let Some(source) = self.model.joints.get(index).cloned() else { return CopyHang::Fixed };
+            let to = if k == last {
+                c.link
+            } else {
+                let Some(virtual_link) = self.model.links.get(source.child).cloned() else { return CopyHang::Fixed };
+                let name = self.take(&format!("{label}/{}", virtual_link.name));
+                self.model.links.push(Link { name, ..virtual_link });
+                self.model.links.len() - 1
+            };
+            // The first joint from the copy's parent; the rest as they were.
+            let origin = if k == 0 { mat_mul(&to_copy, &source.origin) } else { source.origin };
+            // The first placement's joint name behind the copy's (`Switch_2_Turn` for `Turn`).
+            let name = self.take(&format!("{label}/{}", source.name));
+            self.model.joints.push(UrdfJoint { name, parent: from, child: to, origin, ..source });
+            from = to;
+        }
+        CopyHang::Hung(None)
+    }
+
+    /// The placement `first` (a path from the scope, inside or beside the first placement
+    /// `c.first_path`) names in copy `c`: the copy's own placement of it when it is inside the
+    /// same copied sub-assembly, else `first` itself. `None` when the copy's path does not match
+    /// the first placement's component by component.
+    fn copy_of(&self, first: &[u64], c: &CopyLink) -> Option<Vec<u64>> {
+        let component = |id: u64| self.occurrence(id).map(|o| o.component);
+        let shared = first.iter().zip(&c.first_path).take_while(|(a, b)| a == b).count();
+        let below = c.first_path.len().checked_sub(shared)?;
+        let keep = c.path.len().checked_sub(below)?;
+        // The levels below the shared part are the same components in the copy.
+        for k in 0..below {
+            let (copy, original) = (c.path.get(keep + k)?, c.first_path.get(shared + k)?);
+            if component(*copy)? != component(*original)? {
+                return None;
+            }
+        }
+        match (keep.checked_sub(1), shared.checked_sub(1)) {
+            (None, None) => {}
+            (Some(a), Some(b)) if component(*c.path.get(a)?)? == component(*c.first_path.get(b)?)? => {}
+            _ => return None,
+        }
+        Some([c.path.get(..keep)?, first.get(shared..)?].concat())
+    }
+
+    /// Copy `c` fixed where it is on its parent placement's link (or the scope's root while that
+    /// is not placed yet), as [`Self::copies`] holds it.
+    fn fix_copy(
+        &mut self,
+        c: &CopyLink,
+        first_new_link: usize,
+        by_path: &HashMap<Vec<u64>, usize>,
+        frames: &HashMap<usize, Mat>,
+        hung: &HashSet<usize>,
+        held: Held,
+    ) {
+        let parent_path = c.path.split_last().map(|(_, p)| [self.base_path.as_slice(), p].concat()).unwrap_or_default();
+        let parent = by_path.get(&parent_path).copied().filter(|&p| p < first_new_link || hung.contains(&p));
+        let origin = parent.and_then(|p| Some((p, mat_mul(&mat_inverse(frames.get(&p)?)?, frames.get(&c.link)?))));
+        if let Some((p, origin)) = origin {
+            self.fixed(p, c.link, origin);
+            self.copy_welded(c, held);
+        } else {
+            self.fix_on_root(c, frames, held);
+        }
+    }
+
+    /// Copy `c` fixed where it is on the scope's root link.
+    fn fix_on_root(&mut self, c: &CopyLink, frames: &HashMap<usize, Mat>, held: Held) {
+        let frame = frames.get(&c.link).copied().unwrap_or(IDENTITY);
+        self.fixed(self.root, c.link, frame);
+        self.copy_welded(c, held);
+    }
+
+    /// What the report and the notes say of copy `c` held fixed.
+    fn copy_welded(&mut self, c: &CopyLink, held: Held) {
+        let name = self.model.links.get(c.link).map(|l| l.name.clone()).unwrap_or_default();
+        match held {
+            Held::JointedCopy => {
+                self.notes.push(Note::JointedCopy { link: name });
+                self.weld(c.link, "a copy of a jointed placement: fixed where it is");
+            }
+            Held::Anchor => {
+                self.notes.push(Note::Text(format!("`{name}` is not grounded: fixed where it is")));
+                self.weld(c.link, "not grounded: fixed where it is");
+            }
+            Held::Grounded => self.weld(c.link, "grounded: fixed where it is"),
+            Held::Other => self.weld(c.link, "another placement of a nested component: fixed on its parent's link"),
+        }
+    }
+}
+
+/// The joint's frames when its child is on its B side or on its A side, from its A side's frame
+/// `a` and its motion `m` (world): the joint's frame on the parent's side and the child's link
+/// frame, and its steps `chain` from the parent's side (from B: reversed, each the other way).
+fn hang_frames(a: &Mat, m: &Mat, mut chain: Vec<(Step, Vec3, usize)>, child_on_b: bool) -> (Mat, Mat, Vec<(Step, Vec3, usize)>) {
+    if child_on_b {
+        return (*a, mat_mul(a, m), chain);
+    }
+    chain.reverse();
+    for s in &mut chain {
+        s.1 = -s.1;
+    }
+    (mat_mul(a, m), *a, chain)
+}
+
+/// Limit `dof` of joint `j` as a robot file writes it: lower first. A limit that is not finite (a
+/// hand-edited file) is no limit.
+fn finite_limit(j: &Joint, dof: usize) -> Option<(f64, f64)> {
+    j.limits.get(dof).copied().flatten().filter(|(lo, hi)| lo.is_finite() && hi.is_finite()).map(|(lo, hi)| (lo.min(hi), lo.max(hi)))
+}
+
+/// What [`Tree::jointed_copies`] has made so far, for [`Tree::mirror`] and [`Tree::hang_own`]:
+/// where the links and joints it added start, each placement's link by its path, each link's
+/// frame, and the copies hung already.
+#[derive(Clone, Copy)]
+struct Made<'m> {
+    first_new_link: usize,
+    first_new_joint: usize,
+    by_path: &'m HashMap<Vec<u64>, usize>,
+    frames: &'m HashMap<usize, Mat>,
+    hung: &'m HashSet<usize>,
+}
+
+/// The joints on the flexible copies of further placements of linked subassemblies (#5526), the
+/// tree's `further`, for [`Tree::hang_own`], and every joint's value.
+struct Own<'j> {
+    joints: Vec<OwnJoint<'j>>,
+    values: BTreeMap<u64, Vec<f64>>,
+}
+
+/// A joint of [`Own`]: the placement path from the scope of each side's part, and its A side's
+/// frame (offset included) in the scope's world.
+struct OwnJoint<'j> {
+    joint: &'j Joint,
+    a: Vec<u64>,
+    b: Vec<u64>,
+    frame: Mat,
+}
+
+/// The occurrence of a linked subassembly a copy is in ([`Tree::linked`]).
+enum Linked {
+    /// It moves its own copies of the linked design's parts by its own joints.
+    Flexible,
+    /// It moves them as one.
+    Rigid,
+}
+
+/// Why a copy is fixed where it is, as the notes and the report say.
+#[derive(Clone, Copy)]
+enum Held {
+    /// A copy of a jointed placement that the model does not move.
+    JointedCopy,
+    /// The part its own joints hang their other parts on, which nothing grounds.
+    Anchor,
+    /// A grounded part.
+    Grounded,
+    /// Any other placement of a nested component.
+    Other,
+}
+
+/// Whether copy `c`'s parent placement is a copy too that is not hung yet.
+fn parent_waits(c: &CopyLink, base_path: &[u64], first_new_link: usize, by_path: &HashMap<Vec<u64>, usize>, hung: &HashSet<usize>) -> bool {
+    let Some((_, parent)) = c.path.split_last() else { return false };
+    by_path.get(&[base_path, parent].concat()).is_some_and(|&p| p >= first_new_link && !hung.contains(&p))
+}
+
+/// A further placement of a nested occurrence, as [`Tree::jointed_copies`] makes its link.
+struct CopyLink {
+    /// Its placement path from the scope, and its first placement's ([`canonical`]).
+    path: Vec<u64>,
+    first_path: Vec<u64>,
+    /// The first placement's link, and the copy's.
+    first: usize,
+    link: usize,
+    /// The rigid move from the first placement to the copy (scope world).
+    turn: Mat,
+    occ: u64,
+    /// Where the design has its component's meshes (scope world).
+    at: Mat,
+}
+
+/// What [`Tree::mirror`] or [`Tree::hang_own`] did with a copy.
+enum CopyHang {
+    /// Hung on joints: through copies of its first placement's, or on one of its own, with the
+    /// link's new frame (scope world).
+    Hung(Option<Mat>),
+    /// What it hangs on is not hung yet.
+    Waiting,
+    /// It cannot be hung as its first placement is: fixed where it is.
+    Fixed,
+    /// Fixed where it is, for the reason given.
+    Held(Held),
 }
 
 /// Build the URDF of a design: `doc` with its occurrences placed (pending moves applied), `st`
@@ -1184,6 +1748,8 @@ pub(crate) fn walk(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOp
         loaded: 0,
         made: 0,
         reserved: 0,
+        decal_images: BTreeMap::new(),
+        decal_visuals: 0,
     };
     let root_name = run.names.take("base_link");
     let ctx = ScopeCtx { index: 0, prefix: String::new(), depth: 0, file, root_name, hang: None, path: Vec::new() };
@@ -1201,6 +1767,7 @@ pub(crate) fn walk(doc: &Document, st: &ModelState, stem: &str, options: &UrdfOp
         balls: run.balls,
         limited: run.limited,
         report: run.report,
+        decal_images: run.decal_images,
     })
 }
 
@@ -1224,6 +1791,10 @@ struct Run<'o> {
     made: usize,
     /// How many placements of expanded designs were reserved, grafted or not yet.
     reserved: usize,
+    /// Each OBJ decal mesh and the image it shows ([`Walked::decal_images`]).
+    decal_images: BTreeMap<String, String>,
+    /// Decal visual references emitted across links so far.
+    decal_visuals: usize,
 }
 
 /// One design of a walk, and where it hangs.
@@ -1432,6 +2003,10 @@ fn on_copies(doc: &Document, j: &Joint) -> Option<Joint> {
     Some(moved)
 }
 
+/// Why a joint on a flexible copy of a further placement is left out of a robot that holds such
+/// copies fixed (URDF, MJCF), or whose copy could not be hung on it.
+const FURTHER_COPY: &str = "it is on a flexible copy of a further placement: the robot has links for the subassembly's first placement only, and holds this one as a fixed copy";
+
 /// Walk one design: its links and joints are added to `run`'s model, then the linked designs it
 /// expands each hang on their placement's link.
 fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ctx: ScopeCtx) -> Result<()> {
@@ -1441,7 +2016,7 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     let decals: &[UrdfDecal] = if ctx.index == 0 { &options.decals } else { &[] };
     let mut out =
         UrdfPackage { xml: String::new(), meshes: Vec::new(), model: UrdfModel::default(), warnings: Vec::new(), report: RobotReport::default() };
-    let parts = parts(doc, st, stem, options, &Scoped { decals, expanded: &expanded }, &mut run.names, &mut out)?;
+    let parts = parts(doc, st, stem, options, &Scoped { decals, expanded: &expanded }, &mut run.names, &mut run.decal_images, &mut out)?;
     for d in decals.iter().filter(|d| !parts.contains_key(&d.component)) {
         out.warnings.push(format!("decal `{}`: its component is placed nowhere in the assembly: left out", d.name));
     }
@@ -1449,6 +2024,15 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     let mut notes = std::mem::take(&mut run.notes);
     notes.extend(std::mem::take(&mut out.warnings).into_iter().map(Note::Text));
     let root = run.model.links.len();
+    let mut occ_by_id = HashMap::with_capacity(doc.occurrences.len());
+    let mut first_occ_of_comp = HashMap::new();
+    let mut comp_counts = HashMap::new();
+    for o in &doc.occurrences {
+        occ_by_id.insert(o.id, o);
+        first_occ_of_comp.entry(o.component).or_insert(o.id);
+        *comp_counts.entry(o.component).or_insert(0) += 1;
+    }
+    let comp_names: HashMap<u64, &str> = doc.components.iter().map(|c| (c.id, c.name.as_str())).collect();
     let mut tree = Tree {
         doc,
         st,
@@ -1463,8 +2047,15 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         prefix: ctx.prefix.clone(),
         root,
         base_path: ctx.path.clone(),
+        occ_by_id,
+        first_occ_of_comp,
+        comp_counts,
+        comp_names,
+        decal_visuals: run.decal_visuals,
+        newly_placed: Vec::new(),
     };
     let root_parts = tree.parts.get(&0);
+    let root_decals = Tree::take_decals(&mut tree.decal_visuals, root_parts)?;
     let root_link = Link {
         name: ctx.root_name.clone(),
         path: ctx.path.clone(),
@@ -1472,8 +2063,8 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
         visual: root_parts.and_then(|p| p.visual.clone()),
         collision: root_parts.map(|p| p.collision.clone()).unwrap_or_default(),
         color: root_parts.and_then(|p| p.color),
-        inertial: root_parts.and_then(|p| inertial(&p.masses, &IDENTITY)),
-        decals: root_parts.map(|p| p.decals.clone()).unwrap_or_default(),
+        inertial: root_parts.and_then(|p| solidcraft_geom::inertia::combine(&p.masses, &IDENTITY)),
+        decals: root_decals,
     };
     tree.model.links.push(root_link);
     if let Some((parent, origin)) = ctx.hang {
@@ -1492,15 +2083,22 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     // A flexible occurrence's own joints join its copies of the occurrences inside it: on the
     // links the tree has for those, as this design holds them (posed).
     let on_inner: Vec<Option<Joint>> = all.iter().map(|j| on_copies(doc, j)).collect();
+    // The joints on further placements' flexible copies, which [`Tree::jointed_copies`] hangs
+    // those copies on, each with its A side's frame.
+    let mut further: Vec<(Joint, Mat)> = Vec::new();
     for (given, moved) in all.iter().zip(&on_inner).filter(|(j, _)| !j.suppressed).take(joints::MAX_JOINTS) {
         let j = moved.as_ref().unwrap_or(given);
         let fa =
             joints::resolve_origin(doc, st, &j.a).ok().map(|frame| j.offset_frame_a(frame)).filter(|_| joints::resolve_origin(doc, st, &j.b).is_ok());
+        let on_further = on_further_copy(doc, &given.a) || on_further_copy(doc, &given.b);
         match fa {
+            // A copy hangs on it ([`Tree::jointed_copies`]) when its origins resolve; when they
+            // don't, it is skipped below as any joint whose origins don't resolve.
+            Some(fa) if on_further && options.jointed_copies => further.push((j.clone(), fa)),
             // A side on a further placement's copy is not usable, however well it resolves: the tree
             // has no link for it, and the joint would move the first placement's.
-            _ if on_further_copy(doc, &given.a) || on_further_copy(doc, &given.b) => {
-                let why = "it is on a flexible copy of a further placement: the robot has links for the subassembly's first placement only, and holds this one as a fixed copy";
+            _ if on_further && !options.jointed_copies => {
+                let why = FURTHER_COPY;
                 tree.notes.push(Note::Text(format!("joint `{}` is skipped: {why}", j.name)));
                 tree.skip(&j.name, why.to_string(), None);
             }
@@ -1530,35 +2128,105 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
     }
 
     // Grounded occurrences stay where they are in the world, nested or not.
+    let mut occ_index = HashMap::with_capacity(doc.occurrences.len());
+    let mut ready_occs = BTreeSet::new();
+    let mut waiting_occs: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, o) in doc.occurrences.iter().enumerate() {
+        occ_index.entry(o.id).or_insert(idx);
+        if o.parent == 0 {
+            ready_occs.insert(idx);
+        } else if let Some(&p_id) = tree.first_occ_of_comp.get(&o.parent) {
+            waiting_occs.entry(p_id).or_default().push(idx);
+        }
+    }
+    let mut adj: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut ready_joints = BTreeSet::new();
+    let mut waiting_joints: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (idx, (j, _)) in usable.iter().enumerate() {
+        adj.entry(j.a.occurrence).or_default().push(idx);
+        adj.entry(j.b.occurrence).or_default().push(idx);
+        if let Some(o) = tree.occurrence(j.a.occurrence) {
+            if o.parent == 0 {
+                ready_joints.insert(idx);
+            } else if let Some(&p_id) = tree.first_occ_of_comp.get(&o.parent) {
+                waiting_joints.entry(p_id).or_default().push(idx);
+            }
+        }
+    }
+    let drain_placed = |tree: &mut Tree<'_>,
+                        ready_occs: &mut BTreeSet<usize>,
+                        waiting_occs: &mut HashMap<u64, Vec<usize>>,
+                        ready_joints: &mut BTreeSet<usize>,
+                        waiting_joints: &mut HashMap<u64, Vec<usize>>| {
+        for occ in tree.newly_placed.drain(..) {
+            if let Some(&idx) = occ_index.get(&occ) {
+                ready_occs.remove(&idx);
+            }
+            if let Some(children) = waiting_occs.remove(&occ) {
+                ready_occs.extend(children);
+            }
+            if let Some(joints) = waiting_joints.remove(&occ) {
+                ready_joints.extend(joints);
+            }
+        }
+    };
     let mut queue = VecDeque::from([0]);
     // In id order, as the solver's queue, so both keep the same joint where two could reach a part.
     let mut grounded: Vec<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
     grounded.sort_unstable();
     for id in grounded {
-        if tree.fix(id, true).is_some() {
+        if tree.fix(id, true)?.is_some() {
             queue.push_back(id);
         }
     }
+    drain_placed(&mut tree, &mut ready_occs, &mut waiting_occs, &mut ready_joints, &mut waiting_joints);
     let mut taken = HashSet::new();
     let mut left_out: HashSet<u64> = HashSet::new();
+    let mut fallback_cursor = 0usize;
     loop {
-        tree.traverse(&mut queue, &usable, &mut taken);
-        let done = |t: &Tree, occ: u64| t.placed.contains_key(&occ) || left_out.contains(&occ);
-        let ready = |t: &Tree, occ: u64| t.occurrence(occ).is_some_and(|o| t.parent_link(o, false).is_some());
-        // A floating group: anchored at its first joint's A side, as the solver anchors one
-        // when nothing is grounded; then what no joint reaches, parents first.
-        let next = usable
-            .iter()
-            .find(|(j, _)| !done(&tree, j.a.occurrence) && !done(&tree, j.b.occurrence) && ready(&tree, j.a.occurrence))
-            .map(|(j, _)| (j.a.occurrence, false))
-            .or_else(|| doc.occurrences.iter().find(|o| !done(&tree, o.id) && ready(&tree, o.id)).map(|o| (o.id, false)))
-            .or_else(|| doc.occurrences.iter().find(|o| !done(&tree, o.id)).map(|o| (o.id, true)));
+        tree.traverse(&mut queue, &usable, &adj, &mut taken)?;
+        drain_placed(&mut tree, &mut ready_occs, &mut waiting_occs, &mut ready_joints, &mut waiting_joints);
+        let done = |t: &Tree<'_>, occ: u64| t.placed.contains_key(&occ) || left_out.contains(&occ);
+        // A floating group: anchored at its first joint's A side, which is the hold the solver
+        // gives one; then what no joint reaches, parents first.
+        let next_joint = loop {
+            let Some(&idx) = ready_joints.first() else { break None };
+            let (j, _) = usable[idx];
+            if !done(&tree, j.a.occurrence) && !done(&tree, j.b.occurrence) {
+                break Some((j.a.occurrence, false));
+            }
+            ready_joints.pop_first();
+        };
+        let next = next_joint
+            .or_else(|| {
+                while let Some(&idx) = ready_occs.first() {
+                    let id = doc.occurrences[idx].id;
+                    if !done(&tree, id) {
+                        return Some((id, false));
+                    }
+                    ready_occs.pop_first();
+                }
+                None
+            })
+            .or_else(|| {
+                while let Some(o) = doc.occurrences.get(fallback_cursor) {
+                    if !done(&tree, o.id) {
+                        return Some((o.id, true));
+                    }
+                    fallback_cursor += 1;
+                }
+                None
+            });
         let Some((occ, to_base)) = next else { break };
-        let Some(i) = tree.fix(occ, to_base) else {
+        let Some(i) = tree.fix(occ, to_base)? else {
             tree.notes.push(Note::Text(format!("occurrence {occ} has a degenerate placement: left out")));
             left_out.insert(occ);
+            if let Some(&idx) = occ_index.get(&occ) {
+                ready_occs.remove(&idx);
+            }
             continue;
         };
+        drain_placed(&mut tree, &mut ready_occs, &mut waiting_occs, &mut ready_joints, &mut waiting_joints);
         queue.push_back(occ);
         let nested = tree.occurrence(occ).is_some_and(|o| o.parent != 0);
         let name = tree.model.links.get(i).map(|l| l.name.clone()).unwrap_or_default();
@@ -1570,13 +2238,22 @@ fn walk_scope(run: &mut Run<'_>, doc: &Document, st: &ModelState, stem: &str, ct
             tree.weld(i, "no joint: fixed where it is");
         }
     }
-    tree.copies(&jointed);
+    if options.jointed_copies {
+        let used = tree.jointed_copies(&jointed, &further)?;
+        for (j, _) in further.iter().filter(|(j, _)| !used.contains(&j.id)) {
+            tree.notes.push(Note::Text(format!("joint `{}` is skipped: {FURTHER_COPY}", j.name)));
+            tree.skip(&j.name, FURTHER_COPY.to_string(), None);
+        }
+    } else {
+        tree.copies(&jointed)?;
+    }
     tree.frames();
-    let Tree { names, model, notes, report, .. } = tree;
+    let Tree { names, model, notes, report, decal_visuals, .. } = tree;
     run.names = names;
     run.model = model;
     run.notes = notes;
     run.report = report;
+    run.decal_visuals = decal_visuals;
 
     // Each placement of a component whose linked design is expanded gets that design's own tree.
     if !expanded.is_empty() {
@@ -1728,41 +2405,16 @@ pub(crate) fn token() -> Inertial {
     Inertial { mass: TOKEN_MASS, com: Vec3::ZERO, inertia: [[TOKEN_INERTIA, 0.0, 0.0], [0.0, TOKEN_INERTIA, 0.0], [0.0, 0.0, TOKEN_INERTIA]] }
 }
 
-/// Bodies' masses (component frame) combined in the link frame (`to_link`: component to link).
-pub(crate) fn inertial(masses: &[BodyMass], to_link: &Mat) -> Option<Inertial> {
-    let mass: f64 = masses.iter().map(|m| m.0).sum();
-    if !(mass > 0.0) {
-        return None;
-    }
-    let com = masses.iter().fold(Vec3::ZERO, |acc, m| acc + apply_point(to_link, m.1) * m.0) * (1.0 / mass);
-    let r = |i: usize, j: usize| to_link.get(j).and_then(|c| c.get(i)).copied().unwrap_or(0.0);
-    let mut total = [[0.0f64; 3]; 3];
-    for (m, c, inertia) in masses {
-        // R I Rᵀ, then the parallel-axis term about the link's centre of mass.
-        let d = apply_point(to_link, *c) - com;
-        let dv = [d.x, d.y, d.z];
-        let d2 = d.dot(d);
-        for (i, (row_out, di)) in total.iter_mut().zip(dv).enumerate() {
-            for (j, (cell, dj)) in row_out.iter_mut().zip(dv).enumerate() {
-                let mut v = 0.0;
-                for (a, row) in inertia.iter().enumerate() {
-                    for (b, x) in row.iter().enumerate() {
-                        v += r(i, a) * x * r(j, b);
-                    }
-                }
-                *cell += v + m * (if i == j { d2 } else { 0.0 } - di * dj);
-            }
-        }
-    }
-    // kg mm² to kg m².
-    let inertia = total.map(|row| row.map(|x| x * 1e-6));
-    let finite = mass.is_finite() && [com.x, com.y, com.z].iter().all(|x| x.is_finite()) && inertia.iter().flatten().all(|x| x.is_finite());
-    finite.then_some(Inertial { mass, com, inertia })
+/// What a link holds of `part` with its meshes at `mesh_origin` in the link: its collision shapes
+/// and its mass (a token mass when it has none).
+fn in_link(part: Option<&Part>, mesh_origin: &Mat) -> (Vec<CollisionGeom>, Option<Inertial>) {
+    let collision: Vec<CollisionGeom> = part.map(|p| p.collision.iter().map(|g| g.in_frame(mesh_origin)).collect()).unwrap_or_default();
+    (collision, part.and_then(|p| link_inertial(p, mesh_origin)).or(Some(token())))
 }
 
 /// What a part's link weighs: its bodies' values, or the override in their place.
 fn link_inertial(part: &Part, to_link: &Mat) -> Option<Inertial> {
-    let computed = inertial(&part.masses, to_link);
+    let computed = solidcraft_geom::inertia::combine(&part.masses, to_link);
     let Some(o) = part.physical_override else { return computed };
     let com = match (o.com, computed) {
         (Some([x, y, z]), _) => apply_point(to_link, Vec3::new(x, y, z)),
@@ -1957,13 +2609,13 @@ pub(crate) fn decal_dae(name: &str, corners: &[Vec3; 4], image: &str) -> Option<
 pub(crate) fn xyz_rpy(m: &Mat) -> (Vec3, Vec3) {
     let r = |row: usize, col: usize| m.get(col).and_then(|c| c.get(row)).copied().unwrap_or(0.0);
     // atan2 over hypot keeps pitch precise next to +-90 degrees, where asin would not.
-    let cos_pitch = r(0, 0).hypot(r(1, 0));
-    let pitch = (-r(2, 0)).atan2(cos_pitch);
+    let cos_pitch = r(0, 0).det_hypot(r(1, 0));
+    let pitch = (-r(2, 0)).det_atan2(cos_pitch);
     let (roll, yaw) = if cos_pitch > 1e-12 {
-        (r(2, 1).atan2(r(2, 2)), r(1, 0).atan2(r(0, 0)))
+        (r(2, 1).det_atan2(r(2, 2)), r(1, 0).det_atan2(r(0, 0)))
     } else {
         // Gimbal lock: yaw carries the whole turn about z.
-        (0.0, (-r(0, 1)).atan2(r(1, 1)))
+        (0.0, (-r(0, 1)).det_atan2(r(1, 1)))
     };
     let t = apply_point(m, Vec3::ZERO) * 1e-3;
     (t, Vec3::new(roll, pitch, yaw))
@@ -2453,5 +3105,55 @@ mod tests {
         // A joint's id under a scope is that scope's: scope 0 keeps ids as they are.
         assert_eq!(scoped(0, 7), 7);
         assert_ne!(scoped(1, 7), scoped(2, 7));
+    }
+
+    #[test]
+    fn decal_visuals_across_links_are_bounded() {
+        let mut doc = Document::new("t");
+        let comp = doc.add_component(Some("Part"), 0).unwrap();
+        for k in 2..=400u64 {
+            doc.occurrences.push(Occurrence {
+                id: 100 + k,
+                component: comp,
+                parent: 0,
+                name: format!("Part:{k}"),
+                transform: IDENTITY,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            });
+        }
+        let corners = [Vec3::new(0.0, 0.0, 10.0), Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 20.0, 10.0), Vec3::new(0.0, 20.0, 10.0)];
+        let image = png_header(6);
+        let decals: Vec<UrdfDecal> = (0..251).map(|i| UrdfDecal { name: format!("D{i}"), component: comp, corners, image: image.clone() }).collect();
+        let st = ModelState::default();
+        assert!(urdf(&doc, &st, "robot", &UrdfOptions { decals: decals[..250].to_vec(), ..UrdfOptions::default() }).is_ok());
+        match urdf(&doc, &st, "robot", &UrdfOptions { decals, ..UrdfOptions::default() }) {
+            Err(IoError::Invalid(m)) => assert!(m.contains("decal"), "{m}"),
+            other => panic!("expected a decal limit error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn occurrences_with_missing_parent_do_not_turn_placement_quadratic() {
+        let mut doc = Document::new("t");
+        let comp = doc.add_component(Some("Part"), 0).unwrap();
+        doc.occurrences.clear();
+        for i in 1..=5_000u64 {
+            doc.occurrences.push(Occurrence {
+                id: i,
+                component: comp,
+                parent: 999_999,
+                name: format!("Part:{i}"),
+                transform: IDENTITY,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            });
+        }
+        let pkg = urdf(&doc, &ModelState::default(), "robot", &UrdfOptions::default()).unwrap();
+        assert_eq!(pkg.model.links.len(), 5_001);
     }
 }

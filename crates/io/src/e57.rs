@@ -17,6 +17,7 @@
 //! and count is checked against its size, and the packets of all the scans together may not add
 //! up to more than the file (scans that share their points would be read again and again).
 
+use cad_geom::det::DetMath;
 use solidcraft_doc::point_cloud::{Column, Complex, Floats, MAX_POINTS, On};
 
 use crate::ply_complex::PlyCloud;
@@ -555,7 +556,7 @@ impl<'s, 'a> Points<'s, 'a> {
         };
         let p = if self.roles.spherical {
             let [r, azimuth, elevation] = v;
-            [r * elevation.cos() * azimuth.cos(), r * elevation.cos() * azimuth.sin(), r * elevation.sin()]
+            [r * elevation.det_cos() * azimuth.det_cos(), r * elevation.det_cos() * azimuth.det_sin(), r * elevation.det_sin()]
         } else {
             v
         };

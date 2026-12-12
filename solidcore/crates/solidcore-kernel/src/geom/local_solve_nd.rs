@@ -52,9 +52,10 @@
 //!   out-params, and `SmStatus` errors as [`SolidError`]. It rejects interval /
 //!   periodicity arrays whose size differs from the guess (`InvalidInput`; upstream
 //!   documents "must be presized" and resizes its clamped vectors to the interval
-//!   dimension). Only a linear solve failing with `SM_ERR` ends the iteration with
-//!   [`TerminationReason::BadJacobian`] as upstream; its other errors (unreachable
-//!   with an `N x N` Jacobian) are returned.
+//!   dimension). Only a linear solve that finds the matrix singular (upstream's
+//!   `SM_ERR`) ends the iteration with [`TerminationReason::BadJacobian`] as upstream;
+//!   its other errors (only a system of more than `MAX_MATRIX_SIZE` equations reaches
+//!   one) are returned.
 //! - `ComputeJacobian` is a free function over any [`EvalNFunctions`]; Jacobian
 //!   writes outside the matrix return `InvalidInput` (upstream writes out of bounds).
 //!   As upstream, on failure the evaluated parameter is left perturbed in `x`.
@@ -70,14 +71,17 @@ use crate::geom::extent1d::{Extent1d, ExtentNd};
 use crate::geom::matrix::Matrix;
 use crate::math::{BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 
-// Upstream status `SM_ERR`.
-use crate::error::SM_ERR;
-
-/// Whether the Jacobian system's solve failed with `SM_ERR` (the system is not solvable),
-/// which ends the iteration: by its status, so also a typed failure that replaced the
-/// `Upstream` (#13790).
+/// Whether the Jacobian system's solve found the matrix singular (the system is not
+/// solvable), which ends the iteration: [`GeomFailure::Singular`], from the decomposition
+/// (a zero row, kept as the cause of the solve's failure) or from the back substitution
+/// (a zero diagonal). These are the only failures with upstream's `SM_ERR` an `N x N`
+/// Jacobian can reach; the solve's other failures check the caller's arguments and pass
+/// on.
 fn is_bad_jacobian(error: &SolidError) -> bool {
-    error.upstream_status() == Some(SM_ERR)
+    matches!(
+        error.root_cause().geom_failure(),
+        Some(GeomFailure::Singular { .. })
+    )
 }
 
 /// How [`LocalSolveNd::solve_it`] treats next guesses that leave the parameter
@@ -804,6 +808,7 @@ impl<'a, E: EvalNFunctions + ?Sized> LocalSolveNd<'a, E> {
 #[allow(clippy::needless_range_loop)]
 mod tests {
     use super::*;
+    use crate::error::SM_ERR;
 
     /// `F_i = sum_j A_ij x_j + c_i x_i^3 - b_i`.
     struct Cubic {
@@ -1211,21 +1216,27 @@ mod tests {
         assert_eq!(x, [0.5, -1.0]);
     }
 
-    /// #13790: a typed `SM_ERR` that replaced the linear solve's `Upstream` ends the
-    /// iteration as a bad Jacobian, as the `Upstream` does.
+    /// The iteration ends as a bad Jacobian on the cause the linear solve gives: a
+    /// singular matrix, found by the decomposition (a zero row) or by the back
+    /// substitution (a zero diagonal). A failure of another cause is not a bad Jacobian,
+    /// though it reports the same `SM_ERR`.
     #[test]
-    fn bad_jacobian_reads_the_status_of_a_typed_failure() {
-        use crate::error::replaced_upstream_samples::{native_failures, replaced_upstream};
-        let op = "geom::matrix::Matrix::solve_linear_system";
-        assert!(is_bad_jacobian(&SolidError::sm_err(op)));
-        for typed in replaced_upstream(op, SM_ERR, None) {
-            assert!(is_bad_jacobian(&typed), "{typed:?}");
-        }
-        for other in replaced_upstream(op, 1007, None)
-            .into_iter()
-            .chain(native_failures(op, SM_ERR))
-        {
-            assert!(!is_bad_jacobian(&other), "{other:?}");
-        }
+    fn bad_jacobian_is_a_singular_matrix() {
+        let decomposed = Matrix::new(2, 2)
+            .solve_linear_system(&[1.0, 1.0])
+            .unwrap_err();
+        assert!(is_bad_jacobian(&decomposed), "{decomposed:?}");
+        let substituted = Matrix::new(2, 2)
+            .solve_with_lu(&[0, 1], &[1.0, 1.0])
+            .unwrap_err();
+        assert!(is_bad_jacobian(&substituted), "{substituted:?}");
+        let other = SolidError::geom(
+            "geom::local_solve_nd::compute_jacobian",
+            GeomFailure::ZeroDifferenceStep {
+                parameter: 0,
+                at: 0.5,
+            },
+        );
+        assert!(!is_bad_jacobian(&other), "{other:?}");
     }
 }

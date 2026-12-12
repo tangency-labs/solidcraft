@@ -1,0 +1,52 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.rectangle.two_point",
+      "params": {
+        "p0": [
+          "$V",
+          0
+        ],
+        "p1": [
+          "1.5 in",
+          "1 in"
+        ]
+      }
+    },
+    "field": ".p0<CornerOrSnap>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

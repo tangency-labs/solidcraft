@@ -31,7 +31,9 @@ pub struct InterferenceParams {
     #[serde(default)]
     pub bodies: Option<NameList>,
     /// Only pairs with one body in `bodies` and the other here, as in `inspect.clearance`. A
-    /// name that is no body is refused. Default (or `null`): every pair of `bodies`.
+    /// name that is no body is refused. `"*"`: every body, so `bodies` are checked against the
+    /// rest of the design (a step's delta hints this for the bodies it made or moved). Default
+    /// (or `null`): every pair of `bodies`.
     #[serde(default)]
     pub against: Option<NameList>,
     /// Pairs not to check: of bodies of one occurrence (`occurrence`), or inside one placed
@@ -45,9 +47,11 @@ pub struct InterferenceParams {
     #[schemars(schema_with = "budget_s_schema")]
     pub budget_s: Option<f64>,
     /// Pairs left out, such as a pin in its hole: `[a, b]`, each side a body's world name or an
-    /// occurrence's id or name, matching every body under it. Default: none.
+    /// occurrence's id or name, matching every body under it. `[a, b, reason]` also declares the
+    /// overlap intended for the rest of the session: later checks call it `intended: declared
+    /// (reason)` and a step's `delta` leaves it out. Default: none.
     #[serde(default)]
-    pub exclude_pairs: Option<Vec<[PartRef; 2]>>,
+    pub exclude_pairs: Option<Vec<ExcludedPair>>,
     /// Component envelopes (`solid.bounding_solid` with `component`) are left out unless named
     /// (the default, false); true checks each one instead of the bodies inside it, and a body
     /// named inside one means it. An envelope is never paired with a body inside it.
@@ -85,6 +89,43 @@ fn budget_s_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// One of `exclude_pairs`: `[a, b]`, or `[a, b, reason]` for an overlap that is meant to be there.
+#[derive(Debug)]
+pub struct ExcludedPair;
+
+impl<'de> Deserialize<'de> for ExcludedPair {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let message = "each of `exclude_pairs` is a pair, [a, b], or a pair and why it may overlap, [a, b, reason]";
+        match Value::deserialize(d)? {
+            Value::Array(items) => match items.as_slice() {
+                [a, b] | [a, b, Value::String(_)] if items.get(2).is_none_or(|r| r.as_str().is_some_and(|r| !r.trim().is_empty())) => {
+                    PartRef::deserialize(a.clone()).map_err(D::Error::custom)?;
+                    PartRef::deserialize(b.clone()).map_err(D::Error::custom)?;
+                    Ok(ExcludedPair)
+                }
+                _ => Err(D::Error::custom(message)),
+            },
+            _ => Err(D::Error::custom(message)),
+        }
+    }
+}
+
+impl JsonSchema for ExcludedPair {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "ExcludedPair".into()
+    }
+    fn json_schema(g: &mut SchemaGenerator) -> Schema {
+        let side = g.subschema_for::<PartRef>();
+        json_schema!({
+            "description": "[a, b]: a pair left out; [a, b, reason]: an overlap declared intended, with why.",
+            "type": "array",
+            "prefixItems": [side.clone(), side, {"type": "string", "minLength": 1}],
+            "minItems": 2,
+            "maxItems": 3,
+        })
+    }
+}
+
 /// The time one pair's exact check took, in ms.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PairTime {
@@ -104,6 +145,10 @@ pub struct PlacedOverlap {
     pub overlap: Overlap,
     pub a_part: PartPlace,
     pub b_part: PartPlace,
+    /// `unintended`, or `intended: ` and why: `declared (reason)` (`exclude_pairs` with a
+    /// reason), `combined by <feature>` (a Combine takes both bodies) or `thread engagement (M6)`.
+    /// An unintended overlap is a mistake to fix: move, resize or combine the bodies.
+    pub intent: String,
 }
 
 /// A pair or mesh body not checked, and where each body sits in the assembly.
@@ -163,7 +208,3 @@ pub struct InterferenceResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "interference_tests.rs"]
-mod tests;

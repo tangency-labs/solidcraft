@@ -1,0 +1,160 @@
+//! The tests of `blend::fillet_section::definition_box` that build blends: they run above the blend layer.
+
+use crate::blend::fillet_section::certificate::is_foot_past_domain_end;
+use crate::blend::fillet_section::definition_box::*;
+use crate::blend::fillet_section::station::{as_b_spline, knot, span, Nurbs};
+use crate::error::blend::BlendFailure;
+use crate::kernel::Kernel;
+use crate::math::det;
+use crate::surface::surface::Surface;
+
+/// tangency-labs/solidcraft#14284: `wr698`'s `circle_root` (a pipe of radius 10 lying
+/// along a 60 x 40 x 10 plate 4 degrees off x, its root rounded r 2 as its definition)
+/// ends where the pipe ends, so at the round's u end a foot lies on the pipe's net's v end.
+/// Over a box at that end the definition's feet box crosses the pipe's domain end: without
+/// a support continued it is refused `FootPastDomainEnd` (what it was, as `SM_ERR`, before);
+/// with the pipe continued along its axis (a cylinder's line) it is enclosed: `|S_u x S_v|`
+/// over the box is finite, away from 0, and holds the definition's own value at the box's
+/// ends and middle.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_round_ending_flush_with_its_pipe_is_enclosed_at_its_end() {
+    let (k, def) = wr698_circle_root();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
+    let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
+    // a box at the round's u end along its rail on v's start (the pipe's side or the
+    // plate's), as the margin of its edge's last piece asks
+    let (ua, ub) = (u1 - 0.002, u1);
+    let ku = span(&net.u, net.p, net.nu, 0.5 * (ua + ub));
+    let mut crossed = 0;
+    for (va, vb) in [(v0, v0), (v1, v1)] {
+        let kv = span(&net.v, net.q, net.nv, 0.5 * (va + vb));
+        let before = definition_partials_over_box(
+            &k,
+            &mut gn_def_face_of(&k, &def).unwrap().without_ends(),
+            &net,
+            ku,
+            kv,
+            ua,
+            ub,
+            va,
+            vb,
+            1,
+        );
+        let Err(refused) = before else { continue };
+        assert!(is_foot_past_domain_end(&refused), "{refused:?}");
+        crossed += 1;
+        // |S_u x S_v| of the definition's partials over a box
+        let normal_len = |ua: f64, ub: f64| {
+            let mut d = gn_def_face_of(&k, &def).unwrap();
+            let p =
+                definition_partials_over_box(&k, &mut d, &net, ku, kv, ua, ub, va, vb, 1).unwrap();
+            let (su, sv) = (p.at(1, 0), p.at(0, 1));
+            let n = [
+                su.y * sv.z - su.z * sv.y,
+                su.z * sv.x - su.x * sv.z,
+                su.x * sv.y - su.y * sv.x,
+            ];
+            (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
+        };
+        // enclosed and correct: finite, away from 0, and holding the definition's own
+        // value at the box's ends and middle (each the same partials at that point)
+        let over = normal_len(ua, ub);
+        assert!(over.lo > 0.0 && over.hi.is_finite(), "|S_u x S_v| {over:?}");
+        for u in [ua, 0.5 * (ua + ub), ub] {
+            let at = normal_len(u, u);
+            assert!(
+                at.hi.is_finite() && over.lo <= at.lo && at.hi <= over.hi,
+                "at u {u}: {at:?} not in {over:?}"
+            );
+        }
+    }
+    assert!(
+        crossed >= 1,
+        "no box at the round's end crosses its pipe's domain end ({u0}..{u1})"
+    );
+}
+
+/// A piece whose station does not solve (the radii not numbers, so the solve cannot
+/// converge) reports the same failure on every read: `StationDidNotConverge` of this
+/// operation at the piece's middle with the solve's error its cause, `SM_ERR`. Before,
+/// the second read dropped the cause and its numbers.
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn a_failed_piece_reports_the_same_failure_on_every_read() {
+    let (k, def) = wr698_circle_root();
+    let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
+    let mut d = gn_def_face_of(&k, &def).unwrap();
+    d.r = [f64::NAN; 2];
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let kk = (0..knots.len() - 1)
+        .find(|&i| knots[i + 1] > knots[i])
+        .expect("a piece of positive length");
+    let s = d.a[0] + d.b[0] * 0.5 * (knots[kk] + knots[kk + 1]);
+    let first = def_piece_at(&k, &mut d, &net, kk).expect_err("the solve fails");
+    let second = def_piece_at(&k, &mut d, &net, kk).expect_err("the piece stays failed");
+    assert_eq!(first, second);
+    assert_eq!(first.operation(), OP);
+    assert_eq!(
+        crate::error::upstream_status(&first),
+        Some(crate::error::SM_ERR)
+    );
+    let Some(&BlendFailure::StationDidNotConverge { s: at, .. }) = first.blend_failure() else {
+        panic!("not StationDidNotConverge: {first:?}");
+    };
+    assert_eq!(at, s);
+    assert!(
+        first.cause().is_some(),
+        "the solve's error is kept: {first:?}"
+    );
+}
+
+/// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
+/// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+fn wr698_circle_root() -> (Kernel, Surface) {
+    use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::boolean::api_brep::boolean_union;
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::{Point3, Vec3};
+    use crate::primitive::api_primitives::{create_box, create_cylinder};
+    use crate::query::api_queries::{edge_closest_point, get_edges};
+    use crate::topology::face;
+    let mut k = Kernel::default();
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
+    let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
+    let phi = 4.0_f64.to_radians();
+    let place = Axis2Placement::new(
+        Point3::new(0.0, 20.0, 16.0),
+        Vec3::new(-det::sin(phi), 0.0, -det::cos(phi)),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    crate::topology::brep::p5::transform(&mut k, &mut pipe, &place, None, false).unwrap();
+    let mut b = boolean_union(&mut k, plate, pipe).unwrap();
+    let q = Point3::new(30.0, 29.2, 10.0);
+    let root = get_edges(&b)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| {
+            edge_closest_point(&k, &b, e, q)
+                .ok()
+                .map(|c| (e, c.closest.distance))
+        })
+        .filter(|&(_, d)| d <= 1.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("the root edge")
+        .0;
+    fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
+    let def = b
+        .faces()
+        .ids()
+        .filter_map(|f| face::p2::surface(&b, f).unwrap())
+        .find(|s| {
+            s.procedural_blend()
+                .is_some_and(|d| (0..2).all(|i| d.support(i).is_some()))
+        })
+        .expect("the round, a definition on the pipe and the plate")
+        .clone();
+    (k, def)
+}

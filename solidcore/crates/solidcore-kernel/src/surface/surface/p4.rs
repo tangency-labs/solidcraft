@@ -101,7 +101,6 @@ use crate::geom::solution_array::{
     ObjectKind, OperandObject, Solution, SolutionArray, SolutionEnd, SolutionObject, MAX_TREES,
 };
 use crate::geom::tol::contact_tol_3d;
-use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::{asin, sqrt as sm_sqrt};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -113,13 +112,13 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::surface::plane::Plane;
-use crate::surface::surface_point_solve::p3::EmptyAnswer;
+use crate::surface::surface_point_solve::p3::{BoundedPointSolve, EmptyAnswer};
 
 use super::p1::get_surface_cache;
 use super::p1::{
     evaluate_1st_derivatives, evaluate_2nd_derivatives, evaluate_directional_derivs,
-    evaluate_normal_section, map_to_2d_dir, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo,
-    SsNormalizeEnfo, SsiNormalizeEnfo, SspIntersectEnfo,
+    evaluate_normal_section, zone_tol_3d, CsIntersectEnfo, CsNormalizeEnfo, SsNormalizeEnfo,
+    SsiNormalizeEnfo, SspIntersectEnfo,
 };
 use super::p2::{
     convert_to_parameter_delta, evaluate_geometric, LocalSurfaceType, SurfaceEval, SurfaceKind,
@@ -608,13 +607,26 @@ impl EvalNFunctions for SsiNormalizeEnfo<'_> {
         let uv2 = Point2::new(u2, v2);
         let plane_norm = self.plane_normal;
 
-        // get surface 3d points - with 2nd derivatives
-        let d1 = evaluate_2nd_derivatives(k, self.surface, uv, Side::Left, Side::Left)?;
-        let d2 = evaluate_2nd_derivatives(k, self.other_surface, uv2, Side::Left, Side::Left)?;
-        let mut srf_point = d1.point;
-        let srf_point2 = d2.point;
-        let (du, dv) = (d1.du, d1.dv);
-        let (du2, dv2) = (d2.du, d2.dv);
+        // Count only requests made by this residual, including finite-difference
+        // residuals. Internal zero-tangent repairs are not solver requests.
+        let derivatives = |surface: &Surface, uv| {
+            #[cfg(test)]
+            if let Some(sink) = self.request_sink {
+                let mut counts = sink.get();
+                counts[self.request_order] += 1;
+                sink.set(counts);
+            }
+            // Retain the old request only in tests, to measure both orders through
+            // the same residual and finite-difference Jacobian implementation.
+            #[cfg(test)]
+            if self.request_order == 2 {
+                let d = evaluate_2nd_derivatives(k, surface, uv, Side::Left, Side::Left)?;
+                return Ok((d.point, d.du, d.dv));
+            }
+            evaluate_1st_derivatives(k, surface, uv, Side::Left, Side::Left)
+        };
+        let (mut srf_point, du, dv) = derivatives(self.surface, uv)?;
+        let (srf_point2, du2, dv2) = derivatives(self.other_surface, uv2)?;
 
         // if we have a zero length tangent then we must fail
         if du.length_squared() < EFF_ZERO_SQ
@@ -1229,6 +1241,13 @@ pub struct SeamInfo {
     pub cross_seam_uvs: Vec<Point2>,
 }
 
+/// The requested output contract, independent of geometry selection policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointSolveOutput {
+    Solutions,
+    CertifiedOmissions,
+}
+
 impl Surface {
     /// A 3d curve on the surface along its seam in direction `param` (`CreateSeamCurve`):
     /// `u` constant for [`SurfParamType::U`], else `v` constant; `None` when the surface
@@ -1403,26 +1422,24 @@ impl Surface {
             None => zone_tol_3d(k, self)?,
         };
 
-        let tol_2d_u = map_to_2d_dir(k, tol_3d, uv, Vec2::new(1.0, 0.0), self)?;
-        let tol_2d_v = map_to_2d_dir(k, tol_3d, uv, Vec2::new(0.0, 1.0), self)?;
-
-        // see if surface is closed across point's boundary
+        // see if surface is closed across point's boundary: `is_closed` compares 3D distances
+        // between opposite boundaries against `tol_3d` (mm), not mapped UV parameter tolerances.
         let mut closed_u = false;
         let mut closed_v = false;
         if point_param == SurfParamType::Both {
             closed_u = self
-                .is_closed(k, &domain, SurfParamType::U, Some(tol_2d_u), false)?
+                .is_closed(k, &domain, SurfParamType::U, Some(tol_3d), false)?
                 .0;
             closed_v = self
-                .is_closed(k, &domain, SurfParamType::V, Some(tol_2d_v), false)?
+                .is_closed(k, &domain, SurfParamType::V, Some(tol_3d), false)?
                 .0;
         } else if point_param == SurfParamType::U {
             closed_u = self
-                .is_closed(k, &domain, SurfParamType::U, Some(tol_2d_u), false)?
+                .is_closed(k, &domain, SurfParamType::U, Some(tol_3d), false)?
                 .0;
         } else {
             closed_v = self
-                .is_closed(k, &domain, SurfParamType::V, Some(tol_2d_v), false)?
+                .is_closed(k, &domain, SurfParamType::V, Some(tol_3d), false)?
                 .0;
         }
 
@@ -1531,8 +1548,51 @@ impl Surface {
             &mut solutions,
             None,
             true,
+            PointSolveOutput::Solutions,
         )?;
         Ok(solutions)
+    }
+
+    /// A point-test-off minimum requesting one answer, with a certified lower bound
+    /// for target omissions. A target candidate that cannot be certified absent is
+    /// retained, and its geometric distance must still be checked by the caller.
+    /// When the tree supplies a nearer answer, discarding the original far candidate
+    /// is ordinary single-answer ranking, not a certified target omission. This
+    /// contract does not cover an all-solutions request.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::global_point_solve_point_test_off`], including certification cancellation.
+    pub fn global_point_solve_point_test_off_bounded<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        surface: Option<O>,
+        uv_domain: &Extent2d,
+        test_point: Point3,
+        src_zone_tol_3d: f64,
+        target_distance: f64,
+    ) -> Result<BoundedPointSolve<O>> {
+        let mut solutions = SolutionArray::new();
+        let (_, dropped_lower_bound) = self.global_point_solve_in(
+            k,
+            surface,
+            None,
+            None,
+            uv_domain,
+            SolverOperation::Minimize,
+            test_point,
+            src_zone_tol_3d,
+            Some(target_distance),
+            SolutionRequested::Single,
+            &mut solutions,
+            None,
+            true,
+            PointSolveOutput::CertifiedOmissions,
+        )?;
+        Ok(BoundedPointSolve {
+            solutions,
+            dropped_lower_bound,
+        })
     }
 
     /// [`Surface::global_point_solve_point_test_off`] with why an empty answer is empty
@@ -1570,8 +1630,9 @@ impl Surface {
             &mut solutions,
             None,
             true,
+            PointSolveOutput::Solutions,
         )?;
-        Ok((solutions, answer))
+        Ok((solutions, answer.0))
     }
 
     /// [`Surface::global_point_solve_point_test_off`] with upstream's out-parameter, as
@@ -1607,6 +1668,7 @@ impl Surface {
             solutions,
             None,
             true,
+            PointSolveOutput::Solutions,
         )
         .map(|_| ())
     }
@@ -1644,6 +1706,7 @@ impl Surface {
             solutions,
             None,
             false,
+            PointSolveOutput::Solutions,
         )
         .map(|_| ())
     }
@@ -1683,6 +1746,7 @@ impl Surface {
             solutions,
             None,
             false,
+            PointSolveOutput::Solutions,
         )
         .map(|_| ())
     }
@@ -1723,6 +1787,7 @@ impl Surface {
             solutions,
             None,
             true,
+            PointSolveOutput::Solutions,
         )
         .map(|_| ())
     }
@@ -1765,6 +1830,7 @@ impl Surface {
             &mut solutions,
             Some(classify),
             false,
+            PointSolveOutput::Solutions,
         )?;
         Ok(solutions)
     }
@@ -1785,7 +1851,8 @@ impl Surface {
         solutions: &mut SolutionArray<O>,
         face_test: Option<FaceTest<'_>>,
         point_test_off: bool,
-    ) -> Result<EmptyAnswer> {
+        output: PointSolveOutput,
+    ) -> Result<(EmptyAnswer, Option<f64>)> {
         // init output
         *solutions = SolutionArray::new();
 
@@ -1919,7 +1986,22 @@ impl Surface {
                 }
 
                 if !solutions.is_empty() {
-                    return Ok(EmptyAnswer::Unproved); // all done
+                    return Ok((EmptyAnswer::Unproved, None)); // all done
+                }
+            }
+        }
+
+        // Not upstream: an intersection with a cone or cylinder whose whole unbounded surface
+        // the point lies farther from than the tolerance, by a closed-form lower bound on that
+        // distance ([`super::super::cone::Cone::misses_by`]), has no solution, and is answered
+        // at once. The solvers below accept only a surface point within the tolerance
+        // (`SurfPtGlobalSolver::solve`'s `loose_tol`), and every point they evaluate is on
+        // that surface, so they could only find none; on a classification near a cone face
+        // (a chamfer's section, a boolean's point) they searched the face's grid for it.
+        if op == SolverOperation::Intersect && opt_target_distance.is_none() {
+            if let SurfaceKind::Cone(cone) = self.kind() {
+                if cone.misses_by(test_point, src_zone_tol_3d) {
+                    return Ok((EmptyAnswer::Unproved, None));
                 }
             }
         }
@@ -1930,20 +2012,36 @@ impl Surface {
         let use_new =
             (op != SolverOperation::Maximize) || op == SolverOperation::Signed3dDirectedMaximize;
         let mut answer = EmptyAnswer::Unproved;
+        let mut dropped_lower_bound = None;
         *solutions = if use_new {
             // upstream's seam solutions name this surface, whose natural UV domain
             // IsEqual (AddSortedSolution) reads: solve naming a stand-in for it, and
             // return the solutions without objects, as before
-            let (found, why) = self.global_point_solve_1_answer(
-                k,
-                uv_domain,
-                op,
-                test_point,
-                src_zone_tol_3d,
-                opt_target_distance,
-                requested,
-                Some(OperandObject::Surface(0, self.stand_in_key_domain(k)?)),
-            )?;
+            let (found, why) = if output == PointSolveOutput::CertifiedOmissions {
+                let (bounded, why) = self.global_point_solve_1_bounded(
+                    k,
+                    uv_domain,
+                    op,
+                    test_point,
+                    src_zone_tol_3d,
+                    opt_target_distance,
+                    requested,
+                    Some(OperandObject::Surface(0, self.stand_in_key_domain(k)?)),
+                )?;
+                dropped_lower_bound = bounded.dropped_lower_bound;
+                (bounded.solutions, why)
+            } else {
+                self.global_point_solve_1_answer(
+                    k,
+                    uv_domain,
+                    op,
+                    test_point,
+                    src_zone_tol_3d,
+                    opt_target_distance,
+                    requested,
+                    Some(OperandObject::Surface(0, self.stand_in_key_domain(k)?)),
+                )?
+            };
             answer = why;
             found.without_objects()
         } else if let Some(surface) = surface {
@@ -1994,7 +2092,7 @@ impl Surface {
             }
             out
         };
-        Ok(answer)
+        Ok((answer, dropped_lower_bound))
     }
 }
 
@@ -2640,6 +2738,40 @@ mod tests {
     }
 
     #[test]
+    fn ssi_derivative_request_counts() {
+        use std::cell::Cell;
+        let k = Kernel::default();
+        let s0 = plane();
+        let s1 = Surface::from(Plane::from_normal(Point3::new(0.0, 0.0, 3.0), Vec3::Z));
+        let mut results = Vec::new();
+        for order in [2, 1] {
+            let counts = Cell::new([0; 3]);
+            let mut evaluator = SsiNormalizeEnfo::new(&k, &s0, &s1, 1e-12, Vec3::X, 0.0);
+            evaluator.request_order = order;
+            evaluator.request_sink = Some(&counts);
+            let mut f = [0.0; 4];
+            let mut jac = Matrix::new(4, 4);
+            evaluator
+                .evaluate(&[0.3, 0.4, 0.6, 0.7], &mut f, Some(&mut jac))
+                .unwrap();
+            assert_eq!(counts.get()[order], 18);
+            assert_eq!(counts.get().iter().sum::<usize>(), 18);
+            eprintln!(
+                "SSI order={order}: surface derivative requests={:?}",
+                counts.get()
+            );
+            let mut bits = f.map(f64::to_bits).to_vec();
+            for row in 0..4 {
+                for col in 0..4 {
+                    bits.push(jac.at(row, col).unwrap().to_bits());
+                }
+            }
+            results.push(bits);
+        }
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[test]
     fn plane_step_inversion_uses_the_plane_overrides() {
         // GlobalPointSolve finds the point, then the plane's own (virtual) IsSingularity
         // and IsClosed answer FALSE instead of reaching the unported base bodies
@@ -3013,5 +3145,113 @@ mod tests {
         check(on_face.as_slice(), "the tree solve on a face's surface");
         assert_eq!(owned.owner(), Some(owner));
         assert!(!owned.has_trim_cache());
+
+        // The bound-aware Single entry ranks the original far candidate below the
+        // tree's nearer witness. It must not report a domain exclusion alongside it.
+        let bounded = s
+            .global_point_solve_point_test_off_bounded::<NoObject>(k, None, &dom, test, 1e-6, 1.847)
+            .unwrap();
+        assert!(bounded.dropped_lower_bound.is_none());
+        let nearest = bounded.solutions.as_slice().first().unwrap();
+        let uv = Point2::new(
+            nearest.start.param(0).unwrap(),
+            nearest.start.param(1).unwrap(),
+        );
+        let distance = s.evaluate_point(k, uv).unwrap().distance(test);
+        assert!(distance <= 1.847 + 1e-6, "{distance}");
+    }
+
+    /// The arch's exact minimum from (1/2,1/2,-10) is sqrt(100.25).
+    /// A target of 9 is excluded even by its initial hull; a target of 11
+    /// includes that minimum and must retain an actual surface witness.
+    #[test]
+    fn a_bounded_solve_returns_its_domain_distance_certificate() {
+        let k = Kernel::default();
+        let surface = arch();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let point = Point3::new(0.5, 0.5, -10.0);
+        let solve = |target| {
+            surface
+                .global_point_solve_point_test_off_bounded::<NoObject>(
+                    &k, None, &domain, point, 1e-6, target,
+                )
+                .unwrap()
+        };
+        let far = solve(9.0);
+        assert!(far.solutions.is_empty());
+        let lower = far.dropped_lower_bound.unwrap();
+        assert!(lower > 9.0 + 1e-6 && lower <= 100.25_f64.sqrt(), "{lower}");
+        let near = solve(11.0);
+        assert!(near.dropped_lower_bound.is_none());
+        let answer = near.solutions.as_slice().first().unwrap();
+        let uv = Point2::new(
+            answer.start.param(0).unwrap(),
+            answer.start.param(1).unwrap(),
+        );
+        let distance = surface.evaluate_point(&k, uv).unwrap().distance(point);
+        assert!((distance - answer.start.solution_value).abs() < 1e-10);
+        assert!(distance <= 11.0 + 1e-6);
+    }
+
+    #[test]
+    fn is_on_seam_uses_3d_tolerance_near_singular_pole_of_open_patch() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let c = |x: f64, y: f64, z: f64| CPoint::new(x, y, z, 1.0);
+        // Open bilinear triangular fan: `v = 0` collapses to `(0, 0, 0)` while `v = 1` opens to
+        // width 2. Near the pole (`v = 0.001`), `|dS/du| = 0.002`, so `tol_2d_u = tol_3d / 0.002 = 5.0`
+        // would falsely declare the 2 mm opening closed in `U` if passed as `is_closed`'s 3D tol.
+        let pw = vec![
+            vec![c(0.0, 0.0, 0.0), c(-1.0, 10.0, 0.0)],
+            vec![c(0.0, 0.0, 0.0), c(1.0, 10.0, 0.0)],
+        ];
+        let open_fan = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                1,
+                1,
+                1,
+                3,
+                3,
+                &pw,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let near_pole = open_fan
+            .is_on_seam(&k, Point2::new(0.5, 0.001), Some(1e-2))
+            .unwrap();
+        assert!(
+            !near_pole.on_seam,
+            "expected open fan not to report a seam: {near_pole:?}"
+        );
+
+        // A genuinely periodic cylinder still reports `on_seam: true` along its `u = 0` seam.
+        let placement = Axis2Placement::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        let cyl = Surface::from(
+            Cone::create_canonical(&k, &placement, 5.0, 5.0, 10.0, false, false).unwrap(),
+        );
+        let u0 = cyl
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap()
+            .u_interval()
+            .min();
+        let on_cyl_seam = cyl
+            .is_on_seam(&k, Point2::new(u0, 5.0), Some(1e-2))
+            .unwrap();
+        assert!(
+            on_cyl_seam.on_seam,
+            "expected cylinder seam at u={u0}: {on_cyl_seam:?}"
+        );
+        assert_eq!(on_cyl_seam.seam_dir, SurfParamType::U);
     }
 }

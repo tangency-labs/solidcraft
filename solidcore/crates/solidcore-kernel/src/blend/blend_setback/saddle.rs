@@ -147,7 +147,7 @@ struct Piece {
     /// Whether the piece holds the interior part's corner at the base point.
     at_base: bool,
     /// Halvings left.
-    depth: usize,
+    pub depth: usize,
 }
 
 /// Whether the order-2 fill `nets` (its `2n` patches in the fill's order: the setback

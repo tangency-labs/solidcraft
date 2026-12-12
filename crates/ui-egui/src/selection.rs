@@ -2,8 +2,8 @@
 //! widget (a fixed size on screen), ray tests against planar quads, and window/crossing box
 //! selection. The pure parts are unit tested; the viewport uses them.
 
+use cad_values::Vec3;
 use egui::{Pos2, Rect};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
@@ -11,6 +11,7 @@ use crate::viewport::Hit;
 
 pub(crate) use solidcraft_engine::pick_pieces::polyline_mid;
 pub(crate) use solidcraft_engine::selection_context::same_item;
+pub(crate) use solidcraft_viewport_egui::nearest_glyph;
 
 /// A set of picks by [`same_item`] identity: model edges and faces by body and index in a hash
 /// set, anything else in a list.
@@ -82,7 +83,7 @@ pub(crate) fn coincident_operands(selection: &[Sel]) -> Option<serde_json::Value
 }
 
 /// The current middle of a finite straight sketch edge.
-pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<solidcore_record::Vec2> {
+pub(crate) fn line_midpoint(sk: &solidcraft_engine::sketch::Sketch, line: usize) -> Option<cad_values::Vec2> {
     let curve = sk.curves.get(line)?;
     if curve.infinite {
         return None;
@@ -171,6 +172,10 @@ pub struct SelInput {
     /// project its own geometry"). A click on one falls through to what lies under it, such as
     /// the body edge a face sketch's projected line covers (#25300).
     pub other_sketches: bool,
+    /// The pick box shows because a control asked for it (Extrude's Extent Type for To Object):
+    /// that control draws it right under itself, not the pick list at the top of the dialog
+    /// ([`crate::dialogs::PickSlots`]).
+    pub follows_control: bool,
 }
 
 impl SelInput {
@@ -188,7 +193,14 @@ impl SelInput {
             chain_seeds: Vec::new(),
             chain_written: Vec::new(),
             other_sketches: false,
+            follows_control: false,
         }
+    }
+
+    /// This input drawn by the control that shows it (see [`SelInput::follows_control`]).
+    pub fn follows_control(mut self) -> SelInput {
+        self.follows_control = true;
+        self
     }
 
     /// This input with face picks as places (see [`SelInput::places`]).
@@ -257,13 +269,15 @@ impl SelInput {
                 Some(Sel::Face { body: body.clone(), index: *index, point: *point })
             }
             Hit::Face { body, .. } if a & BODIES != 0 => Some(Sel::Body { name: body.clone() }),
-            Hit::Plane { name, .. } if a & PLANES != 0 => Some(Sel::Plane { name: name.clone() }),
-            Hit::Axis { name } if a & AXES != 0 => Some(Sel::Axis { name: name.clone() }),
-            Hit::ConstructionPoint { name } if a & CONSTRUCTION_POINTS != 0 => Some(Sel::ConstructionPoint { name: name.clone() }),
-            Hit::ConstructionPoint { name }
+            Hit::Plane { name, feature, .. } if a & PLANES != 0 => Some(Sel::Plane { name: name.clone(), feature: *feature }),
+            Hit::Axis { name, feature } if a & AXES != 0 => Some(Sel::Axis { name: name.clone(), feature: *feature }),
+            Hit::ConstructionPoint { name, feature } if a & CONSTRUCTION_POINTS != 0 => {
+                Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
+            }
+            Hit::ConstructionPoint { name, feature }
                 if solidcraft_engine::origins::item(name).is_some_and(|(_, item)| item == "O") && a & (ORIGIN | SNAP_POINTS) != 0 =>
             {
-                Some(Sel::ConstructionPoint { name: name.clone() })
+                Some(Sel::ConstructionPoint { name: name.clone(), feature: *feature })
             }
             Hit::SketchPoint3d { sketch, id, .. } if a & POINTS != 0 => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
             // A straight sketch line stands for an axis only in an input that takes axes for
@@ -485,6 +499,11 @@ impl BoxSel {
         pts.iter().any(|p| self.rect.contains(*p)) || pts.windows(2).any(|w| segment_hits_rect(w[0], w[1], self.rect))
     }
 
+    /// Does the marquee take the rectangular footprint of an on-screen selection target?
+    pub(crate) fn takes_rect(&self, rect: Rect) -> bool {
+        self.takes(&[rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom(), rect.left_top()])
+    }
+
     /// Every point inside the closed lasso, and no segment crossing its outline (a concave lasso
     /// can hold both ends of a segment that leaves it in between).
     fn lasso_takes(&self, pts: &[Pos2]) -> bool {
@@ -614,9 +633,9 @@ mod tests {
         assert!(planes.accepts(&face, None, |_, _| true).is_some());
         assert!(planes.accepts(&face, None, |_, _| false).is_none());
         let mut one = SelInput::new("Plane", PLANES, false);
-        one.toggle(vec![Sel::Plane { name: "XY".into() }]);
-        one.toggle(vec![Sel::Plane { name: "YZ".into() }]);
-        assert_eq!(one.items, vec![Sel::Plane { name: "YZ".into() }]);
+        one.toggle(vec![Sel::Plane { name: "XY".into(), feature: None }]);
+        one.toggle(vec![Sel::Plane { name: "YZ".into(), feature: None }]);
+        assert_eq!(one.items, vec![Sel::Plane { name: "YZ".into(), feature: None }]);
     }
 }
 

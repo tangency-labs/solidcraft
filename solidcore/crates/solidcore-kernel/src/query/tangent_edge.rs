@@ -12,6 +12,7 @@
 //! | `bernstein_roots` (private) | (none) |
 //! | [`tube_regularity`], [`TubeRegularity`] | (none) |
 //! | [`side_along`], [`SideAlong`] | (none; SMLib's `EvaluateBinormal` gives one point's) |
+//! | [`crease_turns`] | (none) |
 //!
 //! **The polynomials.** Each use of the edge carries its pcurve `(u(t), v(t)) = (X, Y) / W`
 //! on the edge's own parameter `t`, and its face's surface is its NURBS form `A / w` in the
@@ -239,7 +240,9 @@
 //! between the pcurves' knots evaluates at most `MAX_POINTS` (one million) points of a cross product of degree at most `MAX_DEGREE` (4096).
 
 use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
-use crate::blend::fillet_section::definition_box::{definition_partials_over_box, gn_def_face_of};
+use crate::blend::fillet_section::definition_box::{
+    definition_enclosable, definition_partials_over_box, gn_def_face_of,
+};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{as_b_spline, span, Nurbs};
 use crate::error::{Result, SolidError};
@@ -274,17 +277,17 @@ const MAX_SPLITS: u32 = 12;
 /// The definition's enclosure over a box can fail on a box and hold on its halves (on
 /// `circle_root`'s round, parts that mended did so within two halvings); four leaves room and
 /// caps a part at 16 such pieces.
-const MAX_UNENCLOSED_SPLITS: u32 = 4;
+pub const MAX_UNENCLOSED_SPLITS: u32 = 4;
 /// Halvings of a piece that meets a knot line, to find the cells it lies in: a crossing's
 /// piece is then 2^-48 of a pcurve span, decided by its enclosure.
-const MAX_CELL_DEPTH: u32 = 48;
+pub const MAX_CELL_DEPTH: u32 = 48;
 /// Subdivisions of one Bernstein polynomial while isolating its roots: its pieces are then
 /// 2^-48 of a pcurve span, where a root left unisolated (a pcurve touching a knot line) ends a
 /// piece there.
-pub(crate) const MAX_DEPTH: u32 = 48;
+pub const MAX_DEPTH: u32 = 48;
 /// Subdivisions one root isolation may make: a root that touches its knot line (a double
 /// root, the only kind that keeps two sign changes as the pieces shrink) costs one a level.
-pub(crate) const MAX_SUBDIVISIONS: usize = 4096;
+pub const MAX_SUBDIVISIONS: usize = 4096;
 /// Halvings of one piece [`tube_regularity`] makes before leaving it undecided: a piece is
 /// then 2^-16 of one between the pcurves' knots. A work budget (#13685).
 pub(crate) const MAX_TUBE_HALVINGS: u32 = 16;
@@ -390,10 +393,10 @@ fn basis(knots: &[f64], k: usize, p: usize, x: Ivl) -> Option<(Vec<Ivl>, Vec<Ivl
 
 /// One use of the edge: its face's net, its pcurve, the degrees of its normal along a piece,
 /// the knot lines of its net and its sense.
-struct Use {
+pub struct Use {
     eu: EdgeuseId,
     /// The face's net.
-    net: Nurbs,
+    pub net: Nurbs,
     /// Whether the net's weights are not all one value.
     rational: bool,
     /// The pcurve's NURBS form (its Bezier spans give the pieces' ends).
@@ -422,7 +425,7 @@ struct Use {
     /// Whether the face's evaluator clamps a point past its net's domain to it (`Use::uv_box`).
     clamps: bool,
     /// A procedural blend's surface, whose definition the net is measured against.
-    definition: Option<Surface>,
+    pub definition: Option<Surface>,
 }
 
 /// The distinct knots of a knot vector of degree `p` strictly inside its domain
@@ -438,7 +441,7 @@ fn knot_lines(u: &[f64], p: usize) -> Vec<f64> {
 }
 
 /// The domain `[u[p], u[len - p - 1]]` of a knot vector of degree `p`.
-fn domain(u: &[f64], p: usize) -> Option<(f64, f64)> {
+pub fn domain(u: &[f64], p: usize) -> Option<(f64, f64)> {
     let end = u.len().checked_sub(p + 1)?;
     Some((*u.get(p)?, *u.get(end)?))
 }
@@ -454,9 +457,15 @@ impl Use {
         let plane = matches!(surface.kind(), SurfaceKind::Plane(_));
         let e = eu1::edge(b, eu)?.ok_or_else(|| invalid("an edge use without edge"))?;
         let tolerance = edge::tolerance(b, e)?;
-        let definition = matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
-            .then(|| surface.clone_for_evaluation())
-            .transpose()?;
+        // A blend whose definition the certificate encloses (the ball's circle of one radius
+        // between NURBS faces) is measured against it; any other blend (a curvature-continuous
+        // or chord section, ...) is read by its own net, the surface the face holds, as a face
+        // that is no blend is: its definition is never enclosed, so a margin against it would
+        // leave every edge it bounds undecided, even one whose faces stand square.
+        let definition = (matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
+            && definition_enclosable(surface))
+        .then(|| surface.clone_for_evaluation())
+        .transpose()?;
         let bs = as_b_spline(k, surface)?
             .ok_or_else(|| unsupported("a face whose surface has no NURBS form"))?;
         // a net in power-basis form holds its polynomial's coefficients, not control points
@@ -665,7 +674,7 @@ impl Use {
     ///
     /// At a point, where the face's point at the clamped parameters is not proved within the
     /// edge's tolerance of the net's at the pcurve's (a pcurve leaving its face's net).
-    fn uv_box(&self, t: Ivl) -> Result<Option<UvBox>> {
+    pub fn uv_box(&self, t: Ivl) -> Result<Option<UvBox>> {
         let [x, y, w] = self.pcurve(t)?;
         // over a piece, the evaluation's enclosure loses the basis' partition of unity (a
         // pcurve along a line u = c encloses u over [0, 2c] on a wide piece); the hull of the
@@ -848,7 +857,7 @@ impl Use {
     /// `T_u,u = A_uu w - A w_uu`, `T_u,v = A_uv w + A_u w_v - A_v w_u - A w_uv`,
     /// `T_v,u = A_uv w + A_v w_u - A_u w_v - A w_uv` and `T_v,v = A_vv w - A w_vv`; for
     /// constant weights `N_w = A_u x A_v`, `N_w,u = A_uu x A_v + A_u x A_uv` and `N_w,v` alike.
-    fn n_w(&self, u: Ivl, v: Ivl) -> Result<I3> {
+    pub fn n_w(&self, u: Ivl, v: Ivl) -> Result<I3> {
         let direct = self.n_w_direct(u, v)?;
         let n = &self.net;
         let (us, vs) = (
@@ -1175,11 +1184,14 @@ fn split(pts: &[[Ivl; 3]], l: Ivl, left: bool) -> Vec<[Ivl; 3]> {
 
 /// The pcurve's box over a piece or at a point, as [`Use::uv_box`] gives it.
 #[derive(Clone, Copy)]
-struct UvBox {
-    u: Ivl,
-    v: Ivl,
+pub struct UvBox {
+    /// The range of u.
+    pub u: Ivl,
+    /// The range of v.
+    pub v: Ivl,
     w: Ivl,
-    straddles: bool,
+    /// The box straddles an end of the domain.
+    pub straddles: bool,
 }
 
 /// The enclosure `x` clamped to the domain `d` as the face's evaluator clamps a parameter,
@@ -1244,7 +1256,7 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
 /// the piece's two ends stand for the roots it holds, and the result is `false`: the roots were
 /// not all isolated (a root of even multiplicity, or roots closer than the depth resolves).
 /// Crate-visible for `sweep::stations`' rail crossings.
-pub(crate) fn bernstein_roots(
+pub fn bernstein_roots(
     c: &[f64],
     lo: f64,
     hi: f64,
@@ -1309,15 +1321,17 @@ struct Node {
 }
 
 /// An edge between two face uses, ready to decide.
-struct Pair {
-    a: Use,
-    c: Use,
+pub struct Pair {
+    /// The use on one face.
+    pub a: Use,
+    /// The use on the other face.
+    pub c: Use,
     /// `D + 1`.
     nodes: usize,
     /// The Lebesgue constant of `D + 1` Chebyshev points, rounded up.
     lebesgue: f64,
     /// The pieces' ends.
-    breaks: Vec<f64>,
+    pub breaks: Vec<f64>,
     /// Points evaluated so far.
     points: usize,
 }
@@ -1361,6 +1375,21 @@ fn angle_between(d: I3, b: I3) -> Option<f64> {
     Some(by_sin.min(by_cos))
 }
 
+/// The lower end of the angle `atan2(|P|, Q)` at a point, from enclosures `p` of `P` and `q` of
+/// `Q`: `atan2(y, x)` grows with `y >= 0` and falls with `x`, so its lower end is at
+/// (`|P|`'s lower end, `Q`'s upper end). `|P|` is a length, never below 0, so its lower end is
+/// taken as `+0` where the enclosure's is not positive (a rounded `-0.0` or a hair under 0):
+/// `atan2(-0.0, x)` is `-pi` for a negative `x`, which put the angle of faces folded back on
+/// each other (a cusp, normals opposite, angle pi) at `-pi`, so no point was ever a witness that
+/// they part and the decision spent its whole budget (#851's knife edge).
+fn angle_lower_end(p: I3, q: Ivl) -> f64 {
+    let y = norm(p).lo;
+    let y = if y > 0.0 { y } else { 0.0 };
+    let a = det::atan2(y, q.hi);
+    // atan2 within 2 ulps (the platform's)
+    a - 8.0 * UNIT * a.abs()
+}
+
 /// The bound on the angle `atan2(|P|, Q)` where `Q` is not proved positive, from lower ends
 /// `p_lo` of `|P|` and `q_lo <= 0` of `Q` (module docs): `atan2(p_lo, q_lo)`, over `pi / 2`.
 /// `None` where `|P|` is not bounded away from 0 (a fold, or not known to be none).
@@ -1383,7 +1412,7 @@ fn box_bound(p: I3, q: Ivl) -> Option<f64> {
 }
 
 /// The pieces between consecutive `breaks` of some length.
-fn pieces(breaks: &[f64]) -> Vec<(f64, f64)> {
+pub fn pieces(breaks: &[f64]) -> Vec<(f64, f64)> {
     breaks
         .windows(2)
         .filter_map(|w| match *w {
@@ -1572,7 +1601,7 @@ fn chebyshev(s0: f64, s1: f64, n: usize) -> impl Iterator<Item = f64> {
 
 impl Pair {
     /// The pair of edge `e`, its signs read; `None` for an edge not between two face uses.
-    fn of(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<Self>> {
+    pub fn of(k: &Kernel, b: &mut Brep, e: EdgeId) -> Result<Option<Self>> {
         if !edge::is_manifold(b, e)? || eu1::edge_is_lamina(b, e)? {
             return Ok(None);
         }
@@ -1634,17 +1663,12 @@ impl Pair {
         let p = cross(fa, fc);
         let q = dot(fa, fc);
         let defined = norm(fa).is_positive() && norm(fc).is_positive();
-        let angle_lo = defined.then(|| {
-            // atan2(y, x) grows with y >= 0 and falls with x: its lower end at (|P|_lo, Q_hi)
-            let a = det::atan2(norm(p).lo, q.hi);
-            // atan2 within 2 ulps (the platform's)
-            a - 8.0 * UNIT * a.abs()
-        });
+        let angle_lo = defined.then(|| angle_lower_end(p, q));
         Ok(Node { p, q, angle_lo })
     }
 
     /// The margin over the piece `[s0, s1]`: both uses'.
-    fn margin(&self, k: &Kernel, s0: f64, s1: f64) -> Result<Margin> {
+    pub fn margin(&self, k: &Kernel, s0: f64, s1: f64) -> Result<Margin> {
         let (a, c) = (self.a.margin(k, s0, s1)?, self.c.margin(k, s0, s1)?);
         let (Margin::Bounded(a), Margin::Bounded(c)) = (a, c) else {
             // not enclosed on either side decides it; else too loose on either
@@ -1664,9 +1688,12 @@ impl Pair {
 /// piece may prove it), or not enclosed (the definition's enclosure fails there; no smaller
 /// piece helps, and the piece is undecided at once).
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Margin {
+pub enum Margin {
+    /// Bounded by this value.
     Bounded(f64),
+    /// Too loose to prove over the piece; a smaller piece may prove it.
     Loose,
+    /// The definition's enclosure fails there; no smaller piece helps.
     NotEnclosed,
 }
 
@@ -1747,10 +1774,10 @@ pub fn tangent_all_along(
 
 /// What [`decide`] counts as it goes (for tests that pin where an edge stays undecided).
 #[derive(Debug, Default)]
-struct Counts {
+pub struct Counts {
     /// Parts left undecided because a blend's definition is not enclosed over them, past
     /// `MAX_UNENCLOSED_SPLITS` halvings.
-    not_enclosed: usize,
+    pub not_enclosed: usize,
     /// Points evaluated on the pieces between the pcurves' knots that hold no witness.
     points: usize,
 }
@@ -1767,7 +1794,7 @@ fn poll(k: &Kernel, since: &mut usize) -> Result<()> {
 }
 
 /// [`tangent_all_along`], counting into `counts`.
-fn decide(
+pub fn decide(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
@@ -1825,6 +1852,9 @@ fn decide(
                     .filter_map(|n| n.angle_lo)
                     .any(|angle| angle - margin > max_angle)
                 {
+                    // the witness piece's points count too, its nodes with them
+                    let points = pair.points.saturating_add(nodes.len());
+                    counts.points = counts.points.saturating_add(points);
                     return Ok(Some(Tangency::NotTangent));
                 }
                 let degree = (pair.nodes - 1) as f64;
@@ -1837,6 +1867,8 @@ fn decide(
                 poll(k, &mut since_poll)?;
                 let mid = pair.node(0.5 * (s0 + s1))?;
                 if mid.angle_lo.is_some_and(|angle| angle - margin > max_angle) {
+                    // the witness piece's points count too, its midpoint with them
+                    counts.points = counts.points.saturating_add(pair.points.saturating_add(1));
                     return Ok(Some(Tangency::NotTangent));
                 }
                 pair.points += 1;
@@ -2750,7 +2782,7 @@ pub enum TubeRegularity {
         largest: Option<f64>,
     },
     /// It is neither proved regular nor proved to fold: a piece is undecided past the budget,
-    /// or the edge has no two face uses, or its curve no NURBS form, to decide it on.
+    /// or its curve has no NURBS form to decide it on.
     NotCertified,
 }
 
@@ -2761,7 +2793,7 @@ pub enum TubeRegularity {
 /// non-zero, or a blend's arc too wide for its margin). Module docs.
 fn tube_bounds(
     cn: &NurbsCurve,
-    pair: &Pair,
+    pair: Option<&Pair>,
     sigma: Ivl,
     s: Ivl,
     margin: Option<f64>,
@@ -2783,7 +2815,7 @@ fn tube_bounds(
     // upper bound needs neither the normals nor the margin, so a piece without them keeps it,
     // with no lower bound (module docs)
     let unbounded_below = Some((f64::NEG_INFINITY, kmag.hi));
-    let Some(margin) = margin else {
+    let (Some(pair), Some(margin)) = (pair, margin) else {
         return unbounded_below;
     };
     let (Ok(fa), Ok(fc)) = (pair.a.f(s), pair.c.f(s)) else {
@@ -2859,26 +2891,33 @@ enum TubeRun {
 fn tube_run(
     k: &Kernel,
     cn: &NurbsCurve,
-    pair: &Pair,
+    pair: Option<&Pair>,
     sigma: Ivl,
     d: f64,
     regular_only: bool,
+    breaks: &[f64],
 ) -> Result<TubeRun> {
     let di = Ivl::from(d);
     let (mut folds, mut undecided, mut count) = (false, false, 0usize);
     let mut least = f64::NEG_INFINITY;
-    let mut stack: Vec<(f64, f64, u32)> = pieces(&pair.breaks)
-        .into_iter()
-        .map(|(a, z)| (a, z, 0))
-        .collect();
+    let mut stack: Vec<(f64, f64, u32)> =
+        pieces(breaks).into_iter().map(|(a, z)| (a, z, 0)).collect();
     while let Some((a, z, depth)) = stack.pop() {
+        // Initial knot spans spend the same budget as pieces introduced by halving.
+        // Any unvisited span prevents a certificate of regularity for the whole edge.
+        if count == MAX_TUBE_PIECES {
+            undecided = true;
+            break;
+        }
         if count % POLL_POINTS == 0 {
             k.check_cancelled(OP)?;
         }
         count += 1;
         // a blend's margin over the piece (module docs): none for other faces; where it is not
         // bounded only |k| bounds the piece, and where it is not enclosed no halving helps
-        let (margin, enclosed) = if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        let (margin, enclosed) = if let Some(pair) =
+            pair.filter(|p| p.a.definition.is_some() || p.c.definition.is_some())
+        {
             match pair.margin(k, a, z)? {
                 Margin::Bounded(m) => (Some(m), true),
                 Margin::Loose => (None, true),
@@ -2936,9 +2975,9 @@ fn tube_run(
 ///
 /// # Errors
 ///
-/// A cancellation; those of reading the edge and its uses. An edge not between two face uses,
-/// one whose curve has no NURBS form, or whose uses' normals cannot be read, is
-/// [`TubeRegularity::NotCertified`], not an error.
+/// A cancellation; those of reading the edge and its uses. An edge whose curve has no NURBS
+/// form is [`TubeRegularity::NotCertified`]. Without two readable face normals, only the
+/// all-directions bound `d |k| < 1` can prove regularity; otherwise it is not certified.
 pub fn tube_regularity(
     k: &Kernel,
     b: &mut Brep,
@@ -2950,25 +2989,43 @@ pub fn tube_regularity(
         return Ok(TubeRegularity::NotCertified);
     };
     let pair = match Pair::of(k, b, e) {
-        Ok(Some(p)) => p,
+        Ok(p) => p,
         Err(err) if err.is_unported_or_cancelled() => return Err(err),
-        Ok(None) | Err(_) => return Ok(TubeRegularity::NotCertified),
+        Err(_) => None,
     };
     // the pair's uses are the edge's first use and its radial, on one side of the faces: the
     // normals are turned round where `eu` is on the other side (its mate is one of them)
-    let side = if eu == pair.a.eu || eu == pair.c.eu {
-        1.0
-    } else {
-        match eu1::mate(b, eu)? {
-            Some(m) if m == pair.a.eu || m == pair.c.eu => -1.0,
-            _ => return Ok(TubeRegularity::NotCertified),
+    let side = if let Some(pair) = &pair {
+        if eu == pair.a.eu || eu == pair.c.eu {
+            1.0
+        } else {
+            match eu1::mate(b, eu)? {
+                Some(m) if m == pair.a.eu || m == pair.c.eu => -1.0,
+                _ => return Ok(TubeRegularity::NotCertified),
+            }
         }
+    } else {
+        // No arc can be read. The all-directions curvature bound is independent of sense.
+        1.0
     };
     let Some(cn) = edge_nurbs(b, e)? else {
         return Ok(TubeRegularity::NotCertified);
     };
+    let ivl = edge::interval(b, e)?;
+    let mut breaks = pair
+        .as_ref()
+        .map_or_else(|| vec![ivl.min(), ivl.max()], |p| p.breaks.clone());
+    // Curvature is piecewise rational on the edge curve's knots, independently of the
+    // pcurves' knots. Include both so the work budget is spent tightening each piece.
+    breaks.extend(
+        cn.u.iter()
+            .copied()
+            .filter(|&t| t > ivl.min() && t < ivl.max()),
+    );
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
     let sigma = Ivl::from(if outward { side } else { -side });
-    let least = match tube_run(k, &cn, &pair, sigma, d, false)? {
+    let least = match tube_run(k, &cn, pair.as_ref(), sigma, d, false, &breaks)? {
         TubeRun::Regular => return Ok(TubeRegularity::Regular),
         TubeRun::Undecided => return Ok(TubeRegularity::NotCertified),
         TubeRun::Folds { least } => least,
@@ -2981,7 +3038,12 @@ pub fn tube_regularity(
     if upper.is_finite() && upper > 0.0 {
         for j in (1..=8).rev() {
             let r = upper * (1.0 - det::exp2(-f64::from(j)));
-            if r < d && matches!(tube_run(k, &cn, &pair, sigma, r, true)?, TubeRun::Regular) {
+            if r < d
+                && matches!(
+                    tube_run(k, &cn, pair.as_ref(), sigma, r, true, &breaks)?,
+                    TubeRun::Regular
+                )
+            {
                 largest = Some(r);
                 break;
             }
@@ -2996,7 +3058,7 @@ pub fn tube_regularity(
 /// # Errors
 ///
 /// A cancellation or an unported routine while reading it; those of reading the edge.
-fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
+pub(crate) fn edge_nurbs(b: &Brep, e: EdgeId) -> Result<Option<NurbsCurve>> {
     use crate::curve::curve::CurveKind;
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
@@ -3293,9 +3355,457 @@ pub fn side_along(
     Ok(SideAlong::Within)
 }
 
+/// Points [`crease_turns`] samples on each piece of an edge between its uses' and its curve's
+/// knots, looking for a change of the crease's side.
+const TURN_SAMPLES: usize = 16;
+
+/// Halvings that place a turn of the crease to rounding ([`crease_turns`]).
+const TURN_HALVINGS: usize = 64;
+
+/// The places strictly inside edge `e` where its crease turns over, from convex to concave: its
+/// parameter there and its point. Two tubes meeting at a mitre are tangent where the mitre's
+/// ellipse crosses the plane of their axes, and the ellipse is convex on one side of that point
+/// and concave on the other.
+///
+/// The crease's side at `t` is the sign of `(F_a x F_c) . H`: `F_a` and `F_c` the face use normals
+/// of the edge's two uses ([`Pair`]) and `H` the edge curve's derivative times `W^2`. Both normals
+/// are square to the edge, so their cross product runs along it, and it changes direction only
+/// where the normals are parallel. A sample counts only where the faces part by more than
+/// `smooth` radians, `|F_a x F_c| > sin(smooth) |F_a| |F_c|`: along a smooth edge, such as a
+/// round's side, the sign is rounding. Each piece between the uses' and the curve's knots is
+/// sampled at [`TURN_SAMPLES`] points, and each change of sign between two counted samples is
+/// halved down to rounding ([`TURN_HALVINGS`] halvings at most). The values are the middles of
+/// their enclosures: a turn is placed, not proved. A turn within a millionth of the interval
+/// of an end is a crease closing at a vertex, not a turn inside the edge.
+///
+/// Empty for an edge that is not between two face uses, or that lies between two planes.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `smooth` not in `(0, pi / 2)`;
+/// [`SolidError::Unsupported`] for an edge whose curve has no NURBS form or with more pieces than
+/// the work bound allows; [`SolidError::Cancelled`] when the kernel's cancel token is cancelled;
+/// those of [`Pair::of`] and of the evaluations.
+pub fn crease_turns(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
+    if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
+        return Err(invalid("a smooth angle in (0, pi / 2)"));
+    }
+    // two planes meet along a line at one angle
+    let mut planes = true;
+    for f in edge::faces(b, e, None)? {
+        planes &= b
+            .face(f)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    }
+    if planes {
+        return Ok(Vec::new());
+    }
+    let Some(pair) = Pair::of(k, b, e)? else {
+        return Ok(Vec::new());
+    };
+    let cn =
+        edge_nurbs(b, e)?.ok_or_else(|| unsupported("an edge whose curve has no NURBS form"))?;
+    let ivl = edge::interval(b, e)?;
+    let (t0, t1) = (ivl.min(), ivl.max());
+    let mut breaks = pair.breaks.clone();
+    breaks.extend(cn.u.iter().copied().filter(|&t| t > t0 && t < t1));
+    breaks.sort_by(f64::total_cmp);
+    breaks.dedup();
+    if breaks.len().saturating_mul(TURN_SAMPLES) > MAX_POINTS {
+        return Err(unsupported(
+            "an edge in too many pieces to look for its crease's turns",
+        ));
+    }
+    let open = det::sin(smooth);
+    if crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
+        return Ok(Vec::new());
+    }
+    let mut since_poll = POLL_POINTS;
+    // the crease's side at `t`, and whether the faces part by more than `smooth` there; `None`
+    // where a normal or the derivative is not enclosed
+    let mut side = |t: f64| -> Result<Option<(f64, bool)>> {
+        poll(k, &mut since_poll)?;
+        #[cfg(test)]
+        tests::INTERVAL_SAMPLES.with(|n| n.set(n.get() + 1));
+        let s = Ivl::from(t);
+        let (fa, fc) = (pair.a.f(s)?, pair.c.f(s)?);
+        let Some(h) = curve_h(&cn, s) else {
+            return Ok(None);
+        };
+        let p = cross(fa, fc);
+        let along = dot(p, h).mid();
+        let parted = norm(p).mid() > open * norm(fa).mid() * norm(fc).mid();
+        Ok(along.is_finite().then_some((along, parted)))
+    };
+    let mut samples: Vec<(f64, f64)> = Vec::new();
+    for (s0, s1) in pieces(&breaks) {
+        for j in 0..=TURN_SAMPLES {
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a sample's place on a piece: j <= TURN_SAMPLES = 16"
+            )]
+            let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
+            if let Some((along, true)) = side(t)? {
+                samples.push((t, along));
+            }
+        }
+    }
+    let margin = (t1 - t0).abs() * 1e-6;
+    let curve = edge::curve(b, e)?.ok_or_else(|| invalid("an edge without curve"))?;
+    let mut out: Vec<(f64, crate::math::Point3)> = Vec::new();
+    for w in samples.windows(2) {
+        let &[(a, sa), (z, sz)] = w else {
+            continue;
+        };
+        if sa * sz >= 0.0 {
+            continue;
+        }
+        let (mut lo, mut hi, mut s_lo) = (a, z, sa);
+        for _ in 0..TURN_HALVINGS {
+            let m = 0.5 * (lo + hi);
+            if !(m > lo && m < hi) {
+                break;
+            }
+            match side(m)? {
+                Some((s, _)) if (s > 0.0) == (s_lo > 0.0) => {
+                    lo = m;
+                    s_lo = s;
+                }
+                Some(_) => hi = m,
+                None => break,
+            }
+        }
+        let t = 0.5 * (lo + hi);
+        if t > t0 + margin && t < t1 - margin && out.last().is_none_or(|(p, _)| t - p > margin) {
+            out.push((t, curve.evaluate_point(k, t)?));
+        }
+    }
+    Ok(out)
+}
+
+/// The normal `S_u x S_v` of the face of edge use `eu` at the point of its pcurve at `t`, from
+/// the face's own evaluator in f64; `None` where the use has no pcurve or face surface, or the
+/// evaluation gives fewer derivatives than asked.
+///
+/// # Errors
+///
+/// The evaluators'.
+fn surface_normal_at(k: &Kernel, b: &Brep, eu: EdgeuseId, t: f64) -> Result<Option<Vec3>> {
+    let Some(pcurve) = eu1::uv_trim_curve(b, eu)?.0 else {
+        return Ok(None);
+    };
+    let Some(f) = eu1::face(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(at) = pcurve.evaluate(k, t, 0, true, false)?.first().copied() else {
+        return Ok(None);
+    };
+    let uv = crate::geom::vector2d::Point2::new(at.x, at.y);
+    let d = surface.evaluate(
+        k,
+        uv,
+        1,
+        1,
+        crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default(),
+    )?;
+    Ok(
+        match (
+            d.get(1).and_then(|r| r.first()),
+            d.first().and_then(|r| r.get(1)),
+        ) {
+            (Some(&du), Some(&dv)) => Some(du.cross(dv)),
+            _ => None,
+        },
+    )
+}
+
+/// How far past its rounding an f64 reading of a sample must lie before
+/// [`crease_keeps_its_side`] trusts it, relative to the vectors' lengths. The interval
+/// sampler's values are the middles of enclosures a few units in the last place wide, and the
+/// f64 reading differs from them by the same order; a millionth leaves a margin of about ten
+/// orders of magnitude.
+const SIDE_MARGIN: f64 = 1e-6;
+
+/// Whether the crease of `pair`'s edge keeps one side at every sample [`crease_turns`] takes,
+/// read cheaply in f64 first (#27245): each face's normal `S_u x S_v` from its own evaluator at
+/// its pcurve's point ([`surface_normal_at`]), turned the way [`evaluate_binormal`]'s face use
+/// normal runs, and the curve's derivative, at the same parameters. `true` only where every sample is decided past
+/// [`SIDE_MARGIN`]: the faces part by less than `open` (the sine of the smooth angle) there,
+/// so the sampler does not count it, or the sign of `(F_a x F_c) . H` is clear and the same as
+/// at every other such sample. The interval sampler would then find no change of sign and give
+/// no turn, so it is not run. Anything else (a sample near the threshold or near a sign
+/// change, a reading that fails, a blend whose net only approximates its surface) gives
+/// `false`, and the interval sampler decides as before. The normals so turned are the uses' `F`
+/// scaled by positive factors (`Use::read_sign` sets `F`'s sign from the same evaluator, and
+/// the net is the face's surface), and `H` is the derivative of edge `e`'s curve times `W^2`, so the
+/// signs agree.
+///
+/// This is a floating-point filter in front of an exact computation, as in S. Fortune and
+/// C. J. Van Wyk, "Static analysis yields efficient exact integer arithmetic for computational
+/// geometry" (ACM TOG 15(3), 1996), and H. Bronnimann, C. Burnikel and S. Pion, "Interval
+/// arithmetic yields efficient dynamic filters for computational geometry" (Discrete Appl.
+/// Math. 109, 2001): the cheap reading answers where it is clear, the costly one runs only
+/// where it is not.
+///
+/// # Errors
+///
+/// [`SolidError::Cancelled`] when the kernel's cancel token is cancelled.
+fn crease_keeps_its_side(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    pair: &Pair,
+    breaks: &[f64],
+    open: f64,
+) -> Result<bool> {
+    // A blend's or a ball patch's net approximates its surface, which the evaluator reads
+    // instead; every other kind with a net is the B-spline surface the net is made of
+    // ([`as_b_spline`]), so the evaluator reads the same surface as the sampler.
+    if pair.a.definition.is_some() || pair.c.definition.is_some() {
+        return Ok(false);
+    }
+    for eu in [pair.a.eu, pair.c.eu] {
+        let approximate = eu1::face(b, eu)
+            .ok()
+            .flatten()
+            .and_then(|f| b.face(f).ok())
+            .and_then(|f| f.surface.as_ref())
+            .is_none_or(|s| {
+                matches!(
+                    s.kind(),
+                    SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+                )
+            });
+        if approximate {
+            return Ok(false);
+        }
+    }
+    let options = BinormalOptions::default();
+    let mut since_poll = POLL_POINTS;
+    let mut seen: Option<bool> = None;
+    // each use's way: the sign turning `S_u x S_v` into the face use normal
+    // [`evaluate_binormal`] gives (as `Use::read_sign` reads `F`'s), read once at the edge's
+    // middle and trusted only where the two agree closely
+    let Ok(ivl) = edge::interval(b, e) else {
+        return Ok(false);
+    };
+    let mid = 0.5 * (ivl.min() + ivl.max());
+    let mut ways = [0.0_f64; 2];
+    for (way, eu) in ways.iter_mut().zip([pair.a.eu, pair.c.eu]) {
+        let given = match evaluate_binormal(k, b, eu, mid, false, &options) {
+            Ok(at) => at.face_normal,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(_) => return Ok(false),
+        };
+        let own = match surface_normal_at(k, b, eu, mid) {
+            Ok(Some(n)) => n,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Ok(None) | Err(_) => return Ok(false),
+        };
+        let len = given.length() * own.length();
+        let cos = given.dot(own) / len;
+        if !(len > 0.0 && cos.abs() >= SAME_SURFACE_COS) {
+            return Ok(false);
+        }
+        *way = cos.signum();
+    }
+    let [way_a, way_c] = ways;
+    // a reading that fails falls back to the sampler; a cancel stops
+    macro_rules! read {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(_) => return Ok(false),
+            }
+        };
+    }
+    for (s0, s1) in pieces(breaks) {
+        for j in 0..=TURN_SAMPLES {
+            poll(k, &mut since_poll)?;
+            #[allow(
+                clippy::cast_precision_loss,
+                reason = "a sample's place on a piece: j <= TURN_SAMPLES = 16"
+            )]
+            let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
+            let (Some(fa), Some(fc)) = (
+                read!(surface_normal_at(k, b, pair.a.eu, t)),
+                read!(surface_normal_at(k, b, pair.c.eu, t)),
+            ) else {
+                return Ok(false);
+            };
+            let (fa, fc) = (fa * way_a, fc * way_c);
+            let p = fa.cross(fc);
+            let (la, lc) = (fa.length(), fc.length());
+            let lengths = la * lc;
+            let parted = p.length();
+            if !(lengths > 0.0 && lengths.is_finite() && parted.is_finite()) {
+                return Ok(false);
+            }
+            // clearly not parted: the sampler does not count it either
+            if parted < (open - SIDE_MARGIN) * lengths {
+                continue;
+            }
+            // at a piece's end the curve may have a knot: both one-sided derivatives must agree
+            let ends: &[bool] = if j == 0 || j == TURN_SAMPLES {
+                &[true, false]
+            } else {
+                &[true]
+            };
+            for &from_left in ends {
+                let d = match edge::curve(b, e) {
+                    Ok(Some(curve)) => read!(curve.evaluate(k, t, 1, from_left, false)),
+                    Ok(None) | Err(_) => return Ok(false),
+                };
+                let Some(h) = d.get(1).copied() else {
+                    return Ok(false);
+                };
+                let along = p.dot(h);
+                let scale = lengths * h.length();
+                if !(along.is_finite() && scale > 0.0 && along.abs() > SIDE_MARGIN * scale) {
+                    return Ok(false);
+                }
+                let side = along > 0.0;
+                if seen.is_some_and(|s| s != side) {
+                    return Ok(false);
+                }
+                seen = Some(side);
+            }
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many samples [`crease_turns`]'s interval sampler has read on this thread.
+        pub(super) static INTERVAL_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// #27245: the crease of a cylinder's rims (a cylinder against a plane, square all round)
+    /// keeps its side everywhere, so the f64 pre-scan settles each rim and the interval
+    /// sampler reads no sample; the seam (one surface on both sides, never parted) the same.
+    /// Before the pre-scan, every rim took 17 interval samples per piece. The answer, no turn,
+    /// is the one the sampler gives.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_crease_that_keeps_its_side_is_settled_without_the_interval_sampler() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 3.0, 7.0).unwrap();
+        let edges = get_edges(&b).unwrap();
+        assert_eq!(edges.len(), 3, "two rims and the seam");
+        for e in edges {
+            INTERVAL_SAMPLES.with(|n| n.set(0));
+            let turns = crease_turns(&k, &mut b, e, 0.01).unwrap();
+            let read = INTERVAL_SAMPLES.with(std::cell::Cell::get);
+            assert!(turns.is_empty(), "{e:?}: {turns:?}");
+            assert_eq!(read, 0, "{e:?}: {read} interval samples");
+        }
+    }
+
+    /// The pre-scan reads the same parameters as the interval sampler and says "keeps its
+    /// side" only where every reading clears [`SIDE_MARGIN`]; at each sample of the cylinder's
+    /// rims it agrees with the sampler's own reading (the same sign, past the margin), which is
+    /// what lets the sampler be skipped.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_pre_scan_agrees_with_the_interval_sampler_sample_by_sample() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let bodies = [
+            create_cylinder(&mut k, o, 3.0, 7.0).unwrap(),
+            create_cone(&mut k, o, 5.0, 2.0, 4.0).unwrap(),
+        ];
+        let mut compared = 0;
+        for mut b in bodies {
+            for e in get_edges(&b).unwrap() {
+                let Some(pair) = Pair::of(&k, &mut b, e).unwrap() else {
+                    continue;
+                };
+                let curve = edge::curve(&b, e).unwrap().unwrap().clone();
+                let cn = edge_nurbs(&b, e).unwrap().unwrap();
+                for (s0, s1) in pieces(&pair.breaks) {
+                    for j in 0..=TURN_SAMPLES {
+                        #[allow(clippy::cast_precision_loss)]
+                        let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
+                        let s = Ivl::from(t);
+                        let (fa, fc) = (pair.a.f(s).unwrap(), pair.c.f(s).unwrap());
+                        let Some(h) = curve_h(&cn, s) else { continue };
+                        let along = dot(cross(fa, fc), h).mid();
+                        // the pre-scan's own reading: the face's S_u x S_v, turned the way the
+                        // face use normal runs
+                        let opts = BinormalOptions::default();
+                        let mut cheap_normal = |eu| {
+                            let given = evaluate_binormal(&k, &mut b, eu, t, false, &opts)
+                                .unwrap()
+                                .face_normal;
+                            let own = surface_normal_at(&k, &b, eu, t).unwrap().unwrap();
+                            own * given.dot(own).signum()
+                        };
+                        let (ga, gc) = (cheap_normal(pair.a.eu), cheap_normal(pair.c.eu));
+                        let d = curve.evaluate(&k, t, 1, true, false).unwrap();
+                        let cheap = ga.cross(gc).dot(d[1]);
+                        let scale = ga.length() * gc.length() * d[1].length();
+                        if cheap.abs() > SIDE_MARGIN * scale {
+                            assert_eq!(
+                                cheap > 0.0,
+                                along > 0.0,
+                                "{e:?} at {t}: {cheap} vs {along}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 0);
+    }
+
+    /// A straight line has zero curvature, so every visited span certifies at radius 1.
+    /// Exactly the budget can certify the whole line; an extra initial span must remain
+    /// undecided, including in the sizing runs that ask only for regularity.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn tube_initial_spans_spend_the_piece_budget() {
+        let k = Kernel::default();
+        let cn = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        };
+        for spans in [MAX_TUBE_PIECES, MAX_TUBE_PIECES + 1] {
+            let breaks: Vec<f64> = (0..=spans).map(|i| i as f64 / spans as f64).collect();
+            for regular_only in [false, true] {
+                let result =
+                    tube_run(&k, &cn, None, Ivl::from(1.0), 1.0, regular_only, &breaks).unwrap();
+                if spans == MAX_TUBE_PIECES {
+                    assert!(matches!(result, TubeRun::Regular));
+                } else {
+                    assert!(matches!(result, TubeRun::Undecided));
+                }
+            }
+        }
+    }
 
     /// A box's edge, as a test's plain body.
     #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -3327,26 +3837,6 @@ mod tests {
         assert!(matches!(r, Err(SolidError::Cancelled { .. })), "{r:?}");
     }
 
-    /// The procedural round's root edges, at kernel level, with the token already cancelled:
-    /// `Cancelled` on each.
-    #[test]
-    #[allow(clippy::unwrap_used)]
-    fn a_cancelled_procedural_round_decision_returns_cancelled() {
-        let mut k = Kernel::default();
-        let (mut b, edges) = circle_root_round(&mut k);
-        let token = crate::kernel::CancelToken::new();
-        token.cancel();
-        k.set_cancel_token(token);
-        assert!(!edges.is_empty());
-        for e in edges {
-            let r = tangent_all_along(&k, &mut b, e, 0.5_f64.to_radians());
-            assert!(
-                matches!(r, Err(SolidError::Cancelled { .. })),
-                "{e:?}: {r:?}"
-            );
-        }
-    }
-
     /// A face in power-basis form (its net holds coefficients, not control points) is
     /// refused by name, not read as a control net.
     #[test]
@@ -3368,180 +3858,6 @@ mod tests {
         b.face_mut(f).unwrap().surface = Some(Surface::from(bs));
         let err = tangent_all_along(&k, &mut b, e, 0.01).unwrap_err();
         assert!(format!("{err:?}").contains("power-basis"), "{err:?}");
-    }
-
-    /// `wr698`'s `circle_root`: a plate with a pipe lying along it 4 degrees off x, sunk into it,
-    /// the root rounded r 2 by the ball's exact circle (an enclosed definition); the round's
-    /// edges along the root (not its ends, cross-sections at the plate's sides).
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    fn circle_root_round(k: &mut Kernel) -> (Brep, Vec<EdgeId>) {
-        use crate::blend::fillet_executive::api::fillet_edges;
-        use crate::boolean::api_brep::boolean_union;
-        use crate::geom::axis2_placement::Axis2Placement;
-        use crate::math::Point3;
-        use crate::primitive::api_primitives::{create_box, create_cylinder};
-        use crate::query::api_queries::{edge_closest_point, get_edges};
-        use crate::topology::face;
-        let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
-        let mut pipe = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
-        let phi = 4.0_f64.to_radians();
-        let place = Axis2Placement::new(
-            Point3::new(0.0, 20.0, 16.0),
-            Vec3::new(-det::sin(phi), 0.0, -det::cos(phi)),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
-        crate::topology::brep::p5::transform(k, &mut pipe, &place, None, false).unwrap();
-        let mut b = boolean_union(k, plate, pipe).unwrap();
-        let q = Point3::new(30.0, 29.2, 10.0);
-        let root = get_edges(&b)
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| {
-                edge_closest_point(k, &b, e, q)
-                    .ok()
-                    .map(|c| (e, c.closest.distance))
-            })
-            .filter(|&(_, d)| d <= 1.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .expect("the root edge")
-            .0;
-        fillet_edges(k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
-        let rounds: Vec<_> = b
-            .faces()
-            .ids()
-            .filter(|&f| {
-                face::p2::surface(&b, f)
-                    .unwrap()
-                    .is_some_and(|s| s.procedural_blend().is_some())
-            })
-            .collect();
-        assert!(!rounds.is_empty(), "the round is a definition");
-        // the round's edges along the root, which runs along x (not its ends, cross-sections
-        // at the plate's sides, which meet those square)
-        let mut edges = Vec::new();
-        for &f in &rounds {
-            for e in face::p4::edges(&b, f, None, false, None).unwrap() {
-                let t = edge::interval(&b, e).unwrap();
-                let curve = edge::curve(&b, e).unwrap().expect("an edge curve");
-                let x = |t: f64| curve.evaluate_point(k, t).unwrap().x;
-                if (x(t.max()) - x(t.min())).abs() > 1.0 && !edges.contains(&e) {
-                    edges.push(e);
-                }
-            }
-        }
-        (b, edges)
-    }
-
-    /// `wr698`'s `circle_root` (a pipe's root on a plate rounded r 2 by the ball's exact
-    /// circle, a procedural blend whose definition is enclosed): on its edges along the root,
-    /// each piece's margin is bounded, halved where it is too loose, and both edges are
-    /// Tangent. Where the pipe's foot crosses its net's C1 quarter knot (u = 15.708,
-    /// multiplicity 2, near `s` = 87.22) the definition's feet box is taken cell by cell (the
-    /// C1-knot follow-up to tangency-labs/solidcraft#14284, a use of order 1), also where the
-    /// foot sits on the knot just outside the guesses' box and the one solve's contraction
-    /// reaches the line (tangency-labs/solidcraft#15183, edge 46 at `s` = 87.2234). Before
-    /// them, both edges were Undecided (pi, pi) at 87.04 with 3 parts not enclosed (#15005).
-    #[test]
-    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-    fn a_procedural_round_s_edges_carry_its_margin() {
-        let mut k = Kernel::default();
-        let (mut b, edges) = circle_root_round(&mut k);
-        let half = 0.5_f64.to_radians();
-        // every edge measured before anything is asserted, so a failure names them all
-        let mut seen = Vec::new();
-        for e in edges {
-            let Some(pair) = Pair::of(&k, &mut b, e).unwrap() else {
-                continue;
-            };
-            if pair.a.definition.is_none() && pair.c.definition.is_none() {
-                continue;
-            }
-            let mut left = Vec::new();
-            // a piece's margin, halved where it is too loose; the definition is enclosed on
-            // every piece, the pipe's quarter knot included
-            let mut stack: Vec<(f64, f64, u32)> = pieces(&pair.breaks)
-                .into_iter()
-                .map(|(a, b)| (a, b, 0))
-                .collect();
-            while let Some((s0, s1, depth)) = stack.pop() {
-                let kind = pair.margin(&k, s0, s1).unwrap();
-                // the diagnosis, built only where a piece fails (it costs as much as a margin)
-                let why = || [&pair.a, &pair.c].map(|u| margin_why(&k, u, s0, s1));
-                match kind {
-                    Margin::Bounded(m) if m < half => assert!(m > 0.0, "{e:?} [{s0}, {s1}]: {m}"),
-                    Margin::NotEnclosed if depth >= MAX_UNENCLOSED_SPLITS => {
-                        left.push((s0, s1, why()));
-                    }
-                    // halved as the decision halves a piece (to MAX_CELL_DEPTH on the box path;
-                    // the margin falls with the part's width)
-                    _ if depth < MAX_CELL_DEPTH => {
-                        let mid = 0.5 * (s0 + s1);
-                        stack.push((s0, mid, depth + 1));
-                        stack.push((mid, s1, depth + 1));
-                    }
-                    other => panic!("{e:?} [{s0}, {s1}]: {other:?}: {:?}", why()),
-                }
-            }
-            let mut counts = Counts::default();
-            let verdict = decide(&k, &mut b, e, half, &mut counts).unwrap();
-            seen.push((e, verdict, counts.not_enclosed, left));
-        }
-        eprintln!("circle_root edges: {seen:?}");
-        let all = seen.iter().all(|(_, verdict, not_enclosed, left)| {
-            *verdict == Some(Tangency::Tangent) && *not_enclosed == 0 && left.is_empty()
-        });
-        assert!(seen.len() == 2 && all, "{seen:?}");
-    }
-
-    /// Which step of [`Use::margin`] leaves a piece's margin unbounded (a test's diagnosis).
-    fn margin_why(k: &Kernel, u: &Use, s0: f64, s1: f64) -> String {
-        let Some(def) = &u.definition else {
-            return "no definition".to_owned();
-        };
-        let bx = match u.uv_box(Ivl::new(s0, s1)) {
-            Ok(Some(bx)) => bx,
-            other => return format!("uv_box {:?}", other.map(|o| o.is_some())),
-        };
-        let n = &u.net;
-        let at = format!(
-            "box u [{}, {}] v [{}, {}] straddles {} dom {:?} {:?}",
-            bx.u.lo,
-            bx.u.hi,
-            bx.v.lo,
-            bx.v.hi,
-            bx.straddles,
-            domain(&n.u, n.p),
-            domain(&n.v, n.q)
-        );
-        let ku = span(&n.u, n.p, n.nu, bx.u.mid());
-        let kv = span(&n.v, n.q, n.nv, bx.v.mid());
-        let mut d = match gn_def_face_of(k, def) {
-            Ok(d) => d,
-            Err(e) => return format!("{at}: gn_def_face_of {e:?}"),
-        };
-        let parts = match definition_partials_over_box(
-            k, &mut d, n, ku, kv, bx.u.lo, bx.u.hi, bx.v.lo, bx.v.hi, 1,
-        ) {
-            Ok(p) => p,
-            Err(e) => return format!("{at}: partials {e:?}"),
-        };
-        let (su, sv) = (parts.at(1, 0), parts.at(0, 1));
-        let def_n = cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]);
-        match u.n_w(bx.u, bx.v) {
-            Ok(net_n) => {
-                let cos = dot(def_n, net_n) / (norm(def_n) * norm(net_n));
-                format!(
-                    "{at}: cos [{}, {}], |def_n| [{}, {}], |net_n| [{}, {}]",
-                    cos.lo,
-                    cos.hi,
-                    norm(def_n).lo,
-                    norm(def_n).hi,
-                    norm(net_n).lo,
-                    norm(net_n).hi
-                )
-            }
-            Err(e) => format!("{at}: n_w {e:?}"),
-        }
     }
 
     /// A pcurve along `u = s` (linear, and the same line as a cubic): its box over
@@ -4028,7 +4344,9 @@ mod tests {
                 acute += 1;
             }
         }
-        eprintln!("{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter");
+        eprintln!(
+            "{obtuse} obtuse, {between} of them between the points, {acute} acute, {tighter} of them tighter"
+        );
         // not vacuous
         assert!(
             obtuse > 1000 && between > 500 && acute > 1000 && tighter > 1000,
@@ -4080,6 +4398,75 @@ mod tests {
         }
         // the cylinder's two circles and the frustum's base
         assert_eq!(seen, 3);
+    }
+
+    /// #851's knife edge, the geometry of the kernel cases `fillets/851-*knife-edge-tip*`: a slab
+    /// 62 1/6 by 21 by 10 less a cylinder of radius 21 whose side runs out tangent into the
+    /// slab's back face at its far end, so along the tip's vertical edge the two faces are folded
+    /// back on each other (normals opposite, an angle of pi). At the smooth-edge test's angle
+    /// (0.5 degrees) every edge is decided in a few points and none is left undecided. Before, the
+    /// cusp's angle read `-pi` at every point (`atan2(-0.0, -1)`, [`angle_lower_end`]), no point
+    /// was a witness that the faces part, and the decision spent 90 105 points (about 1.1 s in a
+    /// release build) to leave the edge undecided.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_knife_edge_is_decided_not_tangent_in_few_points() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let mut k = Kernel::default();
+        let tip = 62.0 + 1.0 / 6.0;
+        let slab = create_box(&mut k, Point3::new(0.0, -21.0, 0.0), tip, 21.0, 10.0).unwrap();
+        let disc = create_cylinder(&mut k, Point3::new(tip, -21.0, 0.0), 21.0, 10.0).unwrap();
+        let mut knife = boolean(&mut k, slab, disc, BooleanOperation::Difference)
+            .unwrap()
+            .result;
+        let (mut not_tangent, mut most) = (0, 0);
+        for e in get_edges(&knife).unwrap() {
+            let mut counts = Counts::default();
+            let got = decide(&k, &mut knife, e, 0.5_f64.to_radians(), &mut counts).unwrap();
+            assert!(
+                !matches!(got, Some(Tangency::Undecided { .. })),
+                "{e:?} left undecided after {} points",
+                counts.points
+            );
+            not_tangent += usize::from(got == Some(Tangency::NotTangent));
+            // a witness is a point evaluated: an edge decided not tangent counts at least it
+            if got == Some(Tangency::NotTangent) {
+                assert!(
+                    counts.points > 0,
+                    "{e:?}: not tangent, but no point counted"
+                );
+            }
+            most = most.max(counts.points);
+        }
+        // the slab's square edges, the cylinder's arcs against the top and bottom, and the cusp
+        assert!(not_tangent >= 9, "{not_tangent} edges not tangent");
+        assert!(most <= 1000, "an edge took {most} points");
+    }
+
+    /// [`angle_lower_end`] of normals exactly opposite is pi, whether `|P|`'s enclosure ends at
+    /// `+0`, `-0` or a hair under 0 (as rounding leaves it): never `-pi`, which no witness test
+    /// can read as the faces parting. Normals at a right angle keep their pi / 2.
+    #[test]
+    fn opposite_normals_are_pi_apart_whatever_the_sign_of_zero() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let q = Ivl::from(-1.0);
+        for lo in [0.0, -0.0, -1e-300] {
+            let p = [Ivl::new(lo, 0.0), Ivl::from(0.0), Ivl::from(0.0)];
+            let got = angle_lower_end(p, q);
+            assert!(got > PI - 1e-12 && got <= PI, "|P| from {lo:e}: {got}");
+        }
+        let square = angle_lower_end(
+            [Ivl::from(1.0), Ivl::from(0.0), Ivl::from(0.0)],
+            Ivl::from(0.0),
+        );
+        assert!(
+            square > FRAC_PI_2 - 1e-12 && square <= FRAC_PI_2,
+            "{square}"
+        );
     }
 
     /// `P` and `Q` constant and in proportion (`P = Q / 2`): `G` and `R` are 0, so the bound is

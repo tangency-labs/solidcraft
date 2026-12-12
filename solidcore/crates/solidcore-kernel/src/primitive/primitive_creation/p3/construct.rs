@@ -35,14 +35,18 @@
 //! carrying the profile onto the first, middle and last sections.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces`] skins sections on
 //! parallel planes at their planes' distances (`SectionPlanes`) where the chord-length
-//! skin's control points leave the slab between the first and last planes, so the skin
-//! stays between them; every other skin keeps the chord-length parameters.
+//! skin's control points leave the slab between the first and last planes and the
+//! plane-distance skin bounds the departure more tightly. Subdivision can prove the
+//! plane-distance skin stays in the slab and reaches less far than a chord-length skin
+//! that actually leaves it, even when the unrefined control nets suggest otherwise.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
 //! joining. Parallel sections with coherent winding retain their correspondence.
 //! Not upstream: [`PrimitiveCreation::create_skin_from_faces_traced`] takes how the skin
 //! leaves its end sections ([`SkinEnd`]); a free end is the skin as it always was, a square
-//! one is skinned by [`crate::sweep::skin_ends`].
+//! one is skinned by [`crate::sweep::skin_ends`], and a leave (an angle and a strength against
+//! the free skin) conditions both ends of the free skin as built, its parameters included
+//! (`skinned_surface_leaving`).
 //! Not upstream (#11759): a layer's skin whose control lines across the sections turn back
 //! on themselves (the chord-length parameters follow sections that widen by a jump), or
 //! whose interior control rows along the sections do (sections of crossing shapes, an
@@ -56,6 +60,7 @@ use super::{
     geometry::{prepare_curve_sweep, GeometryHandle, PreparedCurveSweep},
     PrimitiveAccess,
 };
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CurvePropertyType;
 use crate::curve::curve::p7::PropertyAnalysisOptions;
@@ -64,20 +69,27 @@ use crate::error::primitive::PrimitiveFailure;
 use crate::error::sweep::SweepFailure;
 use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::Side;
+use crate::offset::construction::sheets::{certify_regular, Regularity};
 use crate::primitive::primitive_creation::{p1::PrimitiveCreation, SweepOptions};
 use crate::surface::procedural_sweep::ProceduralSweep;
-use crate::surface::surface::assert_valid::grid_has_non_monotonic_points_to_rounding;
+use crate::surface::surface::assert_valid::{
+    fails_net_fold_test, grid_has_non_monotonic_points_to_rounding,
+};
 use crate::surface::surface::{
     p2::{BlendEndType, CurvatureType, DerivSurfDefinition},
     Surface,
 };
-use crate::sweep::skin_ends::{end_tangents_of, skinned_surface_with_end_tangents, SkinEnd};
+use crate::sweep::skin_ends::{
+    end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
+    skinned_surface_with_end_tangents, SkinEnd,
+};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -136,6 +148,106 @@ fn linear_section_centroid(
         ));
     }
     Ok(Some(centroid))
+}
+
+/// The share of a curved section's size its centroid's enclosure is narrowed to
+/// ([`curved_section_centroid`]): the skin takes only sides of planes from the centroid, and
+/// a side the enclosure leaves open is decided on the integrated centroids instead.
+const CENTROID_SHARE: f64 = 1e-4;
+
+/// Not upstream: the centroid of a planar section whose loops are curved (any degree, rational
+/// or not), from the certified enclosure of its area and first moments
+/// ([`crate::mass::loop_moments::projected_centroid`]: Green's theorem over each loop's joined
+/// B-spline, Taylor models on its knot spans, rounding counted) seen along the axis its normal is
+/// nearest, narrowed to [`CENTROID_SHARE`] of the section's size each way, and carried back onto
+/// the section's plane through the first loop's start (a parallel projection keeps the
+/// centroid), with the distance from it the centroid lies within. The skin takes only sides of
+/// the sections' planes from it, each decided only where that distance leaves no doubt
+/// (`create_skin_from_faces_traced`); integrating the face took a millisecond and more per
+/// section of arcs. `None` for a loop that does not close, a section of no area, or an
+/// enclosure that does not narrow that far within its budget: the face is then integrated.
+fn curved_section_centroid(
+    k: &crate::kernel::Kernel,
+    loops: &[(CompositeCurve, Vec<crate::topology::EdgeId>)],
+    normal: Vec3,
+) -> Result<Option<(Point3, f64)>> {
+    use crate::blend::fillet_section::certificate::NurbsCurve;
+    use crate::mass::loop_moments::{projected_centroid, CoordinatePlane, LoopPiece};
+
+    let n = [normal.x, normal.y, normal.z];
+    let Some(plane) = CoordinatePlane::facing(n) else {
+        return Ok(None);
+    };
+    let mut curves = Vec::new();
+    let mut start: Option<Point3> = None;
+    let (mut lo, mut hi) = (
+        Point3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+        Point3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+    );
+    for (composite, _) in loops {
+        let curve = composite.clone().make_composite_nurb()?;
+        let domain = curve.natural_interval();
+        let first = curve.evaluate_point(domain.min())?;
+        let last = curve.evaluate_point(domain.max())?;
+        let size = 1.0 + first.length();
+        if (first - last).length() > EFF_ZERO_SQRT * size {
+            return Ok(None);
+        }
+        start.get_or_insert(first);
+        let (points, _) = curve.control_polygon()?;
+        for p in points {
+            lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let Ok(cn) = NurbsCurve::of(&curve) else {
+            return Ok(None);
+        };
+        curves.push((cn, [domain.min(), domain.max()]));
+    }
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    let size = (hi - lo).length();
+    if !(size.is_finite() && size > 0.0) {
+        return Ok(None);
+    }
+    let pieces: Vec<Vec<LoopPiece<'_>>> = curves
+        .iter()
+        .map(|(curve, range)| {
+            vec![LoopPiece {
+                curve,
+                forwards: true,
+                range: *range,
+            }]
+        })
+        .collect();
+    let Some(([cx, cy], radius)) = projected_centroid(k, &pieces, plane, CENTROID_SHARE * size)?
+    else {
+        return Ok(None);
+    };
+    // the third coordinate from the plane through the first loop's start
+    let ([sx, sy], sz) = plane.split([start.x, start.y, start.z]);
+    let ([nx, ny], nz) = plane.split(n);
+    let cz = sz - (nx * (cx - sx) + ny * (cy - sy)) / nz;
+    let [x, y, z] = plane.place([cx, cy], cz);
+    let centroid = Point3::new(x, y, z);
+    // the lifted coordinate moves by at most twice as much (|n_x|, |n_y| <= |n_z|): within
+    // three times the plane's distance in all, the lift's rounding with it
+    let radius = 3.0 * radius + 4.0 * f64::EPSILON * (x.abs() + y.abs() + z.abs());
+    Ok(
+        ([x, y, z].iter().all(|v| v.is_finite()) && radius.is_finite())
+            .then_some((centroid, radius)),
+    )
+}
+
+/// The centroid of section `face` by integrating the face, as upstream takes it.
+fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Point3> {
+    Ok(a.with_primitive_brep(face.0, |k, b| {
+        // Integration accuracy is independent of the skin's zero
+        // approximation tolerance for exact section interpolation.
+        crate::mass::integrator::properties::face_centroid(k, b, face.1, 1e-9)
+    })?
+    .1)
 }
 
 /// Carry the winding through a turn before joining the section's constituent curves.
@@ -302,7 +414,9 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// with that cap fails. [`SectionPlanes::leaves`] finds that on the chord-length skin's
 /// control points; only then is the skin built again at [`SectionPlanes::params`], and that
 /// skin is kept only where it reaches less far out of the slab and the sections' box than the
-/// chord-length one ([`SectionPlanes::reach`]). Plane distances make each section's height
+/// chord-length one. [`SectionPlanes::reach`] compares the original control nets. A tighter
+/// enclosure ([`SectionPlanes::certified_closer`]) can prove that a plane-distance skin with a
+/// wide control net still fits closer to the sections. Plane distances make each section's height
 /// exact but can swing its other coordinates far out: a small section half a millimetre
 /// before the next and a few millimetres off its centre line (#15863) took the skin many
 /// millimetres past every section, where the chord-length skin dips a few hundredths behind
@@ -310,6 +424,8 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
+    /// Points and outward normals of the two end caps, including a permitted tilt.
+    end_planes: [(Point3, Vec3); 2],
     /// The last plane's height above the first along `unit` (non-zero).
     last: f64,
     /// Each plane's height over `last`: 0 at the first section, 1 at the last.
@@ -373,9 +489,19 @@ impl SectionPlanes {
         if !params.iter().all(|t| t.is_finite()) {
             return Ok(None);
         }
+        let Some(&(end_point, end_normal)) = planes.last() else {
+            return Ok(None);
+        };
+        let toward_end = unit * last.signum();
+        let end_out = if end_normal.dot(toward_end) > 0.0 {
+            end_normal
+        } else {
+            -end_normal
+        };
         Ok(Some(Self {
             origin,
             unit,
+            end_planes: [(origin, -normal * last.signum()), (end_point, end_out)],
             last,
             params,
         }))
@@ -424,12 +550,135 @@ impl SectionPlanes {
         }))
     }
 
+    /// Bounds for how far `point` lies beyond either actual end plane. The intervals include
+    /// rounding in the point and the signed distance from each cap's own plane.
+    fn outside_slab(&self, point: [Ivl; 3]) -> Ivl {
+        self.end_planes
+            .into_iter()
+            .map(|(origin, normal)| {
+                point
+                    .into_iter()
+                    .zip([origin.x, origin.y, origin.z])
+                    .zip([normal.x, normal.y, normal.z])
+                    .fold(Ivl::from(0.0), |d, ((p, o), n)| {
+                        d.add_ulp(p.sub_ulp(Ivl::from(o)).mul_ulp(Ivl::from(n)))
+                    })
+            })
+            .fold(Ivl::from(0.0), |a, b| {
+                Ivl::new(a.lo.max(b.lo), a.hi.max(b.hi))
+            })
+    }
+
+    /// Prove the plane-distance skin stays in the slab and that its maximum reach outside
+    /// the slab and section box is smaller than the chord-length skin's departure from the slab.
+    /// Also prove regularity before taking that skin: it can stay inside the box while pinching
+    /// to a point. This keeps the check for sideways bulges such as #15863 while distinguishing
+    /// a bulge on the surface from one on its unrefined control net (#27243).
+    fn certified_closer<'a>(
+        &self,
+        k: &crate::kernel::Kernel,
+        chord: impl Iterator<Item = &'a BSplineSurface>,
+        plane: impl Iterator<Item = &'a BSplineSurface> + Clone,
+        within: (Point3, Point3),
+        tol: f64,
+    ) -> Result<bool> {
+        if !tol.is_finite() {
+            return Ok(false);
+        }
+        let mut upper = 0.0_f64;
+        let (lo, hi) = within;
+        for surface in plane.clone() {
+            for strip in skin_strips(surface) {
+                k.check_cancelled(OP)?;
+                let Some((rows, slack)) = surface.piece_points(&strip) else {
+                    return Ok(false);
+                };
+                for p in rows.into_iter().flatten() {
+                    let [x, y, z] = skin_point_bounds(p, slack);
+                    let slab = self.outside_slab([x, y, z]).hi;
+                    if slab > tol {
+                        return Ok(false);
+                    }
+                    upper = upper
+                        .max(slab)
+                        .max(outside_interval(x, lo.x, hi.x).hi)
+                        .max(outside_interval(y, lo.y, hi.y).hi)
+                        .max(outside_interval(z, lo.z, hi.z).hi);
+                }
+            }
+        }
+        let mut witnessed = false;
+        'chord: for surface in chord {
+            for strip in skin_strips(surface) {
+                k.check_cancelled(OP)?;
+                let Some((rows, slack)) = surface.piece_points(&strip) else {
+                    continue;
+                };
+                // The four corner controls of a clamped strip are points on the surface.
+                // One corner beyond the bound on the entire other skin proves the ordering.
+                for row in [rows.first(), rows.last()].into_iter().flatten() {
+                    for &p in [row.first(), row.last()].into_iter().flatten() {
+                        if self.outside_slab(skin_point_bounds(p, slack)).lo > upper.max(tol) {
+                            witnessed = true;
+                            break 'chord;
+                        }
+                    }
+                }
+            }
+        }
+        if !witnessed {
+            return Ok(false);
+        }
+        for surface in plane {
+            let Some(net) = surface.gw_nurb() else {
+                return Ok(false);
+            };
+            if certify_regular(k, net, 0.0, None)? != Regularity::Regular {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Plane-distance parameters (each section's height is then one linear function of
     /// its parameter, which the interpolation reproduces exactly: the control rows lie
     /// on the planes at their Greville abscissae's heights and the skin in the slab).
     fn params(&self) -> &[f64] {
         &self.params
     }
+}
+
+/// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
+fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
+    let below = Ivl::from(lo).sub_ulp(p);
+    let above = p.sub_ulp(Ivl::from(hi));
+    Ivl::new(
+        below.lo.max(above.lo).max(0.0),
+        below.hi.max(above.hi).max(0.0),
+    )
+}
+
+fn skin_point_bounds(p: Point3, slack: f64) -> [Ivl; 3] {
+    [p.x, p.y, p.z].map(|x| Ivl::from(x).add_ulp(Ivl::new(-slack, slack)))
+}
+
+/// Bisect to eighths across the skin: a cubic can dip and return before the first quarter.
+/// Boehm knot insertion bounds each strip by its local hull of positive-weight controls.
+fn skin_strips(surface: &BSplineSurface) -> impl Iterator<Item = Extent2d> {
+    let domain = surface.natural_uv_domain();
+    let (a, b) = (domain.min(), domain.max());
+    let mid = a.x.midpoint(b.x);
+    let left = a.x.midpoint(mid);
+    let right = mid.midpoint(b.x);
+    [(a.x, left), (left, mid), (mid, right), (right, b.x)]
+        .into_iter()
+        .flat_map(move |(start, end)| {
+            let split = start.midpoint(end);
+            [
+                Extent2d::from_bounds(start, a.y, split, b.y),
+                Extent2d::from_bounds(split, a.y, end, b.y),
+            ]
+        })
 }
 
 /// Parameters for `CreateBlendPrimitive`.
@@ -558,6 +807,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
+            false,
             new_faces,
             None,
         )
@@ -572,6 +822,13 @@ impl PrimitiveCreation {
     /// upstream). With both [`SkinEnd::Free`] the skin is `create_skin_from_faces`'s; a
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
+    ///
+    /// `matched` says the sections come matched, wound and started alike (not upstream:
+    /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
+    /// from the one before is then skinned as given, where otherwise it is turned round when it
+    /// faces back from the step between the sections' centroids and its start moves to the
+    /// cyclic shift nearest the section before it (`align_section_loop`). Either would undo the
+    /// match's pairing: the match winds by the planes' normals, not by that step.
     ///
     /// # Errors
     ///
@@ -589,6 +846,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
+        matched: bool,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -605,6 +863,10 @@ impl PrimitiveCreation {
         let mut previous_loops: Vec<BSplineCurve> = Vec::new();
         // (the ends: each section's plane as its faces give it, before any turning)
         let mut section_planes: Vec<Option<(Point3, Vec3)>> = Vec::new();
+        // (not upstream: how far each section's centroid may be from its point, 0 where it is
+        // integrated or a polygon's)
+        let mut section_radii: Vec<f64> = Vec::new();
+        let mut previous_radius = 0.0;
         for (i, &face) in faces.iter().enumerate() {
             let domain = crate::topology::face::p2::uv_domain(a.brep(face.0)?, face.1)?;
             let normal = section_surface(a, face)?.evaluate_normal(
@@ -618,31 +880,62 @@ impl PrimitiveCreation {
                 crate::surface::surface::SurfaceKind::Plane(_)
             );
             let composites = a.face_composites_with_edges(face)?;
+            let mut radius = 0.0;
             let mut section = if planar {
-                let centroid = match linear_section_centroid(&composites, normal)? {
-                    Some(centroid) => centroid,
-                    None => {
-                        a.with_primitive_brep(face.0, |k, b| {
-                            // Integration accuracy is independent of the skin's zero
-                            // approximation tolerance for exact section interpolation.
-                            crate::mass::integrator::properties::face_centroid(k, b, face.1, 1e-9)
-                        })?
-                        .1
+                let found = match linear_section_centroid(&composites, normal)? {
+                    Some(c) => Some((c, 0.0)),
+                    None => curved_section_centroid(a.kernel(brep)?, &composites, normal)?,
+                };
+                let centroid = match found {
+                    Some((c, r)) => {
+                        radius = r;
+                        c
                     }
+                    None => integrated_centroid(a, face)?,
                 };
                 Some((centroid, normal))
             } else {
                 None
             };
             section_planes.push(section);
+            section_radii.push(radius);
             let mut reverse = false;
             let mut align = false;
-            if let (Some((point, previous_normal)), Some((centroid, normal))) =
+            if let (Some((mut point, previous_normal)), Some((mut centroid, normal))) =
                 (previous_section, section)
             {
-                let direction = centroid - point;
-                let before = previous_normal.dot(direction);
-                let after = normal.dot(direction);
+                let mut direction = centroid - point;
+                let mut before = previous_normal.dot(direction);
+                let mut after = normal.dot(direction);
+                // (not upstream) a side either centroid's enclosure leaves open (the step's
+                // height over either plane within their distances): both centroids
+                // integrated, as upstream takes them
+                let margin = radius + previous_radius;
+                if margin > 0.0 && !(before.abs() > margin && after.abs() > margin) {
+                    if let Some(&previous_face) = i.checked_sub(1).and_then(|j| faces.get(j)) {
+                        point = integrated_centroid(a, previous_face)?;
+                        if let Some(Some(plane)) =
+                            i.checked_sub(1).and_then(|j| section_planes.get_mut(j))
+                        {
+                            plane.0 = point;
+                        }
+                        if let Some(r) = i.checked_sub(1).and_then(|j| section_radii.get_mut(j)) {
+                            *r = 0.0;
+                        }
+                    }
+                    centroid = integrated_centroid(a, face)?;
+                    radius = 0.0;
+                    if let Some(Some(plane)) = section_planes.last_mut() {
+                        plane.0 = centroid;
+                    }
+                    if let Some(r) = section_radii.last_mut() {
+                        *r = 0.0;
+                    }
+                    section = Some((centroid, normal));
+                    direction = centroid - point;
+                    before = previous_normal.dot(direction);
+                    after = normal.dot(direction);
+                }
                 reverse = (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0);
                 // Preserve the caller's correspondence byte for byte on ordinary
                 // parallel sections. Turns need a new seam as well as winding.
@@ -665,7 +958,8 @@ impl PrimitiveCreation {
             }
             let mut current_loops = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
-                if align {
+                // Matched sections are wound and started as the match pairs them: kept.
+                if align && !matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -686,6 +980,7 @@ impl PrimitiveCreation {
                 layers.push(j);
             }
             previous_section = section;
+            previous_radius = radius;
             previous_loops = current_loops;
         }
         if faces.is_empty() {
@@ -710,8 +1005,46 @@ impl PrimitiveCreation {
         let end_tangents = if ends == [SkinEnd::Free; 2] {
             [None, None]
         } else {
+            // (not upstream) the end sections and their neighbours with their integrated
+            // centroids, as upstream takes them: a square end compares a centre's height with
+            // the tolerance
+            let last = section_planes.len().saturating_sub(1);
+            for j in [0, 1, last.saturating_sub(1), last] {
+                if section_radii.get(j).is_some_and(|&r| r > 0.0) {
+                    if let Some(&face) = faces.get(j) {
+                        let centroid = integrated_centroid(a, face)?;
+                        if let Some(Some(plane)) = section_planes.get_mut(j) {
+                            plane.0 = centroid;
+                        }
+                        if let Some(r) = section_radii.get_mut(j) {
+                            *r = 0.0;
+                        }
+                    }
+                }
+            }
             end_tangents_of(&section_planes, ends, a.brep(brep)?.tolerance())?
         };
+        // Not upstream: a drafted end leans outward from one loop's inside; a hole's inside is
+        // the other way, so not with holes.
+        if layer_count > 1 && end_tangents.iter().flatten().any(|e| e.angle != 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a drafted loft end needs sections without holes",
+            ));
+        }
+        // Not upstream: an angle or a strength at an end conditions both ends of the free skin
+        // once it is built. An angle turns about one loop's tangent: not with holes.
+        let leaves = leaves_of(ends)?;
+        if let Some([first, last]) = leaves.map(|l| l.map(|l| l.angle != 0.0)) {
+            if (first || last) && layer_count > 1 {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftEndAngleWithHoles { first, last },
+                ));
+            }
+        }
+        // The certificate covers one wall. Leave conditioning rebuilds the checked wall below.
+        let can_certify_wall = layer_count == 1 && leaves.is_none();
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
             if end_tangents.iter().any(Option::is_some) {
@@ -754,7 +1087,7 @@ impl PrimitiveCreation {
         // layer alike, where that skin reaches less far out (`SectionPlanes`).
         // A failure of the check or of the second build keeps the chord-length skins, as
         // upstream builds them; only cancellation and unported calls stop the loft.
-        let replanned = (|| -> Result<Option<Vec<_>>> {
+        let replanned = (|| -> Result<Option<(Vec<_>, Vec<f64>)>> {
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
                 return Ok(None);
             };
@@ -789,12 +1122,52 @@ impl PrimitiveCreation {
             for (s, _) in &again {
                 plane = plane.max(planes.reach(s, (lo, hi))?);
             }
-            Ok((plane < chord).then_some(again))
+            let closer = plane < chord
+                || (can_certify_wall
+                    && planes.certified_closer(
+                        a.kernel(brep)?,
+                        surfaces.iter().map(|(s, _)| s),
+                        again.iter().map(|(s, _)| s),
+                        (lo, hi),
+                        tol,
+                    )?);
+            Ok(closer.then(|| (again, planes.params().to_vec())))
         })();
+        // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
+        let mut made_at: Option<Vec<f64>> = None;
         match replanned {
-            Ok(Some(again)) => surfaces = again,
+            Ok(Some((again, params))) => {
+                surfaces = again;
+                made_at = Some(params);
+            }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
+        }
+        // Not upstream: both ends conditioned against each layer's free skin as built, at the
+        // same parameters, when an end asks for an angle or a strength.
+        if let Some(leaves) = leaves {
+            // The conditioned skin is cubic: today's must be the cubic one too, or the default
+            // would not be today's loft.
+            let sections = layer_curves.first().map_or(0, Vec::len);
+            let across = sections.saturating_sub(1);
+            if degree.min(across) != across.min(3) {
+                return Err(SolidError::sweep(
+                    OP,
+                    SweepFailure::LoftEndDegree { degree, sections },
+                ));
+            }
+            for ((surface, maps), curves) in surfaces.iter_mut().zip(&layer_curves) {
+                (*surface, *maps) = skinned_surface_leaving(
+                    curves,
+                    surface,
+                    leaves,
+                    approx_tol,
+                    made_at.as_deref(),
+                    want_maps,
+                )?;
+                // Not upstream: a conditioned wall that folds is refused in every mode.
+                leave_regular(a.kernel(brep)?, surface, leaves)?;
+            }
         }
         // Not upstream: a skin whose net turns back across the sections is refined there
         // (#11759).
@@ -1093,6 +1466,16 @@ impl PrimitiveCreation {
                         a.brep(brep)?.tolerance(),
                     )?;
                 }
+                // not upstream (tangency-labs/solidcraft#20501): a fitted wall without a
+                // definition whose net alone doubles back (the profile's control points
+                // reaching past a bend the profile stays inside) takes knots along the
+                // profile: the same surface. A wall with a definition keeps the net its
+                // bound was certified on.
+                let net = if definition.is_none() {
+                    refined_along_profile(a.kernel(brep)?, &net)?.unwrap_or(net)
+                } else {
+                    net
+                };
                 let mut surface = Surface::from(net);
                 if let Some(definition) = definition {
                     surface.set_sweep_definition(definition);
@@ -1801,20 +2184,63 @@ fn refined_across_sections(
         if !net_turns_back(k, current)? {
             break;
         }
-        let (knots, _) = current.knots(SurfParamType::U, None)?;
-        let midpoints: Vec<f64> = knots
-            .windows(2)
-            .filter_map(|pair| {
-                let &[a, b] = pair else { return None };
-                let mid = a + (b - a) * 0.5;
-                (a < mid && mid < b).then_some(mid)
-            })
-            .collect();
-        let mut next = current.clone();
-        next.insert_knots(SurfParamType::U, &midpoints)?;
-        refined = Some(next);
+        refined = Some(with_spans_halved(current, SurfParamType::U)?);
     }
     Ok(refined)
+}
+
+/// `surface` with a knot inserted at the middle of every knot span in `direction`: the same
+/// surface, its control net nearer to it.
+fn with_spans_halved(surface: &BSplineSurface, direction: SurfParamType) -> Result<BSplineSurface> {
+    let (knots, _) = surface.knots(direction, None)?;
+    let midpoints: Vec<f64> = knots
+        .iter()
+        .zip(knots.iter().skip(1))
+        .filter_map(|(&a, &b)| {
+            let mid = a + (b - a) * 0.5;
+            (a < mid && mid < b).then_some(mid)
+        })
+        .collect();
+    let mut next = surface.clone();
+    next.insert_knots(direction, &midpoints)?;
+    Ok(next)
+}
+
+/// How many times [`refined_along_profile`] halves every span at most.
+const REFINE_ALONG_PROFILE: usize = 3;
+
+/// `net`, a fitted sweep wall (its sections V curves, the sweep running in U), with a knot at
+/// the middle of every span along the profile, up to [`REFINE_ALONG_PROFILE`] times, while it
+/// fails test #5 of the check ([`fails_net_fold_test`]: its control net doubles back on
+/// itself); `None` for a net that passes as it is, and for one that still fails after the
+/// last halving, which stays as it was made.
+///
+/// The test reads the net, and a profile's control points lie off the profile: a circle of
+/// radius `r`, a rational quadratic of four arcs, has its corner points at `r sqrt(2)` from
+/// its centre. Along a path whose bend is tighter than that but wider than `r` the tube does
+/// not fold, yet the row of a corner point, carried round the inside of the bend, steps back,
+/// and the check refused a valid wall (tangency-labs/solidcraft#20501). Knot insertion keeps
+/// the surface and brings the net to it: after `k` halvings the circle's corner points lie at
+/// `r / cos(pi / 2^(k + 2))`, that is 1.082 `r`, 1.020 `r` and 1.005 `r`. Nothing is refitted
+/// and no tolerance changes. A wall that folds through itself (the profile reaching past the
+/// bend) folds in every net, fails after the last halving too, and is refused as before, with
+/// the net it had.
+fn refined_along_profile(
+    k: &crate::kernel::Kernel,
+    net: &BSplineSurface,
+) -> Result<Option<BSplineSurface>> {
+    let mut refined: Option<BSplineSurface> = None;
+    for _ in 0..REFINE_ALONG_PROFILE {
+        let current = refined.as_ref().unwrap_or(net);
+        if !fails_net_fold_test(k, &Surface::from(current.clone()))? {
+            return Ok(refined);
+        }
+        refined = Some(with_spans_halved(current, SurfParamType::V)?);
+    }
+    match refined {
+        Some(last) if !fails_net_fold_test(k, &Surface::from(last.clone()))? => Ok(Some(last)),
+        _ => Ok(None),
+    }
 }
 
 /// Whether a control line of `surface` across the sections (U, one for each V index), or an
@@ -2192,74 +2618,6 @@ mod tests {
         assert_ne!(
             swung_curve_scale(&kernel, &sliced, &profile, 1e-5).unwrap(),
             0.5
-        );
-    }
-
-    /// An annulus swept along a line and a tangent quarter arc gets its two caps
-    /// with the opt-in: each wall is two faces, one per path piece (WR-404).
-    #[test]
-    fn issue_411_holed_profile_sweeps_along_a_curved_path() {
-        use crate::geom::attribute::{AttributeStore, ObjectKey};
-        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-        use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
-        use crate::primitive::api_curves::create_circle;
-        use crate::sweep::api_brep::create_curve_sweep;
-
-        let o = Vec3::new(0.0, 0.0, 0.0);
-        let line = BSplineCurve::create_line_segment(3, o, Vec3::new(0.0, 0.0, 10.0)).unwrap();
-        let arc = BSplineCurve::create_arc_from_points(
-            Vec3::new(10.0, 0.0, 10.0),
-            Vec3::new(0.0, 0.0, 10.0),
-            Vec3::new(10.0, 0.0, 20.0),
-            NurbCircleParam::Quadratic,
-        )
-        .unwrap();
-        let k0 = Kernel::default();
-        let mut built = CompositeCurve::build_composites_from_curves(
-            &k0,
-            vec![Curve::from(line), Curve::from(arc)],
-            1e-6,
-            0.0,
-        )
-        .unwrap();
-        let path = Curve::from(built.composites[0].make_composite_nurb().unwrap());
-        let outer = Curve::from(create_circle(o, 2.0).unwrap());
-        let inner = Curve::from(create_circle(o, 1.0).unwrap());
-        let options = SweepOptions {
-            cap_ends: true,
-            ..SweepOptions::default()
-        };
-
-        let store = AttributeStore::default();
-        let key_of = |_| ObjectKey(0);
-        let attributes = PropertyAttributes {
-            store: &store,
-            key_of: &key_of,
-        };
-        let mut k = Kernel::default();
-        let sweep = |k: &mut Kernel, profile: &[Option<&Curve>]| {
-            let swept =
-                create_curve_sweep(k, profile, Some(&path), None, None, Some(&options)).unwrap();
-            assert_eq!(swept.start_faces.len(), 1);
-            assert_eq!(swept.end_faces.len(), 1);
-            assert!(crate::topology::brep::p2::is_manifold_solid(&swept.brep).unwrap());
-            swept
-        };
-        let mut outer_solid = sweep(&mut k, &[Some(&outer)]).brep;
-        let solid_outer = brep_volume(&k, &mut outer_solid, 1e-6, &attributes).unwrap();
-
-        let mut pipe = sweep(&mut k, &[Some(&outer), Some(&inner)]);
-        // each cap is the annulus: the outer loop and the hole
-        for cap in [pipe.start_faces[0], pipe.end_faces[0]] {
-            let loops = crate::topology::face::p2::loops(&pipe.brep, cap, false, None).unwrap();
-            assert_eq!(loops.len(), 2);
-        }
-        // (the precise integration is not trusted to 1e-3 across this path's C1 joint,
-        // tangency-labs/solidcore#384, so only the hole's removal is checked)
-        let volume = brep_volume(&k, &mut pipe.brep, 1e-6, &attributes).unwrap();
-        assert!(
-            volume > 0.0 && volume < 0.9 * solid_outer,
-            "volume {volume}, outer {solid_outer}"
         );
     }
 

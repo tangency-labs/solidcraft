@@ -325,12 +325,15 @@
       ]
     },
     "body_count": 1,
-    "method": "Block 60x40x8 = 19200; pocket 40x24x3 = 2880; the boss puts back half of an R5 cylinder over the pocket's 3 mm, 25 pi/2 * 3 = 117.8097; the round fills the 2D fillet section in the right-angle corner between the R5 circle and a line through its centre, with an R0.5 ball centred at (-sqrt(30), -0.5): A = sqrt(30)/4 - 0.125 acos(1/11) - 12.5 asin(1/11) = 0.0464015 mm2 (triangle centre-tangent-ball centre, less the ball sector and the boss sector) along the 3 mm edge, 0.1392044. V = 19200 - 2880 + 117.8097245 + 0.1392044 = 16437.9489289 mm3.",
+    "method": "Block 60x40x8 = 19200; pocket 40x24x3 = 2880; the boss puts back half of an R5 cylinder over the pocket's 3 mm, 25 pi/2 * 3 = 117.8097; the round fills the 2D fillet section in the right-angle corner between the R5 circle and a line through its centre, with an R0.5 ball centred at (-sqrt(30), -0.5): A = sqrt(30)/4 - 0.125 acos(1/11) - 12.5 asin(1/11) = 0.0464015 mm2 (triangle centre-tangent-ball centre, less the ball sector and the boss sector) along the 3 mm edge, 0.1392044. V = 19200 - 2880 + 117.8097245 + 0.1392044 = 16437.9489289 mm3. Tolerance 0.01 mm3: every term above is closed form and rounded at 1e-7, and 0.01 is under a tenth of the round's 0.1392044, so the part built without the round fails.",
     "outcome": "solid",
     "source": "analytic",
     "sources": [
       "tangency-labs/solidcraft#23831"
     ],
+    "tolerance": {
+      "abs_mm": 0.01
+    },
     "volume_mm3": 16437.9489289,
     "what": "an R0.5 round on the edge where an R5 boss, centred on a 3 mm deep pocket's long wall, meets that wall (the twin of the drafted case, with a vertical wall)"
   },

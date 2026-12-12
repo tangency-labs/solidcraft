@@ -54,6 +54,25 @@ fn every_size_is_its_published_millimetres() {
         (ArchD, 609.6, 914.4),
         (ArchE, 914.4, 1219.2),
         (ArchE1, 762.0, 1066.8),
+        (A0x2, 1189.0, 1682.0),
+        (A0x3, 1189.0, 2523.0),
+        (A1x3, 841.0, 1783.0),
+        (A1x4, 841.0, 2378.0),
+        (A2x3, 594.0, 1261.0),
+        (A2x4, 594.0, 1682.0),
+        (A2x5, 594.0, 2102.0),
+        (A3x3, 420.0, 891.0),
+        (A3x4, 420.0, 1189.0),
+        (A3x5, 420.0, 1486.0),
+        (A3x6, 420.0, 1783.0),
+        (A3x7, 420.0, 2080.0),
+        (A4x3, 297.0, 630.0),
+        (A4x4, 297.0, 841.0),
+        (A4x5, 297.0, 1051.0),
+        (A4x6, 297.0, 1261.0),
+        (A4x7, 297.0, 1471.0),
+        (A4x8, 297.0, 1682.0),
+        (A4x9, 297.0, 1892.0),
     ];
     assert_eq!(expected.len(), PaperSize::ALL.len());
     for (size, short, long) in expected {
@@ -479,15 +498,21 @@ fn no_grid_reference_border_is_a_sliver_outside_the_drawing_border() {
             }
         }
     }
-    // 0, 1, 1.000001, 5 and 10 mm on all 40 sheets.
-    assert_eq!(laid_out, 200);
+    // 0, 1, 1.000001, 5 and 10 mm on every size in both orientations.
+    assert_eq!(laid_out, 5 * 2 * PaperSize::ALL.len());
 }
 
 #[test]
 fn names_round_trip_and_unknown_fields_are_refused() {
-    for (size, name) in
-        [(PaperSize::A0, "a0"), (PaperSize::A5, "a5"), (PaperSize::Letter, "letter"), (PaperSize::AnsiA, "ansi_a"), (PaperSize::ArchE1, "arch_e1")]
-    {
+    for (size, name) in [
+        (PaperSize::A0, "a0"),
+        (PaperSize::A5, "a5"),
+        (PaperSize::A0x2, "a0x2"),
+        (PaperSize::A4x9, "a4x9"),
+        (PaperSize::Letter, "letter"),
+        (PaperSize::AnsiA, "ansi_a"),
+        (PaperSize::ArchE1, "arch_e1"),
+    ] {
         assert_eq!(serde_json::to_value(size).unwrap(), serde_json::json!(name));
     }
     for size in PaperSize::ALL {

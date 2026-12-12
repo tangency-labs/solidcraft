@@ -31,20 +31,20 @@ use crate::math::det;
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
 
 /// A point in homogeneous plane coordinates `(x w, y w, w)`.
-pub(crate) type Hom2 = [f64; 3];
+pub type Hom2 = [f64; 3];
 
 /// A corner face's rational parameter plane (module docs): its kind and size, and the frame
 /// `(o, e1, e2, e3)` it is taken in.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct FacePlane {
+pub struct FacePlane {
     /// What the face is.
-    pub(crate) kind: FaceKind,
+    pub kind: FaceKind,
     /// A quadric's radius at `o`.
-    pub(crate) radius: f64,
+    pub radius: f64,
     /// A cone's change of radius along its axis.
-    pub(crate) slope: f64,
+    pub slope: f64,
     /// The frame's origin: the face's point (a quadric's axis point or centre).
-    pub(crate) o: Vec3,
+    pub o: Vec3,
     /// The frame's first direction: a plane's from P to Q, a quadric's radial halfway
     /// between P's and Q's (a sphere's along Q's direction less P's).
     pub(crate) e1: Vec3,
@@ -60,7 +60,7 @@ impl FacePlane {
     ///
     /// # Errors
     /// `SM_ERR` where a direction of the frame is zero.
-    pub(crate) fn new(face: &Face, p: Point3, q: Point3) -> Result<Self> {
+    pub fn new(face: &Face, p: Point3, q: Point3) -> Result<Self> {
         let o = face.point;
         // the frame: e3 the axis (a plane's normal), e1 radial halfway between P and Q (a
         // plane's: P to Q)
@@ -214,7 +214,7 @@ impl FacePlane {
     /// `rho(u3) = sqrt(u1^2 + u2^2)`. `None` where a weight of the result is not positive or a
     /// coordinate not finite (a curve through a sphere's pole or a quadric's opposite line, or
     /// one whose hull reaches past it): such a curve has no hull in the plane.
-    pub(crate) fn net(&self, net: &[Hom]) -> Option<Vec<Hom2>> {
+    pub fn net(&self, net: &[Hom]) -> Option<Vec<Hom2>> {
         let mut u1 = Vec::new();
         let mut u2 = Vec::new();
         let mut u3 = Vec::new();
@@ -262,7 +262,7 @@ impl FacePlane {
 
     /// The point in this plane of the point `x` on the face ([`FacePlane::net`] of it);
     /// `None` on a sphere's pole or a quadric's opposite line, or where it is not finite.
-    pub(crate) fn point(&self, x: Point3) -> Option<[f64; 2]> {
+    pub fn point(&self, x: Point3) -> Option<[f64; 2]> {
         let h = self.net(&[[x.x, x.y, x.z, 1.0]])?;
         let [px, py, pw] = *h.first()?;
         let out = [px / pw, py / pw];

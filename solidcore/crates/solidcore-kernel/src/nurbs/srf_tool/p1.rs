@@ -160,7 +160,7 @@ pub(super) fn degree(p: usize, op: &'static str) -> Result<isize> {
 }
 
 /// Local notation of a surface (`N_SrfGetCPtsDegreesAndKnots`), indices signed.
-pub(super) struct Local<'a> {
+pub struct Local<'a> {
     pub(super) n: isize,
     pub(super) m: isize,
     pub(super) p: isize,

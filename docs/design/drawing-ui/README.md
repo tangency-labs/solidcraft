@@ -56,7 +56,8 @@ as they arrive.
 | Layout | Insert | Image, Sheet Sketch, Hatch | |
 | Annotate | Measure | Dimension, Model Dimensions, Hole Callout | Chain, Suggest |
 | Annotate | Notes | Note, Leader Note | Chamfer note |
-| Annotate | Symbols | Centre Mark, GD&T, Surface Texture, Weld | |
+| Annotate | GD&T | Feature Control Frame, Datum Feature | (its own tab once it has five or more tools, #26059) |
+| Annotate | Symbols | Centre Mark, Surface Texture, Weld | |
 | Annotate | Arrange | Tidy, Align, Space | |
 | Parts & Tables | Assembly | Parts List, Balloon, Auto Balloon | Bill of Materials, Renumber |
 | Parts & Tables | Tables | Revision Table, Edit Table | |
@@ -108,5 +109,5 @@ screen only; an export is square-cornered. The details are in decisions D27 to D
   Section and assembly views, baseline and ordinate sets, copy and paste between drawings, automatic
   balloons, revision clouds, extra tables, fields in notes, the symbols library, thread drawing and
   chamfer notes. They are designed when their slice is handed out.
-- Real icons for Break, Hatch, Sheet Sketch, GD&T, Surface Texture, Weld, Replace Model, Issue
+- Real icons for Break, Hatch, Sheet Sketch, Surface Texture, Weld, Replace Model, Issue
   Revision and Revision Tag. The mockups use the nearest drawing icon, faded.

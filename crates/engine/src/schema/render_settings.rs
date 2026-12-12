@@ -21,7 +21,8 @@ use super::render_camera::{setup_name, setup_name_schema};
 /// settings commands give and take them. `cmd/render.rs`'s `patched_settings` takes a patch of at
 /// most this many fields, so the published schemas and the handlers share one list and one bound;
 /// a test checks the list against `RenderSetup`'s own fields.
-pub(crate) const SETUP_FIELDS: &[&str] = &[
+#[doc(hidden)]
+pub const SETUP_FIELDS: &[&str] = &[
     "backend",
     "mode",
     "camera",

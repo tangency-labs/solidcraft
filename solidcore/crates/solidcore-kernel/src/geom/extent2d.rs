@@ -134,8 +134,10 @@ fn normalise(num: f64, den: f64) -> f64 {
 /// is [`Extent2d::are_same`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Extent2d {
-    pub(crate) min: Point2,
-    pub(crate) max: Point2,
+    /// The corner of least coordinates.
+    pub min: Point2,
+    /// The corner of greatest coordinates.
+    pub max: Point2,
 }
 
 impl Default for Extent2d {

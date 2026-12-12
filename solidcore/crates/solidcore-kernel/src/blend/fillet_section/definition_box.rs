@@ -36,11 +36,15 @@
 //!   is cut at the leader's knots it crosses, and its feet's box at the faces' knot lines,
 //!   each part enclosed on its own pieces (exact there) and the hull taken: the
 //!   definition piecewise, whatever the net. A part whose feet cross a knot line takes
-//!   the direct enclosure, not the centred form. The net's piece only seeds the feet.
+//!   the direct enclosure, not the centred form. The net's piece only seeds the feet,
+//!   except where a part's feet's box crosses a face's knot line below `C^2` at order 2 or
+//!   more and is not proved there (T-4812, a support's tangent extension seam): that part
+//!   takes the face's piece at the net's piece's middle station, continued, the fork's
+//!   reading, on the station invariant (`on_the_held_pieces`).
 
 use super::certificate::{
-    crosses_a_knot, gn_enclose_over_using, is_foot_past_domain_end, knot_cuts, no_part_of_the_box,
-    partials_hull, EndContinuation, NurbsCurve, SpanAt,
+    crosses_a_knot, gn_enclose_on_held_pieces, gn_enclose_over_using, is_foot_past_domain_end,
+    knot_cuts, no_part_of_the_box, partials_hull, Enclosure, EndContinuation, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::interval::{cmax, cmin, Ivl};
@@ -53,7 +57,8 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::surface::procedural_blend::{ProceduralBlend, PROCEDURAL_BLEND_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
 
-const OP: &str = "blend::fillet_section::definition_box";
+/// The operation this module's failures name.
+pub const OP: &str = "blend::fillet_section::definition_box";
 
 /// `sm_T2Of<sm_Ivl>`: a series in `(sigma, dt)` enclosed.
 type T2 = T2Of<Ivl>;
@@ -96,13 +101,15 @@ pub struct GnDefFace<'a> {
     /// `sLeader`.
     leader: NurbsCurve,
     /// `adR`, `adSide`.
-    r: [f64; 2],
+    pub r: [f64; 2],
     side: [f64; 2],
     /// `adA`, `adB`, `bSwapped`: its `(s, t) = (A + B p, ...)`
     /// ([`ProceduralBlend::definition_map`]).
-    a: [f64; 2],
-    b: [f64; 2],
-    swapped: bool,
+    pub a: [f64; 2],
+    /// `adB`: the slope of the map from the blend's parameters.
+    pub b: [f64; 2],
+    /// `bSwapped`: the blend's parameters are the definition's in the other order.
+    pub swapped: bool,
     /// `sPieces`: by the net's knot span along s.
     pieces: Vec<DefPiece>,
     /// Not upstream's: by the same span, the failure a piece whose station did not solve
@@ -208,11 +215,12 @@ pub fn gn_def_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefFace<
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl GnDefFace<'_> {
     /// The face with no support continued past its net's ends, as before #14284: a test's
     /// comparison (which pieces this change newly encloses).
-    pub(crate) fn without_ends(mut self) -> Self {
+    #[must_use]
+    pub fn without_ends(mut self) -> Self {
         self.ends = [EndContinuation::default(); 2];
         self
     }
@@ -227,7 +235,7 @@ impl GnDefFace<'_> {
 /// `SM_ERR` for a piece that is not one (an index outside, or two equal knots) or whose
 /// station did not solve; those of the seeds' and the leader's evaluations. A later read of
 /// a failed piece returns the failure recorded when it failed ([`solve_piece`]).
-fn def_piece_at(k: &Kernel, d: &mut GnDefFace<'_>, net: &Nurbs, kk: usize) -> Result<DefPiece> {
+pub fn def_piece_at(k: &Kernel, d: &mut GnDefFace<'_>, net: &Nurbs, kk: usize) -> Result<DefPiece> {
     let knots = if d.swapped { &net.v } else { &net.u };
     let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
         return Err(SolidError::blend(
@@ -469,7 +477,8 @@ fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
 /// removed, refitted or edited is enclosed on its definition all the same (#2570); `(ku,
 /// kv)` names the net's piece whose middle station seeds the feet. Refused where the feet's
 /// box crosses a face's knot line below [`super::certificate::FEET_BOX_CONTINUITY`] for
-/// `lk >= 2` (for `lk <= 1` such a box is taken cell by cell,
+/// `lk >= 2` and the face's piece the net's piece holds does not prove it either
+/// (`on_the_held_pieces`; for `lk <= 1` such a box is taken cell by cell,
 /// [`super::certificate::gn_enclose_over`], and refused by name, `Unsupported`, only where a
 /// cell is not decided, two feet are apart or the box runs past the knots), or a box lies
 /// past a face's or the leader's knots.
@@ -585,13 +594,17 @@ fn partials_on(
         Err(e) if is_foot_past_domain_end(&e) => return Err(e),
         // the feet across a knot line below C^2, refused by name (cell by cell, #14284)
         Err(e @ SolidError::Unsupported { .. }) => return Err(e),
-        // the enclosure not proved over the feet's box (a narrower box may prove it)
-        Ok(None) => {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::SectionNotProved(SectionProof::Enclosure),
-            ))
-        }
+        // the enclosure not proved over the feet's box (a narrower box may prove it); across a
+        // face's knot line below C^2, on the face's piece the net's piece holds (T-4812)
+        Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, lk)? {
+            Some(e) => e,
+            None => {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                ))
+            }
+        },
         // any other failure of the enclosure, kept as the cause
         Err(e) => {
             return Err(
@@ -698,6 +711,65 @@ fn partials_on(
     Ok((out, crossed))
 }
 
+/// The feet of the definition's part `at` where [`partials_on`]'s enclosure is not proved
+/// and its first feet's box crosses a face's knot line below
+/// [`super::certificate::FEET_BOX_CONTINUITY`] (T-4812): each such face on the one
+/// polynomial piece that holds the feet at the net's piece `kk`'s middle station, continued
+/// over the box ([`super::certificate::gn_enclose_on_held_pieces`]). `None` for any other
+/// part: no such line, or the part's middle outside the net's piece.
+///
+/// Why every foot over the part lies in that piece. The net is built with a station
+/// wherever a foot crosses a knot line of a face it rolls on, and its knots are those
+/// stations (the station invariant [`super::certificate::span_at`] relies on for a net
+/// face), so between two of its knots the feet stay on one polynomial piece of each face:
+/// the one they are in at the piece's middle station, which lies strictly between two
+/// stations and so on no line. The part is that piece of the net, up to the box padding:
+/// its middle is inside the piece's range (to the stations' placement tolerance), so it
+/// reaches past a station by at most half its width, as the caller's feet's box does. Past
+/// a station the face's piece continued is what the net's piece continued is (the
+/// certificate's own reading of a net face past a knot of its box), and up to it the
+/// piece's polynomial is the face, so every foot is a root of the continued system;
+/// Krawczyk's operator proves that system's root unique in the box, so it encloses the
+/// feet, and their s-series is the one-sided one the net's piece takes. A root off the
+/// piece's closed span is not on the face and is refused. Without a knot line below
+/// `C^2` in the box, or at order 1 or less (the cell path), nothing changes.
+#[allow(clippy::too_many_arguments)]
+fn on_the_held_pieces(
+    k: &Kernel,
+    d: &GnDefFace<'_>,
+    net: &Nurbs,
+    kk: usize,
+    piece: &DefPiece,
+    at: &SpanAt,
+    lk: usize,
+) -> Result<Option<Enclosure>> {
+    let knots = if d.swapped { &net.v } else { &net.u };
+    let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
+        return Ok(None);
+    };
+    let (e0, e1) = (d.a[0] + d.b[0] * k0, d.a[0] + d.b[0] * k1);
+    let (lo, hi) = (cmin(e0, e1), cmax(e0, e1));
+    let pad = 1.0e-12 * (1.0 + cmax(lo.abs(), hi.abs()));
+    let m = at.s.mid();
+    if !(m >= lo - pad && m <= hi + pad) {
+        return Ok(None);
+    }
+    let [x0, _, _] = piece.ax;
+    let [u0, v0, u1, v1] = x0;
+    let [n0, n1] = &d.sup_n;
+    gn_enclose_on_held_pieces(
+        k,
+        [n0, n1],
+        &d.leader,
+        at,
+        d.r,
+        d.side,
+        lk,
+        d.ends,
+        [[u0, v0], [u1, v1]],
+    )
+}
+
 /// `sm_DefinitionPartialsOverBox`: [`definition_partials_naive`] in the centred form where
 /// the box has room and one order more is held: the partials at the middle plus the next
 /// order's over the box times the box's half widths (the mean value theorem), within the
@@ -799,163 +871,4 @@ fn centred_on(
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::certificate::is_foot_past_domain_end;
-    use super::super::station::{knot, span};
-    use super::*;
-    use crate::math::det;
-
-    /// tangency-labs/solidcraft#14284: `wr698`'s `circle_root` (a pipe of radius 10 lying
-    /// along a 60 x 40 x 10 plate 4 degrees off x, its root rounded r 2 as its definition)
-    /// ends where the pipe ends, so at the round's u end a foot lies on the pipe's net's v end.
-    /// Over a box at that end the definition's feet box crosses the pipe's domain end: without
-    /// a support continued it is refused `FootPastDomainEnd` (what it was, as `SM_ERR`, before);
-    /// with the pipe continued along its axis (a cylinder's line) it is enclosed: `|S_u x S_v|`
-    /// over the box is finite, away from 0, and holds the definition's own value at the box's
-    /// ends and middle.
-    #[test]
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    fn a_round_ending_flush_with_its_pipe_is_enclosed_at_its_end() {
-        let (k, def) = wr698_circle_root();
-        let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
-        let (u0, u1) = (knot(&net.u, net.p as isize), knot(&net.u, net.nu as isize));
-        let (v0, v1) = (knot(&net.v, net.q as isize), knot(&net.v, net.nv as isize));
-        // a box at the round's u end along its rail on v's start (the pipe's side or the
-        // plate's), as the margin of its edge's last piece asks
-        let (ua, ub) = (u1 - 0.002, u1);
-        let ku = span(&net.u, net.p, net.nu, 0.5 * (ua + ub));
-        let mut crossed = 0;
-        for (va, vb) in [(v0, v0), (v1, v1)] {
-            let kv = span(&net.v, net.q, net.nv, 0.5 * (va + vb));
-            let before = definition_partials_over_box(
-                &k,
-                &mut gn_def_face_of(&k, &def).unwrap().without_ends(),
-                &net,
-                ku,
-                kv,
-                ua,
-                ub,
-                va,
-                vb,
-                1,
-            );
-            let Err(refused) = before else { continue };
-            assert!(is_foot_past_domain_end(&refused), "{refused:?}");
-            crossed += 1;
-            // |S_u x S_v| of the definition's partials over a box
-            let normal_len = |ua: f64, ub: f64| {
-                let mut d = gn_def_face_of(&k, &def).unwrap();
-                let p = definition_partials_over_box(&k, &mut d, &net, ku, kv, ua, ub, va, vb, 1)
-                    .unwrap();
-                let (su, sv) = (p.at(1, 0), p.at(0, 1));
-                let n = [
-                    su.y * sv.z - su.z * sv.y,
-                    su.z * sv.x - su.x * sv.z,
-                    su.x * sv.y - su.y * sv.x,
-                ];
-                (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt()
-            };
-            // enclosed and correct: finite, away from 0, and holding the definition's own
-            // value at the box's ends and middle (each the same partials at that point)
-            let over = normal_len(ua, ub);
-            assert!(over.lo > 0.0 && over.hi.is_finite(), "|S_u x S_v| {over:?}");
-            for u in [ua, 0.5 * (ua + ub), ub] {
-                let at = normal_len(u, u);
-                assert!(
-                    at.hi.is_finite() && over.lo <= at.lo && at.hi <= over.hi,
-                    "at u {u}: {at:?} not in {over:?}"
-                );
-            }
-        }
-        assert!(
-            crossed >= 1,
-            "no box at the round's end crosses its pipe's domain end ({u0}..{u1})"
-        );
-    }
-
-    /// A piece whose station does not solve (the radii not numbers, so the solve cannot
-    /// converge) reports the same failure on every read: `StationDidNotConverge` of this
-    /// operation at the piece's middle with the solve's error its cause, `SM_ERR`. Before,
-    /// the second read dropped the cause and its numbers.
-    #[test]
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    fn a_failed_piece_reports_the_same_failure_on_every_read() {
-        let (k, def) = wr698_circle_root();
-        let net = Nurbs::of(&as_b_spline(&k, &def).unwrap().unwrap()).unwrap();
-        let mut d = gn_def_face_of(&k, &def).unwrap();
-        d.r = [f64::NAN; 2];
-        let knots = if d.swapped { &net.v } else { &net.u };
-        let kk = (0..knots.len() - 1)
-            .find(|&i| knots[i + 1] > knots[i])
-            .expect("a piece of positive length");
-        let s = d.a[0] + d.b[0] * 0.5 * (knots[kk] + knots[kk + 1]);
-        let first = def_piece_at(&k, &mut d, &net, kk).expect_err("the solve fails");
-        let second = def_piece_at(&k, &mut d, &net, kk).expect_err("the piece stays failed");
-        assert_eq!(first, second);
-        assert_eq!(first.operation(), OP);
-        assert_eq!(
-            crate::error::upstream_status(&first),
-            Some(crate::error::SM_ERR)
-        );
-        let Some(&BlendFailure::StationDidNotConverge { s: at, .. }) = first.blend_failure() else {
-            panic!("not StationDidNotConverge: {first:?}");
-        };
-        assert_eq!(at, s);
-        assert!(
-            first.cause().is_some(),
-            "the solve's error is kept: {first:?}"
-        );
-    }
-
-    /// `wr698`'s `circle_root`: a pipe of radius 10 lying along a 60 x 40 x 10 plate 4
-    /// degrees off x, its root rounded r 2; the round, a definition on the pipe and the plate.
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    fn wr698_circle_root() -> (Kernel, Surface) {
-        use crate::blend::fillet_executive::api::fillet_edges;
-        use crate::boolean::api_brep::boolean_union;
-        use crate::geom::axis2_placement::Axis2Placement;
-        use crate::math::{Point3, Vec3};
-        use crate::primitive::api_primitives::{create_box, create_cylinder};
-        use crate::query::api_queries::{edge_closest_point, get_edges};
-        use crate::topology::face;
-        let mut k = Kernel::default();
-        let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 60.0, 40.0, 10.0).unwrap();
-        let mut pipe = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 60.0).unwrap();
-        let phi = 4.0_f64.to_radians();
-        let place = Axis2Placement::new(
-            Point3::new(0.0, 20.0, 16.0),
-            Vec3::new(-det::sin(phi), 0.0, -det::cos(phi)),
-            Vec3::new(0.0, 1.0, 0.0),
-        );
-        crate::topology::brep::p5::transform(&mut k, &mut pipe, &place, None, false).unwrap();
-        let mut b = boolean_union(&mut k, plate, pipe).unwrap();
-        let q = Point3::new(30.0, 29.2, 10.0);
-        let root = get_edges(&b)
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| {
-                edge_closest_point(&k, &b, e, q)
-                    .ok()
-                    .map(|c| (e, c.closest.distance))
-            })
-            .filter(|&(_, d)| d <= 1.0)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .expect("the root edge")
-            .0;
-        fillet_edges(&mut k, &mut b, &[root], 2.0, 1, 1, 1.0).unwrap();
-        let def = b
-            .faces()
-            .ids()
-            .filter_map(|f| face::p2::surface(&b, f).unwrap())
-            .find(|s| {
-                s.procedural_blend()
-                    .is_some_and(|d| (0..2).all(|i| d.support(i).is_some()))
-            })
-            .expect("the round, a definition on the pipe and the plate")
-            .clone();
-        (k, def)
-    }
 }

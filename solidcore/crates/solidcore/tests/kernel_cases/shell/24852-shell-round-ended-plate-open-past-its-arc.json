@@ -114,17 +114,13 @@
       }
     },
     {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 5,
-        "operation": "offset::offset_executive::p2::shell_brep"
-      },
-      "continued": true,
-      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
       "inputs": [
         "b5"
       ],
       "op": "shell",
+      "outputs": [
+        "b10"
+      ],
       "params": {
         "open_faces": {
           "kind": "face",
@@ -169,17 +165,13 @@
       }
     },
     {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 5,
-        "operation": "offset::offset_executive::p2::shell_brep"
-      },
-      "continued": true,
-      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
       "inputs": [
         "b7"
       ],
       "op": "shell",
+      "outputs": [
+        "b11"
+      ],
       "params": {
         "open_faces": {
           "kind": "face",
@@ -224,16 +216,13 @@
       }
     },
     {
-      "code": {
-        "call": "SmApiShellBrepFull",
-        "kind": 5,
-        "operation": "offset::offset_executive::p2::shell_brep"
-      },
-      "error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
       "inputs": [
         "b9"
       ],
       "op": "shell",
+      "outputs": [
+        "b12"
+      ],
       "params": {
         "open_faces": {
           "kind": "face",
@@ -265,25 +254,25 @@
     "sources": [
       "tangency-labs/solidcraft#24852"
     ],
+    "tolerance": {
+      "rel": 1e-08
+    },
+    "valid_after_reimport": true,
     "volume_mm3": 7679.01042587707,
     "what": "a 45 x 25 plate closed on one side by an arc (centre (2.8125, 12.5), r 12.8125) through (-10, 12.5), 27.5 tall, shelled 1.5 mm inward with the face y = 0 open: the arc's inset (r 11.3125) no longer reaches y = 0 (its lowest point is y = 1.1875), so no mitre exists at the edge where the arc meets the open face, and the wall rounds about that edge with radius 1.5"
   },
   "expressible": true,
+  "gallery_note": "The inward offset no longer reaches the planar opening. A cylinder of radius equal to the wall thickness about the original edge joins it to the opening; its end circles trim the inset floor and roof. The result is checked against the independent plate-minus-cavity volume, including after reimport.",
   "operation_expressible": true,
   "outcome": {
-    "engine_error": "step 6 (solid.shell): SMLib shell: operation: the offset is refused: the body built is not a manifold solid, as its input was: ",
-    "kernel_error": "the offset is refused: the body built is not a manifold solid, as its input was: ",
-    "ran": false
+    "ran": true
   },
   "records": "24852-shell-round-ended-plate-open-past-its-arc.bodies.json.gz",
-  "result": [],
-  "rig": {
-    "error": "step 6 (solid.shell): SMLib shell: operation: the offset is refused: the body built is not a manifold solid, as its input was: ",
-    "known_failing": null,
-    "measured": null,
-    "refused_with": null,
-    "status": "fail"
-  },
+  "result": [
+    {
+      "made": "b10"
+    }
+  ],
   "sources": [
     "tangency-labs/solidcraft#24852"
   ],

@@ -359,7 +359,10 @@ impl BooleanDriver for DependencyMerge {
             ));
         };
         engine.intersector.set_intersect_lamina_edges(*lamina_edges);
-        engine.intersector.recheck_difference_regions = operation == BooleanOperation::Difference;
+        engine.intersector.recheck_mated_regions = matches!(
+            operation,
+            BooleanOperation::Difference | BooleanOperation::Intersection
+        );
         let mut kernels = BooleanKernels {
             primary: k,
             other: None,
@@ -792,7 +795,7 @@ fn source_ref(e: EntityRef) -> crate::geom::object::ObjectRef {
 /// no context), as the arena entry's component copies do. (not upstream) The store holds
 /// the source's own attributes under [`source_ref`], so the copy's `SM_NO_COPY`
 /// notifications give the copy's objects theirs; the copy keeps them.
-pub(crate) fn copy_brep(
+pub fn copy_brep(
     k: &mut Kernel,
     source: &Brep,
     copy_map: Option<&mut CopyBrepMap<EntityRef>>,
@@ -823,7 +826,7 @@ pub(crate) fn copy_brep(
 
 /// `SmBrep::MergeBrep(source, pOptCopyBrepMap, pOptReverseMap, bAddAnalytics)`
 /// (`topology::brep::p3::merge_brep`), notifying as [`copy_brep`].
-pub(crate) fn combine_brep(
+pub fn combine_brep(
     k: &mut Kernel,
     target: &mut Brep,
     source: &Brep,
@@ -1028,7 +1031,7 @@ fn list_operand(k: &mut Kernel, breps: &[Brep], surfaces: &[Surface]) -> Result<
 /// component's (`loopuse::notify_ref`, faces by `face_ref`), seeded with `result`'s own
 /// attributes and the component's; the component gets the attributes its objects end
 /// with. The ordinary status is not acted on, as `copy_faces`' merge branch does not.
-pub(crate) fn copy_component(
+pub fn copy_component(
     k: &mut Kernel,
     result: &mut Brep,
     connected: &[FaceId],

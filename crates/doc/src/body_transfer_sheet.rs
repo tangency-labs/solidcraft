@@ -35,9 +35,30 @@ pub(crate) fn remap_sheet_metadata(st: &mut ModelState, names: &[String], transf
     for sk in st.surface_sheets.iter().filter(|s| names.contains(s.body.as_str())) {
         moved.push(sk.copied(&sk.body, transform).ok_or_else(|| DocError::Invalid("invalid transferred sheet placement".into()))?);
     }
+    let moved_folds: Vec<_> = st
+        .fold_runs
+        .iter()
+        .filter(|(_, run)| names.contains(run.body.as_str()))
+        .map(|(&id, run)| {
+            let a = apply_point(transform, run.a);
+            let b = apply_point(transform, run.b);
+            let markers = [apply_point(transform, run.markers[0]), apply_point(transform, run.markers[1]), apply_point(transform, run.markers[2])];
+            if !a.is_finite() || !b.is_finite() || markers.iter().any(|p| !p.is_finite()) {
+                return Err(DocError::Invalid("invalid transferred fold placement".into()));
+            }
+            Ok((id, a, b, markers))
+        })
+        .collect::<Result<_>>()?;
     for sk in moved {
         if let Some(slot) = st.surface_sheets.iter_mut().find(|s| s.body == sk.body) {
             *slot = sk;
+        }
+    }
+    for (id, a, b, markers) in moved_folds {
+        if let Some(run) = st.fold_runs.get_mut(&id) {
+            run.a = a;
+            run.b = b;
+            run.markers = markers;
         }
     }
     for (i, point, axis) in threads {

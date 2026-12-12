@@ -1,0 +1,132 @@
+# Synthetic STEP corpus, drawing-l0 tier: 20 files across every family and surface kind
+# (shaft, washer, plate, spline_block, and mix atoms covering plane, cylinder, cone, torus,
+# sphere, bspline surface/curve, rational, voids, open shell; single- and multi-body).
+# Every file is written entity by entity from formulas. MIT OR Apache-2.0. Regenerate and check:
+#     python3 tools/synthetic-step/generate.py OUT --tier tools/synthetic-step/drawing-l0.toml
+# or run the drawing corpus stage directly:
+#     cargo xtask drawing-corpus --manifest tools/synthetic-step/drawing-l0.toml
+
+[[source]]
+name = "synthetic"
+dir = "step"
+licence = "MIT OR Apache-2.0"
+
+[[file]]
+name = "cr_shaft_0000"
+source = "synthetic"
+path = "cr_shaft_0000.step"
+sha256 = "20c77f2ed500c89331daedc7d2497950d59db5c55c1656f0c3e36d44c7713bc9"
+
+[[file]]
+name = "cr_shaft_0001"
+source = "synthetic"
+path = "cr_shaft_0001.step"
+sha256 = "b55a12ec489b35fce92d809b4bc6bef67ac01407f9085e4f3c924bfa5a30857e"
+
+[[file]]
+name = "cr_shaft_0002"
+source = "synthetic"
+path = "cr_shaft_0002.step"
+sha256 = "9b22a7455930a285e3e60db641dd33b6c7e54d22ecbb432a5d2bba9da767d2a8"
+
+[[file]]
+name = "cr_washer_0006"
+source = "synthetic"
+path = "cr_washer_0006.step"
+sha256 = "15809dd066276bec52f6223c6ebcc27cceab979331c740ccfc92b5b92efccc82"
+
+[[file]]
+name = "cr_washer_0007"
+source = "synthetic"
+path = "cr_washer_0007.step"
+sha256 = "9aff87050b40108fa6bbba1b8dc0414d288fca2bb20af8151c3fee34f761eef4"
+
+[[file]]
+name = "cr_washer_0008"
+source = "synthetic"
+path = "cr_washer_0008.step"
+sha256 = "8130064d3e160af3acdcaa2db6f225f1896d395fdf92fe17b900c0654381ea83"
+
+[[file]]
+name = "cr_plate_0010"
+source = "synthetic"
+path = "cr_plate_0010.step"
+sha256 = "13761ea8caa83c5f883aa6623307240b995590a2cad97166d04c2befb0f9818e"
+
+[[file]]
+name = "cr_plate_0012"
+source = "synthetic"
+path = "cr_plate_0012.step"
+sha256 = "adb510e2d2f3c5b920f2c07d015abbe14885f834d2dba081d1f4d9cd85956c6c"
+
+[[file]]
+name = "cr_plate_0013"
+source = "synthetic"
+path = "cr_plate_0013.step"
+sha256 = "af8730f1ace9e4f6f1a7b74e2e3e6cca6b7bdc9028f742d64f22c4678175e8d8"
+
+[[file]]
+name = "cr_plate_0014"
+source = "synthetic"
+path = "cr_plate_0014.step"
+sha256 = "5303a2b47347e1002a515777a5fdd78297e35b366b267ca3b44b1ba6ede6e8c2"
+
+[[file]]
+name = "cr_spline_block_0020"
+source = "synthetic"
+path = "cr_spline_block_0020.step"
+sha256 = "5059ad0be0be30a2548a39c7e5e7888412671647088bbbfca970ad9ba9187fbc"
+
+[[file]]
+name = "cr_spline_block_0022"
+source = "synthetic"
+path = "cr_spline_block_0022.step"
+sha256 = "be3b65ea897f9af2d5a6ab9d5b34168d62a9dac9d9bff40a3e68414abd158648"
+
+[[file]]
+name = "cr_spline_block_0024"
+source = "synthetic"
+path = "cr_spline_block_0024.step"
+sha256 = "aee08f322c85ca4f81eed5f47187439be1996329c79d077c37662cc3edbf3443"
+
+[[file]]
+name = "cr_mix_0076"
+source = "synthetic"
+path = "cr_mix_0076.step"
+sha256 = "dbee3af3f69185f28f59ab1ac381a4b713b21e535be4f4ea13d24391307b4286"
+
+[[file]]
+name = "cr_mix_0059"
+source = "synthetic"
+path = "cr_mix_0059.step"
+sha256 = "fccaff0996c2e707f9eacb3800f28ad009a5b01d50713459a734d706cb672d47"
+
+[[file]]
+name = "cr_mix_0077"
+source = "synthetic"
+path = "cr_mix_0077.step"
+sha256 = "4c7cdadb33744cfd69b89c3d1a67dd61d523e5716faee006e496184d0cf60b24"
+
+[[file]]
+name = "cr_mix_0096"
+source = "synthetic"
+path = "cr_mix_0096.step"
+sha256 = "0410397fc0c1a902074c307e53318e0d9403f9c12cc16609315f2cd46ae21118"
+
+[[file]]
+name = "cr_mix_0072"
+source = "synthetic"
+path = "cr_mix_0072.step"
+sha256 = "f57177acfe5a6e6a56b6457e36baeb952de74d5f50ef887d90d7697f4bfcf646"
+
+[[file]]
+name = "cr_mix_0075"
+source = "synthetic"
+path = "cr_mix_0075.step"
+sha256 = "8d890bbe17e0512a337445fc0d98ca002707784402cdfcfae35f31bd6bfb1c00"
+
+[[file]]
+name = "cr_mix_0054"
+source = "synthetic"
+path = "cr_mix_0054.step"
+sha256 = "716e7751646f83d80bfd290ef86532e9eb57906e8e1b1feac7f34d1d9570b45e"

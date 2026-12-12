@@ -6,8 +6,8 @@ use super::{
     glass_mesh,
 };
 use crate::job::{self, CancelToken, DielectricBoundary, DielectricOptions};
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_api::record::Vec3;
 fn invalid(message: &str) -> job::JobError {
     job::JobError::new(job::ErrorCode::InvalidScene, message)
 }

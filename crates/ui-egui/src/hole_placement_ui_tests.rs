@@ -7,13 +7,14 @@
 //! Only points the sketch shows are snapped to (not lettering's outline points), and Select Other
 //! looks the face up once for every point near the cursor.
 
+use cad_geom::det::DetMath;
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, SPoint};
-use solidcraft_kernel::api::record::{Vec2, Vec3};
 
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
@@ -30,6 +31,13 @@ fn personal_preset_harness() -> Harness {
     h.step(&json!({"click":{"handle":"dialog:section:hole_presets.title"}})).unwrap();
     h.frames(2);
     h
+}
+
+/// A preset rename or failed recall may update the preset picker and its message.
+fn hole_draft(h: &Harness) -> String {
+    let mut dialog = h.app.dialog.clone().unwrap();
+    dialog.personal_presets = None;
+    format!("{dialog:?}")
 }
 
 fn preset_name(h: &mut Harness, name: &str) {
@@ -196,13 +204,13 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     save_preset(&mut h, "Workshop");
     let bank = serde_json::to_value(&h.app.preferences.hole_presets).unwrap();
     let document = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     for action in ["Save new", "Rename"] {
         h.step(&json!({"widget":action})).unwrap();
         preset_name(&mut h, "Discard this");
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), bank);
-        assert_eq!(format!("{:?}", h.app.dialog), form);
+        assert_eq!(hole_draft(&h), form);
     }
     h.step(&json!({"widget":"Save new"})).unwrap();
     h.step(&json!({"key":"Escape"})).unwrap();
@@ -226,7 +234,7 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     assert!(h.app.dialog.is_some(), "Enter confirms the name, never applies the Hole");
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap()[0]["name"], "Renamed");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), document);
-    assert_eq!(format!("{:?}", h.app.dialog), form);
+    assert_eq!(hole_draft(&h), form);
 }
 
 #[test]
@@ -299,9 +307,9 @@ fn hole_presets_unknown_options_refuse_automatic_recall_without_changing_any_hol
         *diameter = "9 mm".into();
     }
     let before = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     choose_preset(&mut h, "Future");
-    assert_eq!(format!("{:?}", h.app.dialog), form, "unsupported options must not partially change the draft");
+    assert_eq!(hole_draft(&h), form, "unsupported options must not partially change the draft");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before);
     h.step(&json!({"expect":{"shown":"This preset uses thread options that this version cannot recall."}})).unwrap();
     h.step(&json!({"widget":"Rename"})).unwrap();
@@ -424,7 +432,7 @@ fn a_single_hole_picked_near_a_circle_centre_goes_to_the_centre() {
     let bore = |h: &Harness| {
         for k in 0..8 {
             let a = std::f64::consts::FRAC_PI_4 * f64::from(k);
-            let dir = Vec3::new(a.cos(), a.sin(), 0.0);
+            let dir = Vec3::new(a.det_cos(), a.det_sin(), 0.0);
             let at = |r: f64| centre + dir * r - Vec3::new(0.0, 0.0, 5.0);
             assert!(!solid_at(h, at(0.0)) && !solid_at(h, at(2.4)), "the bore is empty {a} rad from +x");
             assert!(solid_at(h, at(2.6)), "the wall is solid {a} rad from +x");
@@ -513,7 +521,7 @@ fn a_single_hole_picked_away_from_sketch_points_stays_where_it_was_clicked() {
     let away = centre + Vec3::new(3.0, 2.0, 0.0);
     let click = screen(&mut h, away);
     let c = screen(&mut h, centre);
-    assert!(c.iter().zip(click).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() > 16.0, "twice a point pick's reach from the centre");
+    assert!(c.iter().zip(click).map(|(a, b)| (a - b).det_powi(2)).sum::<f64>().sqrt() > 16.0, "twice a point pick's reach from the centre");
     h.step(&json!({"start": "solid.hole"})).unwrap();
     let raw = hovered_face_point(&mut h, click);
     h.step(&json!({"click": click})).unwrap();
@@ -672,7 +680,7 @@ fn select_other_keeps_the_face_as_picked_beside_many_snapped_points() {
     let many = crate::select_other::MAX_PER_KIND + 4;
     for i in 0..many {
         let a = i as f64 * 0.3;
-        h.app.run("sketch.point", json!({"point": [12.0 + 0.1 * a.cos(), 9.0 + 0.1 * a.sin()]})).unwrap();
+        h.app.run("sketch.point", json!({"point": [12.0 + 0.1 * a.det_cos(), 9.0 + 0.1 * a.det_sin()]})).unwrap();
     }
     h.app.run("sketch.finish", json!({})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
@@ -752,7 +760,7 @@ fn a_single_hole_picked_beside_lettering_snaps_to_a_shown_point_in_reach() {
     let (mut h, corner, centre) = block_with_lettering(Some(1.2));
     let centre = centre.unwrap();
     let (c, p) = (screen(&mut h, corner), screen(&mut h, centre));
-    let d = ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt();
+    let d = ((p[0] - c[0]).det_powi(2) + (p[1] - c[1]).det_powi(2)).sqrt();
     assert!(d > 6.0 && d < 10.0, "the centre is {d} px from the corner");
     let click = [c[0] + (p[0] - c[0]) * 0.3, c[1] + (p[1] - c[1]) * 0.3];
     h.step(&json!({"start": "solid.hole"})).unwrap();
@@ -852,7 +860,7 @@ fn cylinder_with_cluster(sketch: Value, at: [f64; 2], view: &str) -> Cluster {
     h.app.run("solid.cylinder", json!({"radius": 15, "height": 20})).unwrap();
     h.app.run("sketch.create", sketch).unwrap();
     let many = 3 * crate::select_other::MAX_PER_KIND;
-    let local: Vec<Vec2> = (0..many).map(|i| i as f64 * 0.3).map(|a| Vec2::new(at[0] + 0.1 * a.cos(), at[1] + 0.1 * a.sin())).collect();
+    let local: Vec<Vec2> = (0..many).map(|i| i as f64 * 0.3).map(|a| Vec2::new(at[0] + 0.1 * a.det_cos(), at[1] + 0.1 * a.det_sin())).collect();
     for p in &local {
         h.app.run("sketch.point", json!({"point": [p.x, p.y]})).unwrap();
     }
@@ -1022,9 +1030,9 @@ fn combined_recessed_point_presets_keep_partial_depth_across_units_and_legacy_de
         let mut future = stored;
         future[0]["thread_options"]["starts"] = json!(2);
         h.app.preferences.hole_presets = serde_json::from_value(future).unwrap();
-        let draft = format!("{:?}", h.app.dialog);
+        let draft = hole_draft(&h);
         choose_preset(&mut h, "Combined point");
-        assert_eq!(format!("{:?}", h.app.dialog), draft, "unknown options must refuse before changing any bottom/thread field");
+        assert_eq!(hole_draft(&h), draft, "unknown options must refuse before changing any bottom/thread field");
     }
 }
 

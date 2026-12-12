@@ -983,12 +983,10 @@ pub fn migrate_legacy_placements(app: &mut crate::SolveApp, bindings: &[LegacyPa
 /// arrangement, without the named library or physical native window geometry.
 pub fn profile_value(app: &crate::SolveApp) -> Option<Value> {
     let runtime = app.panel_runtime.as_ref().filter(|runtime| runtime.preferences.is_some())?;
-    match capture_workspace_profiles(runtime) {
-        Ok(value) => Some(value),
-        // An enabled but unrepresentable layout is refused by profile sanitation,
-        // rather than silently making a profile with missing workspaces.
-        Err(_) => Some(Value::Null),
-    }
+    // A layout containing recovery data or otherwise not portable remains in
+    // machine preferences. Omit it from the capture instead of producing an
+    // invalid null layout that prevents saving the other settings.
+    capture_workspace_profiles(runtime).ok()
 }
 
 fn capture_workspace_profiles(runtime: &AppPanelRuntime) -> PanelResult<Value> {

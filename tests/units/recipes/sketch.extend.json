@@ -1,0 +1,205 @@
+[
+  {
+    "call": {
+      "command": "sketch.extend",
+      "params": {
+        "at": [
+          "$V",
+          0,
+          0
+        ],
+        "curve": "l1"
+      }
+    },
+    "field": ".at<ExtendAt><SketchPickPoint>",
+    "note": "Point3 form; a pick of which end to extend: reading does not scale",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 11.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.extend): invalid parameters for `sketch.extend`: `at` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l2"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "3 in",
+              "-1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l3"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "-2 in",
+              "-1 in"
+            ],
+            [
+              "-2 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.extend",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "curve": "l1"
+      }
+    },
+    "field": ".at<ExtendAt><SketchPickPoint>",
+    "note": "Point2 form; a pick of which end to extend: reading does not scale",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 11.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.extend): invalid parameters for `sketch.extend`: `at` must be a point [x, y]"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l2"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "3 in",
+              "-1 in"
+            ],
+            [
+              "3 in",
+              "1 in"
+            ]
+          ]
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l3"
+          ],
+          "infer": false,
+          "points": [
+            [
+              "-2 in",
+              "-1 in"
+            ],
+            [
+              "-2 in",
+              "1 in"
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -316,9 +316,9 @@ fn composer_edit<'a>(
         .id(id)
         .frame(egui::Frame::NONE)
         .background_color(egui::Color32::TRANSPARENT)
-        .desired_rows(2)
+        .desired_rows(1)
         .desired_width(f32::INFINITY)
-        .min_size(vec2(0.0, t.control_height + t.space_8));
+        .min_size(vec2(0.0, t.control_height + t.space_2));
     edit = match layouter {
         Some(layouter) => edit.layouter(layouter),
         None => edit.font(egui::FontId::proportional(t.font_label)),
@@ -368,11 +368,10 @@ pub fn assistant_actions<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> Inne
     )
 }
 
-/// Bottom corners follow the window; the top meets the footer rule square.
+/// All four corners follow the window radius cleanly.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 fn composer_corners(t: &Tokens) -> egui::CornerRadius {
-    let r = t.radius_xl.saturating_sub(1);
-    egui::CornerRadius { nw: 0, ne: 0, sw: r, se: r }
+    egui::CornerRadius::same(t.radius_xl.saturating_sub(1))
 }
 
 /// Composer's rounded field surface with an accent border only while focused.
@@ -385,13 +384,40 @@ pub fn assistant_composer<R>(ui: &mut Ui, focused: bool, add: impl FnOnce(&mut U
             .fill(t.control_fill)
             .stroke(if focused { egui::Stroke::new(1.0, t.form_primary) } else { t.control_border_stroke(t.control_border) })
             .corner_radius(composer_corners(&t))
-            .inner_margin(egui::Margin::symmetric(t.space_10 as i8, t.space_8 as i8)),
+            .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_6 as i8)),
         |ui| {
             ui.set_min_width(ui.available_width().max(0.0));
             ui.spacing_mut().item_spacing.y = t.space_6;
             add(ui)
         },
     )
+}
+
+/// Circular neutral add-attachment action matching [`assistant_send`]'s diameter.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub fn assistant_add(ui: &mut Ui, enabled: bool, label: &str) -> Response {
+    let t = Tokens::get();
+    ui.add_enabled_ui(enabled, |ui| {
+        let size = t.control_height + t.space_2;
+        let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+        let fill = if response.hovered() {
+            if t.hover == t.control_fill { t.hover.lerp_to_gamma(t.form_ink, 0.12) } else { t.hover }
+        } else {
+            t.control_fill
+        };
+        ui.painter().circle_filled(rect.center(), size / 2.0, fill);
+        ui.painter().circle_stroke(rect.center(), size / 2.0 - 0.5, t.control_border_stroke(t.control_border));
+        crate::icons::paint_ink(ui.painter(), rect.shrink(t.space_6), "plus", t.text);
+        if response.has_focus() {
+            ui.painter().circle_stroke(rect.center(), size / 2.0 + t.space_2, egui::Stroke::new(1.0, t.form_primary));
+        }
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+        response.backing_on_hover_text(label)
+    })
+    .inner
 }
 
 /// Circular primary send or stop action. The caller retains queue and cancellation dispatch.
@@ -417,22 +443,21 @@ pub fn assistant_send(ui: &mut Ui, enabled: bool, busy: bool, label: &str) -> Re
     .inner
 }
 
-/// Pinned composer footer. The enclosing shell retains ownership of scrolling and sizing.
+/// Pinned composer footer on the conversation background. The enclosing shell retains scrolling and sizing.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn assistant_composer_footer<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
     let t = Tokens::get();
-    let output = crate::Container::show_backing(
+    crate::Container::show_backing(
         ui,
         egui::Frame::NONE
-            .fill(t.dialog_footer)
-            .corner_radius(composer_corners(&t))
-            // No margin: the composer box inside fills this footer edge to edge. The text padding
-            // lives on the box itself, so there is one inset, not two.
-            .inner_margin(0),
-        add,
-    );
-    t.secondary_hline(ui.painter(), output.response.rect.x_range(), output.response.rect.top(), t.dialog_rule);
-    output
+            .fill(egui::Color32::TRANSPARENT)
+            // Symmetric horizontal margin and vertical breathing room above/below the footer row.
+            .inner_margin(egui::Margin { left: t.space_10 as i8, right: t.space_10 as i8, top: t.space_4 as i8, bottom: t.space_8 as i8 }),
+        |ui| {
+            ui.spacing_mut().item_spacing.y = t.space_8;
+            add(ui)
+        },
+    )
 }
 
 /// Centred setup copy and caller-supplied action, bounded to a readable 300 pt column.
@@ -641,6 +666,26 @@ mod tests {
             assert!((header.response.rect.height() - t.form_header_height).abs() < 1.0);
             let badge = assistant_badge(ui, "Ready", AssistantTone::Success);
             assert!((badge.rect.height() - (t.form_close_size - t.space_4)).abs() < 1.0);
+        });
+    }
+
+    #[test]
+    fn assistant_add_and_send_share_circle_size_and_empty_composer_stays_compact() {
+        let ctx = crate::test_support::context();
+        let mut text = String::new();
+        super::super::test_support::frame(&ctx, vec![], |ui| {
+            ui.set_width(360.0);
+            let composer = assistant_composer(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    let add = assistant_add(ui, true, "Attach");
+                    let send = assistant_send(ui, true, false, "Send");
+                    assert_eq!(add.rect.width(), add.rect.height(), "add button must be square");
+                    assert_eq!(send.rect.width(), send.rect.height(), "send button must be square");
+                    assert_eq!(add.rect.size(), send.rect.size(), "add and send circles must match in size");
+                    let _ = assistant_input(ui, egui::Id::unique("compact_composer_test"), &mut text, "Ask anything");
+                });
+            });
+            assert!(composer.response.rect.height() <= 56.0, "empty 1-line composer must stay compact (got {})", composer.response.rect.height());
         });
     }
 }

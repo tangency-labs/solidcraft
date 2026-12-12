@@ -109,7 +109,7 @@ pub enum CurveLocation {
 #[derive(Debug, Clone)]
 pub struct Hyperbola {
     /// The `SmBSplineCurve` base object.
-    pub(crate) base: BSplineCurve,
+    pub base: BSplineCurve,
     /// `m_vPosition`: center `O`, semi axis direction `X`, semi imaginary axis
     /// direction `Y`.
     pub(crate) position: Axis2Placement,
@@ -203,7 +203,7 @@ impl Hyperbola {
     }
 
     /// The `SmBSplineCurve` base object, mutable (for the base-class edits).
-    pub(crate) fn base_mut(&mut self) -> &mut BSplineCurve {
+    pub fn base_mut(&mut self) -> &mut BSplineCurve {
         &mut self.base
     }
 

@@ -19,6 +19,10 @@ use solidcore::topology::Brep;
 
 thread_local! {
     static CAPTURED: RefCell<Option<Vec<Soundness>>> = const { RefCell::new(None) };
+    /// What the generic hooks ([`measure_copy`]) measured while capture is on, kept apart
+    /// from the runner's own [`measure`] calls: [`take`] returns these only for a case whose
+    /// runner measured nothing itself, so each result body is measured once.
+    static HOOKED: RefCell<Vec<Soundness>> = const { RefCell::new(Vec::new()) };
     /// With [`start_enclosing`]: the relative width the volume enclosure is refined to.
     static ENCLOSE: RefCell<Option<f64>> = const { RefCell::new(None) };
     /// Whether the case's input, as the runner named it ([`input`]), is a manifold solid.
@@ -92,6 +96,7 @@ pub fn start() {
     // a `start_enclosing` left without its `take` (a panicking test) ends here
     ENCLOSE.with(|e| *e.borrow_mut() = None);
     CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    HOOKED.with(|h| h.borrow_mut().clear());
     INPUT_SOLID.with(|i| *i.borrow_mut() = None);
 }
 
@@ -114,10 +119,18 @@ pub fn start_enclosing(relative_width: f64) {
     ENCLOSE.with(|e| *e.borrow_mut() = Some(relative_width));
 }
 
-/// Stops capturing and returns what was measured since [`start`].
+/// Stops capturing and returns what was measured since [`start`]: the runner's own
+/// [`measure`] calls where it made any, else what the generic hooks ([`measure_copy`])
+/// measured.
 pub fn take() -> Vec<Soundness> {
     ENCLOSE.with(|e| *e.borrow_mut() = None);
-    CAPTURED.with(|c| c.borrow_mut().take().unwrap_or_default())
+    let own = CAPTURED.with(|c| c.borrow_mut().take().unwrap_or_default());
+    let hooked = HOOKED.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    if own.is_empty() {
+        hooked
+    } else {
+        own
+    }
 }
 
 /// Measures `brep` when capture is on. The check builds caches and names the body's
@@ -133,6 +146,51 @@ pub fn measure(brep: &mut Brep) {
             v.push(found);
         }
     });
+}
+
+/// [`measure`] on an independent copy of `brep` (`brep_copy`, its own ids and geometry
+/// owners, as `SmApiBrepCopy` makes it), for the generic hooks in the record helpers
+/// (kept apart: [`take`] prefers a runner's own [`measure`]), so the body the runner goes
+/// on recording is untouched. (A standing copy, `Brep::clone_standing_for_self`, keeps the original's list
+/// owners and fails the check's owner test on bodies that are valid.) Off, it does nothing; a body that cannot be
+/// copied is measured as an unsound one with the copy's error.
+pub fn measure_copy(brep: &Brep) {
+    let on = CAPTURED.with(|c| c.borrow().is_some());
+    if !on {
+        return;
+    }
+    let found = match solidcore::topology::brep::p3::brep_copy(&mut Kernel::default(), brep) {
+        Ok(mut copy) => measured(&mut copy),
+        Err(e) => Soundness {
+            check: Err(format!("copy: {e}")),
+            manifold: None,
+            volume: None,
+            counts: [0; 3],
+            enclosure: None,
+            input_solid: INPUT_SOLID.with(|i| *i.borrow()),
+        },
+    };
+    HOOKED.with(|h| h.borrow_mut().push(found));
+}
+
+/// The `soundness` field of a result line (`--soundness`): how many result bodies the case
+/// recorded and how many of them are not sound ([`Soundness::sound`]). `None` when the
+/// case recorded no body.
+#[must_use]
+pub fn field(found: &[Soundness]) -> Option<serde_json::Value> {
+    if found.is_empty() {
+        return None;
+    }
+    let unsound: Vec<String> = found
+        .iter()
+        .filter(|s| !s.sound())
+        .map(Soundness::line)
+        .collect();
+    Some(serde_json::json!({
+        "bodies": found.len(),
+        "unsound": unsound.len(),
+        "first": unsound.first(),
+    }))
 }
 
 fn measured(brep: &mut Brep) -> Soundness {

@@ -57,6 +57,10 @@
 //! - Interior V samples for non-B-spline surfaces are normalized by
 //!   `(jj - cu) / (cv - 1)`, keeping them in `[0.0, 1.0]` (WR-88).
 //! - `GapArray::append` maintains the longest-gap index, unlike upstream (WR-90).
+//! - A drop onto a procedural blend that its net does not answer (the B-rep check's
+//!   edge/face gaps, [`GapFunction::evaluate`]) is searched on the blend's net, then solved
+//!   locally on the definition from the net's foot ([`blend_drop`]): the drop's answer is
+//!   the definition's closest point, and the net only finds where to start it.
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p2::BSPLINE_CURVE_TYPE;
@@ -75,7 +79,10 @@ use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOZ;
+use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::p2::B_SPLINE_SURFACE_TYPE;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p7::{drop_result_verdict, DropVerdict};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::vertexuse as vu1;
@@ -1837,13 +1844,74 @@ fn surface_drop(
     // Upstream ignores the DropPoint status (no `SER`) and reads `bSuccess`/`dDist`
     // either way; on failure they keep their initial values (`FALSE`, the guess, `BIG_DOUBLE`).
     Ok(
-        match ignored(
-            surface.drop_point::<crate::surface::surface::p4::NoObject>(k, point, domain, &opts),
-        )? {
+        match ignored(surface.drop_point::<NoObject>(k, point, domain, &opts))? {
             Some(d) => (d.success, d.result_uv, d.gap),
             None => (false, guess.unwrap_or(Point2::UNDEF), BIG_DOUBLE),
         },
     )
+}
+
+/// Not upstream: the drop of `point` onto `surface` where it is a procedural blend whose net
+/// does not answer the [`NetScope`] around the call ([`ProceduralBlend::net_answers`]), as
+/// [`surface_drop`] answers it; `None` for any other surface, and where this finds no foot
+/// (the caller then drops as upstream does).
+///
+/// Every point a drop evaluates on the definition is a station solve of its own. Upstream's
+/// drop solves locally from `guess` (the previous sample's foot), and its global solve runs
+/// after any local answer that moved from its guess without converging tightly, which is
+/// every foot on the boundary of the blend's domain: a rail of the blend lies on that
+/// boundary, so the edge/face gaps of its rails took a global solve on the definition per
+/// sample. Here the drop is made on the net first, with the same guess and the same local
+/// and global solves ([`surface_drop`] inside [`NetScope::with_net`]); its foot is within the
+/// net's bound of the definition's. The definition's foot is then the local solve on the
+/// definition from there, kept as [`drop_result_verdict`] keeps a local foot, and also where
+/// it moved from the net's foot (upstream's global solve would look for a nearer foot: the
+/// net's drop already did, and the two feet are within its bound). The answer is the
+/// definition's own closest point, as before; only the search for where to start it runs
+/// on the net.
+///
+/// [`ProceduralBlend::net_answers`]: crate::surface::procedural_blend::ProceduralBlend::net_answers
+///
+/// # Errors
+///
+/// The unported and cancelled errors of the drops and of the definition's evaluation.
+fn blend_drop(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point3,
+    domain: &Extent2d,
+    guess: Option<Point2>,
+) -> Result<Option<(bool, Point2, f64)>> {
+    let SurfaceKind::ProceduralBlend(pb) = surface.kind() else {
+        return Ok(None);
+    };
+    if pb.net_answers(k) {
+        return Ok(None);
+    }
+    let (found, start, _) =
+        NetScope::with_net(k, || surface_drop(k, surface, point, domain, guess))?;
+    if !found || start == Point2::UNDEF || !start.x.is_finite() || !start.y.is_finite() {
+        return Ok(None);
+    }
+    let Some(solve) = ignored(surface.local_point_solve::<NoObject>(
+        k,
+        domain,
+        SolverOperation::Minimize,
+        point,
+        start,
+    ))?
+    else {
+        return Ok(None);
+    };
+    if !solve.found {
+        return Ok(None);
+    }
+    let end = &solve.solution.start;
+    if drop_result_verdict(k, surface, domain, point, start, end)? == DropVerdict::Refused {
+        return Ok(None);
+    }
+    let uv = Point2::new(end.param(0)?, end.param(1)?);
+    Ok(Some((true, uv, end.solution_value)))
 }
 
 /// `Evaluate(dOtherU, 1, TRUE, sOtherPD, TRUE)` of a curve, status ignored: the point
@@ -2707,7 +2775,12 @@ impl<'a> GapFunction<'a> {
             _ => None,
         };
         let domain = other.natural_uv_domain_with_nurb(k)?;
-        let (mut success, mut uv, mut dist) = surface_drop(k, other, this_pos, &domain, guess)?;
+        // (not upstream: a procedural blend's drop is searched on its net, [`blend_drop`])
+        let (mut success, mut uv, mut dist) = match blend_drop(k, other, this_pos, &domain, guess)?
+        {
+            Some(found) => found,
+            None => surface_drop(k, other, this_pos, &domain, guess)?,
+        };
 
         // If we don't like the result of the drop with a guess, try without a guess
         let try_global = guess.is_some()
@@ -2749,12 +2822,203 @@ impl<'a> GapFunction<'a> {
         }
         Ok(())
     }
+
+    /// Net-accelerated sampled upper bound for a `CrvSrf` gap function against `limit`
+    /// (not upstream): evaluates the exact same sample parameters `sample_normalized_values`
+    /// that [`Self::crv_srf_gap`] samples, bounding each sample against `other`'s certified
+    /// B-spline net `N` (`|S(u, v) - N(u, v)| <= bound`) using `uv_trim` as a zero-drop
+    /// candidate witness first and falling back to a drop on `N`. By the triangle inequality,
+    /// any in-domain witness `(u, v)` proves at that sample parameter that
+    /// `min_{uv} |P - S(uv)| <= |P - S(u, v)| <= |P - N(u, v)| + bound`.
+    ///
+    /// This is a **sampled measurement** matching `crv_srf_gap`'s sample set, NOT a full-span
+    /// curve-to-surface enclosure (`docs/validity-and-tolerances.md` §10). Returns
+    /// `Ok(Some(max_upper))` only when every sampled parameter is bounded `<= limit`; returns
+    /// `Ok(None)` as soon as any sample cannot be bounded, so the caller falls back to `S`.
+    pub(crate) fn sampled_crv_srf_upper_bound_on_net(
+        &mut self,
+        k: &Kernel,
+        uv_trim: Option<&Curve>,
+        bound: f64,
+        limit: f64,
+    ) -> Result<Option<f64>> {
+        let GapGeometry::CrvSrf { curve, other } = self.geometry else {
+            return Ok(None);
+        };
+        if !(bound.is_finite() && bound >= 0.0 && limit.is_finite() && bound <= limit) {
+            return Ok(None);
+        }
+        let vals = self.sample_normalized_values(k)?;
+        let cu = self.sample_cnt_u;
+        let domain = other.natural_uv_domain_with_nurb(k)?;
+        let tol = self.xsect_tol_3d;
+        let mut max_upper = 0.0_f64;
+        let mut guess: Option<Point2> = None;
+
+        for ii in 0..cu {
+            let this_u = self.sample_ivl_u.evaluate(at(&vals, ii)?);
+            let Some(this_pos) = ignored(curve.evaluate_point(k, this_u))? else {
+                return Ok(None);
+            };
+            if !(this_pos.x.is_finite() && this_pos.y.is_finite() && this_pos.z.is_finite()) {
+                return Ok(None);
+            }
+            let mut sample_upper: Option<f64> = None;
+
+            if let Some(trim) = uv_trim {
+                if trim.natural_interval().contains_value(this_u, EFF_ZERO) {
+                    if let Some(uv_pt) = ignored(trim.evaluate_point(k, this_u))? {
+                        let uv = Point2::new(uv_pt.x, uv_pt.y);
+                        if domain.contains_point(uv, 0.0) {
+                            if let Some(q) =
+                                ignored(NetScope::with_net(k, || other.evaluate_point(k, uv)))?
+                            {
+                                if let Some(upper) = certified_triangle_upper(this_pos, q, bound) {
+                                    if upper <= limit {
+                                        sample_upper = Some(upper);
+                                        guess = Some(uv);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if sample_upper.is_none() {
+                let (mut ok, mut uv, mut dist) =
+                    NetScope::with_net(k, || surface_drop(k, other, this_pos, &domain, guess))?;
+                let try_global = guess.is_some()
+                    && (!ok
+                        || dist > tol * 100.0
+                        || (dist > tol && domain.is_point_on_boundary(uv, EFF_ZERO).0));
+                if try_global {
+                    (ok, uv, dist) =
+                        NetScope::with_net(k, || surface_drop(k, other, this_pos, &domain, None))?;
+                }
+                let _ = dist;
+                if ok && domain.contains_point(uv, 0.0) {
+                    if let Some(q) = ignored(NetScope::with_net(k, || other.evaluate_point(k, uv)))?
+                    {
+                        if let Some(upper) = certified_triangle_upper(this_pos, q, bound) {
+                            if upper <= limit {
+                                sample_upper = Some(upper);
+                                guess = Some(uv);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(upper) = sample_upper else {
+                return Ok(None);
+            };
+            max_upper = max_upper.max(upper);
+        }
+
+        Ok(Some(max_upper))
+    }
+}
+
+/// For a procedural surface whose exact definition `S` is proved to stay within a finite
+/// uniform bound `B` of its B-spline net `N` (`|S(u, v) - N(u, v)| <= B` over the domain)
+/// and whose evaluations on `k` currently use `S` rather than `N`, returns `Some(B)`.
+///
+/// Uncertified blends (`ProceduralBlend::is_uncertified`, whose stored bound is only a
+/// sampled estimate) return `None` so callers fall through to exact `S`.
+pub(crate) fn certified_net_bound(k: &Kernel, surface: &Surface) -> Option<f64> {
+    if let SurfaceKind::ProceduralBlend(pb) = surface.kind() {
+        let b = pb.bound();
+        if !pb.is_uncertified() && !pb.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return Some(b);
+        }
+    }
+    if let Some(sweep) = surface.procedural_sweep() {
+        let b = sweep.bound();
+        if !sweep.sweep.net_answers(k) && b.is_finite() && b >= 0.0 {
+            return Some(b);
+        }
+    }
+    None
+}
+
+/// Outward-rounded upper bound on `|a - b| + bound` using [`crate::geom::certified::distance`],
+/// `nurbs::math::gamma`, and `next_up`, so every rounding step moves outward in the object's
+/// own frame (`docs/definitions-and-certificates.md` §7).
+fn certified_triangle_upper(a: Point3, b: Point3, bound: f64) -> Option<f64> {
+    use crate::geom::certified::{distance, gamma, next_up, UNDERFLOW_ROOT};
+    if !(a.x.is_finite()
+        && a.y.is_finite()
+        && a.z.is_finite()
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && b.z.is_finite()
+        && bound.is_finite()
+        && bound >= 0.0)
+    {
+        return None;
+    }
+    let d = distance(a, b);
+    // `gamma(6)` encloses `distance`'s `gamma(5)` plus the rounding of `gamma` itself.
+    let d_err = next_up(next_up(gamma(6) * d.value) + UNDERFLOW_ROOT);
+    let d_hi = next_up(d.value + d_err);
+    let upper = next_up(d_hi + bound);
+    upper.is_finite().then_some(upper)
+}
+
+/// Certified-net upper bound for a point-to-surface gap against `limit` (not upstream):
+/// checks candidate in-domain UV `witnesses` on `surface`'s certified B-spline net `N` first,
+/// then falls back to dropping `point` on `N`. Returns `Ok(Some(upper))` only when the
+/// outward-rounded triangle bound `|point - N(uv)| + bound <= limit`, proving
+/// `min |point - S| <= limit`.
+pub(crate) fn certified_pt_srf_upper_bound(
+    k: &Kernel,
+    surface: &Surface,
+    point: Point3,
+    witnesses: &[Point2],
+    bound: f64,
+    limit: f64,
+) -> Result<Option<f64>> {
+    if !(bound.is_finite()
+        && bound >= 0.0
+        && limit.is_finite()
+        && bound <= limit
+        && point.x.is_finite()
+        && point.y.is_finite()
+        && point.z.is_finite())
+    {
+        return Ok(None);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    for &uv in witnesses {
+        if uv.x.is_finite() && uv.y.is_finite() && domain.contains_point(uv, 0.0) {
+            if let Some(q) = ignored(NetScope::with_net(k, || surface.evaluate_point(k, uv)))? {
+                if let Some(upper) = certified_triangle_upper(point, q, bound) {
+                    if upper <= limit {
+                        return Ok(Some(upper));
+                    }
+                }
+            }
+        }
+    }
+    let (ok, uv, _) = NetScope::with_net(k, || surface_drop(k, surface, point, &domain, None))?;
+    if ok && domain.contains_point(uv, 0.0) {
+        if let Some(q) = ignored(NetScope::with_net(k, || surface.evaluate_point(k, uv)))? {
+            if let Some(upper) = certified_triangle_upper(point, q, bound) {
+                if upper <= limit {
+                    return Ok(Some(upper));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::curve::line::Line;
+    use crate::math::det;
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
@@ -2809,6 +3073,57 @@ mod tests {
         assert_eq!(first_big.this_param.x, 14.5);
         assert_eq!(first_big.length(), 5.0);
         assert_eq!(stop.samples_state(), SamplesState::UntilBigGap);
+    }
+
+    /// Not upstream: a curve/surface gap to a procedural blend is its definition's, each drop
+    /// searched on the blend's net and solved on the definition from there ([`blend_drop`]). The round is the cylinder of
+    /// radius 2 about (x, 2, 2) between y = 0 and z = 0, so a point 2 + g from that axis
+    /// along (0, -1, -1) is g from it, its foot the middle of the arc.
+    #[test]
+    fn a_gap_to_a_procedural_blend_is_its_definitions_from_the_nets_foot() {
+        use crate::surface::procedural_blend::BlendCounts;
+        let (k, pb) = crate::surface::extend::test_support::round_blend(1, true);
+        let round = Surface::from(pb);
+        let at = |x: f64, g: f64| {
+            let d = (2.0 + g) / det::sqrt(2.0);
+            Point3::new(x, 2.0 - d, 2.0 - d)
+        };
+        // 1e-4 from the round at x = 1, 3e-4 at x = 9, in between linear in x
+        let curve = Curve::from(
+            BSplineCurve::create_line_segment(3, at(1.0, 1e-4), at(9.0, 3e-4)).unwrap(),
+        );
+        let ivl = curve.natural_interval();
+        k.blend_counts.set(BlendCounts::default());
+        let mut f = GapFunction::crv_srf(1e-3, &curve, &ivl, &round, 20);
+        let max = *f.max_gap_sample(&k, false).unwrap();
+        assert!((max.length() - 3e-4).abs() < 1e-10, "{max:?}");
+        assert_eq!(max.this_param.x, ivl.max());
+        assert_eq!(max.drop_type(), GapDropType::Normal);
+        for sample in f.samples() {
+            let x = curve.evaluate_point(&k, sample.this_param.x).unwrap().x;
+            let g = 1e-4 + 2e-4 * (x - 1.0) / 8.0;
+            assert!((sample.length() - g).abs() < 1e-10, "{sample:?}: {g}");
+        }
+        // the net placed the drops' starts; the definition answered them
+        let counts = k.blend_counts.get();
+        assert!(counts.net_evaluations > 0, "{counts:?}");
+        assert!(counts.solves > 0, "{counts:?}");
+        // a single drop takes the net's path, not upstream's: its foot is the middle of the
+        // arc at x = 5, (5, 2 - sqrt 2, 2 - sqrt 2), 2e-4 from the point 2.0002 from the axis
+        let domain = round.natural_uv_domain_with_nurb(&k).unwrap();
+        let (found, uv, dist) = blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
+            .unwrap()
+            .unwrap();
+        assert!(found);
+        assert!((dist - 2e-4).abs() < 1e-10, "{dist}");
+        let foot = round.evaluate_point(&k, uv).unwrap();
+        let mid = Point3::new(5.0, 2.0 - det::sqrt(2.0), 2.0 - det::sqrt(2.0));
+        assert!(foot.distance(mid) < 1e-9, "{foot:?}");
+        // inside a scope its net answers, the drop is upstream's
+        let _net = NetScope::new(&k);
+        assert!(blend_drop(&k, &round, at(5.0, 2e-4), &domain, None)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -3582,5 +3897,79 @@ mod tests {
         assert!(empty_target.is_empty());
         assert_eq!(empty_target.max_gap_index(), None);
         assert_eq!(empty_target.max_gap_length(), 0.0);
+    }
+
+    #[test]
+    fn certified_triangle_upper_includes_outward_rounding_and_rejects_nan() {
+        let shift = Vec3::new(1.0e6, -2.0e6, 5.0e5);
+        let a = Point3::new(0.0, 0.0, 0.0) + shift;
+        let b = Point3::new(3.0, 4.0, 0.0) + shift;
+        let bound = 1.0e-5;
+        let hi = certified_triangle_upper(a, b, bound).unwrap();
+        assert!(
+            hi > 5.0 + bound && hi < 5.0 + bound + 1.0e-9,
+            "certified_triangle_upper = {hi} should strictly exceed 5 + bound in own frame"
+        );
+        assert!(certified_triangle_upper(a, b, f64::NAN).is_none());
+        assert!(certified_triangle_upper(a, b, -1.0).is_none());
+        assert!(certified_triangle_upper(a, b, f64::INFINITY).is_none());
+    }
+
+    /// A helical band (#22991): a quadratic rail of radius 10, 100 degrees and 0.5 / 3.6 mm of
+    /// rise a control point, and the rail moved 0.125 along the axis; its turns lie closer
+    /// together than its control net's cells are wide.
+    fn helical_band() -> Surface {
+        let rail: Vec<Point3> = (0..36)
+            .map(|i| {
+                let a = f64::from(i) * 100f64.to_radians();
+                Point3::new(
+                    10.0 * det::cos(a),
+                    10.0 * det::sin(a),
+                    0.5 * a / std::f64::consts::TAU,
+                )
+            })
+            .collect();
+        let rows: Vec<Vec<CPoint>> = [0.0, 0.125]
+            .into_iter()
+            .map(|w| {
+                rail.iter()
+                    .map(|p| CPoint::from_point(Point3::new(p.x, p.y, p.z + w)))
+                    .collect()
+            })
+            .collect();
+        let v: Vec<f64> = [
+            vec![0.0; 3],
+            (1..34).map(f64::from).collect(),
+            vec![34.0; 3],
+        ]
+        .concat();
+        Surface::from(
+            BSplineSurface::from_data(
+                1,
+                35,
+                1,
+                2,
+                3,
+                v.len() - 1,
+                &rows,
+                &[0.0, 0.0, 1.0, 1.0],
+                &v,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_ruling_of_a_helical_band_has_no_gap_to_it() {
+        let k = Kernel::default();
+        let s = helical_band();
+        for v in [15.0, 16.0, 16.5, 17.3] {
+            let a = s.evaluate_point(&k, Point2::new(0.0, v)).unwrap();
+            let b = s.evaluate_point(&k, Point2::new(1.0, v)).unwrap();
+            let line = Curve::from(Line::from_points(a, b, 3));
+            let mut f = GapFunction::crv_srf(1e-5, &line, &line.natural_interval(), &s, 20);
+            let gap = f.max_gap_sample(&k, false).unwrap().length();
+            assert!(gap < 1e-9, "v {v}: {gap}");
+        }
     }
 }

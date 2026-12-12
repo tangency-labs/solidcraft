@@ -91,6 +91,146 @@ pub fn face_holds(k: &Kernel, target: &mut Brep, face: FaceId, uv: Point2) -> Re
     )
 }
 
+/// The most faces [`continuing_faces`] gathers: a plate split into more pieces than this
+/// within one leg of a joint is not looked at past them.
+const RUN_FACES: usize = 64;
+
+/// The faces a toe may run on onto past `face` of `target` (`face` itself not among them): those
+/// reached from it, breadth first, across edges with exactly two faces, through faces that
+/// continue its surface with the same outward side
+/// ([`crate::query::faces_continue::faces_continue_within`], within `tol` inside `region`): the
+/// other pieces of a face split by an imprint or a seam, or of a plate made of two faces. At
+/// most [`RUN_FACES`]. `target` is only read.
+///
+/// # Errors
+///
+/// Those of the topology and of the comparison.
+pub fn continuing_faces(
+    target: &Brep,
+    face: FaceId,
+    tol: f64,
+    region: &crate::geom::extent3d::Extent3d,
+) -> Result<Vec<FaceId>> {
+    use crate::query::faces_continue::{faces_continue_within, Continues};
+    let mut run = vec![face];
+    let mut next = 0;
+    while let Some(&f) = run.get(next) {
+        next += 1;
+        for l in crate::topology::face::p2::loops(target, f, false, None)? {
+            for u in crate::topology::loopuse::loop_edgeuses(target, l)? {
+                let Some(e) = eu1::edge(target, u)? else {
+                    continue;
+                };
+                let faces = edge::faces(target, e, None)?;
+                let [a, b] = faces.as_slice() else {
+                    continue;
+                };
+                let g = if *a == f { *b } else { *a };
+                if g == f || run.contains(&g) || run.len() > RUN_FACES {
+                    continue;
+                }
+                if faces_continue_within(target, f, g, e, tol, region)? == Continues::Proved {
+                    run.push(g);
+                }
+            }
+        }
+    }
+    run.retain(|&g| g != face);
+    Ok(run)
+}
+
+/// `surface`, the surface of `face` of `body`, as the support a foot is solved on. A plane
+/// carries on past a split of its face only as far as its own domain, which a split can leave
+/// at the edge of the piece: a plane with faces that continue it ([`continuing_faces`], within
+/// `tol` inside `region`) is given its domain grown to hold the corners of each such face's
+/// bounding box, projected into the plane's parameters: as far as a toe can lie on the joined
+/// faces, as a split-free plate's domain holds its one face. The plane is the same (its origin,
+/// axes and scales, so its parameters, unchanged; the domain grown in place as
+/// [`super::FootBlend::carried_past`] grows a support's), so a foot past the piece is found on it,
+/// and a foot past every piece is not, as on a plate in one face. Any other surface, or a plane
+/// with no such faces, is returned as it is. `body` is only read.
+///
+/// # Errors
+///
+/// Those of [`continuing_faces`], of the faces' bounding boxes and of growing the domain.
+pub fn reaching_support(
+    k: &Kernel,
+    body: &Brep,
+    face: FaceId,
+    mut surface: Surface,
+    tol: f64,
+    region: &crate::geom::extent3d::Extent3d,
+) -> Result<Surface> {
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::SurfaceKind::Plane(_)
+    ) {
+        return Ok(surface);
+    }
+    let onward = continuing_faces(body, face, tol, region)?;
+    if onward.is_empty() {
+        return Ok(surface);
+    }
+    let mut corners = Vec::new();
+    for g in onward {
+        corners.extend(crate::query::api_queries::face_bounding_box(k, body, g, false)?.corners());
+    }
+    if let crate::surface::surface::p2::SurfaceKind::Plane(plane) = surface.kind_mut() {
+        let mut domain = plane.step_uv_domain();
+        for p in corners {
+            domain.add_point(plane.project_point_to_uv_domain(p));
+        }
+        plane.adjust_step_uv_domain(&domain)?;
+    }
+    Ok(surface)
+}
+
+/// The box round `points`, grown by `grow` on every side: where [`continuing_faces`] compares
+/// two planes.
+#[must_use]
+pub fn reach_box(points: &[Point3], grow: f64) -> crate::geom::extent3d::Extent3d {
+    let first = points.first().copied().unwrap_or(Point3::ZERO);
+    let (mut lo, mut hi) = (first, first);
+    for p in points {
+        lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    crate::geom::extent3d::Extent3d::from_bounds(
+        lo.x - grow,
+        lo.y - grow,
+        lo.z - grow,
+        hi.x + grow,
+        hi.y + grow,
+        hi.z + grow,
+    )
+}
+
+/// Whether the point `p` lies on one of `faces` of `target`, boundary included: dropped onto
+/// each face's surface, within that face's tolerance of it, and classified on the face
+/// ([`face_holds`]). `target` is left as it came in.
+///
+/// # Errors
+///
+/// Those of the drop, the evaluation and the classification.
+pub fn held_on_any(k: &Kernel, target: &mut Brep, faces: &[FaceId], p: Point3) -> Result<bool> {
+    for &g in faces {
+        let Some(surface) = crate::topology::face::p2::surface(target, g)?.cloned() else {
+            continue;
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let Some(uv) = dropped(k, &surface, &domain, p, None)? else {
+            continue;
+        };
+        if surface.evaluate_point(k, uv)?.distance(p) > target.face(g)?.tolerance {
+            continue;
+        }
+        if face_holds(k, target, g, uv)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// One face of a bead's pair, read at a station of its edge ([`bead_pair`]).
 #[derive(Debug, Clone, Copy)]
 pub struct PairSide {

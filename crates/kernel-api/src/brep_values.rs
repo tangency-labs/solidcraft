@@ -1,0 +1,124 @@
+//! Plain reads and builds of record values that need no kernel: the record curve a sketch
+//! segment is on its plane, the edges a face uses, and the analytic surface a face lies on with
+//! its outward side ([`Surf`]). Every kernel's adapter and the features
+//! that build faces themselves share them.
+
+use solidcore_record::brep::{self, Brep, Frame, Loop, Shell, Surface};
+use solidcore_record::{Plane, Vec3};
+
+/// A sketch segment on `plane` as the record curve that is it, on its interval, running the
+/// segment's way: a line, a circle (an arc's; clockwise ones on the frame turned over), a cubic
+/// or Bézier as a spline of its degree, a conic as a rational quadratic. `None` for a segment
+/// with non-finite numbers.
+pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<(brep::Curve, [f64; 2])> {
+    use solidcore_record::Seg2;
+    let w = |p: solidcore_record::Vec2| {
+        let q = cad_geom::sketch::plane_to_world(plane, p);
+        [q.x, q.y, q.z]
+    };
+    let d = |v: Vec3| [v.x, v.y, v.z];
+    let bezier = |pts: &[solidcore_record::Vec2]| {
+        let n = pts.len().checked_sub(1)?;
+        let knots = std::iter::repeat_n(0.0, n + 1).chain(std::iter::repeat_n(1.0, n + 1)).collect();
+        Some((brep::Curve::Spline { knots, points: pts.iter().map(|p| w(*p)).collect() }, [0.0, 1.0]))
+    };
+    let out = match *s {
+        Seg2::Line { a, b } => (brep::Curve::Line { start: w(a), end: w(b) }, [0.0, 1.0]),
+        Seg2::Arc { center, radius, start, sweep } => {
+            let (y, t0) = if sweep >= 0.0 { (plane.y, start) } else { (cad_geom::sketch::plane_turned_over(plane).y, -start) };
+            let frame = brep::Frame { origin: w(center), x_axis: d(plane.x), y_axis: d(y) };
+            (brep::Curve::Circle { frame, radius }, [t0, t0 + sweep.abs()])
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => bezier(&[p0, p1, p2, p3])?,
+        Seg2::Bezier { n, p } => bezier(p.get(..=usize::from(n))?)?,
+        Seg2::Conic { a, apex, b, w: wt } => {
+            let h = |p: solidcore_record::Vec2, k: f64| cad_geom::sketch::plane_to_world_weighted(plane, p, k);
+            (
+                brep::Curve::RationalSpline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], homogeneous: vec![h(a, 1.0), h(apex, wt), h(b, 1.0)] },
+                [0.0, 1.0],
+            )
+        }
+    };
+    let finite = |q: &[f64]| q.iter().all(|x| x.is_finite());
+    let ok = match &out.0 {
+        brep::Curve::Line { start, end } => finite(start) && finite(end),
+        brep::Curve::Circle { frame, radius } => finite(&frame.origin) && radius.is_finite() && *radius > 0.0,
+        brep::Curve::Spline { points, .. } => points.iter().all(|q| finite(q)),
+        brep::Curve::RationalSpline { homogeneous, .. } => homogeneous.iter().all(|q| finite(q) && q[3] > 0.0),
+        _ => false,
+    };
+    (ok && out.1.iter().all(|t| t.is_finite())).then_some(out)
+}
+
+/// The record edges each face of `b` uses.
+pub fn face_edges(b: &Brep, face: usize) -> Vec<u32> {
+    let mut out: Vec<u32> = b
+        .faces
+        .get(face)
+        .into_iter()
+        .flat_map(|f| &f.loops)
+        .flat_map(|l| match l {
+            Loop::Edges { edges } => edges.iter().map(|u| u.edge).collect(),
+            Loop::Vertex { .. } => Vec::new(),
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The analytic surface a face lies on, with its outward side: `cad-geom`'s ([`surf_from`]).
+pub use cad_geom::surf::Surf;
+
+/// A record frame as `cad-geom`'s axes: its origin, x and y axes.
+fn axes(f: &Frame) -> cad_geom::forms::Axes {
+    [f.origin, f.x_axis, f.y_axis]
+}
+
+/// What surface `surface` is, for a face whose normal out of the material is the surface's own
+/// normal when `out` (`None` for a free-form surface). The record's analytic surfaces have their
+/// natural normals away from their axis or centre, so a face is convex when its shell uses its
+/// natural side. Reads the record's surface and forwards to [`Surf`]'s builders.
+pub fn surf_from(surface: &Surface, out: bool) -> Option<Surf> {
+    match surface {
+        Surface::Plane { origin, u_axis, v_axis } => Surf::plane(*origin, *u_axis, *v_axis, out),
+        Surface::PlaneThrough { origin, u_point, v_point } => Surf::plane_through(*origin, *u_point, *v_point, out),
+        Surface::Cylinder { frame, radius } => Surf::cylinder(axes(frame), *radius, out),
+        Surface::Sphere { frame, radius } => Some(Surf::sphere(frame.origin, *radius, out)),
+        Surface::BallPatch { center, radius } => Some(Surf::sphere(*center, *radius, out)),
+        Surface::Cone { frame, radius_at_origin, half_angle } => Surf::cone(axes(frame), *radius_at_origin, *half_angle, out),
+        Surface::Torus { frame, major_radius, minor_radius, .. } => Surf::torus(axes(frame), *major_radius, *minor_radius, out),
+        Surface::Spline { .. }
+        | Surface::RationalSpline { .. }
+        | Surface::PlacedRevolution { .. }
+        | Surface::Blend { .. }
+        | Surface::Sweep { .. } => None,
+    }
+}
+
+/// Whether the face `face` of `b` has its natural normal out of the material: its use's
+/// `forward` in the first shell that holds it.
+pub fn natural_out(b: &Brep, face: usize) -> Option<bool> {
+    b.shells.iter().find_map(|s| match s {
+        Shell::Faces { faces, .. } => faces.iter().find(|f| f.face as usize == face).map(|f| f.forward),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::{Seg2, Vec2};
+
+    #[test]
+    fn sketch_segments_become_their_record_curves() {
+        let plane = Plane::XY;
+        let line = Seg2::Line { a: Vec2::new(1.0, 2.0), b: Vec2::new(4.0, 6.0) };
+        assert_eq!(sketch_record_curve(&plane, &line), Some((brep::Curve::Line { start: [1.0, 2.0, 0.0], end: [4.0, 6.0, 0.0] }, [0.0, 1.0])));
+        // A clockwise arc is on the frame turned over, running forwards from minus its start.
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 2.0, start: 0.5, sweep: -1.0 };
+        let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] };
+        assert_eq!(sketch_record_curve(&plane, &arc), Some((brep::Curve::Circle { frame, radius: 2.0 }, [-0.5, 0.5])));
+        assert_eq!(sketch_record_curve(&plane, &Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::new(1.0, 0.0) }), None);
+    }
+}

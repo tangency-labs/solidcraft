@@ -108,7 +108,7 @@
 use std::collections::BTreeMap;
 
 use goldens::case::repo_root;
-use goldens::{golden, registry, CaseContext, Output};
+use goldens::{golden_format1, registry, CaseContext, Output};
 use serde_json::Value;
 use solidcore::math::det;
 use solidcore::nurbs::math::gamma;
@@ -1228,7 +1228,7 @@ fn moved_rows_are_equal_or_closer() {
             let r = &moved[&case.name];
             let new = unit.run_rust(case).unwrap();
             assert_eq!(
-                golden::encode(&case.name, &new),
+                golden_format1::encode(&case.name, &new),
                 r["new"],
                 "{} {}: the retired code does not give the new row",
                 unit.id(),
@@ -1236,7 +1236,7 @@ fn moved_rows_are_equal_or_closer() {
             );
             let old = patched(&new, &r["patch"]);
             assert_eq!(
-                golden::encode(&case.name, &old),
+                golden_format1::encode(&case.name, &old),
                 r["old"],
                 "{} {}: the patch does not give the old row",
                 unit.id(),

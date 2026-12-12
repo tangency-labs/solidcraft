@@ -87,6 +87,7 @@ struct Tally {
 }
 
 fn main() {
+    solidcraft_engine_app::install();
     let (mut exact_tally, mut step_tally) = (Tally::default(), Tally::default());
     let (mut designs_read, mut bodies) = (0, 0);
     for (name, path) in designs() {

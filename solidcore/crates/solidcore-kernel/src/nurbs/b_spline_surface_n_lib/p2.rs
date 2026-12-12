@@ -1628,6 +1628,16 @@ impl BSplineSurface {
 
     // ---- Evaluate -------------------------------------------------------------------
 
+    /// Not upstream (#29960): the domain [`BSplineSurface::evaluate`] clamps `uv` into, its
+    /// natural domain; `None` where it evaluates `uv` as given (out-of-bounds evaluation
+    /// enabled, or a surface in power-basis form). Past the domain the point and partials
+    /// are those on its boundary, so a search that steps on them holds its iterate there.
+    #[must_use]
+    pub fn evaluation_domain(&self) -> Option<Extent2d> {
+        (self.form != BSplineSurfaceForm::Polynomial && !self.is_out_of_bounds_enabled())
+            .then(|| self.natural_uv_domain())
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`).
     ///
     /// Returns `D[i][j] = d^(i+j) S / du^i dv^j` for `i <= highest_u_deriv`,
@@ -1741,14 +1751,10 @@ impl BSplineSurface {
         }
 
         // When appropriate, clamp input parameters to surface domain
-        let mut s_uv = cr_uv;
         let natural_uv_domain = self.natural_uv_domain();
-        if self.form != BSplineSurfaceForm::Polynomial
-            && !natural_uv_domain.contains_point(s_uv, 0.0)
-            && !self.is_out_of_bounds_enabled()
-        {
-            s_uv = natural_uv_domain.clamp_point(s_uv);
-        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(cr_uv, |domain| domain.clamp_point(cr_uv));
 
         // Setup for NLib call
         let (uflg, vflg) = (u_side, v_side);
@@ -3633,9 +3639,11 @@ enum SideSeam {
 /// reading that fails with an error other than an unported call or a cancellation reads
 /// nothing.
 ///
-/// The sides after the first whose reading [`read_within`] refuses at `limit` are not
-/// read (left [`SideSeam::Free`]): the screen's answer is already no, and each reading is
-/// a nearest-point solve at every station.
+/// A side reading past `limit` reads nothing (`None`): it is given up at its first station
+/// past `limit` ([`seam_normal_angle_within`](crate::query::continuity::seam_normal_angle_within)),
+/// as [`read_within`] refuses it whatever the rest would read. The sides after the first
+/// whose reading [`read_within`] refuses are not read (left [`SideSeam::Free`]): the screen's
+/// answer is already no, and each reading is a nearest-point solve at every station.
 fn coons_side_seams(
     k: &crate::kernel::Kernel,
     patch: &BSplineSurface,
@@ -3649,11 +3657,14 @@ fn coons_side_seams(
         else {
             continue;
         };
-        let read = crate::query::continuity::seam_normal_angle(
+        // a reading past `limit` is refused whatever it is, so it is read only as far as the
+        // first station past it (`seam_normal_angle_within`): the screen's answer is the same
+        let read = crate::query::continuity::seam_normal_angle_within(
             k,
             curve,
             curve.natural_interval(),
             [(&patch, 1.0), (surface, 1.0)],
+            limit,
         );
         let seam = SideSeam::Read(match read {
             Ok(angle) => angle,

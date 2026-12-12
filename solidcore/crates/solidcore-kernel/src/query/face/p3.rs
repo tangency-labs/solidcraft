@@ -11,7 +11,7 @@
 //! | Rust                                          | Upstream                                    |
 //! |-----------------------------------------------|---------------------------------------------|
 //! | [`calculate_tight_bounding_box`], [`calculate_tight_bounding_box_into`] | `SmFace::CalculateTightBoundingBox` |
-//! | `face_directed_max` (WR-588), `cell_directed_max`, `cell_monotone`, `cell_division` (WR-651) | `sm_FaceDirectedMax`, `sm_CellDirectedMax`, `sm_CellMonotone` (the fork tangency-labs/smlib@9d44c1b), `sm_CellDivision` (tangency-labs/smlib@326de73) |
+//! | `face_directed_max` (WR-588), `cell_directed_max`, `cell_rises`, `cell_division` (WR-651) | `sm_FaceDirectedMax`, `sm_CellDirectedMax`, `sm_CellMonotone` (the fork tangency-labs/smlib@9d44c1b), `sm_CellDivision` (tangency-labs/smlib@326de73) |
 //! | [`face_classify_uv_line`]                     | `sm_FaceClassifyUVLine` (file static)       |
 //! | [`face_classify_uv_line_mut`]                 | `sm_FaceClassifyUVLine` (in place)          |
 //! | [`find_and_classify_loop_bisector`], [`LoopBisector`] | `sms_FindAndClassifyLoopBisector`   |
@@ -88,6 +88,22 @@
 //!   curve a hair inside a tangent edge turns its secant past 2° at a step of a tolerance
 //!   while still within tolerance of the edge, and upstream reads it inside a face it only
 //!   touches.
+//! - **A containment reading within tolerance.** `SectorClassifyCurveOn`'s loop-containment
+//!   retry trusts the side of a stepped-off point only when the point is more than the
+//!   intersection tolerance off both of the sector's edges, as the secants above, and steps on
+//!   otherwise; a curve that never parts from them so far keeps its farthest reading and its
+//!   possible problem. Upstream passes `ContainsUVPoint` that tolerance, which ignores it and
+//!   reads a point on an edge only within the edge's own: a curve that leaves the vertex along
+//!   an edge to a high order, and that lies on its surfaces only to its own larger tolerance (a
+//!   curvature round's end rib), was classified by the side its fit's error took (#21178).
+//! - **The turn round a sliver's tip (#10564).** `SectorClassifyCurveOn` reads a sector whose
+//!   bounding tangents lie under 1e-3 rad apart as too small to hold the curve. Upstream takes
+//!   the unsigned angle between them, so the sector that is all the turn but a sliver (the
+//!   material round the tip of a sketch's sliver notch) was read as the sliver, outside from
+//!   every direction. The port keeps upstream's reading unless EU2's tangent leans decisively
+//!   away from EU1's binormal (measured against the binormal's part square to EU1's tangent,
+//!   past the rounding floor and half the angle's sine): collinear tangents, rounding noise and
+//!   tangents that leave the plane keep it.
 //! - **`SmCrvOnSurf`** preserves a face surface's concrete dispatch.
 //! - **`FindElementInMaskedArray` (`WR-167`).** Each element is searched only when
 //!   its own mask bit is set; indices beyond the mask width have no bit. This corrects
@@ -130,6 +146,11 @@
 //!   before solving on the definition, whether the surface is open or closed.
 //!   Not the fork's (#14460): a cell is divided only the ways a knot lies inside it while
 //!   either way has one, halved both ways only once it lies within one span each way.
+//!   Not the fork's (#16356): a cell set aside as monotone leaves its rising side to the
+//!   cell across, which may have been set aside rising toward it too (a C0 ridge) or along
+//!   it; those sides are searched in one parameter afterwards, and those corners evaluated
+//!   (`hold_set_aside_sides`). Its pieces are an explicit stack, divided at most
+//!   [`SIDE_MAX_DEPTH`] times, whose pieces count against the cell limit among themselves.
 //!   The step-off loops keep upstream's bounds (20 rounds in the sector
 //!   classification; its UV fallback doubles the step-off until it leaves the curve
 //!   interval, and stops after [`MAX_UV_STEP_OFF_ROUNDS`] rounds when the curve
@@ -137,7 +158,7 @@
 //!   angles per edge use. No recursion.
 
 use crate::math::det;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
@@ -1436,7 +1457,7 @@ const FACE_EXTREME_KNOT_SNAP: f64 = 1.0e-08;
 /// The knot strictly inside `[lo, hi]` (by more than [`FACE_EXTREME_KNOT_SNAP`]) nearest
 /// its middle, the first such in `knots` on a tie (`sm_CellDivision`, WR-651,
 /// tangency-labs/smlib@326de73); `None` when the cell lies within one knot span that way.
-/// Divided at knots, a cell comes to lie within one knot span, as [`cell_monotone`] asks of
+/// Divided at knots, a cell comes to lie within one knot span, as [`cell_rises`] asks of
 /// a rational patch; halved at middles alone, a cell over a knot off the dyadic points of
 /// the domain (a screw surface's at every eighth of a turn) never does.
 fn cell_division_knot(knots: &[f64], lo: f64, hi: f64) -> Option<f64> {
@@ -1710,25 +1731,25 @@ fn rises(net: &MonotoneNet<'_>, along_v: bool, sign: f64) -> Option<bool> {
     Some(true)
 }
 
-/// Whether `S . dir` is monotone along u, or along v, over all of `cell` of the surface's
-/// B-spline base, so that no point inside the cell is a local extreme of it
+/// The ways (#16356: [`Rise`]) `S . dir` is monotone along u, or along v, over all of `cell`
+/// of the surface's B-spline base, so that no point inside the cell is a local extreme of it
 /// (`sm_CellMonotone`), from the exact subpatch over the cell. The base is what
 /// `SmBSplineSurface` `IsKindOf` names: the B-spline itself, or the B-spline part of a plane,
 /// surface of revolution or extrusion, cone, sphere or torus (as [`surface_is_planar`]
 /// picks it). A polynomial patch: its control values rise row to row entry by entry, and
 /// a B-spline whose control values rise rises. A rational patch of one Bezier span (several
 /// spans are not decided here): the isocurve's control values rise, the sign of their
-/// differences being a Bezier in the other parameter. `false` when it cannot be told (a
+/// differences being a Bezier in the other parameter. Empty when it cannot be told (a
 /// surface kind with no B-spline base, a subpatch short of the cell, a weight not positive).
-fn cell_monotone(k: &Kernel, surface: &Surface, cell: &Extent2d, dir: Vec3) -> Result<bool> {
+fn cell_rises(k: &Kernel, surface: &Surface, cell: &Extent2d, dir: Vec3) -> Result<Vec<Rise>> {
     match cell_patch(k, surface, cell)? {
-        Some(patch) => Ok(patch_monotone(&patch, dir)),
-        None => Ok(false),
+        Some(patch) => Ok(patch_rises(&patch, dir)),
+        None => Ok(Vec::new()),
     }
 }
 
 /// The exact subpatch of the surface's B-spline base over `cell` (`CopySubPatch`), as
-/// [`cell_monotone`] reads it: `None` for a surface kind with no B-spline base, or a
+/// [`cell_rises`] reads it: `None` for a surface kind with no B-spline base, or a
 /// subpatch short of the cell (`CopySubPatch` snaps to knots).
 fn cell_patch(k: &Kernel, surface: &Surface, cell: &Extent2d) -> Result<Option<BSplineSurface>> {
     let Some(base) = patch_base(k, surface)? else {
@@ -1841,26 +1862,36 @@ fn sub_patch_rounding(base: &BSplineSurface) -> Option<f64> {
     rounding.is_finite().then_some(rounding)
 }
 
-/// [`cell_monotone`] of the subpatch over the cell ([`cell_patch`]).
-fn patch_monotone(patch: &BSplineSurface, dir: Vec3) -> bool {
+/// A way `S . dir` rises over a cell (#16356): along v (`along_v`) or along u, toward the
+/// cell's greater side (`up`) or its lesser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rise {
+    along_v: bool,
+    up: bool,
+}
+
+/// [`cell_rises`] of the subpatch over the cell ([`cell_patch`]): every way its control
+/// values rise ([`rises`]), none when they rise no way or it cannot be told (no net, a weight
+/// not positive, a rational patch of several spans).
+fn patch_rises(patch: &BSplineSurface, dir: Vec3) -> Vec<Rise> {
     let Ok(control) = patch.control_point_net() else {
-        return false;
+        return Vec::new();
     };
     let (nu, nv) = (control.u_count, control.v_count);
     if nu < 2 || nv < 2 || control.points.len() != nu * nv {
-        return false;
+        return Vec::new();
     }
     let mut rational = false;
     if !control.weights.is_empty() {
         if control.weights.len() != control.points.len() {
-            return false;
+            return Vec::new();
         }
         let Some(&w0) = control.weights.first() else {
-            return false;
+            return Vec::new();
         };
         for &w in &control.weights {
             if w.is_nan() || w <= 0.0 {
-                return false;
+                return Vec::new();
             }
             rational = rational || w != w0;
         }
@@ -1868,7 +1899,7 @@ fn patch_monotone(patch: &BSplineSurface, dir: Vec3) -> bool {
     if rational
         && (nu != patch.degree(SurfParamType::U) + 1 || nv != patch.degree(SurfParamType::V) + 1)
     {
-        return false;
+        return Vec::new();
     }
     let net = MonotoneNet {
         nu,
@@ -1878,9 +1909,11 @@ fn patch_monotone(patch: &BSplineSurface, dir: Vec3) -> bool {
         rational,
         dir,
     };
-    [(true, 1.0), (true, -1.0), (false, 1.0), (false, -1.0)]
+    [(true, true), (true, false), (false, true), (false, false)]
         .into_iter()
-        .any(|(along_v, sign)| rises(&net, along_v, sign).unwrap_or(false))
+        .map(|(along_v, up)| Rise { along_v, up })
+        .filter(|r| rises(&net, r.along_v, if r.up { 1.0 } else { -1.0 }).unwrap_or(false))
+        .collect()
 }
 
 /// The greatest `P . dir` of the control points of `patch`, which bounds `S . dir` over
@@ -2120,14 +2153,34 @@ fn cell_outside_face(
     cell: &Extent2d,
     face_zone_tol_3d: f64,
 ) -> Result<bool> {
+    if !clear_of_trims(trims, cell) {
+        return Ok(false);
+    }
+    let (u0, v0, u1, v1) = (cell.min().x, cell.min().y, cell.max().x, cell.max().y);
+    let middle = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    Ok(classify_uv(k, lb, f, middle, face_zone_tol_3d)? == Some(PointClassType::Unknown))
+}
+
+/// Whether no trim curve's box (`trims`) meets `cell` (which may be a line, a side's piece),
+/// so that no trim curve crosses it: the face holds all of it or none.
+fn clear_of_trims(trims: &[[f64; 4]], cell: &Extent2d) -> bool {
     let (u0, v0, u1, v1) = (cell.min().x, cell.min().y, cell.max().x, cell.max().y);
     // (written to prove clearance: a NaN meets the cell, and no trim box proves nothing)
     let clear = |t: &[f64; 4]| t[1] < u0 || t[0] > u1 || t[3] < v0 || t[2] > v1;
     let finite = trims.iter().flatten().all(|x| x.is_finite());
-    if trims.is_empty() || !finite || !trims.iter().all(clear) {
-        return Ok(false);
-    }
-    let middle = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    !trims.is_empty() && finite && trims.iter().all(clear)
+}
+
+/// How the point at `uv` of the face's surface classifies against the face
+/// (`PointClassType::Unknown` outside it), as [`cell_directed_max`] classifies its
+/// solutions; `None` when the classification fails, which decides nothing.
+fn classify_uv(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    uv: Point2,
+    face_zone_tol_3d: f64,
+) -> Result<Option<PointClassType>> {
     let mut pt_class = PointClassification::new(face_zone_tol_3d);
     let options = PointClassifyOptions {
         src_zone_tol_3d: face_zone_tol_3d,
@@ -2136,17 +2189,427 @@ fn cell_outside_face(
         ..PointClassifyOptions::default()
     };
     let classified = ignored(match lb {
-        LazyBrep::Prepared(b) => point_classify_prepared(k, b, f, middle, &mut pt_class, options)
+        LazyBrep::Prepared(b) => point_classify_prepared(k, b, f, uv, &mut pt_class, options)
             .map_err(|e| match e {
                 SolidError::Unported { .. } => SolidError::PreparationRequired {
                     operation: OP_TIGHT,
                 },
                 e => e,
             }),
-        _ => point_classify(k, lb.get_mut()?, f, middle, &mut pt_class, options),
+        _ => point_classify(k, lb.get_mut()?, f, uv, &mut pt_class, options),
     })?
     .is_some();
-    Ok(classified && pt_class.point_class() == PointClassType::Unknown)
+    Ok(classified.then(|| pt_class.point_class()))
+}
+
+/// A side of a cell [`face_directed_max_with`] set aside as monotone that no other cell holds
+/// (#16356, [`hold_set_aside_sides`]): the line `u = at` (`u_fixed`) or `v = at` from `lo` to
+/// `hi` along it, the greater side of the set-aside cell, which spans `strip` across it.
+#[derive(Debug, Clone, Copy)]
+struct OpenSide {
+    u_fixed: bool,
+    at: f64,
+    lo: f64,
+    hi: f64,
+    strip: (f64, f64),
+}
+
+/// The cells [`face_directed_max_with`] set aside as monotone (4.), each with the ways it rises
+/// ([`patch_rises`]), and what [`hold_set_aside_sides`] needs of the search to hold their
+/// sides: the boxes of the face's trims where it is searched within them, the surface's knots
+/// along u and v, and the ends of the start cell along u and along
+/// v where the surface closes over them (a side at one end is then the side at the other).
+struct SetAside<'a> {
+    cells: Vec<(Extent2d, Vec<Rise>)>,
+    trims: Option<&'a [[f64; 4]]>,
+    knots_u: &'a [f64],
+    knots_v: &'a [f64],
+    wrap_u: Option<(f64, f64)>,
+    wrap_v: Option<(f64, f64)>,
+}
+
+/// The set-aside cells by one of their sides, as [`hold_set_aside_sides`] matches them:
+/// keyed by whether the side is `u = at` and the bits of `at`, each the cell's span along the
+/// side and its index in [`SetAside::cells`].
+type Spans = BTreeMap<(bool, u64), Vec<(f64, f64, usize)>>;
+
+/// How many times [`side_directed_max`] divides a piece of a side at most. A piece stops
+/// before, once its control values are level to [`EFF_ZERO_SQRT`] or its middle is one of its
+/// ends (a side from 0 would take about 1074 halvings to that), and this bounds the explicit
+/// stack's depth.
+const SIDE_MAX_DEPTH: u32 = 64;
+
+/// `best` raised to the greatest `S . dir` at a point inside the face on the sides of the
+/// cells [`face_directed_max_with`] set aside as monotone (`set_aside`) that no other cell
+/// holds (#16356).
+///
+/// A cell is set aside (4.) because the face's highest point in it lies on the face's
+/// boundary, which `best` holds, or on a side it rises toward, which is the neighbouring
+/// cell's too. A neighbour decided by any other rule holds the shared side: its bound, its
+/// solve, its least value and the limits each take the whole cell, sides included. A
+/// neighbour set aside rising away from the side passes it on to its own rising side. Such a
+/// chain ends at a cell decided otherwise or at a side of the start cell: the box of the
+/// face's trims, or the face's domain, whose points in the face are on its boundary, save
+/// where the surface closes over the domain, whose two ends are then one side, matched as
+/// any other. That leaves two cases, searched here after the cells, so that `best` is as high
+/// as they make it:
+/// - Head on: the neighbour rises toward the side as well. The side is a ridge, the surface's
+///   partial across it changing sign (a C0 knot: a strictly rising patch has a partial of
+///   that sign at its end), and nothing holds it. Its part shared with the neighbour is
+///   searched ([`side_directed_max`]).
+/// - Across: the neighbour rises only along the side, so it passes the side on to its own
+///   rising side across the first one. Passes that come back round to the first cell close
+///   at a corner, the one point their sides share, and nothing else holds it: each such
+///   corner, where the neighbour's rising side meets the side, is evaluated, and counts when
+///   it is higher than `best` and inside the face.
+///
+/// Sides are matched by their exact parameters: cells are divided at values every cell on
+/// either side of a cut takes from the same expression.
+#[allow(clippy::too_many_arguments)]
+fn hold_set_aside_sides(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    surface: &Surface,
+    zone_tol: f64,
+    dir: Vec3,
+    mut best: f64,
+    limits: SearchLimits,
+    set_aside: &SetAside<'_>,
+) -> Result<f64> {
+    // (`0.0 +` makes -0 and 0 one key)
+    let key = |at: f64| (0.0 + at).to_bits();
+    // A cell's ends along the way it rises, then across it.
+    let ends = |cell: &Extent2d, along_v: bool| {
+        if along_v {
+            (cell.min().y, cell.max().y, cell.min().x, cell.max().x)
+        } else {
+            (cell.min().x, cell.max().x, cell.min().y, cell.max().y)
+        }
+    };
+    // The side a cell rising `up` along a way toward `at` shares with the cells across it:
+    // across a seam, the other end of the start cell.
+    let across_seam = |along_v: bool, up: bool, at: f64| {
+        let wrap = if along_v {
+            set_aside.wrap_v
+        } else {
+            set_aside.wrap_u
+        };
+        match wrap {
+            Some((lo, hi)) if up && at == hi => lo,
+            Some((lo, hi)) if !up && at == lo => hi,
+            _ => at,
+        }
+    };
+    // The set-aside cells by their lesser and by their greater sides: (whether the side is
+    // `u = at`, `at`).
+    // (the cells on one side of a line do not overlap, so their spans along it are disjoint:
+    // sorted by where they start, they are sorted by where they end too, and the spans
+    // meeting one are a run of them)
+    let mut by_lesser_side: Spans = BTreeMap::new();
+    let mut by_greater_side: Spans = BTreeMap::new();
+    for (i, (cell, _)) in set_aside.cells.iter().enumerate() {
+        k.check_cancelled(OP_TIGHT)?;
+        for along_v in [false, true] {
+            let (lesser, greater, from, to) = ends(cell, along_v);
+            by_lesser_side
+                .entry((!along_v, key(lesser)))
+                .or_default()
+                .push((from, to, i));
+            by_greater_side
+                .entry((!along_v, key(greater)))
+                .or_default()
+                .push((from, to, i));
+        }
+    }
+    for spans in by_lesser_side
+        .values_mut()
+        .chain(by_greater_side.values_mut())
+    {
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    let mut sides: Vec<OpenSide> = Vec::new();
+    let mut corners: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut corner_points: Vec<Point2> = Vec::new();
+    for (cell, rises) in &set_aside.cells {
+        k.check_cancelled(OP_TIGHT)?;
+        for rise in rises {
+            let (lesser, greater, from, to) = ends(cell, rise.along_v);
+            let at = if rise.up { greater } else { lesser };
+            let shared = key(across_seam(rise.along_v, rise.up, at));
+            let across = if rise.up {
+                by_lesser_side.get(&(!rise.along_v, shared))
+            } else {
+                by_greater_side.get(&(!rise.along_v, shared))
+            };
+            let spans = across.map_or(&[][..], Vec::as_slice);
+            // (the first span ending past this one's start, then on while they start before
+            // its end)
+            let first = spans.partition_point(|&(_, other_to, _)| other_to <= from);
+            let meeting = spans
+                .get(first..)
+                .unwrap_or(&[])
+                .iter()
+                .take_while(|&&(other_from, _, _)| other_from < to);
+            for &(other_from, other_to, j) in meeting {
+                let Some((_, other_rises)) = set_aside.cells.get(j) else {
+                    continue;
+                };
+                let (lo, hi) = (from.max(other_from), to.min(other_to));
+                if lo >= hi {
+                    continue;
+                }
+                // away: the neighbour's own rising side holds it
+                if other_rises.contains(rise) {
+                    continue;
+                }
+                let head_on = Rise {
+                    along_v: rise.along_v,
+                    up: !rise.up,
+                };
+                if other_rises.contains(&head_on) {
+                    // (once, from the cell below the side)
+                    if rise.up {
+                        sides.push(OpenSide {
+                            u_fixed: !rise.along_v,
+                            at,
+                            lo,
+                            hi,
+                            strip: (lesser, greater),
+                        });
+                    }
+                    continue;
+                }
+                for other_rise in other_rises {
+                    let w = if other_rise.up { other_to } else { other_from };
+                    let uv = if rise.along_v {
+                        Point2::new(w, at)
+                    } else {
+                        Point2::new(at, w)
+                    };
+                    if corners.insert((key(uv.x), key(uv.y))) {
+                        corner_points.push(uv);
+                    }
+                }
+            }
+        }
+    }
+    for uv in corner_points {
+        k.check_cancelled(OP_TIGHT)?;
+        let value = directed_value(k, surface, uv, dir)?;
+        if value > best + EFF_ZERO_SQRT
+            && classify_uv(k, lb, f, uv, zone_tol)? == Some(PointClassType::Face)
+        {
+            best = value;
+        }
+    }
+    // The sides' pieces at their limits count apart from `best`, which the pieces' rules
+    // compare with, so that only values the face takes decide them.
+    let mut held = best;
+    let mut searched = 0usize;
+    for side in &sides {
+        let knots = if side.u_fixed {
+            set_aside.knots_v
+        } else {
+            set_aside.knots_u
+        };
+        let (found, bound) = side_directed_max(
+            k,
+            lb,
+            f,
+            surface,
+            zone_tol,
+            dir,
+            best,
+            knots,
+            set_aside.trims,
+            side,
+            limits,
+            &mut searched,
+        )?;
+        best = found;
+        held = held.max(bound);
+    }
+    Ok(best.max(held))
+}
+
+/// `S . dir` at `uv` of `surface`.
+fn directed_value(k: &Kernel, surface: &Surface, uv: Point2, dir: Vec3) -> Result<f64> {
+    let mut eval = SurfaceEval::with_uv(k, Some(surface), uv.x, uv.y);
+    let pos = eval_pos(&mut eval)?;
+    Ok(pos.x * dir.x + pos.y * dir.y + pos.z * dir.z)
+}
+
+/// The greatest `S . dir` at a point inside the face on `side` ([`hold_set_aside_sides`]),
+/// found as [`face_directed_max_with`] finds a cell's, in one parameter: `best` raised by
+/// values the face takes there, and a bound on the pieces left undecided (`-inf` without
+/// one). The side is divided into pieces, at a knot inside a piece ([`cell_division_knot`])
+/// else at its middle, each bounded by the control values of the row of the cell's subpatch
+/// at the side ([`cell_patch`], [`side_row_range`]), which are the isocurve's there. A piece
+/// is decided by:
+/// 1. its greatest control value is no more than `best`;
+/// 2. its middle is inside the face: its value raises `best`, and 1. is asked again;
+/// 3. its least control value, less the subpatch's rounding, is above `best` and the zone
+///    tolerance, or no trim's box meets it ([`clear_of_trims`]), so no trim crosses it, and
+///    its middle is outside the face: all of it is;
+///
+/// otherwise it is divided. A piece stops, and counts with its own bound
+/// ([`unsolved_cell_top`]), when:
+/// - its control values are level to [`EFF_ZERO_SQRT`] (its values are within that of its
+///   middle's). Its middle is then not inside the face (2. would have taken it). Outside, the
+///   piece meets the face only across a trim, whose edges the face's box holds, within the
+///   piece's level of its values there: it adds nothing (beside a trim, where 3. can't decide
+///   it, that bound would be the zone tolerance above `best`, a box looser than the face).
+///   Only a piece whose middle's classification failed is no more than the zone tolerance
+///   above `best` (else 3. would have taken it): its bound exceeds `best` by at most the zone
+///   tolerance, [`EFF_ZERO_SQRT`] and twice the subpatch's rounding, the margin 3. keeps for
+///   a trim, as a cell beside a trim does. A procedural blend's piece adds its net's
+///   certified distance from the definition, twice, as its bounds do;
+/// - it no longer divides, or is past [`SIDE_MAX_DEPTH`] or the cell limit (the pieces of
+///   every side `searched` count against `limits.max_cells` among themselves): it counts as
+///   a cell at the search's limits does, with its row's bound.
+#[allow(clippy::too_many_arguments)]
+fn side_directed_max(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    surface: &Surface,
+    zone_tol: f64,
+    dir: Vec3,
+    mut best: f64,
+    knots: &[f64],
+    trims: Option<&[[f64; 4]]>,
+    side: &OpenSide,
+    limits: SearchLimits,
+    searched: &mut usize,
+) -> Result<(f64, f64)> {
+    let rounding = patch_base(k, surface)?.and_then(sub_patch_rounding);
+    // (a procedural blend's net lies within its definition's certified bound of it)
+    let net_gap = match surface.kind() {
+        SurfaceKind::ProceduralBlend(pb) => pb.def.bound,
+        _ => 0.0,
+    };
+    let mut held = f64::NEG_INFINITY;
+    let mut pieces: Vec<(f64, f64, u32)> = vec![(side.lo, side.hi, 0)];
+    while let Some((lo, hi, depth)) = pieces.pop() {
+        k.check_cancelled(OP_TIGHT)?;
+        let (s0, s1) = side.strip;
+        let cell = if side.u_fixed {
+            Extent2d::from_bounds(s0, lo, s1, hi)
+        } else {
+            Extent2d::from_bounds(lo, s0, hi, s1)
+        };
+        let row =
+            cell_patch(k, surface, &cell)?.and_then(|patch| side_row_range(&patch, side, dir));
+        let top = row.map(|(_, most)| most + net_gap);
+        // 1.
+        if top.is_some_and(|top| top <= best + EFF_ZERO_SQRT) {
+            continue;
+        }
+        let middle = 0.5 * (lo + hi);
+        let (uv, piece) = if side.u_fixed {
+            (
+                Point2::new(side.at, middle),
+                Extent2d::from_bounds(side.at, lo, side.at, hi),
+            )
+        } else {
+            (
+                Point2::new(middle, side.at),
+                Extent2d::from_bounds(lo, side.at, hi, side.at),
+            )
+        };
+        let value = directed_value(k, surface, uv, dir)?;
+        let above = row
+            .zip(rounding)
+            .is_some_and(|((least, _), rounding)| least - net_gap - rounding > best + zone_tol);
+        let clear = trims.is_some_and(|trims| clear_of_trims(trims, &piece));
+        // (classified only where 2. or 3. can use it)
+        let class = if value > best + EFF_ZERO_SQRT || above || clear {
+            classify_uv(k, lb, f, uv, zone_tol)?
+        } else {
+            None
+        };
+        // 2.
+        if class == Some(PointClassType::Face) {
+            best = best.max(value);
+            if top.is_some_and(|top| top <= best + EFF_ZERO_SQRT) {
+                continue;
+            }
+        }
+        // 3. (`above` was asked of `best` before 2., which a middle outside leaves as it was)
+        if (above || clear) && class == Some(PointClassType::Unknown) {
+            continue;
+        }
+        let at = cell_division_knot(knots, lo, hi).unwrap_or(middle);
+        let level = row.is_some_and(|(least, most)| most - least <= EFF_ZERO_SQRT);
+        // (a piece without a subpatch divides on, as a cell does, to one that has one)
+        let exhausted = level || !(lo < at && at < hi) || depth >= SIDE_MAX_DEPTH || {
+            *searched += 1;
+            *searched > limits.max_cells
+        };
+        // A level piece whose middle is outside the face meets the face only across a trim,
+        // where the face's edges are held: its values there are within its level of theirs.
+        if level && class == Some(PointClassType::Unknown) {
+            continue;
+        }
+        if exhausted {
+            let hull = row.map(|(_, most)| most);
+            held = held.max(unsolved_cell_top(k, lb, f, surface, &cell, hull, dir)?);
+            continue;
+        }
+        pieces.push((lo, at, depth + 1));
+        pieces.push((at, hi, depth + 1));
+    }
+    Ok((best, held))
+}
+
+/// The least and greatest control value `P . dir` of the row of `patch` (a subpatch over a
+/// piece of `side`'s cell) at the side: the control points of the isocurve there, which
+/// bound it. The whole net's when the patch ends past the side (a subpatch snapped out to
+/// knots), which bounds it as well; `None` without a net, or with a weight not positive or a
+/// NaN.
+fn side_row_range(patch: &BSplineSurface, side: &OpenSide, dir: Vec3) -> Option<(f64, f64)> {
+    let control = patch.control_point_net().ok()?;
+    let (nu, nv) = (control.u_count, control.v_count);
+    if nu == 0 || nv == 0 || control.points.len() != nu * nv {
+        return None;
+    }
+    if !control.weights.is_empty()
+        && (control.weights.len() != control.points.len()
+            || control.weights.iter().any(|w| !is_positive(*w)))
+    {
+        return None;
+    }
+    // (`copy_sub_patch` ends a subpatch at the cell's own bound where it does not snap to a
+    // knot past it; a patch past the side is bounded by its whole net)
+    let domain = patch.natural_uv_domain();
+    let end = if side.u_fixed {
+        domain.max().x
+    } else {
+        domain.max().y
+    };
+    // (the row at the side: `i = nu - 1` along u, or `j = nv - 1` along v. A patch past the
+    // side, a face's domain overhanging its surface's or a knot snapped to, is bounded by
+    // its whole net: its greatest is the side's, the strip rising toward the side, and its
+    // least only weaker, so 3. and the level test decide less there.)
+    let whole = end != side.at;
+    let (is, js) = match (whole, side.u_fixed) {
+        (true, _) => (0..nu, 0..nv),
+        (false, true) => (nu - 1..nu, 0..nv),
+        (false, false) => (0..nu, nv - 1..nv),
+    };
+    let mut range: Option<(f64, f64)> = None;
+    for i in is {
+        for j in js.clone() {
+            let p = control.points.get(i * nv + j)?;
+            let value = p.x * dir.x + p.y * dir.y + p.z * dir.z;
+            if value.is_nan() {
+                return None;
+            }
+            range = Some(range.map_or((value, value), |(lo, hi)| (lo.min(value), hi.max(value))));
+        }
+    }
+    range
 }
 
 /// What the enclosure of a surface's definition ([`NetSurface::partials`]) proves of
@@ -2196,9 +2659,11 @@ fn net_cell(net: &NetSurface, cell: &Extent2d, dir: Vec3) -> Result<Option<NetCe
 /// 3. its least value exceeds `best`: the cell lies in one region above `best`, which no
 ///    point of the face's boundary reaches, so the region is wholly outside the face (the
 ///    point of 2 says outside);
-/// 4. `S . dir` is monotone over it ([`cell_monotone`]): the face's highest point in it is
-///    on the face's boundary or on the cell's own sides, which `best` and the neighbouring
-///    cells hold;
+/// 4. `S . dir` is monotone over it ([`cell_rises`]): the face's highest point in it is
+///    on the face's boundary or on a side it rises toward, which `best` and the
+///    neighbouring cells hold, save where the neighbour rises toward it too or passes it
+///    round a corner: those sides and corners are searched after the cells
+///    ([`hold_set_aside_sides`], #16356);
 ///
 /// otherwise the cell is divided ([`cell_division`]: at the knots inside it, a way within
 /// one span left whole while the other has a knot inside, else at its middles; WR-651).
@@ -2289,7 +2754,7 @@ fn face_directed_max_with<'b>(
     // procedural blend's or a ball patch's net too, as the fork's are kinds of
     // SmBSplineSurface), not only of the surfaces with a B-spline box
     // ([`has_b_spline_box`]): a rational subpatch is read monotone only within one span
-    // ([`patch_monotone`]), and a cell over a knot of the net halved at its middles alone
+    // ([`patch_rises`]), and a cell over a knot of the net halved at its middles alone
     // never comes to lie within one span (WR-651). Along a trim the surface runs past,
     // a blend's cells on its net's knot lines then stayed undecided to the depth and cell
     // limits, an exact solve each, and counted with the solver's greatest outside the
@@ -2360,6 +2825,26 @@ fn face_directed_max_with<'b>(
         .map_or(*uv_domain, |t| trims_domain(t, uv_domain));
     let mut cells: Vec<(Extent2d, u32)> = vec![(start, 0)];
     let mut divided = 0usize;
+    // The cells set aside as monotone (4.), with the ways each rises. Without the trims' box,
+    // the start cell is the face's domain, whose ends along a way the surface closes over
+    // them are one side (#16356).
+    let wrap = |param: SurfParamType, lo: f64, hi: f64| -> Result<Option<(f64, f64)>> {
+        if trims.is_some() {
+            return Ok(None);
+        }
+        Ok(surface
+            .is_closed(k, &start, param, None, false)?
+            .0
+            .then_some((lo, hi)))
+    };
+    let mut set_aside = SetAside {
+        cells: Vec::new(),
+        trims: trims.as_deref(),
+        knots_u: &knots_u,
+        knots_v: &knots_v,
+        wrap_u: wrap(SurfParamType::U, start.min().x, start.max().x)?,
+        wrap_v: wrap(SurfParamType::V, start.min().y, start.max().y)?,
+    };
     while let Some((cell, depth)) = cells.pop() {
         k.check_cancelled(OP_TIGHT)?;
         // For a unit-axis direction, S . dir <= hull(B) + extraction rounding +
@@ -2446,11 +2931,16 @@ fn face_directed_max_with<'b>(
         // (a cell whose subpatch or enclosure gives no solution, its greatest value on its
         // sides, is left to the tests below and its parts, as one whose greatest is outside
         // the face)
-        let monotone = match &patch {
-            Some((patch, _)) => patch_monotone(patch, dir),
-            None => enclosed.is_some_and(|c| c.monotone) || cell_monotone(k, surface, &cell, dir)?,
+        // 4. The ways the cell rises are kept: its rising sides are held after the search
+        // ([`hold_set_aside_sides`], #16356). An offset's enclosure tells only that it is
+        // monotone, not which way, and its sides are left to its neighbours.
+        let rises = match &patch {
+            Some((patch, _)) => patch_rises(patch, dir),
+            None if enclosed.is_some_and(|c| c.monotone) => continue,
+            None => cell_rises(k, surface, &cell, dir)?,
         };
-        if monotone {
+        if !rises.is_empty() {
+            set_aside.cells.push((cell, rises));
             continue;
         }
         let exhausted = depth >= limits.max_depth || {
@@ -2511,7 +3001,7 @@ fn face_directed_max_with<'b>(
             }
         }
     }
-    Ok(best)
+    hold_set_aside_sides(k, lb, f, surface, zone_tol, dir, best, limits, &set_aside)
 }
 
 // ---- classification curves ----------------------------------------------------------------
@@ -3642,6 +4132,26 @@ fn into_loop_period(
     ))
 }
 
+/// Whether `point` lies within `tol` of `curve` over `interval`. A failing drop is no drop.
+fn lies_on(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    point: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let drop = curve.drop_point(
+        k,
+        interval,
+        point,
+        None,
+        tol,
+        None,
+        SolverOperation::Intersect,
+    );
+    Ok(ignored(drop)?.is_some_and(|d| d.success))
+}
+
 /// `SmFace::SectorClassifyCurveOn`: classifies the interval of a curve on face `f`
 /// that crosses the face boundary at an edge (both edge uses the same) or a vertex
 /// (two neighbouring edge uses of a loop) as inside or outside the face sector the
@@ -3991,8 +4501,24 @@ pub fn sector_classify_curve_on(
             (0.0, 0.0, 0.0)
         };
 
-        // If the sector is too small then we can't classify it as inside.
-        if ang_eu1_eu2 < EFF_ZERO_SQRT * 1000.0 {
+        // If the sector is too small then we can't classify it as inside. Not upstream
+        // (#10564): the sector runs from EU1's tangent towards its binormal up to EU2's, so two
+        // tangents a hair apart bound either a sliver (EU2 leaning to the binormal's side) or
+        // all the turn but one (leaning away: the material round the tip of a sketch's sliver
+        // notch), which upstream's unsigned angle took for a sliver and read as outside from
+        // every direction. Only a decisive lean away is the turn: against the binormal's part
+        // square to EU1's tangent (after the first round the tangent is a secant, no longer
+        // square to the binormal), the lean must pass the rounding floor and half the angle's
+        // sine (for tangents in one plane it is the whole sine); collinear tangents, rounding
+        // and tangents out of that plane keep upstream's reading.
+        let reflex = match (tan1.unitize(), eu2_pv[1].unitize()) {
+            (Ok(t1), Ok(t2)) => (bin1 - t1 * bin1.dot(t1)).unitize().is_ok_and(|square| {
+                let lean = square.dot(t2);
+                lean < -EFF_ZERO && lean < -0.5 * det::sin(ang_eu1_eu2)
+            }),
+            _ => false,
+        };
+        if ang_eu1_eu2 < EFF_ZERO_SQRT * 1000.0 && !reflex {
             inside = false;
         }
 
@@ -4289,6 +4815,7 @@ pub fn sector_classify_curve_on(
             cont = PointContainment::Outside;
         }
 
+        let mut reading = None;
         if cont == PointContainment::Inside && c.orientation == OrientType::Same {
             let own = step_uv.distance(sector_uv);
             let nearest_other = others
@@ -4298,10 +4825,7 @@ pub fn sector_classify_curve_on(
             if nearest_other == own {
                 return Ok(own_reading);
             }
-            res.inside = own < nearest_other;
-            res.possible_problem = false;
-            res.problem = ClassifyProblem::None;
-            return Ok(res);
+            reading = Some(own < nearest_other);
         } else if cont == PointContainment::Outside {
             // The face lies on the left of its loops, so a point that a hole (an inner
             // loop measured clockwise) does not wind around is in the face, provided
@@ -4310,8 +4834,9 @@ pub fn sector_classify_curve_on(
             // orientation, and upstream takes it for outside the face, so a curve
             // leaving a vertex of a hole into the face was classified out of it. Every
             // other reading keeps upstream's: outside. (`compute_loop_orientation` runs
-            // at most once per call: both branches return.)
+            // once per such reading.)
             // (A loop whose place in the face cannot be read is taken for the outer.)
+            let mut held = false;
             let inner = matches!(loopuse::is_outer_loop(b, loop1), Ok(false));
             if c.orientation != OrientType::Opposite && inner {
                 let loop_orientation = match crate::topology::face::p3::compute_loop_orientation(
@@ -4321,23 +4846,27 @@ pub fn sector_classify_curve_on(
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => OrientType::Unknown,
                 };
-                let held = loop_orientation == OrientType::Opposite
+                held = loop_orientation == OrientType::Opposite
                     && match holds_point_beside_hole(k, b, f, loop1, step_uv, xsect_tol) {
                         Ok(h) => h,
                         Err(e) if e.is_unported_or_cancelled() => return Err(e),
                         Err(_) => false,
                     };
-                if held {
-                    res.inside = true;
-                    res.possible_problem = false;
-                    res.problem = ClassifyProblem::None;
-                    return Ok(res);
-                }
             }
-            res.inside = false;
-            res.possible_problem = false;
-            res.problem = ClassifyProblem::None;
-            return Ok(res);
+            reading = Some(held);
+        }
+
+        // Not upstream (#21178): `ContainsUVPoint` resolves an edge only to its own tolerance,
+        // so a side read within the curve's intersection tolerance of an edge proves nothing.
+        if let Some(inside) = reading {
+            res.inside = inside;
+            if !lies_on(k, &eu1_curve, &ivl_eu1, crv_pt, xsect_tol)?
+                && !lies_on(k, &eu2_curve, &ivl_eu2, crv_pt, xsect_tol)?
+            {
+                res.possible_problem = false;
+                res.problem = ClassifyProblem::None;
+                return Ok(res);
+            }
         }
 
         // Otherwise, try again with a bigger stepoff.
@@ -4352,11 +4881,14 @@ mod tests {
     use super::*;
     use crate::curve::line::BoundedLineOptions;
     use crate::intersect::point_class::ClassObjectKind;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::b_spline_surface::BSplineSurface;
+    use crate::nurbs::crv_basic::Curve as NurbCurve;
     use crate::nurbs::math::{CPoint, NOW};
     use crate::nurbs::srf_basic::Surface as NurbSurface;
     use crate::primitive::api_trim_ops::trim_surface_with_3d_curves;
     use crate::surface::plane::Plane;
+    use crate::topology::face::p4::{find_vertex_sector, FindVertexSectorArgs, VertexSector};
     use crate::topology::{
         Edge, Edgeuse, EdgeuseOwner, Face, Faceuse, FaceuseId, Loop, Loopuse, LoopuseId,
         LoopuseStart, Vertex, VertexId, Vertexuse, VertexuseId, VertexuseOwner,
@@ -4539,6 +5071,214 @@ mod tests {
         assert!((bx.min().y + 10.0).abs() <= 1e-9 && (bx.max().y - 10.0).abs() <= 1e-9);
     }
 
+    /// A face on `surface` over `dom` made by `MakeFaceWithCurves` from one UV loop through
+    /// `corners` (counter-clockwise), each side a line.
+    fn face_from_uv_polygon(
+        k: &mut Kernel,
+        surface: Surface,
+        dom: &Extent2d,
+        corners: &[(f64, f64)],
+    ) -> (Brep, FaceId) {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        let at = |(u, v): (f64, f64)| Point3::new(u, v, 0.0);
+        let n = corners.len();
+        let uv = (0..n)
+            .map(|i| {
+                Curve::from(
+                    BSplineCurve::create_line_segment(2, at(corners[i]), at(corners[(i + 1) % n]))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let input = FaceCurvesInput {
+            loops: vec![n],
+            curves_3d: None,
+            uv_curves: Some(uv),
+            orientations: vec![OrientType::Same; n],
+            loop_points: Vec::new(),
+        };
+        let mut b = Brep::new_with_infinite_region().unwrap();
+        let region = b.infinite_region();
+        let made = {
+            let mut state = ArenaNotifyState::new(&b);
+            let this_face = |face| arena_identity(CacheObject::Face(face));
+            let mut env = state.env(None);
+            make_face_with_curves(
+                k,
+                &mut b,
+                region,
+                input,
+                surface,
+                dom,
+                OrientType::Same,
+                None,
+                &this_face,
+                &mut env,
+            )
+            .unwrap()
+        };
+        (b, made.face.unwrap())
+    }
+
+    /// The height field `z = t(u) g(v)` over the unit square (`x = u`, `y = v`) of #16356's
+    /// tests: a tent `t` (degree 1, 0 at u = 0 and 1, 1 at the C0 knot u = 1/2) and a quintic
+    /// `g` with control values `g`, trimmed to the polygon `corners` (counter-clockwise).
+    /// Returns the box top of the face.
+    fn ridge_face_top(g: [f64; 6], corners: &[(f64, f64)]) -> f64 {
+        let tent = [0.0, 1.0, 0.0];
+        let net: Vec<Vec<CPoint>> = (0..3)
+            .map(|i| {
+                (0..6)
+                    .map(|j| {
+                        let (x, y) = (0.5 * f64::from(i as u8), f64::from(j as u8) / 5.0);
+                        CPoint::new(x, y, tent[i] * g[j], NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots_u = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let knots_v = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        let nurb = NurbSurface::new(net, 1, 5, knots_u, knots_v).unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        let mut k = Kernel::default();
+        let dom = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let (b, f) = face_from_uv_polygon(&mut k, surface, &dom, corners);
+        calculate_tight_bounding_box(&k, &b, f).unwrap().max().z
+    }
+
+    /// #16356's ridge: `g` rises to 1.2791354208441552 at v = 0.20863 (exact in rationals),
+    /// dips and rises to 1.45 near v = 0.89.
+    const RIDGE: [f64; 6] = [0.2, 2.8, 0.2, 0.2, 2.2, 1.2];
+
+    /// #16356: a cell set aside as monotone (4.) leaves its rising side to the cell beyond
+    /// it, which may have been set aside rising toward the same side. On [`RIDGE`] the face is
+    /// the square `[0.05, 0.95]^2` with a notch from its top side down to (0.5, 0.62) that
+    /// takes the higher peak out, so its own highest point is the lower one, inside it: its
+    /// edges reach only 1.0214. Both cells beside the ridge rise toward it in u and their
+    /// greatest is in the notch, so both were set aside and the box ended at the edges'.
+    /// Mirrored in v (the notch from the bottom side), the ridge outside the face is searched
+    /// from its other end, and its points there, up to 1.45, must not count.
+    #[test]
+    fn tight_box_finds_a_peak_on_a_ridge_between_two_monotone_cells() {
+        let peak = 1.279_135_420_844_155;
+        // (the bottom or top side has a vertex on the ridge, so that no edge crosses the crease)
+        let notched_top = [
+            (0.05, 0.05),
+            (0.5, 0.05),
+            (0.95, 0.05),
+            (0.95, 0.95),
+            (0.75, 0.95),
+            (0.5, 0.62),
+            (0.25, 0.95),
+            (0.05, 0.95),
+        ];
+        let mut mirrored = RIDGE;
+        mirrored.reverse();
+        let notched_bottom = [
+            (0.05, 0.05),
+            (0.25, 0.05),
+            (0.5, 0.38),
+            (0.75, 0.05),
+            (0.95, 0.05),
+            (0.95, 0.95),
+            (0.5, 0.95),
+            (0.05, 0.95),
+        ];
+        for (g, corners) in [(RIDGE, &notched_top), (mirrored, &notched_bottom)] {
+            let top = ridge_face_top(g, corners);
+            // (a piece is set aside within EFF_ZERO_SQRT of `best`, as a cell is)
+            assert!(
+                top >= peak - EFF_ZERO_SQRT,
+                "{g:?}: box top {top} below the face's peak {peak}"
+            );
+            assert!(
+                top <= peak + EFF_ZERO_SQRT,
+                "{g:?}: box top {top} above the face's peak {peak}"
+            );
+        }
+    }
+
+    /// #16356: the face of [`RIDGE`] cut to `v >= 0.45` below the notch holds the ridge only
+    /// from v = 0.45 (0.979) down through its dip and up to the notch's tip at v = 0.62
+    /// (1.0212): its highest point is on the notch's side, 1.0213745651426607 (exact in
+    /// rationals) at a quarter of the way up it, which its fitted edge takes to 1.02137397.
+    /// The ridge rises on in the notch to 1.45, outside the face: searched, it adds nothing,
+    /// and the box is the edges' as before.
+    #[test]
+    fn a_ridge_that_rises_on_outside_the_face_adds_nothing() {
+        let corners = [
+            (0.05, 0.45),
+            (0.5, 0.45),
+            (0.95, 0.45),
+            (0.95, 0.95),
+            (0.75, 0.95),
+            (0.5, 0.62),
+            (0.25, 0.95),
+            (0.05, 0.95),
+        ];
+        let top = ridge_face_top(RIDGE, &corners);
+        let side = 1.021_374_565_142_660_7;
+        // (its fitted edge holds the side to within 1e-6; the trims' boxes clear the ridge in
+        // the notch, so no piece of it counts)
+        assert!(
+            top >= side - 1e-6,
+            "box top {top} below the notch's side {side}"
+        );
+        assert!(
+            top <= side + EFF_ZERO_SQRT,
+            "box top {top} above the notch's side {side}"
+        );
+    }
+
+    /// #16356: four cells set aside round a corner, each rising toward the next one's side
+    /// across it (left to right below, then up, then right to left above, then down), pass
+    /// their highest points on round the corner and back: only the corner holds them. The
+    /// crowned face peaks at 4 there, at the middle of its square; the four cells are its
+    /// quarters, and the corner counts. Rising away from the sides instead (each toward the
+    /// outside), the cells hold their own points and nothing is searched.
+    #[test]
+    fn cells_that_pass_their_sides_round_a_corner_hold_it() {
+        let (k, b, f) = crowned_trimmed_face(0.0);
+        let surface = b.face(f).unwrap().surface.clone().unwrap();
+        let mut lb: LazyBrep<'_> = (&b).into();
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let limits = SearchLimits {
+            max_depth: FACE_EXTREME_MAX_DEPTH,
+            max_cells: FACE_EXTREME_MAX_CELLS,
+        };
+        let quarter = |u0: f64, v0: f64| Extent2d::from_bounds(u0, v0, u0 + 10.0, v0 + 10.0);
+        let rise = |along_v: bool, up: bool| vec![Rise { along_v, up }];
+        let set_aside = |cells: Vec<(Extent2d, Vec<Rise>)>| SetAside {
+            cells,
+            trims: None,
+            knots_u: &[],
+            knots_v: &[],
+            wrap_u: None,
+            wrap_v: None,
+        };
+        let round = set_aside(vec![
+            (quarter(-10.0, -10.0), rise(false, true)),
+            (quarter(0.0, -10.0), rise(true, true)),
+            (quarter(0.0, 0.0), rise(false, false)),
+            (quarter(-10.0, 0.0), rise(true, false)),
+        ]);
+        let top =
+            hold_set_aside_sides(&k, &mut lb, f, &surface, 1e-6, up, 0.0, limits, &round).unwrap();
+        assert!((top - 4.0).abs() <= 1e-9, "z max {top}");
+        let outward = set_aside(vec![
+            (quarter(-10.0, -10.0), rise(false, false)),
+            (quarter(0.0, -10.0), rise(false, true)),
+            (quarter(0.0, 0.0), rise(true, true)),
+            (quarter(-10.0, 0.0), rise(true, true)),
+        ]);
+        let top = hold_set_aside_sides(&k, &mut lb, f, &surface, 1e-6, up, 0.0, limits, &outward)
+            .unwrap();
+        assert_eq!(top, 0.0);
+    }
+
     /// A rational single-span patch (degree 2 in u, 1 in v) of the quarter cylinder of
     /// radius 1 about the z axis (z = v): control points `(1, 0)`, `(mid_x, mid_y)`, `(0, 1)`
     /// along u with weights `[1, sqrt(2)/2, 1]` (homogeneous `(w x, w y, w z, w)`).
@@ -4561,23 +5301,27 @@ mod tests {
     }
 
     /// The cylinder's rational patch is monotone along its axis (`S . z = v` rises over
-    /// the whole cell), so [`cell_monotone`] settles a cell there.
+    /// the whole cell), so [`cell_rises`] settles a cell there.
     #[test]
     fn rational_cylinder_patch_is_monotone_along_its_axis() {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(1.0, 1.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(cell_monotone(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0)).unwrap());
+        assert!(!cell_rises(&k, &patch, &cell, Vec3::new(0.0, 0.0, 1.0))
+            .unwrap()
+            .is_empty());
     }
 
     /// With the middle control point raised to `(2, 2)`, `S . x` rises then falls along u
-    /// (control values 1, 2, 0): no cell of it is settled by [`cell_monotone`].
+    /// (control values 1, 2, 0): no cell of it is settled by [`cell_rises`].
     #[test]
     fn rational_patch_with_raised_middle_is_not_monotone_along_x() {
         let k = Kernel::default();
         let patch = quarter_cylinder_patch(2.0, 2.0);
         let cell = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-        assert!(!cell_monotone(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0)).unwrap());
+        assert!(cell_rises(&k, &patch, &cell, Vec3::new(1.0, 0.0, 0.0))
+            .unwrap()
+            .is_empty());
     }
 
     /// The face of the offset by `0.5` of [`quarter_cylinder_patch`] (an offset surface: a
@@ -4813,7 +5557,11 @@ mod tests {
         // B-spline base of the cone-kind surface (rule 4 of the search).
         let face = brep.face(side).unwrap();
         let surface = face.surface.as_ref().unwrap();
-        assert!(cell_monotone(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0)).unwrap());
+        assert!(
+            !cell_rises(&k, surface, &face.uv_domain, Vec3::new(0.0, 0.0, 1.0))
+                .unwrap()
+                .is_empty()
+        );
         let bx = calculate_tight_bounding_box(&k, &brep, side).unwrap();
         let (lo, hi) = (bx.min(), bx.max());
         for (got, want) in [
@@ -5137,7 +5885,7 @@ mod tests {
             .unwrap()
         };
         let line = || {
-            crate::nurbs::b_spline_curve::BSplineCurve::create_line_segment(
+            BSplineCurve::create_line_segment(
                 3,
                 Point3::new(0.0, 0.0, 0.0),
                 Point3::new(1.0, 0.0, 0.0),
@@ -5698,6 +6446,347 @@ mod tests {
                 problem: ClassifyProblem::None,
             }
         );
+    }
+
+    // #21178: [`sector_classify_curve_on`]'s loop-containment retry takes the side of a point
+    // only once it is more than the intersection tolerance off both of the sector's edges.
+    //
+    // The face is the unit square on `z = 0` (edges and vertices to 1e-6), and the vertex is its
+    // corner (1, 0), between the edge use along the bottom (into the vertex) and the one up the
+    // right side (out of it). Each curve is a polyline (degree 1, parametrised by length) that
+    // leaves the corner along the bottom edge, 2.5e-5 off it (inside the 4.1e-5 intersection
+    // tolerance: 1e-6 for the edge, 4e-5 for the curve, but past the edge's own), over arc length
+    // 1e-3 to 2e-2, and then turns square off it, out of the face or into it. Part 1 sees the
+    // secants toggle (or runs out of curve), so the retry runs.
+
+    /// The curve's tolerance.
+    const CURVE_TOL: f64 = 4e-5;
+    /// How far the curve runs off the bottom edge before it turns.
+    const OFF: f64 = 2.5e-5;
+
+    /// The polyline through `(x, y)` on `z = 0`, its parameter the arc length.
+    fn polyline(points: &[(f64, f64)]) -> Curve {
+        let mut knots = vec![0.0, 0.0];
+        let mut s = 0.0;
+        for w in points.windows(2) {
+            s += det::hypot(w[1].0 - w[0].0, w[1].1 - w[0].1);
+            knots.push(s);
+        }
+        knots.push(s);
+        let pw = points
+            .iter()
+            .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+            .collect();
+        Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 1, knots).unwrap(),
+            3,
+            false,
+        ))
+    }
+
+    /// A curve from the corner (1, 0) along the bottom edge, `side` × 2.5e-5 off it (+1 into the
+    /// face), then square off it to `side_after` × 0.1.
+    fn hugging(side: f64, side_after: f64) -> Curve {
+        polyline(&[
+            (1.0, 0.0),
+            (0.999, side * OFF),
+            (0.98, side * OFF),
+            (0.98, side * OFF + side_after * 0.1),
+        ])
+    }
+
+    /// The square with its vertices' vertex uses listed (`square` leaves them to the edge uses),
+    /// trimmed from the plane over `[-1, 2]^2` (the same parameters), so that a point beside the
+    /// square drops to its own UV point, not onto the square's edge.
+    fn square_with_vertexuses(b: &mut Brep) -> FaceId {
+        let f = square(b, 0.0);
+        let wide = Extent2d::from_bounds(-1.0, -1.0, 2.0, 2.0);
+        b.face_mut(f).unwrap().surface = Some(Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &wide,
+        )));
+        for i in 0..4 {
+            b.vertex_mut(VertexId::from_index(i)).unwrap().vertexuses =
+                vec![VertexuseId::from_index(i)];
+        }
+        f
+    }
+
+    /// [`sector_classify_curve_on`] at the corner (1, 0), as `FindVertexSector` asks it.
+    fn classify(curve: &Curve) -> SectorClass {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square_with_vertexuses(&mut b);
+        let input = SectorClassifyInput {
+            eu1: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(1),
+                param: 0.0,
+                zone_tol_3d: 1e-6,
+                orientation: OrientType::Same,
+            },
+            eu2: SectorEdgeuse {
+                edgeuse: EdgeuseId::from_index(0),
+                param: 1.0,
+                zone_tol_3d: 1e-6,
+                orientation: OrientType::Opposite,
+            },
+            curve,
+            curve_interval: curve.natural_interval(),
+            curve_orientation: OrientType::Same,
+            curve_zone_tol_3d: CURVE_TOL,
+            on_singularity: false,
+            singularity_uv: Point2::new(0.0, 0.0),
+            uv_space_okay: true,
+        };
+        sector_classify_curve_on(&k, &mut b, f, &input).unwrap()
+    }
+
+    /// [`find_vertex_sector`] at the corner (1, 0), the entry booleans' make-edge and the B-rep
+    /// make-edge paths use.
+    fn vertex_sector(curve: &Curve) -> VertexSector {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square_with_vertexuses(&mut b);
+        let ivl = curve.natural_interval();
+        find_vertex_sector(
+            &k,
+            &mut b,
+            f,
+            FindVertexSectorArgs {
+                vertex: VertexId::from_index(1),
+                curve,
+                uv_curve: None,
+                param_at_vertex: ivl.min(),
+                param_ivl_end: ivl.max(),
+                orientation: OrientType::Same,
+                zone_tol_3d: CURVE_TOL,
+                validate_sector: true,
+                uv_space_okay: true,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A curve that runs 2.5e-5 inside the bottom edge and then leaves the face: outside, with no
+    /// doubt. Before, the first point past the edge's own tolerance was read inside and certified.
+    #[test]
+    fn a_curve_within_tolerance_inside_an_edge_that_then_leaves_is_outside() {
+        let r = classify(&hugging(1.0, -1.0));
+        assert_eq!(
+            r,
+            SectorClass {
+                inside: false,
+                possible_problem: false,
+                problem: ClassifyProblem::None,
+            }
+        );
+    }
+
+    /// The mirror: 2.5e-5 outside the bottom edge, then into the face: inside, with no doubt.
+    #[test]
+    fn a_curve_within_tolerance_outside_an_edge_that_then_enters_is_inside() {
+        let r = classify(&hugging(-1.0, 1.0));
+        assert_eq!(
+            r,
+            SectorClass {
+                inside: true,
+                possible_problem: false,
+                problem: ClassifyProblem::None,
+            }
+        );
+    }
+
+    /// The same two curves through `FindVertexSector`: no sector for the one that leaves, the
+    /// corner's for the one that enters.
+    #[test]
+    fn find_vertex_sector_takes_the_side_the_curve_leaves_to() {
+        let out = vertex_sector(&hugging(1.0, -1.0));
+        assert_eq!(out.vertexuse, None, "{out:?}");
+        assert!(!out.possible_problem, "{out:?}");
+        let into = vertex_sector(&hugging(-1.0, 1.0));
+        assert_eq!(into.vertexuse, Some(VertexuseId::from_index(1)), "{into:?}");
+        assert!(!into.possible_problem, "{into:?}");
+    }
+
+    /// A curve that never parts from the edge (2.5e-5 inside it to its end, 0.1 on): the reading
+    /// is still inside, the farthest point's, but it is no proof, and the doubt stands.
+    #[test]
+    fn a_curve_that_never_parts_from_an_edge_keeps_its_doubt() {
+        let r = classify(&polyline(&[(1.0, 0.0), (0.999, OFF), (0.9, OFF)]));
+        assert!(r.inside, "{r:?}");
+        assert!(r.possible_problem, "{r:?}");
+        assert_ne!(r.problem, ClassifyProblem::None, "{r:?}");
+    }
+
+    /// The straight-line segment from `a` to `c` on z = 0, a 3D (`dim` 3) or UV (`dim` 2) curve.
+    fn segment(a: (f64, f64), c: (f64, f64), dim: u64) -> Curve {
+        Curve::from(
+            Line::create_line_segment(
+                dim,
+                Point3::new(a.0, a.1, 0.0),
+                Point3::new(c.0, c.1, 0.0),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The square [-0.5, 0.5]^2 on z = 0 with a sliver notch cut in from its right side to the
+    /// vertex (0, 0): its sides run from (0, 0) to (0.5, ±7e-6), 2.8e-5 rad apart, under the
+    /// 1e-3 rad of the "too small" rule. One counterclockwise loop of line edges from vertex 0 at
+    /// (0, 0), each vertex use listed, tolerances 1e-6.
+    fn notched_square(b: &mut Brep) -> FaceId {
+        let corners = [
+            (0.0, 0.0),
+            (0.5, 7e-6),
+            (0.5, 0.5),
+            (-0.5, 0.5),
+            (-0.5, -0.5),
+            (0.5, -0.5),
+            (0.5, -7e-6),
+        ];
+        let n = 7u32;
+        let s = b.add_shell().unwrap();
+        let dom = Extent2d::from_bounds(-1.0, -1.0, 1.0, 1.0);
+        let plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &dom,
+        );
+        let f = b
+            .add_face_record(Face {
+                surface: Some(Surface::from(plane)),
+                faceuse: Some(FaceuseId::from_index(0)),
+                uv_domain: dom,
+                tolerance: 1e-6,
+                ..Face::new(s)
+            })
+            .unwrap();
+        for &(x, y) in &corners {
+            b.add_vertex_record(Vertex {
+                point: Point3::new(x, y, 0.0),
+                tolerance: 1e-6,
+                ..Vertex::default()
+            })
+            .unwrap();
+        }
+        b.add_faceuse_record(Faceuse {
+            shell: Some(s),
+            face: Some(f),
+            mate: None,
+            orientation: OrientType::Same,
+            loopuses: vec![LoopuseId::from_index(0)],
+            ..Faceuse::default()
+        })
+        .unwrap();
+        b.add_loopuse_record(Loopuse {
+            faceuse: Some(FaceuseId::from_index(0)),
+            loop_: Some(LoopId::from_index(0)),
+            mate: None,
+            start: LoopuseStart::Edgeuse(Some(EdgeuseId::from_index(0))),
+            ..Loopuse::default()
+        })
+        .unwrap();
+        b.add_loop_record(Loop {
+            face: f,
+            edges: Vec::new(),
+            loopuse: Some(LoopuseId::from_index(0)),
+        })
+        .unwrap();
+        for i in 0..n {
+            let a = corners[i as usize];
+            let c = corners[((i + 1) % n) as usize];
+            b.add_edge_record(Edge {
+                vertices: [VertexId::from_index(i), VertexId::from_index((i + 1) % n)],
+                edgeuses: vec![EdgeuseId::from_index(i)],
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                tolerance: 1e-6,
+                curve: Some(segment(a, c, 3)),
+            })
+            .unwrap();
+            b.add_edgeuse_record(Edgeuse {
+                edge: Some(EdgeId::from_index(i)),
+                owner: EdgeuseOwner::Loopuse(Some(LoopuseId::from_index(0))),
+                ccw: Some(EdgeuseId::from_index((i + 1) % n)),
+                cw: Some(EdgeuseId::from_index((i + n - 1) % n)),
+                vertexuse: Some(VertexuseId::from_index(i)),
+                orientation: OrientType::Same,
+                uv_trim_curve: Some(segment(a, c, 2)),
+                ..Edgeuse::default()
+            })
+            .unwrap();
+            b.add_vertexuse_record(Vertexuse {
+                vertex: Some(VertexId::from_index(i)),
+                owner: VertexuseOwner::Edgeuse(Some(EdgeuseId::from_index(i))),
+                ..Vertexuse::default()
+            })
+            .unwrap();
+        }
+        for i in 0..n {
+            b.vertex_mut(VertexId::from_index(i)).unwrap().vertexuses =
+                vec![VertexuseId::from_index(i)];
+        }
+        f
+    }
+
+    /// [`find_vertex_sector`] at the notch's tip of [`notched_square`] for the segment from the
+    /// tip to `to`: the tip's vertex use when it runs into the face.
+    fn notch_tip_sector(to: (f64, f64), uv_space_okay: bool) -> Option<VertexuseId> {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = notched_square(&mut b);
+        let curve = segment((0.0, 0.0), to, 3);
+        let ivl = curve.natural_interval();
+        find_vertex_sector(
+            &k,
+            &mut b,
+            f,
+            FindVertexSectorArgs {
+                vertex: VertexId::from_index(0),
+                curve: &curve,
+                uv_curve: None,
+                param_at_vertex: ivl.min(),
+                param_ivl_end: ivl.max(),
+                orientation: OrientType::Same,
+                zone_tol_3d: 1e-5,
+                validate_sector: true,
+                uv_space_okay,
+            },
+        )
+        .unwrap()
+        .vertexuse
+    }
+
+    /// The face lies all round the tip of a sliver notch but the notch (#10564): a curve leaving
+    /// the tip in any direction but into the notch runs into the face, whose sector there is the
+    /// whole turn less 2.8e-5 rad; one into the notch, between its sides, does not. The
+    /// "too small to be inside" rule took the unsigned angle between the notch's sides, so it
+    /// read the turn as the sliver and left every direction outside.
+    #[test]
+    fn the_turn_round_a_sliver_notchs_tip_is_inside_and_the_notch_is_not() {
+        let tip = Some(VertexuseId::from_index(0));
+        for uv in [true, false] {
+            for to in [
+                (-0.3, 0.0),
+                (0.0, 0.3),
+                (0.0, -0.3),
+                (0.3, 0.17),
+                (0.3, 0.016),
+                (0.3, -0.0026),
+            ] {
+                assert_eq!(notch_tip_sector(to, uv), tip, "{to:?}, uv {uv}");
+            }
+            assert_eq!(
+                notch_tip_sector((0.3, 0.0), uv),
+                None,
+                "into the notch, uv {uv}"
+            );
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq)]

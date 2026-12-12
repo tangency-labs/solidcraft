@@ -2,9 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Region2;
 use serde::Serialize;
 use serde_json::Value;
-use solidcore_record::Region2;
 use solidcraft_doc::drawing::hatch::Pattern;
 use solidcraft_doc::drawing::{Drawing, FillPaint, FillRegionStatus, PatternSnapshot, ResolvedSketchFill, SketchFill};
 use solidcraft_doc::ids;

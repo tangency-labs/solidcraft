@@ -37,8 +37,8 @@
 //! one of its trims' `B` exceeds `o` (the raise was needed for the enclosure; `B` is an upper
 //! bound, so this argues rather than proves that `o` was short), for a vertex `o` does not
 //! cover an edge end that `n` does. One raise is upstream's margin instead, in the units and
-//! numbers [`VERTEX_MARGIN`] pins: a vertex at twice its gap to its edge uses' starts, to the
-//! bit (`topology::face::p3`'s UV trim gaps, which the stitch reaches while it edits since
+//! numbers [`VERTEX_MARGIN`] pins: a vertex at twice its gap to its edge uses' starts, padded
+//! by the kernel's `GAP_REMEASURE_ULPS`, to the bit (`topology::face::p3`'s UV trim gaps, which the stitch reaches while it edits since
 //! WR-732's retirement, #18934), still covering every end ([`vertex_is_twice_its_end_gap`]).
 
 use solidcore::curve::curve::p2::CurveKind;
@@ -1131,9 +1131,12 @@ const VERTEX_MARGIN: &[(&str, usize)] = &[("heal.stitch_p1", 24), ("heal.stitch_
 
 /// Whether `n` is upstream's margin on the gap of `v`, bit for bit as the kernel computes
 /// it: `topology::face::p3`'s UV trim gaps with `adjust_tolerances` raise a vertex below
-/// `2 gap` to `2 gap`, `gap` the distance from its point to the 3D point of an edge use
-/// that starts there, at the use's start (`NormalizedEvaluate(0)`). So `n` is twice the
-/// largest such gap of `v`'s edge uses, to the bit (doubling is exact), and every gap is
+/// its cover to the cover, twice the gap padded by `GAP_REMEASURE_ULPS` units in the last
+/// place of the vertex's largest coordinate (`geom::tol::vertex_tol_covering_gap`, whose
+/// docs derive the pad: the body check's own measure of the gap differs from this one by at
+/// most the two evaluations' rounding), `gap` the distance from its point to the 3D point of
+/// an edge use that starts there, at the use's start (`NormalizedEvaluate(0)`). So `n` is
+/// the cover of the largest such gap of `v`'s edge uses, to the bit, and every gap is
 /// finite (a NaN fails). The stitch reaches those gaps while it edits since WR-732's
 /// retirement (#18934), where main kept the gap plus the zone tolerance.
 fn vertex_is_twice_its_end_gap(k: &Kernel, b: &Brep, v: VertexId, n: f64) -> bool {
@@ -1165,7 +1168,9 @@ fn vertex_is_twice_its_end_gap(k: &Kernel, b: &Brep, v: VertexId, n: f64) -> boo
         }
         gap = Some(gap.map_or(d, |g| if d > g { d } else { g }));
     }
-    gap.is_some_and(|g| g > 0.0 && (2.0 * g).to_bits() == n.to_bits())
+    gap.is_some_and(|g| {
+        g > 0.0 && solidcore::geom::tol::vertex_tol_covering_gap(g, at).to_bits() == n.to_bits()
+    })
 }
 
 /// What one unit's moved values were certified by.
@@ -1587,7 +1592,7 @@ fn certify(unit: &str) -> Tally {
                         );
                     } else if raised && !follows && vertex_covers_its_ends(&k, b, v, old) {
                         // (upstream's margin: a vertex the UV trim gaps raise to twice its gap
-                        // to an end of its edges, which the old tolerance covered already; the
+                        // to an end of its edges, padded, which the old tolerance covered already; the
                         // new one must still cover every end)
                         if VERTEX_MARGIN.iter().any(|m| m.0 == unit)
                             && vertex_is_twice_its_end_gap(&k, b, v, new)

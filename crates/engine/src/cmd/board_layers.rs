@@ -6,6 +6,7 @@
 //! green mask, lighter where copper runs under it, exposed copper tinned or gold, white print.
 //! The image is display only; nothing is decided from it.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_io::{Geom2, MAX_DRAWING_BYTES};
 use solidcraft_kernel::api::record::Vec2;
@@ -336,9 +337,9 @@ fn flatten(l: &[Geom2], tol: f64) -> Vec<Vec2> {
             Geom2::Line(a, b) => vec![a, b],
             Geom2::Circle(c, r) => arc_points(c, r, 0.0, std::f64::consts::TAU, tol),
             Geom2::Arc { c, a, b } => {
-                let r = (a.x - c.x).hypot(a.y - c.y);
-                let t0 = (a.y - c.y).atan2(a.x - c.x);
-                let t1 = (b.y - c.y).atan2(b.x - c.x);
+                let r = (a.x - c.x).det_hypot(a.y - c.y);
+                let t0 = (a.y - c.y).det_atan2(a.x - c.x);
+                let t1 = (b.y - c.y).det_atan2(b.x - c.x);
                 let sweep = (t1 - t0).rem_euclid(std::f64::consts::TAU);
                 let mut pts = arc_points(c, r, t0, if sweep <= 0.0 { std::f64::consts::TAU } else { sweep }, tol);
                 if let Some(first) = pts.first_mut() {
@@ -352,7 +353,7 @@ fn flatten(l: &[Geom2], tol: f64) -> Vec<Vec2> {
             _ => Vec::new(),
         };
         if let (Some(&end), Some(&first), Some(&last)) = (out.last(), piece.first(), piece.last()) {
-            let d = |p: Vec2| (p.x - end.x).hypot(p.y - end.y);
+            let d = |p: Vec2| (p.x - end.x).det_hypot(p.y - end.y);
             if d(last) < d(first) {
                 piece.reverse();
             }
@@ -364,12 +365,12 @@ fn flatten(l: &[Geom2], tol: f64) -> Vec<Vec2> {
 
 fn arc_points(c: Vec2, r: f64, t0: f64, sweep: f64, tol: f64) -> Vec<Vec2> {
     // Chord error r(1 - cos(θ/2)) at most `tol`.
-    let step = if r > tol { 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos() } else { sweep };
+    let step = if r > tol { 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).det_acos() } else { sweep };
     let n = (sweep / step.max(1e-3)).ceil().clamp(1.0, 4096.0) as usize;
     (0..=n)
         .map(|k| {
             let t = t0 + sweep * k as f64 / n as f64;
-            Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+            Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
         })
         .collect()
 }

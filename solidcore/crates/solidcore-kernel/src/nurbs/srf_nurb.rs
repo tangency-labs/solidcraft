@@ -2662,6 +2662,83 @@ mod tests {
         Surface::new(net, p, q, knots(p, n), knots(q, m)).unwrap()
     }
 
+    /// Scratch width four holds cubic basis functions; it does not request
+    /// fourth derivatives. Count the actual rational recurrence outputs.
+    #[test]
+    fn rational_basis_requested_order_counts() {
+        let s = spline(3, 3, 5, 5, true);
+        let (_, _, su, sv) = s.array_sizes();
+        for order in 0..=2 {
+            let mut du: Derivatives<4> = [[0.0; 4]; MAX_DERIVATIVE + 1];
+            let mut dv: Derivatives<4> = [[0.0; 4]; MAX_DERIVATIVE + 1];
+            let ku = univariate_derivs::<4>(
+                s.u_knots(),
+                su,
+                3,
+                0.37,
+                Side::Left,
+                order as isize,
+                &mut du,
+                "test",
+            )
+            .unwrap();
+            let kv = univariate_derivs::<4>(
+                s.v_knots(),
+                sv,
+                3,
+                0.61,
+                Side::Left,
+                order as isize,
+                &mut dv,
+                "test",
+            )
+            .unwrap();
+            let mut counts = [[0; 3]; 3];
+            s.rational_basis_derivs::<4>(ku, kv, &du, &dv, true, order, order, |k, l, _, _, _| {
+                counts[k][l] += 1;
+                Ok(())
+            })
+            .unwrap();
+            for (k, row) in counts.iter().enumerate() {
+                for (l, &count) in row.iter().enumerate() {
+                    // Four nonzero basis functions in each parameter direction.
+                    assert_eq!(count, if k + l <= order { 16 } else { 0 });
+                }
+            }
+            let count: usize = counts.iter().flatten().sum();
+            assert_eq!(count, 16 * (order + 1) * (order + 2) / 2);
+            eprintln!("requested order={order}, rational recurrence outputs={count}");
+        }
+    }
+
+    #[test]
+    fn ssi_derivative_order_bitwise_equality() {
+        // The normalization solver consumes only these three entries. Its
+        // proposed order reduction requires exact bits, including signed zero.
+        for rational in [false, true] {
+            for (p, q, n, m) in [(3, 2, 5, 5), (1, 1, 3, 3), (5, 2, 7, 4)] {
+                let s = spline(p, q, n, m, rational);
+                for u in [0.0, 0.25, 0.37, 0.5, 0.75, 1.0] {
+                    for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
+                        for side in [Side::Left, Side::Right] {
+                            let first = s.derivs(u, v, side, side, true, 1, 1).unwrap();
+                            let second = s.derivs(u, v, side, side, true, 2, 2).unwrap();
+                            for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                                let a = first[i][j];
+                                let b = second[i][j];
+                                assert_eq!(
+                                    [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                    [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                    "rational={rational}, degree=({p},{q}), uv=({u},{v}), side={side:?}, entry=({i},{j})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn first_derivs_into_matches_derivs_bit_for_bit() {
         let surfaces = [

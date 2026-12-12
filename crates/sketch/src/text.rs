@@ -1,28 +1,34 @@
 //! Sketch text: glyph outlines of a font as lines, conics and cubic splines, so text closes
 //! into profiles that can be extruded. TrueType quadratic Béziers are conics with rho = 0.5;
-//! OpenType (CFF) cubic Béziers are cubic control splines, both exact. A glyph's counters (the
+//! OpenType (CFF) cubic Béziers are cubic control splines. Tiny nearly straight
+//! hooks are cleaned only when making sketch profiles; other curves stay exact. A glyph's counters (the
 //! holes of A, B, 8…) are loops inside its outline; profile detection makes them holes.
 //!
 //! The default font is embedded (Liberation Sans, SIL OFL 1.1; see `crates/sketch/assets/fonts/liberation-sans/OFL.txt` and
 //! ATTRIBUTION.md); [`crate::fonts`] finds others by file path or installed family name. [`TextMetrics`] measures
-//! text by the rule that draws it. A line with right-to-left characters (Arabic, Hebrew…) is ordered by the
-//! Unicode bidirectional algorithm and shaped with the font's own rules, so letters join and marks sit where the font
-//! puts them; every other line is set glyph by glyph, as it always was. Text on paper is laid out by the same rule
-//! (`paper_text`).
+//! text by the rule that draws it. A line with right-to-left characters (Arabic, Hebrew…) or complex
+//! scripts (Devanagari, Bengali, Tamil, Thai…) is ordered by the Unicode bidirectional algorithm and shaped with
+//! the font's own rules, so letters join, conjuncts form, and marks sit where the font puts them; every other line
+//! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
+use cad_geom::det::DetMath;
 use std::ops::Range;
 
+use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Seg2, Vec2};
 
-use crate::fonts::{FontData, font_data_saved, font_data_styled};
+use crate::fonts::{FontData, SavedFontNote, font_data_saved, font_data_styled};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 
 /// Most characters in one text.
 pub const MAX_TEXT_CHARS: usize = 1000;
+
+// Glyph noise may move the outline by at most 0.2% of cap height
+// (0.1524 mm for 76.2 mm text). This is a font cleanup, not a kernel tolerance.
+const GLYPH_NOISE_FRACTION: f64 = 1.0 / 500.0;
 
 /// A glyph's outline as it is walked: its loops of lines, quadratics (conics of weight 1) and cubics, each point
 /// placed by `map`.
@@ -31,6 +37,8 @@ struct Outline {
     start: Vec2,
     cur: Vec2,
     map: Box<dyn Fn(f32, f32) -> Vec2>,
+    noise: f64,
+    replacements: Vec<(usize, usize, [Vec2; 4])>,
 }
 
 impl Outline {
@@ -65,12 +73,38 @@ impl Outline {
             let s = self.start;
             self.line(s);
         }
+        if self.replacements.is_empty() {
+            return;
+        }
+        let mut original = self.loops.clone();
+        for &(loop_index, index, [p0, p1, p2, p3]) in &self.replacements {
+            if let Some(seg) = original.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
+                *seg = Seg2::Cubic { p0, p1, p2, p3 };
+            }
+        }
+        for &(loop_index, index, points) in &self.replacements {
+            let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
+            if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
+                && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
+            {
+                let [p0, p1, p2, p3] = points;
+                *seg = Seg2::Cubic { p0, p1, p2, p3 };
+            }
+        }
+        self.replacements.clear();
     }
     fn cubic(&mut self, c1: Vec2, c2: Vec2, to: Vec2) {
         let (a, b) = (self.cur, to);
         let chord = b - a;
         let l = chord.len().max(1e-12);
         let off = (chord.cross(c1 - a).abs() / l).max(chord.cross(c2 - a).abs() / l);
+        if solidcraft_geom::cubic_cleanup_chord([a, c1, c2, b], self.noise, &[]) {
+            let loop_index = self.loops.len().saturating_sub(1);
+            let index = self.loops.last().map_or(0, Vec::len);
+            self.line(to);
+            self.replacements.push((loop_index, index, [a, c1, c2, b]));
+            return;
+        }
         // Straight (controls on the chord, between its ends): a line.
         let between = |c: Vec2| (c - a).dot(chord) >= -1e-9 && (c - b).dot(chord) <= 1e-9;
         if a.dist(b) < 1e-9 || (off < 1e-6 && between(c1) && between(c2)) {
@@ -276,6 +310,9 @@ pub struct TextMetrics<'a> {
     /// The font's bytes and face index, for shaping a right-to-left line.
     bytes: &'a [u8],
     index: u32,
+    /// The weight a variable face is set to (its `wght` axis), which shaping sets too, so a shaped line advances as
+    /// its outlines are drawn.
+    weight: Option<f32>,
     /// What shaping needs from the font, read the first time a right-to-left line asks (None: the font cannot be shaped).
     shaper: std::cell::OnceCell<Option<harfrust::ShaperData>>,
 }
@@ -338,6 +375,7 @@ impl<'a> TextMetrics<'a> {
             line_spacing: style.line_spacing,
             bytes: font.bytes(),
             index: font.index,
+            weight: font.weight,
             shaper: std::cell::OnceCell::new(),
             face,
         })
@@ -396,10 +434,15 @@ impl<'a> TextMetrics<'a> {
         })
     }
 
-    /// One line laid out. A line with right-to-left characters is shaped (see [`Self::shaped`]); any other is laid
-    /// out by [`Self::glyphs`], as one left-to-right run.
+    /// One line laid out. A line with right-to-left characters or complex scripts (Indic, Southeast Asian…) is
+    /// shaped (see [`Self::shaped`]); any other is laid out by [`Self::glyphs`], as one left-to-right run.
     pub(crate) fn laid_out(&self, line: &str, k: f64) -> LaidLine {
-        if let Some(shaped) = self.shaped(line, k) {
+        self.laid_out_with_language(line, k, None)
+    }
+
+    /// [`Self::laid_out`] with an optional BCP-47 `language` tag for OpenType localized forms (`locl`).
+    pub(crate) fn laid_out_with_language(&self, line: &str, k: f64, language: Option<&str>) -> LaidLine {
+        if let Some(shaped) = self.shaped(line, k, language) {
             return shaped;
         }
         let glyphs: Vec<Glyph> = self.glyphs(line, k).collect();
@@ -416,26 +459,26 @@ impl<'a> TextMetrics<'a> {
     /// The outline of glyph `id` in font units, as loops, by the rule sketch text draws with.
     pub(crate) fn outline(&self, id: ttf_parser::GlyphId) -> Vec<Vec<Seg2>> {
         let map = Box::new(|x: f32, y: f32| Vec2::new(f64::from(x), f64::from(y)));
-        let mut ob = Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map };
+        let mut ob = Outline { replacements: Vec::new(), loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, noise: 0.0, map };
         let _ = self.face.outline_glyph(id, &mut ob);
         ob.finish();
         ob.loops.retain(|l| !l.is_empty());
         ob.loops
     }
 
-    /// A line with right-to-left characters, set the way the script needs it: the Unicode bidirectional algorithm puts
-    /// its runs in display order, each run is shaped by the font's own rules in its own direction (joined letters,
-    /// ligatures, marks attached to their letters), and the glyphs come out left to right. None for a line without
-    /// right-to-left characters, or when the font cannot be shaped. Kerning stays off, as in the other lines, and the
-    /// letter spacing goes after each glyph that has an advance, not after a mark. A character the font lacks is its
-    /// missing-glyph box here. Brackets are not mirrored.
-    fn shaped(&self, line: &str, k: f64) -> Option<LaidLine> {
-        // Nothing below U+0590 is written right to left.
+    /// A line with right-to-left characters or complex scripts, set the way the script needs it: the Unicode
+    /// bidirectional algorithm puts its runs in display order, each run is shaped by the font's own rules in its own
+    /// direction (joined letters, conjuncts, ligatures, marks attached to their letters), and the glyphs come out left
+    /// to right. None for a line without right-to-left or complex-script characters, or when the font cannot be
+    /// shaped. Kerning stays off, as in the other lines, and the letter spacing goes after each glyph that has an
+    /// advance, not after a mark. A character the font lacks is its missing-glyph box here. Brackets are not mirrored.
+    fn shaped(&self, line: &str, k: f64, language: Option<&str>) -> Option<LaidLine> {
+        // Nothing below U+0590 is written right to left or uses complex shaping.
         if line.chars().all(|c| u32::from(c) < 0x0590) {
             return None;
         }
         let info = unicode_bidi::BidiInfo::new(line, None);
-        if !info.has_rtl() {
+        if !info.has_rtl() && !line.chars().any(is_complex_script) {
             return None;
         }
         let mut laying = Laying::default();
@@ -445,7 +488,18 @@ impl<'a> TextMetrics<'a> {
             runs.into_iter().map(move |run| (levels.get(run.start).is_some_and(|l| l.is_rtl()), run))
         });
         for (rtl, run) in runs {
-            self.shape_run(line, run, rtl, None, k, 0, &mut laying)?;
+            if rtl {
+                self.shape_run(line, run, true, language, k, 0, &mut laying)?;
+            } else {
+                for piece in split_script_runs(line.get(run.clone())?, run.start) {
+                    let piece_complex = line.get(piece.clone()).is_some_and(|s| s.chars().any(is_complex_script));
+                    if piece_complex || info.has_rtl() {
+                        self.shape_run(line, piece, false, language, k, 0, &mut laying)?;
+                    } else {
+                        self.plain_run(line, piece, k, 0, &mut laying)?;
+                    }
+                }
+            }
         }
         Some(laying.line())
     }
@@ -463,10 +517,12 @@ impl<'a> TextMetrics<'a> {
         face: usize,
         laying: &mut Laying,
     ) -> Option<()> {
-        use harfrust::{Direction, Feature, ShapeOptions, Tag, UnicodeBuffer};
+        use harfrust::{Direction, Feature, ShapeOptions, ShaperInstance, Tag, UnicodeBuffer};
         let font = harfrust::FontRef::from_index(self.bytes, self.index).ok()?;
         let data = self.shaper.get_or_init(|| Some(harfrust::ShaperData::new(&font))).as_ref()?;
-        let shaper = data.shaper(&font).build();
+        // A variable face set Bold is shaped at that weight: its advances are the bold outlines' own.
+        let instance = self.weight.map(|weight| ShaperInstance::from_variations(&font, [(Tag::new(b"wght"), weight)]));
+        let shaper = data.shaper(&font).instance(instance.as_ref()).build();
         let kerning_off = [Feature::new(Tag::new(b"kern"), 0, ..)];
         let first = laying.glyphs.len();
         let mut buffer = UnicodeBuffer::new();
@@ -552,7 +608,7 @@ pub fn saved_text_geometry(
     angle: f64,
     style: &TextStyle,
     path: Option<&[Vec2]>,
-) -> Result<(Vec<LinkGeom>, Option<String>)> {
+) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
     check_text(text, at, height, angle, style)?;
     let ((data, slant), note) = font_data_saved(font, style.bold, style.italic)?;
     Ok((lay_text(&data, slant, text, at, height, angle, style, path)?, note))
@@ -585,10 +641,10 @@ fn lay_text(
 ) -> Result<Vec<LinkGeom>> {
     let metrics = TextMetrics::new(data, style)?;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
-    let shear = if slant { SLANT_DEG.to_radians().tan() } else { 0.0 };
+    let shear = if slant { SLANT_DEG.to_radians().det_tan() } else { 0.0 };
     let along = path.map(|pts| Path::new(pts, style.reverse)).transpose()?;
     let anchor = along.as_ref().map(|p| p.anchor(style.align)).unwrap_or(0.0);
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
     let mut out = Vec::new();
     for (row, line) in text.split('\n').enumerate() {
@@ -612,7 +668,8 @@ fn lay_text(
                 let (gx, gy) = (f64::from(gx) * k, f64::from(gy) * k);
                 origin + dir * (gx + gy * shear) + up * (gy + rise)
             });
-            let mut ob = Outline { loops: Vec::new(), start: origin, cur: origin, map };
+            let mut ob =
+                Outline { replacements: Vec::new(), loops: Vec::new(), start: origin, cur: origin, noise: height * GLYPH_NOISE_FRACTION, map };
             let _ = metrics.face.outline_glyph(gid, &mut ob);
             ob.finish();
             out.extend(ob.loops.iter().flatten().filter_map(LinkGeom::from_seg));
@@ -747,7 +804,7 @@ impl Sketch {
 
     /// [`Sketch::text_source_geometry`] for a text saved in the design: set in what this computer
     /// has when it lacks the text's font, with a note saying so ([`saved_text_geometry`], #19230).
-    pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<String>)> {
+    pub fn saved_text_source_geometry(&self, src: &LinkSource) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
         let LinkSource::Text { text, at, height, angle, font, style, .. } = src else {
             return Err(SketchError::Invalid("not a text".into()));
         };
@@ -770,6 +827,127 @@ impl Sketch {
             }
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptGroup {
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Oriya,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
+    Sinhala,
+    Thai,
+    Lao,
+    Tibetan,
+    Myanmar,
+    Khmer,
+    TaiViet,
+    Limbu,
+    TaiLe,
+    NewTaiLue,
+    Buginese,
+    TaiTham,
+    Balinese,
+    Sundanese,
+    Batak,
+    Lepcha,
+    OlChiki,
+    Saurashtra,
+    Javanese,
+    Cham,
+    MeeteiMayek,
+    Grantha,
+    Modi,
+    Other,
+}
+
+fn complex_script_group(ch: char) -> Option<ScriptGroup> {
+    Some(match u32::from(ch) {
+        0x0900..=0x097F | 0xA8E0..=0xA8FF | 0x11B00..=0x11B5F => ScriptGroup::Devanagari,
+        0x0980..=0x09FF => ScriptGroup::Bengali,
+        0x0A00..=0x0A7F => ScriptGroup::Gurmukhi,
+        0x0A80..=0x0AFF => ScriptGroup::Gujarati,
+        0x0B00..=0x0B7F => ScriptGroup::Oriya,
+        0x0B80..=0x0BFF | 0x11FC0..=0x11FFF => ScriptGroup::Tamil,
+        0x0C00..=0x0C7F => ScriptGroup::Telugu,
+        0x0C80..=0x0CFF => ScriptGroup::Kannada,
+        0x0D00..=0x0D7F => ScriptGroup::Malayalam,
+        0x0D80..=0x0DFF | 0x111E0..=0x111FF => ScriptGroup::Sinhala,
+        0x0E00..=0x0E7F => ScriptGroup::Thai,
+        0x0E80..=0x0EFF => ScriptGroup::Lao,
+        0x0F00..=0x0FFF => ScriptGroup::Tibetan,
+        0x1000..=0x109F | 0xA9E0..=0xA9FF | 0xAA60..=0xAA7F => ScriptGroup::Myanmar,
+        0x1780..=0x17FF | 0x19E0..=0x19FF => ScriptGroup::Khmer,
+        0x1900..=0x194F => ScriptGroup::Limbu,
+        0x1950..=0x197F => ScriptGroup::TaiLe,
+        0x1980..=0x19DF => ScriptGroup::NewTaiLue,
+        0x1A00..=0x1A1F => ScriptGroup::Buginese,
+        0x1A20..=0x1AAF => ScriptGroup::TaiTham,
+        0x1B00..=0x1B7F => ScriptGroup::Balinese,
+        0x1B80..=0x1BBF => ScriptGroup::Sundanese,
+        0x1BC0..=0x1BFF => ScriptGroup::Batak,
+        0x1C00..=0x1C4F => ScriptGroup::Lepcha,
+        0x1C50..=0x1C7F => ScriptGroup::OlChiki,
+        0xA880..=0xA8DF => ScriptGroup::Saurashtra,
+        0xA980..=0xA9DF => ScriptGroup::Javanese,
+        0xAA00..=0xAA5F => ScriptGroup::Cham,
+        0xAA80..=0xAADF => ScriptGroup::TaiViet,
+        0xAAE0..=0xAAFF | 0xABC0..=0xABFF => ScriptGroup::MeeteiMayek,
+        0x11300..=0x1137F => ScriptGroup::Grantha,
+        0x11600..=0x1165F => ScriptGroup::Modi,
+        _ => return None,
+    })
+}
+
+/// Whether `ch` belongs to an Indic or other complex LTR script that requires OpenType shaping
+/// (conjuncts, virama, pre-base/reordered matras, mark attachment) rather than codepoint-by-codepoint placement.
+pub(crate) fn is_complex_script(ch: char) -> bool {
+    complex_script_group(ch).is_some() || matches!(u32::from(ch), 0x1CD0..=0x1CFF)
+}
+
+fn char_script_group(ch: char) -> Option<ScriptGroup> {
+    if matches!(u32::from(ch), 0x0951..=0x0954 | 0x1CD0..=0x1CFF | 0x200C..=0x200D) {
+        return None;
+    }
+    if let Some(group) = complex_script_group(ch) {
+        return Some(group);
+    }
+    if ch.is_ascii_whitespace() || ch.is_ascii_digit() || ch.is_ascii_punctuation() {
+        return None;
+    }
+    ch.is_alphabetic().then_some(ScriptGroup::Other)
+}
+
+/// Splits `text` (located at byte offset `base`) into contiguous script-homogeneous byte ranges so
+/// `harfrust::UnicodeBuffer::guess_segment_properties` assigns each complex-script piece its own script.
+pub(crate) fn split_script_runs(text: &str, base: usize) -> Vec<Range<usize>> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    let mut current: Option<ScriptGroup> = None;
+    for (at, ch) in text.char_indices() {
+        let Some(group) = char_script_group(ch) else {
+            continue;
+        };
+        match current {
+            None => current = Some(group),
+            Some(prev) if prev == group => {}
+            Some(_) => {
+                runs.push(base + start..base + at);
+                start = at;
+                current = Some(group);
+            }
+        }
+    }
+    runs.push(base + start..base + text.len());
+    runs
 }
 
 /// The font's capital height in font units: from its OS/2 table, else the top of its `H`, else
@@ -821,8 +999,39 @@ mod tests {
     }
 
     #[test]
+    fn a_glyph_keeps_a_cubic_beside_a_counter() {
+        let v = Vec2::new;
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        ob.cubic(v(0.05, -0.001), v(8.0, -0.04), v(12.0, 0.0));
+        ob.line(v(12.0, 30.0));
+        ob.line(v(0.0, 30.0));
+        ob.line(Vec2::ZERO);
+        ttf_parser::OutlineBuilder::move_to(&mut ob, 5.0, -0.002);
+        ob.line(v(7.0, -0.002));
+        ob.line(v(7.0, 1.0));
+        ob.line(v(5.0, 1.0));
+        ob.line(v(5.0, -0.002));
+        ob.finish();
+        assert!(matches!(ob.loops[0][0], Seg2::Cubic { .. }));
+    }
+
+    #[test]
     fn cubic_outlines_stay_exact_splines() {
-        let mut ob = Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))) };
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
         ttf_parser::OutlineBuilder::move_to(&mut ob, 0.0, 0.0);
         ttf_parser::OutlineBuilder::curve_to(&mut ob, 0.0, 10.0, 10.0, 10.0, 10.0, 0.0);
         // A cubic with its controls on the chord is a line.
@@ -833,12 +1042,147 @@ mod tests {
         assert!(matches!(out[1], LinkGeom::Line(..)));
     }
 
+    #[test]
+    fn a_glyph_without_hooks_keeps_identical_curves() {
+        let data = crate::fonts::font_data(None).unwrap();
+        let metrics = TextMetrics::new(&data, &TextStyle::default()).unwrap();
+        let id = metrics.face.glyph_index('O').unwrap();
+        let build = |noise| {
+            let mut ob = Outline {
+                replacements: Vec::new(),
+                loops: Vec::new(),
+                start: Vec2::ZERO,
+                cur: Vec2::ZERO,
+                noise,
+                map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+            };
+            metrics.face.outline_glyph(id, &mut ob);
+            ob.finish();
+            ob.loops
+        };
+        assert_eq!(build(0.0), build(metrics.cap * GLYPH_NOISE_FRACTION));
+        // A regular cubic also keeps every control point bit for bit.
+        let points = [Vec2::ZERO, Vec2::new(0.0, 10.0), Vec2::new(10.0, 10.0), Vec2::new(10.0, 0.0)];
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 0.06,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        ob.cubic(points[1], points[2], points[3]);
+        assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
+    }
+
+    #[test]
+    fn a_glyph_with_a_short_forward_handle_extrudes() {
+        let v = Vec2::new;
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 0.06,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        ob.cubic(v(0.0001, -0.0001), v(12.0, 0.0), v(12.0, 0.0));
+        assert_eq!(ob.loops[0], vec![Seg2::Line { a: Vec2::ZERO, b: v(12.0, 0.0) }]);
+        ob.line(v(12.0, 30.0));
+        ob.line(v(0.0, 30.0));
+        ob.line(Vec2::ZERO);
+        let region =
+            solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
+        let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 3.0).unwrap();
+        assert!(solidcraft_kernel::failing_check(&body).unwrap().is_none());
+        // A larger excursion must remain a cubic, even with a reversed handle.
+        ob.cur = Vec2::ZERO;
+        ob.cubic(v(-4.0, -1.0), v(12.0, 0.0), v(12.0, 0.0));
+        assert!(matches!(ob.loops.last().unwrap().last(), Some(Seg2::Cubic { .. })));
+    }
+
+    #[test]
+    fn a_glyph_with_a_reversed_cubic_handle_extrudes() {
+        // Original millimeter stem: the lower edge initially turns left before
+        // returning right, with the far handle collapsed.
+        let v = |x, y| Vec2::new(x, y);
+        let region = solidcraft_kernel::api::record::Region2 {
+            outer: solidcraft_kernel::api::record::Loop2 {
+                segs: vec![
+                    Seg2::Cubic { p0: v(0.0, 0.0), p1: v(-0.4, -0.001), p2: v(12.0, 0.0), p3: v(12.0, 0.0) },
+                    Seg2::Line { a: v(12.0, 0.0), b: v(12.0, 30.0) },
+                    Seg2::Line { a: v(12.0, 30.0), b: v(0.0, 30.0) },
+                    Seg2::Line { a: v(0.0, 30.0), b: v(0.0, 0.0) },
+                ],
+            },
+            holes: vec![],
+        };
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        for seg in region.outer.segs {
+            match seg {
+                Seg2::Cubic { p1, p2, p3, .. } => ob.cubic(p1, p2, p3),
+                Seg2::Line { b, .. } => ob.line(b),
+                other => panic!("the test outline has only lines and cubics, not {other:?}"),
+            }
+        }
+        let region =
+            solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops.remove(0) }, holes: vec![] };
+        let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 3.0).unwrap();
+        let check = solidcraft_kernel::failing_check(&body).unwrap();
+        assert!(check.is_none(), "{check:?}");
+    }
+    /// #26442: a cubic whose handle on an end lies on that end (as some fonts draw the point
+    /// where two curves of a letter meet) stays the cubic it is, its handles as given: no
+    /// polynomial or rational curve traces the same points with a non-zero speed there, and the
+    /// kernel takes the zero-speed end as it is.
+    #[test]
+    fn cubics_with_a_collapsed_handle_stay_exact() {
+        use ttf_parser::OutlineBuilder as _;
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        ob.move_to(0.0, 0.0);
+        ob.curve_to(6.0, 0.0, 10.0, 10.0, 10.0, 10.0);
+        ob.curve_to(10.0, 10.0, 6.0, 20.0, 0.0, 20.0);
+        ob.close();
+        let out: Vec<LinkGeom> = ob.loops.iter().flatten().filter_map(LinkGeom::from_seg).collect();
+        let v = Vec2::new;
+        let tip = v(10.0, 10.0);
+        let cubic = |g: &LinkGeom| match g {
+            LinkGeom::Spline { pts, control: true, degree: 3, .. } => Some(pts.clone()),
+            _ => None,
+        };
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(cubic(&out[0]), Some(vec![v(0.0, 0.0), v(6.0, 0.0), tip, tip]));
+        assert_eq!(cubic(&out[1]), Some(vec![tip, tip, v(6.0, 20.0), v(0.0, 20.0)]));
+        assert!(matches!(out[2], LinkGeom::Line(..)));
+    }
+
     /// A CFF2 glyph's last contour comes without `close` (#20813): walking it ends with its closing
     /// line all the same, and a contour the font did close gets nothing more.
     #[test]
     fn a_glyphs_last_contour_is_closed_when_the_font_leaves_it_open() {
         use ttf_parser::OutlineBuilder as _;
-        let new = || Outline { loops: Vec::new(), start: Vec2::ZERO, cur: Vec2::ZERO, map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))) };
+        let new = || Outline {
+            replacements: Vec::new(),
+            loops: Vec::new(),
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 30.0 * GLYPH_NOISE_FRACTION,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
         // A "1" as Noto Sans CJK JP's CFF2 gives it: two closed contours walked the way ttf-parser
         // walks them, the first closed by the second's move, the last never closed.
         let mut ob = new();
@@ -866,5 +1210,25 @@ mod tests {
         ob.close();
         ob.finish();
         assert_eq!(ob.loops[0].len(), 3);
+    }
+
+    #[test]
+    fn complex_scripts_route_through_shaping_while_latin_stays_unshaped() {
+        for ch in ['A', 'z', 'é', '1', ' '] {
+            assert!(!is_complex_script(ch), "{ch:?}");
+        }
+        for ch in ['न', '्', 'ि', 'क', 'ਕ', 'ક', 'କ', 'க', 'క', 'ಕ', 'ക', 'ක', 'ก', 'ກ', 'ཀ', 'က', 'ក'] {
+            assert!(is_complex_script(ch), "{ch:?}");
+        }
+        let font = crate::fonts::font_data(None).unwrap();
+        let m = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+        let k = m.scale(10.0).unwrap();
+        assert!(m.shaped("office AVAV", k, None).is_none(), "Latin must stay unshaped");
+        assert!(m.shaped("नमस्ते दुनिया", k, None).is_some(), "Devanagari must route through harfrust shaping");
+        assert!(m.shaped("\u{AA80}\u{AAB2}", k, None).is_some(), "Tai Viet must route through harfrust shaping");
+        assert_eq!(split_script_runs("\u{0915}\u{1CD0}", 0), vec![0.."\u{0915}\u{1CD0}".len()]);
+        assert_eq!(split_script_runs("\u{0995}\u{0951}", 0), vec![0.."\u{0995}\u{0951}".len()]);
+        assert_eq!(split_script_runs("\u{1B13}\u{A98F}", 0), vec![0..3, 3..6]);
+        assert_eq!(split_script_runs("abc क्षि", 0), vec![0..4, 4.."abc क्षि".len()]);
     }
 }

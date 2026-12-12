@@ -75,6 +75,9 @@ macro_rules! general_preferences {
             right_click_confirms: bool = false, PAGE_GENERAL => check("Right-click confirms dialog inputs", "With a dialog open, a right-click in the view goes on to its next empty input, and on the last one runs OK");
             /// Ask separately when closing several unsaved designs, as before grouped saving.
             save_prompt_one_at_a_time: bool = false, PAGE_GENERAL => check_id("prefs.save_prompt_one_at_a_time");
+            /// How hard a save from the window compresses the saved model (#19988): `fastest`,
+            /// `balanced` (the default) or `smallest`. A `cache_level` given to the save wins.
+            saved_model_compression: SavedModelCompression = SavedModelCompression::default(), PAGE_GENERAL;
             /// The Discord button at the status bar's right end; the × on it turns it off.
             show_discord_button: bool = true, PAGE_GENERAL => check_id("prefs.show_discord_button");
             /// The Donate button (Ko-fi) at the status bar's right end. The button's × turns it off; the Help

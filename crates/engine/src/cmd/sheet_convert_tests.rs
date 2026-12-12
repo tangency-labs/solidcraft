@@ -5,6 +5,7 @@
 //! and plates, plates read from STEP files whose walls come in pieces, plates with recesses, and
 //! sheet metal parts read back from STEP.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
@@ -71,7 +72,7 @@ fn rule(s: &mut Session, name: &str, t: f64, k: f64, r: f64, gap: f64) {
 
 /// Bend deduction: twice the outside setback less the allowance.
 fn deduction(theta: f64, r: f64, t: f64, k: f64) -> f64 {
-    2.0 * (r + t) * (theta / 2.0).tan() - theta * (r + k * t)
+    2.0 * (r + t) * (theta / 2.0).det_tan() - theta * (r + k * t)
 }
 
 const BOTTOM_EDGES: [[f64; 3]; 4] = [[50.0, 0.0, 0.0], [100.0, 30.0, 0.0], [50.0, 60.0, 0.0], [0.0, 30.0, 0.0]];
@@ -99,7 +100,7 @@ fn section(s: &mut Session, outer: &[(f64, f64)], t: f64, len: f64) -> Vec<[f64;
     let n = outer.len();
     let dir = |i: usize| {
         let (a, b) = (outer[i], outer[i + 1]);
-        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        let l = (b.0 - a.0).det_hypot(b.1 - a.1);
         ((b.0 - a.0) / l, (b.1 - a.1) / l)
     };
     let shift = |p: (f64, f64), d: (f64, f64)| (p.0 - d.1 * t, p.1 + d.0 * t);
@@ -121,7 +122,7 @@ fn section(s: &mut Session, outer: &[(f64, f64)], t: f64, len: f64) -> Vec<[f64;
 
 /// A base 200 wide with walls 40 long at 72° and returns 15 long at 108° more, 300 long.
 fn trapezoid_section(s: &mut Session, t: f64) -> Vec<[f64; 3]> {
-    let (c, sn) = (72f64.to_radians().cos(), 72f64.to_radians().sin());
+    let (c, sn) = (72f64.to_radians().det_cos(), 72f64.to_radians().det_sin());
     let (x, y) = (100.0 + 40.0 * c, 40.0 * sn);
     section(s, &[(-x + 15.0, y), (-x, y), (-100.0, 0.0), (100.0, 0.0), (x, y), (x - 15.0, y)], t, 300.0)
 }
@@ -280,6 +281,92 @@ fn a_solid_block_takes_its_rules_thickness_inward() {
     }
 }
 
+/// Keep Original Body: the block stays a 100 x 60 x 30 solid (180000 mm³) and each conversion of
+/// it is a new sheet body beside it, the tray the block converts to in place. One template makes
+/// two sheets under two rules, one from a picked face and one from every face but the skipped top;
+/// the design reopens with all three bodies.
+#[test]
+fn a_kept_body_is_the_template_for_several_sheets() {
+    const K: f64 = 0.44;
+    const R: f64 = 2.0;
+    const GAP: f64 = 0.5;
+    fn check(s: &mut Session) {
+        let volumes: Vec<(String, f64)> =
+            s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).map_or(f64::NAN, |m| m.volume))).collect();
+        // Each sheet takes the place of the body it was made from, and the kept body comes after it.
+        let names: Vec<&str> = volumes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Block (2)", "Block (3)", "Block"]);
+        assert!((volumes[2].1 - 180_000.0).abs() < 1e-6 * 180_000.0, "the template is untouched: {}", volumes[2].1);
+        for (i, name, t) in [(0, "Block (2)", 2.0), (1, "Block (3)", 3.0)] {
+            let expect = tray_volume(100.0, 60.0, 30.0, t, R, GAP);
+            assert!((volumes[i].1 - expect).abs() < 2e-3 * expect, "{name}: {} vs {expect}", volumes[i].1);
+            let f = run(s, "sheet.flat_pattern", json!({"body": name}));
+            assert!((f["thickness"].as_f64().unwrap_or(0.0) - t).abs() < 1e-9, "{name}: {f}");
+            let size = (f["flat_size_mm"][0].as_f64().unwrap_or(f64::NAN), f["flat_size_mm"][1].as_f64().unwrap_or(f64::NAN));
+            let bd = deduction(FRAC_PI_2, R, t, K);
+            assert!(same_size(size, (160.0 - 2.0 * bd, 120.0 - 2.0 * bd), 1e-6), "{name}: {size:?}");
+        }
+        assert!(s.execute("sheet.flat_pattern", &json!({"body": "Block"})).is_err(), "the template is no sheet");
+    }
+    let mut s = Session::default();
+    rule(&mut s, "Thick", 3.0, K, R, GAP);
+    rule(&mut s, "Test", 2.0, K, R, GAP);
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"}));
+    assert!(s.execute("sheet.convert", &json!({"body": "Block", "face": [50, 30, 0], "keep_body": "yes"})).is_err());
+    run(&mut s, "sheet.convert", json!({"body": "Block", "face": [50, 30, 0], "bends": BOTTOM_EDGES, "keep_body": true}));
+    let top = [[50.0, 30.0, 30.0]];
+    run(&mut s, "sheet.convert", json!({"body": "Block", "skip": top, "bends": BOTTOM_EDGES, "rule": "Thick", "keep_body": true}));
+    assert!(s.model.results.iter().all(|x| x.error.is_none()), "{:?}", s.model.results.iter().map(|x| (&x.name, &x.error)).collect::<Vec<_>>());
+    check(&mut s);
+    let saved = s.doc.to_json();
+    let compact = serde_json::from_str::<Value>(&saved).unwrap_or_default().to_string();
+    assert_eq!(compact.matches("\"keep_body\":true").count(), 2, "{saved}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap_or_else(|e| panic!("{e}")));
+    check(&mut reopened);
+}
+
+/// Keep Original Body turned off and on after the sheet is made never moves the sheet: the sheet
+/// is a body the conversion makes, its name and its faces' names the same whether the body it was
+/// made from is kept or not. A return flange on the sheet's front wall (picked by its edge's name)
+/// stays on the sheet through every change; only the 100 x 60 x 30 block (180000 mm³) comes and
+/// goes beside it, under the name it was given first.
+#[test]
+fn turning_keep_original_body_off_and_on_never_moves_the_sheet() {
+    fn bodies(s: &Session) -> Vec<(String, f64)> {
+        let state = s.model.state();
+        state.bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).map_or(f64::NAN, |m| m.volume))).collect()
+    }
+    for made_kept in [false, true] {
+        let mut s = Session::default();
+        rule(&mut s, "Test", 2.0, 0.44, 2.0, 0.5);
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 30, "body_name": "Block"}));
+        let made = run(&mut s, "sheet.convert", json!({"body": "Block", "face": [50, 30, 0], "bends": BOTTOM_EDGES, "keep_body": made_kept}));
+        let (sheet, tool) = if made_kept { ("Block (2)", "Block") } else { ("Block", "Block (2)") };
+        let tray = bodies(&s).iter().find(|(n, _)| n == sheet).map_or(f64::NAN, |b| b.1);
+        run(&mut s, "sheet.flange", json!({"body": sheet, "edges": [[50, 0, 30]], "height": 10, "angle": 90}));
+        let flanged = bodies(&s).iter().find(|(n, _)| n == sheet).map_or(f64::NAN, |b| b.1);
+        assert!(flanged > tray + 500.0, "made kept {made_kept}: {tray} {flanged}");
+        for keep in [!made_kept, made_kept, !made_kept, made_kept] {
+            run(&mut s, "timeline.edit", json!({"feature": made["feature"], "set": {"keep_body": keep}}));
+            let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| (&r.name, e))).collect();
+            assert!(errors.is_empty(), "made kept {made_kept}, kept {keep}: {errors:?}");
+            let now = bodies(&s);
+            let want: Vec<&str> = if keep { vec![sheet, tool] } else { vec![sheet] };
+            assert_eq!(now.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), want, "made kept {made_kept}, kept {keep}");
+            assert!(
+                (now[0].1 - flanged).abs() < 1e-6 * flanged,
+                "made kept {made_kept}, kept {keep}: the sheet with its flange: {} vs {flanged}",
+                now[0].1
+            );
+            if keep {
+                assert!((now[1].1 - 180_000.0).abs() < 1e-6 * 180_000.0, "made kept {made_kept}: the block: {}", now[1].1);
+            }
+            let f = run(&mut s, "sheet.flat_pattern", json!({"body": sheet}));
+            assert_eq!(f["bends"].as_array().map(Vec::len), Some(5), "made kept {made_kept}, kept {keep}: {f}");
+        }
+    }
+}
+
 #[test]
 fn a_trapezoid_section_unfolds_through_72_and_108_degree_bends() {
     let (t, k, r) = (2.0, 0.5, 1.0);
@@ -297,10 +384,10 @@ fn a_trapezoid_section_unfolds_through_72_and_108_degree_bends() {
     // stays; the widest point is on the round of the 108° bend (outer radius R + T), whose
     // centre lies (R + T) / sin 36° from the sharp corner along the corner's bisector.
     let (lo, hi) = bbox(&mut s);
-    let (c72, s72) = (a72.cos(), a72.sin());
+    let (c72, s72) = (a72.det_cos(), a72.det_sin());
     let rho = r + t;
-    let bisector_x = (-c72 - 1.0) / (-c72 - 1.0).hypot(-s72);
-    let wide = 2.0 * (100.0 + 40.0 * c72 + bisector_x * rho / 36f64.to_radians().sin() + rho);
+    let bisector_x = (-c72 - 1.0) / (-c72 - 1.0).det_hypot(-s72);
+    let wide = 2.0 * (100.0 + 40.0 * c72 + bisector_x * rho / 36f64.to_radians().det_sin() + rho);
     // (The box is measured on the tessellation: the round comes out a chord's sag inside.)
     assert!((hi[0] - lo[0] - wide).abs() < 2e-3 && (hi[1] - 40.0 * s72).abs() < 1e-6 && (hi[2] - lo[2] - 300.0).abs() < 1e-6, "{lo:?} {hi:?} {wide}");
     run(&mut s, "sheet.unfold", json!({}));
@@ -353,14 +440,14 @@ fn a_tapered_tray_converts_with_72_degree_walls_and_slanted_corners() {
     run(&mut s, "sheet.convert", json!({"body": "Tray", "face": [100, 60, 0], "bends": [[100, 0, 0], [200, 60, 0], [100, 120, 0], [0, 60, 0]]}));
     let rows = bend_rows(&mut s);
     assert!(rows.len() == 4 && rows.iter().all(|row| row.0 == 72 && row.1 == "down"), "{rows:?}");
-    let slant = 40.0 / 72f64.to_radians().sin();
+    let slant = 40.0 / 72f64.to_radians().det_sin();
     let bd = deduction(72f64.to_radians(), r, t, k);
     assert!(same_size(flat_size(&mut s), (200.0 + 2.0 * slant - 2.0 * bd, 120.0 + 2.0 * slant - 2.0 * bd), 1e-6), "{:?}", flat_size(&mut s));
     // The outside stays; the rim is cut square to the sheet, as a blank is, so the inside edge
     // of a wall leaning out 18° stands T sin 18° above the solid's level rim.
     let (lo2, hi2) = bbox(&mut s);
     assert!((0..2).all(|i| (lo2[i] - lo[i]).abs() < 1e-6 && (hi2[i] - hi[i]).abs() < 1e-6) && lo2[2].abs() < 1e-6, "{lo2:?} {hi2:?}");
-    assert!((hi2[2] - 40.0 - t * 18f64.to_radians().sin()).abs() < 1e-6, "{hi2:?}");
+    assert!((hi2[2] - 40.0 - t * 18f64.to_radians().det_sin()).abs() < 1e-6, "{hi2:?}");
     let v = volume(&mut s);
     run(&mut s, "sheet.unfold", json!({}));
     run(&mut s, "sheet.refold", json!({}));
@@ -545,7 +632,7 @@ fn holes_beside_chamfer_bends_land_from_the_virtual_sharps() {
     assert!(same_size((d[0].abs(), d[1].abs()), (apart, 40.0), 1e-6), "{d:?}");
     // Five flat strips between the setbacks and four 45° bends on the neutral radius R + T/2, less
     // the holes.
-    let s0 = (r + t) * (PI / 8.0).tan();
+    let s0 = (r + t) * (PI / 8.0).det_tan();
     let strips = 2.0 * (26.0 - s0) + 2.0 * (4.0 * SQRT_2 - 2.0 * s0) + (32.0 - 2.0 * s0);
     let expect = t * 100.0 * (strips + 4.0 * (PI / 4.0) * (r + t / 2.0)) - 2.0 * t * 9.0 * PI;
     assert!((volume(&mut s) - expect).abs() < 2e-3 * expect, "{} vs {expect}", volume(&mut s));
@@ -560,7 +647,7 @@ fn bent_section(s: &mut Session, outer: &[(f64, f64)], t: f64, ri: f64, len: f64
     let n = outer.len();
     let dir = |i: usize| {
         let (a, b) = (outer[i], outer[i + 1]);
-        let l = (b.0 - a.0).hypot(b.1 - a.1);
+        let l = (b.0 - a.0).det_hypot(b.1 - a.1);
         ((b.0 - a.0) / l, (b.1 - a.1) / l)
     };
     let left = |d: (f64, f64)| (-d.1, d.0);
@@ -571,14 +658,14 @@ fn bent_section(s: &mut Session, outer: &[(f64, f64)], t: f64, ri: f64, len: f64
     for (i, &c) in outer.iter().enumerate().take(n - 1).skip(1) {
         let (d0, d1) = (dir(i - 1), dir(i));
         let (cross, dot) = (d0.0 * d1.1 - d0.1 * d1.0, d0.0 * d1.0 + d0.1 * d1.1);
-        let theta = cross.abs().atan2(dot);
+        let theta = cross.abs().det_atan2(dot);
         // Turning toward the material, this surface is the bend's outside.
         let (rp, ro) = if cross > 0.0 { (ri + t, ri) } else { (ri, ri + t) };
-        let a = at(c, d0, -rp * (theta / 2.0).tan());
-        let b = at(c, d1, rp * (theta / 2.0).tan());
+        let a = at(c, d0, -rp * (theta / 2.0).det_tan());
+        let b = at(c, d1, rp * (theta / 2.0).det_tan());
         let centre = at(a, left(d0), if cross > 0.0 { rp } else { -rp });
         let (ai, bi) = (at(a, left(d0), t), at(b, left(d1), t));
-        let l = (c.0 - centre.0).hypot(c.1 - centre.1);
+        let l = (c.0 - centre.0).det_hypot(c.1 - centre.1);
         let mid = |r: f64| (centre.0 + (c.0 - centre.0) / l * r, centre.1 + (c.1 - centre.1) / l * r);
         corners.push((a, b, ai, bi, mid(rp), mid(ro), (mid(ri + t), mid(ri))));
     }
@@ -850,7 +937,7 @@ impl Wall {
 fn hole(c: [f64; 2], r: f64, pieces: usize, seam: f64) -> Vec<Wall> {
     let at = |i: usize| {
         let a = (seam - 360.0 * i as f64 / pieces as f64).to_radians();
-        [c[0] + r * a.cos(), c[1] + r * a.sin()]
+        [c[0] + r * a.det_cos(), c[1] + r * a.det_sin()]
     };
     (0..pieces).map(|i| Wall::Round(at(i), at(i + 1), c, false)).collect()
 }
@@ -920,7 +1007,7 @@ impl Step {
             Wall::Flat(..) => self.line([a[0], a[1], z], [b[0], b[1], z], va, vb),
             Wall::Round(_, _, c, ccw) => {
                 let frame = self.frame([c[0], c[1], z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-                let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                let r = (a[0] - c[0]).det_hypot(a[1] - c[1]);
                 let circle = self.add(format!("CIRCLE('',#{frame},{r:.12})"));
                 self.add(format!("EDGE_CURVE('',#{va},#{vb},#{circle},{})", if ccw { ".T." } else { ".F." }))
             }
@@ -963,14 +1050,14 @@ fn plate_step(loops: &[Vec<Wall>], t: f64) -> String {
             let bound = s.add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
             let (surface, sense) = match *wall {
                 Wall::Flat(a, b) => {
-                    let l = (b[0] - a[0]).hypot(b[1] - a[1]);
+                    let l = (b[0] - a[0]).det_hypot(b[1] - a[1]);
                     let (dx, dy) = ((b[0] - a[0]) / l, (b[1] - a[1]) / l);
                     let frame = s.frame([a[0], a[1], 0.0], [dy, -dx, 0.0], [dx, dy, 0.0]);
                     (s.add(format!("PLANE('',#{frame})")), true)
                 }
                 Wall::Round(a, _, c, ccw) => {
                     let frame = s.frame([c[0], c[1], 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
-                    let r = (a[0] - c[0]).hypot(a[1] - c[1]);
+                    let r = (a[0] - c[0]).det_hypot(a[1] - c[1]);
                     (s.add(format!("CYLINDRICAL_SURFACE('',#{frame},{r:.12})")), ccw)
                 }
             };
@@ -1050,7 +1137,7 @@ fn a_plate_whose_hole_walls_are_half_cylinders_converts_with_round_holes() {
     assert_eq!(circles.len(), 4, "{circles:?}");
     assert!(circles.iter().all(|(radius, _)| (radius - r).abs() < 1e-9), "{circles:?}");
     // The holes keep their places: 18 apart along the sides, 18·√2 across.
-    let d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let d = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).det_hypot(a[1] - b[1]);
     let mut gaps: Vec<f64> = (0..4).flat_map(|i| (i + 1..4).map(move |j| (i, j))).map(|(i, j)| d(circles[i].1, circles[j].1)).collect();
     gaps.sort_by(f64::total_cmp);
     assert!(gaps[..4].iter().all(|g| (g - 18.0).abs() < 1e-9) && gaps[4..].iter().all(|g| (g - 18.0 * SQRT_2).abs() < 1e-9), "{gaps:?}");
@@ -1083,7 +1170,7 @@ fn rounded_corners_slot_ends_and_split_sides_keep_each_edge_of_the_body() {
     let quarter = |c: [f64; 2], from: f64, pieces: usize| -> Vec<Wall> {
         let at = |i: usize| {
             let a = (from + 90.0 * i as f64 / pieces as f64).to_radians();
-            [c[0] + rc * a.cos(), c[1] + rc * a.sin()]
+            [c[0] + rc * a.det_cos(), c[1] + rc * a.det_sin()]
         };
         (0..pieces).map(|i| Wall::Round(at(i), at(i + 1), c, true)).collect()
     };
@@ -1247,7 +1334,7 @@ fn contains(s: &Session, p: [f64; 3]) -> bool {
         .state()
         .bodies
         .first()
-        .is_some_and(|b| b.body.classify_point(solidcore_record::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        .is_some_and(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
 }
 
 /// Count actual LINE geometry on an owned layer after the shared layered read.
@@ -1810,7 +1897,7 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
         // each, so each circle is counted once.
         if shape == "round" {
             let dxf = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap_or_default().to_string();
-            let mut arcs: Vec<(solidcore_record::Vec2, f64)> = Vec::new();
+            let mut arcs: Vec<(cad_values::Vec2, f64)> = Vec::new();
             for g in solidcraft_io::read_dxf(&dxf).unwrap_or_default() {
                 if let solidcraft_io::Geom2::Arc { c, a, .. } = g {
                     let rr = a.dist(c);
@@ -1820,12 +1907,10 @@ fn a_converted_trays_corners_are_closed_and_relieved_as_a_flanged_trays_are() {
                 }
             }
             assert_eq!(arcs.len(), 4, "{arcs:?}");
-            let lo = solidcore_record::Vec2::new(
-                arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min),
-                arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min),
-            );
+            let lo =
+                cad_values::Vec2::new(arcs.iter().map(|(c, _)| c.x).fold(f64::MAX, f64::min), arcs.iter().map(|(c, _)| c.y).fold(f64::MAX, f64::min));
             for (x, y) in [(0.0, 0.0), (92.0 + ba, 0.0), (92.0 + ba, 52.0 + ba), (0.0, 52.0 + ba)] {
-                let at = lo + solidcore_record::Vec2::new(x, y);
+                let at = lo + cad_values::Vec2::new(x, y);
                 assert!(arcs.iter().any(|(c, r)| c.dist(at) < 1e-6 && (r - 4.0).abs() < 1e-6), "({x}, {y}): {arcs:?}");
             }
         }
@@ -1969,7 +2054,7 @@ fn disc_in_box(r: f64, (u0, u1): (f64, f64), (v0, v1): (f64, f64)) -> f64 {
     }
     // At height `v` the disc spans |u| <= s(v) = √(r² − v²); `whole` integrates s.
     let half = |v: f64| (r * r - v * v).max(0.0).sqrt();
-    let whole = |v: f64| 0.5 * (v * half(v) + r * r * (v / r).clamp(-1.0, 1.0).asin());
+    let whole = |v: f64| 0.5 * (v * half(v) + r * r * (v / r).clamp(-1.0, 1.0).det_asin());
     // Between the heights where s reaches either side of the box, each side is the disc's or the
     // box's throughout.
     let mut at = vec![v0, v1];
@@ -2105,7 +2190,7 @@ fn trays_of_its_own_sheet_metal_convert_back() {
     // 116 x 86, and the walls past theirs, 28 high on bends 116 and 86 long, alone hold 21288).
     // T 1, the relief 3 across, BA = (π/2)(R + K T) with R 1, K 0.5.
     let (t, r, ba) = (1.0, 1.5, FRAC_PI_2 * 1.5);
-    let (off, arcs) = (1e-7 * 120.0, 8.0 * 2.0 * r * (ba / 2.0 / r).acos());
+    let (off, arcs) = (1e-7 * 120.0, 8.0 * 2.0 * r * (ba / 2.0 / r).det_acos());
     let (round_volume, round_area, round_bend) = (off * arcs * t, off * arcs, 2.0 * off);
     for shape in ["notch", "tear", "round"] {
         for two in [false, true] {
@@ -2220,7 +2305,7 @@ fn converted_plate_attachment_ref(s: &Session, sketch: u64) -> &solidcraft_doc::
 
 fn check_converted_plate_side(s: &Session, attached: u64, fixed: u64, axis: usize, expected: f64, initial: f64) {
     use solidcraft_doc::FaceAttachmentStatus;
-    let on_axis = |p: solidcore_record::Vec3| if axis == 0 { p.x } else { p.y };
+    let on_axis = |p: cad_values::Vec3| if axis == 0 { p.x } else { p.y };
     let plane = s.model.state().sketch(attached).unwrap().plane;
     assert!((on_axis(plane.origin) - expected).abs() < 1e-6, "attached: {plane:?}; expected axis {axis} at {expected}");
     assert!(on_axis(plane.normal()) > 1.0 - 1e-9, "{plane:?}");
@@ -2337,10 +2422,12 @@ fn collar_solid(s: &mut Session, walls: &[&str], closed: bool) -> Vec<[f64; 3]> 
 
 /// #11903's Convert route: walls standing on the edges of an opening convert as flanges laid flat
 /// in it, a wall on one edge or on two opposite ones, the sheet in one piece. Two walls at a
-/// corner of the opening, apart there or a closed ring (B_SOLID), would run into each other in
-/// the opening's corner when laid flat: Convert refuses them, as Unfold of such a sheet did,
-/// saying so (a ring's corners would have to be cut on the diagonal), and makes no sheet. Before,
-/// the ring converted into a body of 8 shells, its corners' reliefs parting the plate.
+/// corner of the opening, one ending further short of it than the sheet's thickness, would run
+/// into each other in the opening's corner when laid flat: Convert refuses them, as Unfold of
+/// such a sheet did, saying so, and makes no sheet. Walls standing apart there by the sheet's
+/// thickness, and a closed ring of walls, convert with their corners cut on the diagonal (see
+/// `walls_standing_apart_round_an_opening_convert_with_their_corners_cut_on_the_diagonal` and
+/// `a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal`).
 #[test]
 fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_corner_are_refused() {
     for walls in [&["S"][..], &["S", "N"][..]] {
@@ -2352,16 +2439,151 @@ fn walls_round_an_opening_convert_as_flanges_laid_in_it_and_two_meeting_at_its_c
         assert_eq!(flat(&mut s)["bends"].as_array().map_or(0, Vec::len), walls.len(), "{walls:?}");
         run(&mut s, "sheet.unfold", json!({}));
     }
-    for (walls, closed, says) in [
-        (&["S", "W"][..], false, "two flanges at a corner of a hole run into each other when laid flat"),
-        (&["S", "N", "W", "E"][..], true, "would have to be cut on the diagonal"),
-    ] {
+    // The wall on the west edge, and one on the south edge that ends 2 short of the opening's
+    // corner: 2.8 short of where its line crosses the west wall's.
+    let mut s = Session::default();
+    let mut bends = collar_solid(&mut s, &["W"], false);
+    run(&mut s, "solid.box", json!({"corner": [-48, -40.8, 0.8], "length": 98, "width": 0.8, "height": 20, "operation": "join"}));
+    bends.push([0.0, -40.8, 0.8]);
+    let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
+    assert!(e.contains("two flanges at a corner of a hole run into each other when laid flat"), "{e}");
+    assert!(s.model.state().surface_sheets.is_empty(), "no sheet");
+}
+
+/// #11903's open corners: walls 0.8 thick and 20 high standing on the edges of the 100 x 80
+/// opening, each its own box as long as its edge, so two at a corner stand apart there by the
+/// sheet's thickness, each ending on the other's inner face (GI_0.8T: R 0.5, K 0.44, gap 0.5).
+/// Their lines on the plate, its top face along their outer feet, stop 0.8 short of where they
+/// cross, and the plate's 0.8 x 0.8 square between their ends lies past both. Laid flat in the
+/// opening the walls would both take its corner: the corner is cut as a closed ring's is (see
+/// `a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal`), at the
+/// point where the lines cross, the square going with the slit. The slit's side crosses each line
+/// a = 0.5 / √2 + δ = 0.691872 from that point (δ = BA − 2 R = 0.338318, BA = (π/2)(R + K T)),
+/// c = 0.8 − a = 0.108128 before the wall's end: each wall runs on to it, its bend c longer, and
+/// is cut at 45° from there, carried on across its bend. A wall's end gives up (20 − c)² / 2 and
+/// takes on c² / 2 at its foot: 200 − 20 c. A corner gives up T (2 (200 − 20 c) + T²) =
+/// 317.052 mm³, as the note says, and the sheet is one shell. With walls apart at all four
+/// corners it is the ring's sheet: its bends as long, and as much metal. Laid flat, each bend's
+/// zone is BA long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ −
+/// K) of the bends' length less, and it folds back as it was. Before, Convert refused walls apart
+/// at a corner ("run into each other when laid flat").
+#[test]
+fn walls_standing_apart_round_an_opening_convert_with_their_corners_cut_on_the_diagonal() {
+    let c = 0.8 - (0.5 / 2f64.sqrt() + std::f64::consts::FRAC_PI_2 * (0.5 + 0.44 * 0.8) - 1.0);
+    // The walls, the corners where two stand apart, what the note says they give up, and the
+    // bends' lengths: each c longer at each corner it reaches.
+    let cases: [(&[&str], usize, &str, Vec<f64>); 2] = [
+        (&["S", "W"], 1, "317.052 mm³ less", vec![80.0 + c, 100.0 + c]),
+        (&["S", "N", "W", "E"], 4, "1268.208 mm³ less", vec![80.0 + 2.0 * c, 80.0 + 2.0 * c, 100.0 + 2.0 * c, 100.0 + 2.0 * c]),
+    ];
+    let mut four = f64::NAN;
+    for (walls, corners, given, want) in cases {
         let mut s = Session::default();
-        let bends = collar_solid(&mut s, walls, closed);
-        let e = s.execute("sheet.convert", &json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends})).unwrap_err().to_string();
-        assert!(e.contains(says), "{walls:?}: {e}");
-        assert!(s.model.state().surface_sheets.is_empty(), "{walls:?}: no sheet");
+        let bends = collar_solid(&mut s, walls, false);
+        let r = run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+        let note = r["warning"].as_str().unwrap_or_default();
+        let counted = if corners == 1 { "1 corner where walls round an opening meet".to_string() } else { format!("{corners} corners where walls") };
+        assert!(note.contains(&counted) && note.contains(given), "{walls:?}: {r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{walls:?}: {m}");
+        let folded = volume(&mut s);
+        four = folded;
+        let f = flat(&mut s);
+        let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+        let made = f["bends"].as_array().cloned().unwrap_or_default();
+        assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 0.5).abs() < 1e-9), "{walls:?}: {made:?}");
+        let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
+        lengths.sort_by(f64::total_cmp);
+        assert!(lengths.len() == want.len() && lengths.iter().zip(&want).all(|(l, w)| (l - w).abs() < 1e-6), "{walls:?}: {lengths:?} vs {want:?}");
+        run(&mut s, "sheet.unfold", json!({}));
+        let laid = volume(&mut s);
+        let less = std::f64::consts::FRAC_PI_2 * 0.8 * 0.8 * (0.5 - 0.44) * want.iter().sum::<f64>();
+        assert!((folded - laid - less).abs() < 1e-6, "{walls:?}: folded {folded}, flat {laid}, want {less} less");
+        run(&mut s, "sheet.refold", json!({}));
+        assert!((volume(&mut s) - folded).abs() < 1e-6, "{walls:?}: {} vs {folded}", volume(&mut s));
     }
+    // Apart at all four corners, the ring's sheet.
+    let mut s = Session::default();
+    let bends = collar_solid(&mut s, &["S", "N", "W", "E"], true);
+    run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+    let ring = volume(&mut s);
+    assert!((four - ring).abs() < 1e-6, "walls apart {four}, ring {ring}");
+}
+
+/// Walls standing apart at a corner of the plate's outline, not of an opening, are no opening's
+/// corner: a 200 x 150 plate 0.8 thick (GI_0.8T) with walls 0.8 thick and 20 high on its south
+/// and west edges, their outer faces on the edges, each ending `gap` short of the other's inner
+/// face. Their lines on the plate's top face stop `gap` short of where they cross, and the plate's
+/// square between their ends lies past both, as round an opening's corner; but the plate runs on
+/// past the square, and the walls lie flat outward, away from each other. They convert as they
+/// did before walls standing apart round an opening did: as walls standing further apart than the
+/// sheet's thickness, which no corner of an opening reaches, with nothing cut at the corner.
+/// Walls apart by 0.5 or 0.8 were refused for a while ("the slit that parts two walls at a corner
+/// of an opening would cut the sheet apart").
+#[test]
+fn walls_standing_apart_at_a_corner_of_the_plates_outline_convert_as_walls_further_apart_do() {
+    let tray = |gap: f64| {
+        let mut s = Session::default();
+        let rule = json!({"name": "GI_0.8T", "thickness": "0.8", "bend_radius": "0.5", "k_factor": "0.44", "gap": "0.5", "corner_relief_shape": "tear", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        run(&mut s, "solid.box", json!({"corner": [-100, -75, 0], "length": 200, "width": 150, "height": 0.8, "body_name": "Tray"}));
+        run(&mut s, "solid.box", json!({"corner": [-99.2 + gap, -75, 0.8], "length": 199.2 - gap, "width": 0.8, "height": 20, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [-100, -74.2 + gap, 0.8], "length": 0.8, "width": 149.2 - gap, "height": 20, "operation": "join"}));
+        let r = run(&mut s, "sheet.convert", json!({"body": "Tray", "face": [0, 0, 0.8], "bends": [[0, -74.2, 0.8], [-99.2, 0, 0.8]]}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let f = flat(&mut s);
+        let mut lengths: Vec<f64> =
+            f["bends"].as_array().cloned().unwrap_or_default().iter().map(|b| b["length"].as_f64().unwrap_or(f64::NAN)).collect();
+        lengths.sort_by(f64::total_cmp);
+        (r["warning"].clone(), m["bodies"][0]["kernel"]["shells"].clone(), volume(&mut s), lengths)
+    };
+    let (warning, shells, folded, lengths) = tray(2.0);
+    assert!(warning.is_null() && shells == 1 && lengths.len() == 2, "{warning} {shells} {lengths:?}");
+    for gap in [0.5, 0.8] {
+        let (w, sh, v, l) = tray(gap);
+        assert!(w.is_null() && sh == 1, "{gap}: {w} {sh}");
+        assert!(
+            (v - folded).abs() < 1e-6 && l.len() == lengths.len() && l.iter().zip(&lengths).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{gap}: {v} {l:?} vs {folded} {lengths:?}"
+        );
+    }
+}
+
+/// #11903's B_SOLID: a ring of walls 0.8 thick and 20 high round the 100 x 80 opening, closed
+/// where they meet, read from the plate's top face (GI_0.8T: R 0.5, K 0.44, gap 0.5). Laid flat in
+/// the opening, the walls would both take the square at each corner: each corner is cut on its
+/// diagonal. The plate is slit along it, the rule's gap wide and 2 δ cos 45° wider, δ = BA − 2 R =
+/// 0.338318 how much further out a wall lies laid flat than unfolded about its sharp (BA = (π/2)
+/// (R + K T) = 1.338318); each bend ends where the slit's side crosses it, a = 0.5 / √2 + δ =
+/// 0.691872 from the corner, so the bends are 101.6 − 2 a = 100.216256 and 81.6 − 2 a = 80.216256
+/// long; and each wall's end is cut at 45° from there, carried on across its bend, giving up 8 T
+/// (20 a + 20² / 2) = 1368.560 mm³, as the note says. One shell. Laid flat, each bend's zone is BA
+/// long where folded it is (π/2)(R + T/2) at mid-thickness: the flat is (π/2) T² (½ − K) of the
+/// bends' length less, 21.766866 mm³; it folds back as it was. Before, Convert refused the ring
+/// (its corners "would have to be cut on the diagonal"), and earlier still built it in 8 shells.
+#[test]
+fn a_ring_of_walls_round_an_opening_converts_with_its_corners_cut_on_the_diagonal() {
+    let mut s = Session::default();
+    let bends = collar_solid(&mut s, &["S", "N", "W", "E"], true);
+    let r = run(&mut s, "sheet.convert", json!({"body": "Collar", "face": [-80, 0, 0.8], "bends": bends}));
+    let note = r["warning"].as_str().unwrap_or_default();
+    assert!(note.contains("4 corners where walls round an opening meet") && note.contains("1368.560 mm³ less"), "{r}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["bodies"][0]["kernel"]["shells"], 1, "{m}");
+    let folded = volume(&mut s);
+    let f = flat(&mut s);
+    let num = |b: &Value, k: &str| b[k].as_f64().unwrap_or(f64::NAN);
+    let made = f["bends"].as_array().cloned().unwrap_or_default();
+    assert!(made.iter().all(|b| (num(b, "angle_deg") - 90.0).abs() < 1e-6 && (num(b, "radius") - 0.5).abs() < 1e-9), "{made:?}");
+    let mut lengths: Vec<f64> = made.iter().map(|b| num(b, "length")).collect();
+    lengths.sort_by(f64::total_cmp);
+    let want = [80.216256277955, 80.216256277955, 100.216256277955, 100.216256277955];
+    assert!(lengths.len() == 4 && lengths.iter().zip(want).all(|(l, w)| (l - w).abs() < 1e-6), "{lengths:?}");
+    run(&mut s, "sheet.unfold", json!({}));
+    let laid = volume(&mut s);
+    assert!((folded - laid - 21.766865507).abs() < 1e-6, "folded {folded}, flat {laid}");
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((volume(&mut s) - folded).abs() < 1e-6, "{} vs {folded}", volume(&mut s));
 }
 
 /// Sheet metal on a plate with a modelled thread through it (#24786): Recognize, Convert and

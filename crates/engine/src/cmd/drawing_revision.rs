@@ -86,7 +86,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
-        .params("row: a row's id → {row, rows, next, tags_lost?: the revision tags bound to it, which keep the revision they showed}. Its revision is not given out again. One undo step."),
+        .params("row: a row's id → {row, rows, next, tags_lost?: the revision tags bound to it, which keep the revision they showed}. A revision that was issued is not given out again; one that never was can be. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {

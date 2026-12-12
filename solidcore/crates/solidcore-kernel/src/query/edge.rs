@@ -764,6 +764,166 @@ pub fn radial_sector_classify_at_edge(
     )
 }
 
+/// A point of an edge the sector classifications read at, with where the classified edge
+/// passes it: the parameters on both edges and the sum of their tolerances.
+struct EdgePoint {
+    start_point: Point3,
+    this_param: f64,
+    other_param: f64,
+    tolerance: f64,
+}
+
+/// The point of `edge` at `normalized_param` of its interval and its parameter on the edge of
+/// `classify_eu` (in `other_brep`; `None` is `brep` itself): the same parameter when that is
+/// the same edge, else the point dropped onto the other edge's curve, over a sequence of
+/// larger seek areas.
+///
+/// # Errors
+///
+/// `SM_ERR` when the point cannot be dropped onto the other edge; `SM_ERR_NULL_POINTER` for
+/// an edge use without edge or an edge without curve to classify; those of the evaluations.
+fn edge_point(
+    k: &Kernel,
+    brep: &Brep,
+    edge: EdgeId,
+    normalized_param: f64,
+    other_brep: Option<&Brep>,
+    classify_eu: EdgeuseId,
+) -> Result<EdgePoint> {
+    let this = brep.edge(edge)?;
+
+    // get edge's position for given param
+    let this_param = this.interval.evaluate(normalized_param);
+    let start_point = curve_of(brep, edge, OP_RADIAL)?.evaluate_point(k, this_param)?;
+
+    // classify edge locals
+    let same_brep = other_brep.is_none();
+    let other_ref: &Brep = other_brep.unwrap_or(brep);
+    let other_edge = other_ref.edgeuse(classify_eu)?.edge.ok_or_else(|| {
+        crate::error::Failure::new(OP_RADIAL, QueryFailure::EdgeuseWithoutEdge)
+            .with_status(crate::error::SM_ERR_NULL_POINTER)
+            .into_error()
+    })?;
+    let other = other_ref.edge(other_edge)?;
+    let other_curve = other
+        .curve
+        .as_ref()
+        .ok_or_else(|| SolidError::query(OP_RADIAL, QueryFailure::EdgeWithoutCurve))?;
+    let tolerance = other.tolerance + this.tolerance;
+
+    // get the corresponding classify edge parameter value
+    // 1. when the curves are the same - reuse param value
+    // 2. when curves differ - drop point to curve (over a sequence of larger seek areas)
+    let other_param = if same_brep && other_edge == edge {
+        this_param
+    } else {
+        let mut success = false;
+        let mut param = 0.0;
+        let mut scale = 1.0;
+        // try a sequence of drop distances
+        while !success && scale < 1_000_000.0 {
+            let d = other_curve.drop_point(
+                k,
+                &other.interval,
+                start_point,
+                None,
+                tolerance * scale,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            success = d.success;
+            param = d.parameter;
+            scale *= 10.0;
+        }
+        if !success {
+            // Unable to drop point to other curve.
+            return Err(SolidError::query(OP_RADIAL, QueryFailure::NoFoot));
+        }
+        param
+    };
+    Ok(EdgePoint {
+        start_point,
+        this_param,
+        other_param,
+        tolerance,
+    })
+}
+
+/// Not upstream (#20838): the side of a lamina edge's face that the face of `classify_eu`
+/// leaves the edge on, read from the binormals at the edge. A lamina edge has one sector, the
+/// whole turn round the edge from one side of its face to the other, so
+/// [`radial_sector_classify`] puts every face inside it and the sector tells no side of the
+/// face. `Some(true)` on the side the face use of `lamina_eu` faces, `Some(false)` on its
+/// mate's, and `None` where the classified face leaves the edge within 10 degrees of the
+/// lamina face (lying back on it, or running on past its edge), which the binormals at the
+/// edge do not decide.
+///
+/// # Errors
+///
+/// As [`radial_sector_classify_between`]; a step-off that leaves a face at the edge is
+/// [`QueryFailure::SteppedOffOnFirstStep`].
+pub fn lamina_side_classify_at_edge(
+    k: &Kernel,
+    brep: &mut Brep,
+    edge: EdgeId,
+    normalized_param: f64,
+    lamina_eu: EdgeuseId,
+    other_brep: &mut Brep,
+    classify_eu: EdgeuseId,
+) -> Result<Option<bool>> {
+    let EdgePoint {
+        start_point,
+        this_param,
+        other_param,
+        ..
+    } = edge_point(
+        k,
+        brep,
+        edge,
+        normalized_param,
+        Some(&*other_brep),
+        classify_eu,
+    )?;
+    let mut s1 = StepOffVectors::default();
+    let mut s3 = StepOffVectors::default();
+    let off1 = stepped_off(evaluate_binormal_step_off(
+        k,
+        brep,
+        lamina_eu,
+        this_param,
+        0.0,
+        &mut s1,
+        Some(start_point),
+        None,
+    ))?;
+    let off3 = stepped_off(evaluate_binormal_step_off(
+        k,
+        other_brep,
+        classify_eu,
+        other_param,
+        0.0,
+        &mut s3,
+        Some(start_point),
+        Some(s1.tangent),
+    ))?;
+    if off1 || off3 {
+        return Err(SolidError::query(
+            OP_RADIAL,
+            QueryFailure::SteppedOffOnFirstStep,
+        ));
+    }
+    // the side the lamina edge use's face use faces, and the classified face's binormal in
+    // the plane square to the edge, as `sector_classify` takes them
+    let norm1 = s1.tangent.cross(s1.binormal);
+    let tangent = vec_status(s1.tangent.unitize(), OP_RADIAL)?;
+    let bin3 = tangent.cross(s3.binormal).cross(tangent);
+    let angle = vec_status(s1.binormal.angle_between(bin3), OP_RADIAL)?;
+    if !(SECTOR_CLEAR_ANGLE..=PI - SECTOR_CLEAR_ANGLE).contains(&angle) {
+        return Ok(None);
+    }
+    Ok(Some(bin3.dot(norm1) > 0.0))
+}
+
 /// The next step off the edge of [`sector_classify`] (not upstream): where two faces that
 /// leave the edge at a small angle are farther apart than the `tolerance` and still parting,
 /// from their distances `d1` and `d2` at the last two steps `s1` and `s2` (`(s1, d1)`,
@@ -826,58 +986,20 @@ fn sector_classify(
     // locals
     let eu_radial =
         eu1::radial(brep, sector_eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without radial"))?;
-    let this = brep.edge(edge)?;
     let lamina_edge = eu1::edge_is_lamina(brep, edge)?;
-
-    // get edge's position for given param
-    let this_param = this.interval.evaluate(normalized_param);
-    let start_point = curve_of(brep, edge, OP_RADIAL)?.evaluate_point(k, this_param)?;
-
-    // classify edge locals
-    let same_brep = other_brep.is_none();
-    let other_ref: &Brep = other_brep.as_deref().unwrap_or(&*brep);
-    let other_edge = other_ref.edgeuse(classify_eu)?.edge.ok_or_else(|| {
-        crate::error::Failure::new(OP_RADIAL, QueryFailure::EdgeuseWithoutEdge)
-            .with_status(crate::error::SM_ERR_NULL_POINTER)
-            .into_error()
-    })?;
-    let other = other_ref.edge(other_edge)?;
-    let other_curve = other
-        .curve
-        .as_ref()
-        .ok_or_else(|| SolidError::query(OP_RADIAL, QueryFailure::EdgeWithoutCurve))?;
-    let tolerance = other.tolerance + this.tolerance;
-
-    // get the corresponding classify edge parameter value
-    // 1. when the curves are the same - reuse param value
-    // 2. when curves differ - drop point to curve (over a sequence of larger seek areas)
-    let other_param = if same_brep && other_edge == edge {
-        this_param
-    } else {
-        let mut success = false;
-        let mut param = 0.0;
-        let mut scale = 1.0;
-        // try a sequence of drop distances
-        while !success && scale < 1_000_000.0 {
-            let d = other_curve.drop_point(
-                k,
-                &other.interval,
-                start_point,
-                None,
-                tolerance * scale,
-                None,
-                SolverOperation::Minimize,
-            )?;
-            success = d.success;
-            param = d.parameter;
-            scale *= 10.0;
-        }
-        if !success {
-            // Unable to drop point to other curve.
-            return Err(SolidError::query(OP_RADIAL, QueryFailure::NoFoot));
-        }
-        param
-    };
+    let EdgePoint {
+        start_point,
+        this_param,
+        other_param,
+        tolerance,
+    } = edge_point(
+        k,
+        brep,
+        edge,
+        normalized_param,
+        other_brep.as_deref(),
+        classify_eu,
+    )?;
 
     // locals for geometric classification
     let mut done = false;

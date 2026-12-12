@@ -3,7 +3,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcraft_kernel::api::record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 

@@ -5,6 +5,9 @@
 //! the user chose; nothing here reads an app's state.
 //! `Panel` owns card composition; rows own aligned label/control columns and retain egui focus.
 //! Geometry, typography and colours come from `solidcraft_theme::Tokens`. See `docs/ui-kit.md`.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 // Components: each takes plain data and returns the action chosen.
 pub mod app_bar;
@@ -14,6 +17,7 @@ pub mod blur;
 pub mod browser;
 pub mod frame;
 pub mod history_bar;
+pub mod hole_figure;
 pub mod nav_bar;
 pub mod nav_bar_layout;
 pub mod navigation_bar;
@@ -49,6 +53,7 @@ mod color;
 mod compare;
 mod confirm;
 pub mod container;
+pub mod continuity;
 mod dash;
 mod details;
 mod disclosure;
@@ -62,6 +67,7 @@ mod grid_tsv;
 mod history;
 mod history_group;
 pub mod icons;
+mod intent;
 /// 3D mouse input independent of how the device is opened: HID report descriptors and reports,
 /// buttons and calibration (`solidcraft-space-mouse`), here so every host that draws with the kit
 /// reads devices the same way (#23205).
@@ -75,6 +81,7 @@ mod name_list;
 mod navigation;
 mod navigation_menu;
 mod navigation_settings;
+mod number_pad;
 mod page_switch;
 pub mod panel;
 mod panel_host;
@@ -175,10 +182,12 @@ pub use grid_tsv::read_tsv;
 pub use grid_tsv::write_tsv;
 pub use history::*;
 pub use history_group::*;
+pub use intent::{PresentationState, present};
 pub use keyboard_focus::*;
 pub use layout::*;
 pub use look_chain::LookStep;
 pub use look_chain::look_chain;
+pub use menu::GridPin;
 pub use menu::Item;
 pub use menu::ItemDetail;
 pub use menu::ItemIcon;
@@ -190,6 +199,8 @@ pub use menu::MenuNumber;
 pub use menu::MenuOutput;
 pub use menu::rename_menu;
 pub use metrics::ContentWidth;
+pub use metrics::TableDensity;
+pub use metrics::compact_table_row_height;
 pub use metrics::dimension;
 pub use metrics::header_height;
 pub use metrics::row_height;
@@ -203,6 +214,7 @@ pub use navigation::NavigationSize;
 pub use navigation::*;
 pub use navigation_menu::*;
 pub use navigation_settings::*;
+pub use number_pad::*;
 pub use page_switch::PageSwitch;
 pub use panel::ComputeStatus;
 pub use panel::DialogButtons;

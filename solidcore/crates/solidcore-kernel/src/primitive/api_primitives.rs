@@ -16,12 +16,14 @@
 //! | [`create_box`]                     | `SmApiCreateBox`                                      |
 //! | [`create_sphere`]                  | `SmApiCreateSphere`                                   |
 //! | [`create_cylinder`]                | `SmApiCreateCylinder` (`SmBrep*&` overload)           |
+//! | [`create_cylinder_on`]             | (none: `CreateCylinder` on a given frame)             |
 //! | [`create_cylinder_surface`]        | `SmApiCreateCylinder` (`SmSurface*&` overload)        |
 //! | [`create_cone`]                    | `SmApiCreateCone` (`SmBrep*&` overload)               |
 //! | [`create_cone_surface`]            | `SmApiCreateCone` (`SmSurface*&` overload)            |
 //! | [`create_torus`]                   | `SmApiCreateTorus` (`SmBrep*&` overload)              |
 //! | [`create_torus_surface`]           | `SmApiCreateTorus` (`SmSurface*&` overload)           |
 //! | [`create_pyramid`]                 | `SmApiCreatePyramid`                                  |
+//! | [`create_wedge`]                   | (none: ACIS `api_wedge`, OCCT `BRepPrimAPI_MakeWedge`) |
 //! | [`create_cylindrical_box`]         | `SmApiCreateCylindricalBox`                           |
 //! | [`create_partial_sphere`]          | `SmApiCreatePartialSphere`                            |
 //! | [`create_sphere_no_pole`]          | `SmApiCreateSphereNoPole`                             |
@@ -53,12 +55,13 @@
 //!   ordinary sphere of the radius's magnitude, from the mirrored profile (positive
 //!   volume, clean at check level 2), so the sign asks for nothing a caller gets.
 //!   [`PrimitiveCreation::create_partial_sphere`] itself is unchanged.
-//! - **A torus whose tube crosses its axis.** [`create_torus`] and
-//!   [`create_partial_torus`] (no validation upstream) refuse a minor radius above the
-//!   major radius: a spindle torus, whose body upstream builds and its own check then
+//! - **A torus's radii.** [`create_torus`] and [`create_partial_torus`] (no validation
+//!   upstream) refuse a major or minor radius that is not finite and above
+//!   `SM_EFF_ZERO`, naming it, where upstream leaves it to `SmTorus::CreateCanonical`
+//!   (`SM_ERR`, which does not say which radius). They also refuse a minor radius above
+//!   the major radius: a spindle torus, whose body upstream builds and its own check then
 //!   fails (the loop's ends on the folded part of the tube are a gap apart in U). The
-//!   horn torus (minor equal to major) is built, and a radius that is not above
-//!   `SM_EFF_ZERO` is refused by [`Torus::create_canonical`] as before.
+//!   horn torus (minor equal to major) is built.
 //! - [`create_sphere_no_pole_with_tolerance`] additionally exposes an explicit
 //!   B-rep tolerance and the native constructor's boundary-fitting tolerance.
 //! - **Context.** The B-rep entry points take the caller's [`Kernel`] (upstream's API
@@ -79,7 +82,9 @@ use crate::curve::line::Line;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::tol::{USE_DEFAULT, ZONE_TOL_3D};
+use crate::geom::tol::{
+    size_estimate_to_zone_tol_3d, MODEL_SIZE_ESTIMATE, USE_DEFAULT, ZONE_TOL_3D,
+};
 use crate::geom::vector3d::{is_valid_double, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::EFF_ZERO;
@@ -100,6 +105,7 @@ const OP_CYLINDER_SOLID: &str = "primitive::api_primitives::create_cylinder";
 const OP_CONE: &str = "primitive::api_primitives::create_cone";
 const OP_CONE_SURFACE: &str = "primitive::api_primitives::create_cone_surface";
 const OP_PYRAMID: &str = "primitive::api_primitives::create_pyramid";
+const OP_WEDGE: &str = "primitive::api_primitives::create_wedge";
 const OP_CYLINDRICAL_BOX: &str = "primitive::api_primitives::create_cylindrical_box";
 const OP_SPHERE_NO_POLE: &str = "primitive::api_primitives::create_sphere_no_pole";
 const OP_PARTIAL_SPHERE: &str = "primitive::api_primitives::create_partial_sphere";
@@ -113,12 +119,23 @@ fn is_positive_dim(value: f64) -> bool {
     is_valid_double(value) && value > EFF_ZERO
 }
 
-/// A solid torus's tube must not cross its axis: with both radii finite and above
-/// `SM_EFF_ZERO`, the minor radius is not above the major radius (equal is the horn
-/// torus, which is built). Other radii pass, for [`Torus::create_canonical`] to refuse.
-fn torus_tube_clears_axis(op: &'static str, radius_major: f64, radius_minor: f64) -> Result<()> {
-    if is_positive_dim(radius_major) && is_positive_dim(radius_minor) && radius_minor > radius_major
-    {
+/// A solid torus's radii: each finite and above `SM_EFF_ZERO` (the refusal names the
+/// radius, major first), and the tube must not cross the axis: the minor radius is not
+/// above the major radius (equal is the horn torus, which is built).
+fn torus_radii_valid(op: &'static str, radius_major: f64, radius_minor: f64) -> Result<()> {
+    if !is_positive_dim(radius_major) {
+        return Err(SolidError::invalid_input(
+            op,
+            "radius_major must be finite and above zero",
+        ));
+    }
+    if !is_positive_dim(radius_minor) {
+        return Err(SolidError::invalid_input(
+            op,
+            "radius_minor must be finite and above zero",
+        ));
+    }
+    if radius_minor > radius_major {
         return Err(SolidError::invalid_input(
             op,
             "radius_minor must not be above radius_major (the tube would cross the axis)",
@@ -288,6 +305,33 @@ pub fn create_cylinder(k: &mut Kernel, origin: Point3, radius: f64, height: f64)
     Ok(brep)
 }
 
+/// Not upstream: the solid cylinder of `radius` and `height` on `frame`, its base circle
+/// about the frame's origin in its x-y plane and its axis along the frame's z axis, its seam
+/// at the frame's x axis (`CreateCylinder(height, radius, frame)`, as [`create_cylinder`]
+/// with the frame given).
+///
+/// # Errors
+///
+/// As [`create_cylinder`].
+pub fn create_cylinder_on(
+    k: &mut Kernel,
+    frame: &Axis2Placement,
+    radius: f64,
+    height: f64,
+) -> Result<Brep> {
+    if !is_positive_dim(radius) || !is_positive_dim(height) {
+        return Err(SolidError::invalid_input(
+            OP_CYLINDER_SOLID,
+            "non-positive radius or height",
+        ));
+    }
+    let (mut pc, mut brep) = new_primitive(k)?;
+    pc.create_cylinder(k, &mut brep, height, radius, frame)?;
+    // (not upstream: the port's cached topology fields, true for the caller)
+    brep.refresh_cached_topology();
+    Ok(brep)
+}
+
 /// The cylinder surface (no caps) of `radius` about the Z axis through `origin`,
 /// bounded to `[0, 360] x [0, height]` (`SmApiCreateCylinder`, `SmSurface*&`
 /// overload).
@@ -374,16 +418,17 @@ pub fn create_cone_surface(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a minor radius above the major radius (the tube
-/// would cross the axis); those of [`Torus::create_canonical`] for a radius not above
-/// `SM_EFF_ZERO`; then [`SolidError::Unported`] (`SmBrep::SmBrep`).
+/// [`SolidError::InvalidInput`] for a radius that is not finite and above `SM_EFF_ZERO`
+/// (naming it) or a minor radius above the major radius (the tube would cross the
+/// axis); those of [`Torus::create_canonical`]; then [`SolidError::Unported`]
+/// (`SmBrep::SmBrep`).
 pub fn create_torus(
     k: &mut Kernel,
     origin: Point3,
     radius_major: f64,
     radius_minor: f64,
 ) -> Result<Brep> {
-    torus_tube_clears_axis(OP_TORUS, radius_major, radius_minor)?;
+    torus_radii_valid(OP_TORUS, radius_major, radius_minor)?;
     partial_torus(k, origin, radius_major, radius_minor, 0.0, 360.0)
 }
 
@@ -449,6 +494,105 @@ pub fn create_pyramid(
         base_center + Vec3::new(-half, half, 0.0),
     ];
     let apex = base_center + Vec3::new(0.0, 0.0, height);
+
+    let mut faces = vec![base.to_vec()];
+    for ii in 0..4 {
+        let p0 = *base
+            .get(ii)
+            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
+        let p1 = *base
+            .get((ii + 1) % 4)
+            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
+        faces.push(vec![p0, p1, apex]);
+    }
+    planar_polyhedron(k, &faces)
+}
+
+/// The solid wedge of the box `dims` = (dx, dy, dz) from `origin` (no upstream symbol: the ACIS
+/// `api_wedge` and OCCT `BRepPrimAPI_MakeWedge` wedges): the face at y = dy spans x in `top_x`
+/// and z in `top_z` (a span past the box flares it outward), and the box's other faces stay. A collapsed span (`top_x[0] == top_x[1]` or `top_z[0] == top_z[1]`)
+/// makes that face an edge, so the body has five faces; both collapsed is an apex, refused.
+///
+/// The faces are exact planes, and the corners of each face come from the box's corners with
+/// the coincident ones merged, so a collapsed face drops out instead of carrying a zero-length
+/// edge.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] unless every size is finite and above zero, each span is finite
+/// and ordered (low not above high), and not both spans are collapsed; then those of
+/// [`planar_polyhedron`].
+pub fn create_wedge(
+    k: &mut Kernel,
+    origin: Point3,
+    dims: [f64; 3],
+    top_x: [f64; 2],
+    top_z: [f64; 2],
+) -> Result<Brep> {
+    let [dx, dy, dz] = dims;
+    let [xmin, xmax] = top_x;
+    let [zmin, zmax] = top_z;
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    let ordered = |lo: f64, hi: f64| lo.is_finite() && hi.is_finite() && lo <= hi;
+    if !(positive(dx) && positive(dy) && positive(dz) && ordered(xmin, xmax) && ordered(zmin, zmax))
+    {
+        return Err(SolidError::invalid_input(
+            OP_WEDGE,
+            "non-positive size or unordered top span",
+        ));
+    }
+    if xmin == xmax && zmin == zmax {
+        return Err(SolidError::invalid_input(
+            OP_WEDGE,
+            "both top spans collapsed: an apex, not a wedge",
+        ));
+    }
+
+    let corner = |x: f64, y: f64, z: f64| origin + Vec3::new(x, y, z);
+    // 0..4: the base at y = 0 (dx by dz); 4..8: the top at y = dy, over its spans.
+    let corners = [
+        corner(0.0, 0.0, 0.0),
+        corner(dx, 0.0, 0.0),
+        corner(dx, 0.0, dz),
+        corner(0.0, 0.0, dz),
+        corner(xmin, dy, zmin),
+        corner(xmax, dy, zmin),
+        corner(xmax, dy, zmax),
+        corner(xmin, dy, zmax),
+    ];
+    // The six faces by corner index, each counter-clockwise seen from outside.
+    let face_corners: [[usize; 4]; 6] = [
+        [0, 3, 2, 1],
+        [4, 5, 6, 7],
+        [0, 1, 5, 4],
+        [2, 3, 7, 6],
+        [0, 4, 7, 3],
+        [1, 2, 6, 5],
+    ];
+    let mut faces = Vec::new();
+    for indices in face_corners {
+        let mut polygon: Vec<Point3> = Vec::new();
+        for p in indices.iter().filter_map(|&i| corners.get(i)) {
+            if polygon.last() != Some(p) {
+                polygon.push(*p);
+            }
+        }
+        while polygon.len() > 1 && polygon.first() == polygon.last() {
+            polygon.pop();
+        }
+        if polygon.len() >= 3 {
+            faces.push(polygon);
+        }
+    }
+    planar_polyhedron(k, &faces)
+}
+
+/// The closed solid of planar faces, each the polygon of its corners in order (its edges are the
+/// segments between consecutive corners, the last to the first), stitched and oriented into one
+/// body. The faces share their corners exactly, as the stitch matches them within `1e-5`.
+///
+/// # Errors
+/// Those of the line segments, of the face builder and of the stitching.
+fn planar_polyhedron(k: &mut Kernel, faces: &[Vec<Point3>]) -> Result<Brep> {
     let tol = 1.0e-5;
 
     // `new SmBrep()`: the B-rep and its infinite void region
@@ -466,33 +610,21 @@ pub fn create_pyramid(
         this_face: &this_face,
     };
 
-    // Square base face: c0 -> c1 -> c2 -> c3.
-    let mut base_loop: Vec<Curve> = Vec::new();
-    for (ii, start) in base.iter().enumerate() {
-        let end = base.get((ii + 1) % 4).copied().unwrap_or(*start);
-        base_loop.push(Curve::from(Line::create_line_segment(
-            3, *start, end, None,
-        )?));
-    }
-    crate::topology::brep::p8::create_planar_face_with_3d_curves(
-        k, &mut brep, region, &base_loop, tol, &mut fenv,
-    )?;
-
-    // Four triangular side faces: c_i -> c_{i+1} -> apex.
-    for ii in 0..4 {
-        let p0 = *base
-            .get(ii)
-            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
-        let p1 = *base
-            .get((ii + 1) % 4)
-            .ok_or(SolidError::invalid_input(OP_PYRAMID, "corner"))?;
-        let side = vec![
-            Curve::from(Line::create_line_segment(3, p0, p1, None)?),
-            Curve::from(Line::create_line_segment(3, p1, apex, None)?),
-            Curve::from(Line::create_line_segment(3, apex, p0, None)?),
-        ];
+    for polygon in faces {
+        // each corner to the next, the last back to the first
+        let mut loop_curves: Vec<Curve> = Vec::new();
+        for (start, end) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+            loop_curves.push(Curve::from(Line::create_line_segment(
+                3, *start, *end, None,
+            )?));
+        }
         crate::topology::brep::p8::create_planar_face_with_3d_curves(
-            k, &mut brep, region, &side, tol, &mut fenv,
+            k,
+            &mut brep,
+            region,
+            &loop_curves,
+            tol,
+            &mut fenv,
         )?;
     }
 
@@ -814,7 +946,23 @@ fn partial_torus(
     end_angle_deg: f64,
 ) -> Result<Brep> {
     let frame = xy_frame(origin);
-    with_model(k, |pc, model| {
+    // The full toroidal support is bounded by a box of width and depth 2(R+r),
+    // and height 2r. A complete torus has only seams in its topology, so its
+    // model scale comes from the support rather than the spacing of vertices.
+    let outer = radius_major + radius_minor;
+    let size = 2.0 * Vec3::new(outer, outer, radius_minor).length();
+    let model_size = if size.is_finite()
+        && size > 0.0
+        && k.context.stored_model_size_estimate() == USE_DEFAULT
+        && k.tolerances.model_size_estimate == MODEL_SIZE_ESTIMATE
+        && k.tolerances.zone_tol_3d == ZONE_TOL_3D
+        && size_estimate_to_zone_tol_3d(size) < ZONE_TOL_3D
+    {
+        size
+    } else {
+        USE_DEFAULT
+    };
+    PrimitiveModel::build_with_size(k, model_size, |pc, model| {
         pc.create_partial_torus(
             model,
             PrimitiveModel::MAIN,
@@ -825,6 +973,7 @@ fn partial_torus(
             &frame,
         )
     })
+    .map(|(brep, ())| brep)
 }
 
 /// The solid torus sector of `radius_major` and `radius_minor` centred at `origin`
@@ -834,9 +983,10 @@ fn partial_torus(
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a minor radius above the major radius (the tube
-/// would cross the axis); those of [`Torus::create_canonical`] for a radius not above
-/// `SM_EFF_ZERO`; then [`SolidError::Unported`] (`SmBrep::SmBrep`).
+/// [`SolidError::InvalidInput`] for a radius that is not finite and above `SM_EFF_ZERO`
+/// (naming it) or a minor radius above the major radius (the tube would cross the
+/// axis); those of [`Torus::create_canonical`]; then [`SolidError::Unported`]
+/// (`SmBrep::SmBrep`).
 pub fn create_partial_torus(
     k: &mut Kernel,
     origin: Point3,
@@ -845,7 +995,7 @@ pub fn create_partial_torus(
     start_angle_deg: f64,
     end_angle_deg: f64,
 ) -> Result<Brep> {
-    torus_tube_clears_axis(OP_PARTIAL_TORUS, radius_major, radius_minor)?;
+    torus_radii_valid(OP_PARTIAL_TORUS, radius_major, radius_minor)?;
     partial_torus(
         k,
         origin,
@@ -1002,6 +1152,11 @@ mod tests {
         assert!(sphere_radius_valid(OP_SPHERE, 5.0).is_ok());
         assert!(sphere_radius_valid(OP_SPHERE, -5.0).is_err());
         assert!(sphere_radius_valid(OP_SPHERE, 0.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 10.0, 2.0).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, 2.0, 2.0).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, 10.0, 0.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 0.0, 2.0).is_err());
+        assert!(torus_radii_valid(OP_TORUS, 1.0, 2.0).is_err());
         assert!(cone_dims_valid(0.0, 1.0, 1.0));
         assert!(!cone_dims_valid(0.0, 0.0, 1.0));
         assert!(!cone_dims_valid(-1.0, 10.0, 20.0));
@@ -1130,10 +1285,9 @@ mod tests {
 
     /// The horn torus (minor radius equal to the major radius) is still built, as before:
     /// its tube touches the axis at one point and does not cross it, and its volume is
-    /// the closed form `2 pi^2 R r^2`. A radius that is not above `SM_EFF_ZERO` is still
-    /// refused where it was, by the torus surface, and not as a tube across the axis.
+    /// the closed form `2 pi^2 R r^2`.
     #[test]
-    fn the_horn_torus_is_still_built_and_a_radius_not_above_zero_still_refused() {
+    fn the_horn_torus_is_still_built() {
         let k = &mut Kernel::default();
         let mut whole = create_torus(k, o(), 2.0, 2.0).unwrap();
         let volume =
@@ -1142,14 +1296,60 @@ mod tests {
         assert!((volume - exact).abs() <= 1e-6 * exact, "{volume} {exact}");
         let part = create_partial_torus(k, o(), 2.0, 2.0, 0.0, 90.0).unwrap();
         assert!(!part.face_list().is_empty());
-        for (major, minor) in [(5.0, 0.0), (5.0, -1.0), (-1.0, 0.5), (0.0, 0.5)] {
-            let error = create_torus(k, o(), major, minor).expect_err("a radius not above zero");
-            assert_eq!(
-                error.operation(),
-                "surface::torus::Torus::create_canonical",
-                "{major} {minor}: {error:?}"
-            );
+    }
+
+    /// Both torus builders refuse a major or minor radius that is not finite and above
+    /// `SM_EFF_ZERO` as invalid input naming that radius, at the entry point: the
+    /// issue's (5, 0), (5, -1), (-1, 0.5) and (0, 0.5), which the torus surface used to
+    /// refuse with a status that named neither, the limit itself, and the non-finite
+    /// values. When both are wrong the major radius is named.
+    #[test]
+    fn a_torus_radius_not_above_zero_is_refused_naming_the_radius() {
+        let k = &mut Kernel::default();
+        let major_wrong = [
+            (-1.0, 0.5),
+            (0.0, 0.5),
+            (-EFF_ZERO, 0.5),
+            (EFF_ZERO, 0.5),
+            (f64::NAN, 0.5),
+            (f64::INFINITY, 0.5),
+            (f64::NEG_INFINITY, 0.5),
+            (0.0, 0.0),
+        ];
+        let minor_wrong = [
+            (5.0, 0.0),
+            (5.0, -1.0),
+            (5.0, -EFF_ZERO),
+            (5.0, EFF_ZERO),
+            (5.0, 0.5 * EFF_ZERO),
+            (5.0, f64::NAN),
+            (5.0, f64::INFINITY),
+            (5.0, f64::NEG_INFINITY),
+        ];
+        for (cases, named, other) in [
+            (&major_wrong[..], "radius_major", "radius_minor"),
+            (&minor_wrong[..], "radius_minor", "radius_major"),
+        ] {
+            for &(major, minor) in cases {
+                for built in [
+                    create_torus(k, o(), major, minor),
+                    create_partial_torus(k, o(), major, minor, 0.0, 90.0),
+                ] {
+                    match built {
+                        Err(SolidError::InvalidInput { reason, .. }) => assert!(
+                            reason.contains(named) && !reason.contains(other),
+                            "{major} {minor}: {reason}"
+                        ),
+                        Err(other) => panic!("{major} {minor}: refused as {other:?}"),
+                        Ok(_) => panic!("{major} {minor}: built a body"),
+                    }
+                }
+            }
         }
+        // the least radius above the limit is not refused for its radius
+        let least = EFF_ZERO * (1.0 + 2.0 * f64::EPSILON);
+        assert!(torus_radii_valid(OP_TORUS, 5.0, least).is_ok());
+        assert!(torus_radii_valid(OP_TORUS, least, least).is_ok());
     }
 
     #[test]
