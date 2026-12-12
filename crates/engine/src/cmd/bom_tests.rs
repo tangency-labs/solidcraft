@@ -536,8 +536,8 @@ fn changing_part_properties_does_not_evaluate_the_model_again() {
     let first = run(&mut s, "assembly.bom", json!({}))["rows"][1]["components"][0].clone();
     run(&mut s, "parts.resize", json!({"component": first, "size": "M8"}));
     run(&mut s, "parts.resize", json!({"component": first, "size": "M6"}));
-    // Anything else still evaluates.
-    run(&mut s, "occurrence.copy", json!({"component": 1, "translate": [0, 40, 0]}));
+    // A geometry edit still evaluates.
+    run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, 60, 0], "body_name": "Extra"}));
     assert!(s.evaluations > 0);
 }
 

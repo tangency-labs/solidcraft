@@ -143,6 +143,9 @@ fn reply_field(reply: &str, field: &str) -> Value {
 /// read once for each link that changed.
 #[test]
 fn many_plates_give_the_same_design_with_fewer_occurrence_reads() {
+    // The counts and the "nothing changed" verdict below rest on the process-global READS
+    // cache keeping this test's entries (#29786).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("many-plates");
     let links = 9;
     let (mut old_session, mut parts, files) = many_plates(&dir, links);
@@ -177,6 +180,9 @@ fn many_plates_give_the_same_design_with_fewer_occurrence_reads() {
 /// a copy.
 #[test]
 fn a_shared_source_goes_to_its_last_link() {
+    // The clone counts below rest on the process-global READS cache keeping this test's
+    // entries (#29786).
+    let _reads_guard = super::READS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("shared-source");
     let (plate_file, block_file) = (dir.join("plate.solidcraft"), dir.join("block.solidcraft"));
     save_box(&plate_file, 30.0);
@@ -1131,4 +1137,34 @@ mod digests_keep {
             println!("| {scenario} | {before} | {after} | {}x |", before / after.max(1));
         }
     }
+}
+
+#[test]
+fn the_next_command_pins_dropped_link_names_and_leaves_other_sketches_alone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let plain = s.doc.features.last().unwrap().id;
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let linked = s.doc.features.last().unwrap().id;
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [10, 0, 0], "body": "Body1"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let named = s.doc.sketch(linked).unwrap().links.clone();
+    assert!(!named.is_empty() && named.iter().all(|l| l.vertex_name.is_some() || l.edge_name.is_some()));
+    for l in &mut s.doc_mut().sketch_mut(linked).expect("sketch").links {
+        l.vertex_name = None;
+        l.edge_name = None;
+        l.name_dropped = true;
+    }
+    s.refresh();
+    assert!(s.has_dropped_link_names());
+    let plain_before = s.doc.sketch(plain).unwrap().clone();
+
+    run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"}));
+
+    assert!(!s.has_dropped_link_names());
+    let links = &s.doc.sketch(linked).unwrap().links;
+    assert!(links.iter().all(|l| !l.name_dropped && (l.vertex_name.is_some() || l.edge_name.is_some())));
+    assert_eq!(&s.doc.sketch(plain).unwrap().clone(), &plain_before);
 }

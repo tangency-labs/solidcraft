@@ -2,8 +2,8 @@
 use super::*;
 use kernel::history::{BodyHistory, EdgeOrigin, History};
 use solidcraft_geom::tess::{from_kernel, from_kernel3, to_kernel, uv};
-use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use solidcraft_kernel::api::record::brep;
+use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::curves::pcurve_eval;
 
 fn unsupported(reason: &str) -> DocError {
@@ -296,24 +296,22 @@ impl Atlas<'_> {
         self.trace(middle, b, depth + 1, budget, pieces, group)
     }
     fn vertex_transition(&self, a: Node, b: Node) -> Result<Option<(kernel::DisplayGuidePoint, kernel::DisplayGuidePoint)>> {
-        let record = self.patch.record();
+        let topology = self.patch.topology();
         let vertices = |face: usize| -> Result<std::collections::BTreeSet<u32>> {
-            let face = record.faces.get(face).ok_or_else(|| unsupported("missing vertex transition face"))?;
+            let loops = topology.face_loops(face).ok_or_else(|| unsupported("missing vertex transition face"))?;
             let mut out = std::collections::BTreeSet::new();
-            for use_ in face.loops.iter().flat_map(|loop_| match loop_ {
-                brep::Loop::Edges { edges } => edges.as_slice(),
-                _ => &[],
+            for &(edge, _) in loops.iter().flat_map(|loop_| match loop_ {
+                TopoLoop::Edges(edges) => edges.as_slice(),
+                TopoLoop::Vertex(_) => &[],
             }) {
-                let edge = record.edges.get(use_.edge as usize).ok_or_else(|| unsupported("missing vertex transition edge"))?;
-                out.extend(edge.vertices);
+                out.extend(topology.edge_vertices(edge as usize).ok_or_else(|| unsupported("missing vertex transition edge"))?);
             }
             Ok(out)
         };
         let (left, right) = (vertices(a.face)?, vertices(b.face)?);
         let common: Vec<_> = left.intersection(&right).copied().collect();
         let [vertex] = common.as_slice() else { return Ok(None) };
-        let native = record.vertices.get(*vertex as usize).ok_or_else(|| unsupported("missing transition vertex"))?;
-        let point = Vec3::new(native.point[0], native.point[1], native.point[2]);
+        let point = self.patch.vertex_point(*vertex as usize).ok_or_else(|| unsupported("missing transition vertex"))?;
         let (left, right, query) = self.transition_feet(a, b)?;
         let bound = 16.0 * f64::EPSILON.sqrt() * a.point.dist(b.point) + 4.0 * self.rounding(left)?.max(self.rounding(right)?);
         if left.point.dist(point) > bound || right.point.dist(point) > bound || left.point.dist(right.point) > bound {
@@ -333,19 +331,14 @@ impl Atlas<'_> {
         Ok(Some((self.vertex_station(a.face, *vertex)?, self.vertex_station(b.face, *vertex)?)))
     }
     fn vertex_station(&self, face: usize, vertex: u32) -> Result<kernel::DisplayGuidePoint> {
-        let record = self.patch.record();
-        let source = record.vertices.get(vertex as usize).ok_or_else(|| unsupported("missing canonical transition vertex"))?;
-        let point = Vec3::new(source.point[0], source.point[1], source.point[2]);
-        let face_record = record.faces.get(face).ok_or_else(|| unsupported("missing transition vertex face"))?;
+        let point = self.patch.vertex_point(vertex as usize).ok_or_else(|| unsupported("missing canonical transition vertex"))?;
+        let loops = self.patch.face_pcurves(face).map_err(|_| unsupported("missing transition vertex face"))?;
         let mut candidates = Vec::new();
-        for use_ in face_record.loops.iter().flat_map(|loop_| match loop_ {
-            brep::Loop::Edges { edges } => edges.as_slice(),
-            _ => &[],
-        }) {
-            let edge = record.edges.get(use_.edge as usize).ok_or_else(|| unsupported("missing incident transition edge"))?;
-            for (endpoint, &id) in edge.vertices.iter().enumerate() {
+        for use_ in loops.iter().flatten() {
+            let (interval, ends) = edge_ends(self.patch, use_.edge).ok_or_else(|| unsupported("missing incident transition edge"))?;
+            for (endpoint, &id) in ends.iter().enumerate() {
                 if id == vertex {
-                    let parameter = edge.interval[endpoint];
+                    let parameter = interval[endpoint];
                     let uv = pcurve_eval(&use_.pcurve, parameter).ok_or_else(|| unsupported("transition vertex pcurve failed"))?;
                     candidates.push((uv, kernel::DisplayGuidePoint::Edge { edge: use_.edge, parameter }));
                 }
@@ -423,18 +416,11 @@ impl Atlas<'_> {
         let kernel::DisplayGuidePoint::Edge { edge, parameter } = anchor else {
             return Err(unsupported("fixed control anchor requires a native edge"));
         };
-        let native = self.patch.record().edges.get(edge as usize).ok_or_else(|| unsupported("missing anchored edge"))?;
-        let [use_] = native.uses.as_slice() else { return Err(unsupported("fixed rim anchor requires one outer face")) };
+        let edge_uses: Vec<_> = self.patch.topology().edge_uses(edge as usize).ok_or_else(|| unsupported("missing anchored edge"))?.collect();
+        let [use_] = edge_uses.as_slice() else { return Err(unsupported("fixed rim anchor requires one outer face")) };
         let face = use_.face as usize;
-        let record = self.patch.record().faces.get(face).ok_or_else(|| unsupported("missing anchored face"))?;
-        let mut uses = record
-            .loops
-            .iter()
-            .flat_map(|loop_| match loop_ {
-                brep::Loop::Edges { edges } => edges.as_slice(),
-                _ => &[],
-            })
-            .filter(|use_| use_.edge == edge);
+        let loops = self.patch.face_pcurves(face).map_err(|_| unsupported("missing anchored face"))?;
+        let mut uses = loops.iter().flatten().filter(|use_| use_.edge == edge);
         let use_ = uses.next().ok_or_else(|| unsupported("missing anchored pcurve"))?;
         if uses.next().is_some() {
             return Err(unsupported("ambiguous anchored pcurve"));
@@ -586,24 +572,14 @@ impl Atlas<'_> {
             let kernel::DisplayGuidePoint::Edge { edge, parameter } = self.station(first)? else {
                 return Err(unsupported("coincident charts do not have one topological boundary station"));
             };
-            let record = self.patch.record();
-            let first_edge = record.edges.get(edge as usize).ok_or_else(|| unsupported("missing shared station edge"))?;
-            let vertex = |edge: &brep::Edge, t| {
-                if t == edge.interval[0] {
-                    Some(edge.vertices[0])
-                } else if t == edge.interval[1] {
-                    Some(edge.vertices[1])
-                } else {
-                    None
-                }
-            };
+            let first_edge = edge_ends(self.patch, edge).ok_or_else(|| unsupported("missing shared station edge"))?;
             for &candidate in candidates.iter().skip(1) {
                 let kernel::DisplayGuidePoint::Edge { edge: other, parameter: t } = self.station(candidate)? else {
                     return Err(unsupported("overlapping chart interiors do not establish an owner"));
                 };
-                let other_edge = record.edges.get(other as usize).ok_or_else(|| unsupported("missing coincident station edge"))?;
-                let same_vertex = vertex(first_edge, parameter).is_some() && vertex(first_edge, parameter) == vertex(other_edge, t);
-                let scale = parameter.abs().max(t.abs()).max(first_edge.interval[1] - first_edge.interval[0]);
+                let other_edge = edge_ends(self.patch, other).ok_or_else(|| unsupported("missing coincident station edge"))?;
+                let same_vertex = vertex_at(first_edge, parameter).is_some() && vertex_at(first_edge, parameter) == vertex_at(other_edge, t);
+                let scale = parameter.abs().max(t.abs()).max(first_edge.0[1] - first_edge.0[0]);
                 let same_edge = edge == other && (parameter - t).abs() <= 64.0 * f64::EPSILON * scale;
                 if !same_vertex && !same_edge {
                     return Err(unsupported("coincident chart owners do not share the same native edge or vertex station"));
@@ -616,20 +592,20 @@ impl Atlas<'_> {
         if let Some(anchor) = node.anchor {
             return Ok(anchor);
         }
-        let face = self.patch.record().faces.get(node.face).ok_or_else(|| unsupported("missing face record"))?;
-        let [brep::Loop::Edges { edges }] = face.loops.as_slice() else { return Err(unsupported("requires one chart loop")) };
+        let loops = self.patch.face_pcurves(node.face).map_err(|_| unsupported("missing face record"))?;
+        let [edges] = loops.as_slice() else { return Err(unsupported("requires one chart loop")) };
+        if !matches!(self.patch.topology().face_loops(node.face).as_deref(), Some([TopoLoop::Edges(_)])) {
+            return Err(unsupported("requires one chart loop"));
+        }
         let mut boundary = Vec::new();
         for use_ in edges {
             let parameter = edge_parameter(&use_.pcurve, node.uv)?;
-            let edge = self.patch.record().edges.get(use_.edge as usize).ok_or_else(|| unsupported("missing edge record"))?;
-            if parameter < edge.interval[0] || parameter > edge.interval[1] {
+            let curve = self.patch.edge_curve(use_.edge as usize).ok_or_else(|| unsupported("missing edge record"))?;
+            let interval = curve.interval();
+            if parameter < interval[0] || parameter > interval[1] {
                 continue;
             }
-            let on = solidcraft_kernel::record_eval()
-                .curve(edge.parameters())
-                .map_err(|error| unsupported(&error.to_string()))?
-                .point(parameter)
-                .ok_or_else(|| unsupported("edge does not evaluate"))?;
+            let on = curve.point(parameter).ok_or_else(|| unsupported("edge does not evaluate"))?;
             if on.dist(node.point) <= self.rounding(node)? {
                 boundary.push((use_.edge, parameter));
             }
@@ -638,19 +614,9 @@ impl Atlas<'_> {
             // At a true corner several uses share the same native vertex. The
             // fixed prefix uses that vertex's exact point on every incident face.
             for &(other, t) in boundary.iter().skip(1) {
-                let record = self.patch.record();
-                let a = record.edges.get(edge as usize).ok_or_else(|| unsupported("missing edge"))?;
-                let b = record.edges.get(other as usize).ok_or_else(|| unsupported("missing edge"))?;
-                let vertex = |edge: &brep::Edge, t| {
-                    if t == edge.interval[0] {
-                        Some(edge.vertices[0])
-                    } else if t == edge.interval[1] {
-                        Some(edge.vertices[1])
-                    } else {
-                        None
-                    }
-                };
-                if vertex(a, parameter).is_none() || vertex(a, parameter) != vertex(b, t) {
+                let a = edge_ends(self.patch, edge).ok_or_else(|| unsupported("missing edge"))?;
+                let b = edge_ends(self.patch, other).ok_or_else(|| unsupported("missing edge"))?;
+                if vertex_at(a, parameter).is_none() || vertex_at(a, parameter) != vertex_at(b, t) {
                     return Err(unsupported("ambiguous boundary station"));
                 }
             }
@@ -659,41 +625,25 @@ impl Atlas<'_> {
         Ok(kernel::DisplayGuidePoint::Surface(node.uv))
     }
     fn transition(&self, a: Node, b: Node) -> Result<(u32, f64)> {
-        let record = self.patch.record();
-        let adjacent: Vec<_> = record
-            .edges
-            .iter()
-            .enumerate()
-            .filter(|(_, edge)| {
-                edge.uses.iter().any(|use_| use_.face as usize == a.face) && edge.uses.iter().any(|use_| use_.face as usize == b.face)
+        let topology = self.patch.topology();
+        let adjacent: Vec<usize> = (0..topology.edge_count())
+            .filter(|&edge| {
+                topology.edge_uses(edge).is_some_and(|uses| {
+                    let faces: Vec<usize> = uses.map(|use_| use_.face as usize).collect();
+                    faces.contains(&a.face) && faces.contains(&b.face)
+                })
             })
             .collect();
-        let [(edge_id, edge)] = adjacent.as_slice() else { return Err(unsupported("chart transition does not have one exact shared edge")) };
-        let use_for = |face: usize| -> Result<&brep::OrientedEdge> {
-            let face = record.faces.get(face).ok_or_else(|| unsupported("missing transition face"))?;
-            let mut uses = face
-                .loops
-                .iter()
-                .flat_map(|loop_| match loop_ {
-                    brep::Loop::Edges { edges } => edges.as_slice(),
-                    _ => &[],
-                })
-                .filter(|use_| use_.edge as usize == *edge_id);
-            let use_ = uses.next().ok_or_else(|| unsupported("missing transition pcurve"))?;
-            if uses.next().is_some() {
-                return Err(unsupported("ambiguous transition pcurve"));
-            }
-            Ok(use_)
-        };
-        let (left_use, right_use) = (use_for(a.face)?, use_for(b.face)?);
+        let [edge_id] = adjacent.as_slice() else { return Err(unsupported("chart transition does not have one exact shared edge")) };
+        let curve = self.patch.edge_curve(*edge_id).ok_or_else(|| unsupported("missing transition edge"))?;
+        let left_loops = self.patch.face_pcurves(a.face).map_err(|_| unsupported("missing transition face"))?;
+        let right_loops = self.patch.face_pcurves(b.face).map_err(|_| unsupported("missing transition face"))?;
+        let (left_use, right_use) = (use_on(&left_loops, *edge_id)?, use_on(&right_loops, *edge_id)?);
         let (left, right, _) = self.transition_feet(a, b)?;
         let (lp, rp) = (edge_parameter(&left_use.pcurve, left.uv)?, edge_parameter(&right_use.pcurve, right.uv)?);
-        let parameter = (0.5 * lp + 0.5 * rp).clamp(edge.interval[0], edge.interval[1]);
-        let point = solidcraft_kernel::record_eval()
-            .curve(edge.parameters())
-            .map_err(|error| unsupported(&error.to_string()))?
-            .point(parameter)
-            .ok_or_else(|| unsupported("transition curve failed"))?;
+        let [t0, t1] = curve.interval();
+        let parameter = (0.5 * lp + 0.5 * rp).clamp(t0, t1);
+        let point = curve.point(parameter).ok_or_else(|| unsupported("transition curve failed"))?;
         let objective_rounding = 16.0 * f64::EPSILON.sqrt() * a.point.dist(b.point) + 4.0 * self.rounding(left)?.max(self.rounding(right)?);
         if left.point.dist(right.point) > objective_rounding
             || left.point.dist(point) > objective_rounding
@@ -713,26 +663,48 @@ impl Atlas<'_> {
     }
 }
 
+/// Edge `edge`'s interval and its start and end vertices, `None` past `body`'s edges.
+fn edge_ends(body: &kernel::Body, edge: u32) -> Option<([f64; 2], [u32; 2])> {
+    let interval = body.edge_curve(edge as usize)?.interval();
+    Some((interval, body.topology().edge_vertices(edge as usize)?))
+}
+
+/// The vertex at parameter `t` of an edge ([`edge_ends`]): its start or end vertex when `t` is
+/// exactly that end of its interval.
+fn vertex_at((interval, vertices): ([f64; 2], [u32; 2]), t: f64) -> Option<u32> {
+    if t == interval[0] {
+        Some(vertices[0])
+    } else if t == interval[1] {
+        Some(vertices[1])
+    } else {
+        None
+    }
+}
+
+/// The one use of edge `edge` round a face's `loops` ([`kernel::Body::face_pcurves`]).
+fn use_on(loops: &[Vec<kernel::api::body_values::UsePcurve>], edge: usize) -> Result<&kernel::api::body_values::UsePcurve> {
+    let mut uses = loops.iter().flatten().filter(|use_| use_.edge as usize == edge);
+    let use_ = uses.next().ok_or_else(|| unsupported("missing transition pcurve"))?;
+    if uses.next().is_some() {
+        return Err(unsupported("ambiguous transition pcurve"));
+    }
+    Ok(use_)
+}
+
 /// A source corner can have two exact edge-coordinate descriptions. Transfer
 /// only by the original shared vertex ID, never by a nearest world position.
 fn original_parameter_on(source: &kernel::Body, from: usize, parameter: f64, to: usize) -> Result<f64> {
     if from == to {
         return Ok(parameter);
     }
-    let record = source.record();
-    let a = record.edges.get(from).ok_or_else(|| unsupported("missing original corner edge"))?;
-    let b = record.edges.get(to).ok_or_else(|| unsupported("missing next original corner edge"))?;
-    let vertex = if parameter == a.interval[0] {
-        a.vertices[0]
-    } else if parameter == a.interval[1] {
-        a.vertices[1]
-    } else {
-        return Err(unsupported("source curve changed away from an exact corner"));
-    };
-    if vertex == b.vertices[0] {
-        Ok(b.interval[0])
-    } else if vertex == b.vertices[1] {
-        Ok(b.interval[1])
+    let edge = |index: usize| u32::try_from(index).ok().and_then(|index| edge_ends(source, index));
+    let a = edge(from).ok_or_else(|| unsupported("missing original corner edge"))?;
+    let (b_interval, b_vertices) = edge(to).ok_or_else(|| unsupported("missing next original corner edge"))?;
+    let vertex = vertex_at(a, parameter).ok_or_else(|| unsupported("source curve changed away from an exact corner"))?;
+    if vertex == b_vertices[0] {
+        Ok(b_interval[0])
+    } else if vertex == b_vertices[1] {
+        Ok(b_interval[1])
     } else {
         Err(unsupported("source rim coordinates do not share a native vertex"))
     }

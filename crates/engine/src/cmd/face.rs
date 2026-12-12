@@ -97,6 +97,23 @@ pub(super) fn face_normal_world(s: &Session, p: Vec3) -> Option<Vec3> {
         .find_map(|[a, b, c]| (b - a).cross(c - a).normalized())
 }
 
+/// The body and outward normal of the mesh body's facet at the world point `p` of `st`; `None`
+/// when the face there belongs to a B-rep body, or is not near `p`.
+pub(crate) fn mesh_facet(st: &solidcraft_doc::ModelState, p: Vec3) -> Option<(String, Vec3)> {
+    let (m, f, d, name) = face_at_state(st, p, None).ok().flatten()?;
+    if !near_face(&m, d) || !st.body(&name)?.body.is_mesh() {
+        return None;
+    }
+    let normal = m
+        .triangles
+        .iter()
+        .zip(&m.tri_face)
+        .filter(|(_, tf)| **tf == f)
+        .filter_map(|(t, _)| m.tri(t))
+        .find_map(|[a, b, c]| (b - a).cross(c - a).normalized());
+    normal.map(|n| (name, n))
+}
+
 /// Is the face at `p` of `body` (any body when `None`) planar (`None`: no face there)? A face
 /// is planar when its exact surface is a plane; a mesh body's facet when its triangles all face
 /// one way.
@@ -336,6 +353,13 @@ pub(super) fn face_at_state(st: &solidcraft_doc::ModelState, p: Vec3, only: Opti
     let mut best: Option<FacePick> = None;
     let mut tied: Vec<String> = Vec::new();
     for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+        // A body out of reach of the best face so far, ties included, holds no face as near: its
+        // triangles are not read.
+        if best.as_ref().is_some_and(|x| super::features::out_of_pick_reach(&b.mesh_bounds(), p, x.2 + 1e-8)) {
+            continue;
+        }
+        #[cfg(test)]
+        tests::count_body_scan();
         let m = b.mesh();
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {

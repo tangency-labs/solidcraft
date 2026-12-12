@@ -41,10 +41,7 @@ impl PreparedRefinedWeld {
     /// unchanged producers. This check binds the history indices to the
     /// actual native operands, including the canonical ordering.
     pub fn matches_operands(&self, operands: [&kernel::Body; 2]) -> bool {
-        self.operands
-            .iter()
-            .zip(operands)
-            .all(|(expected, actual)| !actual.is_mesh() && (expected.same(actual) || expected.record() == actual.record()))
+        self.operands.iter().zip(operands).all(|(expected, actual)| !actual.is_mesh() && expected.same_content(actual))
     }
 }
 

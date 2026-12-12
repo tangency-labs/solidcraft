@@ -2631,6 +2631,16 @@ pub fn trim_raise_distance(
             return Ok(distance);
         }
     }
+    if let CurveKind::Line(line) = trim.kind() {
+        // On this face line_trim_data has no enclosure at any fit. Keep the
+        // performed drop's distance without projecting the rail back onto
+        // the very same wall just to determine an unused fit tolerance.
+        if single_screw_wall_for_fit(k, b, e, eu).is_some()
+            && matches!(line_trim_data(b, eu, line), Ok(None))
+        {
+            return Ok(upstream);
+        }
+    }
     // A tolerance the healer raised to cover a gap leaves the fit as it was.
     let fit = fit_tolerance(k, b, e)?;
     // A bound above both twice the drop distance and the check's edge tolerance limit
@@ -2957,6 +2967,56 @@ fn trim_gap_parameters(
     ts.sort_by(f64::total_cmp);
     ts.dedup();
     Ok(ts)
+}
+
+/// The two uses of a rational rail on the same live offset screw, as it
+/// stands while its offset trims are replaced. Require both uses, the
+/// evaluable space curve and the owner tolerance the gap function reads.
+/// Other surface evaluators and incomplete topology retain the ordinary
+/// fit, including its preparation and error reporting.
+fn single_screw_wall_for_fit(k: &Kernel, b: &Brep, e: EdgeId, eu: EdgeuseId) -> Option<()> {
+    if k.cancel_token()
+        .is_some_and(crate::kernel::CancelToken::requires_work_polls)
+    {
+        return None;
+    }
+    let rec = b.edge(e).ok()?;
+    let CurveKind::BSpline(rail) = rec.curve.as_ref()?.kind() else {
+        return None;
+    };
+    let span = rec.interval;
+    let domain = rail.natural_interval();
+    if !(domain.min() <= span.min() && span.min() < span.max() && span.max() <= domain.max()) {
+        return None;
+    }
+    let [a, z] = *rec.edgeuses.as_slice() else {
+        return None;
+    };
+    if (eu != a && eu != z) || a == z {
+        return None;
+    }
+    let face = crate::topology::edgeuse::p1::face(b, eu).ok()??;
+    for use_id in [a, z] {
+        if edge(b, use_id).ok()?? != e
+            || crate::topology::edgeuse::p1::face(b, use_id).ok()?? != face
+        {
+            return None;
+        }
+    }
+    let face_record = b.face(face).ok()?;
+    let surface = face_record.surface.as_ref()?;
+    let sweep = surface.procedural_sweep()?.sweep;
+    sweep.normal_offset_source()?;
+    // A replacement face can hold a surface still owned by the source face.
+    // The drop reads the zone recorded for the owner the surface reaches.
+    // The fit also reads the current face's zone directly from this B-rep.
+    let zone = surface.face_zone_tol_3d().ok()??;
+    if surface.owner()? != surface.face().ok()??
+        || zone.to_bits() != face_record.tolerance.to_bits()
+    {
+        return None;
+    }
+    (!surface.has_trim_cache()).then_some(())
 }
 
 /// Not upstream (#18166): whether the tolerance `lowered` covers the proved distance `bound`
@@ -4048,7 +4108,9 @@ pub fn raised_trim_bound(
                 }
             }
         }
-        return trim_deviation_bound(k, b, eu, trim, tol, over, None);
+        // (its only caller, `cover_raised_trims`, raises past `tol` alone: any bound at most
+        // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
+        return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
     };
     line_trim_bound(k, b, eu, l, tol, over)
 }
@@ -4073,25 +4135,9 @@ fn line_trim_bound(
     fit: f64,
     [enough, over]: [f64; 2],
 ) -> Result<Option<f64>> {
-    use crate::query::curve_surface_gap::{line_evaluation_slack, plane_uv_lipschitz};
-    let Some(fu) = faceuse(b, eu)? else {
+    let Some((nurb, slack)) = line_trim_data(b, eu, l)? else {
         return Ok(None);
     };
-    let Some(f) = faceuse_face(b, fu)? else {
-        return Ok(None);
-    };
-    let Some(surface) = b.face(f)?.surface.as_ref() else {
-        return Ok(None);
-    };
-    let nurb = l.base_with_nurb()?.into_owned();
-    let cpts = nurb.control_points()?.to_vec();
-    let Some(d) = line_evaluation_slack(l, true) else {
-        return Ok(None);
-    };
-    let Some(lip) = plane_uv_lipschitz(surface, &cpts, d) else {
-        return Ok(None);
-    };
-    let slack = lip * d * (1.0 + 4.0 * f64::EPSILON);
     // (the NURB's bound is shown within `enough` less the slack, so that a bound found within
     // it still leaves the line within `enough` up to its rounding)
     let enough = ((enough - slack) * (1.0 - 4.0 * f64::EPSILON)).max(0.0);
@@ -4105,6 +4151,35 @@ fn line_trim_bound(
         (x + slack) * (1.0 + 4.0 * f64::EPSILON)
     };
     Ok(bound.is_finite().then_some(bound))
+}
+
+/// The NURB and the surface-space slack of a UV line. No fit tolerance is
+/// used until both are available.
+fn line_trim_data(
+    b: &Brep,
+    eu: EdgeuseId,
+    line: &crate::curve::line::Line,
+) -> Result<Option<(BSplineCurve, f64)>> {
+    use crate::query::curve_surface_gap::{line_evaluation_slack, plane_uv_lipschitz};
+    let Some(fu) = faceuse(b, eu)? else {
+        return Ok(None);
+    };
+    let Some(f) = faceuse_face(b, fu)? else {
+        return Ok(None);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let nurb = line.base_with_nurb()?.into_owned();
+    let cpts = nurb.control_points()?.to_vec();
+    let Some(d) = line_evaluation_slack(line, true) else {
+        return Ok(None);
+    };
+    let Some(lip) = plane_uv_lipschitz(surface, &cpts, d) else {
+        return Ok(None);
+    };
+    let slack = lip * d * (1.0 + 4.0 * f64::EPSILON);
+    Ok(Some((nurb, slack)))
 }
 
 /// Not upstream (#18166): raises each vertex of `e` to cover its distance to the ends of all
@@ -4513,7 +4588,7 @@ pub fn trim_deviation_bound(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true)
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true, false)
 }
 
 fn trim_deviation_bound_exact(
@@ -4525,7 +4600,7 @@ fn trim_deviation_bound_exact(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
 ) -> Result<Option<f64>> {
-    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false)
+    trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, false, false)
 }
 
 fn trim_deviation_bound_with(
@@ -4537,6 +4612,7 @@ fn trim_deviation_bound_with(
     [enough, over]: [f64; 2],
     budget: Option<usize>,
     any_within_enough: bool,
+    leap: bool,
 ) -> Result<Option<f64>> {
     let Some((e, surface)) = trim_pair_surface(b, eu)? else {
         return Ok(None);
@@ -4559,6 +4635,7 @@ fn trim_deviation_bound_with(
             floor,
             [enough, over],
             budget,
+            leap,
         )
     } else {
         crate::query::curve_surface_gap::trim_image_gap_bound_within(
@@ -4960,7 +5037,19 @@ pub(crate) fn evaluate_binormal_in(
         // (EvaluateBinormal), which would seem to invite infinite recursion. However,
         // that method calls this one only with bUse3DOnly set to TRUE, so this will
         // never happen. (status ignored upstream, passed on by the fork)
-        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true)?;
+        //
+        // Not upstream (tangency-labs/solidcore#3399): a trim built here that would raise its
+        // edge is fitted again tightly (`Caches::refit_raising_trims`, [`refit_raising_trim`]),
+        // as a boolean's cover test fits its trims. Fitted at the edge's own tolerance, the
+        // trim lies anywhere within that tolerance of the edge, and `SetUVTrimCurve` raises the
+        // edge to twice its distance: an r1 fillet's stitch over a box union's corner
+        // (`issue_17896_plane_line_trims_are_not_copied`) raised a 4e-5 edge to 6.54e-5 for a
+        // trim fitted 3.27e-5 from it, and kept 4e-5 where the same fit came out 1.97e-5 away;
+        // which of the two the fit gives turns on the last bits of the edge's geometry.
+        let refit = k.caches.refit_raising_trims.replace(true);
+        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true);
+        k.caches.refit_raising_trims.set(refit);
+        let fetch = fetch?;
         fetch.status?;
     }
     let b = brep.get();
@@ -6224,7 +6313,10 @@ mod tests {
         }
 
         // Running the exact same move twice on identical geometry reuses `TrimBoundMemo` with
-        // zero additional move bisection pieces on the second pass.
+        // zero additional move bisection pieces on the second pass. (Since #24801 the composed
+        // bound settles these trims, so neither pass bisects; a bisected pair read back from
+        // the memo is checked by
+        // `a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting`.)
         let (mut k, mut b1, _) = sphere_edges(Point3::new(2000.0, 0.0, 0.0));
         let (_, mut b2, _) = sphere_edges(Point3::new(2000.0, 0.0, 0.0));
         k.caches.clear();
@@ -6245,7 +6337,8 @@ mod tests {
     /// trims before the move are the same data bit for bit in every copy; only the move's
     /// rounding (`room`) and `‖A‖` differ. Both moves here round by far less than a
     /// [`TRIM_BOUND_FLOOR`] of `T`, so the proof before the move is asked at the same cutoff,
-    /// and the second copy's move reads it back and bisects no piece. The answer read back
+    /// and the second copy's move reads it back and bisects no piece (since #24801 neither
+    /// move bisects: the composed bound settles each trim). The answer read back
     /// from the first move leaves the second copy the tolerances its own move gives on a
     /// kernel with no memo at all.
     #[test]
@@ -6273,9 +6366,15 @@ mod tests {
         k.work_counters.reset();
         crate::topology::brep::p5::transform(&mut k, &mut first, &first_move, None, false).unwrap();
         let first_pieces = k.work_counters.move_trim_bisection_pieces();
-        assert!(
-            first_pieces > 0,
-            "the first move bisected no trim: nothing to prove once"
+        // (#24801: the sphere's edge curves and trims are Bézier chains on different
+        // breakpoints, which the composed bound now settles before the move at once, so no
+        // move bisects; the second copy's tolerances must still be the memo-free move's. A
+        // bisected pair read back from the memo is checked by
+        // `a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting`, the cutoff
+        // by `the_cutoff_before_a_move_is_a_step_of_the_tolerance_within_covered`)
+        assert_eq!(
+            first_pieces, 0,
+            "the first move bisected {first_pieces} pieces"
         );
         k.work_counters.reset();
         crate::topology::brep::p5::transform(&mut k, &mut second, &second_move, None, false)

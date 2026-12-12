@@ -113,7 +113,6 @@ crates/ui-egui/src/network_prompt.rs::show
 crates/ui-egui/src/opacity_menu.rs::show
 crates/ui-egui/src/open_elsewhere.rs::show_disk_prompt
 crates/ui-egui/src/open_elsewhere.rs::show_lock_prompt
-crates/ui-egui/src/open_meshing.rs::show
 crates/ui-egui/src/operations.rs::show
 crates/ui-egui/src/params_dialog.rs::show
 crates/ui-egui/src/params_named.rs::confirm_demote
@@ -165,7 +164,6 @@ crates/ui-egui/src/sketch_cursor_readout.rs::show
 crates/ui-egui/src/sketch_dims.rs::show
 crates/ui-egui/src/sketch_palette.rs::shared_body
 crates/ui-egui/src/sketch_report.rs::show
-crates/ui-egui/src/sketch_view.rs::show_notice
 crates/ui-egui/src/space_mouse_calibration.rs::show
 crates/ui-egui/src/stand_up.rs::show
 crates/ui-egui/src/timeline.rs::panel_inline
@@ -179,7 +177,6 @@ crates/ui-egui/src/toolbar.rs::file_menu
 crates/ui-egui/src/toolbar.rs::menu_drop
 crates/ui-egui/src/toolbar.rs::quick_access_bar
 crates/ui-egui/src/toolbar.rs::ribbon_tabs
-crates/ui-egui/src/toolbar.rs::selection_filter_items
 crates/ui-egui/src/toolbar_custom.rs::confirm_reset_all
 crates/ui-egui/src/toolbar_custom.rs::window
 crates/ui-egui/src/update.rs::show
@@ -191,11 +188,6 @@ crates/ui-egui/src/view_tiles.rs::placement_overlay
 crates/ui-egui/src/view_windows.rs::show_clean
 crates/ui-egui/src/viewport.rs::axis_view
 crates/ui-egui/src/viewport.rs::overlays
-crates/ui-egui/src/viewport.rs::paint_toast
-crates/ui-egui/src/viewport.rs::placement_note
-crates/ui-egui/src/viewport.rs::preparing_note
-crates/ui-egui/src/viewport.rs::unavailable_note
-crates/ui-egui/src/viewport_status.rs::show
 crates/ui-egui/src/weld_panel/chrome.rs::symbol_band
 crates/ui-egui/src/weld_panel_sections.rs::show_contents_measured
 crates/ui-egui/src/workshop/mod.rs::show

@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use solidcraft_feature_sheet_metal::flat::{round_axis, same_axis};
 
 use crate::Document;
-use crate::eval::Model;
+use crate::eval::{Model, ModelState};
 use crate::format::MAX_REAL;
 use crate::model_ref::{ModelFace, Status};
+use crate::sheet::FoldedBend;
 
 /// Bend notes a design may hold.
 pub const MAX_BEND_NOTES: usize = 1000;
@@ -67,23 +68,47 @@ impl Document {
         if !note.face.path.is_empty() {
             return Err(Status::Unmeasurable("a bend note on a placed component isn't shown yet".into()));
         }
-        let cylinder = self.face_cylinder(model, &note.face)?;
         let state = model.state();
-        let sheet = state
-            .surface_sheets
-            .iter()
-            .find(|s| s.body == note.face.body)
-            .ok_or_else(|| Status::lost(format!("`{}` is no longer sheet metal", note.face.body)))?;
+        let sheet = noted_sheet(&state, note)?;
         let bends = sheet.folded_bends().map_err(|e| Status::Failed(e.to_string()))?;
-        let tol = 1e-4 * cylinder.radius.max(1.0);
-        let bend = bends
-            .into_iter()
-            .find(|b| same_axis(b.axis, (cylinder.origin, cylinder.axis), tol))
-            .ok_or_else(|| Status::lost(format!("face `{}` is no longer round a bend", note.face.name)))?;
+        let (bend, radius) = self.noted_bend(model, note, &bends)?;
         // The bend's middle, moved across the sheet onto the named face.
-        let anchor = round_axis(bend.at, bend.axis, cylinder.radius).unwrap_or(bend.at);
+        let anchor = round_axis(bend.at, bend.axis, radius).unwrap_or(bend.at);
+        Ok(ShownBendNote { text: self.bend_text(sheet, &bend.info), anchor, axis: bend.axis })
+    }
+
+    /// The text of each bend of sheet-metal body `body` (the design's own) that one of its shown
+    /// bend notes is on, by the bend's number, in that order: what a flat pattern view of `body`
+    /// writes along its bend lines. A body with no notes is not folded to find out.
+    pub fn flat_bend_notes(&self, model: &Model, body: &str) -> Vec<(usize, String)> {
+        let notes: Vec<&BendNote> = self.bend_notes.iter().filter(|n| !n.hidden && n.face.path.is_empty() && n.face.body == body).collect();
+        let Some(first) = notes.first() else { return Vec::new() };
+        let state = model.state();
+        let Ok(sheet) = noted_sheet(&state, first) else { return Vec::new() };
+        let Ok(bends) = sheet.folded_bends() else { return Vec::new() };
+        let mut texts: Vec<(usize, String)> = notes
+            .iter()
+            .filter_map(|note| self.noted_bend(model, note, &bends).ok())
+            .map(|(bend, _)| (bend.info.index, self.bend_text(sheet, &bend.info)))
+            .collect();
+        texts.sort_by_key(|(index, _)| *index);
+        texts.dedup_by_key(|(index, _)| *index);
+        texts
+    }
+
+    /// The one of `bends` `note`'s face lies round, and the face's radius.
+    fn noted_bend<'a>(&self, model: &Model, note: &BendNote, bends: &'a [FoldedBend]) -> std::result::Result<(&'a FoldedBend, f64), Status> {
+        let cylinder = self.face_cylinder(model, &note.face)?;
+        let tol = 1e-4 * cylinder.radius.max(1.0);
+        let bend = bends.iter().find(|b| same_axis(b.axis, (cylinder.origin, cylinder.axis), tol));
+        let bend = bend.ok_or_else(|| Status::lost(format!("face `{}` is no longer round a bend", note.face.name)))?;
+        Ok((bend, cylinder.radius))
+    }
+
+    /// Bend `info`'s note, its angle as `sheet`'s rule reads it: `B1 UP 90° R1`.
+    fn bend_text(&self, sheet: &crate::SurfaceSheet, info: &crate::sheet::BendInfo) -> String {
         let display = crate::sheet::AngleDisplay::parse(&self.sheet_rule(Some(&sheet.rule)).angle_display).unwrap_or_default();
-        Ok(ShownBendNote { text: bend.info.note(display, 1.0, 3), anchor, axis: bend.axis })
+        info.note(display, 1.0, 3)
     }
 
     /// The inner face of each bend of sheet-metal body `body` (the design's own), by persistent
@@ -91,11 +116,8 @@ impl Document {
     /// name is left out.
     pub fn bend_faces(&self, model: &Model, body: &str) -> crate::Result<Vec<ModelFace>> {
         let state = model.state();
-        let sheet = state
-            .surface_sheets
-            .iter()
-            .find(|s| s.body == body)
-            .ok_or_else(|| crate::DocError::Invalid(format!("`{body}` is not a sheet metal body")))?;
+        let sheet =
+            state.surface_sheets.iter().find(|s| s.body == body).ok_or_else(|| crate::DocError::Invalid(crate::sheet::not_sheet_metal(body)))?;
         let mut faces = Vec::new();
         for bend in sheet.folded_bends()? {
             let Some(inner) = round_axis(bend.at, bend.axis, bend.info.radius) else { continue };
@@ -109,6 +131,12 @@ impl Document {
         }
         Ok(faces)
     }
+}
+
+/// The sheet-metal body of `state` that `note`'s face is on.
+fn noted_sheet<'a>(state: &'a ModelState, note: &BendNote) -> std::result::Result<&'a crate::SurfaceSheet, Status> {
+    let sheet = state.surface_sheets.iter().find(|s| s.body == note.face.body);
+    sheet.ok_or_else(|| Status::lost(format!("`{}` is no longer sheet metal", note.face.body)))
 }
 
 #[cfg(test)]

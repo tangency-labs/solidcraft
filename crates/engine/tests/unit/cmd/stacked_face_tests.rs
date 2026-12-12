@@ -25,7 +25,7 @@ fn profile(s: &mut Session, circle: bool, full: bool) {
 /// A 40 mm base (square or round) 10 mm tall, then a second extrude 10 mm up from a sketch on
 /// its top face (or on a plane at that height), joined or as a new body.
 fn two_extrudes(circle: bool, full: bool, on_face: bool, operation: &str) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     profile(&mut s, circle, true);
     run(&mut s, "sketch.finish", json!({}));
@@ -90,7 +90,7 @@ fn sketch_and_offset_plane_on_the_top_face_of_a_face_sketched_extrude() {
 /// one's height moves every later sketch with its face.
 #[test]
 fn three_stacked_extrudes_follow_an_edit_of_the_first() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -121,7 +121,7 @@ fn three_stacked_extrudes_follow_an_edit_of_the_first() {
     assert!((volume - 40. * 40. * 45.).abs() < 1e-6, "{volume}");
 
     // Saved and reopened, every attachment still resolves.
-    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     reopened.refresh();
     no_errors(&reopened);
     assert!((healthy(&reopened, "S4").origin.z - 45.).abs() < 1e-9);

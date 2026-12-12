@@ -20,7 +20,7 @@ fn len(v: &Value, key: &str) -> usize {
 /// a cosmetic-thread socket head cap screw of `size` inserted at the origin, its axis along z.
 /// Returns the session and the world names of the screw and the plate.
 fn plate_and_screw(thread: &str, x: f64, size: &str) -> (Session, String, String) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [-20, -15, -10], "operation": "new", "body_name": "Plate"}));
     run(&mut s, "solid.hole", json!({"position": [x, 0, 0], "direction": [0, 0, -1], "thread": thread}));
     run(&mut s, "parts.insert", json!({"family": "socket_head_cap_screw", "size": size, "length": 20}));
@@ -92,7 +92,7 @@ fn a_screw_off_the_holes_axis_is_still_a_collision() {
 
 #[test]
 fn without_threads_the_reply_is_as_before() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [9, 9, 9], "operation": "new", "body_name": "B"}));
     for p in [json!({}), json!({"ignore_thread_engagement": true})] {
@@ -107,7 +107,7 @@ fn without_threads_the_reply_is_as_before() {
 
 #[test]
 fn a_flag_that_is_not_a_boolean_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for id in ["inspect.clearance", "inspect.interference"] {
         let e = s.execute(id, &json!({"ignore_thread_engagement": "yes"})).unwrap_err().to_string();
         assert!(e.contains("ignore_thread_engagement"), "{id}: {e}");
@@ -118,7 +118,7 @@ fn a_flag_that_is_not_a_boolean_is_refused() {
 /// and a 20 mm M4 rod in it on the same axis, each thread cut into its body (`modeled`) or
 /// cosmetic. `rod` is the rod's diameter and thread.
 fn block_and_rod(hole_modeled: bool, rod_modeled: bool, rod: (f64, &str)) -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5], "name": "Block", "body_name": "Block"}));
     run(
         &mut s,
@@ -200,4 +200,47 @@ fn a_scaled_modelled_screw_is_no_longer_its_thread() {
     let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true}));
     assert_eq!(len(&c, "overlaps"), 1, "{c}");
     assert!(c.get("thread_engagements").is_none(), "{c}");
+}
+
+#[test]
+fn linked_tapped_body_and_its_mirror_report_threads_in_inspect_holes() {
+    let dir = std::env::temp_dir().join(format!("sc_30981_linked_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_path = dir.join("A.sc");
+
+    let mut part = crate::session();
+    run(&mut part, "solid.box", json!({"length": 100, "width": 20, "height": 30, "corner": [0, 10, -30], "operation": "new", "body_name": "A"}));
+    run(&mut part, "solid.hole", json!({"position": [50, 20, 0], "direction": [0, 0, -1], "thread": "M8", "depth": "20 mm"}));
+    run(&mut part, "file.save", json!({"path": part_path.to_string_lossy()}));
+
+    let mut asm = crate::session();
+    run(&mut asm, "component.insert_design", json!({"path": part_path.to_string_lossy()}));
+
+    // 1. inspect.holes reports the tapped thread on the linked body.
+    let h_linked = run(&mut asm, "inspect.holes", json!({}));
+    let linked_holes = h_linked["holes"].as_array().unwrap();
+    assert_eq!(linked_holes.len(), 1, "{h_linked}");
+    assert_eq!(linked_holes[0]["thread"]["designation"], "M8", "{h_linked}");
+    assert_eq!(linked_holes[0]["thread"]["hand"], "right", "{h_linked}");
+    assert_eq!(linked_holes[0]["thread"]["modeled"], false, "{h_linked}");
+
+    // 2. Mirror the linked body across XZ: inspect.holes reports the thread on both bodies, with
+    //    the mirrored body's geometric left-hand thread preserved.
+    let linked_body = linked_holes[0]["body"].as_str().unwrap().to_string();
+    run(&mut asm, "solid.mirror", json!({"bodies": [linked_body], "plane": "XZ"}));
+
+    let h_both = run(&mut asm, "inspect.holes", json!({}));
+    let both_holes = h_both["holes"].as_array().unwrap();
+    assert_eq!(both_holes.len(), 2, "{h_both}");
+    let mut hands: Vec<&str> = Vec::new();
+    for hole in both_holes {
+        assert_eq!(hole["thread"]["designation"], "M8", "{h_both}");
+        assert_eq!(hole["thread"]["modeled"], false, "{h_both}");
+        hands.push(hole["thread"]["hand"].as_str().unwrap());
+    }
+    hands.sort_unstable();
+    assert_eq!(hands, vec!["left", "right"], "{h_both}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

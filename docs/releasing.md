@@ -91,11 +91,33 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
    format changes of designs (`crates/doc/src/format/pending/*.rs`) and of drawings
    (`crates/doc/src/drawing/format/pending/*.rs`) into each one's next `v<N>/` folder, so the
    release writes and reads those numbers for good, and does nothing for a family with nothing
-   pending. Commit the move with the version files. (CONTRIBUTING.md, "Changing the design
-   file format".)
+   pending. It then folds the kernel's pending result changes
+   (`crates/kernel/src/result_versions/pending/*.txt`) into the `BASE` table of
+   `crates/kernel/src/result_versions.rs`, which leaves every number as it was. Commit both with
+   the version files. (CONTRIBUTING.md, "Changing the design file format" and "Changing a kernel
+   result".)
 4. Run `cargo xtask ci` and the packaging checks in `.github/workflows/packaging-lint.yml`.
    Commit the version files through the normal review flow and land them on `main`.
    Do not use `[skip ci]`. Record the exact commit SHA to release. If it changes, revalidate it.
+5. Open the version PR from the owner's account on a branch named `release-<version>` (for
+   example `release-0.62.0` or `release-0.40.0-rc.4`), cut from current `main` and holding steps 2
+   and 3 and nothing else: any other fix goes in its own PR. Nothing is tested again for it:
+   - On the PR, Select checks replays the release steps on the PR's merge base
+     (`scripts/ci/release_pr.py`) and compares the result with the PR's tree, file by file. The
+     only difference it allows is text that names a moved format file by its new `v<N>/` folder
+     instead of `pending/`. When the tree matches, nothing else runs but the `Release version PR`
+     job, which marks the head as a verified version PR. The title is never read. A PR from
+     another account, a fork or another branch name, or with any other change, runs the normal
+     pull request CI.
+   - The merge batch takes a release PR alone, directly on `main` (`batch/<id>-release-jump`).
+     When the batch is that head on the very `main` it was cut from (a merge commit or a
+     fast-forward; the batch's tree is what is checked), Select checks says so
+     and `ci` passes without running anything: the result is tested `main` plus the deterministic
+     version bump and fold. If `main` moved since the cut, the batch fails and asks for a re-cut:
+     run steps 2 and 3 again on current `main` and push. The release build itself proves it
+     compiles.
+   - The push to `main` that lands it does not test it either; it builds the caches the new
+     Cargo.lock needs (`warm`).
 
 ## Build the draft
 

@@ -1,4 +1,7 @@
 //! Directional-shadow validation on an actual reposed Opus toroid.
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 use serde_json::{Value, json};
 use solidcraft_geom::{Aabb3, Mesh, MeshGeom, Vec3Geom};
 use solidcraft_gpu::wavefront;
@@ -226,16 +229,16 @@ fn toroid_oracle(r: &ImageRequest, body: &ProductMesh, ior: f64, ext: [f64; 3], 
                 }
                 o.z = 4e-5;
                 let hits = straight_intersections(&precalc, o, sunlight);
-                if hits.len() % 2 != 0
+                if !hits.len().is_multiple_of(2)
                     || hits.windows(2).any(|p| p[1].0 - p[0].0 < 1e-7)
-                    || hits.chunks_exact(2).any(|p| p[0].1 >= -1e-7 || p[1].1 <= 1e-7)
+                    || hits.as_chunks::<2>().0.iter().any(|p| p[0].1 >= -1e-7 || p[1].1 <= 1e-7)
                 {
                     valid = false;
                     break;
                 }
                 let mut len = 0.0;
                 let mut vis = 1.0;
-                for h in hits.chunks_exact(2) {
+                for h in hits.as_chunks::<2>().0 {
                     let chord = h[1].0 - h[0].0;
                     len += chord;
                     thin = thin.min(chord);
@@ -248,19 +251,19 @@ fn toroid_oracle(r: &ImageRequest, body: &ProductMesh, ior: f64, ext: [f64; 3], 
                 }
                 if let Some(second) = reflected_receiver(&t, o, ior, at, seed, i) {
                     let hits2 = straight_intersections(&precalc, second, sunlight);
-                    if hits2.len() % 2 != 0 || hits2.chunks_exact(2).any(|p| p[0].1 >= -1e-7 || p[1].1 <= 1e-7) {
+                    if !hits2.len().is_multiple_of(2) || hits2.as_chunks::<2>().0.iter().any(|p| p[0].1 >= -1e-7 || p[1].1 <= 1e-7) {
                         valid = false;
                         break;
                     }
                     reflections += 1;
                     if hits2.is_empty() {
                         just_off += direct / 8.;
-                        for c in 0..3 {
-                            open[c] += direct / 8.;
+                        for v in &mut open {
+                            *v += direct / 8.;
                         }
                     } else {
                         reflections_with_proxy += 1;
-                        let len = hits2.chunks_exact(2).map(|p| p[1].0 - p[0].0).sum::<f64>();
+                        let len = hits2.as_chunks::<2>().0.iter().map(|p| p[1].0 - p[0].0).sum::<f64>();
                         let tr = hits2.iter().map(|p| 1. - fresnel(p.1.abs(), ior)).product::<f64>();
                         for c in 0..3 {
                             open[c] += direct * tr * (-ext[c] * len).exp() / 8.;
@@ -306,6 +309,7 @@ fn staged(body: &ProductMesh, axis: bool, light: [f64; 3]) -> ProductMesh {
     b
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let args: Vec<_> = std::env::args_os().collect();
     let out = Path::new(args.get(3).ok_or("output folder")?);
     fs::create_dir(out)?;

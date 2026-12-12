@@ -247,6 +247,9 @@ pub struct Row {
     pub each: u64,
     /// What its placements add up to, when its definitions have quantities.
     pub quantity: Quantity,
+    /// What those in one of the row it is listed under add up to, where there are several such
+    /// parts; unknown when they differ. `None`: there is one, and `quantity` says it.
+    pub each_quantity: Option<Quantity>,
     /// The placements it counts, by occurrence path from the assembly listed, in path order;
     /// empty unless the list was made with them (`list_with`).
     pub(crate) members: Vec<Vec<u64>>,
@@ -531,6 +534,7 @@ impl<'a> Tree<'a> {
             count: 1,
             each: 1,
             quantity: quantity::add_up(std::iter::once(self.amounts.get(&0))),
+            each_quantity: None,
             members: Vec::new(),
             mass: Mass::NotAsked,
             children: Vec::new(),
@@ -715,6 +719,14 @@ impl<'a> Tree<'a> {
         let inside: Vec<usize> = members.iter().flat_map(|&i| listing.kids.get(i).into_iter().flatten().copied()).collect();
         let mut chain = parents.to_vec();
         chain.push(member);
+        let quantity = quantity::add_up(listed.iter().map(|e| self.amounts.get(&e.member.component)));
+        let each_quantity = (per > 1).then(|| {
+            let mut by_parent: BTreeMap<Option<usize>, Vec<Option<&Option<Amount>>>> = BTreeMap::new();
+            for e in &listed {
+                by_parent.entry(e.kit).or_default().push(self.amounts.get(&e.member.component));
+            }
+            quantity::in_one(quantity, by_parent.into_values())
+        });
         let mut row = Row {
             key: RowKey { parents: parents.to_vec(), member },
             item: 0,
@@ -738,7 +750,8 @@ impl<'a> Tree<'a> {
             // Rows with different kits are different rows, to any depth, so every part of the parent
             // row holds as many.
             each: count / per.max(1),
-            quantity: quantity::add_up(listed.iter().map(|e| self.amounts.get(&e.member.component))),
+            quantity,
+            each_quantity,
             members: taken,
             mass: Mass::NotAsked,
             children: self.level(listing, paths, &inside, under, under, &chain, count),
