@@ -145,6 +145,29 @@ fn curve_len(shape: &Shape, exact: bool, polyline: f64) -> f64 {
     }
 }
 
+/// The length of body edge `index`, drawn as the polyline `pts`: an exact circle's or arc's own
+/// ([`curve_len`]), else its exact curve's, as `model.edges` lists it (#25739), when the kernel
+/// has the curve and it is the same edge (its ends on the polyline's); else the polyline's, which
+/// runs inside a curve.
+fn body_edge_len(b: &solidcraft_doc::ModelBody, index: usize, pts: &[Vec3], round: Option<(Shape, bool)>, tol: f64) -> f64 {
+    let polyline = polyline_len(pts);
+    if let Some((shape @ Shape::Round { .. }, true)) = round {
+        return curve_len(&shape, true, polyline);
+    }
+    let exact = || -> Option<f64> {
+        let edge = b.body.edge_exact(index)?;
+        let interval = Some(edge.interval);
+        let curve = edge.form.unwrap_or(edge.curve);
+        let length = solidcraft_kernel::curves::arc_length(&curve, interval).ok()?;
+        let end = |from_end: bool| solidcraft_kernel::curves::point_at_arc_length(&curve, interval, from_end, 0.0).ok().map(|p| Vec3::from(p.point));
+        let (start, end) = (end(false)?, end(true)?);
+        let ends = [pts.first(), pts.last()].into_iter().flatten().all(|p| p.dist(start).min(p.dist(end)) <= tol * 10.0);
+        // A polyline through points of a curve is never longer than the curve.
+        (ends && length.is_finite() && length >= polyline - tol).then_some(length)
+    };
+    exact().unwrap_or(polyline)
+}
+
 /// Points along a circle or arc (`angle` from `start` about `axis`).
 fn arc_points(center: Vec3, axis: UnitVec3, start: Vec3, angle: f64) -> Vec<Vec3> {
     let x = start - center;
@@ -173,6 +196,23 @@ pub(super) fn sketch_of<'a>(
         return Some(ss);
     }
     st.sketches.iter().rev().map(|ss| &**ss).find(|ss| has(&ss.sketch))
+}
+
+/// The kind of a picked sketch curve that Measure doesn't read (the picks it does read are line,
+/// circle and arc), so the refusal can name it.
+fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<&'static str> {
+    use solidcraft_sketch::CurveKind;
+    let (ss, id) = match sel {
+        Sel::SketchCurve { id, sketch } => (sketch_of(s, st, *sketch, |sk| sk.curve_index(id).is_some())?, id),
+        Sel::ExternalSketchCurve { sketch, id } => (sketch_of(s, st, Some(*sketch), |_| true)?, id),
+        _ => return None,
+    };
+    match ss.sketch.curves.get(ss.sketch.curve_index(id)?)?.kind {
+        CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. } => None,
+        CurveKind::Ellipse { .. } => Some("ellipse"),
+        CurveKind::Spline { .. } => Some("spline"),
+        CurveKind::Conic { .. } => Some("conic"),
+    }
 }
 
 fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
@@ -410,7 +450,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
                 Some(_) => (Shape::Line { a, b: z }, false),
                 None => edge_round(b, &m, index, false).unwrap_or((Shape::Other, false)),
             };
-            let mut json = json!({"type": "edge", "length_mm": curve_len(&shape, exact, polyline_len(pts))});
+            let length = if straight.is_some() { polyline_len(pts) } else { body_edge_len(b, index, pts, Some((shape, exact)), edge_tolerance(&m)) };
+            let mut json = json!({"type": "edge", "length_mm": length});
             add_round(&mut json, &shape);
             let exact = Some(Exact::Edges { body: body.clone(), edges: vec![index] });
             Some(Item { geo: Geo::Points(densify(pts)), dir: straight, json, shape, slot: None, exact })
@@ -431,8 +472,8 @@ fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<I
             // Each border edge counts for what Measure shows for that edge on its own.
             let tol = edge_tolerance(&m);
             let edge_len = |edge: usize| {
-                let polyline = m.edges.get(edge).map_or(0.0, |pts| polyline_len(pts));
-                edge_round_within(b, &m, edge, false, tol).map_or(polyline, |(shape, exact)| curve_len(&shape, exact, polyline))
+                let pts = m.edges.get(edge).map_or(&[][..], Vec::as_slice);
+                body_edge_len(b, edge, pts, edge_round_within(b, &m, edge, false, tol), tol)
             };
             if let Some(perimeter) = super::measure_exact::patch_perimeter(&m, &patch, planar.is_some(), edge_len) {
                 json["perimeter_mm"] = json!(perimeter.total);
@@ -851,10 +892,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     let world = s.world_state()?;
     let mut described = Vec::new();
     for x in &sels {
-        described.push(
-            describe(s, &world, x)
-                .ok_or_else(|| bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"))?,
-        );
+        described.push(describe(s, &world, x).ok_or_else(|| match unmeasured_curve(s, &world, x) {
+            Some(kind) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
+            None => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+        })?);
     }
     let mut out =
         MeasuredItems { items: described.iter().map(|d| d.json.as_object().cloned().unwrap_or_default()).collect(), ..MeasuredItems::default() };

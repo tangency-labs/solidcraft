@@ -1307,8 +1307,8 @@ pub fn loft_with_rails(sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: Ra
 /// `joins` as [`LoftJoins`] says. Without rails, each run of one curve that the sections' matching
 /// keeps (`solidcore_ops::sweep::match_loft_section_runs`) is skinned as one curve, so points pair
 /// by that curve's own parameter and the walls are as smooth as the sections; with one or two
-/// guide rails, the stations are made from those runs too. Along three or more rails the pieces
-/// stay curves of their own, as [`loft_with_rails`] takes them.
+/// guide rails, the stations are made from those runs too, and along three or more rails
+/// solidcore's railed skin takes those runs (#25084).
 pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, &LoftShape::default())
 }
@@ -1349,11 +1349,10 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
         }
-        // Along three or more rails every piece stays a curve of its own, as before #17014:
-        // solidcore's railed skin fails on a closed section given as one curve ("decompose_to_bez:
-        // index out of range" for the fuselage of `a_fuselage_lofted_along_four_rails_can_be_shelled`).
-        let (_, _, loops, first) = loft_start(sections, None, Pins::default())?;
-        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit);
+        // Along three or more rails too, each run of one curve goes to solidcore's railed skin as
+        // one curve (#25084).
+        let (_, _, loops, first) = loft_start(sections, joins, Pins::default())?;
+        return crate::smlib_sweeps::loft_many_rails(&loft_pieces_of(&loops), first, rails, fit, joins.is_some());
     }
     // Where each rail meets each section as given, for the matching: the rails turn the pairing of
     // smooth sections (#16528). A rail that misses a section is refused where the stations are
@@ -1928,6 +1927,13 @@ pub fn sweep_whole_sides(
 /// normal ([`solidcore_ops::prism::level_on_plane`]).
 pub fn level_on_plane(sketch: &Plane, point: Vec3, plane: &Plane) -> Result<f64> {
     solidcore_ops::prism::level_on_plane(sketch, point, plane).map_err(|e| KernelError::Invalid(e.to_string()))
+}
+
+/// A point on each half of `plane` either side of the axis through `origin` along `axis`
+/// ([`solidcore_ops::prism::half_planes_about`]): where a revolve To the plane can end. Refused
+/// for a plane that does not hold the axis.
+pub fn half_planes_about(origin: Vec3, axis: Vec3, plane: &Plane) -> Result<[Vec3; 2]> {
+    solidcore_ops::prism::half_planes_about(origin, axis, plane).map_err(|e| KernelError::Invalid(e.to_string()))
 }
 
 /// The least and the most level of `plane` above `sketch` over the profiles' outer loops

@@ -716,6 +716,16 @@ pub(crate) enum SeamHealOutcome {
     Unchanged,
 }
 
+/// Whether `check` reports any defect class that [`heal_periodic_seams`] detects and repairs
+/// (`SmFace::Test #29`, `#31`, `#36`, or `SmVertexuse::Test #5`). Unrecognized test names return
+/// `true` conservatively so the healer still inspects the body.
+fn has_periodic_seam_failure(check: &CheckFailure) -> bool {
+    check.tests.iter().any(|t| match kind(&t.name).as_deref() {
+        Some("SmFace::Test #29" | "SmFace::Test #31" | "SmFace::Test #36" | "SmVertexuse::Test #5") | None => true,
+        Some(_) => false,
+    })
+}
+
 /// Repairs periodic-surface seam defects (`SmFace::Test #36` near-miss, `#29` crossed, `#31`
 /// missing, `SmVertexuse::Test #5`) on `body` without growing any vertex, edge, or face
 /// tolerance, keeping the result only when SMLib takes it and its check strictly improves with
@@ -740,6 +750,11 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
 
 /// [`heal_periodic_seams`], run.
 fn periodic_seam_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<SeamHealOutcome> {
+    if let Some(check) = own
+        && !has_periodic_seam_failure(check)
+    {
+        return Ok(SeamHealOutcome::Unchanged);
+    }
     let Some(form) = body.ops_body() else {
         return Ok(SeamHealOutcome::Unchanged);
     };
@@ -900,7 +915,10 @@ mod tests {
     fn failed(tests: &[(&str, usize)]) -> CheckFailure {
         CheckFailure {
             failures: tests.iter().map(|t| t.1).sum(),
-            tests: tests.iter().map(|&(name, times)| FailedTest { name: name.into(), number: None, owners: Vec::new(), times }).collect(),
+            tests: tests
+                .iter()
+                .map(|&(name, times)| FailedTest { name: name.into(), number: None, owners: Vec::new(), edges: Vec::new(), times })
+                .collect(),
         }
     }
 
@@ -923,6 +941,23 @@ mod tests {
         assert!(more.is_some_and(|w| w.contains("SmFace::Test #34")), "a kind failed more often");
         let as_many = worse(&before, Some(&failed(&[("SmEdge::Test #7 Bad Edge Length", 2), ("SmFace::Test #34 Face has", 1)])));
         assert!(as_many.is_some_and(|w| w.contains("fails 3 tests, the body's 3")), "as many failed tests");
+    }
+
+    #[test]
+    fn has_periodic_seam_failure_matches_only_seam_tests_and_unknown_kinds() {
+        for seam in [
+            "SmFace::Test #29 Face OuterLoop crosses seam",
+            "SmFace::Test #31 Face missing SeamEdge",
+            "SmFace::Test #36 Face Near missing Seam",
+            "SmVertexuse::Test #5 Vertexuse sector missing seam",
+        ] {
+            assert!(has_periodic_seam_failure(&failed(&[(seam, 1)])), "{seam}");
+        }
+        assert!(!has_periodic_seam_failure(&failed(&[
+            ("SmEdge::Test #7 Bad Edge Length: less than edge tolerance", 3),
+            ("SmFace::Test #34 Face has partially Coincident Edges", 1),
+        ])));
+        assert!(has_periodic_seam_failure(&failed(&[("unparsed check failure", 1)])));
     }
 
     /// A test that turns the preference turns it on its own thread alone. `cargo test` runs a

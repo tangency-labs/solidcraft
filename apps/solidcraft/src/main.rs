@@ -666,13 +666,13 @@ impl eframe::App for App {
         for handle in agent_waits {
             let _ = handle.join();
         }
-        // Before a restart (`Drop for App`) starts the next instance, which would otherwise get
+        // Before a restart (`App::start_next`) starts the next instance, which would otherwise get
         // nothing from the 3D mouse driver (`solidcraft_3dx_client::stop`).
         #[cfg(target_os = "macos")]
         solidcraft_3dx_client::stop();
         solidcraft_engine::crash::end_session();
-        // The next start (after a lost device, or into an update) begins once the app is dropped
-        // (`Drop for App`), when the settings are on disk.
+        // The next start (after a lost device, or into an update) begins once the window is gone
+        // (`App::start_next`), when the settings are on disk.
     }
 }
 
@@ -682,6 +682,22 @@ impl Drop for App {
     /// `on_exit`, it read `app.ron` while the old process was still writing it, found it
     /// unreadable and moved it aside, resetting every setting (#9044).
     fn drop(&mut self) {
+        self.start_next();
+    }
+}
+
+impl App {
+    /// Ends the process once the window has closed and the settings are on disk. Everything else
+    /// left is memory, which the system takes back at once: freeing a large design piece by piece
+    /// kept the process running for minutes with no window.
+    fn leave(&mut self) -> ! {
+        self.start_next();
+        self.solve.finish_gpu_work();
+        end_process()
+    }
+
+    /// The next start, after a lost device or into an update or a graphics restart, if one is due.
+    fn start_next(&mut self) {
         // A successor started below with design files would otherwise hand them back to this
         // closing window and end (#19340).
         single_instance::stop();
@@ -1339,7 +1355,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             std::env::var_os("APPDIR").as_deref(),
             std::path::Path::is_file,
         )
-        .map(|program| (program, graphics_restart_args(std::env::args().skip(1)))),
+        .map(|program| (program, graphics_restart_args(solidcraft_cli::text_arguments(std::env::args_os().skip(1))))),
         graphics_path: graphics_path().map(|p| p.to_string_lossy().to_string()),
         browser_safari: false,
         window_system: window_system_now(),
@@ -1863,6 +1879,17 @@ fn cli_exit(code: std::process::ExitCode) -> ! {
     std::process::exit(if code == std::process::ExitCode::SUCCESS { 0 } else { 1 })
 }
 
+/// Ends the process successfully without freeing its memory first. `process::exit` runs the
+/// thread-local destructors of the thread that calls it, and the window thread's keep models
+/// alive; a new thread has none.
+fn end_process() -> ! {
+    if let Ok(end) = std::thread::Builder::new().name("solidcraft-end".into()).spawn(|| std::process::exit(0)) {
+        let _ = end.join();
+    }
+    // No thread could be started: from this one.
+    std::process::exit(0)
+}
+
 fn main() -> eframe::Result {
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
@@ -1956,8 +1983,11 @@ fn main() -> eframe::Result {
     // crafted link may have split into more arguments) is ignored, never taken as options or files.
     let open_url = startup::open_url_argument(std::env::args_os().skip(1));
     let mut links: Vec<String> = open_url.clone().flatten().into_iter().collect();
-    let mut args: Box<dyn Iterator<Item = String>> =
-        if open_url.is_some() { Box::new(std::iter::empty()) } else { Box::new(std::env::args().skip(1)) };
+    let mut args: Box<dyn Iterator<Item = String>> = if open_url.is_some() {
+        Box::new(std::iter::empty())
+    } else {
+        Box::new(solidcraft_cli::text_arguments(std::env::args_os().skip(1)).into_iter())
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
             // A `file:` URL names a local file; one that doesn't (another host, a bad escape) is dropped.
@@ -2741,13 +2771,19 @@ fn main() -> eframe::Result {
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
         })
     };
+    let mut kept = None;
     let result = if own_runner {
-        own_runner::run(options, make, own_x11, &own_wake)
+        own_runner::run(options, make, own_x11, &own_wake, &mut kept)
     } else {
         eframe::run_native("SolidCraft", options, Box::new(move |cc| make(cc, None).map(|app| Box::new(app) as Box<dyn eframe::App>)))
     };
     control_server::remove_token_file();
     single_instance::stop();
+    if result.is_ok()
+        && let Some(app) = &mut kept
+    {
+        app.leave();
+    }
     match result {
         Err(e) if !created.load(std::sync::atomic::Ordering::SeqCst) => no_window(e, cpu_renderer, settings.as_deref(), backend_attempt.as_ref()),
         r => r,
@@ -2810,6 +2846,13 @@ fn gpu_setup(app: &mut SolveApp, rs: &eframe::egui_wgpu::RenderState, saved_samp
     GpuSetup { rs: rs.clone(), depth_bits, samples, supported, scene_samples }
 }
 
+/// Whether the 3D view's pipelines may compile on a worker thread beside the window.
+/// OpenGL shares one WGL/EGL context across the device: running shader compilation and `check_msaa`
+/// on a worker thread bounces that context against the window thread while it paints.
+fn compile_pipelines_off_thread(backend: eframe::wgpu::Backend) -> bool {
+    backend != eframe::wgpu::Backend::Gl
+}
+
 /// The 3D view's setup (#1210): the shader compile runs on a [`Worker`] beside the window, whose
 /// start page is usable meanwhile; a design opened before it is done says in its view that the
 /// view is being prepared. The pipelines go in use the frame after it is done. `true` once it is
@@ -2841,6 +2884,12 @@ fn view_step(a: &mut App, ctx: &egui::Context, gpu: &GpuSetup) -> bool {
         // Home's pictures, drawn off the window thread, wait for the renderer the compile installs.
         solidcraft_engine::capture::coming(true);
         a.solve.viewport.gpu_preparing = true;
+        if !compile_pipelines_off_thread(info.backend) {
+            log::info!("viewport pipelines: {:?} uses one context; compiling on the window's thread", info.backend);
+            gpu_ready(a, gpu, build(&gpu.rs));
+            mark("viewport pipelines");
+            return true;
+        }
         let rs = gpu.rs.clone();
         match Worker::spawn("viewport pipelines", ctx.clone(), move || build(&rs)) {
             Ok(job) => a.gpu_job = Some(job),
@@ -3240,6 +3289,52 @@ mod tickets_http_tests {
         assert_eq!(reply, Ok((201, br#"{"id":"up1"}"#.to_vec())), "after {:?}", started.elapsed());
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "the reply ended with the connection, not the timeout");
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod end_process_tests {
+    use std::path::PathBuf;
+
+    /// The file the process that ends writes to, and whether this is that process.
+    const MARKER_ENV: &str = "SOLIDCRAFT_END_PROCESS_TEST";
+
+    /// Memory a thread holds, which says when it is freed.
+    struct Held(PathBuf);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "freed");
+        }
+    }
+
+    thread_local! {
+        static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The process that ends, started by the test below.
+    #[test]
+    fn ending() {
+        let Some(marker) = std::env::var_os(MARKER_ENV).map(PathBuf::from) else { return };
+        std::fs::write(&marker, "held").unwrap();
+        HELD.with_borrow_mut(|held| *held = Some(Held(marker)));
+        super::end_process();
+    }
+
+    /// Ending the process leaves the window thread's thread-locals as they are: freeing the
+    /// models they keep took half a minute after a large design.
+    #[test]
+    fn ending_the_process_does_not_free_the_threads_memory_first() {
+        let marker = std::env::temp_dir().join(format!("solidcraft-end-process-{}", std::process::id()));
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "end_process_tests::ending", "--test-threads=1"])
+            .env(MARKER_ENV, &marker)
+            .output()
+            .unwrap();
+        let said = std::fs::read_to_string(&marker).unwrap_or_default();
+        let _ = std::fs::remove_file(&marker);
+        assert!(ended.status.success(), "{ended:?}");
+        assert_eq!(said, "held", "{ended:?}");
     }
 }
 
@@ -4030,5 +4125,14 @@ mod msaa_tests {
         assert_eq!(super::scene_samples(Backend::Gl, 4, &[]), 1);
         assert_eq!(super::scene_samples(Backend::Vulkan, 4, &[1, 4]), 4);
         assert_eq!(super::scene_samples(Backend::Dx12, 8, &[1, 2, 4]), 4);
+    }
+
+    #[test]
+    fn opengl_compiles_viewport_pipelines_on_the_window_thread() {
+        use eframe::wgpu::Backend;
+        assert!(!super::compile_pipelines_off_thread(Backend::Gl));
+        for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal] {
+            assert!(super::compile_pipelines_off_thread(backend), "{backend:?}");
+        }
     }
 }
