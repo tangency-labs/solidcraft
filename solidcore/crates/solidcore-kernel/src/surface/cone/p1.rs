@@ -3452,7 +3452,8 @@ mod tests {
     /// 0.1: about -7e-12, past the cone check's -1e-12). The top is not below zero now, and
     /// within the module's end-radius tolerance of 0. Where no double angle gives the
     /// requested top (a radius of 1e6 falling to 1e-6 over 1e-6, one step of the angle
-    /// moving the top by hundreds), the angle stays as `atan2` gives it.
+    /// moving the top by hundreds), the angle stays as `atan2` gives it, whether the
+    /// stepped top lands above or below the requested one.
     #[test]
     fn issue_3689_a_top_on_the_axis_is_not_below_zero_and_an_unreachable_top_keeps_its_angle() {
         let o = Point3::new(0.0, 0.0, 0.0);
@@ -3467,8 +3468,16 @@ mod tests {
                 "height {h}: top radius {top}"
             );
         }
-        let steep = cone(1e6, 1e-6, 1e-6);
-        let atan2 = det::atan2(1e-6 - 1e6, 1e-6) * 180.0 / PI;
-        assert_eq!(steep.semi_angle_deg().to_bits(), atan2.to_bits());
+        // The stepped top is refused on either side of the requested one: above it for
+        // 1e6 falling to 1e-6 over 1e-6, below it for 1e6 falling to 57569.84... over
+        // 2.0e-9 (one step from a top below zero lands near 20011).
+        for (bot, top, h) in [
+            (1e6, 1e-6, 1e-6),
+            (1e6, 57_569.841_370_447_29, 2.018_417_581_734_393e-9),
+        ] {
+            let atan2 = det::atan2(top - bot, h) * 180.0 / PI;
+            let kept = cone(bot, top, h).semi_angle_deg();
+            assert_eq!(kept.to_bits(), atan2.to_bits(), "{bot} to {top} over {h}");
+        }
     }
 }
