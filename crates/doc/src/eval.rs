@@ -3830,6 +3830,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
+        // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
+        "offset-face-approximate-flank-note".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
         "hole-seats-meet".hash(&mut h);
@@ -31688,7 +31692,17 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let nb = Traced::step(kernel::offset_faces(&mb.body, &crate::plain(faces), d)?, &[&mb.traced()]);
+            let moved = kernel::offset_faces(&mb.body, &crate::plain(faces), d)?;
+            // A thread's flank is moved exactly, as a sweep, only when its thread runs along a
+            // world axis and its groove starts in a world plane (#14683). Any other swept face is
+            // moved as a spline fitted to its offset, and so fewer faces are sweeps: say so.
+            if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(&mb.body) {
+                append_warning(
+                    warning,
+                    "a swept face, such as a thread's flank, was moved approximately, as a spline fitted to its offset: Offset Face moves a thread's flank exactly only when the thread runs along a world axis and its groove starts in a world plane (XY, YZ or ZX)".into(),
+                );
+            }
+            let nb = Traced::step(moved, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }

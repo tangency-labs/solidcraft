@@ -6524,3 +6524,67 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
         }
     }
 }
+
+/// #16875 and #14683: Offset Face moves a thread's flank exactly, as a sweep, only when the thread
+/// runs along a world axis and its groove starts in a world plane. An M10 rod turned 30° about its
+/// axis and then threaded (its groove started on the rod's own frame), or threaded and then
+/// turned, has its flank moved as a spline fitted to the offset, with a warning saying so. It takes
+/// the exact offset's volume within 1e-4 of it. Unturned, or turned and threaded with the older
+/// start (`start_on_face: false`), the flank stays exact and nothing is said.
+#[test]
+fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
+    use solidcraft_kernel::api::record::brep::Surface;
+    // (what, turned before the thread, turned after it, start_on_face, moved exactly)
+    let cases = [
+        ("unturned", false, false, None, true),
+        ("turned 30° and then threaded", true, false, None, false),
+        ("turned 30° and then threaded with the older start", true, false, Some(false), true),
+        ("threaded and then turned 30°", false, true, None, false),
+    ];
+    let mut exact_lost = None;
+    for (what, before, after, start_on_face, exact) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
+        let turn = |s: &mut Session| {
+            run(s, "solid.move", json!({"bodies": ["Rod"], "axis": [0, 0, 1], "angle": "30 deg"}));
+        };
+        let mut p = json!({"face": [5, 0, 3], "designation": "M10", "modeled": true});
+        if before {
+            turn(&mut s);
+            let a = 30f64.to_radians();
+            p["face"] = json!([5.0 * a.det_cos(), 5.0 * a.det_sin(), 3.0]);
+        }
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        run(&mut s, "solid.thread", p);
+        if after {
+            turn(&mut s);
+        }
+        // The rod's first flank, by its name.
+        let flank = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        let volume = exact_volume(&s, "Rod");
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [flank], "distance": "-0.05"}));
+        let lost = volume - exact_volume(&s, "Rod");
+        let warned =
+            s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("such as a thread's flank, was moved approximately"));
+        assert_eq!(warned, !exact, "{what}: warned {warned}");
+        let state = s.model.state();
+        let kept = state
+            .body("Rod")
+            .unwrap()
+            .body
+            .record()
+            .faces
+            .iter()
+            .any(|f| matches!(&f.surface, Surface::Sweep { definition } if definition.normal_offset.is_some()));
+        assert_eq!(kept, exact, "{what}: the moved flank kept its exact definition: {kept}");
+        let exact_lost = *exact_lost.get_or_insert(lost);
+        assert!((lost - exact_lost).abs() <= 1e-4 * exact_lost, "{what}: lost {lost} mm³, exactly {exact_lost} mm³");
+    }
+}
