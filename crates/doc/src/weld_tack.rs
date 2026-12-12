@@ -126,6 +126,7 @@ pub enum TackPlacement {
     /// Tacks of `length` every `pitch` (start to start) along the joint, the first at its start.
     Pitch { length: f64, pitch: f64 },
     /// `count` tacks of `length`, the first and last at the joint's ends; one tack in the middle.
+    /// Round a closed joint (a ring), which has no ends: spread evenly, one every ring / `count`.
     Count { count: usize, length: f64 },
     /// One tack of `length` centred on the joint's nearest place to each point.
     Points { length: f64, points: Vec<[f64; 3]> },
@@ -223,6 +224,14 @@ impl Path {
             }
         }
         Ok(path)
+    }
+
+    /// Whether the path ends where it starts (a ring).
+    fn closed(&self, tol: f64) -> Result<bool> {
+        let (Some((_, first, _)), Some((_, last, length))) = (self.pieces.first(), self.pieces.last()) else {
+            return Ok(false);
+        };
+        Ok(len(sub(point(first, 0.0)?.0, point(last, *length)?.0)) <= tol)
     }
 
     /// The point `s` along the path and the path's unit tangent there.
@@ -394,6 +403,15 @@ pub fn tack_weld(joint: &TackJoint, placement: &TackPlacement) -> Result<Tacks> 
             let (spans, mut notices) = clip(path.length, spans);
             notices.extend(moved);
             (spans, notices)
+        }
+        // a ring has no ends (pg2): the tacks spread evenly round it, not first and last side by
+        // side at its seam
+        &TackPlacement::Count { count, .. } if path.closed(tol)? => {
+            if count == 0 || count > MAX_TACKS || !(l.is_finite() && l > 0.0) {
+                return bad("a tack count of none or more than the most tacks, or a tack length that is not finite and positive");
+            }
+            let pitch = path.length / count as f64;
+            clip(path.length, (0..count).map(|i| [i as f64 * pitch, i as f64 * pitch + l]).collect())
         }
         _ => tack_spans(path.length, placement)?,
     };

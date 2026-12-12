@@ -833,6 +833,11 @@ fn tacks_go_round_a_tube_and_along_a_rod_lying_on_a_plate() {
     let middles: Vec<[f64; 2]> =
         round.iter().map(|b| b.exact_bounds().unwrap()).map(|bb| [(bb.min.x + bb.max.x) / 2.0, (bb.min.y + bb.max.y) / 2.0]).collect();
     assert!(middles.iter().any(|m| m[0] > 5.0) && middles.iter().any(|m| m[0] < -5.0), "{middles:?}");
+    // evenly: a quarter turn apart, the last from the first too (not side by side at the seam)
+    let mut turns: Vec<f64> = middles.iter().map(|m| m[1].atan2(m[0])).collect();
+    turns.sort_by(f64::total_cmp);
+    let gaps: Vec<f64> = (0..4).map(|i| (turns[(i + 1) % 4] - turns[i]).rem_euclid(TAU)).collect();
+    assert!(gaps.iter().all(|g| (g - TAU / 4.0).abs() < 0.02), "{gaps:?}");
     let rod = solidcraft_kernel::cylinder([-30.0, 0.0, 10.0].into(), [1.0, 0.0, 0.0].into(), 10.0, 60.0).unwrap();
     let along = tacks("rod", &rod, ([0.0, 100.0, 5.0], [0.0, -1.0, 0.0]), [0.0, 15.0, 0.0]);
     assert!(!along.is_empty(), "tacks along the rod");
@@ -1096,19 +1101,61 @@ fn a_fillet_all_around_a_web_shorter_than_its_base_runs_round_its_ends() {
     for (what, web) in [("a web", &solid), ("a rectangular tube", &tube)] {
         let parts = [("web", web), ("base", &base)];
         let (w, b) = ([4.0, 0.0, 20.0], [15.0, 0.0, 8.0]);
-        let line = vec![face("web", face_at(web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
-        let s = saved("fillet", &[("z", 4.0)], vec![("line", line)], |s| (s.face, s.all_around) = ("flat".into(), true));
-        let bodies = built(&s, &parts);
-        assert_eq!(bodies.len(), 1, "{what}: one bead all around");
-        let bb = bodies[0].exact_bounds().unwrap();
-        let reach = [bb.min.x, bb.max.x, bb.min.y, bb.max.y, bb.min.z, bb.max.z];
-        let expected = [-8.0, 8.0, -14.0, 14.0, 8.0, 12.0];
-        assert!(reach.iter().zip(expected).all(|(a, e)| (a - e).abs() < 1e-3), "{what}: {reach:?} against {expected:?}");
-        // the four straight runs and no more than their corners: a triangle of area 8 along the
-        // foot's 56 mm outline (a bead inside the tube would add another 40 mm of it)
-        let v = bodies[0].volume_at(1e-9).unwrap();
-        assert!((8.0 * 56.0 * 0.99..8.0 * 56.0 + 8.0 * 30.0).contains(&v), "{what}: {v}");
+        let faces = vec![face("web", face_at(web, [1.0, 0.0, 0.0], w), w), face("base", face_at(&base, UP, b), b)];
+        // the two faces with legs of 4, and (pg2-5) the foot edge clicked alone, sized by throat
+        // a3 (legs 3·√2)
+        // (the foot's edge on the x = 4 side, by its index: the builder reads the edge it names)
+        let foot = web
+            .edge_faces_and_points()
+            .iter()
+            .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - 8.0).abs() < 1e-9 && (q.x - 4.0).abs() < 1e-9))
+            .unwrap();
+        let edge = vec![edge_pick("web", foot, [4.0, 0.0, 8.0])];
+        for (how, line, size, z) in [("faces", faces, ("z", 4.0), 4.0), ("edge, a3", edge, ("a", 3.0), 3.0 * std::f64::consts::SQRT_2)] {
+            let s = saved("fillet", &[size], vec![("line", line)], |s| (s.face, s.all_around) = ("flat".into(), true));
+            let bodies = built(&s, &parts);
+            assert_eq!(bodies.len(), 1, "{what}, {how}: one bead all around");
+            let bb = bodies[0].exact_bounds().unwrap();
+            let reach = [bb.min.x, bb.max.x, bb.min.y, bb.max.y, bb.min.z, bb.max.z];
+            let expected = [-4.0 - z, 4.0 + z, -10.0 - z, 10.0 + z, 8.0, 8.0 + z];
+            assert!(reach.iter().zip(expected).all(|(a, e)| (a - e).abs() < 1e-3), "{what}, {how}: {reach:?} against {expected:?}");
+            // the four straight runs, a triangle of area z²/2 along the foot's 56 mm outline, and
+            // the corners wrapped round (pg2: not left open): each that triangle turned a quarter
+            // turn about the corner edge, by Pappus (legs 4: open corners 448, mitred 533.3; a
+            // bead inside the tube would add another 40 mm of it)
+            let v = bodies[0].volume_at(1e-9).unwrap();
+            let (open, wrapped) = (z * z / 2.0 * 56.0, z * z / 2.0 * 56.0 + 4.0 * z * z / 2.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2);
+            assert!((v - wrapped).abs() < 2e-3 * wrapped, "{what}, {how}: {v} against wrapped {wrapped} (open corners {open})");
+        }
     }
+}
+
+/// pg2-5: the playground's box section on its plate (all-weld-types-with-pipes.sc) as the Weld
+/// panel sends it: its foot edge clicked, throat a3, face "standard", square ends, all around: one
+/// bead round all four sides, its corners wrapped (he saw a bead on each side, corners open).
+#[test]
+fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
+    let plate = block([360.0, 500.0, 0.0], [460.0, 580.0, 10.0]);
+    let tube = solidcraft_kernel::boolean(&block([380.0, 520.0, 10.0], [440.0, 560.0, 90.0]), &block([385.0, 525.0, 9.0], [435.0, 555.0, 91.0]), BoolOp::Cut)
+        .unwrap()
+        .unwrap();
+    let foot = tube
+        .edge_faces_and_points()
+        .iter()
+        .position(|(_, pts)| pts.len() > 1 && pts.iter().all(|q| (q.z - 10.0).abs() < 1e-9 && (q.y - 520.0).abs() < 1e-9))
+        .unwrap();
+    let line = vec![edge_pick("Box section on plate: tube 60x40x5", foot, [410.0, 520.0, 10.0])];
+    let s = saved("fillet", &[("a", 3.0)], vec![("line", line)], |s| {
+        (s.face, s.ends, s.all_around) = ("standard".into(), "square".into(), true);
+    });
+    let parts = [("Box section on plate: plate", &plate), ("Box section on plate: tube 60x40x5", &tube)];
+    let bodies = built(&s, &[parts[1], parts[0]]);
+    let v: f64 = bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).sum();
+    // legs 3·√2: a triangle of area 9 along the foot's 200 mm outline, and each corner that
+    // triangle turned a quarter turn about the corner edge (Pappus)
+    let z = 3.0 * std::f64::consts::SQRT_2;
+    let (open, wrapped) = (9.0 * 200.0, 9.0 * 200.0 + 4.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2);
+    assert!(bodies.len() == 1 && (v - wrapped).abs() < 2e-3 * wrapped, "{} bodies, {v} against wrapped {wrapped} (open corners {open})", bodies.len());
 }
 
 #[test]
