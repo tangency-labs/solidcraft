@@ -7,7 +7,7 @@
 //! nearest one within a zone ([`snapped`]). They are given for the text's centre, the point the
 //! drag moves, so the line stands where the snap says once the text is there.
 
-use cad_values::Vec2;
+use cad_values::{Seg2, Vec2};
 
 use crate::vec_geom::Vec2Geom;
 
@@ -27,6 +27,10 @@ pub const FRACTIONS: [(u8, u8); 5] = [(1, 2), (1, 3), (2, 3), (1, 4), (3, 4)];
 
 /// Two snaps closer than this are one: the first in [`SnapKind`]'s order is kept.
 const SAME_MM: f64 = 1e-6;
+
+/// How closely the curved pieces of a part's outline are followed (paper mm): chords lie inside a
+/// curve, so the part offset may stand this much nearer it, far below what anyone sees.
+const OUTLINE_CHORD_MM: f64 = 0.01;
 
 /// What a snap is, in the order one is kept over another at the same place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -93,6 +97,9 @@ pub struct Drawn<'a> {
     pub line: [Vec2; 2],
     /// Its extension lines, each from its end near what it measures.
     pub extensions: &'a [[Vec2; 2]],
+    /// The part's visible outline on paper, as its view draws it: the part offset stands clear of
+    /// it on the line's side, within the line's span. Empty when the view's lines aren't known.
+    pub outline: &'a [Seg2],
     /// Its text's centre.
     pub text: Vec2,
 }
@@ -173,6 +180,11 @@ pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> 
             }))
         });
     let side = side(unit, reach, a);
+    // The part offset stands clear of whatever stands farthest out on the line's side within its
+    // span: the part's outline there, or what is measured.
+    let clear = reach.map(|r| {
+        outline_reach(dragged.outline, unit, lo, hi, side).map_or(r, |o| if side * o > side * r { o } else { r })
+    });
     let beside: Vec<f64> = others
         .iter()
         .filter_map(|&[p, q]| {
@@ -181,7 +193,7 @@ pub fn snaps(dragged: Drawn<'_>, others: &[[Vec2; 2]], distances: Distances) -> 
             (unit.cross(theirs).abs() <= PARALLEL && from < hi && to > lo).then(|| across(p))
         })
         .collect();
-    let across = across_snaps(reach, side, own, &beside, distances)
+    let across = across_snaps(clear, side, own, &beside, distances)
         .into_iter()
         .map(|s| Snap {
             at: s.at + lift,
@@ -250,6 +262,42 @@ pub fn across_snaps(
     out.sort_by(|x, y| x.at.total_cmp(&y.at).then(x.kind.cmp(&y.kind)));
     out.dedup_by(|later, kept| (later.at - kept.at).abs() <= SAME_MM);
     out
+}
+
+/// How far across a line along `unit` (along `unit.perp()`) the pieces of `outline` reach on `side`
+/// (1 or -1), within the span `lo..=hi` along it: each straight piece cut to the span, a curved one
+/// followed by chords ([`OUTLINE_CHORD_MM`]). None when no piece with finite ends lies in the span.
+fn outline_reach(outline: &[Seg2], unit: Vec2, lo: f64, hi: f64, side: f64) -> Option<f64> {
+    let normal = unit.perp();
+    let mut best: Option<f64> = None;
+    for seg in outline {
+        let points = match *seg {
+            Seg2::Line { a, b } => vec![a, b],
+            _ => crate::sketch::seg_polyline(seg, OUTLINE_CHORD_MM),
+        };
+        for pair in points.windows(2) {
+            let (p, q) = (pair[0], pair[1]);
+            let (u, v) = (p.dot(unit), q.dot(unit));
+            if !(p.is_finite() && q.is_finite()) {
+                continue;
+            }
+            // The part of p..q within the span, by where along it the span's ends fall.
+            let (t0, t1) = if u == v {
+                (0.0, if (lo..=hi).contains(&u) { 1.0 } else { -1.0 })
+            } else {
+                let (x, y) = ((lo - u) / (v - u), (hi - u) / (v - u));
+                (x.min(y).max(0.0), x.max(y).min(1.0))
+            };
+            if t0 > t1 {
+                continue;
+            }
+            for t in [t0, t1] {
+                let x = (p + (q - p) * t).dot(normal);
+                best = Some(best.map_or(x, |b| if side * x > side * b { x } else { b }));
+            }
+        }
+    }
+    best
 }
 
 /// The side of what a dimension measures that `p` is on, across its line along `unit`, as 1 or -1:

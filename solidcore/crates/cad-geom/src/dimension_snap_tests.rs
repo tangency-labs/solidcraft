@@ -2,6 +2,7 @@
 //! fractions between two, the middle along, and hostile numbers that snap nothing.
 
 use super::*;
+use cad_values::Seg2;
 
 const DISTANCES: Distances = Distances {
     part_offset: 10.0,
@@ -18,6 +19,7 @@ const EXTENSIONS: [[Vec2; 2]; 2] = [
 const DRAGGED: Drawn<'static> = Drawn {
     line: [Vec2::new(0.0, 30.0), Vec2::new(40.0, 30.0)],
     extensions: &EXTENSIONS,
+    outline: &[],
     text: Vec2::new(20.0, 31.5),
 };
 
@@ -122,6 +124,7 @@ fn a_line_running_the_other_way_or_below_snaps_the_same() {
     let below = Drawn {
         line: [Vec2::new(40.0, 10.0), Vec2::new(0.0, 10.0)],
         extensions: &extensions,
+        outline: &[],
         text: Vec2::new(20.0, 8.5),
     };
     let snaps = snaps(below, &[beside(3.0)], DISTANCES).unwrap();
@@ -280,4 +283,104 @@ fn a_point_past_what_is_measured_is_on_its_other_side() {
     assert_eq!(side(flat, reach, Vec2::new(5.0, 20.0)), own);
     assert_eq!(side(flat, reach, Vec2::new(5.0, 19.0)), -own);
     assert_eq!(side(flat, None, Vec2::new(5.0, 19.0)), 1.0);
+}
+
+/// A block under the measured edge at y = 20, from x = 0 to 40, down to `bottom`: its outline on paper.
+fn block(bottom: f64) -> Vec<Seg2> {
+    let corners = [(0.0, 20.0), (40.0, 20.0), (40.0, bottom), (0.0, bottom), (0.0, 20.0)];
+    corners
+        .windows(2)
+        .map(|w| Seg2::Line {
+            a: Vec2::new(w[0].0, w[0].1),
+            b: Vec2::new(w[1].0, w[1].1),
+        })
+        .collect()
+}
+
+/// The snaps of the edge at y = 20 dimensioned below the block, its line at y = -25 and its text 1.5
+/// above the line, with the block's `outline`.
+fn below(outline: &[Seg2]) -> Snaps {
+    let extensions = [
+        [Vec2::new(0.0, 19.0), Vec2::new(0.0, -27.0)],
+        [Vec2::new(40.0, 19.0), Vec2::new(40.0, -27.0)],
+    ];
+    let dragged = Drawn {
+        line: [Vec2::new(0.0, -25.0), Vec2::new(40.0, -25.0)],
+        extensions: &extensions,
+        outline,
+        text: Vec2::new(20.0, -23.5),
+    };
+    snaps(dragged, &[], DISTANCES).unwrap()
+}
+
+#[test]
+fn past_a_thick_part_the_part_offset_is_clear_of_its_far_outline() {
+    // The block reaches down to y = -10: 10 below that, plus the lift. Measured from the edge alone it
+    // would be at 10, inside the block.
+    assert_eq!(
+        places(&below(&block(-10.0))),
+        [(-18.5, SnapKind::PartOffset)]
+    );
+}
+
+#[test]
+fn on_its_own_side_the_part_offset_is_clear_of_an_outline_past_what_is_measured() {
+    // Two hole centres at y = 10, under the block's top at 20: the line clears the top, not the centres.
+    let extensions = [
+        [Vec2::new(0.0, 11.0), Vec2::new(0.0, 32.0)],
+        [Vec2::new(40.0, 11.0), Vec2::new(40.0, 32.0)],
+    ];
+    let outline = block(-10.0);
+    let dragged = Drawn {
+        line: [Vec2::new(0.0, 30.0), Vec2::new(40.0, 30.0)],
+        extensions: &extensions,
+        outline: &outline,
+        text: Vec2::new(20.0, 31.5),
+    };
+    assert_eq!(
+        places(&snaps(dragged, &[], DISTANCES).unwrap()),
+        [(31.5, SnapKind::PartOffset)]
+    );
+}
+
+#[test]
+fn only_the_outline_within_its_span_moves_the_part_offset() {
+    let mut outline = block(-10.0);
+    // A tab off to the side, past the span: no effect.
+    outline.push(Seg2::Line {
+        a: Vec2::new(60.0, -40.0),
+        b: Vec2::new(80.0, -40.0),
+    });
+    // A slope leaving the span at x = 40, where it has come down to y = -20.
+    outline.push(Seg2::Line {
+        a: Vec2::new(30.0, -10.0),
+        b: Vec2::new(50.0, -30.0),
+    });
+    let at = places(&below(&outline));
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!((at[0].0 + 28.5).abs() < 1e-9 && at[0].1 == SnapKind::PartOffset, "{at:?}");
+}
+
+#[test]
+fn a_curved_outline_is_followed_round() {
+    // A half circle of radius 5 hanging under y = -10 at x = 20: its lowest point at y = -15.
+    let mut outline = block(-10.0);
+    outline.push(Seg2::Arc {
+        center: Vec2::new(20.0, -10.0),
+        radius: 5.0,
+        start: std::f64::consts::PI,
+        sweep: std::f64::consts::PI,
+    });
+    let at = places(&below(&outline));
+    assert!((at[0].0 + 23.5).abs() < 0.02 && at[0].1 == SnapKind::PartOffset, "{at:?}");
+}
+
+#[test]
+fn an_outline_with_no_numbers_leaves_the_part_offset_on_what_is_measured() {
+    let outline = [Seg2::Line {
+        a: Vec2::new(f64::NAN, -50.0),
+        b: Vec2::new(20.0, f64::INFINITY),
+    }];
+    // Measured from the edge alone: 20 - 10, plus the lift.
+    assert_eq!(places(&below(&outline)), [(11.5, SnapKind::PartOffset)]);
 }

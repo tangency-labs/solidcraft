@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use cad_geom::dimension_snap::{Distances, Drawn, Snap, SnapKind, Snaps};
 
-use cad_values::{Vec2, Vec3};
+use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
@@ -1103,9 +1103,20 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
             own = text.map(|text| (lines(LineRole::Dimension), lines(LineRole::Extension), text));
         }
     }
+    // The part's visible lines where they stand on the sheet, as its view draws them now: its part
+    // offset stands clear of them.
+    let shape = own.as_ref().and_then(|_| crate::drawing_scene::view_shape_now(s, d, dimension.view));
+    let centre = views.get(&dimension.view).and_then(Option::as_ref).map(|on| on.centre);
+    let outline: Vec<Seg2> = match (crate::drawing_scene::ShapeNow::shape(shape.as_ref()).lines, centre) {
+        (Some(group), Some(centre)) => {
+            let to_sheet = cad_geom::rigid::Rigid2::shifted(centre);
+            crate::drawing_dimension_paper::solid_lines(group).map(|seg| to_sheet.seg(seg)).collect()
+        }
+        _ => Vec::new(),
+    };
     let distances = Distances { part_offset: PART_OFFSET_MM, spacing: STACK_MM, gap: GAP_MM };
     Ok(own.and_then(|(lines, extensions, text)| {
-        let snaps = cad_geom::dimension_snap::snaps(Drawn { line: *lines.first()?, extensions: &extensions, text }, &others, distances)?;
+        let snaps = cad_geom::dimension_snap::snaps(Drawn { line: *lines.first()?, extensions: &extensions, outline: &outline, text }, &others, distances)?;
         Some(OnSheet { snaps, text, lines, extensions })
     }))
 }

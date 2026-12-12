@@ -436,15 +436,21 @@ fn narrow_sheet_detail_keeps_view_outlines_but_omits_hatch_groups() {
 /// the view right of it, the front's top edge dimensioned, in the Drawing workspace, with every view
 /// drawn. Returns the harness and the front view's id.
 fn plate_sheet() -> (Harness, String) {
+    block_sheet(20.0)
+}
+
+/// [`plate_sheet`] with the block `height` mm tall: its front view, at 1:2 and centred at y = 180 on
+/// paper, stands from 180 - height / 4 to 180 + height / 4, and its top edge is dimensioned above it.
+fn block_sheet(height: f64) -> (Harness, String) {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.call("ui.resize", json!({"width": 1400, "height": 900}));
-    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": height, "body_name": "Plate"})).unwrap();
     h.app.run("drawing.create", json!({})).unwrap();
     let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap();
     let front = front["view"].as_str().unwrap().to_owned();
     h.app.run("drawing.view.projected", json!({"parent": front, "side": "right"})).unwrap();
-    h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, 20]}}})).unwrap();
+    h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"length": {"edge": [50, 0, height]}}})).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     (h, front)
@@ -1912,22 +1918,31 @@ fn a_dragged_dimension_snaps_to_its_part_offset_and_alt_drags_it_freely() {
 /// part offset there. The drag is one undo step.
 #[test]
 fn a_dimension_dragged_across_its_part_snaps_on_its_other_side() {
-    let (mut h, _) = plate_sheet();
+    // A block 60 tall, 30 on paper: from y = 165 to 195. Its top edge is measured.
+    let (mut h, _) = block_sheet(60.0);
+    let (top, bottom) = (195.0, 165.0);
     let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
     let (from, before) = text_of(&mut h, id);
     let part_offset = number(&before["record"]["offset_mm"]).abs();
-    let line = number(&before["layout"]["dimension_lines"][0][0][1]);
-    // The plate runs from y = 175 to 185 on paper: the line goes as far past its other edge, and 0.8 more.
-    let across = if line < 175.0 { 185.0 + (175.0 - line) + 0.8 } else { 175.0 - (line - 185.0) - 0.8 };
-    let to = Vec2::new(from.x + 12.0, from.y + (across - line));
+    let line_at = |read: &Value| number(&read["layout"]["dimension_lines"][0][0][1]);
+    let line = line_at(&before);
+    assert!((line - (top + part_offset)).abs() < 1e-9, "on the part offset above: {before}");
+    // Past the block's bottom edge as far as it stood above the top, and 0.8 more.
+    let to = Vec2::new(from.x + 12.0, from.y + (bottom - (line - top) - 0.8 - line));
     let undo = h.app.session.undo.len();
     h.step(&json!({"drag": [on_screen(from.x, from.y), on_screen(to.x, to.y)], "steps": 12})).unwrap();
     h.frames(2);
-    let (_, after) = text_of(&mut h, id);
-    let moved = number(&after["layout"]["dimension_lines"][0][0][1]);
-    assert_ne!((moved - 180.0).signum(), (line - 180.0).signum(), "on the other side: {after}");
-    assert!((number(&after["record"]["offset_mm"]).abs() - part_offset).abs() < 1e-9, "on the part offset there: {after}");
+    let (back, after) = text_of(&mut h, id);
+    let moved = line_at(&after);
+    // One part offset clear of the outline on that side, not of the edge it measures.
+    assert!((bottom - moved - part_offset).abs() < 1e-6, "one part offset under the block: {after}");
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    // And back over the top: one part offset above it again.
+    let again = Vec2::new(back.x, back.y + (top + part_offset + 0.8 - moved));
+    h.step(&json!({"drag": [on_screen(back.x, back.y), on_screen(again.x, again.y)], "steps": 12})).unwrap();
+    h.frames(2);
+    let (_, over) = text_of(&mut h, id);
+    assert!((line_at(&over) - (top + part_offset)).abs() < 1e-6, "one part offset above the block: {over}");
 }
 
 /// A dimension's text let go near the middle of its line is centred there, so it follows the

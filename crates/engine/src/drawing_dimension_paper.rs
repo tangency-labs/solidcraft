@@ -936,11 +936,7 @@ struct Outline {
 
 impl Outline {
     fn of(shape: ViewShape<'_>, turn: Turn) -> Outline {
-        let solid = |item: &Item| match item {
-            Item::Stroke { path, pattern: None, .. } => path.iter().map(|seg| turn.back_seg(seg)).collect(),
-            _ => Vec::new(),
-        };
-        let lines: Vec<Seg2> = shape.lines.map_or_else(Vec::new, |group| group.items.iter().flat_map(solid).collect());
+        let lines: Vec<Seg2> = shape.lines.map_or_else(Vec::new, |group| solid_lines(group).map(|seg| turn.back_seg(seg)).collect());
         // The box round its solid lines on its own axes; else its box on paper, turned back, which for a
         // turned view stands out past them.
         let drawn = lines.iter().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
@@ -954,6 +950,15 @@ impl Outline {
         let neighbours = shape.neighbours.iter().filter(|b| known(b)).copied().collect();
         Outline { corners, lines, neighbours }
     }
+}
+
+/// A view's visible outline: the pieces of its solid strokes, as `group` draws them. Its dashed lines
+/// (hidden lines, centre lines) and pictures are left out.
+pub(crate) fn solid_lines(group: &Group) -> impl Iterator<Item = &Seg2> {
+    group.items.iter().flat_map(|item| match item {
+        Item::Stroke { path, pattern: None, .. } => path.as_slice(),
+        _ => &[],
+    })
 }
 
 /// Where an ordinate leader from `p` running along `u` starts, clear of the view's `lines`
