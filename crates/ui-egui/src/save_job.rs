@@ -1015,7 +1015,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
 
 /// The refusal a plain-JSON save of this design gets, with the path it was going to.
 fn json_refused(app: &SolveApp, params: &Value) -> Option<String> {
-    let path = params.get("path").and_then(Value::as_str).or(app.session.path.as_deref())?;
+    let path = params.get("path").and_then(Value::as_str).filter(|path| !path.trim().is_empty()).or(app.session.path.as_deref())?;
     let json = match params.get("format").and_then(Value::as_str) {
         Some(format) => format == "json",
         None => std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json")),
@@ -1632,6 +1632,24 @@ mod tests {
         // Any other message takes the offer away.
         h.app.set_status("Saved", false);
         assert!(!h.app.status_save_sc);
+    }
+
+    #[test]
+    fn json_refusal_follows_the_save_path_and_explicit_format() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.doc_mut().plugin_data.insert("gears/blobs/table.bin".into(), vec![1].into());
+        h.app.session.path = Some(h.dir.join("Gears.JSON").to_string_lossy().into_owned());
+        for params in [json!({}), json!({"path": ""}), json!({"path": "  "}), json!({"path": "Gears.sc", "format": "json"})] {
+            assert!(super::json_refused(&h.app, &params).is_some(), "{params}");
+            assert!(!super::start(&mut h.app, "file.save", params));
+            assert!(h.app.saving.is_none());
+            assert!(h.app.status_save_sc);
+        }
+        // An explicit container format wins even when the path ends in .json.
+        assert!(super::json_refused(&h.app, &json!({"format": "container"})).is_none());
+        assert!(super::json_refused(&h.app, &json!({"path": "Gears.sc"})).is_none());
+        h.app.session.doc_mut().plugin_data.clear();
+        assert!(super::json_refused(&h.app, &json!({})).is_none());
     }
 
     #[test]
