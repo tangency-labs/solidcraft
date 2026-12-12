@@ -6279,6 +6279,29 @@ fn a_look_with_any_name_assignment_keeps_can_be_picked_up_copied_and_pasted() {
     }
 }
 
+/// Paste Look on a face of a moved and turned part puts the copied look on that face: the face
+/// is picked where the part is shown, as Assign takes it, not refused as "no face".
+#[test]
+fn a_look_pasted_on_a_face_of_a_moved_part_goes_on_that_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let c = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 4, "height": 6, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    // A quarter turn about X, then 30 along X and 50 along Y: the pin's bottom (z = 0 in its
+    // frame) now faces +Y at y = 50, and (50, 50, 2) is on it.
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "axis": [1, 0, 0], "angle": "90 deg", "translate": [30, 50, 0]}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    run(&mut s, "appearance.copy", json!({"target": {"body": "Plate"}}));
+    // As the viewport sends a picked face: its body and the point picked on it.
+    let reply = run(&mut s, "appearance.paste", json!({"faces": [{"body": "PinBody", "point": [50, 50, 2]}]}));
+    assert_eq!(reply["faces"][0]["body"], "PinBody", "{reply}");
+    let painted: Vec<(String, Option<String>)> = s.doc.appearances.faces.iter().map(|f| (f.body.clone(), f.name.clone())).collect();
+    assert_eq!(painted.len(), 1, "{painted:?}");
+    assert_eq!(painted[0].0, "PinBody", "{painted:?}");
+    assert!(painted[0].1.as_deref().is_some_and(|n| n.ends_with(":-z")), "the pin's bottom face: {painted:?}");
+}
+
 /// Appearances on faces, bodies and components: face > body > component > material.
 /// #22984: the appearance commands take a face by the name `model.faces` lists, as Shell does.
 #[test]

@@ -4031,7 +4031,7 @@ const CONFLICT_PROBE_MAX: usize = 64;
 /// failure does not need is not named). A solve that collapses or flings the sketch is not a
 /// solution. Empty when the sketch is too large to probe, already solves, or fails whatever
 /// the sketch's own constraints — the new one asks the impossible of the geometry itself.
-fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
+pub(crate) fn conflict_probe(sk: &Sketch, new: &[String]) -> Vec<String> {
     let is_new = |c: &solidcraft_sketch::Constraint| new.contains(&c.id);
     let holds = |s: &Sketch| {
         let mut t = s.clone();
