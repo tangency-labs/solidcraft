@@ -91,8 +91,10 @@ struct Pick {
 /// not a whole side of the face's box, or the face not its surface's whole box, or holed): only
 /// corners with such a face are solved, the others left at `distance`. Each face is modelled as
 /// it grows alone ([`extend_trim`] on a plane, [`extend_trim_on_surface`] on a curved surface,
-/// continued as `how` says). A distance within ten of the body's tolerance moves no corner.
-/// `b` is only read.
+/// continued as `how` says), at every distance: a side is told kept from lengthened within half
+/// the distance where that is under ten of the tolerance, so a short distance is solved as a long
+/// one is. Every pick is checked before anything is solved, flagged trimmed or not. `b` is only
+/// read.
 ///
 /// # Errors
 ///
@@ -102,10 +104,11 @@ struct Pick {
 /// - `Unsupported`: two picked edges of one face at a solved corner (not supported yet); a picked
 ///   edge whose face shares the side at its end with a face whose edge at that corner is not
 ///   picked, or with more than one face; faces picked at the two ends of a side they share; a
-///   face's grown trim that does not carry the side on, or whose corner does not move on along it
-///   as the face's edge moves out; a face that would have to move more than [`STRETCH`] times the
-///   distance; two faces that carry their side along different curves (their extensions part);
-///   corners whose faces keep moving each other on past as many rounds as faces;
+///   face's grown trim that does not keep the side or carry it on, or whose corner does not move
+///   on along it as the face's edge moves out; a face that would have to move more than
+///   [`STRETCH`] times the distance; two faces that carry their side along different curves
+///   (their extensions part); corners whose faces keep moving each other on past as many rounds
+///   as faces;
 /// - `NotConverged`: the secant rule not meeting a corner within half the tolerance in
 ///   twenty-four steps;
 /// - those of the faces' grown trims ([`extend_trim`], [`extend_trim_on_surface`]).
@@ -130,20 +133,29 @@ pub fn corner_distances(
         ));
     }
     let tol = b.tolerance();
-    let mut moved: Vec<f64> = picks.iter().map(|_| distance).collect();
-    // nothing trimmed, nothing to solve (an untrimmed face is not even read: its extension is
-    // the box route's, unchanged); a distance that moves no corner
-    if !trimmed.contains(&true) || distance <= 10.0 * tol {
-        return Ok(moved);
-    }
-    let mut found: Vec<Option<Pick>> = Vec::new();
-    for (&(f, e), &t) in picks.iter().zip(trimmed) {
+    // every pick an edge of its face's outer loop that no other face shares, whatever is solved
+    for &(f, e) in picks {
         if faces_of(b, e)?.as_slice() != [f] {
             return Err(SolidError::invalid_input(
                 OP,
                 "a picked edge that is not its face's alone (shared with another face, or another face's)",
             ));
         }
+        if !crate::topology::face::p4::edges(b, f, None, true, None)?.contains(&e) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "an edge not on its face's outer loop (an edge of a hole)",
+            ));
+        }
+    }
+    let mut moved: Vec<f64> = picks.iter().map(|_| distance).collect();
+    // nothing trimmed, nothing to solve (an untrimmed face's trim is not read: its extension is
+    // the box route's, unchanged)
+    if !trimmed.contains(&true) {
+        return Ok(moved);
+    }
+    let mut found: Vec<Option<Pick>> = Vec::new();
+    for (&(f, e), &t) in picks.iter().zip(trimmed) {
         // an untrimmed face whose loops the trim's model cannot read (a vertex loop: an apex)
         // only takes no part in a corner
         found.push(match pick_at(k, b, f, e) {
@@ -171,6 +183,7 @@ pub fn corner_distances(
     }
     // each face at a corner grown by the distance, then moved on where it falls short of one
     let meet = 0.5 * tol;
+    let near = kept_within(distance, tol);
     let mut made: Vec<Option<TrimExtension>> = picks.iter().map(|_| None).collect();
     for c in &corners {
         for i in [c.a, c.b] {
@@ -187,8 +200,8 @@ pub fn corner_distances(
     for _ in 0..=found.len() {
         let mut changed = false;
         for c in &corners {
-            let pa = corner_on(grown_of(&made, c.a)?, c, tol)?.0;
-            let pb = corner_on(grown_of(&made, c.b)?, c, tol)?.0;
+            let pa = corner_on(grown_of(&made, c.a)?, c, near)?;
+            let pb = corner_on(grown_of(&made, c.b)?, c, near)?;
             if (pa - pb).length() <= meet {
                 continue;
             }
@@ -361,16 +374,21 @@ fn grow(
     }
 }
 
-/// Where the grown trim `made` carries corner `c`'s side to, and its edges along the side: the
-/// side lengthened (its far end kept, the other moved on to the corner), or kept with a piece
-/// carried on from the corner's vertex to the corner.
-fn corner_on(made: &TrimExtension, c: &Corner, tol: f64) -> Result<(Point3, Vec<EdgeId>)> {
-    let near = 10.0 * tol.max(1e-9);
-    let close = |p: Point3, q: Point3| (p - q).length() <= near;
-    let ends = |e: EdgeId| -> Result<[Point3; 2]> {
-        let [a, z] = made.brep.edge(e)?.vertices;
-        Ok([made.brep.vertex(a)?.point, made.brep.vertex(z)?.point])
-    };
+/// How near a side's end must stay to the corner's vertex to be kept rather than lengthened,
+/// for faces moved at least `distance`: ten of the tolerance, the constructor's own nearness,
+/// or half the distance where that is less (a lengthened side's end moves on along it at least
+/// as far as the edge moves: the distance over the sine of the angle they meet at), so a short
+/// distance is read as a long one is.
+fn kept_within(distance: f64, tol: f64) -> f64 {
+    (10.0 * tol.max(1e-9)).min(0.5 * distance)
+}
+
+/// Where the grown trim `made` carries corner `c`'s side to: the side lengthened (its far end
+/// kept, the other moved on to the corner), or kept, its end at the corner's vertex within
+/// `near` ([`kept_within`]), with a piece carried on from that vertex to the corner. The side's
+/// end at the corner is the end farther from its far end, and a piece carried on is an added
+/// edge on that end's vertex.
+fn corner_on(made: &TrimExtension, c: &Corner, near: f64) -> Result<Point3> {
     let Some(s) = made
         .edges
         .iter()
@@ -381,21 +399,29 @@ fn corner_on(made: &TrimExtension, c: &Corner, tol: f64) -> Result<(Point3, Vec<
             "a grown trim that does not keep the side at a corner",
         ));
     };
-    let [p, q] = ends(s)?;
-    for (x, y) in [(p, q), (q, p)] {
-        // lengthened: from its far end on past the corner's vertex
-        if close(x, c.far) && !close(y, c.at) && !close(y, c.far) {
-            return Ok((y, vec![s]));
-        }
+    let [v0, v1] = made.brep.edge(s)?.vertices;
+    let (p0, p1) = (made.brep.vertex(v0)?.point, made.brep.vertex(v1)?.point);
+    let (end, at) = if (p0 - c.far).length() >= (p1 - c.far).length() {
+        (v0, p0)
+    } else {
+        (v1, p1)
+    };
+    // lengthened: from its far end on past the corner's vertex (an added piece on its end is
+    // the moved edge's, carried on to the side)
+    if (at - c.at).length() > near {
+        return Ok(at);
     }
     // kept: a piece carried on from the corner's vertex
     for &a in &made.added {
-        let [p, q] = ends(a)?;
-        for (x, y) in [(p, q), (q, p)] {
-            if close(x, c.at) && !close(y, c.at) {
-                return Ok((y, vec![s, a]));
-            }
-        }
+        let [a0, a1] = made.brep.edge(a)?.vertices;
+        let other = if a0 == end {
+            a1
+        } else if a1 == end {
+            a0
+        } else {
+            continue;
+        };
+        return Ok(made.brep.vertex(other)?.point);
     }
     Err(unsupported(
         "a grown trim that does not carry the side at a corner on",
@@ -421,7 +447,7 @@ fn reach(
 ) -> Result<(f64, TrimExtension)> {
     let tol = b.tolerance();
     let at_target = |made: &TrimExtension| -> Result<(Point3, f64)> {
-        let (w, _) = corner_on(made, c, tol)?;
+        let w = corner_on(made, c, kept_within(distance, tol))?;
         Ok((w, (w - target).length()))
     };
     if p.straight && is_plane(b, p.face)? {
@@ -439,7 +465,10 @@ fn reach(
     let want = (target - c.at).length();
     let (mut d0, w0) = from;
     let r0 = (w0 - c.at).length();
-    if r0.is_nan() || r0 <= tol {
+    // a carried side's corner moves along it at least as far as the edge moves (the distance
+    // over the sine of the angle they meet at): one that moved less than half of that, or of the
+    // tolerance, has not moved
+    if r0.is_nan() || r0 <= 0.5 * d0.min(tol) {
         return Err(unsupported(
             "a face whose corner does not move along the side as its edge moves out",
         ));
@@ -678,8 +707,9 @@ mod tests {
     /// What the corner cannot solve, refused with the reason: only wall A's top picked (its
     /// extension would run past wall B, whose edge at that corner is not picked); A's top and
     /// picked twice beside B's top (two edges of one face at a corner); the shared
-    /// edge itself; a distance not finite or not positive; no picks; a distance within the
-    /// tolerance moves nothing.
+    /// edge itself; a distance not finite or not positive; no picks. Moved 5e-6, the walls' corners
+    /// are 5e-6 (sqrt 1.09 - sqrt 1.04) = 1.2e-7 apart, within half the tolerance: left as they
+    /// are.
     #[test]
     fn a_corner_refuses_what_it_cannot_solve() {
         let mut k = Kernel::default();
@@ -709,6 +739,121 @@ mod tests {
             corner_distances(&mut k, &b, &[a, bb], &[true; 2], 5e-6, natural).unwrap(),
             vec![5e-6, 5e-6]
         );
+    }
+
+    /// Two flat walls at a corner, wall A on x = 0 four wide with its top falling 1 a unit of y
+    /// (from (0, 0, 8) to (0, 4, 4)), wall B on y = 0 twenty wide with a level top at z = 8. Moved
+    /// d, A alone carries the shared edge up to 8 + d sqrt 2, B to 8 + d: B moves on d sqrt 2,
+    /// exactly. At d = 5, A grows from 32 - 8 = 24 to 24 + 20 sqrt 2 and B from 160 to
+    /// 160 + 100 sqrt 2, meeting at (0, 0, 8 + 5 sqrt 2). At d = 5e-6, five tolerances, the corners
+    /// would be 5e-6 (sqrt 2 - 1) = 2.1e-6 apart, four times half the tolerance: solved the same.
+    #[test]
+    fn a_steep_corner_is_solved_at_every_distance() {
+        let mut k = Kernel::default();
+        let mut nb = sheet(&mut k);
+        plane_face(
+            &mut k,
+            &mut nb,
+            Vec3::Y,
+            Vec3::Z,
+            &[
+                p(0.0, 0.0, 0.0),
+                p(0.0, 4.0, 0.0),
+                p(0.0, 4.0, 4.0),
+                p(0.0, 0.0, 8.0),
+            ],
+        );
+        plane_face(
+            &mut k,
+            &mut nb,
+            Vec3::Z,
+            Vec3::X,
+            &[
+                p(0.0, 0.0, 0.0),
+                p(0.0, 0.0, 8.0),
+                p(20.0, 0.0, 8.0),
+                p(20.0, 0.0, 0.0),
+            ],
+        );
+        let b = stitched(&mut k, nb);
+        let a = face_at(&k, &b, p(0.0, 2.0, 6.0));
+        let bb = face_at(&k, &b, p(10.0, 0.0, 8.0));
+        let root2 = 2.0f64.sqrt();
+        for d in [5.0, 5e-6] {
+            for how in ALL {
+                let got = corner_distances(&mut k, &b, &[a, bb], &[true; 2], d, how)
+                    .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
+                assert!((got[0] - d).abs() < 1e-12, "{d} {how:?}: {got:?}");
+                assert!((got[1] - d * root2).abs() < 1e-11, "{d} {how:?}: {got:?}");
+            }
+        }
+        let corner = p(0.0, 0.0, 8.0 + 5.0 * root2);
+        for ((f, e), d, want) in [
+            (a, 5.0, 24.0 + 20.0 * root2),
+            (bb, 5.0 * root2, 160.0 + 100.0 * root2),
+        ] {
+            let mut out = extend_trim(&mut k, &b, f, e, d).unwrap();
+            assert!(has_vertex(&out.brep, corner), "{d}");
+            let got = area(&k, &mut out);
+            assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+        }
+    }
+
+    /// A square 20 x 20 with a square hole from (8, 8) to (12, 12): an edge of the hole is no edge
+    /// the trim grows past, refused before anything is solved, flagged trimmed or not, at any
+    /// distance.
+    #[test]
+    fn an_edge_of_a_hole_is_refused_at_every_distance() {
+        let mut k = Kernel::default();
+        let mut nb = sheet(&mut k);
+        let surface = Surface::from(Plane::new(
+            p(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-100.0, -100.0, 100.0, 100.0),
+        ));
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        // the outline counter-clockwise, the hole clockwise
+        let outline = [
+            p(0.0, 0.0, 0.0),
+            p(20.0, 0.0, 0.0),
+            p(20.0, 20.0, 0.0),
+            p(0.0, 20.0, 0.0),
+        ];
+        let hole = [
+            p(8.0, 8.0, 0.0),
+            p(8.0, 12.0, 0.0),
+            p(12.0, 12.0, 0.0),
+            p(12.0, 8.0, 0.0),
+        ];
+        let mut curves = Vec::new();
+        for ring in [&outline, &hole] {
+            for i in 0..4 {
+                curves.push(NewCurve {
+                    from: None,
+                    curve: line(ring[i], ring[(i + 1) % 4]),
+                    orientation: OrientType::Same,
+                });
+            }
+        }
+        let g = Grown {
+            surface,
+            domain,
+            counts: vec![4, 4],
+            curves,
+            tol: TOL,
+        };
+        build_into(&mut k, &mut nb, g).unwrap();
+        let b = stitched(&mut k, nb);
+        let inner = face_at(&k, &b, p(10.0, 8.0, 0.0));
+        for d in [5.0, 5e-6] {
+            for flag in [false, true] {
+                let e = corner_distances(&mut k, &b, &[inner], &[flag], d, Continuity::Natural)
+                    .unwrap_err();
+                assert!(format!("{e:?}").contains("outer loop"), "{d} {flag}: {e:?}");
+            }
+        }
     }
 
     /// Two flat walls at a corner, wall A on x = 0 one unit wide with its top falling 5 a unit
