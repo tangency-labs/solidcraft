@@ -6437,6 +6437,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         app.session.visibility.hidden_profiles.hash(&mut h);
     }
     crate::snap_wake::pivot_face(app).is_some().hash(&mut h);
+    crate::dialogs_align::faces_over_snaps(app).hash(&mut h);
     crate::hole_place::snapping(app).hash(&mut h);
     crate::drag_snap::suppressed().hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
@@ -7363,7 +7364,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // on a line's middle stays the sketch point.
         .partition(|(dd, ..)| *dd + 1.0 < point_near);
     hits.splice(after_points..after_points, behind_points.into_iter().map(|x| x.1));
-    hits.splice(0..0, woken.into_iter().map(|x| x.1));
+    // Align's From and To mean the face under the pointer when that face's centre, or the
+    // middle of one of its edges, snaps there (`dialogs_align::snap_as_face`).
+    let face_under = bestf.as_ref().map(|(_, h)| h);
+    let woken = woken.into_iter().map(|(_, h, kind)| match (face_under, &h) {
+        (Some(face), Hit::Vertex { point, .. }) if crate::dialogs_align::snap_as_face(app, *point, kind, face) => face.clone(),
+        _ => h,
+    });
+    hits.splice(0..0, woken);
     // Selecting in the model view: a finished sketch is drawn depth-tested (`build_sketch_scene`),
     // so a point or a curve of one that a body hides is not there to select: the click is the
     // face's in front of it. A tool or dialog keeps the whole pick (Hole places a hole by the
@@ -8837,6 +8845,8 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         return;
     }
     let sel = crate::dialogs_move::from_shown(app, sel);
+    // To / From Object on the end of another sketch's curve: that sketch's point (#29553).
+    let sel = crate::dialogs::followed_pick(app, sel);
     // A plane picked into a feature's empty profiles starts a sketch on it (New Sketch).
     if matches!(sel, Sel::Plane { .. })
         && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
@@ -9452,6 +9462,10 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
         hash_sel(item, &mut h);
     } else {
         false.hash(&mut h);
+    }
+    for (item, colour) in crate::dialogs_align::coloured_picks(app) {
+        hash_sel(&item, &mut h);
+        colour.to_array().hash(&mut h);
     }
     lights_hovered_edge(app).hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
@@ -10127,6 +10141,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     }
+    // Align's From and To faces and edges, each in its own colour (drawn after the rest).
+    let mut align_picks = crate::dialogs_align::coloured_picks(app);
+    if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
+        align_picks.retain(|(x, _)| !crate::selection::same_item(x, item));
+    }
+    sel.retain(|x| !align_picks.iter().any(|(y, _)| crate::selection::same_item(x, y)));
     // A picked item whose dialog row is under the pointer shows as hovered, not as picked.
     let list_hover = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()).map(|(_, item)| item);
     if let Some(item) = list_hover {
@@ -10732,6 +10752,27 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                             }
                         }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
+    for (x, colour) in align_lit {
+        match x {
+            Sel::Face { body, index, .. } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !replaced(body)) {
+                    face_tris(&mut feedback, &shown(b), *index, c4(*colour), true);
+                    hidden_face_outline(&mut feedback, &drawn(b), *index, *colour);
+                }
+            }
+            Sel::Edge { body, index, point } => {
+                if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body) && !moving(body)) {
+                    let m = drawn(b);
+                    if let Some(e) = edge_of(&m, *index, *point) {
+                        let cols = EdgeColours::new(&mut feedback, *colour, *colour);
+                        edge_lines(&mut feedback, e, cols, 3.5, &edge_normals(&m, e));
                     }
                 }
             }
@@ -15458,13 +15499,13 @@ fn signed_axis_view(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, focused_v
             // The tip the view already looks from turns it round. The view itself comes from
             // `view.navigate`, as for the custom navigator's faces, so both pick a view one way (#21480).
             let d = Vec3::from(direction);
-            let from = app.cam_anim.map_or(app.cam, |a| a.to);
+            let from = app.cam_anim.map_or(app.cam, |a| a.end());
             let dir = if from.back().dot(d) > 0.9999 { -d } else { d };
             navigator_controls::navigate(app, None, Some(from.to_frame(dir)), None, None);
         }
         Some(crate::view_compass::ViewAction::Home) => app.animate_view("home"),
         Some(crate::view_compass::ViewAction::TurnAround) => {
-            let camera = app.cam_anim.as_ref().map_or(app.cam, |animation| animation.to);
+            let camera = app.cam_anim.as_ref().map_or(app.cam, |animation| animation.end());
             let _ = app.run("view.navigate", json!({"camera":camera,"action":"turn_around","fit":app.preferences.navigator_fit}));
         }
         None => {}
@@ -17609,6 +17650,7 @@ mod tests {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.cylinder", &json!({"radius": 20, "height": 40})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.fit_view();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
         let proj = projection(&app, rect);
@@ -28178,6 +28220,7 @@ mod grid_plane_tests {
         assert!(app.session.active_sketch.is_some(), "the sketch stays open");
         assert!(app.picking_plane(), "Measure's pick still takes planes");
         assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden");
+        assert!(origin_axes(&app).is_empty() && !origin_point_shown(&app), "#31093: hidden origin axes and point stay hidden");
         app.dialog = None;
         assert!(app.session.active_sketch.is_some(), "closing Measure leaves the user in the sketch");
     }
@@ -28262,6 +28305,7 @@ mod grid_plane_tests {
         let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [180, -20, -20], "operation": "new"})).unwrap();
         let mut app = SolveApp::new(s, crate::Services::default());
+        app.preferences.hide_origin = crate::prefs::OriginDisplay::Shown;
         app.ui.perspective = false;
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
         let axis = |hits: &[Hit]| hits.iter().position(|h| matches!(h, Hit::Axis { name, .. } if name == "X"));

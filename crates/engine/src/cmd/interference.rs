@@ -35,6 +35,8 @@ pub(super) const MESH_NOT_CHECKED: &str = "mesh body: not checked";
 /// in `inspect.clearance`): no volume is enclosed, so no overlap volume can be measured.
 pub(super) const OPEN_BODY_NOT_CHECKED: &str =
     "open body: not checked (a surface or open shell encloses no volume, so an overlap cannot be measured)";
+/// `against: "*"`: every body.
+pub(crate) const AGAINST_ALL: &str = "*";
 /// Most pairs listed under `slowest`.
 const SLOWEST: usize = 8;
 
@@ -175,8 +177,10 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let budget = std::time::Duration::from_secs_f64(budget_s);
     let want = string_list(cmd, p, "bodies")?;
     // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
-    // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing.
-    let against = if p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
+    // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing. `"*"`: every
+    // body, so `bodies` against the rest of the design.
+    let against_all = p.get("against").and_then(Value::as_str) == Some(AGAINST_ALL);
+    let against = if against_all || p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
     let skip = super::clearance::read_skip_within(p, cmd)?;
     let use_envelopes = super::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
@@ -193,7 +197,11 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         if use_envelopes { names.iter().map(|n| envelopes.standing_in(n).to_string()).collect() } else { names }
     };
     let want: Vec<String> = stand(want);
-    let against: Option<Vec<String>> = against.map(stand);
+    let against: Option<Vec<String>> = if against_all && !want.is_empty() {
+        Some(st.bodies.iter().map(|b| b.name.clone()).filter(|n| envelopes.by_default(n, use_envelopes)).collect())
+    } else {
+        against.map(stand)
+    };
     let in_against = |name: &String| against.as_ref().is_some_and(|a| a.contains(name));
     // Without `bodies`, every body but those in `against`; a body named in both is in both.
     let is_subject = |name: &String| {
@@ -240,7 +248,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
         // An envelope around the other body is no finding.
         envelopes.encloses(&a.name, &b.name)
-            || excluded.iter().any(|(x, y)| (matches(x, &a.name) && matches(y, &b.name)) || (matches(x, &b.name) && matches(y, &a.name)))
+            || excluded.iter().any(|e| (matches(&e.a, &a.name) && matches(&e.b, &b.name)) || (matches(&e.a, &b.name) && matches(&e.b, &a.name)))
     };
     let before = pairs.len();
     let pairs: Vec<(usize, usize)> = pairs.into_iter().filter(|&(i, j)| !left_out(i, j)).collect();
@@ -400,7 +408,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
                 timed.push((took.ms, pair_time(&a, &b, took)));
                 if let Some(shared) = shared {
                     let overlap = shared.overlap(a, b);
-                    hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap });
+                    hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() });
                 }
                 continue;
             }
@@ -426,7 +434,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         match d.outcome {
             Outcome::Hit(overlap) => {
                 fresh.push((k, Answer::Intersected(Some(Shared::of(&overlap)), took)));
-                hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap });
+                hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() });
             }
             Outcome::Clear => fresh.push((k, Answer::Intersected(None, took))),
             // Not kept: a check stopped part way, or a boolean that could not tell, is tried again.
@@ -464,6 +472,17 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         ignore_engaged,
         &mut thread_engagements,
     );
+    // Each overlap says whether it is meant to be there; the pairs declared here (with a reason)
+    // count from now on, here and in each step's delta.
+    let declared: Vec<DeclaredOverlap> = excluded.into_iter().filter(|e| e.reason.is_some()).collect();
+    let mut hits = hits;
+    {
+        let intents = Intents::new(s, &st);
+        for h in &mut hits {
+            h.intent = intent_text(intents.why(&h.overlap.a, &h.overlap.b).as_deref());
+        }
+    }
+    s.declare_overlaps(declared);
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,
@@ -1099,6 +1118,7 @@ mod tests;
 
 /// One side of an `exclude_pairs` pair: a body by its world name, or every body under an
 /// occurrence.
+#[derive(Clone, Debug, PartialEq)]
 enum Side {
     Body(String),
     Occurrence(u64),
@@ -1107,13 +1127,117 @@ enum Side {
 /// Most pairs `exclude_pairs` may list.
 const MAX_EXCLUDED: usize = 10_000;
 
-/// `exclude_pairs`: `[[a, b]…]`, each a body's world name or an occurrence's id or name (#5963).
-fn excluded_pairs(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, cmd: &str) -> Result<Vec<(Side, Side)>> {
+/// A pair of `exclude_pairs`. With a reason (`[a, b, reason]`) the overlap is declared intended:
+/// the session keeps it ([`Session::declare_overlaps`]), later checks call it intended and a
+/// step's delta (`crate::step_delta`) leaves it out.
+#[derive(Clone, Debug)]
+pub(crate) struct DeclaredOverlap {
+    a: Side,
+    b: Side,
+    reason: Option<String>,
+}
+
+impl DeclaredOverlap {
+    fn same_pair(&self, other: &DeclaredOverlap) -> bool {
+        (self.a == other.a && self.b == other.b) || (self.a == other.b && self.b == other.a)
+    }
+}
+
+impl Session {
+    /// Keep `declared` (pairs with a reason) as intended overlaps for the rest of the session; a
+    /// pair declared again takes its new reason. Opening or starting a design forgets them.
+    fn declare_overlaps(&mut self, declared: Vec<DeclaredOverlap>) {
+        for d in declared {
+            self.declared_overlaps.retain(|old| !old.same_pair(&d));
+            self.declared_overlaps.push(d);
+        }
+    }
+}
+
+/// Why an overlap is meant to be there, from what the design already says:
+/// - it was declared intended with a reason (`exclude_pairs: [[a, b, reason]]`);
+/// - a Combine feature takes both bodies (as its target and a tool, or two tools), wherever it
+///   stands in the timeline, so the overlap is the one it joins, cuts or keeps;
+/// - it is a threaded part in a tapped hole of its own thread (`thread_engagement`).
+///
+/// The design has no other press fit to read: a joint holds no fit or interference allowance.
+struct Intents<'a> {
+    st: &'a solidcraft_doc::ModelState,
+    threads: super::thread_engagement::ThreadIndex<'a>,
+    combines: Vec<(&'a str, Vec<&'a str>)>,
+    declared: &'a [DeclaredOverlap],
+    paths: HashMap<String, Vec<u64>>,
+}
+
+impl<'a> Intents<'a> {
+    fn new(s: &'a Session, st: &'a solidcraft_doc::ModelState) -> Self {
+        let combines = s
+            .doc
+            .features
+            .iter()
+            .filter(|f| !f.suppressed)
+            .filter_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Combine { target, tools, .. } => {
+                    Some((f.name.as_str(), std::iter::once(target).chain(tools).map(|n| n.as_ref()).collect()))
+                }
+                _ => None,
+            })
+            .collect();
+        let declared = s.declared_overlaps.as_slice();
+        // Where each body sits, only for a pair declared by occurrence.
+        let paths = if declared.iter().any(|d| matches!((&d.a, &d.b), (Side::Occurrence(_), _) | (_, Side::Occurrence(_)))) {
+            s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect()
+        } else {
+            HashMap::new()
+        };
+        Intents { st, threads: super::thread_engagement::ThreadIndex::new(st), combines, declared, paths }
+    }
+
+    /// The reason given when the pair was declared intended.
+    fn declared(&self, a: &str, b: &str) -> Option<&str> {
+        let matches = |side: &Side, name: &str| match side {
+            Side::Body(n) => n == name,
+            Side::Occurrence(o) => self.paths.get(name).is_some_and(|p| p.contains(o)),
+        };
+        self.declared
+            .iter()
+            .rev()
+            .find(|d| (matches(&d.a, a) && matches(&d.b, b)) || (matches(&d.a, b) && matches(&d.b, a)))
+            .and_then(|d| d.reason.as_deref())
+    }
+
+    /// Why the overlap of `a` and `b` is meant to be there; `None`: it is not.
+    fn why(&self, a: &str, b: &str) -> Option<String> {
+        if let Some(reason) = self.declared(a, b) {
+            return Some(format!("declared ({reason})"));
+        }
+        let na: [&str; 2] = [a, self.st.body(a).map_or(a, |x| x.definition_name())];
+        let nb: [&str; 2] = [b, self.st.body(b).map_or(b, |x| x.definition_name())];
+        if let Some((feature, _)) =
+            self.combines.iter().find(|(_, bodies)| bodies.iter().any(|x| na.contains(x)) && bodies.iter().any(|x| nb.contains(x)))
+        {
+            return Some(format!("combined by {feature}"));
+        }
+        self.threads.engagement(a, b).map(|e| format!("thread engagement ({})", e.designation))
+    }
+}
+
+/// An overlap's `intent`: `unintended`, or `intended: ` and why.
+fn intent_text(why: Option<&str>) -> String {
+    match why {
+        None => "unintended".to_string(),
+        Some(w) => format!("intended: {w}"),
+    }
+}
+
+/// `exclude_pairs`: `[[a, b]…]`, each a body's world name or an occurrence's id or name (#5963),
+/// and a reason after them when the overlap is intended (`[a, b, reason]`).
+fn excluded_pairs(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, cmd: &str) -> Result<Vec<DeclaredOverlap>> {
     let list = match p.get("exclude_pairs") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(list)) if list.len() <= MAX_EXCLUDED => list,
         Some(Value::Array(_)) => return Err(bad(cmd, format!("`exclude_pairs` lists more than {MAX_EXCLUDED} pairs"))),
-        Some(_) => return Err(bad(cmd, "`exclude_pairs` must list pairs: [[a, b]…]")),
+        Some(_) => return Err(bad(cmd, "`exclude_pairs` must list pairs: [[a, b]…] or [[a, b, reason]…]")),
     };
     let side = |v: &Value| -> Result<Side> {
         if let Some(n) = v.as_str()
@@ -1129,8 +1253,11 @@ fn excluded_pairs(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, cmd: 
     };
     list.iter()
         .map(|pair| match pair.as_array().map(Vec::as_slice) {
-            Some([a, b]) => Ok((side(a)?, side(b)?)),
-            _ => Err(bad(cmd, "each of `exclude_pairs` is a pair: [a, b]")),
+            Some([a, b]) => Ok(DeclaredOverlap { a: side(a)?, b: side(b)?, reason: None }),
+            Some([a, b, Value::String(reason)]) if !reason.trim().is_empty() => {
+                Ok(DeclaredOverlap { a: side(a)?, b: side(b)?, reason: Some(reason.trim().to_string()) })
+            }
+            _ => Err(bad(cmd, "each of `exclude_pairs` is a pair, [a, b], or a pair and why it may overlap, [a, b, reason]")),
         })
         .collect()
 }
