@@ -876,6 +876,8 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         return None;
     }
     resolve_names_no_mesh(b, 16)?;
+    // Keep the standalone producers in sync with numbered-face recovery. A cached
+    // cylinder must retain the same construction identity as a live cylinder.
     let cached_construction = b.names.cached_construction.or_else(|| {
         let o = b.names.origin.as_ref()?;
         (o.feature.id == b.feature
