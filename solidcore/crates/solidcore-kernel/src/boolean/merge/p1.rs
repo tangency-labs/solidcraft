@@ -633,6 +633,52 @@ fn find_brep_region_of_other_face_inner(
         })
     };
     let mut fallback: Option<RegionId> = None;
+    // On the constrained path, check every mated edge whose faces leave the edge at a clear
+    // angle (>= 10 deg, read at the edge alone) before stepping off any near-tangent edge. A
+    // short edge in a grazing tangency neck narrower than the edge tolerance can otherwise
+    // step across the face into the wrong region (or step off the face and read as
+    // coincident) even though another mated edge of the same face classifies cleanly at the
+    // edge (#30925).
+    if constrain_mated {
+        for &other_eu in &edges {
+            let e = eu::edge(other, other_eu)?.ok_or_else(|| {
+                SolidError::boolean_null_defect(
+                    OP,
+                    BooleanStage::Classify,
+                    "an edge use of the other face's loops has no edge, though the kernel links \
+                     every edge use to its edge",
+                )
+            })?;
+            let Some(&mate) = brep_mates.get(&e) else {
+                continue;
+            };
+            let Some(Some(eu_id)) = ignore_failure(edge::find_radial_sector_at_edge(
+                k,
+                brep,
+                mate,
+                Some(&mut *other),
+                other_eu,
+                OrientType::Same,
+            ))?
+            else {
+                continue;
+            };
+            let shell = eu::shell(brep, eu_id)?.ok_or_else(|| {
+                SolidError::boolean_null_defect(
+                    OP,
+                    BooleanStage::Classify,
+                    "the radial edge use the sector found has no shell, though the sector \
+                     walks only the edge uses of faces, each of which lies in a shell",
+                )
+            })?;
+            if let Some(r) = eu::shell_region(brep, shell)? {
+                if is_eligible(brep, r)? {
+                    return Ok(Some(r));
+                }
+                fallback.get_or_insert(r);
+            }
+        }
+    }
     for &other_eu in &edges {
         let e = eu::edge(other, other_eu)?.ok_or_else(|| {
             SolidError::boolean_null_defect(
@@ -2652,6 +2698,13 @@ mod tests {
             .unwrap(),
             Some(r_solid)
         );
+        // 3. `region_cannot_take_face` stays unconstrained by void/solid parity: a region
+        //    shared by every mated edge can still hold the face (e.g. a void-space partition
+        //    face), and only geometric confirmation in `recheck_wrong_void_region` switches it.
+        let mut rel = Relations::default();
+        rel.edges.record(e1, oe_single).unwrap();
+        assert!(!region_cannot_take_face(&b, &other_one, ofu_one, &rel, r_void).unwrap());
+        assert!(!region_cannot_take_face(&b, &other_one, ofu_one, &rel, r_solid).unwrap());
     }
 
     #[test]
@@ -2721,5 +2774,45 @@ mod tests {
                 keep_other_brep: true,
             }
         );
+    }
+
+    /// #30925: cutting a torus whose top circle touches a cylinder's top line at (5, 10, 12.5)
+    /// produces short near-tangent mated edges along the grazing neck alongside long transverse
+    /// mated edges. Checking clear-angle (`find_radial_sector_at_edge`) mated edges before
+    /// stepping off near-tangent edges keeps both cut pieces in the solid region rather than
+    /// placing one torus cut face in the infinite region and inverting that piece.
+    #[test]
+    fn find_brep_region_prefers_clear_angle_mated_edge_over_tangent_neck() {
+        use crate::boolean::api_brep::boolean;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::{det, Point3, Vec3};
+        use crate::primitive::api_primitives::{create_cylinder_on, create_torus};
+        use crate::topology::brep::p1::regions;
+        use crate::topology::brep::p9::find_infinite_region;
+
+        for seam in [0.6131_f64, 0.0_f64] {
+            let mut k = Kernel::default();
+            let x_dir = Vec3::new(-det::cos(seam), 0.0, det::sin(seam));
+            let y_dir = Vec3::Y.cross(x_dir);
+            let mut frame = Axis2Placement::IDENTITY;
+            frame
+                .set_canonical(Point3::new(5.0, 0.0, 10.0), x_dir, y_dir)
+                .unwrap();
+            let cyl = create_cylinder_on(&mut k, &frame, 2.5, 27.5).unwrap();
+            let torus = create_torus(&mut k, Point3::new(15.0, 10.0, 7.5), 10.0, 5.0).unwrap();
+            let mut cut = boolean(&mut k, cyl, torus, BooleanOperation::Difference)
+                .unwrap()
+                .result;
+            let inf = cut.infinite_region().unwrap();
+            let query = BrepQuery::of_brep(&cut);
+            let found = find_infinite_region(&mut k, &mut cut, &query, None, None).unwrap();
+            assert_eq!(found, Some(inf), "seam={seam}: wrong infinite region");
+            let regs = regions(&cut, None).unwrap();
+            let solids = regs
+                .iter()
+                .filter(|&&r| cut.region(r).unwrap().is_void() == 0)
+                .count();
+            assert_eq!(solids, 2, "seam={seam}: expected two solid pieces");
+        }
     }
 }

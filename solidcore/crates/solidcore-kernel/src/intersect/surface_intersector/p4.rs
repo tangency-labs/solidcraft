@@ -2455,7 +2455,9 @@ fn do_point_intersection_body<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                     }
                 }
             }
+            v.intersector_mut().extending_back = true;
             let backward = trace_curve_with(v, k, tsp_id, &out.curves_3d);
+            v.intersector_mut().extending_back = false;
             v.intersector_mut().extension_closes_at = None;
             v.intersector_mut().last_through_parameter = forward_last_through;
             backward?;

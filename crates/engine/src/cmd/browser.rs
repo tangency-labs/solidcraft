@@ -119,7 +119,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("camera")
         .contract(&VIEW_SAVE_CONTRACT)
         .output(output_schema_for::<ViewSaved>)
-        .params("name?; camera: {target: [x,y,z], yaw, pitch, distance, fov?, roll?, up?: z|y} (replaces a view of the same name)"),
+        .params("name?; camera: {target: [x,y,z], yaw, pitch, distance, fov?, roll?, up?: z|y} (replaces a view of the same name). A name view.apply reads as a standard view (front, back, top, bottom, left, right, iso, home or isometric, in any letter case) is warned about: the standard view comes first, so give the saved view a name of its own"),
     CommandSpec::new("view.plane_size", "Resize Plane", crate::checked!("view.plane_size", plane_size))
         .icon("scale")
         .contract(&PLANE_SIZE_CONTRACT)
@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("rename")
         .contract(&VIEW_RENAME_CONTRACT)
         .output(output_schema_for::<ViewRenamed>)
-        .params("view: name, name"),
+        .params("view: name, name (a new name view.apply reads as a standard view is warned about, as view.save)"),
     CommandSpec::new("view.delete", "Delete Named View", crate::checked!("view.delete", view_delete))
         .icon("delete")
         .contract(&VIEW_DELETE_CONTRACT)
@@ -160,7 +160,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_APPLY_CONTRACT)
         .output(output_schema_for::<CameraReply>)
         .params(
-        "view?: front|back|top|bottom|left|right|iso|home (frames the model) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
+        "view?: front|back|top|bottom|left|right|iso|home (frames the model; these names come first, in any letter case, so a saved view of the same name is not reached) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
     ),
     CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame))
         .icon("camera")
@@ -2050,6 +2050,22 @@ fn usable_camera(cam: &solidcraft_viewport::Camera) -> bool {
     cam.is_valid() && cam.fov.is_finite() && cam.fov >= 0.0
 }
 
+/// The warning a named view gets when `view.apply` turns to something else first for its name, in
+/// any letter case, so the saved camera is never reached by that name (#30302). `None` for a name
+/// of the view's own.
+fn standard_view_name_warning(name: &str) -> Option<String> {
+    solidcraft_viewport::StandardView::parse(name)?;
+    // `home` goes to the design's own Home view when it keeps one, and to the iso view otherwise.
+    let reads = if name.eq_ignore_ascii_case("home") {
+        "the design's Home view, or the iso view when the design has none of its own"
+    } else {
+        "the standard view"
+    };
+    Some(format!(
+        "view.apply reads `{name}` as {reads} first, so a view called `{name}` cannot be restored by its name: give the view a name of its own"
+    ))
+}
+
 fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "view.save";
     let c = p.get("camera").ok_or_else(|| bad(cmd, "`camera` is required"))?;
@@ -2067,10 +2083,11 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "too many named views"));
     }
     let name = v.name.clone();
+    let warning = standard_view_name_warning(&name);
     let d = s.doc_mut();
     d.named_views.retain(|x| x.name != name);
     d.named_views.push(v);
-    reply(cmd, ViewSaved { view: name, param_warnings: Vec::new() })
+    reply(cmd, ViewSaved { view: name, warning, param_warnings: Vec::new() })
 }
 
 fn view_set_home(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2254,7 +2271,8 @@ fn view_rename(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = s.doc_mut().named_views.get_mut(i) {
         v.name = name.to_string();
     }
-    reply(cmd, ViewRenamed { view: name.to_string(), param_warnings: Vec::new() })
+    let warning = standard_view_name_warning(name);
+    reply(cmd, ViewRenamed { view: name.to_string(), warning, param_warnings: Vec::new() })
 }
 
 fn view_delete(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2988,6 +3006,20 @@ fn apply_feature_body_renames(
             .collect();
     }
 
+    // A name can be freed and used again: Remove History removes the body its kept features build
+    // and gives its base feature the same name, as does opening a design whose rebuild differs
+    // (#30886). The features up to the last one whose result has no body of the old name refer
+    // to an earlier body of that name, and keep it.
+    let first_ref: BTreeMap<&str, usize> = pairs
+        .iter()
+        .map(|(old, _)| {
+            let from = at.map_or(0, |at| {
+                s.doc.features.iter().take(at).rposition(|g| s.model.result(g.id).is_some_and(|r| r.state.body(old).is_none())).map_or(0, |i| i + 1)
+            });
+            (old.as_str(), from)
+        })
+        .collect();
+
     let d = s.doc_mut();
     for ((id, made, kept, left_out, layout), pins) in later.iter().zip(later_pins) {
         if let Some(f) = d.feature_mut(*id) {
@@ -3054,7 +3086,7 @@ fn apply_feature_body_renames(
     }
     // Later features refer to bodies by name.
     let mut renamed_copies: Vec<(String, String)> = Vec::new();
-    for f in d.features.iter_mut().filter(|f| f.id != fid) {
+    for (i, f) in d.features.iter_mut().enumerate().filter(|(_, f)| f.id != fid) {
         // An unbuilt pattern's copies named after a renamed source take the new name (#22761),
         // unless a template names them itself (#23605) or another feature already names a copy.
         for ((old, target, derived), named_elsewhere) in follows.iter().zip(&copies_named_elsewhere) {
@@ -3075,7 +3107,18 @@ fn apply_feature_body_renames(
                 }
             }
         }
-        remap_feature_bodies(f, cmd, renames, has_chain)?;
+        if first_ref.values().all(|from| *from <= i) {
+            remap_feature_bodies(f, cmd, renames, has_chain)?;
+        } else {
+            let own: BTreeMap<String, String> = renames
+                .iter()
+                .filter(|(old, _)| first_ref.get(old.as_str()).is_none_or(|from| *from <= i))
+                .map(|(o, t)| (o.clone(), t.clone()))
+                .collect();
+            if !own.is_empty() {
+                remap_feature_bodies(f, cmd, &own, has_chain)?;
+            }
+        }
     }
     d.rename_body_keys_batch(pairs);
     for (stored, new) in &renamed_copies {
@@ -4813,21 +4856,21 @@ mod tests {
     }
 
     /// #1109: renaming counted bodies (`Body1`, `Body2` of one pattern) leaves the counted bodies
-    /// of later features as they were (`Body3`, `Body4`), and what names them keeps working.
+    /// of later features as they were (`Body3`, `Body6`), and what names them keeps working.
     #[test]
     fn renaming_counted_bodies_keeps_later_counted_names() {
         let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [0, 0, 2.5], "name": "B1", "body_name": "First"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [0, 0, 2.5], "name": "B1"}));
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["B1"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "P1"}));
-        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [0, 20, 2.5], "name": "B2", "body_name": "Second"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [0, 20, 2.5], "name": "B2"}));
         run(&mut s, "solid.pattern.rectangular", json!({"features": ["B2"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "P2"}));
         run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "center": [10, 25, 2.5], "operation": "new", "name": "Bar"}));
         let before = names(&s);
-        assert!(["Body1", "Body2", "Body3", "Body4", "Body5"].iter().all(|n| before.contains(&n.to_string())), "{before:?}");
+        assert!(["Body1", "Body2", "Body3", "Body4", "Body5", "Body6", "Body7"].iter().all(|n| before.contains(&n.to_string())), "{before:?}");
         run(&mut s, "solid.combine", json!({"target": "Body3", "tools": ["Body5"], "operation": "join", "name": "Joined"}));
-        // Renaming a body that already has a name of its own stores nothing elsewhere.
+        // Renaming a counted body that seeds a pattern stores nothing on that pattern.
         let stored = s.doc.find_feature("P2").unwrap().body_names.clone();
-        run(&mut s, "body.rename", json!({"body": "Second", "name": "Row"}));
+        run(&mut s, "body.rename", json!({"body": "Body4", "name": "Row"}));
         assert_eq!(s.doc.find_feature("P2").unwrap().body_names, stored);
         run(&mut s, "body.rename", json!({"body": "Body1", "name": "FirstCopyA"}));
         run(&mut s, "body.rename", json!({"body": "Body2", "name": "FirstCopyB"}));
@@ -4837,10 +4880,16 @@ mod tests {
             s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>()
         );
         let after = names(&s);
-        assert!(after.contains(&"Body3".to_string()) && after.contains(&"Body4".to_string()), "{after:?}");
-        assert!(!after.contains(&"Body1".to_string()) && !after.contains(&"Body5".to_string()), "{after:?}");
+        assert!(after.contains(&"Body3".to_string()) && after.contains(&"Body6".to_string()), "{after:?}");
+        assert!(
+            !after.contains(&"Body1".to_string())
+                && !after.contains(&"Body2".to_string())
+                && !after.contains(&"Body4".to_string())
+                && !after.contains(&"Body5".to_string()),
+            "{after:?}"
+        );
         run(&mut s, "edit.undo", json!({}));
-        assert!(names(&s).contains(&"Body2".to_string()) && names(&s).contains(&"Body4".to_string()), "{:?}", names(&s));
+        assert!(names(&s).contains(&"Body2".to_string()) && names(&s).contains(&"Body6".to_string()), "{:?}", names(&s));
     }
 
     /// #3044: a rename changes names only, so it, its undo and its redo evaluate nothing: every
@@ -5471,6 +5520,36 @@ mod tests {
         solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.named_views.len(), 2);
+    }
+
+    /// A view saved or renamed to a name `view.apply` reads as a standard view first is kept and
+    /// listed, but cannot be restored by that name: the save and the rename say so (#30302).
+    #[test]
+    fn a_view_named_as_a_standard_view_says_it_cannot_be_restored() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let cam = json!({"target": [0, 0, 2], "yaw": 0.5, "pitch": 0.3, "distance": 60});
+        let saved = run(&mut s, "view.save", json!({"name": "Top", "camera": cam}));
+        let warning = saved["warning"].as_str().expect("a warning about the name");
+        assert!(warning.contains("standard view") && warning.contains("`Top`"), "{warning}");
+        assert_eq!(s.doc.named_views.len(), 1, "the view is kept all the same");
+        // In any letter case.
+        let saved = run(&mut s, "view.save", json!({"name": "iSo", "camera": cam.clone()}));
+        assert!(saved["warning"].is_string(), "{saved}");
+        // `home` is the design's Home view first, and the iso view without one.
+        let saved = run(&mut s, "view.save", json!({"name": "home", "camera": cam.clone()}));
+        assert!(saved["warning"].as_str().is_some_and(|w| w.contains("Home view")), "{saved}");
+        // A name of its own is saved and restored without a word.
+        let saved = run(&mut s, "view.save", json!({"name": "Plan", "camera": cam}));
+        assert!(saved.get("warning").is_none(), "{saved}");
+        run(&mut s, "view.apply", json!({"view": "Plan"}));
+        let applied = s.camera.expect("the view is applied");
+        assert!((applied.yaw - 0.5).abs() < 1e-9 && (applied.pitch - 0.3).abs() < 1e-9, "{applied:?}");
+        // Renaming a view into a standard view's name says so too.
+        let renamed = run(&mut s, "view.rename", json!({"view": "Plan", "name": "front"}));
+        assert!(renamed["warning"].as_str().is_some_and(|w| w.contains("`front`")), "{renamed}");
+        let renamed = run(&mut s, "view.rename", json!({"view": "front", "name": "Detail"}));
+        assert!(renamed.get("warning").is_none(), "{renamed}");
     }
 
     /// A saved view keeps the roll and up axis through serialisation and restores them,

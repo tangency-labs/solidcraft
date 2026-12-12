@@ -1580,7 +1580,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             // the merge cannot get past it (SolidCraft#19326). When a face is placed on the
             // wrong void/solid side of the operation, recheck with clear-angle mated edges
             // and point classification before moving it, so genuine void-space partition faces
-            // stay in void (#30927).
+            // stay in void (#30925, #30927).
             let Some(region) = found else {
                 return Ok(None);
             };
