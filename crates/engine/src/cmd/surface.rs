@@ -4934,6 +4934,38 @@ mod tests {
         assert!((area(&s, "Floor") - 70.0).abs() < 1e-9);
     }
 
+    /// Extend up to a body in another component stops where that body is shown, as Trim's
+    /// cutting body does. The block's near face is modelled at x = 15 and its part is moved 5 mm
+    /// along x, so the sheet 0…10 grows to x = 20: 200, up to the whole body or to that face.
+    /// The other way round, the sheet's part is moved 5 mm back (its edge shown at x = 5) and the
+    /// block stays in the root at x = 15: the sheet grows 10 mm, again 200.
+    #[test]
+    fn extend_up_to_a_body_in_a_placed_component_stops_where_it_is_shown() {
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        run(&mut s, "component.create", json!({"name": "StopPart", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [15, -5, -5], "length": 5, "width": 20, "height": 10, "body_name": "Stop"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "StopPart:1", "space": "world", "translate": [5, 0, 0]}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": "Stop"}}));
+        assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&cold, "Sheet"));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": "Stop", "point": [20, 5, 0]}}));
+        assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
+        square_sheet(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "solid.box", json!({"corner": [15, -5, -5], "length": 5, "width": 20, "height": 10, "body_name": "Stop"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart:1", "space": "world", "translate": [-5, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "SheetPart"}));
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[5, 5, 0]], "up_to": {"body": "Stop"}}));
+        assert!((area(&s, "Sheet") - 200.0).abs() < 1e-6, "{}", area(&s, "Sheet"));
+    }
+
     /// A U-shaped sheet (legs at x = 0 and 10, 10 high; base along y = 0; 10 deep) cut by the
     /// plane y = 5: one point keeps its side (both legs' tops, 100), a list of points the regions
     /// they pick (one leg's top, 50; the base region, 200).
