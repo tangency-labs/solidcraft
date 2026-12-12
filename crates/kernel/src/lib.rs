@@ -48,6 +48,15 @@ pub use stub::assemble;
 /// re-exports from its adapter, each refused.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::body::*;
+/// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::hlr;
+/// The stub build's check of an import's parts and its heals, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::import::{
+    HealedBody, ImportChecks, ImportHeals, step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers,
+    step_import_unchecked,
+};
 /// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
 #[cfg(not(feature = "solidcore"))]
 pub use stub::offset;
@@ -119,6 +128,7 @@ pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
+pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::Validation;
@@ -128,6 +138,15 @@ pub use solidcraft_kernel_api::watch;
 pub use solidcraft_kernel_api::{
     ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
 };
+pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
+/// What a file import brought in and its warnings, as values (kernel-api's), in every build.
+pub use solidcraft_kernel_api::{ImportCheckProgress, ImportCheckStage, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode};
+/// What an import made of the file's parts, over this build's check of them.
+pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
+/// What a STEP import read, over this build's body and check of the parts.
+pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChecks>;
+/// A body read from a STEP file, over this build's body.
+pub type ImportedBody = solidcraft_kernel_api::import::ImportedBody<Body>;
 
 /// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
 /// dropped.
