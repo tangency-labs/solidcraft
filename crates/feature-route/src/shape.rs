@@ -13,6 +13,7 @@
 use cad_geom::arc_fit::biarc;
 use cad_geom::det::DetMath;
 pub use cad_geom::path::PathSpan;
+use cad_geom::vec_geom::line_point_distance;
 use cad_geom::vector::{EFF_ZERO_SQ, angle_between};
 use cad_values::Vec3;
 use solidcraft_math::Vec3Geom;
@@ -1327,16 +1328,9 @@ fn tied(
                             // motion jumping between bowed and planar answers, each pose's
                             // a valid equilibrium, none of them the minimum.)
                             let spacing = lengths.iter().sum::<f64>() / options.segments.max(1) as f64;
-                            let bowed = on.is_stretch() && {
-                                let along = *to - *from;
-                                let len = along.len();
-                                len > 1e-9
-                                    && points[on.first()..=on.last()].iter().any(|p| {
-                                        let share = (*p - *from).dot(along) / (len * len);
-                                        let off = *p - *from - along * share;
-                                        off.len() > spacing
-                                    })
-                            };
+                            let bowed = on.is_stretch()
+                                && (*to - *from).len() > 1e-9
+                                && points[on.first()..=on.last()].iter().any(|p| line_point_distance(*from, *to - *from, *p) > spacing);
                             if bowed
                                 && let Some(free_ref) = free.as_ref()
                                 && let Some(block_ref) = block.as_ref()
