@@ -1014,9 +1014,21 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
 }
 
 /// Show the save's first warning as an error. An incomplete link check is not one: the save
-/// already said it as a Design links notice.
-fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
+/// already said it as a Design links notice. Print faces the file left out (#30189) are said
+/// first, and on the status line only in place of the plain "Saved" status: a signed or
+/// earlier-signature save, a Design links notice and "saved earlier" keep it, as does a warning
+/// said after it.
+pub(crate) fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
     let Ok(v) = result else { return };
+    if let Some(bodies) = crate::print_face_ui::left_out_names(app, v) {
+        let text = tr!(app, "ui.print_faces_not_saved", bodies = &bodies);
+        let plain = v.get("path").and_then(Value::as_str).map(|path| tr!(app, "ui.design_saved", path = crate::display_user_path(path)));
+        let show = match &app.status {
+            None => true,
+            Some((shown, _, error)) => !error && plain.as_deref() == Some(shown.as_str()),
+        };
+        crate::print_face_ui::say_left_out(app, text, show);
+    }
     let links = v.get("link_warning").and_then(Value::as_str);
     if let Some(first) = v["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| Some(*w) != links)) {
         app.set_status(first, true);
@@ -1891,6 +1903,25 @@ mod tests {
             text,
             "Design links: The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."
         );
+    }
+
+    /// The Design links notice stays on the status line when the same save leaves a print face
+    /// out; the print-face line goes to the messages list (#30189).
+    #[test]
+    fn a_design_links_notice_stays_on_the_status_line_beside_a_print_face_left_out() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        open_over_limit_assembly(&mut h);
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+        assert!(!h.app.preferences.keep_print_faces);
+        let copy = h.dir.join("copy.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": copy.to_string_lossy()})));
+        super::tick(&mut h.app, true);
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(text.starts_with("Design links: The link check for copy.sc reached its limit.") && !error, "{text}");
+        let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
+        assert!(log.iter().any(|(m, error)| m.contains("print faces of Block") && !error), "{log:?}");
     }
 
     /// The notice is in the window's language, though the save runs on a worker thread.
