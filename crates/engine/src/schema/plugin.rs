@@ -291,6 +291,10 @@ pub struct ExportedFile {
     /// The slot asks for the design's plugin data, which no export passes yet: a note saying so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// `file.export` with `model_threads`: how many thread features were modelled in the copy the
+    /// exporter wrote from (#24613).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modelled_threads: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
