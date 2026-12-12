@@ -39,9 +39,18 @@ a larger body, unsampled face directions and very small geometric details remain
 Flat parts are decided on their exact outlines instead of by intersecting their solids, which is
 much faster. A part is flat when every face is either square to one direction (at any number of
 levels) or a flat or cylindrical wall along it: plates, pins, shouldered pins, counterbored holes,
-pockets and bosses. A pair is checked this way wherever both parts are flat along the same
-direction, either way up. A countersink, a hole across the others or a part tilted out of the plane
-leaves the pair to its solids. A contact less than 0.00002 mm deep counts as touching. Flat parts
+pockets and bosses. A hole drilled across that direction (a cylinder or a cone whose axis is
+square to it, such as a countersunk hole through a plate's edge, or through its face when the plate
+is read along its length) leaves the part flat too. The layer the hole passes is cut at the hole's
+lowest and highest level, and there the part is taken as at most what it would be without the hole
+and at least what is left with the hole's whole band taken out from side to side. Two such layers
+are clear when the most of each is clear, and overlap when the least of each overlaps; between the
+two the pair is left to its solids, and so is a gap where the two give different distances. Only the
+whole wall of a hole counts: a slotted hole, half a hole, a rounded edge, a boss or the outside of a
+pipe across the direction leaves the part unread along it. A pair is checked this way wherever both
+parts are flat along the same direction, either way up, a direction no hole crosses first. A
+countersink along the direction, or a part tilted out of the plane, leaves the pair to its solids.
+A contact less than 0.00002 mm deep counts as touching. Flat parts
 come to rest just short of contact: within two millionths of the largest part's size, and never
 more than 0.002 mm.
 

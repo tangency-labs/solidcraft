@@ -407,7 +407,8 @@ fn a_flat_and_a_round_part_stop_one_drive_whichever_is_first() {
 /// the wall after 1.7, and before that the lug, as thick as the rib, meets the rib after `gap` and would
 /// be past it after `gap` and twice that thickness: between two samples, 2.5 apart (a quarter of the
 /// parts' width of 10), where the first finds the bar alone in the wall. It stops at the rib. (An upright hole in each part
-/// leaves them one way to be read, with the lug and the bar in layers of their own.)
+/// leaves them one way to be read whole, with the lug and the bar in layers of their own; across the hole,
+/// along x and y, they are read too, but after.)
 #[test]
 fn a_lug_stops_at_a_rib_passed_between_two_samples() {
     for (gap, thick) in [(0.4, 0.5), (0.2, 0.2), (1.0, 0.05), (0.02, 0.03)] {
@@ -432,11 +433,33 @@ fn a_lug_stops_at_a_rib_passed_between_two_samples() {
         jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Frame", "Bar");
         let g = super::ContactGeometry::new(&s).unwrap();
         assert_eq!((flat_pairs(&s), g.step), (1, 2.5));
-        assert!(g.bodies.iter().all(|b| b.outlines().len() == 1), "read along z alone");
+        assert!(g.bodies.iter().all(|b| b.outlines().len() == 3), "read along z, and across the hole along x and y");
         let (value, stopped) = drive(&mut s, json!(10));
         // The frame's box is 40 x 10 x 30, and a touch a millionth of its diagonal.
         let bands = (gap - value) / (2600_f64.sqrt() * 1e-6);
         assert!(stopped && bands > 1.4 && bands < 2.1, "rib after {gap}: {value}, {bands} bands short");
+    }
+}
+
+/// Two plates 40 x 30 x 10, each with a countersunk hole through its face, slide together along x from 5.3
+/// apart, which no sample of the drive lands on. Along z the countersink is no wall, so the two are read along x (or y), where the holes are
+/// across: they come to rest on their outlines, 1.5 to 2 touches short, a touch a millionth of a plate's
+/// diagonal.
+#[test]
+fn plates_with_countersunk_holes_stop_on_their_outlines() {
+    let mut s = Session::default();
+    let plate = |x: f64| {
+        let hole = json!({"position": [x + 20.0, 15, 10], "diameter": 6, "type": "countersink", "cs_diameter": 12, "cs_angle": 90});
+        [("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [x, 0, 0]})), ("solid.hole", hole)]
+    };
+    part(&mut s, "Base", &plate(0.0));
+    part(&mut s, "Slide", &plate(45.3));
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Base", "Slide");
+    assert_eq!(flat_pairs(&s), 1);
+    for _ in 0..2 {
+        let (value, stopped) = drive(&mut s, json!(-30));
+        let bands = (5.3 + value) / (2600_f64.sqrt() * 1e-6);
+        assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
     }
 }
 
