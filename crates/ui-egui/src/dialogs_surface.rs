@@ -13,7 +13,7 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
-use solidcraft_panel_layout::continuity::{self, Levels};
+use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, OPS, op_index};
@@ -265,7 +265,7 @@ pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
 }
 
 /// The one control that chooses a continuity order, wherever one is chosen: the shared
-/// continuity picker (`solidcraft_panel_layout::continuity`, also `ui_kit::continuity`) over
+/// continuity picker (`solidcraft_ui_intent::continuity`, also `ui_kit::continuity`) over
 /// `allowed` (what the construction builds, `Construction::offered`). Its labels name the order
 /// and its code, "Curvature (G2)", and its hover text has a line per order. A saved value not in
 /// `allowed` (one the active kernel does not build) stays shown and kept. Tokens: `row, dropdown`.
