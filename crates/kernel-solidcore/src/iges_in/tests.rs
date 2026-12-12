@@ -44,6 +44,24 @@ fn features_round_trip_through_iges() {
     round_trip(&fillet(&plate, &[Vec3::new(20.0, 0.0, 10.0)], 3.0).unwrap());
 }
 
+/// A surface body is exported as a shell (514) that no solid (186) holds. It comes back as one
+/// open body with its area, name and colour, not refused as "nothing to read" (#29769).
+#[test]
+fn a_surface_body_round_trips_through_iges_as_an_open_body() {
+    let sheet = patch_grid_sheet(3);
+    let body = ExportBody { name: "Hull skin".into(), body: &sheet, color: Some([0.2, 0.4, 0.8]) };
+    let text = iges_export_bodies(&[body], &StepHeader::default()).unwrap();
+    let imp = iges_import(&text).unwrap();
+    // A surface the file declares as one gets no open-body note, as in STEP (#30058).
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    assert!(!imp.bodies[0].closed);
+    assert_eq!(imp.bodies[0].name, "Hull skin");
+    assert_eq!(imp.bodies[0].color, Some([0.2, 0.4, 0.8]));
+    let (a0, a1) = (measure(&sheet).unwrap().area, imported_area(&imp));
+    assert!(rel(a1, a0) < 1e-6, "area {a1} vs {a0}");
+}
+
 /// A body colour is written as a Color Definition (314) that IGES 5.3 readers accept: its
 /// directory status is subordinate switch 00 and entity use flag 02, "definition"
 /// (§2.2.4.4.9, §4.76), and its unnamed CNAME is omitted rather than written as `0H` (a
@@ -629,6 +647,21 @@ fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
     let ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]), (118, 1, "1,1,0,0,0".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
+}
+
+/// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
+/// names it, as a curve is, and the good patch beside it still comes in. It used to panic on an
+/// inverted clamp while its natural boundary was evaluated (#30880).
+#[test]
+fn a_surface_whose_knots_decrease_is_refused_not_a_panic() {
+    let good = bilinear_patch([20.0, 0.0, 0.0], [30.0, 0.0, 0.0], [30.0, 10.0, 0.0], [20.0, 10.0, 0.0]);
+    let net = "0.,0.,0.,10.,0.,0.,0.,10.,0.,10.,10.,0.";
+    for (u, v) in [("0.,9.8,9.3,1.", "0.,0.,1.,1."), ("0.,0.,1.,1.", "0.,9.8,9.3,1.")] {
+        let bad = (128, 0, format!("1,1,1,1,0,0,1,0,0,{u},{v},1.,1.,1.,1.,{net},0.,1.,0.,1."));
+        let imp = iges_import(&iges_file(&[bad, good.clone()])).unwrap();
+        assert!(imp.warnings.iter().any(|w| w.contains("DE 1 (type 128") && w.contains("knots out of order")), "{u} / {v}: {:?}", imp.warnings);
+        assert!((imported_area(&imp) - 100.0).abs() < 1e-6, "{u} / {v}: area {}", imported_area(&imp));
+    }
 }
 
 /// The box of `trimmed_surfaces_sew_into_a_solid` with some pieces of every trim curve written

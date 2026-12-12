@@ -1,4 +1,4 @@
-use super::{Stage, Task, invalid};
+use super::{Stage, Task, invalid, refused};
 use crate::job::{self, DielectricBoundary, RaytraceOptions};
 use crate::raytrace::Triangle;
 
@@ -15,7 +15,7 @@ impl Task {
                 } else if normal.z.abs() == 1.0 {
                     2
                 } else {
-                    return Err(invalid("box face is not axis aligned"));
+                    return Err(refused("box face is not axis aligned", input));
                 };
                 let bounds = self.regions.get(face.medium).ok_or_else(|| invalid("CPU box plane bounds"))?.bounds;
                 let positive = crate::raytrace::component(normal, axis) > 0.0;
@@ -29,7 +29,7 @@ impl Task {
                 let padded = crate::raytrace::component(if positive { bounds.max() } else { bounds.min() }, axis);
                 let plane = if positive { padded.next_down() } else { padded.next_up() };
                 if face.p.iter().any(|p| crate::raytrace::component(*p, axis) != plane) {
-                    return Err(invalid("box winding or face plane"));
+                    return Err(refused("box winding or face plane", input));
                 }
                 self.i += 1;
             } else {

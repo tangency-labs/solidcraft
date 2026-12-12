@@ -1307,6 +1307,16 @@ fn resolve_uncached(
         return Err(DocError::Invalid(format!("the {} projects to nothing on this sketch plane", src.describe_with(&|id| doc.feature_label(id)))));
     }
     let edge_names = names_kept(edge_names, geom.len(), &geom);
+    let edge_names = if kind == LinkKind::Intersect && edge_names.is_empty() {
+        match &source {
+            LinkSource::Body { body } | LinkSource::Face { body, .. } => {
+                st.body(body).map(|b| intersect_face_names(b, plane, &geom)).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        }
+    } else {
+        edge_names
+    };
     Ok(Resolved { geom: merge_split_circles(geom), wires, exact, source, moved, face_index, edge_index, vertex_index, edge_names })
 }
 
@@ -2119,6 +2129,30 @@ fn projected_edges_named(body: &crate::ModelBody, mesh: &Mesh, plane: &Plane, ed
 /// where it was unless it joins pieces together: kept while the pass gave as many pieces back.
 fn names_kept(names: Vec<String>, before: usize, geom: &[LinkGeom]) -> Vec<String> {
     if names.len() == before && geom.len() == before { names } else { Vec::new() }
+}
+
+/// The persistent name of the model face each piece of an Intersect section `geom` lies on, in
+/// the order of `geom` (empty where a piece lies on no one face, or the body is a mesh, which has
+/// no named faces). The piece's midpoint is placed on the exact trimmed faces of `body`
+/// ([`solidcraft_kernel::Body::face_at`]), no mesh, and only a name that follows exact history
+/// is kept, as a projected edge's is. A face holding two pieces gives both the same
+/// name, which a link then does not match by (see `Sketch::update_link_named_pieces`). All empty
+/// when no piece is named, so a link with nothing to match by is read as before.
+fn intersect_face_names(body: &crate::ModelBody, plane: &Plane, geom: &[LinkGeom]) -> Vec<String> {
+    if body.body.is_mesh() || geom.is_empty() || geom.len() > 512 {
+        return Vec::new();
+    }
+    let middle = |g: &LinkGeom| -> Option<Vec2> {
+        match *g {
+            LinkGeom::Line(a, b) => Some(a.lerp(b, 0.5)),
+            LinkGeom::Circle(c, r) => Some(c + Vec2::new(r, 0.0)),
+            LinkGeom::Arc { c, a, b } => solidcraft_sketch::arc_middle(c, a, b),
+            _ => None,
+        }
+    };
+    let names: Vec<String> =
+        geom.iter().map(|g| middle(g).and_then(|p| crate::naming::exact_face_name_at_body(body, plane.to_world(p))).unwrap_or_default()).collect();
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
 /// Where curve ends lie within `gap` of each other, moves them onto the first of them. A fitted
@@ -3336,6 +3370,17 @@ pub(crate) fn refresh_sketch_links_with(
             }
             if recovered_rim.is_none() {
                 let Some((body, hit)) = found else {
+                    // An edge between two pieces of a face its feature now builds whole (#25084)
+                    // lies inside that face: no edge is taken for it, the projection keeps the
+                    // curve it had, and the sketch builds.
+                    if l.kind == LinkKind::Project
+                        && relative.is_none()
+                        && let Some(face) = st.body(body).and_then(|b| crate::name_lookup::edge_inside_whole_face(b, name, *at))
+                    {
+                        sk.set_link_lost(&l.id, true);
+                        warn.push(format!("projected edge `{name}` now lies inside face `{face}`; last geometry retained"));
+                        continue;
+                    }
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };
@@ -3489,7 +3534,7 @@ pub(crate) fn refresh_sketch_links_with(
                     // motion and the exact list of constraints a rebuild removed.
                     if renew {
                         sk.renew_unheld_link(&l.id, &geom, &edge_names)
-                    } else if l.kind == LinkKind::Project {
+                    } else if matches!(l.kind, LinkKind::Project | LinkKind::Intersect) {
                         sk.update_link_named_pieces(&l.id, &geom, &edge_names, &pieces)
                     } else {
                         sk.update_link_detail(&l.id, &geom)
@@ -5176,13 +5221,10 @@ fn axial_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Op
 
 /// The section of face `face` of `body` by the sketch plane, exactly, when the face's surface is
 /// a plane square to the cutting plane or one of revolution whose axis lies in the cutting plane
-/// ([`solidcraft_kernel::revolved_face_section`]). `None` for any other face or plane.
-fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
-    let Some(pieces) = solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(axial_pieces_to_link_geom(pieces, plane)))
+/// ([`solidcraft_kernel::revolved_face_section`]), in the model's space. `None` for any other
+/// face or plane.
+fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<solidcraft_kernel::AxialPiece>>> {
+    solidcraft_kernel::revolved_face_section(&body.body, face as usize, plane).map_err(|e| DocError::Invalid(e.to_string()))
 }
 
 /// Section of a whole body by `plane` (#29763): every face that has an exact section in `plane`
@@ -5208,8 +5250,10 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
         let mesh = mesh();
         return Ok(section(plane, &mesh, None, shaded_flat(body)));
     }
+    // The ends two faces' pieces share, found from each face's own edge, as one point.
+    solidcraft_kernel::weld_section_ends(&body.body, &mut exact);
     let size = body.body.size().max(1e-9);
-    let exact: Vec<_> = exact.into_iter().map(outline_piece).collect();
+    let exact: Vec<_> = axial_pieces_to_link_geom(exact, plane).into_iter().map(outline_piece).collect();
     let mut out: Vec<LinkGeom> =
         solidcraft_kernel::projection::drop_coincident(exact, (size * 1e-9).max(1e-7)).into_iter().map(link_of_piece).collect();
     if exact_faces.len() < face_count {

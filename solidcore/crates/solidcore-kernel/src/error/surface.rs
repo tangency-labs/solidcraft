@@ -471,6 +471,9 @@ pub enum SurfaceFailure {
     /// The canvas that encloses an analytic plane's boundary curves is degenerate or not
     /// finite. Class `failed`, status `SM_ERR`.
     PlaneCanvasNotFinite,
+    /// A frame-preserving plane offset gives a non-finite displacement.
+    /// [`ErrorKind::InvalidInput`], `SM_ERR_INVALID_INPUT`.
+    PlaneOffsetDisplacementNotFinite,
     /// The transformed plane's tangents cannot be measured: its NURB's evaluation cannot
     /// make them non-zero (they are below the surface's derivative limit; its error is the
     /// cause), or the squared length of a tangent or of their cross product is not above the
@@ -652,6 +655,9 @@ pub enum SurfaceFailure {
     /// The vector does not drop onto the surface's tangent plane: its 2D solve against the
     /// tangents failed (the solve's error is the cause). Class `failed`.
     VectorNotDropped,
+    /// The space curve does not provide usable knots for the wall trim on its interval.
+    /// [`ErrorKind::InvalidInput`], `SM_ERR_INVALID_INPUT`.
+    WallTrimRailKnotsIncompatible,
     /// A first derivative (tangent) of the curve or surface is of zero length where the
     /// routine needs its direction ([`ErrorKind::Degenerate`], `SM_ERR`).
     ZeroLengthTangent,
@@ -840,7 +846,9 @@ impl SurfaceFailure {
             | Self::NormalsCancel
             | Self::PlanarMaximumDomainInvalid
             | Self::PlanarMaximumDistanceNotFinite
-            | Self::RecordDoesNotRebuild => SM_ERR_INVALID_INPUT,
+            | Self::PlaneOffsetDisplacementNotFinite
+            | Self::RecordDoesNotRebuild
+            | Self::WallTrimRailKnotsIncompatible => SM_ERR_INVALID_INPUT,
             Self::OffSurface(_) | Self::PointOffSurface => SM_ERR_NOT_WITHIN_TOLERANCE,
             Self::OutsideDomain(_) | Self::PointOutsideSweep => SM_ERR_OUTSIDE_OF_DOMAIN,
             Self::PlanesLineNearlySingular => SM_ERR_WARNING,
@@ -900,6 +908,7 @@ impl SurfaceFailure {
             | Self::PlanarMaximumDomainInvalid
             | Self::PlanarMaximumDistanceNotFinite
             | Self::ParameterOutsideInterval { .. }
+            | Self::PlaneOffsetDisplacementNotFinite
             | Self::RadiusNotPositive
             | Self::RecordDoesNotRebuild
             | Self::ScaleNotUniform
@@ -913,7 +922,8 @@ impl SurfaceFailure {
             | Self::TreeNotOfSurfaceCache
             | Self::TrimmedCacheHasNoFace
             | Self::UnknownSurfaceType { .. }
-            | Self::UnknownVolumeType { .. } => ErrorKind::InvalidInput,
+            | Self::UnknownVolumeType { .. }
+            | Self::WallTrimRailKnotsIncompatible => ErrorKind::InvalidInput,
             Self::AtPole
             | Self::BSplineVolumeUnsupported
             | Self::CurveNotBSplineKind
@@ -1258,6 +1268,9 @@ impl core::fmt::Display for SurfaceFailure {
             Self::PlaneCanvasNotFinite => {
                 f.write_str("the analytic plane's bounding canvas is not finite")
             }
+            Self::PlaneOffsetDisplacementNotFinite => {
+                f.write_str("offset displacement must be finite")
+            }
             Self::PlaneTangentUnmeasurable => {
                 f.write_str("the transformed plane's tangents are outside what the kernel resolves")
             }
@@ -1363,6 +1376,9 @@ impl core::fmt::Display for SurfaceFailure {
             }
             Self::VectorNotDropped => {
                 f.write_str("the vector does not drop onto the tangent plane")
+            }
+            Self::WallTrimRailKnotsIncompatible => {
+                f.write_str("wall trim requires a finite space curve knot vector")
             }
             Self::ZeroLengthTangent => f.write_str("a tangent has zero length"),
             Self::ZeroStepOutsideDomain => {
@@ -1473,6 +1489,14 @@ mod tests {
             (SurfaceFailure::Failed("x"), SM_ERR),
             (SurfaceFailure::Missing("x"), SM_ERR_NULL_POINTER),
             (SurfaceFailure::InvalidValue("x"), SM_ERR_INVALID_INPUT),
+            (
+                SurfaceFailure::PlaneOffsetDisplacementNotFinite,
+                SM_ERR_INVALID_INPUT,
+            ),
+            (
+                SurfaceFailure::WallTrimRailKnotsIncompatible,
+                SM_ERR_INVALID_INPUT,
+            ),
             (SurfaceFailure::OutsideDomain("x"), SM_ERR_OUTSIDE_OF_DOMAIN),
             (SurfaceFailure::OffSurface("x"), SM_ERR_NOT_WITHIN_TOLERANCE),
         ];

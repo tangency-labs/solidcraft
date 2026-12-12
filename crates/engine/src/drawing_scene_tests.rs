@@ -6,6 +6,7 @@ use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
 use solidcraft_doc::drawing::fold::Axonometry;
+use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group;
 use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{Exploded, ViewDirection, ViewOverrides};
@@ -261,6 +262,7 @@ fn labels(record: &Sheet) -> Set {
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
+            text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
         },
         &[],
         true,
@@ -1143,7 +1145,6 @@ fn a_view_the_sheet_refuses_names_the_line() {
         plane_box: None,
         unbroken: None,
         frame: None,
-        exact_break_strokes: false,
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
@@ -1428,6 +1429,20 @@ fn a_dimensions_text_waits_for_its_font_off_the_windows_thread() {
     assert!(!s.drawing_scenes.dimensions[&added].drawn.pending);
 }
 
+/// A drawing's text height is part of what its dimensions are drawn in: changing it draws the
+/// sheet's dimensions again instead of keeping the text drawn before.
+#[test]
+fn changing_the_text_height_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    run(&mut s, "drawing.dimension.add", p);
+    let usual = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"text_height": 7.0}));
+    let taller = settled(&mut s, sheet);
+    assert_eq!(bytes(&taller.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    assert_ne!(bytes(&taller.scene), bytes(&usual.scene), "the sheet was drawn again");
+}
+
 /// A drawing's length format is part of what its dimensions are drawn in: changing it draws the
 /// sheet's dimensions again, as a change of units does, instead of keeping the numbers drawn before.
 /// 100 mm is 3.94 in as a decimal and 3 15/16 in as sixteenths.
@@ -1447,6 +1462,77 @@ fn changing_the_length_format_draws_the_dimensions_again() {
     assert_eq!(bytes(&fractional.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
     run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&decimal.scene), "and back");
+}
+
+/// #27833: a dimension can write its length in a format of its own, over the drawing's: on a
+/// drawing in sixteenths, one dimension reads 4-place decimals while another keeps the fraction,
+/// and on a decimal drawing a dimension can read in fractions. The sheet draws what each reads, the
+/// format is saved with the dimension, `null` follows the drawing again, and a format the
+/// dimension can't write is refused with nothing changed. 100 mm is 3.9370 in, 3 15/16 in sixteenths
+/// and 4 in halves.
+#[test]
+fn a_dimension_writes_its_length_in_a_format_of_its_own() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    run(&mut s, "drawing.set", json!({"units": "in", "length_format": "fractional_inch"}));
+    let length = json!({"length": {"edge": [50, 0, 20]}});
+    let add = |s: &mut Session, extra: Value| {
+        let mut p = json!({"view": ids::encode(front), "kind": length.clone()});
+        if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+            p.extend(extra.clone());
+        }
+        run(s, "drawing.dimension.add", p)["dimension"].as_str().and_then(ids::decode).unwrap()
+    };
+    let text =
+        |s: &mut Session, id: u64| run(s, "drawing.dimension.inspect", json!({"dimension": ids::encode(id)}))["text"].as_str().map(str::to_owned);
+    let follows = add(&mut s, json!({"offset_mm": 10}));
+    let own = add(&mut s, json!({"offset_mm": 20, "length_format": "decimal", "decimals": 4}));
+    assert_eq!(text(&mut s, follows).as_deref(), Some("3 15/16"), "the drawing's sixteenths");
+    assert_eq!(text(&mut s, own).as_deref(), Some("3.9370"), "its own decimals");
+    let both = settled(&mut s, sheet);
+    assert_eq!(bytes(&both.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    let format = |s: &Session, id: u64| s.drawing("test").ok().and_then(|d| d.dimension(id)).map(|d| d.length_format);
+    assert_eq!(format(&s, follows), Some(None), "nothing saved for one that follows the drawing");
+    assert_eq!(format(&s, own), Some(Some(LengthFormat::Decimal)));
+
+    // Saved with the dimension, and read back so.
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "dimension-length-format.sc");
+    assert_eq!((text(&mut opened, follows).as_deref(), text(&mut opened, own).as_deref()), (Some("3 15/16"), Some("3.9370")));
+
+    // A fraction alone changes the fraction of a dimension written in one, here the drawing's.
+    let edit = |s: &mut Session, id: u64, set: Value| run(s, "drawing.dimension.edit", json!({"dimension": ids::encode(id), "set": set}));
+    assert_eq!(edit(&mut s, follows, json!({"fraction_denominator": 2}))["changed"], json!(["length_format"]));
+    assert_eq!(format(&s, follows), Some(Some(LengthFormat::FractionalInch { denominator: 2 })));
+    assert_eq!(text(&mut s, follows).as_deref(), Some("4"));
+    edit(&mut s, follows, json!({"length_format": null}));
+    assert_eq!((format(&s, follows), text(&mut s, follows).as_deref()), (Some(None), Some("3 15/16")), "the drawing's again");
+
+    // Refused with nothing changed: a fraction it can't round to, a fraction on a decimal, a
+    // fraction alone on one written as a decimal, a fraction with `null`, and an unknown format.
+    let (steps, before) = (s.undo.len(), s.doc.clone());
+    for (set, why) in [
+        (json!({"length_format": "fractional_inch", "fraction_denominator": 12}), "1/2, 1/4"),
+        (json!({"length_format": "decimal", "fraction_denominator": 8}), "goes with"),
+        (json!({"fraction_denominator": 8}), "needs length_format fractional_inch"),
+        (json!({"length_format": null, "fraction_denominator": 8}), "goes with"),
+        (json!({"length_format": "thirds"}), "decimal or fractional_inch"),
+    ] {
+        let e = s.execute("drawing.dimension.edit", &json!({"dimension": ids::encode(own), "set": set.clone()})).unwrap_err().to_string();
+        assert!(e.contains(why), "{set}: {e}");
+        assert!(Arc::ptr_eq(&s.doc, &before) && s.undo.len() == steps, "{set}: nothing changed");
+    }
+    let e = s
+        .execute("drawing.dimension.add", &json!({"view": ids::encode(front), "kind": length.clone(), "fraction_denominator": 128}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("1/2, 1/4"), "{e}");
+
+    // On a decimal drawing, a dimension can read in fractions of its own.
+    run(&mut s, "drawing.set", json!({"length_format": "decimal"}));
+    assert_eq!(text(&mut s, follows).as_deref(), Some("3.94"));
+    let fraction = add(&mut s, json!({"offset_mm": 30, "length_format": "fractional_inch"}));
+    assert_eq!(format(&s, fraction), Some(Some(LengthFormat::FractionalInch { denominator: 16 })), "16 unless told");
+    assert_eq!(text(&mut s, fraction).as_deref(), Some("3 15/16"));
 }
 
 /// A view drawn again takes its dimensions with it, through the view's job: that read asks for a
@@ -2803,7 +2889,6 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3201,7 +3286,6 @@ fn a_views_box_is_what_it_draws() {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3455,7 +3539,6 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             hatches: Vec::new(),
@@ -3800,7 +3883,6 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
@@ -3854,7 +3936,6 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         boundary: None,
         plane_box: None,
         unbroken: None,
-        exact_break_strokes: false,
         frame: Some(frame),
         owners: None,
         why: None,
@@ -3895,6 +3976,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                text_height: None,
+                length_format: None,
             };
             let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
             let resolved = Resolved {
@@ -3919,6 +4002,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
                 Default::default(),
+                crate::drawing_dimension_paper::text_height_mm(drawing, &dimension),
             )
             .unwrap();
             DrawnDimension {
@@ -3972,7 +4056,6 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
@@ -7640,7 +7723,6 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -7819,7 +7901,6 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         plane_box: None,
         unbroken: None,
         frame: None,
-        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
@@ -10945,7 +11026,6 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             hatches: Vec::new(),
@@ -11096,7 +11176,7 @@ fn changing_and_clearing_breaks_invalidates_only_the_affected_view_cache() {
 }
 
 #[test]
-fn a_retained_circle_is_accepted_but_a_crossing_curve_and_outside_band_are_refused() {
+fn a_retained_circle_and_a_circle_crossing_the_breaks_are_accepted_but_an_outside_band_is_refused() {
     let (mut s, _, [front, _]) = front_and_top();
     let mut candidate = (**s.drawing("test").unwrap()).clone();
     Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == front).unwrap()).breaks = Some(scene_break(130.0, 170.0));
@@ -11111,39 +11191,104 @@ fn a_retained_circle_is_accepted_but_a_crossing_curve_and_outside_band_are_refus
     Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(30.0, 70.0));
     // The existing circle at x=140, radius 10 is wholly beyond the band [30,70].
     validate_broken_view(&s, &candidate, top).unwrap();
-    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(130.0, 145.0));
-    let why = validate_broken_view(&s, &candidate, top).unwrap_err().to_string();
-    assert!(why.contains("break boundary"), "{why}");
+    // #29414: the circle runs from x=130 to x=150, so both lines of the band [135,145] cross it
+    // twice. It is split there: the third of it between the lines goes, the rest keeps its radius,
+    // and the part past the band moves 5 mm (10 mm removed, a 5 mm gap) towards the other.
+    let crossing = scene_break(135.0, 145.0);
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(crossing.clone());
+    validate_broken_view(&s, &candidate, top).unwrap();
     assert!(s.drawing("test").unwrap().view(top).unwrap().breaks.is_none());
+    set_scene_break(&mut s, top, Some(crossing));
+    let sheet = s.drawing("test").unwrap().view(top).unwrap().sheet;
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.views.iter().find(|view| view.view == top).unwrap().status, Status::Drawn);
+    let group = drawn.scene.groups.iter().find(|group| group.object == top && group.kind == ObjectKind::View).unwrap();
+    let arcs: Vec<_> = group
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Stroke { path, .. } => path.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|seg| match seg {
+            Seg2::Arc { center, radius, sweep, .. } if (*radius - 10.0).abs() < 1e-8 => Some((*center, *sweep)),
+            _ => None,
+        })
+        .collect();
+    // The far side's centre is the near side's moved 5 mm back towards it.
+    let moved = arcs.iter().map(|(center, _)| center.x).fold(f64::INFINITY, f64::min);
+    assert!(arcs.iter().all(|(center, _)| (center.x - moved).abs() < 1e-8 || (center.x - (moved + 5.0)).abs() < 1e-8), "{arcs:?}");
+    assert!(arcs.iter().any(|(center, _)| (center.x - (moved + 5.0)).abs() < 1e-8), "{arcs:?}");
+    let swept: f64 = arcs.iter().map(|(_, sweep)| sweep.abs()).sum();
+    assert!((swept - 4.0 * std::f64::consts::FRAC_PI_3).abs() < 1e-8, "{swept} of {arcs:?}");
 }
 
-/// A circular rim seen obliquely is an ellipse. Its ordinary paper strokes are chords with a
-/// bounded deviation, so two vertical cuts through its middle must never use them as straight edges.
+/// #29414 as reported: a hole drilled at an angle near one end of a rail is an ellipse in the top
+/// view. It no longer stops a break through the middle of the rail, which shortens the view.
 #[test]
-fn ellipse_chords_cannot_be_used_as_break_geometry_with_or_without_a_cached_view() {
+fn an_angled_hole_away_from_the_cut_no_longer_stops_a_break() {
     let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"diameter":40, "height":20, "body_name":"Pin"}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 20, "height": 10, "body_name": "Rail"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 30, "base": [160, 10, -8], "axis": [1, 0, 1], "operation": "cut", "targets": ["Rail"]}),
+    );
     run(&mut s, "drawing.create", json!({}));
-    let made = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1", "view":"iso", "scale":"1:1"}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
     let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
-    let params = json!({"view":made["view"], "angle_rad":-std::f64::consts::FRAC_PI_2, "breaks":[{"start":-8,"end":8,"gap_mm":3}]});
-    for cached in [false, true] {
-        if cached {
-            let _ = settled(&mut s, sheet);
-            let drawn = &s.drawing_scenes.views[&view].drawn;
-            assert_eq!(drawn.status, Status::Drawn);
-            assert!(!drawn.exact_break_strokes);
-            let items = &drawn.group.as_ref().unwrap().items;
-            assert!(items.iter().any(|item| matches!(item, Item::Stroke { path, .. } if path.len() > 2)));
-            assert!(
-                items.iter().all(|item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|segment| matches!(segment, Seg2::Line { .. }))))
-            );
-        }
-        let why = s.execute("drawing.view.break", &params).unwrap_err().to_string();
-        assert!(why.contains(BREAK_REQUIRES_EXACT_LINES), "{why}");
-        assert!(s.drawing("test").unwrap().view(view).unwrap().breaks.is_none());
-    }
+    let reply = run(
+        &mut s,
+        "drawing.view.break",
+        json!({"view": made["view"], "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 60, "end": 120, "gap_mm": 5}]}),
+    );
+    assert!((reply["shortening_mm"].as_f64().unwrap() - 55.0).abs() < 1e-6, "{reply}");
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.views.iter().find(|v| v.view == view).unwrap().status, Status::Drawn);
+    let group = drawn.scene.groups.iter().find(|group| group.object == view && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((high.x - low.x - 145.0).abs() < 1e-6, "{low:?} {high:?}");
+}
+
+/// #29414: an edge whose paper stroke is a curve other than a circular arc (here an oval plate's
+/// outline, seen from above) no longer stops a break. Two vertical cuts through the oval's middle
+/// cut its outline as they cut straight edges, with or without a cached view, and the view is drawn
+/// shortened by what they remove less the gap.
+#[test]
+fn a_break_cuts_an_oval_outline_with_or_without_a_cached_view() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [100, 0], "major": [200, 0], "minor_radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 5, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|v| v.id == view).unwrap()).breaks = Some(scene_break(60.0, 140.0));
+    // Before the view is drawn: projected once for the check.
+    validate_broken_view(&s, &candidate, view).unwrap();
+    let unbroken = settled(&mut s, sheet);
+    let group = unbroken.scene.groups.iter().find(|group| group.object == view && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((high.x - low.x - 200.0).abs() < 1e-6, "{low:?} {high:?}");
+    // Once drawn: from the cached projection.
+    validate_broken_view(&s, &candidate, view).unwrap();
+    let params = json!({"view": made["view"], "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 60, "end": 140, "gap_mm": 5}]});
+    let reply = run(&mut s, "drawing.view.break", params);
+    assert!((reply["shortening_mm"].as_f64().unwrap() - 75.0).abs() < 1e-6, "{reply}");
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.views.iter().find(|v| v.view == view).unwrap().status, Status::Drawn);
+    let group = drawn.scene.groups.iter().find(|group| group.object == view && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((high.x - low.x - 125.0).abs() < 1e-6, "{low:?} {high:?}");
+    // Each side of the cut keeps its outline as strokes of several pieces, not one per chord, and
+    // the two zigzag marks span the oval where the lines cross it.
+    let strokes: Vec<_> = group.items.iter().filter_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None }).collect();
+    assert!(strokes.iter().any(|path| path.len() > 2), "{strokes:?}");
+    assert_eq!(strokes.iter().filter(|path| path.len() == 12).count(), 2, "two zigzag marks");
 }
 
 #[test]
@@ -11221,7 +11366,6 @@ fn a_break_shortens_a_plain_cylinder_and_tube_and_keeps_full_length_dimension() 
 
     let unbroken = settled(&mut s, sheet);
     assert_eq!(unbroken.views.iter().find(|v| v.view == front).unwrap().status, Status::Drawn);
-    assert!(s.drawing_scenes.views[&front].drawn.exact_break_strokes, "side view of cylinder has exact break strokes");
 
     let broken_reply = run(&mut s, "drawing.view.break", break_params);
     assert_eq!(broken_reply["count"], 1);
@@ -11285,7 +11429,7 @@ fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
     }
     let group = Group { object: 1, kind: ObjectKind::View, items };
     let owners: Vec<_> = (0..7).map(Some).collect();
-    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT).unwrap();
+    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT, CHORD_MM).unwrap();
     let arcs: Vec<_> = shortened
         .items
         .iter()
@@ -11368,9 +11512,19 @@ fn ordinate_search_builds_one_leader_per_member() {
         let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
 
         LEADERS.with(|count| count.set(0));
-        let laid =
-            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, None, on.line_group, paper::TextDirection::of(d), &fonts, local)
-                .unwrap();
+        let laid = paper::paper_group(
+            dimension,
+            &resolved[0],
+            &on.frame,
+            on.rotation,
+            None,
+            on.line_group,
+            paper::TextDirection::of(d),
+            &fonts,
+            local,
+            crate::drawing_dimension_paper::text_height_mm(d, dimension),
+        )
+        .unwrap();
         let built = LEADERS.with(std::cell::Cell::get);
         assert_eq!(laid.layout.lines.len(), target_count + 1);
         assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");

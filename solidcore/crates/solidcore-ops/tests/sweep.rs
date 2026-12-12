@@ -1563,16 +1563,18 @@ fn rounded_square_path() -> Vec<Curve> {
     ]
 }
 
-/// A 41.5 x 41.5 x 35 box cut by the foot profile swept round its rounded square path.
+/// A 41.5 x 41.5 x 35 box cut by the foot profile swept round its rounded square path by the
+/// curve sweep (`sweep_placed` takes the exact sweep piece by piece round a closed path of lines
+/// and arcs; this is the curve sweep's joining of the profile's lines).
 fn box_cut_by_the_foot(split: bool) -> Body {
-    let (tool, _, route) = sweep_placed(
+    let (tool, _) = curve_sweep(
         &foot_profile(split),
         &rounded_square_path(),
         SweepFrame::Follow,
         true,
+        Contract::Proved,
     )
     .unwrap();
-    assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
     let bin = make_box([0.0; 3], [41.5, 41.5, 35.0]).unwrap();
     solidcore_ops::boolean::boolean(bin, tool, solidcore_ops::boolean::BooleanOp::Subtract)
         .unwrap()
@@ -4493,4 +4495,294 @@ fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
         (vol - want).abs() <= 1e-8 * want,
         "volume {vol} != expected {want}"
     );
+}
+
+/// A circular meridian meets the axis at a pole and the flat end at a circular rim.
+#[test]
+fn full_revolve_closes_a_circular_arc_at_the_axis() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::eval_surface::ExactSurface;
+    use solidcore_record::brep::Surface;
+
+    rig_fixes();
+    let shift = 1e-10_f64;
+    let center_x = 4.0 + shift;
+    let profile = [
+        line([0.0; 3], [4.0, 0.0, 0.0]),
+        line([4.0, 0.0, 0.0], [4.0, 2.0, 0.0]),
+        Curve::Arc {
+            center: [center_x, -3.0, 0.0],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: shift.hypot(5.0),
+            start: 5.0_f64.atan2(-shift),
+            end: 3.0_f64.atan2(-center_x),
+        },
+    ];
+    let body = revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    // The revolved arc has a seam from its pole to its rim. The rim bounds the flat disc.
+    assert_eq!(body.counts().unwrap(), [2, 2, 2]);
+    {
+        let native = body.kernel();
+        let revolved = native
+            .face_list()
+            .iter()
+            .filter(|&&id| {
+                native
+                    .face(id)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::SurfOfRevolution(_)))
+            })
+            .count();
+        assert_eq!(revolved, 1, "the arc sweeps a surface of revolution");
+    }
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let wall = record
+        .faces
+        .iter()
+        .find(|face| matches!(face.surface, Surface::RationalSpline { .. }))
+        .expect("the revolved wall exports its rational surface");
+    let surface = ExactSurface::new(&wall.surface).unwrap();
+    let [[u0, u1], [v0, v1]] = wall.domain;
+    // At one boundary corner the circumference collapses to a point on the X axis.
+    // The local profile radius is at most 5 mm. This bound allows evaluation rounding
+    // and is smaller than the radial discrepancy in the input.
+    let rounding = 32.0 * f64::EPSILON * 5.0;
+    assert!([[u0, v0], [u0, v1], [u1, v0], [u1, v1]]
+        .into_iter()
+        .any(|uv| {
+            surface.pole(uv).unwrap().into_iter().any(|pole| pole)
+                && surface
+                    .point(uv)
+                    .is_some_and(|p| p.y.hypot(p.z) <= rounding)
+        }));
+    // Integrate pi * (sqrt(25 - x*x) - 3)^2 from 0 to 4 for the unshifted meridian.
+    // The shift changes its height by at most 1.34e-10 mm (maximum slope 4/3),
+    // and the squared radius by at most 4.01 times that. The volume change is
+    // below 7e-9 mm^3, within the bound for the requested 1e-9 relative accuracy.
+    let expected = PI * (236.0 / 3.0 - 75.0 * 0.8_f64.asin());
+    let volume = body.volume(1e-9).unwrap();
+    assert!(
+        (volume - expected).abs() < 1e-8 * expected,
+        "{volume} != {expected}"
+    );
+}
+
+/// Regression for #30535: revolving a whole circle (or closed square) lying in a plane square
+/// to the axis a full turn must be refused, matching partial turns and never returning a
+/// broken zero-volume body.
+#[test]
+fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
+    rig_fixes();
+    let circle_xy = [Curve::Arc {
+        center: [5.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], PI / 2.0, true).is_err(),
+        "quarter-turn circle in z=0 about Z must be refused"
+    );
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).is_err(),
+        "full-turn capped circle in z=0 about Z must be refused"
+    );
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).is_err(),
+        "full-turn uncapped circle in z=0 about Z must be refused"
+    );
+
+    let square_xy = [
+        Curve::Line {
+            start: [4.0, -1.0, 0.0],
+            end: [6.0, -1.0, 0.0],
+        },
+        Curve::Line {
+            start: [6.0, -1.0, 0.0],
+            end: [6.0, 1.0, 0.0],
+        },
+        Curve::Line {
+            start: [6.0, 1.0, 0.0],
+            end: [4.0, 1.0, 0.0],
+        },
+        Curve::Line {
+            start: [4.0, 1.0, 0.0],
+            end: [4.0, -1.0, 0.0],
+        },
+    ];
+    assert!(
+        revolve(&square_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).is_err(),
+        "full-turn square in z=0 about Z must be refused"
+    );
+
+    // Positive control: same circle in XZ plane revolves cleanly into a torus.
+    let circle_xz = [Curve::Arc {
+        center: [5.0, 0.0, 0.0],
+        axis: [0.0, 1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let torus = revolve(&circle_xz, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+        .expect("torus circle in XZ about Z must succeed");
+    let report = torus.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "torus check failed: {}", report.text);
+    assert!(torus.is_manifold_solid().unwrap());
+    let vol = torus.volume(1e-8).unwrap();
+    let want = 2.0 * PI * PI * 5.0;
+    assert!(
+        (vol - want).abs() <= 1e-6 * want,
+        "torus volume {vol} != expected {want}"
+    );
+}
+
+/// #31030: uncapped linear sweeps orient every wall along `t x d`, regardless of whether
+/// `linear_sweep_arc_is_cylinder` is enabled, which direction the arc or circle is swept,
+/// or which curve of a multi-curve loop is listed first.
+#[test]
+fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
+    use solidcore::kernel::UpstreamFixes;
+    use solidcore_ops::session;
+
+    let normal_at = |sheet: &Body, p: [f64; 3]| {
+        let faces = sheet.own_order();
+        (0..faces.faces.len())
+            .find_map(|f| sheet.face_normal_at_point(&faces, f, p).unwrap())
+            .unwrap_or_else(|| panic!("no face at {p:?}"))
+            .value
+    };
+
+    // 1. "D" loop: CCW half circle from (5, 0) to (-5, 0) + diameter line (-5, 0) -> (5, 0).
+    //    For sweep +z: t x d points out of the D (+y on arc top, -y on diameter).
+    //    For sweep -z: t x d points into the D (-y on arc top, +y on diameter).
+    let half_arc = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: 0.0,
+        end: PI,
+    };
+    let q1 = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: 0.0,
+        end: FRAC_PI_2,
+    };
+    let q2 = Curve::Arc {
+        center: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 5.0,
+        start: FRAC_PI_2,
+        end: PI,
+    };
+    let diameter = Curve::Line {
+        start: [-5.0, 0.0, 0.0],
+        end: [5.0, 0.0, 0.0],
+    };
+
+    for fixes in [
+        &[][..],
+        &["linear_sweep_arc_is_cylinder"][..],
+        UpstreamFixes::NAMES,
+    ] {
+        session::set_thread_fixes(fixes.iter().copied()).unwrap();
+        for (tag, profile) in [
+            ("arc, line", vec![half_arc.clone(), diameter.clone()]),
+            ("line, arc", vec![diameter.clone(), half_arc.clone()]),
+            (
+                "two arcs, line",
+                vec![q1.clone(), q2.clone(), diameter.clone()],
+            ),
+            (
+                "line, two arcs",
+                vec![diameter.clone(), q1.clone(), q2.clone()],
+            ),
+        ] {
+            for dz in [1.0_f64, -1.0] {
+                let sheet = extrude(
+                    &profile,
+                    [0.0, 0.0, dz],
+                    4.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    false,
+                )
+                .unwrap();
+                let chk = sheet.check(CheckLevel::All).unwrap();
+                assert!(
+                    chk.is_valid(),
+                    "fixes={fixes:?} {tag} dz={dz}: {}",
+                    chk.text
+                );
+                let on_arc = normal_at(&sheet, [0.0, 5.0, 2.0 * dz]);
+                let on_line = normal_at(&sheet, [1.0, 0.0, 2.0 * dz]);
+                assert!(
+                    (on_arc[1] - dz).abs() < 1e-6,
+                    "fixes={fixes:?} {tag} dz={dz}: arc normal {on_arc:?}, expected y={dz:+.1}"
+                );
+                assert!(
+                    (on_line[1] + dz).abs() < 1e-6,
+                    "fixes={fixes:?} {tag} dz={dz}: line normal {on_line:?}, expected y={:+.1}",
+                    -dz
+                );
+            }
+        }
+
+        // 2. Single quarter arc and single full circle: all four (arc axis sign x sweep sign)
+        //    combinations must face t x d = (axis_z * dz) * r_hat.
+        for (kind, end_angle) in [("quarter arc", FRAC_PI_2), ("full circle", TAU)] {
+            for axis_z in [1.0_f64, -1.0] {
+                let arc = Curve::Arc {
+                    center: [0.0; 3],
+                    axis: [0.0, 0.0, axis_z],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 5.0,
+                    start: 0.0,
+                    end: end_angle,
+                };
+                for dz in [1.0_f64, -1.0] {
+                    let sheet = extrude(
+                        std::slice::from_ref(&arc),
+                        [0.0, 0.0, dz],
+                        4.0,
+                        0.0,
+                        DraftCorner::Curvature,
+                        false,
+                    )
+                    .unwrap();
+                    let chk = sheet.check(CheckLevel::All).unwrap();
+                    assert!(
+                        chk.is_valid(),
+                        "fixes={fixes:?} {kind} axis_z={axis_z} dz={dz}: {}",
+                        chk.text
+                    );
+                    let mid_angle = 0.5 * end_angle;
+                    let r_x = det::cos(mid_angle);
+                    let r_y = axis_z * det::sin(mid_angle);
+                    let pt = [5.0 * r_x, 5.0 * r_y, 2.0 * dz];
+                    let n = normal_at(&sheet, pt);
+                    let want = axis_z * dz;
+                    let radial = n[0] * r_x + n[1] * r_y;
+                    assert!(
+                        (radial - want).abs() < 1e-6,
+                        "fixes={fixes:?} {kind} axis_z={axis_z} dz={dz}: normal {n:?}, radial={radial:+.4}, expected {want:+.1}"
+                    );
+                }
+            }
+        }
+    }
 }
