@@ -18,7 +18,9 @@
 //! surface of revolution: `u` the turn (`0` at the curve, rising with the rotation about
 //! the axis), `v` the curve from its start to its end; for a line falling along the axis,
 //! the reversed line's (`v` from its end), its cylinder or cone built from the low end
-//! and never inside out, as 9853e54's `AnalyticSurface` (#1463); likewise an arc
+//! and never inside out, as 9853e54's `AnalyticSurface` (#1463), except a cone whose
+//! high end is on the axis, built from that apex over the heights below it so that its
+//! radius there is exactly zero (tangency-labs/solidcore#3689); likewise an arc
 //! falling round its circle, its sphere or torus never inside out (#1490). It is only returned when its
 //! corners, the curve's start tangent and the turn's sense agree with that layout, so a
 //! caller can swap it in for the B-spline and keep the trims and loop the B-spline
@@ -321,10 +323,10 @@ fn candidate(
         // IsNurbSurfaceCylinder). A curve falling along the axis is laid out as the
         // reversed curve's B-spline (v from its end).
         let reversed = height < 0.0;
-        let (low_h, bot, top) = if reversed {
-            (end_h, end_dist, start_dist)
+        let (low_h, high_h, bot, top) = if reversed {
+            (end_h, start_h, end_dist, start_dist)
         } else {
-            (start_h, start_dist, end_dist)
+            (start_h, end_h, start_dist, end_dist)
         };
         let inside_out = false;
         let origin = base_pt + axis * low_h;
@@ -347,6 +349,24 @@ fn candidate(
                 inside_out,
                 false,
             )
+        } else if top <= tol {
+            // tangency-labs/solidcore#3689: the high end is on the axis (within `tol`, as
+            // `radial` takes it), so the cone ends on its apex. Built from the low end, as
+            // below, its radius there would be `bot + tan(semi-angle) height`, the
+            // semi-angle kept in degrees: that sum carries the angle's rounding times
+            // `height / cos^2`, -6.9e-12 mm for a radius of 100 falling over 0.1 (the
+            // cone check refuses a radius below -1e-12, `Bad Cone Radius`). Built from
+            // the apex, with radius 0 there and heights `[-height, 0]` below it, the
+            // radius at the apex is `0 + tan(semi-angle) 0`, zero at any scale, and the
+            // angle's rounding moves the rim circle instead, within the fit tolerance.
+            // The semi-angle is the one `Cone::new_bounded` takes from the same line.
+            let height = high_h - low_h;
+            let semi_angle_deg = det::atan2(-bot, height) * 180.0 / PI;
+            let apex = base_pt + axis * high_h;
+            let mut cone =
+                Cone::new_unbounded(k, apex, x, y, 0.0, semi_angle_deg, false, inside_out)?;
+            cone.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, -height, angle_deg, 0.0))?;
+            cone
         } else {
             Cone::new_bounded(
                 origin,
