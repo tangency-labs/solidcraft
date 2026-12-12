@@ -9785,6 +9785,30 @@ impl<'a> BodyCreators<'a> {
         };
         sources.unwrap_or(CopyMaterialSources::None)
     }
+
+    /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
+    /// mirror whose `placements` give that body a non-empty occurrence path), the seed's name and
+    /// that path. `None` for any other body, and for copies a pattern joins or a mirror combines,
+    /// which have no single seed.
+    pub(crate) fn placed_copy_source(&self, body: &str) -> Option<(&'a Feature, &'a str, &'a [u64])> {
+        let (f, idx) = self.find(body)?;
+        let (bodies, placements, i) = match &f.kind {
+            FeatureKind::Pattern { bodies, placements, components, occurrences, join: false, .. }
+                if !bodies.is_empty() && components.is_empty() && occurrences.is_empty() =>
+            {
+                let per = f.body_names.len() / bodies.len();
+                if per == 0 || !f.body_names.len().is_multiple_of(bodies.len()) {
+                    return None;
+                }
+                (bodies, placements, idx / per)
+            }
+            FeatureKind::Mirror { bodies, placements, combine: false, .. } => (bodies, placements, idx),
+            _ => return None,
+        };
+        let seed = bodies.get(i)?.0.as_str();
+        let path = placements.get(i).filter(|path| !path.is_empty())?;
+        (seed != body).then_some((f, seed, path.as_slice()))
+    }
 }
 
 /// The built-in material library: (name, density), and each material's colour.

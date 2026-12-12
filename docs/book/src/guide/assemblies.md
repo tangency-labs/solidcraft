@@ -1002,6 +1002,13 @@ designation) and a description; **Change Part Size** renumbers them, keeping a f
   still has no children listed. Parts without a part number are not grouped this way.
 - `component` lists one subassembly's parts instead of the design's.
 
+A part whose bodies a body pattern or mirror in the assembly copied through its placement
+(`solid.pattern.* {bodies, placements}`, `solid.mirror {bodies, placements}`) counts once more for
+each whole copy of its bodies, in every view: a bolt placed once and patterned as bodies 4 times
+counts 4, and its row weighs one bolt. Copies of some of its bodies only (one more often than
+another), copies that join another component (the part or what holds it is placed more than once)
+and copies the part's own features make (a part of several bodies) don't count.
+
 A list walks at most 64 levels and 100,000 placements in all, the children of folded parts
 included; a larger assembly is refused rather than listed in part.
 

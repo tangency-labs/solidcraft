@@ -28,6 +28,10 @@
 //!
 //! A row's [`Quantity`] adds up what each of its placements means ([`quantity`]): each definition's
 //! quantity is evaluated once for every list made from the [`Tree`].
+//!
+//! A part whose bodies a body pattern or mirror in an assembly around it copied through one of its
+//! placements, the copies joining the part, is that many parts: each whole copy of its bodies counts
+//! as one more wherever the part is placed, and one of it weighs one part (`copied_parts`).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -242,7 +246,7 @@ pub struct Row {
     /// first's that gives one wins, as with its description.
     pub statics: Vec<Static>,
     /// How many are listed: in all, and in one of the row it is listed under (the assembly at the
-    /// top).
+    /// top). A placement of a part copied as bodies counts its copies too.
     pub count: u64,
     pub each: u64,
     /// What its placements add up to, when its definitions have quantities.
@@ -262,7 +266,7 @@ pub struct Row {
 /// The assembly as a whole.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Total {
-    /// Every placement listed, children included.
+    /// Every placement listed, children included, and each copy of a part copied as bodies.
     pub occurrences: u64,
     /// Its own bodies and all it holds but references, weighed from the design (with the rows'
     /// measurements), not added up from rows.
@@ -435,8 +439,12 @@ pub struct Tree<'a> {
     /// What each component places (by its id; 0 is the root), in occurrence order.
     children: HashMap<u64, Vec<Placed>>,
     components: HashMap<u64, &'a Component>,
-    /// Each component's own bodies, in body order; a component that owns none isn't here.
+    /// Each component's own bodies, in body order; a component that owns none isn't here. A part's
+    /// copies counted in `copies` aren't here: they are more of it, not part of one.
     bodies: HashMap<u64, Vec<&'a ModelBody>>,
+    /// How many more of each part every placement of it stands for: the whole copies of its bodies
+    /// that body patterns and mirrors around it made ([`copied_parts`]). A part without any isn't here.
+    copies: HashMap<u64, usize>,
     /// The components with a suppressed feature of their own in the timeline (before the marker).
     suppressing: HashSet<u64>,
     /// What one of each definition weighs, by what it stands for.
@@ -461,6 +469,72 @@ struct Placed {
 /// `None` when a body in it can't be measured, or measures inside out.
 type Weighed = Option<(f64, usize)>;
 
+/// The parts that body patterns and mirrors in an assembly around them copied through a placement,
+/// each copy joining the part itself (it does when the part and what holds it are placed once): a
+/// bolt placed once and repeated as bodies is that many bolts. For each, how many whole copies there
+/// are, every one of its own bodies copied that often; those copies come off `bodies`, so one of the
+/// part weighs and is made of what one part is. Left as they are: a part whose bodies were copied
+/// unevenly, copies the part's own features made (a part of several bodies), copies that joined
+/// another component, and components that place others.
+fn copied_parts<'a>(doc: &'a Document, children: &HashMap<u64, Vec<Placed>>, bodies: &mut HashMap<u64, Vec<&'a ModelBody>>) -> HashMap<u64, usize> {
+    let mut copies = HashMap::new();
+    // A copy that joined another component than its feature's is transferred there.
+    if !bodies.values().flatten().any(|b| b.transferred) {
+        return copies;
+    }
+    let creators = crate::document::BodyCreators::indexed(doc);
+    // The component an occurrence path from the root leads to.
+    let leads_to = |path: &[u64]| {
+        let step = |at: u64, id: &u64| children.get(&at)?.iter().find(|p| p.occurrence == *id).map(|p| p.member.component);
+        path.iter().try_fold(0u64, step)
+    };
+    for (&part, own) in bodies.iter_mut() {
+        if part == 0 || children.contains_key(&part) || !own.iter().any(|b| b.transferred) {
+            continue;
+        }
+        // Each copy of the part's bodies made through its placement, with the seed it was copied from.
+        let seeds: HashMap<&'a str, &'a str> = own
+            .iter()
+            .copied()
+            .filter(|b| b.transferred)
+            .filter_map(|b| {
+                let (f, seed, path) = creators.placed_copy_source(&b.name)?;
+                (f.component != part && leads_to(path) == Some(part)).then_some((b.name.as_str(), seed))
+            })
+            .collect();
+        if seeds.is_empty() {
+            continue;
+        }
+        // How many copies each of its own bodies has: a copy of a copy is one of the body first copied.
+        let mut per_body: HashMap<&'a str, usize> =
+            own.iter().copied().map(|b| b.name.as_str()).filter(|n| !seeds.contains_key(n)).map(|n| (n, 0)).collect();
+        let mut whole = true;
+        for &copy in seeds.keys() {
+            let mut from = copy;
+            for _ in 0..seeds.len() {
+                match seeds.get(from) {
+                    Some(&seed) => from = seed,
+                    None => break,
+                }
+            }
+            match per_body.get_mut(from) {
+                Some(n) => *n += 1,
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        let mut counts = per_body.values().copied();
+        let Some(n) = counts.next() else { continue };
+        if whole && n > 0 && counts.all(|m| m == n) {
+            own.retain(|b| !seeds.contains_key(b.name.as_str()));
+            copies.insert(part, n);
+        }
+    }
+    copies
+}
+
 impl<'a> Tree<'a> {
     /// The structure of `doc` with the bodies of `state`, its evaluated model.
     pub fn new(doc: &'a Document, state: &'a ModelState) -> Tree<'a> {
@@ -480,6 +554,7 @@ impl<'a> Tree<'a> {
         for (body, owner) in state.bodies.iter().zip(doc.model_body_components(state)) {
             bodies.entry(owner).or_default().push(body);
         }
+        let copies = copied_parts(doc, &children, &mut bodies);
         let suppressing = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component).collect();
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
@@ -488,6 +563,7 @@ impl<'a> Tree<'a> {
             children,
             components,
             bodies,
+            copies,
             suppressing,
             weighed: BTreeMap::new(),
             made_of: BTreeMap::new(),
@@ -501,6 +577,12 @@ impl<'a> Tree<'a> {
     /// ([`Request::suppressed_parts`]).
     fn switched_off(&self, id: u64) -> bool {
         !self.children.contains_key(&id) && !self.bodies.contains_key(&id) && self.suppressing.contains(&id)
+    }
+
+    /// How many parts one placement of component `id` stands for: one, and one more for each whole
+    /// copy of its bodies ([`copied_parts`]).
+    fn per_placement(&self, id: u64) -> usize {
+        self.copies.get(&id).map_or(1, |n| n.saturating_add(1))
     }
 
     /// The row of a design that places nothing but has bodies of its own (a single part, #19883),
@@ -609,11 +691,13 @@ impl<'a> Tree<'a> {
         let mut found: Vec<HardwareCount> = Vec::new();
         let mut per_part: HashMap<u64, Vec<HardwareCount>> = HashMap::new();
         for (_, row) in list.rows_deep() {
-            // The placements by their components: each is a part the row counts, as many times as it is placed.
+            // The placements by their components: each is a part the row counts, as many times as it is
+            // placed, and once more for each copy of it.
             let mut placed: BTreeMap<u64, u64> = BTreeMap::new();
             for path in &row.members {
                 if let Some(component) = self.component_at(list.source, path) {
-                    *placed.entry(component).or_default() += 1;
+                    let parts = placed.entry(component).or_default();
+                    *parts = parts.saturating_add(self.per_placement(component) as u64);
                 }
             }
             if placed.is_empty()
@@ -695,7 +779,13 @@ impl<'a> Tree<'a> {
         let mut placed = vec![0u32; entries.len()];
         let mut kits = vec![0u32; entries.len()];
         for (i, entry) in entries.iter().enumerate().rev() {
-            let mut held: Vec<u32> = kids.get(i).into_iter().flatten().filter_map(|&k| placed.get(k).copied()).collect();
+            // A child that stands for several parts is held as many times.
+            let mut held: Vec<u32> = Vec::new();
+            for &k in kids.get(i).into_iter().flatten() {
+                if let (Some(&p), Some(child)) = (placed.get(k), entries.get(k)) {
+                    held.extend(std::iter::repeat_n(p, self.per_placement(child.member.component)));
+                }
+            }
             held.sort_unstable();
             let next = kit_ids.len() as u32;
             let kit = *kit_ids.entry(held).or_insert(next);
@@ -720,18 +810,21 @@ impl<'a> Tree<'a> {
         components.sort_unstable();
         components.dedup();
         let member = Member { component: *components.first()?, bom_type: first.member.bom_type };
-        let count = listed.len() as u64;
+        // A placement whose part was copied as bodies counts each copy too, and adds its quantity once
+        // for each.
+        let amounts = |e: &&Entry| std::iter::repeat_n(self.amounts.get(&e.member.component), self.per_placement(e.member.component));
+        let count = listed.iter().map(|e| self.per_placement(e.member.component) as u64).fold(0u64, u64::saturating_add);
         let mut taken: Vec<Vec<u64>> = members.iter().filter_map(|&i| paths.get_mut(i).map(std::mem::take)).filter(|p| !p.is_empty()).collect();
         taken.sort_unstable();
         // What one of it holds is listed under it.
         let inside: Vec<usize> = members.iter().flat_map(|&i| listing.kids.get(i).into_iter().flatten().copied()).collect();
         let mut chain = parents.to_vec();
         chain.push(member);
-        let quantity = quantity::add_up(listed.iter().map(|e| self.amounts.get(&e.member.component)));
+        let quantity = quantity::add_up(listed.iter().flat_map(amounts));
         let each_quantity = (per > 1).then(|| {
             let mut by_parent: BTreeMap<Option<usize>, Vec<Option<&Option<Amount>>>> = BTreeMap::new();
             for e in &listed {
-                by_parent.entry(e.kit).or_default().push(self.amounts.get(&e.member.component));
+                by_parent.entry(e.kit).or_default().extend(amounts(e));
             }
             quantity::in_one(quantity, by_parent.into_values())
         });
@@ -929,7 +1022,10 @@ impl<'a> Tree<'a> {
         } else {
             add(&mut total, self.weigh(id, Holds::Own, depth)?);
             for child in self.adding(id, holds) {
-                add(&mut total, self.weigh(child.component, holds, depth + 1)?);
+                let one = self.weigh(child.component, holds, depth + 1)?;
+                for _ in 0..self.per_placement(child.component) {
+                    add(&mut total, one);
+                }
             }
         }
         let weighed = total.filter(|(grams, _)| grams.is_finite());

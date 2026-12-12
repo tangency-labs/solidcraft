@@ -74,6 +74,102 @@ fn flat_counts_parts_through_subassemblies_and_top_counts_children() {
     assert_eq!(s.undo.len(), undo, "the bill of materials only reads");
 }
 
+/// A plate, and a bolt of two bodies (a head and a shank) placed once: the seed placement that body
+/// patterns and mirrors in the assembly repeat. The bolt's occurrence and component.
+fn bolted() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 3, "corner": [0, 0, -20]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let made = run(&mut s, "component.create", json!({"name": "Bolt"}));
+    let (bolt, component) = (made["occurrence"].as_u64().unwrap(), made["component"].as_u64().unwrap());
+    run(&mut s, "solid.cylinder", json!({"diameter": 8, "height": 4, "base": [10, 10, 0], "operation": "new", "body_name": "Head"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 4, "height": 12, "base": [10, 10, -12], "operation": "new", "body_name": "Shank"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.metadata.set", json!({"component": "Bolt", "part_number": "BOLT-M4"}));
+    run(&mut s, "component.metadata.set", json!({"component": "Plate", "part_number": "PL-100"}));
+    (s, bolt, component)
+}
+
+/// The bolts and plates a list counts.
+fn bolts_and_plates(bolts: u64) -> [(String, String, u64); 2] {
+    [("BOLT-M4".into(), "Bolt".into(), bolts), ("PL-100".into(), "Plate".into(), 1)]
+}
+
+/// The bodies the bolt owns: its own two and the copies that joined it.
+fn bolt_bodies(s: &Session, component: u64) -> usize {
+    let state = s.model.state();
+    s.doc.model_body_components(&state).into_iter().filter(|c| *c == component).count()
+}
+
+/// Copies a body pattern in the assembly makes of a placed part's bodies, through its placement, are
+/// more of that part (one seed bolt and its copies as bodies): every view counts them, and the
+/// bolt's row still weighs one bolt.
+#[test]
+fn a_body_pattern_of_a_placed_part_counts_each_copy_as_a_part() {
+    let (mut s, bolt, component) = bolted();
+    let before = run(&mut s, "assembly.bom", json!({"mass": true}));
+    assert_eq!(summary(&before), bolts_and_plates(1), "{before}");
+    let one_bolt = grams(&before["rows"][0]).unwrap();
+    let total = |r: &Value| r["total_mass_g"].as_f64().unwrap();
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "dir1": [1, 0, 0], "count1": 4, "spacing1": 20}),
+    );
+    assert_eq!(bolt_bodies(&s, component), 8, "the copies joined the bolt, placed once");
+    for levels in ["flat", "top", "all"] {
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels, "mass": true}));
+        assert_eq!(summary(&r), bolts_and_plates(4), "{levels}: {r}");
+        assert_eq!(r["total_occurrences"], 5, "{levels}: {r}");
+        assert_eq!(grams(&r["rows"][0]), Some(one_bolt), "{levels}: one bolt weighs one bolt: {r}");
+        let more = total(&r) - total(&before);
+        assert!((more - 3.0 * one_bolt).abs() <= 1e-6 * total(&r), "{levels}: the assembly weighs three bolts more: {r}");
+    }
+}
+
+/// A mirror of a placed part's bodies through its placement is one more of the part, and a pattern of
+/// the part's bodies and of that mirror image counts each copy of a copy for the body first copied.
+#[test]
+fn a_body_mirror_of_a_placed_part_counts_its_image_as_a_part() {
+    let (mut s, bolt, component) = bolted();
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies": ["Head", "Shank"], "placements": [[bolt], [bolt]], "plane": "YZ"}))["feature"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(bolt_bodies(&s, component), 4, "the images joined the bolt, placed once");
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(summary(&r), bolts_and_plates(2), "{r}");
+    assert_eq!(r["total_occurrences"], 3, "{r}");
+
+    let images: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mirror).map(|b| b.name.clone()).collect();
+    assert_eq!(images.len(), 2, "{images:?}");
+    let bodies: Vec<&str> = ["Head", "Shank"].into_iter().chain(images.iter().map(String::as_str)).collect();
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": bodies, "placements": [[bolt], [bolt], [bolt], [bolt]], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}),
+    );
+    assert_eq!(bolt_bodies(&s, component), 8);
+    let r = run(&mut s, "assembly.bom", json!({}));
+    assert_eq!(summary(&r), bolts_and_plates(4), "{r}");
+}
+
+/// Copies a part's own features make of its bodies are part of its design (a part of several bodies),
+/// not more of it: the bill of materials counts the part as placed, as with no copy at all.
+#[test]
+fn a_parts_own_body_pattern_leaves_its_count() {
+    let (mut s, _, component) = bolted();
+    run(&mut s, "component.activate", json!({"component": "Bolt"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Head", "Shank"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert_eq!(bolt_bodies(&s, component), 6);
+    for levels in ["flat", "top", "all"] {
+        let r = run(&mut s, "assembly.bom", json!({"levels": levels}));
+        assert_eq!(summary(&r), bolts_and_plates(1), "{levels}: {r}");
+        assert_eq!(r["total_occurrences"], 2, "{levels}: {r}");
+    }
+}
+
 #[test]
 fn equal_part_numbers_share_a_row_unless_grouped_by_definition() {
     let mut s = assembly();
