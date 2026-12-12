@@ -443,19 +443,33 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
 /// search goes on to the next candidate), or has room for a cavity of `wall`. The room is
 /// not looked for where the certificate shows there is none ([`proved_thin`]).
 fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Option<(Brep, Brep)>> {
-    // the footprint capped with its plane (the module's claim holds over a planar one only);
-    // the base is shelled and the feature joined back, so both keep the faces' definitions
-    let mut base = b.clone_standing_for_self_keeping_definitions()?;
-    let mut feature = match defeature_and_rebuild(
-        k,
-        &mut base,
-        faces,
-        RebuildBrepType::PlanarCap,
-        RebuildBrepType::PlanarCap,
-    ) {
-        Ok(Some(f)) => f,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        _ => return Ok(None),
+    // the footprint capped with its plane (the module's claim holds over a planar one only):
+    // the plane of the face it is a hole in, where it is one, else a plane fitted to its edges,
+    // which can lie too far off that face for the cap's rim to come out
+    let on_one_plane = match foot(b, faces)? {
+        Some((on, _)) => plane(b, on)?.is_some(),
+        None => false,
+    };
+    let own = [
+        RebuildBrepType::ExtendSurface,
+        RebuildBrepType::FromOtherBrep,
+    ];
+    let fitted = [RebuildBrepType::PlanarCap, RebuildBrepType::PlanarCap];
+    let mut made = None;
+    for [for_base, for_feature] in on_one_plane.then_some(own).into_iter().chain([fitted]) {
+        // the base is shelled and the feature joined back, so both keep the faces' definitions
+        let mut base = b.clone_standing_for_self_keeping_definitions()?;
+        match defeature_and_rebuild(k, &mut base, faces, for_base, for_feature) {
+            Ok(Some(feature)) => {
+                made = Some((base, feature));
+                break;
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            _ => {}
+        }
+    }
+    let Some((mut base, mut feature)) = made else {
+        return Ok(None);
     };
     base.refresh_cached_topology();
     feature.refresh_cached_topology();

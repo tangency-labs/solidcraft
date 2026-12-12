@@ -29,11 +29,20 @@ fn groove(major: f64, pitch: f64, base: f64, turns: f64) -> Body {
 /// foot was measured over its whole parameter rectangle, which goes on below the foot.
 #[test]
 fn a_threaded_post_narrower_than_two_walls_stays_solid() {
+    for foot in [0.0, 40.0, 350.0, 1000.0] {
+        shells_round_the_post(foot);
+    }
+}
+
+/// The shell of the block and its post with the block's top face at z = `foot`. The result does
+/// not depend on it: the post's outline, left on the cavity's ceiling, split that face in two
+/// wherever the top face was not at z = 0.
+fn shells_round_the_post(foot: f64) {
     let t = 9.6;
     let cavity = (60.0 - 2.0 * t) * (60.0 - 2.0 * t) * (40.0 - 2.0 * t);
-    let block = box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 40.0)).unwrap();
-    let plain = cylinder(Vec3::new(0.0, 0.0, 40.0), Vec3::Z, 5.0, 12.0).unwrap();
-    let threaded = boolean(&plain, &groove(10.0, 1.5, 38.5, 10.0), BoolOp::Cut).unwrap().unwrap();
+    let block = box_solid(Vec3::new(-30.0, -30.0, foot - 40.0), Vec3::new(30.0, 30.0, foot)).unwrap();
+    let plain = cylinder(Vec3::new(0.0, 0.0, foot), Vec3::Z, 5.0, 12.0).unwrap();
+    let threaded = boolean(&plain, &groove(10.0, 1.5, foot - 1.5, 10.0), BoolOp::Cut).unwrap().unwrap();
     for (name, post) in [("plain", plain), ("threaded", threaded)] {
         let part = boolean(&block, &post, BoolOp::Union).unwrap().unwrap();
         let before = measure(&part).unwrap().volume;
@@ -42,14 +51,7 @@ fn a_threaded_post_narrower_than_two_walls_stays_solid() {
         assert_eq!(shelled.shell_count(), 2, "{name}: the block's skin and its cavity");
         let (volume, want) = (measure(&shelled).unwrap().volume, before - cavity);
         assert!((volume - want).abs() < 1e-6 * want, "{name}: {volume} vs {want}");
-        if shelled.face_count() != part.face_count() + 6 {
-            for (which, b) in [("part", &part), ("shelled", &shelled)] {
-                for f in 0..b.face_count() {
-                    println!("{which} {f} area {:?} centroid {:?}", b.face_area(f), b.face_centroid(f));
-                }
-            }
-        }
-        assert_eq!(shelled.face_count(), part.face_count() + 6, "{name}");
+        assert_eq!(shelled.face_count(), part.face_count() + 6, "{name} at {foot}");
     }
 }
 
