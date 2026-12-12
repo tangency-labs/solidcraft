@@ -3612,6 +3612,64 @@ mod tests {
         }
     }
 
+    /// #29381 review: the split's proof pairs each trim piece with the edge it is attached to.
+    /// After the split, every kept piece (on uses that run with their edge and against it, so
+    /// both orientations of the split's assignment) is proved on its own edge over that edge's
+    /// interval, and refused on the other piece's edge over that edge's interval: the two parts
+    /// of the edge meet the same parameters only as the other part's points, half the edge
+    /// apart, so a proof that took the wrong edge cannot pass. Both orientations must be
+    /// reached, so a swapped assignment for either is caught.
+    #[test]
+    fn an_edge_split_proves_each_piece_on_its_own_edge_and_not_the_other() {
+        use crate::topology::edgeuse::p1 as eu1;
+        use crate::topology::face::p2 as face2;
+        let (mut k, mut b, edge) = box_edge_with_uneven_trims(0.5);
+        let interval = b.edge(edge).unwrap().interval;
+        let (first, second, _) = crate::heal::stitch::p1::make_vertex_split_edge(
+            &mut k,
+            &mut b,
+            edge,
+            (interval.min() + interval.max()) * 0.5,
+        )
+        .unwrap();
+        let new_edge = [first, second]
+            .into_iter()
+            .flatten()
+            .find(|&c| c != edge)
+            .unwrap();
+        let mut orientations = std::collections::BTreeSet::new();
+        for (own, other) in [(edge, new_edge), (new_edge, edge)] {
+            for eu in b.edge(own).unwrap().edgeuses.clone() {
+                let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0.cloned() else {
+                    continue;
+                };
+                orientations.insert(format!("{:?}", eu1::orientation(&b, eu).unwrap()));
+                let face = eu1::face(&b, eu).unwrap().unwrap();
+                let surface = face2::surface(&b, face).unwrap().unwrap().clone();
+                let piece = trim.natural_interval();
+                let on = |e: EdgeId| {
+                    let at = b.edge(e).unwrap().interval;
+                    crate::topology::brep::p1::pieces_on_edge_within(
+                        &k,
+                        &b,
+                        edge,
+                        &surface,
+                        &trim,
+                        [(e, piece, at), (e, piece, at)],
+                    )
+                    .unwrap()
+                };
+                assert!(on(own), "a piece of {own:?} is proved on its own edge");
+                assert!(!on(other), "a piece of {own:?} is refused on {other:?}");
+            }
+        }
+        assert_eq!(
+            orientations.len(),
+            2,
+            "pieces of both orientations: {orientations:?}"
+        );
+    }
+
     /// #29335 (found in review of #29381): an edge split drops a trim whose image slips from the edge
     /// past the edge's tolerance at equal parameters, though the split point lies on it. Each
     /// kept piece is remapped linearly onto its part of the edge, and a volume enclosure's strips

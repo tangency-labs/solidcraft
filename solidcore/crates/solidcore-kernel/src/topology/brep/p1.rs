@@ -2841,7 +2841,7 @@ const PIECE_SAMPLES: u32 = 16;
 /// Those of the copies, trims and remaps, and of the bound.
 ///
 /// [`trim_same_parameter_gap_bound_within`]: crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within
-fn pieces_on_edge_within(
+pub(crate) fn pieces_on_edge_within(
     k: &Kernel,
     b: &Brep,
     split: EdgeId,
