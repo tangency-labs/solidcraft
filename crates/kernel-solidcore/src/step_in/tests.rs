@@ -12009,3 +12009,125 @@ END-ISO-10303-21;
 "#
     )
 }
+
+/// The read's one walk over the entities also counts the solid and tessellated items its
+/// progress reports against, as many as the file holds.
+#[test]
+fn index_counts_the_solid_items_in_its_walk() {
+    let text = tessellated_assembly(TETRAHEDRON);
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let solid = |e: &Entity| solidcore_step::topology::is_solid_item(e.name()) || tessellated::is_item(e);
+    let expected = ex.entities.values().filter(|&e| solid(e)).count();
+    let meshes = ex.entities.values().filter(|&e| tessellated::is_item(e)).count();
+    assert!(meshes > 0 && expected > meshes, "{expected} items, {meshes} tessellated");
+    let mut rd = Reader::new(ex.clone(), 1);
+    rd.index();
+    assert_eq!(rd.solid_items, expected);
+    let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+    assert_eq!(reading.rd.solid_items, expected);
+}
+
+/// The walk goes in id order whatever order the file writes its entities in: of two styles on
+/// one item, the lower id's colour is the item's.
+#[test]
+fn index_walks_the_entities_in_id_order() {
+    let style = |id: u64, rgb: &str| {
+        let [a, b, c, d, e, f, g] = [1, 2, 3, 4, 5, 6, 7].map(|i| id + i);
+        format!(
+            "#{id}=STYLED_ITEM('',(#{a}),#5);\n#{a}=PRESENTATION_STYLE_ASSIGNMENT((#{b}));\n#{b}=SURFACE_STYLE_USAGE(.BOTH.,#{c});\n#{c}=SURFACE_SIDE_STYLE('',(#{d}));\n#{d}=SURFACE_STYLE_FILL_AREA(#{e});\n#{e}=FILL_AREA_STYLE('',(#{f}));\n#{f}=FILL_AREA_STYLE_COLOUR('',#{g});\n#{g}=COLOUR_RGB('',{rgb});\n"
+        )
+    };
+    let text = format!("{HEAD}{}{}#5=CARTESIAN_POINT('',(0.,0.,0.));\n{TAIL}", style(90, "0.,1.,0."), style(70, "1.,0.,0."));
+    let ex = std::sync::Arc::new(p21::parse(&text).unwrap());
+    let mut rd = Reader::new(ex, 1);
+    rd.index();
+    assert_eq!(rd.styled_items.len(), 2);
+    assert_eq!(rd.colors.get(&5), Some(&[1.0, 0.0, 0.0]));
+}
+
+/// Time of a STEP file's structure read less its parse (the index walk and what follows it), on
+/// a public part whose geometry is repeated as unlisted copies (about 18 000 entities a copy).
+/// Run by hand, without other builds running:
+/// `cargo test -p solidcraft-kernel-solidcore --lib -- step_in::tests::benchmark_structure_read --ignored --nocapture`.
+#[test]
+#[ignore = "benchmark: run by hand"]
+fn benchmark_structure_read() {
+    const GEOMETRY: [&str; 13] = [
+        "CARTESIAN_POINT",
+        "DIRECTION",
+        "VECTOR",
+        "LINE",
+        "CIRCLE",
+        "AXIS2_PLACEMENT_3D",
+        "PLANE",
+        "CYLINDRICAL_SURFACE",
+        "CONICAL_SURFACE",
+        "VERTEX_POINT",
+        "EDGE_CURVE",
+        "ORIENTED_EDGE",
+        "EDGE_LOOP",
+    ];
+    const FACES: [&str; 3] = ["FACE_OUTER_BOUND", "FACE_BOUND", "ADVANCED_FACE"];
+    let copies = solidcraft_geom::env::var("STEP_BENCH_COPIES").map(|s| s.parse::<u64>().unwrap().clamp(1, 200)).unwrap_or(50);
+    let part = include_str!("../../../../tests/step-conformance/grooved_shaft.step");
+    let (head, rest) = part.split_once("DATA;").unwrap();
+    let (data, tail) = rest.split_once("ENDSEC;").unwrap();
+    let lines: Vec<(u64, &str, &str)> = data
+        .lines()
+        .map(str::trim)
+        .filter_map(|l| {
+            let (id, body) = l.strip_prefix('#')?.split_once('=')?;
+            Some((id.trim().parse().ok()?, body.split('(').next()?.trim(), l))
+        })
+        .collect();
+    let top = lines.iter().map(|(id, _, _)| *id).max().unwrap();
+    let copied: Vec<&(u64, &str, &str)> = lines.iter().filter(|(_, name, _)| GEOMETRY.contains(name) || FACES.contains(name)).collect();
+    let ids: HashSet<u64> = copied.iter().map(|(id, _, _)| *id).collect();
+    let mut text = format!("{head}DATA;\n");
+    for &(_, _, l) in &lines {
+        text.push_str(l);
+        text.push('\n');
+    }
+    for copy in 1..=copies {
+        for &&(_, _, l) in &copied {
+            let mut rest = l;
+            while let Some(at) = rest.find('#') {
+                text.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+                let (number, after) = rest.split_at(digits);
+                match number.parse::<u64>() {
+                    Ok(id) if ids.contains(&id) => text.push_str(&(id + copy * top).to_string()),
+                    _ => text.push_str(number),
+                }
+                rest = after;
+            }
+            text.push_str(rest);
+            text.push('\n');
+        }
+    }
+    text.push_str("ENDSEC;");
+    text.push_str(tail);
+    let entities = lines.len() as u64 + copies * copied.len() as u64;
+    const { assert!(solidcraft_profile::COMPILED) };
+    solidcraft_profile::set_enabled(true);
+    let total =
+        |report: &solidcraft_profile::Report, name: &str| report.rows.iter().find(|r| r.name == name).map_or(0.0, |r| r.total.as_secs_f64() * 1e3);
+    let mut best = f64::INFINITY;
+    for run in 0..5 {
+        let mark = solidcraft_profile::mark();
+        let reading = LiveReading::with_selection_mode(&text, 1, true, None, None).unwrap();
+        let report = mark.report();
+        assert!(!reading.tree.is_empty());
+        drop(reading);
+        let structure = total(&report, "step.read_structure") - total(&report, "step.parse");
+        best = best.min(structure);
+        println!(
+            "STEP_BENCH structure_read entities={entities} bytes={} run={run} structure_less_parse_ms={structure:.1} index_ms={:.1}",
+            text.len(),
+            total(&report, "step.index")
+        );
+    }
+    solidcraft_profile::set_enabled(false);
+    println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
+}

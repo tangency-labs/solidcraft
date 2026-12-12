@@ -1171,6 +1171,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 mod barrel_join;
 mod blend_fit;
 mod component_frames;
+mod curvature_radius;
 mod curved_seam_round;
 mod flush_join_loft;
 mod gltf_import;
@@ -6277,6 +6278,29 @@ fn a_look_with_any_name_assignment_keeps_can_be_picked_up_copied_and_pasted() {
         let shown = chain["steps"].as_array().and_then(|steps| steps.iter().find(|step| !step["look"].is_null()));
         assert_eq!(shown.map(|step| &step["look"]), Some(&picked["look"]), "{name:?}: {chain}");
     }
+}
+
+/// Paste Look on a face of a moved and turned part puts the copied look on that face: the face
+/// is picked where the part is shown, as Assign takes it, not refused as "no face".
+#[test]
+fn a_look_pasted_on_a_face_of_a_moved_part_goes_on_that_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let c = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 4, "height": 6, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    // A quarter turn about X, then 30 along X and 50 along Y: the pin's bottom (z = 0 in its
+    // frame) now faces +Y at y = 50, and (50, 50, 2) is on it.
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "axis": [1, 0, 0], "angle": "90 deg", "translate": [30, 50, 0]}));
+    run(&mut s, "appearance.assign", json!({"bodies": ["Plate"], "color": "#ff0000"}));
+    run(&mut s, "appearance.copy", json!({"target": {"body": "Plate"}}));
+    // As the viewport sends a picked face: its body and the point picked on it.
+    let reply = run(&mut s, "appearance.paste", json!({"faces": [{"body": "PinBody", "point": [50, 50, 2]}]}));
+    assert_eq!(reply["faces"][0]["body"], "PinBody", "{reply}");
+    let painted: Vec<(String, Option<String>)> = s.doc.appearances.faces.iter().map(|f| (f.body.clone(), f.name.clone())).collect();
+    assert_eq!(painted.len(), 1, "{painted:?}");
+    assert_eq!(painted[0].0, "PinBody", "{painted:?}");
+    assert!(painted[0].1.as_deref().is_some_and(|n| n.ends_with(":-z")), "the pin's bottom face: {painted:?}");
 }
 
 /// Appearances on faces, bodies and components: face > body > component > material.
@@ -13685,4 +13709,84 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.len(), 4);
     assert_eq!(s.undo.first().unwrap().label, "rec-2");
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
+}
+
+pub(crate) fn w23_sheet_of(s: &Session) -> String {
+    solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
+}
+
+pub(crate) fn w23_id_of(reply: &Value) -> u64 {
+    solidcraft_doc::ids::decode(reply["table"].as_str().unwrap()).unwrap()
+}
+
+/// Use the same first-level parts list layout as the on-sheet AS-03 recipe.
+pub(crate) fn w23_add_parts_list(s: &mut Session, sheet: Value) -> Value {
+    let contract: Value = serde_json::from_str(include_str!("../../../tests/fixtures/w23-assembly-sheet/cases.json")).unwrap();
+    let recipe = contract["cases"].as_array().unwrap().iter().find(|c| c["id"] == "W23-AS-03").unwrap();
+    let step = recipe["steps"].as_array().unwrap().iter().find(|c| c["do"] == "drawing.table.add").unwrap();
+    let mut params = step["params"].clone();
+    params["sheet"] = sheet;
+    {
+        let reply = s.execute("drawing.table.add", &params).unwrap();
+        let schema = crate::schema::output_schema_for::<crate::schema::drawing_table::TableResult>();
+        assert!(crate::schema::tests::conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+        reply
+    }
+}
+
+/// Check the fixture's hand-counted fields and the actual words placed in their cells.
+/// The W23 parts list explicitly prints its part-number column.
+pub(crate) fn w23_assert_table_on_paper(s: &Session, table: u64, columns: &[&str], expected: &[Vec<String>]) {
+    use crate::drawing_table_paper::{drawing_space, place};
+    use solidcraft_geom::cell::HAlign;
+    use solidcraft_geom::paper::Item;
+    use solidcraft_sketch::PaperFonts;
+
+    let d = s.drawing("test").unwrap().clone();
+    let built = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap();
+    let state = built.tables.iter().find(|t| t.table == table).unwrap();
+    assert!(state.drawn && !state.failed && state.why.is_none(), "{state:?}");
+    let record = d.tables.by_id(table).unwrap();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let placed = place(s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let printed: Vec<_> = record.table.columns.iter().filter(|c| c.printed).collect();
+    let default_columns: &[&str] = if columns.contains(&"part_number") {
+        &["item", "quantity", "part_number", "name", "description", "material", "mass"]
+    } else {
+        &["revision", "description", "designer", "checker", "date"]
+    };
+    assert_eq!(printed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), default_columns);
+    assert_eq!(placed.rows.len(), expected.len());
+    assert_eq!(placed.layout.rows.len(), expected.len());
+    for (layout, want) in placed.layout.rows.iter().zip(expected) {
+        let row = placed.rows.iter().find(|r| layout.key.as_deref() == Some(r.key.as_str())).unwrap();
+        assert_eq!(want.len(), columns.len());
+        for (column, value) in columns.iter().zip(want) {
+            assert_eq!(row.fields.get(*column), Some(value), "{column}: {row:?}");
+            if let Some(i) = printed.iter().position(|c| c.name == *column) {
+                let text = layout.cells[i].lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ");
+                assert_eq!(&text, value, "{column}: {layout:?}");
+            }
+        }
+    }
+    let group = built.scene.groups.iter().find(|g| g.object == table).unwrap();
+    let mut runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
+    for cell in std::iter::once(&placed.layout.heading).chain(&placed.layout.rows).flat_map(|row| &row.cells) {
+        let along = match cell.align {
+            HAlign::Left => 0.0,
+            HAlign::Centre => 0.5,
+            HAlign::Right => 1.0,
+        };
+        for line in &cell.lines {
+            let at = runs
+                .iter()
+                .position(|run| {
+                    run.text == line.text && (run.origin.y - line.at.y).abs() < 1e-9 && (run.origin.x + run.reach() * along - line.at.x).abs() < 1e-9
+                })
+                .unwrap_or_else(|| panic!("missing word {:?} in table {table}", line.text));
+            assert_eq!(runs.swap_remove(at).angle, 0.0);
+        }
+    }
+    assert!(runs.is_empty(), "unexpected words on table {table}");
+    assert!(!built.scene.fonts.is_empty());
 }

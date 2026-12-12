@@ -1561,6 +1561,16 @@ fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// Warn of a modelled thread depth that ran past its wall, given as (depth, wall length) (#30844).
+fn warn_short_thread(warning: &mut Option<String>, short: Option<(f64, f64)>) {
+    if let Some((depth, wall)) = short {
+        append_warning(
+            warning,
+            format!("thread depth {} mm is longer than the {} mm wall; threaded along the whole wall", show_mm(depth), show_mm(wall)),
+        );
+    }
+}
+
 /// The refusal of a sketch that makes no closed profile, saying where it is open: how many of its
 /// profile curves' ends touch nothing, and where the first of them are (two ends a hair apart
 /// show a rounding gap a coincident constraint closes), so the curves to join are found without
@@ -1687,6 +1697,36 @@ impl ModelState {
     }
 }
 
+/// The joint origins on a face, an edge or a round face that one model state failed to resolve,
+/// by [`OriginFrames`]' key and the digest of what such a lookup reads of the design besides the
+/// model (`joints::lookup_digest`). A failure depends on every body of the state, not only the
+/// component's (a name the component lacks is looked for on all of them), so it is kept with the
+/// state itself: a copy of the state starts with none. Only the joint solves of a capture step
+/// keep them (`joints::keep_failures`): those states are held shared and never changed in place.
+#[derive(Debug, Default)]
+pub(crate) struct OriginFailures(std::sync::Mutex<OriginFailureMap>);
+
+/// [`OriginFailures`]' entries: by the design digest, then by the origin's key.
+type OriginFailureMap = std::collections::HashMap<u64, std::collections::HashMap<(String, u64, Vec<u64>), DocError>>;
+
+impl Clone for OriginFailures {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl OriginFailures {
+    pub(crate) fn get(&self, key: &(String, u64, Vec<u64>), scope: u64) -> Option<DocError> {
+        self.0.lock().ok()?.get(&scope)?.get(key).cloned()
+    }
+
+    pub(crate) fn put(&self, key: (String, u64, Vec<u64>), scope: u64, error: DocError) {
+        if let Ok(mut failed) = self.0.lock() {
+            failed.entry(scope).or_default().insert(key, error);
+        }
+    }
+}
+
 /// The frames joint origins on a face, an edge or a round face resolved to, kept so that solving
 /// the joints again (a drive, a drag) does not search the bodies' triangles again for an origin
 /// whose bodies did not change. An entry is keyed by the origin's definition, its component and
@@ -1745,6 +1785,8 @@ pub struct ModelState {
     frame_bodies: std::sync::Weak<std::sync::Mutex<FrameBodies>>,
     /// Joint origins already resolved against bodies of this model (see [`OriginFrames`]).
     pub(crate) origin_frames: OriginFrames,
+    /// Joint origins a capture step failed to resolve against this very model (see [`OriginFailures`]).
+    pub(crate) origin_failures: OriginFailures,
     /// Cosmetic threads (from Thread features and threaded holes).
     pub threads: Vec<ThreadInfo>,
     /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
@@ -1972,6 +2014,7 @@ impl ModelState {
         let ModelState {
             frame_bodies,
             origin_frames,
+            origin_failures: _,
             threads,
             modelled_threads,
             bodies: _,
@@ -2005,6 +2048,7 @@ impl ModelState {
         ModelState {
             frame_bodies: frame_bodies.clone(),
             origin_frames: origin_frames.clone(),
+            origin_failures: OriginFailures::default(),
             threads: threads.clone(),
             modelled_threads: modelled_threads.clone(),
             bodies,
@@ -3830,6 +3874,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Hole { thread: Some(_), .. }) {
         // Saved tapped holes predating the skipped-thread note must rebuild once.
         "hole-thread-note".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Hole { thread: Some(_), thread_depth: Some(_), .. }) {
+        // Saved tapped holes with a thread depth rebuild once (#30844): one past its wall is no
+        // longer refused when cosmetic, and carries a warning when modelled.
+        "thread-depth-past-wall-30844".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
         // Saved holes with a far seat, built before seats that meet were refused, are checked once.
@@ -10852,15 +10901,12 @@ impl Model {
                     None if matches!(f.kind, FeatureKind::Import { .. }) => {
                         Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Exchange))
                     }
-                    // A Delete Face is of the offset family wherever it stopped (a pick it could not
-                    // resolve, a heal turned off), so its saved result always names that family:
-                    // a saved Delete Face without it is from before it did, and is made again
-                    // (`SavedModel::up_to_first_changed`).
-                    None if matches!(f.kind, FeatureKind::DeleteFace { .. }) => {
-                        Some(kernel::result_versions::take_used().with(kernel::result_versions::Family::Offset))
-                    }
                     None => Some(kernel::result_versions::take_used()),
                 };
+                // A kind whose work no routed operation marks names its family whatever it ran
+                // (`model_cache::required_family`): its saved result then stands only under this
+                // build's number for it.
+                let results = results.map(|u| model_cache::required_family(&f.kind).map_or(u, |family| u.with(family)));
                 let internal = matches!(r, Err(kernel::KernelError::Internal(_)));
                 // What it changed, when that is only what it read: kept for whatever the rest of the
                 // model holds, and its bodies are known by what it read.
@@ -11157,6 +11203,9 @@ fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints:
     }
     #[cfg(test)]
     cost_tests::count(|c| c.step_joint_solves += 1);
+    // The states a capture step solves on are the evaluation's own, held shared: an origin that
+    // could not be found on one is not looked for again on it by the next evaluation.
+    let _failures = crate::joints::keep_failures();
     let mut sol = crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement);
     let all_resolved = sol.errors.is_empty();
     if !has_base_joints {
@@ -25174,8 +25223,14 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         };
         // A hole's start face named on two bodies at its point (a cut that keeps its tool, #25379):
         // the one the hole's axis enters.
+        // An extrude's To or From face, or a revolve's To face, named on two bodies at its point, on
+        // one plane (the cut face both halves of a split keep, #31138): either stands for where the
+        // extrude ends, and the point on it for where the revolve turns to.
         let hit = match (hit, k, hole_axis) {
             (None, 0, Some(axis)) if matches!(f.kind, FeatureKind::Hole { .. }) => crate::name_lookup::hole_entry_face(input, n, from, axis),
+            (None, ..) if matches!(f.kind, FeatureKind::Extrude { .. } | FeatureKind::Revolve { .. }) => {
+                crate::name_lookup::coplanar_level_face(input, n, from)
+            }
             (hit, ..) => hit,
         };
         match hit {
@@ -26782,10 +26837,12 @@ fn replay_planned(
             *missed += m + cut.iter().filter(|c| **c == CopyCut::Missed).count();
             *total += t + (instances.len() - unsure.len());
         }
-        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches)?;
+        let short = std::cell::Cell::new(None);
+        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches, &short)?;
         if unthreaded > 0 {
             append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
         }
+        warn_short_thread(warning, short.get());
         Ok(())
     }
 
@@ -26843,10 +26900,12 @@ fn replay_planned(
             *total += t + (entry.instances.len() - unsure.len());
         }
         for entry in &batch.entries {
-            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches)?;
+            let short = std::cell::Cell::new(None);
+            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches, &short)?;
             if unthreaded > 0 {
                 append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
             }
+            warn_short_thread(warning, short.get());
         }
         Ok(())
     }
@@ -27925,7 +27984,8 @@ pub(crate) mod tab_slot;
 /// Cuts or lists a tapped hole's thread at `spots`, drilled along `dir` as deep as `reaches`
 /// (measured before the hole was cut). `id` names the thread's faces. A `copy` whose spot
 /// has no bore wall missed the material and is skipped; one whose wall cannot take the thread
-/// is left unthreaded and counted in the result.
+/// is left unthreaded and counted in the result. A thread whose depth runs past the wall it
+/// reaches threads that whole wall and sets `short` to that depth and the wall's length, for a warning.
 #[allow(clippy::too_many_arguments)]
 fn hole_threads(
     doc: &Document,
@@ -27938,6 +27998,7 @@ fn hole_threads(
     reaches: &[f64],
     copy: bool,
     collect: Option<&mut TapBatch>,
+    short: &std::cell::Cell<Option<(f64, f64)>>,
 ) -> Result<usize> {
     let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, half_turn_flanks, .. } = &src.kind else {
         return Ok(0);
@@ -27999,7 +28060,14 @@ fn hole_threads(
         if *modeled {
             // Cut from the entry, as deep as `thread_depth` or along the whole wall:
             // at a blind hole's bottom the groove stops clear of it, or fades out
-            // before it with a runout. Every piece is found before any is cut.
+            // before it with a runout. Every piece is found before any is cut. A depth past the
+            // wall it reaches threads that whole wall and is noted for a warning (#30844).
+            let reached = stop.and_then(|s| walls.iter().rev().find(|w| s > w.0));
+            if let (Some(depth), Some((_, end, _))) = (thread_depth, reached)
+                && depth > end - first + 1e-9
+            {
+                short.set(Some((depth, end - first)));
+            }
             let mut on = Vec::new();
             for (lo, hi, wall) in &walls {
                 let extent = match stop {
@@ -28026,11 +28094,7 @@ fn hole_threads(
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
             if depth > available + 1e-9 {
-                return Err(DocError::Invalid(format!(
-                    "thread depth {} mm exceeds the cylindrical wall's useful length of {} mm; reduce the thread depth or use full thread depth",
-                    show_mm(depth),
-                    show_mm(available)
-                )));
+                short.set(Some((depth, available)));
             }
             // Stop `depth` past the first wall's start in the drilling direction,
             // independently of the wall probe's position and the cylinder surface's
@@ -28121,7 +28185,9 @@ fn record_taps(st: &mut ModelState, id: u64, ons: &[thread::ThreadOn]) {
 }
 
 /// Threads the hole copies at every axis group of one source: the modelled taps that lie apart
-/// are cut together, the rest one by one. The count is the copies left unthreaded.
+/// are cut together, the rest one by one. The count is the copies left unthreaded; `short` is as
+/// for [`hole_threads`].
+#[allow(clippy::too_many_arguments)]
 fn hole_threads_copies(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -28130,6 +28196,7 @@ fn hole_threads_copies(
     id: u64,
     axes: &[Vec<(Vec3, Vec3)>],
     reaches: &[Vec<f64>],
+    short: &std::cell::Cell<Option<(f64, f64)>>,
 ) -> Result<usize> {
     let modeled = matches!(&src.kind, FeatureKind::Hole { modeled: true, .. });
     let continuous_flanks = !matches!(&src.kind, FeatureKind::Hole { half_turn_flanks: true, .. });
@@ -28137,7 +28204,7 @@ fn hole_threads_copies(
         let mut batch = TapBatch::default();
         for (on, reach) in axes.iter().zip(reaches) {
             if let Some((_, d)) = on.first() {
-                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch))?;
+                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch), short)?;
             }
         }
         if !batch.failed
@@ -28151,7 +28218,7 @@ fn hole_threads_copies(
     let mut unthreaded = 0;
     for (on, reach) in axes.iter().zip(reaches) {
         if let Some((_, d)) = on.first() {
-            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None)?;
+            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None, short)?;
         }
     }
     Ok(unthreaded)
@@ -28413,6 +28480,12 @@ fn object_face(st: &ModelState, name: Option<&str>, p: Vec3, normal: Option<Vec3
         // split it (#23612).
         if let Some(piece) = crate::name_lookup::nearest_split_face_piece(st, n, p) {
             return Some(piece);
+        }
+        // The cut face both halves of a split keep, named on each at the point and on one plane
+        // (#31138): either half's face is the end. Not the nearest face at the point, which can
+        // be another body's face through the same point, earlier in the body list.
+        if let Some(hit) = crate::name_lookup::coplanar_level_face(st, n, p) {
+            return Some((hit.body, hit.face));
         }
     }
     face_at(st, p, normal)
@@ -29428,6 +29501,19 @@ fn off_its_face(st: &ModelState, bi: usize, face: usize, at: Vec3, n: Vec3, off:
     }
 }
 
+/// Whether a chamfer's blend failure (status 1001) is left as it is for the certified run that
+/// follows this fast run ([`kernel::rigor::CertifiedRetry`]): the proofs may build the chamfer
+/// the fast run failed (#25210), and a refusal as too large would end the feature without that
+/// run. A fast run's search for the distance that fits is worded by its rigor, so its refusal is
+/// not the feature's final one either way.
+fn fit_left_to_certified_run() -> bool {
+    if kernel::rigor::rigor() != kernel::rigor::Rigor::Fast {
+        return false;
+    }
+    kernel::rigor::worded_by_rigor();
+    kernel::rigor::certified_retry_follows()
+}
+
 /// A chamfer, equal or by its second distance or angle.
 fn chamfer_with(
     vals: &BTreeMap<String, Value>,
@@ -29450,6 +29536,9 @@ fn chamfer_with(
             // where a smaller scale of its sizes builds, it is refused naming that scale. The
             // status is read from the wrapper's error, never from the words (#25053).
             Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() {
+                    return Err(e.into());
+                }
                 match kernel::chamfer_sides_max_why(b, edges, d, s, flip) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
@@ -29502,6 +29591,9 @@ fn chamfer_with(
             // 1001, naming no size (#12906). Where a smaller distance builds, it is refused as
             // too large naming that distance; where none does, the failure stands.
             Err(e) if e.wrapper_status() == Some(1001) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                if fit_left_to_certified_run() {
+                    return Err(e.into());
+                }
                 match kernel::chamfer_max_why(b, edges, d, None) {
                     Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
                         let fits = kernel::largest_fit_note("distance", largest);
@@ -30488,7 +30580,9 @@ fn eval_feature_kind(
             // When material was removed, a thread that cannot be placed still fails the hole.
             // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
             // as the copies of a tapped hole do.
-            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None)?;
+            let short = std::cell::Cell::new(None);
+            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None, &short)?;
+            warn_short_thread(warning, short.get());
             if unthreaded > 0 {
                 // The wording follows the spot count: one unthreaded spot of several is not the
                 // whole feature unthreaded.

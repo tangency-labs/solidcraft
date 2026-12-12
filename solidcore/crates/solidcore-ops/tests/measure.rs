@@ -2029,3 +2029,58 @@ fn face_internal_points_lie_inside_each_face_and_honour_cancel() {
     }
     assert_eq!(plate_faces.len(), 7);
 }
+
+/// #30901: the closest points of a circle of radius `r` about the z axis (a cylinder's rim)
+/// and a square planar sheet in the plane x = -r - 1, centred on (-r - 1, 0, 0), with sides of
+/// `2 * half`. The circle's point (-r, 0, 0) is 1 mm in front of the sheet's middle and every
+/// other point of the circle is farther from the plane, so the distance is 1 for every `r` and
+/// `half`, from (-r, 0, 0) to (-r - 1, 0, 0). A 10 m circle and a 40 m sheet together gave a
+/// point of the sheet's far edge, 12.37 m away.
+#[test]
+fn closest_points_of_a_large_circle_and_a_large_sheet_are_the_closest() {
+    all_fixes();
+    for (r, half) in [
+        (10_000.0, 100.0),
+        (10_000.0, 16_010.0),
+        (10_000.0, 17_000.0),
+        (10_000.0, 18_000.0),
+        (10_000.0, 20_010.0),
+        (8_000.0, 20_010.0),
+        (100_000.0, 200_010.0),
+    ] {
+        let cylinder = make_cylinder([0.0, 0.0, 0.0], r, 1_000.0).unwrap();
+        let (record, order) = cylinder.to_record().unwrap();
+        let rim = record
+            .edges
+            .iter()
+            .position(|e| matches!(e.curve, Curve::Circle { .. }))
+            .unwrap();
+        let rim_curve = cylinder.edge_curve(&order, rim).unwrap();
+        let x = -r - 1.0;
+        let corners = [
+            [x, -half, -half],
+            [x, half, -half],
+            [x, half, half],
+            [x, -half, half],
+        ];
+        let sides: Vec<SweepCurve> = (0..4)
+            .map(|i| SweepCurve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let sheet = planar_faces(&sides).unwrap();
+        let closest = sheet
+            .closest_to_curve(&sheet.own_order(), &[0], &[], &rim_curve)
+            .unwrap()
+            .unwrap();
+        let at = format!("r {r}, half side {half}: {closest:?}");
+        assert!(near(closest.distance, 1.0, 1e-9), "{at}");
+        for (got, want) in closest.from.iter().zip([-r, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{at}");
+        }
+        for (got, want) in closest.to.iter().zip([x, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-6, "{at}");
+        }
+    }
+}
