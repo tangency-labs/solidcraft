@@ -90,6 +90,7 @@ pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::{open_direction, Bound};
+    use crate::math::det::{cos, sin};
     use crate::math::Vec3;
 
     fn plane(x: f64, y: f64, z: f64) -> Bound {
@@ -211,7 +212,7 @@ mod tests {
             (0..n)
                 .map(|i| {
                     let t = std::f64::consts::TAU * i as f64 / n as f64;
-                    plane(t.cos(), t.sin(), 0.0)
+                    plane(cos(t), sin(t), 0.0)
                 })
                 .chain([plane(0.0, 0.0, -1.0)])
                 .collect()
