@@ -12431,6 +12431,18 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             crate::sketch_modify_ui::pick_position(&mut dialog, &app.session, point);
                         }
                     }
+                    // Measure: a click on empty space clears its picks and keeps it open for the
+                    // next measurement, as Clear the selection does (#11331). Only where the pick
+                    // ran and hit nothing: a click that ends an orbit or pan leaves the picks alone.
+                    if matches!(dialog.kind, crate::dialogs::Kind::Measure { .. })
+                        && !navigating
+                        && picked.is_some()
+                        && hits.is_empty()
+                        && !add
+                        && dialog.inputs.first().is_some_and(|i| !i.items.is_empty())
+                    {
+                        crate::dialogs::clear_input(&mut dialog, 0);
+                    }
                     app.dialog = Some(dialog);
                 }
             } else if picks_joint_glyphs(app)
