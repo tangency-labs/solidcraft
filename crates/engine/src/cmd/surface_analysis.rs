@@ -375,8 +375,10 @@ fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
         Some(r) if r.is_finite() && r > 1e-6 && r < 1e9 => r,
         Some(_) => return Err(bad(cmd, "`radius` must be positive")),
         None => {
+            // The box each body keeps: a pattern copy's mesh, its source's every triangle moved,
+            // would be made and kept with the copy just to read its box.
             let st = s.model.state();
-            let size = st.bodies.iter().map(|b| b.mesh().bounds().diagonal()).fold(0.0_f64, f64::max);
+            let size = st.bodies.iter().map(|b| b.mesh_bounds().diagonal()).fold(0.0_f64, f64::max);
             if size > 0.0 { size / 10.0 } else { 10.0 }
         }
     };
