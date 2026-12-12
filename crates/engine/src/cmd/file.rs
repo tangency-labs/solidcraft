@@ -5106,7 +5106,14 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
                     })
                     .unwrap_or_default();
                 if broken.is_empty() {
-                    modelled += 1;
+                    // The edit can build and still model nothing: a tapped hole moved off the
+                    // material has no wall to thread, and a wall that cannot take the thread leaves
+                    // the hole unthreaded. Both leave a warning on the feature; such a feature is
+                    // not counted as modelled, and the warning says why (#24613 review).
+                    match copy.model.result(*id).and_then(|r| r.warning.clone()) {
+                        Some(why) => warnings.push(Value::String(format!("{name} has no modelled thread in the file: {why}"))),
+                        None => modelled += 1,
+                    }
                 } else {
                     // Put the thread back, so the file holds the features as the design builds them.
                     // If it cannot be put back, the copy no longer holds what the design builds: stop
