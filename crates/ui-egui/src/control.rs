@@ -24,7 +24,7 @@
 //! - `ui.click {x, y, button?, shift?}`, `ui.move {x, y}`: real
 //!   pointer input in screen points; `ui.scroll {x, y, delta}`: mouse-wheel input in
 //!   points (zooms); `ui.key {key, cmd?, shift?}`, `ui.text {text}`
-//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?}`:
+//! - `ui.screenshot {path?}`: PNG of the window; `ui.render {path, width?, height?, grid?, axes?, labels?}`:
 //!   render of the model with the current camera, drawn on the app's GPU device, or by the CPU
 //!   rasterizer in the web app and where the device cannot draw it (the reply's `renderer` names
 //!   which), in the window's theme, with the section the viewport shows (no window needed); the
@@ -2004,7 +2004,8 @@ fn ui_click(app: &mut SolveApp, q: params::Click) -> Outcome {
     let (pos, button, modifiers) = (q.at.0, q.button.egui(), q.mods.press());
     app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     app.synthetic.push(egui::Event::PointerMoved(pos));
-    // `double: true` sends two clicks in one frame, which egui reads as a double-click.
+    // `double: true` sends two clicks. Their events reach egui one a frame, on queued input's own 60 Hz
+    // clock (`synthetic_input`), so egui reads them as a double-click however slowly the window draws.
     for _ in 0..if q.double { 2 } else { 1 } {
         app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers });
         app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers });
@@ -2217,10 +2218,8 @@ fn ui_help(app: &mut SolveApp, ctx: &egui::Context, q: params::Help) -> Outcome 
     )
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?}`: a headless render of the view.
+/// `ui.render`: a model render of the active view.
 fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
     let shown = window_guides(app);
@@ -2233,19 +2232,35 @@ fn ui_render(app: &mut SolveApp, q: params::Render) -> Outcome {
         Ok(scene) => scene,
         Err(e) => return err(e),
     };
-    let png = match solidcraft_engine::capture::png(&scene, &app.cam, w, h) {
-        Ok(png) => png,
+    render_model(&app.session, &app.cam, scene, q)
+}
+
+fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
+    use solidcraft_engine::capture;
+    let w = q.width.clamp(16.0, 8192.0) as u32;
+    let h = q.height.clamp(16.0, 8192.0) as u32;
+    let captured = match q.labels {
+        Some(params::RenderLabels::Bodies) => {
+            capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))
+        }
+        None => capture::png(&scene, cam, w, h).map(|png| (png, None)),
+    };
+    let (png, labels) = match captured {
+        Ok(captured) => captured,
         Err(e) => return err(format!("render failed: {e}")),
     };
     // What drew it (gpu, gpu-software or cpu), and the warning a CPU render carries.
-    let (renderer, warning) = (png.renderer, solidcraft_engine::capture::warning(png.renderer));
-    match q.path {
-        Some(path) => match vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
-            Ok(()) => ok(json!({"path": path, "bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-            Err(e) => err(e),
-        },
-        None => ok(json!({"bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
+    let mut reply = json!({"bytes": png.bytes.len(), "renderer": png.renderer, "warning": capture::warning(png.renderer)});
+    if let Some(path) = q.path {
+        if let Err(e) = vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
+            return err(e);
+        }
+        reply["path"] = json!(path);
     }
+    if let Some(labels) = labels {
+        labels.write_to(&mut reply);
+    }
+    ok(reply)
 }
 
 /// `app.quit {force?}`: quit, asking about unsaved designs unless forced.
@@ -2616,8 +2631,6 @@ fn dispatch_background(
 }
 
 fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: &BackgroundContext<'_>, q: params::Render) -> Outcome {
-    let w = q.width.clamp(16.0, 8192.0) as u32;
-    let h = q.height.clamp(16.0, 8192.0) as u32;
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
@@ -2629,18 +2642,7 @@ fn ui_render_background(session: &solidcraft_engine::Session, cam: &Camera, bg: 
         Ok(scene) => scene,
         Err(e) => return err(e),
     };
-    let png = match solidcraft_engine::capture::png(&scene, cam, w, h) {
-        Ok(png) => png,
-        Err(e) => return err(format!("render failed: {e}")),
-    };
-    let (renderer, warning) = (png.renderer, solidcraft_engine::capture::warning(png.renderer));
-    match q.path {
-        Some(path) => match vfs::check(&path).and_then(|()| std::fs::write(&path, &png.bytes)) {
-            Ok(()) => ok(json!({"path": path, "bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-            Err(e) => err(e),
-        },
-        None => ok(json!({"bytes": png.bytes.len(), "renderer": renderer, "warning": warning})),
-    }
+    render_model(session, cam, scene, q)
 }
 
 fn ui_view_background(session: &solidcraft_engine::Session, cam: &mut Camera, bg: &BackgroundContext<'_>, q: params::View) -> Outcome {
@@ -2997,6 +2999,36 @@ pub(crate) mod tests {
 
     fn describe_before_paint(h: &crate::scenario::Harness, all: bool) -> Value {
         h.app.describe_modules(&h.ctx, crate::module_host::Describe { module: None, all }).unwrap()
+    }
+
+    #[test]
+    fn control_selection_filter_describes_and_toggles_an_entity_kind() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"nav:slot:selection_mode"}})).unwrap();
+        let describe = |h: &mut crate::scenario::Harness| {
+            let reply = h.call("ui.describe", json!({}));
+            reply["result"]["modules"].as_array().unwrap().iter().find(|module| module["role"] == "selection_filter").unwrap().clone()
+        };
+        let module = describe(&mut h);
+        assert_eq!(module["visible"], true);
+        let edges = |module: &Value| {
+            module["root"]["kind"]["group"]["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["id"] == "selection_filter/filter:edges")
+                .unwrap()
+                .clone()
+        };
+        let node = edges(&module);
+        assert_eq!(node["kind"]["action"]["availability"], "enabled");
+        assert_eq!(node["kind"]["action"]["checked"], true);
+        let (reply, _) = h.call_queued("ui.intent", json!({"node":node["id"], "instance":module["instance"], "act":"activate", "phase":"commit"}));
+        assert_eq!(reply["result"]["results"][0]["outcome"], "handled");
+        assert!(h.app.ui.pick_off.iter().any(|key| key == "edges"));
+        assert_eq!(edges(&describe(&mut h))["kind"]["action"]["checked"], false);
     }
 
     #[test]
@@ -6991,6 +7023,31 @@ pub(crate) mod tests {
         h.call("ui.view", json!({"view": "front"}));
         let reply = h.call("ui.view", json!({"view": "home"}));
         assert_eq!(reply["result"]["frame"], serde_json::to_value(h.app.session.doc.view_frame).unwrap(), "{reply}");
+    }
+
+    /// `ui.click` with `double: true` is one double-click to egui in a slow window too (safe
+    /// graphics, half a second a frame): its events still come one a frame, and those frames are
+    /// a 60 Hz step apart on egui's clock. On the window's clock the second click came past egui's
+    /// double-click delay, so a double-click on a title block or a Browser row opened nothing.
+    #[test]
+    fn a_double_click_reaches_egui_in_a_slow_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.frame_seconds = 0.5;
+        // Not through h.call: it settles, and the clicks would be used up inside the call.
+        let (req, _rx) = ControlRequest::new("ui.click", json!({"x": 200, "y": 150, "double": true}));
+        let _ = handle(&mut h.app, &h.ctx, &req);
+        // Each frame with a button event: (its presses, its releases, whether egui read a double-click).
+        let mut buttons = Vec::new();
+        while !h.app.synthetic.is_empty() {
+            h.frame();
+            let count =
+                |down: bool| h.last_raw_events.iter().filter(|e| matches!(e, egui::Event::PointerButton { pressed, .. } if *pressed == down)).count();
+            let (presses, releases) = (count(true), count(false));
+            if presses + releases > 0 {
+                buttons.push((presses, releases, h.ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary))));
+            }
+        }
+        assert_eq!(buttons, [(1, 0, false), (0, 1, false), (1, 0, false), (0, 1, true)]);
     }
 
     /// External `document.selection` calls expose validated, active composer context pills (even

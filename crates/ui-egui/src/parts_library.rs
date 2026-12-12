@@ -1192,13 +1192,20 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         take_listing(app, (dir.clone(), list(&dir)));
     }
     if let Some(name) = p.get("insert").and_then(serde_json::Value::as_str) {
-        let e = app
-            .parts_library
-            .entries
-            .iter()
-            .find(|e| e.name == name && e.kind != Kind::Folder)
-            .cloned()
-            .ok_or_else(|| format!("no part `{name}` in the shown folder"))?;
+        // A part's file name picks it alone; its name, which a design and a STEP file can share
+        // (`Bracket.solidcraft`, `Bracket.step`), picks it only when no other part has it.
+        let parts = || app.parts_library.entries.iter().filter(|e| e.kind != Kind::Folder);
+        let file_name = |e: &Entry| e.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let named: Vec<&Entry> = parts().filter(|e| e.name == name).collect();
+        let e = match (parts().find(|e| file_name(e) == name), named.as_slice()) {
+            (Some(e), _) => e.clone(),
+            (None, [e]) => (*e).clone(),
+            (None, []) => return Err(format!("no part `{name}` in the shown folder")),
+            (None, several) => {
+                let files: Vec<String> = several.iter().map(|e| file_name(e)).collect();
+                return Err(format!("several parts in the shown folder are named `{name}` ({}): give the file name", files.join(", ")));
+            }
+        };
         let at = p
             .get("at")
             .and_then(|v| v.as_array())
@@ -1509,6 +1516,31 @@ mod tests {
         h.frames(2);
         assert!(h.app.parts_library.shown.is_none(), "hidden");
         assert!(control(&mut h.app, &json!({"folder": h.dir.join("bracket.solidcraft").to_string_lossy()})).is_err(), "a file is not a folder");
+    }
+
+    /// A design and a STEP file of one name (`Bracket.solidcraft`, `Bracket.step`) list as two
+    /// parts named `Bracket`. Inserting `Bracket` is refused with both file names, instead of
+    /// inserting whichever the folder listed first; each file name inserts that file.
+    #[test]
+    fn the_library_inserts_a_part_by_its_file_name_when_two_share_a_name() {
+        let mut h = crate::scenario::Harness::new();
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        s.execute("file.save", &json!({"path": h.dir.join("Bracket.solidcraft")})).unwrap();
+        let mut c = solidcraft_engine::Session::default();
+        c.execute("solid.cylinder", &json!({"radius": 3, "height": 12})).unwrap();
+        c.execute("file.export", &json!({"path": h.dir.join("Bracket.step")})).unwrap();
+        let r = control(&mut h.app, &json!({"folder": h.dir.to_string_lossy()})).unwrap();
+        assert_eq!(r["entries"].as_array().unwrap().iter().filter(|e| e["name"] == "Bracket").count(), 2, "{r}");
+        let why = control(&mut h.app, &json!({"insert": "Bracket"})).expect_err("two parts are named Bracket");
+        assert!(why.contains("Bracket.solidcraft") && why.contains("Bracket.step"), "{why}");
+        assert!(h.app.session.model.state().bodies.is_empty(), "nothing inserted");
+        control(&mut h.app, &json!({"insert": "Bracket.step"})).unwrap();
+        let links = h.app.session.execute("component.links", &json!({})).unwrap();
+        assert!(links["links"].as_array().is_none_or(Vec::is_empty), "the STEP file is imported, not the design linked: {links}");
+        control(&mut h.app, &json!({"insert": "Bracket.solidcraft", "at": [50, 0, 0]})).unwrap();
+        let links = h.app.session.execute("component.links", &json!({})).unwrap();
+        assert_eq!(links["links"][0]["name"], "Bracket", "{links}");
     }
 
     /// A card's insertion chooses a saved row while keeping its drop position and reused

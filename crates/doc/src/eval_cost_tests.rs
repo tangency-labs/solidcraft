@@ -12467,9 +12467,10 @@ fn fingerprint_before_hole_thread_note(
     h.finish()
 }
 
-/// #27509: a design saved before the skipped-thread note kept its tapped hole's result, which
-/// has no note. The hole's fingerprint now carries a marker, as saved body copies do, so the
-/// saved result is refused and the hole is evaluated again once, with its note.
+/// #27509: a design saved before a tapped hole's note kept its result, which has no note. The
+/// hole's fingerprint now carries a marker, as saved body copies do, so the saved result is
+/// refused and the hole is evaluated again once, with its note: here the warning of a thread
+/// depth longer than its wall (#30844).
 #[test]
 fn saved_tapped_holes_without_thread_marker_rebuild() {
     let mut doc = Document::new("tapped hole over a bore");
@@ -12483,7 +12484,7 @@ fn saved_tapped_holes_without_thread_marker_rebuild() {
     }
     doc.add_feature(bore, None).unwrap();
     // A tapped hole over the same bore: it removes nothing, and asks for 20 mm of thread on a
-    // wall 8 mm long, so its thread is skipped and the hole says so.
+    // wall 8 mm long, so it threads the whole wall and says so.
     let mut tapped = m8_hole(at, false);
     if let FeatureKind::Hole { thread, thread_depth, .. } = &mut tapped {
         *thread = Some("M8".into());
@@ -12491,7 +12492,7 @@ fn saved_tapped_holes_without_thread_marker_rebuild() {
     }
     let id = doc.add_feature(tapped, None).unwrap();
     let model = built(&doc);
-    let note = "the hole is not threaded: its wall cannot take the thread";
+    let note = "thread depth 20 mm is longer than the 8 mm wall; threaded along the whole wall";
     let warning = model.result(id).unwrap().warning.clone().unwrap_or_default();
     assert!(warning.contains(note), "{warning}");
     let mut saved = model.saved(&doc).unwrap();
@@ -17248,4 +17249,203 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
     doc.features.insert(sketch_at, mirror);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[sketch]), 0);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
+}
+
+/// A stack of parts on face-to-face joints, each part's sketch projecting a plane of the part
+/// below it (a feature that reads placements, where a capture step solves the joints), then a
+/// Capture Position. At those steps the joints name faces of parts not built yet. Returns the
+/// design and the loose part's occurrence the capture moves.
+fn stacked_capture_design(parts: usize) -> (Document, u64) {
+    use crate::joints::{Joint, JointKind, JointOrigin, Snap};
+    let mut doc = Document::new("stacked capture lookups");
+    doc.add_user_param("dx", "25 mm", Some("mm"), None).unwrap();
+    let comps: Vec<u64> = (0..parts).map(|k| doc.add_component(Some(&format!("P{k}")), 0).unwrap()).collect();
+    let loose = doc.add_component(Some("Loose"), 0).unwrap();
+    let occ = |doc: &Document, comp: u64| doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+    for (k, &comp) in comps.iter().enumerate() {
+        if k > 0 {
+            // A plane of the part below, projected into this part's sketch.
+            let below = comps[k - 1];
+            let plane = doc
+                .add_feature(
+                    FeatureKind::ConstructionPlane {
+                        plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "YZ".into() }), distance: "5 mm".into() },
+                    },
+                    Some(&format!("Plane{k}")),
+                )
+                .unwrap();
+            doc.feature_mut(plane).unwrap().component = below;
+            let mut sk = Sketch::new();
+            let p0 = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+            let p1 = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+            sk.add_line_pts(p0, p1, None).unwrap();
+            sk.add_link(
+                solidcraft_sketch::LinkKind::Project,
+                solidcraft_sketch::LinkSource::ConstructionPlane { feature: plane },
+                &[solidcraft_sketch::LinkGeom::Line(Vec2::new(30.0, -5.0), Vec2::new(30.0, 5.0))],
+            )
+            .unwrap();
+            let sk_id =
+                doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, Some(&format!("S{k}"))).unwrap();
+            doc.feature_mut(sk_id).unwrap().component = comp;
+        }
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(0.0, 0.0, 10.0 * k as f64)),
+                    length: "10 mm".into(),
+                    width: "10 mm".into(),
+                    height: "10 mm".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(&format!("Box{k}")),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = comp;
+    }
+    let id = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(50.0, 0.0, 0.0)),
+                length: "5 mm".into(),
+                width: "5 mm".into(),
+                height: "5 mm".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("LooseBox"),
+        )
+        .unwrap();
+    doc.feature_mut(id).unwrap().component = loose;
+    let mut seed = Model::new();
+    seed.evaluate(&doc);
+    for k in 1..parts {
+        let pick = Vec3::new(5.0, 5.0, 10.0 * k as f64);
+        let top = joints::face_name_at(&doc, &seed.state(), comps[k - 1], pick, false).unwrap();
+        let bottom = joints::face_name_at(&doc, &seed.state(), comps[k], pick, false).unwrap();
+        let (a, b) = (occ(&doc, comps[k - 1]), occ(&doc, comps[k]));
+        doc.assembly.joints.push(Joint {
+            id: 100 + k as u64,
+            name: format!("J{k}"),
+            kind: if k % 2 == 0 { JointKind::Rigid } else { JointKind::Revolute },
+            a: JointOrigin::new(a, Snap::FaceCenter { pick, face: Some(top), x: None }),
+            b: JointOrigin::new(b, Snap::FaceCenter { pick, face: Some(bottom), x: None }),
+            values: if k % 2 == 0 { Vec::new() } else { vec![0.0] },
+            limits: if k % 2 == 0 { Vec::new() } else { vec![None] },
+            dynamics: Vec::new(),
+            flip: true,
+            offset: 0.0,
+            offset_xy: [0.0; 2],
+            angle: 0.0,
+            suppressed: false,
+            exprs: Default::default(),
+            captured: None,
+            base_values: None,
+            base_exprs: Vec::new(),
+            starts_at: None,
+            constraint: None,
+        });
+    }
+    let loose_occ = occ(&doc, loose);
+    doc.add_feature(
+        FeatureKind::CapturePosition {
+            moves: vec![CapturedOccurrenceMove {
+                occurrence: loose_occ,
+                space: MoveSpace::Local,
+                translate: ["dx".into(), "0".into(), "0".into()],
+                origin: None,
+                rotate_axis: None,
+                angle: None,
+                rotation: None,
+                path: None,
+            }],
+            joints: vec![CapturedJoint { joint: 101, values: vec![0.3], exprs: Vec::new() }],
+        },
+        Some("Capture"),
+    )
+    .unwrap();
+    doc.occurrences.iter_mut().find(|o| o.id == loose_occ).unwrap().base_transform = Some(IDENTITY);
+    doc.assembly.joints.iter_mut().find(|j| j.id == 101).unwrap().base_values = Some(vec![0.0]);
+    (doc, loose_occ)
+}
+
+/// Joint origins on a part's bodies looked up and not found while `f` runs on this thread.
+fn failed_lookups(f: impl FnOnce()) -> usize {
+    let before = joints::FAILED_LOOKUPS.with(Cell::get);
+    f();
+    joints::FAILED_LOOKUPS.with(Cell::get) - before
+}
+
+/// What an evaluation gave, to compare a model with one evaluated from scratch: each result's
+/// id, fingerprint, error, warning, whether it was skipped and its bodies, then the placements
+/// and joint values the captures resolved.
+type Outcome = (Vec<ResultOutcome>, BTreeMap<u64, Mat>, BTreeMap<u64, CapturedJoint>);
+type ResultOutcome = (u64, u64, Option<String>, Option<String>, bool, Vec<(String, u64, usize, u64)>);
+
+/// [`Outcome`] of `model`.
+fn evaluated_outcome(model: &Model) -> Outcome {
+    let results: Vec<_> = model
+        .results
+        .iter()
+        .map(|r| {
+            let bodies: Vec<_> = r.state.bodies.iter().map(|b| (b.name.clone(), b.component, b.body.face_count(), b.body.size().to_bits())).collect();
+            (r.id, r.fingerprint, r.error.clone(), r.warning.clone(), r.skipped, bodies)
+        })
+        .collect();
+    (results, model.resolved_occurrences().clone(), model.resolved_joints().clone())
+}
+
+#[test]
+fn a_capture_step_looks_for_a_missing_face_once_per_model_state() {
+    let (mut doc, loose_occ) = stacked_capture_design(5);
+    let mut model = Model::new();
+    let first = failed_lookups(|| model.evaluate(&doc));
+    // The faces of the parts above each sketch are not built yet where it is solved.
+    assert!(first > 0, "the joints name faces not built yet at some capture steps");
+    let fresh = |doc: &Document| {
+        let mut cold = Model::new();
+        cold.no_cache = true;
+        cold.evaluate(doc);
+        cold
+    };
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&doc)));
+
+    // A placement change alone: the steps are solved on the same model states again, and the
+    // faces missing from them are not looked for again.
+    doc.set_param("dx", "40 mm", Some("mm"), None).unwrap();
+    let moved = failed_lookups(|| model.evaluate(&doc));
+    assert_eq!(model.last_recomputed, 1, "only the capture is evaluated again");
+    assert_eq!(moved, 0, "the faces found missing on these states are not looked for again (was {first} per evaluation)");
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&doc)));
+    assert!(model.resolved_occurrences().contains_key(&loose_occ));
+
+    // A captured joint value changed, then the design as it was (an undo).
+    let before = doc.clone();
+    if let Some(FeatureKind::CapturePosition { joints, .. }) = doc.features.last_mut().map(|f| &mut f.kind) {
+        joints[0].values = vec![0.6];
+    }
+    assert_eq!(failed_lookups(|| model.evaluate(&doc)), 0);
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&doc)));
+    assert_eq!(failed_lookups(|| model.evaluate(&before)), 0);
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&before)));
+
+    // A joint that names a face no part has: it fails at every step, with the same error.
+    let mut lost = before.clone();
+    if let Some(j) = lost.assembly.joints.iter_mut().find(|j| j.id == 102)
+        && let crate::joints::Snap::FaceCenter { face, .. } = &mut j.b.snap
+    {
+        *face = Some("F999999:top".into());
+    }
+    let first = failed_lookups(|| model.evaluate(&lost));
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&lost)));
+    lost.set_param("dx", "10 mm", Some("mm"), None).unwrap();
+    // Only on the state the capture makes again, where the placements are taken at the end.
+    let again = failed_lookups(|| model.evaluate(&lost));
+    assert!(again <= 1 && first > again, "{again} lookups failed again, {first} the first time");
+    assert_eq!(evaluated_outcome(&model), evaluated_outcome(&fresh(&lost)));
+    let solved = joints::solve(&lost, &model.state());
+    assert!(solved.errors.iter().any(|(id, _, _)| *id == 102), "{:?}", solved.errors);
 }
