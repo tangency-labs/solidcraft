@@ -2769,6 +2769,142 @@ pub fn make_vertex_split_uv_trim_curve(
     orient: OrientType,
     for_tesselation: bool,
 ) -> Result<()> {
+    split_uv_trim_curve(
+        k,
+        b,
+        eu_orig,
+        eu_new,
+        split_pnt,
+        edge_split_parameter,
+        scaled_zero,
+        orient,
+        for_tesselation,
+        false,
+    )
+}
+
+/// [`make_vertex_split_uv_trim_curve`] for the B-rep's own edge split (not upstream,
+/// #29335): where the trim curve's parameter is not the edge's at the split point, the
+/// split point is projected onto the trim curve, as the tessellation path does, and the
+/// curve is kept and split there when its point at the projected parameter is within the
+/// same hundredth of the edge tolerance that a curve split at the edge parameter must
+/// meet, inside its ends. Upstream drops the curve instead, and the next caller that needs
+/// it builds it again from the 3D curve: on an imported hole pattern that rebuild was 46 ms
+/// per hole, nearly all of the seam completion's time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_vertex_split_uv_trim_curve_keeping(
+    k: &Kernel,
+    b: &mut Brep,
+    eu_orig: EdgeuseId,
+    eu_new: EdgeuseId,
+    split_pnt: Point3,
+    edge_split_parameter: f64,
+    scaled_zero: f64,
+    orient: OrientType,
+    for_tesselation: bool,
+) -> Result<()> {
+    split_uv_trim_curve(
+        k,
+        b,
+        eu_orig,
+        eu_new,
+        split_pnt,
+        edge_split_parameter,
+        scaled_zero,
+        orient,
+        for_tesselation,
+        true,
+    )
+}
+
+/// The points at which [`pieces_on_edge_within`] samples a piece's gap before it encloses it.
+const PIECE_SAMPLES: u32 = 16;
+
+/// Not upstream (#29335): whether each piece of the UV trim `uv` on `surface`, trimmed to its UV
+/// interval and remapped onto its part of the split edge, is proved within the split edge's
+/// tolerance of the curve of the edge the split gives it, at every parameter of the part
+/// ([`trim_same_parameter_gap_bound_within`]). Each piece names its edge, as the split attaches
+/// the trims (by the edge use's orientation), and the split edge's tolerance applies to both: the
+/// new edge takes it after this. A piece whose interval is not its edge's (within the tolerance),
+/// one with no exact data to bound it from, one whose gap is not enclosed, and a NaN bound are
+/// not.
+///
+/// # Errors
+///
+/// Those of the copies, trims and remaps, and of the bound.
+///
+/// [`trim_same_parameter_gap_bound_within`]: crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within
+pub(crate) fn pieces_on_edge_within(
+    k: &Kernel,
+    b: &Brep,
+    split: EdgeId,
+    surface: &Surface,
+    uv: &Curve,
+    pieces: [(EdgeId, Extent1d, Extent1d); 2],
+) -> Result<bool> {
+    // (the new edge gets its tolerance after this: both parts keep the split edge's)
+    let tolerance = edge::tolerance(b, split)?;
+    for (e, mut uv_interval, interval) in pieces {
+        let own = b.edge(e)?.interval;
+        if (own.min() - interval.min()).abs() > tolerance
+            || (own.max() - interval.max()).abs() > tolerance
+        {
+            return Ok(false);
+        }
+        let Some(curve) = b.edge(e)?.curve.as_ref() else {
+            return Ok(false);
+        };
+        let mut piece = uv.copy(k)?;
+        piece.trim(k, &mut uv_interval, TrimMode::Notify)?;
+        piece.edit_parameterization(k, &interval)?;
+        // (shifted into the surface's period as the attached piece will be: on a seam whose two
+        // sides meet only within `is_periodic`'s allowance, the shift moves the lifted points, so
+        // the proof must see the curve that is attached)
+        uv_into_period(k, surface, &mut piece)?;
+        // (a sampled gap is a lower bound of the gap: one past the tolerance settles it at once,
+        // where the enclosure would take milliseconds to say the same)
+        for i in 0..=PIECE_SAMPLES {
+            let t = interval.min()
+                + (interval.max() - interval.min()) * f64::from(i) / f64::from(PIECE_SAMPLES);
+            let w = piece.evaluate_point(k, t)?;
+            let image = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+            let off = image.distance(curve.evaluate_point(k, t)?);
+            if off.is_nan() || off > tolerance {
+                return Ok(false);
+            }
+        }
+        let gap = crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(
+            k,
+            surface,
+            curve,
+            &piece,
+            [interval.min(), interval.max()],
+            crate::topology::edgeuse::p3::TRIM_BOUND_FLOOR * tolerance,
+            [tolerance, tolerance],
+            Some(crate::query::curve_surface_gap::MAX_PIECES),
+        )?;
+        if !gap.is_some_and(|g| g <= tolerance) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The body of [`make_vertex_split_uv_trim_curve`]; `keep_on_curve` is
+/// [`make_vertex_split_uv_trim_curve_keeping`]'s projection.
+#[allow(clippy::too_many_arguments)]
+fn split_uv_trim_curve(
+    k: &Kernel,
+    b: &mut Brep,
+    eu_orig: EdgeuseId,
+    eu_new: EdgeuseId,
+    split_pnt: Point3,
+    edge_split_parameter: f64,
+    scaled_zero: f64,
+    orient: OrientType,
+    for_tesselation: bool,
+    keep_on_curve: bool,
+) -> Result<()> {
     let Some(uv_trim_curve) = eu1::uv_trim_curve_pointer(b, eu_orig)?.cloned() else {
         return Ok(());
     };
@@ -2818,10 +2954,12 @@ pub fn make_vertex_split_uv_trim_curve(
     // when 3D distance from splitPoint to UVTrimCurvePoint > tol/100 (was "tol/30" [B606])
     let mut edge_split_parameter_uv = edge_split_parameter;
     let p3d = lift(edge_split_parameter_uv)?;
+    let mut proof_needed = false;
 
-    if p3d.distance(split_pnt) > edge::tolerance(b, edge_to_split)? / 100.0 {
+    let split_tolerance = edge::tolerance(b, edge_to_split)? / 100.0;
+    if p3d.distance(split_pnt) > split_tolerance {
         let mut reuse_trim_curve = false;
-        if for_tesselation {
+        if for_tesselation || keep_on_curve {
             let uv_3d_curve = Curve::from(CrvOnSurf::new(
                 k,
                 new_uv_curve.clone_for_evaluation()?,
@@ -2848,8 +2986,17 @@ pub fn make_vertex_split_uv_trim_curve(
                 && edge_split_parameter_uv > ivl1.min() + scaled_zero
                 && edge_split_parameter_uv < ivl1.max() - scaled_zero
             {
-                edge_split_parameter_uv = sol.start.param(0)?;
-                reuse_trim_curve = true;
+                let t = sol.start.param(0)?;
+                // (keep_on_curve: the projected point must meet the split's own test)
+                if for_tesselation
+                    || (t > ivl1.min() + scaled_zero
+                        && t < ivl1.max() - scaled_zero
+                        && lift(t)?.distance(split_pnt) <= split_tolerance)
+                {
+                    edge_split_parameter_uv = t;
+                    reuse_trim_curve = true;
+                    proof_needed = !for_tesselation;
+                }
             }
         }
 
@@ -2875,6 +3022,42 @@ pub fn make_vertex_split_uv_trim_curve(
     let ivl1_3d = Extent1d::from_min_max(ivl1.min(), edge_split_parameter);
     ivl2.set_min_max(edge_split_parameter_uv, ivl2.max())?;
     let ivl2_3d = Extent1d::from_min_max(edge_split_parameter, ivl2.max());
+    // Not upstream (#29335): a trim kept by the projection above is parameterised unlike its
+    // edge, and each piece is remapped linearly onto its part of the edge, so nothing yet
+    // bounds how far a piece's image slips from the edge at equal parameters, where a volume
+    // enclosure's strips and a vertex's sectors read it. Each piece is kept only where that
+    // gap is proved within the edge's tolerance, as the boolean merge carries a trim
+    // (`boolean/merge/p2.rs`); otherwise the trim is dropped, as upstream drops it
+    // (the split has already cut the old edge's curve to its own part, so each piece is bounded
+    // against the curve of the edge whose interval is the piece's)
+    let new_edge = eu1::edge(b, eu_new)?
+        .ok_or_else(|| null("sm_MakeVertexSplitUVTrimCurve: new edge use without edge"))?;
+    if proof_needed
+        && !pieces_on_edge_within(
+            k,
+            b,
+            edge_to_split,
+            &surface,
+            &new_uv_curve,
+            // (as the trims are attached below: the split edge's use takes the first part when it
+            // runs with the edge, the second otherwise, and the new edge's use the other)
+            if orient == OrientType::Same {
+                [(edge_to_split, ivl1, ivl1_3d), (new_edge, ivl2, ivl2_3d)]
+            } else {
+                [(new_edge, ivl1, ivl1_3d), (edge_to_split, ivl2, ivl2_3d)]
+            },
+        )?
+    {
+        ignored(eu1::set_uv_trim_curve(
+            b,
+            eu_orig,
+            eu1::UvTrimCurveArg::Null,
+            0.0,
+            true,
+            None,
+        ))?;
+        return Ok(());
+    }
 
     // trim and bind UVTrimCurves to Edgeuses (the attached curve is edited in place)
     {

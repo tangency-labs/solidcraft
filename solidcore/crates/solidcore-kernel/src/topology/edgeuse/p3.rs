@@ -2641,6 +2641,7 @@ pub fn trim_raise_distance(
             return Ok(upstream);
         }
     }
+    k.work_counters.add_trim_raise_proof();
     // A tolerance the healer raised to cover a gap leaves the fit as it was.
     let fit = fit_tolerance(k, b, e)?;
     // A bound above both twice the drop distance and the check's edge tolerance limit
@@ -4752,7 +4753,7 @@ fn trim_pair_surface(b: &Brep, eu: EdgeuseId) -> Result<Option<(EdgeId, Surface)
 }
 
 /// The fraction of the fit tolerance below which [`trim_deviation_bound`] stops tightening.
-const TRIM_BOUND_FLOOR: f64 = 1.0e-3;
+pub(crate) const TRIM_BOUND_FLOOR: f64 = 1.0e-3;
 
 /// [`get_or_create_uv_trim_curve`] of an edge use that has a UV trim curve (its own or
 /// its mate's), which reads the B-rep only; `None` without one.

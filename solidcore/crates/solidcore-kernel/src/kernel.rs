@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 77;
+const COUNTERS: usize = 78;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -322,6 +322,7 @@ pub struct WorkCounters {
     contact_stretch_certifications: Cell<u64>,
     uv_trim_builds: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
+    trim_raise_proofs: Cell<u64>,
     split_face_classifications: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
@@ -762,6 +763,15 @@ impl WorkCounters {
         self.trim_deviation_bounds.get()
     }
 
+    /// Raises of a new UV trim's edge tolerance that are proved
+    /// (`topology::edgeuse::p3::trim_raise_distance` past its no-raise, sampled-raise and
+    /// uncertified exits): each starts a bound on the trim's distance from its edge. A file
+    /// import samples the raise instead ([`Kernel::with_sampled_trim_raise`], #29335).
+    #[must_use]
+    pub fn trim_raise_proofs(&self) -> u64 {
+        self.trim_raise_proofs.get()
+    }
+
     /// Points a boolean's imprint classifies on the two faces a face was just split into,
     /// to tell which of them a definition still to be imprinted lies on
     /// (`ProtoTopologyManager::update_faces`): one for each classification past the faces'
@@ -1036,6 +1046,7 @@ impl WorkCounters {
         self.contact_stretch_certifications.set(0);
         self.uv_trim_builds.set(0);
         self.trim_deviation_bounds.set(0);
+        self.trim_raise_proofs.set(0);
         self.split_face_classifications.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
@@ -1169,6 +1180,12 @@ impl WorkCounters {
     pub(crate) fn add_trim_deviation_bound(&self) {
         self.trim_deviation_bounds
             .set(self.trim_deviation_bounds.get().saturating_add(1));
+    }
+
+    /// Counts one proved raise of a new trim's edge tolerance.
+    pub(crate) fn add_trim_raise_proof(&self) {
+        self.trim_raise_proofs
+            .set(self.trim_raise_proofs.get().saturating_add(1));
     }
 
     /// Counts one point classified on the two faces a face was split into.
@@ -1412,6 +1429,7 @@ impl WorkCounters {
             contact_stretch_certifications,
             uv_trim_builds,
             trim_deviation_bounds,
+            trim_raise_proofs,
             split_face_classifications,
             fillet_split_face_classifications,
             face_intersections,
@@ -1491,6 +1509,7 @@ impl WorkCounters {
             contact_stretch_certifications,
             uv_trim_builds,
             trim_deviation_bounds,
+            trim_raise_proofs,
             split_face_classifications,
             fillet_split_face_classifications,
             face_intersections,
