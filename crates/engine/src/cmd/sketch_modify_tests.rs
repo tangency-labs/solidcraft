@@ -3638,6 +3638,47 @@ fn a_reversed_spline_runs_the_other_way_along_the_same_path() {
 }
 
 #[test]
+fn text_curvature_synthetic_arch_extrudes_as_one_closed_body() {
+    use cad_values::Seg2;
+    // Independent narrow arch: R(1/2)=0.015²/72, below the unchanged
+    // box-diagonal/10000 minimum. Close it with its baseline as a glyph region.
+    for scale in [1.0, 4.0, 16.0] {
+        let points = [Vec2::ZERO, Vec2::new(12.0, 12.0) * scale, Vec2::new(0.02, 12.0) * scale, Vec2::new(12.0, 0.0) * scale];
+        let build = |segments: Vec<Seg2>| {
+            let mut s = new_sketch();
+            for segment in segments {
+                match segment {
+                    Seg2::Line { a, b } => {
+                        run(&mut s, "sketch.line", json!({"points":[[a.x,a.y],[b.x,b.y]],"connect":false}));
+                    }
+                    Seg2::Cubic { p0, p1, p2, p3 } => {
+                        run(
+                            &mut s,
+                            "sketch.spline.control_point",
+                            json!({"points":[[p0.x,p0.y],[p1.x,p1.y],[p2.x,p2.y],[p3.x,p3.y]],"degree":3,"connect":false}),
+                        );
+                    }
+                    _ => panic!("unexpected synthetic outline segment"),
+                }
+            }
+            run(&mut s, "sketch.line", json!({"points":[[12.0*scale,0],[0,0]],"connect":false}));
+            run(&mut s, "sketch.finish", json!({}));
+            s
+        };
+        let [p0, p1, p2, p3] = points;
+        let mut original = build(vec![Seg2::Cubic { p0, p1, p2, p3 }]);
+        assert!(original.execute("solid.extrude", &json!({"distance":"0.75 in","operation":"new","exact_regions":true})).is_err());
+        let segments = solidcraft_geom::cubic_cleanup_corners(points, 12.0 * scale / 500.0, &[]).expect("bounded corner");
+        let mut repaired = build(segments);
+        run(&mut repaired, "solid.extrude", json!({"distance":"0.75 in","operation":"new","exact_regions":true}));
+        let m = run(&mut repaired, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().unwrap().len(), 1);
+        assert_eq!(m["bodies"][0]["closed"], true);
+        assert!(m["bodies"][0]["volume_mm3"].as_f64().unwrap() > 0.0);
+    }
+}
+
+#[test]
 fn text_makes_profiles_that_extrude_and_edit() {
     let mut s = new_sketch();
     let r = run(&mut s, "sketch.text", json!({"text": "SO", "at": [0, 0], "height": 10}));
