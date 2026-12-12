@@ -87,6 +87,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
         })]);
     }
     d.validate().unwrap();
@@ -107,6 +108,30 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
+}
+
+/// A dimension saves its text height only when it sets one of its own; otherwise it follows the
+/// drawing's, an older dimension having no key reads the same, and anything but a height in 1 to
+/// 50 mm is refused.
+#[test]
+fn a_dimensions_text_height_is_saved_only_when_it_sets_one() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    let v = file(&d);
+    assert!(v["dimensions"][0].get("text_height").is_none(), "unset keeps the drawing's");
+    let mut taller = d.clone();
+    Arc::make_mut(&mut taller.dimensions[0]).text_height = Some(7.0);
+    let mut v = file(&taller);
+    dim(&mut v, &id)["text_height"] = json!(7.0);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimensions[0].text_height, Some(7.0));
+    for hostile in [json!(0.5), json!(50.5)] {
+        let why = refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone());
+        assert_ne!(why, "read", "{hostile}");
+        assert!(why.contains("1 to 50"), "{why}");
+    }
+    for hostile in [json!("7"), json!([7.0])] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
 }
 
 #[test]
@@ -219,6 +244,20 @@ fn the_dimensions_rules_are_kept_on_reading() {
     };
     let meet = rule(&linear_id, "a corner is where 2 to 16 named edges meet");
     assert_eq!([edges(0), edges(1), edges(2), edges(16), edges(17)], [meet.clone(), meet.clone(), "read".into(), "read".into(), meet]);
+    // One named edge with `end_of_first` alone: the end of it no other edge reaches (#30320).
+    let alone = |n: usize, centre: bool| {
+        refused(&d, |v| {
+            let b = &mut dim(v, &linear_id)["kind"]["linear"]["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F1:e{i}")).collect::<Vec<_>>());
+            b["end_of_first"] = json!("alone");
+            if centre {
+                b["centre"] = json!(true);
+            }
+        })
+    };
+    let one = rule(&linear_id, "the end no other edge reaches is of a corner of one named edge");
+    let of_two = rule(&linear_id, "the end of the first edge is of a corner of two edges");
+    assert_eq!([alone(0, false), alone(1, false), alone(2, false), alone(1, true)], [one.clone(), "read".into(), one, of_two]);
     // A centre is of one named circle or arc, and saves as `centre`.
     let centred = |n: usize| {
         let mut v = file(&d);
@@ -329,6 +368,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -370,6 +410,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -425,6 +466,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -485,6 +527,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -536,6 +579,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -567,6 +611,39 @@ fn an_inch_length_shows_the_decimals_it_asks_for() {
     assert_eq!(reading_label(LabelKind::Length, 80.0, "in", 4), "3.1496");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 0), "38");
     assert_eq!(reading_label(LabelKind::Length, inch_and_a_half, "mm", 1), "38.1");
+}
+
+/// A half-way value rounds to even on its decimal digits, as the tolerance beside it does, whichever
+/// way a unit's conversion leaves its last binary digit. 3/8 in is 9.525 mm, which reads back as
+/// 0.37499999999999994 in: two places are 0.38, as 2 3/8 in (2.375 exactly) reads 2.38, and 7/8
+/// and 1 3/8 in read 0.88 and 1.38. 1/8 in and 5/8 in round down to even, as before. In millimetres
+/// 1.015 (1.0149999999999999) reads 1.02. An angle of 7.5° (7.499999999999999 back from radians)
+/// reads 8° at no places, as 1.5° reads 2°, and 52.5° (52.50000000000001) reads 52°, as 2.5° reads 2°.
+#[test]
+fn a_half_way_value_rounds_to_even_whatever_its_conversion_left() {
+    for (inches, places, expected) in [
+        (0.375, 2, "0.38"),
+        (2.375, 2, "2.38"),
+        (0.875, 2, "0.88"),
+        (1.375, 2, "1.38"),
+        (0.125, 2, "0.12"),
+        (0.625, 2, "0.62"),
+        (0.0625, 3, "0.062"),
+        (0.4375, 3, "0.438"),
+    ] {
+        assert_eq!(reading_label(LabelKind::Length, inches * 25.4, "in", places), expected, "{inches} in at {places} places");
+    }
+    assert_eq!(reading_label(LabelKind::Diameter, 9.525, "in", 2), "Ø0.38");
+    assert_eq!(reading_label(LabelKind::Radius, 0.375 * 25.4, "inch", 2), "R0.38");
+    assert_eq!(reading_label(LabelKind::Length, -0.375 * 25.4, "in", 2), "-0.38", "a hyphen-minus, as before");
+    assert_eq!(reading_label(LabelKind::Length, 1.015, "mm", 2), "1.02");
+    assert_eq!(reading_label(LabelKind::Length, 12.345, "mm", 2), "12.34");
+    let degrees = |d: f64| d.to_radians();
+    for (angle, places, expected) in [(7.5, 0, "8°"), (1.5, 0, "2°"), (52.5, 0, "52°"), (2.5, 0, "2°"), (22.5, 1, "22.5°")] {
+        assert_eq!(reading_label(LabelKind::Angle, degrees(angle), "mm", places), expected, "{angle}° at {places} places");
+    }
+    // What the shared formatter can't show is written as it always was.
+    assert_eq!(reading_label(LabelKind::Length, 1e13, "mm", 1), "10000000000000.0");
 }
 
 /// Fractional inches change a length only where the unit is the inch. The decimal format, and
@@ -645,6 +722,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1290,6 +1368,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let dim_id = ids::encode(id);
@@ -1317,4 +1396,18 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["extra"] = json!(1)).starts_with("damaged drawing:"),
         "unknown field beside intersection"
     );
+}
+
+/// Where one edge ends alone (#30320): a cone with its apex 20 above its base of radius 10,
+/// revolved about z as a design's cone is. Its apex is the end of the seam alone; every other
+/// end has another edge, and the base circle is closed.
+#[test]
+fn a_cones_apex_is_the_end_of_its_seam_alone() {
+    let cone = cone_solid(10.0, 0.0, 20.0);
+    let alone: Vec<(usize, Vec<Vec3>)> = (0..cone.edge_count())
+        .map(|e| (e, lone_vertices(&cone, &[e]).into_iter().filter_map(|v| cone.vertex_point(v)).collect::<Vec<_>>()))
+        .filter(|(_, ends)| !ends.is_empty())
+        .collect();
+    assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
+    assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }

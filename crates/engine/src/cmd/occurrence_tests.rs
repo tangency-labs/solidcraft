@@ -1786,6 +1786,55 @@ fn reparent_keeps_the_world_position_and_follows_paths() {
     assert_eq!(s.doc.occurrences.iter().find(|o| o.id == child).unwrap().parent, 0);
 }
 
+/// Board, turned by a rotation written to five decimals (0.79864 and 0.60182 for 37 degrees) as
+/// a design file may have it, holding Header (a 10 mm cube and the plane Shelf 5 mm up) turned
+/// so too. The design takes each placement within `ROTATION_TOLERANCE`; Header's world
+/// placement carries the rounding of both. Returns (session, Board's occurrence, Header's).
+fn nested_under_two_rounded_turns() -> (Session, u64, u64) {
+    let (c, n) = (0.79864, 0.60182);
+    let turned = |t: [f64; 3]| [[c, n, 0.0, 0.0], [-n, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [t[0], t[1], t[2], 1.0]];
+    let mut s = Session::default();
+    let (_, board) = created(&mut s, "Board");
+    let (_, header) = created(&mut s, "Header");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let mut doc = (*s.doc).clone();
+    doc.occurrences.iter_mut().find(|o| o.id == board).unwrap().transform = turned([50.0, 0.0, 0.0]);
+    doc.occurrences.iter_mut().find(|o| o.id == header).unwrap().transform = turned([0.0, 20.0, 0.0]);
+    (Session::new(solidcraft_doc::format::read(&doc.to_json()).unwrap()), board, header)
+}
+
+/// Moving Header to the design was refused as "the move exceeds the supported rigid coordinate
+/// range". It moves now, stays where it was, and the design opens again.
+#[test]
+fn a_part_nested_under_two_rounded_turns_moves_to_another_parent() {
+    let (mut s, board, header) = nested_under_two_rounded_turns();
+    let centre = |s: &mut Session, path: Value| {
+        run(s, "occurrence.properties", json!({"occurrence": header, "path": path}))["total"]["center_of_mass"].clone()
+    };
+    let before = centre(&mut s, json!([board, header]));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": header, "parent": "root"}));
+    let after = centre(&mut s, json!([header]));
+    for i in 0..3 {
+        assert!((after[i].as_f64().unwrap() - before[i].as_f64().unwrap()).abs() < 1e-3, "{after} != {before}");
+    }
+    assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
+}
+
+/// A sketch in Board on Header's plane Shelf was refused as "invalid construction plane capture
+/// frame". It is made on Shelf now, and the design opens again.
+#[test]
+fn a_sketch_takes_the_plane_of_a_part_nested_under_two_rounded_turns() {
+    let (mut s, _, _) = nested_under_two_rounded_turns();
+    run(&mut s, "component.activate", json!({"component": "Board"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "Shelf"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let plane = s.model.state().sketch(sketch).unwrap().plane;
+    assert!((plane.origin.z - 5.0).abs() < 1e-6 && plane.normal().z > 1.0 - 1e-6, "{plane:?}");
+    assert!(solidcraft_doc::format::read(&s.doc.to_json()).is_ok());
+}
+
 /// #22216: a joint on a placement's origin plane names it by the placement's path from the design
 /// (`o:4/origin/XY`). Moving the placement into another component kept that path, which no longer
 /// leads anywhere, and the joint stopped with "the placement no longer exists". The datum follows
@@ -2170,6 +2219,23 @@ fn mirror_parts() -> (Session, u64, u64) {
 fn placed(s: &mut Session, occurrence: u64) -> (Value, Value) {
     let r = run(s, "occurrence.properties", json!({"occurrence": occurrence}));
     (r["total"]["bbox"].clone(), r["total"]["center_of_mass"].clone())
+}
+
+/// A component name two components share is refused as ambiguous, with their ids, as other
+/// component commands refuse it; it used to say no component had that name.
+#[test]
+fn a_mirror_of_a_shared_component_name_says_it_is_shared() {
+    let (mut s, plate, _) = mirror_parts();
+    for c in s.doc_mut().components.iter_mut().filter(|c| c.name == "Bracket") {
+        c.name = "Plate".into();
+    }
+    let mut ids: Vec<u64> = s.doc.components.iter().filter(|c| c.name == "Plate").map(|c| c.id).collect();
+    ids.sort_unstable();
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    let e = s.execute("component.mirror", &json!({"components": ["Plate"], "plane": "YZ"})).unwrap_err().to_string();
+    assert!(e.contains(&format!("ambiguous component `Plate`; matching IDs: {}", ids.join(", "))), "{e}");
+    // The plate's own placement still names one of them.
+    run(&mut s, "component.mirror", json!({"components": [plate.to_string()], "plane": "YZ"}));
 }
 
 #[test]
@@ -2594,6 +2660,29 @@ fn occurrence_align_keeps_every_pick_and_reports_shared_definitions() {
     // A top-level-only alignment reports nothing shared.
     let r = run(&mut s, "occurrence.align", json!({"paths": [[b]], "from": [0, 0, 0], "to": [1, 0, 0]}));
     assert!(r.get("shared").is_none(), "{r}");
+}
+
+/// A length typed without a unit as a sum or a parameter (`1+1`, `w`) is read in its design's
+/// units. A component pasted into a design with other units keeps its size and its place.
+#[test]
+fn a_component_pasted_from_another_design_keeps_lengths_typed_without_a_unit() {
+    for (from, to, length) in [("in", "mm", "w"), ("in", "mm", "1+1"), ("mm", "in", "w"), ("mm", "in", "=w"), ("in", "cm", "w*2")] {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units": from}));
+        run(&mut source, "parameters.add", json!({"name": "w", "expression": "2", "unit": ""}));
+        let (part, occurrence) = created(&mut source, "Part");
+        run(&mut source, "component.activate", json!({"component": part}));
+        run(&mut source, "solid.box", json!({"length": length, "width": 1, "height": 1, "corner": ["w", 0, 0], "body_name": "Cube"}));
+        let was = source.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+        let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
+
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": to}));
+        s.foreign_copy = Some(std::sync::Arc::new(copy));
+        run(&mut s, "component.paste_from_design", json!({}));
+        let is = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+        assert!(was.min.dist(is.min) < 1e-6 && was.max.dist(is.max) < 1e-6, "{from} to {to}, {length}: {was:?} vs {is:?}");
+    }
 }
 
 /// A body copied in another design pastes here as an imported body: at the world coordinates it
@@ -3051,6 +3140,31 @@ fn an_expressed_move_follows_its_parameter_in_an_exploded_view() {
     at(centre(&mut s, occ), [1.0, 25.5, 0.5]);
 }
 
+/// #30315: a parameter that moves a part a shown view shows apart shifts the view's entry, which
+/// can then differ in its last bit from the view's placement worked out again, so the view no
+/// longer reads as shown; its placements are still display only, and a save keeps the cache.
+#[test]
+fn a_save_after_a_parameter_moves_a_part_under_a_shown_view_keeps_the_model_cache() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "dy", "expression": "10 mm"}));
+    let (_, occ) = created(&mut s, "Block");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": ["0 mm", "dy", 0]}));
+    run(&mut s, "component.create", json!({"name": "B", "parent": 0, "activate": false}));
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": occ, "translate": [0, 0.83, 0]}]}))["view"].as_u64().unwrap();
+    run(&mut s, "explode.show", json!({"view": view}));
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "17.77 mm"}));
+    assert!(s.uncaptured_moves().is_empty(), "{:?}", s.uncaptured_moves());
+    // The last bit depends on the platform's float results, so the mismatch is noted, not
+    // asserted: where the two agree, the save below must keep the cache all the same.
+    if crate::cmd::motion::shows_exploded_view(&s) {
+        eprintln!("note: on this platform the entry equals the view worked out again; the mismatch is not exercised");
+    }
+    crate::cmd::file::assert_a_shown_view_saves_the_assembled_cache(&mut s, "parameter");
+}
+
 /// A world-axes move keeps following along world axes after it is reparented under a turned parent.
 #[test]
 fn an_expressed_world_move_follows_along_world_axes_after_reparenting() {
@@ -3111,6 +3225,39 @@ fn expressed_block() -> (Session, u64) {
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "occurrence.ground", json!({"occurrence": occ, "grounded": false}));
     (s, occ)
+}
+
+/// `expressed_block` with 99,999 more placements of the block, each with its own x.
+fn many_blocks(s: &mut Session, occ: u64) {
+    let d = s.doc_mut();
+    let seed = d.occurrences.iter().find(|o| o.id == occ).unwrap().clone();
+    let mut id = d.next_id;
+    for k in 1..100_000 {
+        let mut o = seed.clone();
+        (o.id, o.name) = (id, format!("Block:{}", k + 1));
+        o.transform[3][0] = k as f64 * 3.0;
+        d.occurrences.push(o);
+        id += 1;
+    }
+    d.next_id = id;
+}
+
+/// A parameter that 100,000 placements are moved by moves each of them, found by its id from one
+/// look through the design: a look for each took 15 s of every refresh after the change.
+#[test]
+fn a_parameter_that_moves_every_placement_finds_each_once() {
+    let (mut s, occ) = expressed_block();
+    run(&mut s, "occurrence.move", json!({"occurrence": occ, "translate": ["0 mm", "dy", 0]}));
+    many_blocks(&mut s, occ);
+    let started = std::time::Instant::now();
+    run(&mut s, "parameters.change", json!({"name": "dy", "expression": "25 mm"}));
+    let took = started.elapsed();
+    assert_eq!(s.doc.occurrences.len(), 100_000);
+    for (k, o) in s.doc.occurrences.iter().enumerate() {
+        let t = o.transform[3];
+        assert!((t[0] - k as f64 * 3.0).abs() < 1e-9 && (t[1] - 25.0).abs() < 1e-9 && t[2].abs() < 1e-9, "{}: {t:?}", o.name);
+    }
+    assert!(took < std::time::Duration::from_secs(5), "the change took {took:?}");
 }
 
 /// #8192: the translation column of `occurrence.move`'s `matrix` takes length expressions, in

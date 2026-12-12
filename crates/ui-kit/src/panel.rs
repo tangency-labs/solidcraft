@@ -783,6 +783,12 @@ impl<'a> Panel<'a> {
         self
     }
 
+    /// Where a card with [`Self::grow_label`] publishes the card width its row of footer actions
+    /// needs in the current language (0 when it has no such row), for the host to widen it to.
+    pub fn actions_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("actions_width")
+    }
+
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
     /// leaves the primary action out (a card that only closes, e.g. Measure).
     pub fn actions(mut self, ok: &'a str, cancel: &'a str) -> Self {
@@ -1007,6 +1013,25 @@ impl<'a> Panel<'a> {
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
+            if let Some(key) = self.grow_key {
+                // Translated Cancel, Apply and Done wider than the card (#29323): the card width
+                // their one row needs is published beside the label growth, and the host widens
+                // the card to it. A card with its own left control or a pinned Apply keeps its width.
+                let needed = if top.is_none() && !pinned && left.is_none() {
+                    let chrome = (self.width - ui.available_width()).max(0.0);
+                    super::actions::footer_row_width(ui, self.ok, self.cancel, heading.apply_label) + chrome
+                } else {
+                    0.0
+                };
+                let key = Self::actions_width_key(key);
+                let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+                // Only a change the host acts on draws the frame again: a row that fits the card
+                // as it is asks for no second pass.
+                if (needed.max(self.width) - previous.max(self.width)).abs() > 0.5 {
+                    ui.ctx().request_discard("dialog actions width");
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(key, needed));
+            }
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
