@@ -623,6 +623,39 @@ fn rib_tool(
         Ok(wall)
     };
     let wall = run_side(n);
+    // The wall's end is straight across the plane, square to the curve. Where the curve ends on a
+    // wall of the part that is not square to it, that leaves a wedge of air between the rib and
+    // the wall (#31260): from the end's edge, `tip` to `tip + n * h`, the points where a run on
+    // in `dir` meets the body, so the outline follows the wall down to the floor. Only where the
+    // end touches the body; none when the end edge is in the open.
+    let end_fill = |tip: Vec2, h: f64, dir: Vec2| -> Vec<Vec2> {
+        // A curve often ends exactly on the wall's top edge, where a ray can slip past, so ask a
+        // hair down the end's edge. The rays meet the body's mesh, whose chords stand a little off a
+        // curved wall: reach past that.
+        let beside = tip + n * nudge.max(tol);
+        let touches = inside(beside, 0.0) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0).is_some();
+        if !touches || h <= tol {
+            return Vec::new();
+        }
+        const PARTS: usize = 16;
+        let mut out = Vec::new();
+        for i in 1..PARTS {
+            let p = tip + n * (h * i as f64 / PARTS as f64);
+            // A point already in the body, or no body within the edge's own length twice, adds none.
+            let Some((d, _)) = entry(p, dir, 2.0 * h, 0.0) else { continue };
+            if d > tol {
+                out.push(p + dir * d);
+            }
+        }
+        out
+    };
+    let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
+        let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
+        let k = along.len();
+        let dir1 = k.checked_sub(2).and_then(|i| (along[k - 1] - along[i]).normalized()).unwrap_or(chord);
+        let dir0 = (along[0] - along[1.min(k - 1)]).normalized().unwrap_or(chord * -1.0);
+        (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
+    };
     if symmetric {
         // Both sides, each to its own next face: one band about the curves, its ends square. A
         // side that faces no body stays on the curves, so the wall grows to the other alone.
@@ -651,7 +684,8 @@ fn rib_tool(
     let mut along: Vec<Vec2> = wall.iter().map(|(q, _)| *q).collect();
     along.dedup_by(|b, a| b.dist(*a) <= tol);
     let far: Vec<Vec2> = wall.iter().map(|(q, h)| *q + n * *h).collect();
-    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, drawn, &pts, &wall, n, tol) {
+    let fills = ends(&wall);
+    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, drawn, &pts, &wall, n, tol, &fills) {
         let (region, owners) = exact;
         // Spans of one free-form curve are one wall; lines and arcs join as Extrude's do.
         let one_curve = |s: &Seg2, t: &Seg2| {
@@ -665,7 +699,9 @@ fn rib_tool(
         return Ok(crate::lineage::ProfileRoles::swept(Some(ss), Some(&region)).tool(body, None));
     }
     let mut poly = along.clone();
+    poly.extend(fills.1.iter().copied());
     poly.extend(far.into_iter().rev());
+    poly.extend(fills.0.iter().rev().copied());
     let mut lp = Loop2::polygon(&poly);
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
@@ -695,6 +731,7 @@ fn exact_rib_outline(
     wall: &[(Vec2, f64)],
     n: Vec2,
     tol: f64,
+    fills: &(Vec<Vec2>, Vec<Vec2>),
 ) -> Option<(Region2, Vec<(Seg2, usize)>)> {
     let (start, end) = drawn?;
     let (tip0, tip1) = (*pts.first()?, *pts.last()?);
@@ -758,7 +795,9 @@ fn exact_rib_outline(
     let (near0, near1) = (tip0, tip1);
     let (far0, far1) = (near0 + n * h0, near1 + n * h1);
     let spare = lines + 2;
-    outline.push((Seg2::Line { a: near1, b: far1 }, spare));
+    // The end's edge, bent along the wall it meets where that is not square to the curve (#31260).
+    let edge1: Vec<Vec2> = std::iter::once(near1).chain(fills.1.iter().copied()).chain(std::iter::once(far1)).collect();
+    outline.extend(edge1.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
     if wall.iter().all(|(_, h)| (h - h0).abs() <= tol) {
         // The far side: the curves moved across by the one distance, run back. Its pieces of one
         // curve are one wall too; they keep apart from the near side's (indices past `spare`).
@@ -769,7 +808,8 @@ fn exact_rib_outline(
         back.dedup_by(|b, a| b.dist(*a) <= tol);
         outline.extend(back.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
     }
-    outline.push((Seg2::Line { a: far0, b: near0 }, spare));
+    let edge0: Vec<Vec2> = std::iter::once(far0).chain(fills.0.iter().rev().copied()).chain(std::iter::once(near0)).collect();
+    outline.extend(edge0.windows(2).map(|w| (Seg2::Line { a: w[0], b: w[1] }, spare)));
     outline.retain(|(seg, _)| seg.start().dist(seg.end()) > tol || !matches!(seg, Seg2::Line { .. }));
     let mut lp = Loop2 { segs: outline.iter().map(|(seg, _)| *seg).collect() };
     if lp.signed_area() < 0.0 {
