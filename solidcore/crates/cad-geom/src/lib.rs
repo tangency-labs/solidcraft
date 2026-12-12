@@ -28,6 +28,7 @@ pub mod frame;
 pub mod hash;
 pub mod interval;
 pub mod lean_geom;
+pub mod loop_lines;
 pub mod mass;
 pub mod mesh_qualification;
 pub mod numbered;
