@@ -1293,8 +1293,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     let name = str_(p, "name");
     // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
     // one with a control character leaves a design that does not save once an Emboss keeps it.
-    let mut given_names =
-        str_(p, "body_name").into_iter().chain(p.get("body_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    // `body_names` takes one name as well as a list, so both forms are checked.
+    // A value of the wrong type is refused where the names are read below, after the other
+    // parameters, so which error comes first does not change.
+    let given = string_list(UNKNOWN_COMMAND, p, "body_names").unwrap_or_default();
+    let mut given_names = str_(p, "body_name").into_iter().chain(given.iter().map(String::as_str));
     if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
         return Err(EngineError::Other(format!(
             "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
