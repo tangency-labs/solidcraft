@@ -249,6 +249,19 @@ const fn other(s: SrfIndex) -> SrfIndex {
 }
 
 impl SurfaceIntersector<'_> {
+    /// Certifies that the two normals are transverse in a ball containing both evaluations.
+    fn certified_crossing_at(&self, first: Point3, second: Point3) -> bool {
+        let centre = (first + second) / 2.0;
+        let radius = centre.distance(first).max(centre.distance(second));
+        crate::surface::normal_cone::crossing_line_in_ball(
+            self.surface(SrfIndex::First),
+            self.surface(SrfIndex::Second),
+            centre,
+            radius,
+        )
+        .is_some()
+    }
+
     /// Disjointness and grazing test from the boundary bounding planes of both
     /// surfaces (`DoBoundaryPlaneTest`). Only B-spline surfaces (and planes, a
     /// B-spline kind upstream) have control polygons; for other kinds the answer is
@@ -626,6 +639,7 @@ impl SurfaceIntersector<'_> {
         // init deviation with max distance between CrvPos and SurfacePoints
         point.deviation = point.crv_pos().distance(point.srf_pos(SrfIndex::First));
 
+        let mut parallel_tol = self.start_parallel_tol_radians;
         // 3. for Points which are NOT already marked SM_IP_SINGULARITY
         if point.point_type != IntersectionPointType::Singularity {
             // assume crossing and compute the curve tangent direction
@@ -673,10 +687,23 @@ impl SurfaceIntersector<'_> {
                 }
             }
 
+            // A seed uses the start tolerance because it has no incoming branch. When
+            // continuing a crossing, disjoint normal cones about the two corrected
+            // surface points rule out a tangency even below that start tolerance.
+            if point.tangent_plane_angle_rad < parallel_tol
+                && previous.is_some_and(|p| p.point_type == IntersectionPointType::Crossing)
+                && self.certified_crossing_at(
+                    point.srf_pos(SrfIndex::First),
+                    point.srf_pos(SrfIndex::Second),
+                )
+            {
+                parallel_tol = self.stepping_parallel_tol_radians;
+            }
+
             // 4. a very small tangent plane angle or curve tangent: a surface pole, or
             //    running into or along a tangent intersection
-            if point.tangent_plane_angle_rad < self.start_parallel_tol_radians
-                || point.crv_deriv().length() < self.start_parallel_tol_radians
+            if point.tangent_plane_angle_rad < parallel_tol
+                || point.crv_deriv().length() < parallel_tol
                 || previous.is_some_and(|p| p.point_type == IntersectionPointType::TangentCurve)
             {
                 let at_singularity = match previous {
@@ -724,7 +751,7 @@ impl SurfaceIntersector<'_> {
 
         // if xSectTangent length is still bad, we have a TangentPoint intersection
         let tangent_length = point.crv_deriv().length();
-        if tangent_length < self.start_parallel_tol_radians {
+        if tangent_length < parallel_tol {
             point.point_type = IntersectionPointType::TangentPoint;
             return Ok(());
         }
@@ -806,6 +833,13 @@ impl SurfaceIntersector<'_> {
                     // the values of the parallel point (no previous point: no
                     // further recursion)
                     let uvs_found = [Point2::new(a, b), Point2::new(c, d)];
+                    let [first, second] = uvs_found;
+                    if self.certified_crossing_at(
+                        self.surface(SrfIndex::First).evaluate_point(k, first)?,
+                        self.surface(SrfIndex::Second).evaluate_point(k, second)?,
+                    ) {
+                        return Ok(());
+                    }
                     point.point_type = IntersectionPointType::Unknown;
                     self.compute_point_values(k, uvs_found, point, None, None)?;
 
@@ -815,7 +849,7 @@ impl SurfaceIntersector<'_> {
                         drop_crv_deriv(point)?;
                     }
                 } else if point.point_type == IntersectionPointType::Crossing
-                    && point.tangent_plane_angle_rad < self.start_parallel_tol_radians
+                    && point.tangent_plane_angle_rad < parallel_tol
                 {
                     // the surfaces are tangent: take the previous curve tangent
                     // (unitized, status ignored) and recompute the UV tangents
