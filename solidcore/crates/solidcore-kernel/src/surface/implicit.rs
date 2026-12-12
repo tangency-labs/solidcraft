@@ -294,6 +294,11 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
     every_patch_on(form, c, OP_CONIC)
 }
 
+/// The least subnormal double, 2^-1074: a product that underflows is off by at most half of
+/// it, an error no bound relative to the result holds (Higham, Accuracy and Stability of
+/// Numerical Algorithms, 2002, §2.1, the model with underflow).
+const UNDERFLOW: f64 = 5e-324;
+
 /// The highest degree each way [`lies_on_conic`] certifies: a conic sweep's or turn's own
 /// degrees (2, 1) or (2, 2), elevated twice.
 const CONIC_DEGREE_MAX: usize = 4;
@@ -508,54 +513,224 @@ impl ConicSection {
 
 /// `|F| / |grad F|` of `t_1^2 - 4 w^2 t_0 t_2` from the barycentric coordinates `t` and their
 /// gradients `g` ([`ConicSection::distance`]).
+///
+/// Worked out in [`Wide`] numbers, each with its binary exponent kept apart from the double, so
+/// no product, sum or quotient over- or underflows whatever the weight, the forms or the query:
+/// a subnormal weight (1e-310) or `f64::MIN_POSITIVE` keeps its exponent in `4 w^2`, and a
+/// gradient term that `t` multiplies by zero sets no scale for the others (forms of 2^1020
+/// beside 2^-10). Only the final quotient is rounded to a double (#30695 review). Each term
+/// keeps the rounding of one double operation, as before.
 fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
-    // A weight whose `4 w^2` under- or overflows (1e-170, 1e170): `F / k` and `grad F / k`
-    // have the same quotient, and are `F` and `grad F` of `t_1 / 2w` and its gradient with
-    // `k = 1` (weight 1/2), so the weight's exponent goes into `t_1` instead of being lost
-    // (#30695 review).
-    if !(4.0 * weight * weight).is_normal() && weight.is_normal() {
-        // Divided by `w` first and then halved: `2 w` itself overflows past about 9e307.
-        let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
-        return first_order(
-            [t0, t1 / weight / 2.0, t2],
-            [g0, g1 / weight / 2.0, g2],
-            0.5,
-        );
+    let finite = |v: &Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !(t.iter().all(|x| x.is_finite()) && g.iter().all(finite) && weight.is_finite()) {
+        return f64::INFINITY;
     }
-    // `t` and `g` are each scaled by a power of two near their largest term, `a` and `b`,
-    // exactly, so no product over- or underflows: forms of 1e250 against a query of 1e-170
-    // put `t` near 1e80 and `g` near 1e250, which one common factor cannot bring both to 1
-    // (#30695 review). `F` scales by `a^2` and `grad F` by `a b`, so the quotient by `a / b`,
-    // which is divided out.
-    let largest_t = t.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-    let largest_g = g.iter().fold(0.0_f64, |m, v| {
-        m.max(v.x.abs().max(v.y.abs()).max(v.z.abs()))
-    });
-    let (a, b) = (scale_for(largest_t), scale_for(largest_g));
-    match first_order_at(t.map(|x| x * a), g.map(|v| v * b), weight) {
-        Some((f, grad)) if grad > 0.0 => f / grad * (b / a),
-        // no gradient: `F` itself, unscaled
-        Some((f, _)) => f / a / a,
-        None => f64::INFINITY,
+    let ([t0, t1, t2], [g0, g1, g2]) = (t.map(Wide::of), g.map(WideVec::of));
+    let w = Wide::of(weight);
+    let k = Wide::of(4.0).mul(w).mul(w);
+    let f = t1.mul(t1).sub(k.mul(t0).mul(t2)).abs();
+    // grad F = 2 t_1 g_1 - k (t_2 g_0 + t_0 g_2)
+    let gradient = WideVec::sum([
+        g1.scale(Wide::of(2.0).mul(t1)),
+        g0.scale(k.mul(t2).neg()),
+        g2.scale(k.mul(t0).neg()),
+    ]);
+    let grad = gradient.length();
+    if grad.m == 0.0 {
+        // no gradient: `F` itself
+        return f.value();
+    }
+    f.div(grad).value()
+}
+
+/// A number `m 2^e` with `|m|` in [1, 2), or zero (`m` 0, `e` 0): [`first_order`]'s terms with
+/// their exponents kept apart, as in counting-mode arithmetic (Hauser, "Handling floating-point
+/// exceptions in numeric programs", ACM TOPLAS 18(2), 1996), so they never leave the range of
+/// a double before the last step.
+#[derive(Debug, Clone, Copy)]
+struct Wide {
+    m: f64,
+    e: i32,
+}
+
+impl Wide {
+    /// `x`, exactly; a value that is not finite is kept as it is.
+    fn of(x: f64) -> Self {
+        let (m, e) = split(x);
+        Self { m, e }
+    }
+
+    /// `m 2^e` brought back to the form (`m` may be any finite double).
+    fn normal(m: f64, e: i32) -> Self {
+        let w = Self::of(m);
+        if w.m == 0.0 {
+            return Self { m: 0.0, e: 0 };
+        }
+        Self {
+            m: w.m,
+            e: w.e.saturating_add(e),
+        }
+    }
+
+    fn mul(self, o: Self) -> Self {
+        Self::normal(self.m * o.m, self.e.saturating_add(o.e))
+    }
+
+    /// `self / o` for a nonzero `o`.
+    fn div(self, o: Self) -> Self {
+        Self::normal(self.m / o.m, self.e.saturating_sub(o.e))
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            m: -self.m,
+            e: self.e,
+        }
+    }
+
+    fn abs(self) -> Self {
+        Self {
+            m: self.m.abs(),
+            e: self.e,
+        }
+    }
+
+    /// `self - o`, both brought to the larger exponent first: the smaller loses only what
+    /// falls below the larger's last bit, as in a plain subtraction.
+    fn sub(self, o: Self) -> Self {
+        if o.m == 0.0 {
+            return self;
+        }
+        if self.m == 0.0 {
+            return o.neg();
+        }
+        let top = self.e.max(o.e);
+        Self::normal(
+            ldexp(self.m, self.e.saturating_sub(top)) - ldexp(o.m, o.e.saturating_sub(top)),
+            top,
+        )
+    }
+
+    /// The double nearest, infinite or zero where the value leaves the range.
+    fn value(self) -> f64 {
+        ldexp(self.m, self.e)
     }
 }
 
-/// `|F|` and `|grad F|` of [`first_order`]'s terms; `None` where either overflows.
-fn first_order_at(t: [f64; 3], g: [Vec3; 3], weight: f64) -> Option<(f64, f64)> {
-    let k = 4.0 * weight * weight;
-    let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
-    let f = t1 * t1 - k * t0 * t2;
-    let gradient = g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k;
-    // a component that overflowed is no zero gradient (#30695 review)
-    if !(gradient.x.is_finite() && gradient.y.is_finite() && gradient.z.is_finite()) {
-        return None;
+/// A vector `v 2^e` whose largest component is in [1, 2) in size, or the zero vector: the
+/// gradients of [`first_order`], with their exponent kept apart as [`Wide`]'s.
+#[derive(Debug, Clone, Copy)]
+struct WideVec {
+    v: Vec3,
+    e: i32,
+}
+
+impl WideVec {
+    /// `v` scaled by the power of two of its largest component, exactly except for a
+    /// component more than 2^1022 times smaller, which keeps the rounding of a subnormal.
+    fn of(v: Vec3) -> Self {
+        let largest = v.x.abs().max(v.y.abs()).max(v.z.abs());
+        if largest == 0.0 {
+            return Self {
+                v: Vec3::ZERO,
+                e: 0,
+            };
+        }
+        let (_, e) = split(largest);
+        let down = |x: f64| ldexp(x, e.saturating_neg());
+        Self {
+            v: Vec3::new(down(v.x), down(v.y), down(v.z)),
+            e,
+        }
     }
-    // scaled, so components past sqrt(f64::MAX) do not overflow the norm (#30689 review)
-    let grad = gradient.length_and_unit().map_or(0.0, |(length, _)| length);
-    if !(f.is_finite() && grad.is_finite()) {
-        return None;
+
+    fn is_zero(self) -> bool {
+        self.v.x == 0.0 && self.v.y == 0.0 && self.v.z == 0.0
     }
-    Some((f.abs(), grad))
+
+    /// `s self`.
+    fn scale(self, s: Wide) -> Self {
+        let w = Self::of(self.v * s.m);
+        if w.is_zero() {
+            return w;
+        }
+        Self {
+            v: w.v,
+            e: w.e.saturating_add(self.e).saturating_add(s.e),
+        }
+    }
+
+    /// The sum of `terms`, each brought to the largest exponent among the nonzero ones, so a
+    /// term that is zero (its `t` is 0) does not set the scale of the others.
+    fn sum(terms: [Self; 3]) -> Self {
+        let Some(top) = terms.iter().filter(|w| !w.is_zero()).map(|w| w.e).max() else {
+            return Self {
+                v: Vec3::ZERO,
+                e: 0,
+            };
+        };
+        let total = terms.iter().fold(Vec3::ZERO, |acc, w| {
+            let d = w.e.saturating_sub(top);
+            acc + Vec3::new(ldexp(w.v.x, d), ldexp(w.v.y, d), ldexp(w.v.z, d))
+        });
+        let w = Self::of(total);
+        if w.is_zero() {
+            return w;
+        }
+        Self {
+            v: w.v,
+            e: w.e.saturating_add(top),
+        }
+    }
+
+    /// Its length: the components are at most a few in size, so their squares neither
+    /// overflow nor, beside the largest, lose more than rounding.
+    fn length(self) -> Wide {
+        Wide::normal(self.v.length(), self.e)
+    }
+}
+
+/// `x` as `(m, e)` with `x = m 2^e` and `|m|` in [1, 2), exactly, subnormals included; `(x, 0)`
+/// for zero or a value that is not finite.
+fn split(x: f64) -> (f64, i32) {
+    if x == 0.0 || !x.is_finite() {
+        return (x, 0);
+    }
+    if !x.is_normal() {
+        // 2^64 brings every subnormal to a normal double, exactly
+        let (m, e) = split(x * pow2(64));
+        return (m, e.saturating_sub(64));
+    }
+    let bits = x.to_bits();
+    let field = i32::try_from((bits >> 52) & 0x7ff).unwrap_or(1023);
+    let m = f64::from_bits((bits & !(0x7ff_u64 << 52)) | (1023_u64 << 52));
+    (m, field.saturating_sub(1023))
+}
+
+/// `m 2^e`, by steps of 2^1000 that are exact while the result is in range, so it is rounded
+/// once, where it leaves the normal range (to a subnormal, zero or infinity).
+fn ldexp(m: f64, e: i32) -> f64 {
+    let (mut m, mut e) = (m, e);
+    while e > 1000 && m.is_finite() && m != 0.0 {
+        m *= pow2(1000);
+        e = e.saturating_sub(1000);
+    }
+    while e < -1000 && m != 0.0 {
+        m *= pow2(-1000);
+        e = e.saturating_add(1000);
+    }
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    m * pow2(e)
+}
+
+/// `2^e` for `e` in [-1022, 1023], exactly; 1 outside it (never asked for by [`ldexp`]).
+fn pow2(e: i32) -> f64 {
+    match u64::try_from(e.saturating_add(1023)) {
+        Ok(field) if (1..=2046).contains(&field) => f64::from_bits(field << 52),
+        _ => 1.0,
+    }
 }
 
 impl PatchEquation for ConicSection {
@@ -809,19 +984,6 @@ fn level_with(points: &[&crate::nurbs::math::CPoint], origin: Vec3, axis: Vec3) 
     (middle.is_finite() && middle.abs() > 4.0 * (high - low)).then_some(middle)
 }
 
-/// A power of two that brings `largest` near 1: [`power_of_two_near`] of its reciprocal, or,
-/// where that reciprocal overflows (a subnormal `largest`, such as `1 / 2w` at a weight of
-/// 1e308), the reciprocal of the power of two near `largest` itself, which is exact (#30695
-/// review). 1 for zero or a value that is not finite, as before.
-fn scale_for(largest: f64) -> f64 {
-    let r = 1.0 / largest;
-    if r.is_finite() || !(largest.is_finite() && largest > 0.0) {
-        power_of_two_near(r)
-    } else {
-        1.0 / power_of_two_near(largest)
-    }
-}
-
 /// `2^e` nearest `x` from below for a positive finite `x`, else 1: a scale that rounds nothing.
 fn power_of_two_near(x: f64) -> f64 {
     if !(x.is_finite() && x > 0.0) {
@@ -869,8 +1031,11 @@ impl Scalar {
 
     fn mul(self, o: Self) -> Self {
         let v = self.v * o.v;
+        // a product that underflows is off by up to half the least subnormal, which no
+        // relative bound holds (#30695 review): [`UNDERFLOW`] per product
         let r = (self.v.abs() * o.r + self.r * o.v.abs() + self.r * o.r + gamma(1) * v.abs())
-            * (1.0 + gamma(4));
+            * (1.0 + gamma(4))
+            + 4.0 * UNDERFLOW;
         Self { v, r }
     }
 
@@ -936,11 +1101,15 @@ impl Bounded {
         let size = a.mul(&b);
         let n = (self.v.p + 1) * (self.v.q + 1) * (o.v.p + 1) * (o.v.q + 1) + 64;
         let g = gamma(n);
+        // each of the up to `n` products of a coefficient and of its carried bound may
+        // underflow, off by up to [`UNDERFLOW`] each, which no relative bound holds: a residual
+        // whose products all underflow read 0 within 0, though it was not 0 (#30695 review)
+        let eta = 4.0 * UNDERFLOW * f64::from(u32::try_from(n).unwrap_or(u32::MAX));
         let r = carried
             .c
             .iter()
             .zip(&size.c)
-            .map(|(c, m)| (c + g * m) * (1.0 + g))
+            .map(|(c, m)| (c + g * m) * (1.0 + g) + eta)
             .collect();
         Self { v, r }
     }
@@ -958,7 +1127,7 @@ impl Bounded {
                 let size = (a.v * x).abs() + (b.v * y).abs();
                 let carried =
                     a.v.abs() * rx + a.r * (x.abs() + rx) + b.v.abs() * ry + b.r * (y.abs() + ry);
-                (carried + gamma(3) * size) * (1.0 + gamma(4))
+                (carried + gamma(3) * size) * (1.0 + gamma(4)) + 8.0 * UNDERFLOW
             })
             .collect();
         Self { v, r }
@@ -5671,6 +5840,87 @@ mod tests {
                 "weight {weight:e}: {d} against {want}"
             );
         }
+    }
+
+    /// #30695 review: the unit sweep of the test above at weights whose `4 w^2` is far below
+    /// the doubles: a subnormal weight (1e-310) and `f64::MIN_POSITIVE`. The estimate at
+    /// (0.5, 0.5, 0) is sqrt(2) / 4 at any weight; with a subnormal weight the old rescale was
+    /// skipped and it read 0.
+    #[test]
+    fn a_sweep_s_distance_holds_at_a_subnormal_weight() {
+        for weight in [1e-310, f64::MIN_POSITIVE] {
+            let sweep = ConicSection::Sweep {
+                origin: Vec3::ZERO,
+                forms: [
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(-1.0, -1.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ],
+                offsets: [0.0, 1.0, 0.0],
+                weight,
+            };
+            let d = sweep.distance(Vec3::new(0.5, 0.5, 0.0));
+            let want = std::f64::consts::SQRT_2 / 4.0;
+            assert!(
+                (d - want).abs() < 1e-12,
+                "weight {weight:e}: {d} against {want}"
+            );
+        }
+    }
+
+    /// #30695 review: where `t_0 = t_2 = 0`, `F = t_1^2` and `grad F = 2 t_1 g_1`, so the
+    /// estimate is `|t_1| / (2 |g_1|)` whatever the weight and the other forms. The sweep
+    /// `8x`, `1 - 8x - 8y`, `8y` at the origin, weight `f64::MIN_POSITIVE`: 1 / (16 sqrt 2);
+    /// the middle gradient divided by the weight overflowed, and the estimate was infinite.
+    /// The sweep `A x`, `B y`, `1 - A x - B y` with `A = 2^1020`, `B = 2^-10` at (0, 1024, 0),
+    /// weight 1/2: 1 / (2 B) = 512; the inactive forms of 2^1020 set the gradient's scale, the
+    /// quotient overflowed, and the estimate was infinite.
+    #[test]
+    fn a_sweep_s_distance_holds_beside_inactive_forms_of_any_size() {
+        let tiny = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(8.0, 0.0, 0.0),
+                Vec3::new(-8.0, -8.0, 0.0),
+                Vec3::new(0.0, 8.0, 0.0),
+            ],
+            offsets: [0.0, 1.0, 0.0],
+            weight: f64::MIN_POSITIVE,
+        };
+        let d = tiny.distance(Vec3::ZERO);
+        let want = 1.0 / (16.0 * std::f64::consts::SQRT_2);
+        assert!(
+            (d - want).abs() < 1e-15,
+            "weight MIN_POSITIVE: {d} against {want}"
+        );
+
+        let (big, small) = (det::powi(2.0, 1020), det::powi(2.0, -10));
+        let wide = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(big, 0.0, 0.0),
+                Vec3::new(0.0, small, 0.0),
+                Vec3::new(-big, -small, 0.0),
+            ],
+            offsets: [0.0, 0.0, 1.0],
+            weight: 0.5,
+        };
+        let d = wide.distance(Vec3::new(0.0, 1024.0, 0.0));
+        assert!(
+            (d - 512.0).abs() < 1e-9,
+            "forms of 2^1020 beside 2^-10: {d}"
+        );
+    }
+
+    /// #30695 review: a product that underflows is off by up to half the least subnormal,
+    /// which a bound relative to the result does not hold. 1e-170 squared rounds to 0 while
+    /// it is 1e-340: its bound must cover that, or a residual whose products all underflow
+    /// reads 0 within 0. Before, the bound was 0.
+    #[test]
+    fn a_product_that_underflows_keeps_its_error_in_its_bound() {
+        let d = Scalar::exact(1e-170).mul(Scalar::exact(1e-170));
+        assert_eq!(d.v, 0.0);
+        assert!(d.r >= UNDERFLOW, "bound {:e}", d.r);
     }
 
     /// #30695 review: the unit quarter `x`, `1 - x - y`, `y` of weight sqrt(1/2) swept 1
