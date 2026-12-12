@@ -5197,15 +5197,15 @@ fn polygon_corners_a_hair_off_a_circle_share_their_sides_with_the_segments() {
         assert_eq!(merged[0].holes.len(), 1, "{case}: {:?}", merged[0].holes.iter().map(|h| h.signed_area()).collect::<Vec<_>>());
         let hole = -merged[0].holes[0].signed_area();
         let want = if radius > 10.00005 {
-            let phi = PI / n - (radius * (PI / n).cos() / r).acos();
-            PI * r * r + n * (radius * r * phi.sin() - r * r * phi)
+            let phi = PI / n - (radius * (PI / n).det_cos() / r).det_acos();
+            PI * r * r + n * (radius * r * phi.det_sin() - r * r * phi)
         } else {
             PI * r * r
         };
         assert!((hole - want).abs() < 1e-9, "{case}: hole area {hole}, want {want}");
         if (radius - r).abs() <= 3e-6 {
             let polygon = profile_at_point(&ps, v(0.0, 0.0)).unwrap();
-            let inscribed = n / 2.0 * r * r * (2.0 * PI / n).sin();
+            let inscribed = n / 2.0 * r * r * (2.0 * PI / n).det_sin();
             assert!((ps[polygon].area - inscribed).abs() < 1e-9, "{case}: polygon area {}, want {inscribed}", ps[polygon].area);
         }
     }

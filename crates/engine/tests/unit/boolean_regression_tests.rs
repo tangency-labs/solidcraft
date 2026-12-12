@@ -402,9 +402,9 @@ fn a_hole_drawn_as_a_circle_with_a_polygon_a_hair_off_it_extrudes_as_one_hole() 
         let counts = (body.face_count(), body.edge_count(), body.vertex_count());
         let (hole, want_counts) = if radius > 10.00005 {
             let n = f64::from(sides);
-            let phi = pi / n - (radius * (pi / n).cos() / r).acos();
+            let phi = pi / n - (radius * (pi / n).det_cos() / r).det_acos();
             // The box's 6 faces and 48 hole walls; 12 + 2 x 48 rim edges + 48 wall edges; 8 + 2 x 48 corners.
-            (pi * r * r + n * (radius * r * phi.sin() - r * r * phi), (54, 156, 104))
+            (pi * r * r + n * (radius * r * phi.det_sin() - r * r * phi), (54, 156, 104))
         } else {
             // A plate with one round hole: the box's 6 faces and the hole's wall; its 12 edges, the
             // hole's two rims and the wall's seam; its 8 corners and a vertex on each rim.
