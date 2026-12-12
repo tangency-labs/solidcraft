@@ -1012,6 +1012,14 @@ pub(crate) fn vertical_features(app: &mut SolveApp, ui: &mut egui::Ui, names: bo
     if let Some(active) = &drag {
         ui.ctx().set_cursor_icon(if matches!(active, Drag::Marker) { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::Grabbing });
     }
+    // A drag held near the list's top or bottom edge scrolls it, so a feature or the marker can be
+    // dropped where it was out of view (#30727), as on the History bar (#28536).
+    if drag.is_some()
+        && let Some(p) = pointer
+        && crate::ui_kit::in_held_drag_reach(ui, p)
+    {
+        crate::ui_kit::held_drag_scroll(ui, p, true);
+    }
     // The marker dropped where it already is needs no bar: the marker shows the spot.
     if let (Some(active), Some(pointer)) = (drag.as_ref(), pointer)
         && among_features(pointer.y)
@@ -1220,6 +1228,8 @@ fn feature_row_body(
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
     let display_name = crate::i18n::tr_name(name);
+    // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
+    let display_name = matches!(kind, TimelineKind::Sketch).then(|| rows.sketch_states.marked(id, &display_name)).flatten().unwrap_or(display_name);
     crate::ui_kit::HistoryChip {
         icon,
         name: &display_name,
@@ -2281,6 +2291,38 @@ mod tests {
 
     fn extrude(h: &mut Harness, sketch: &str, name: &str, operation: &str) {
         h.app.run("solid.extrude", json!({"sketch": sketch, "distance": 5, "operation": operation, "name": name, "body_name": name})).unwrap();
+    }
+
+    /// #30727: a feature dragged to the bottom of a side History longer than its panel and held
+    /// there scrolls the list, as the History bar does (#28536), so it can be dropped where it was
+    /// out of view.
+    #[test]
+    fn a_drag_held_at_the_bottom_of_the_side_history_scrolls_it() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("view.history_layout", json!({"dock":"left"})).unwrap();
+        for i in 0..60 {
+            h.app.run("construct.plane.offset", json!({"base": "XY", "offset": i + 1, "name": format!("P{i:02}")})).unwrap();
+        }
+        h.settle();
+        let card = crate::scenario::rect_of("history:vertical").unwrap();
+        // The wheel brings the list back to its start.
+        for _ in 0..4 {
+            h.call("ui.scroll", json!({"x": card.center().x, "y": card.center().y, "delta": 100000.0}));
+            h.frames(4);
+        }
+        let first = in_history("timeline:P00").expect("the list shows its first feature");
+        assert!(in_history("timeline:P59").is_none(), "the list is longer than its panel");
+        let end = egui::pos2(first.x, card.bottom() - 2.0);
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(first), button(true, first)]);
+        h.frame_with(vec![egui::Event::PointerMoved(first + egui::vec2(0.0, 20.0))]);
+        h.frame_with(vec![egui::Event::PointerMoved(end)]);
+        h.frames(240);
+        h.frame_with(vec![button(false, end)]);
+        h.settle();
+        let at = h.app.session.doc.features.iter().position(|f| f.name == "P00").unwrap();
+        assert!(at >= 50, "held at the bottom, the list scrolls down and the drop lands there: P00 at {at}");
     }
 
     /// The History at the left, wide enough for names, with Sketches: Under their feature (#6489).

@@ -100,7 +100,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "read_only?: bool (a design: saving to its own file is refused, file.save_as keeps the changes elsewhere; read_only: true sets a clean already-open tab read-only when reused, or opens a separate tab if it has unsaved edits); ",
             "linked_bodies?: all|folder (a design saved without the bodies of its linked designs and STEP files, file.save's `linked_bodies: false`: which linked files are read for them as it opens; default all; folder: only files in the design's own folder or below it, and the other links have no bodies until component.update_links reads them; warnings name each link not read); ",
             "verify?: bool (default false: a design's signature is checked and reported, `signature`) → open_elsewhere: {host, user, app, opened} when another SolidCraft has the design open (its lock file is fresh); ",
-            "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving",
+            "newer_file: {format, reads_up_to, unknown_changes, not_understood, notice} and warnings when a newer SolidCraft saved it: it opens all the same, and what this version can't read is named there and kept by saving; ",
+            "print_faces_left_out: the bodies the opened design shows, by their shown names, whose print faces (body.print_face) the file held and the design opened without, because they are not kept (the app's Keep print faces preference, off by default); empty otherwise",
         )),
     CommandSpec::new("file.revert_saved", "Revert to Saved", crate::checked!("file.revert_saved", revert_saved))
         .any_part()
@@ -167,7 +168,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
             "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed; ",
-            "also_export?: [stl|3mf|step] (once the design is written, also export it beside the design file with the same base name, part.sc → part.stl, part.3mf, part.step, as file.export with nothing selected and its default options; an existing file of that name is replaced, each written atomically; default: the design's own choice, its `also_export` property set in Design Properties or with document.metadata.set, none when it has none; [] writes none; an export that fails does not fail the save → also_exported: [{format, path, error?}]; a design with no bodies writes none)",
+            "also_export?: [stl|3mf|step] (once the design is written, also export it beside the design file with the same base name, part.sc → part.stl, part.3mf, part.step, as file.export with nothing selected and its default options; an existing file of that name is replaced, each written atomically; default: the design's own choice, its `also_export` property set in Design Properties or with document.metadata.set, none when it has none; [] writes none; an export that fails does not fail the save → also_exported: [{format, path, error?}]; a design with no bodies writes none); ",
+            "→ print_faces_left_out: the bodies the design shows, by their shown names, whose print faces the file was written without, because they are not kept (the app's Keep print faces preference, off by default; the design keeps them); empty otherwise",
         )),
     CommandSpec::new("file.save_as", "Save As", crate::checked!("file.save_as", save_as)).any_part()
         .icon("save")
@@ -185,7 +187,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save); ",
-            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported)",
+            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported) → print_faces_left_out as file.save",
         )),
     CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
         .icon("save")
@@ -2935,10 +2937,14 @@ fn opened_design(
     // A design saved with print faces (by an older version, or with them kept) opens without
     // them when they are not kept (#11512). The rest of it opens as saved, and dropping them is
     // neither an unsaved change nor a step to undo.
-    if !s.keep_print_faces && !s.doc.print_faces.is_empty() {
+    let print_faces_left_out: Vec<String> = if !s.keep_print_faces && !s.doc.print_faces.is_empty() {
+        let left_out = super::print_face::bodies_with_print_faces(s);
         s.doc_mut().print_faces.clear();
         s.mark_saved();
-    }
+        left_out
+    } else {
+        Vec::new()
+    };
     // A saved model another build computed: a body the rebuild changed is kept as it was saved.
     let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
     // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
@@ -2985,6 +2991,7 @@ fn opened_design(
             stale_lock,
         ),
         link_warning: checked.link_warning,
+        print_faces_left_out,
         signature: s.provenance.as_ref().map(signature_report),
         drawing_file: None,
         param_warnings: Vec::new(),
@@ -3637,6 +3644,8 @@ fn write_bytes(
         warnings: cache_not_saved.as_ref().map(|message| vec![message.clone()]),
         link_warning: None,
         cache_not_saved,
+        // The file's copy left them out (`design_at`); the session keeps them (#11512).
+        print_faces_left_out: if s.keep_print_faces { Vec::new() } else { super::print_face::bodies_with_print_faces(s) },
         not_kept: None,
         param_warnings: Vec::new(),
         signature,
@@ -8737,6 +8746,159 @@ Shape { geometry Box { size 2 2 2 } }",
         steps.finish(&mut stepped).unwrap();
         assert!(!stepped.rechecking());
         assert_eq!(stepped.doc.features.len(), 4, "the body is kept as saved");
+    }
+
+    /// A design saved by another build while a 3D sketch's wire solve failed (`report.wires.ok`
+    /// not `true`) re-solves that 3D sketch and rebuilds downstream features on open (both in a
+    /// window's background rebuild and in a scripted open), even though sketches carry an empty
+    /// kernel result tag (`results: {}`).
+    #[test]
+    fn a_design_saved_with_a_failing_3d_wire_report_resolves_on_open() {
+        use solidcraft_geom::Vec3Geom as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute(
+            "solid.box",
+            &json!({"length": 60, "width": 20, "height": 10, "corner": [-30, -30, -40], "operation": "new", "body_name": "BaseBox"}),
+        )
+        .unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -25, -5], "operation": "new", "body_name": "ArmBox"}))
+            .unwrap();
+        s.execute("component.create", &json!({"name": "Base", "grounded": true, "activate": false})).unwrap();
+        s.execute("component.move_bodies", &json!({"bodies": ["BaseBox"], "component": "Base"})).unwrap();
+        s.execute("component.create", &json!({"name": "Arm", "activate": false})).unwrap();
+        s.execute("component.move_bodies", &json!({"bodies": ["ArmBox"], "component": "Arm"})).unwrap();
+        s.execute(
+            "joint.create",
+            &json!({
+                "type": "revolute",
+                "name": "Hinge",
+                "flip": true,
+                "limits": [[-10, 100]],
+                "a": {"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 1, 0]},
+                "b": {"occurrence": "Arm:1", "point": [0, 0, 0], "z": [0, 1, 0]}
+            }),
+        )
+        .unwrap();
+        s.execute("component.activate", &json!({"component": "Arm"})).unwrap();
+        s.execute("sketch.create3d", &json!({"name": "Mk_arm"})).unwrap();
+        s.execute("sketch.point3d", &json!({"point": [0, 0, -10]})).unwrap();
+        s.execute("sketch.point3d", &json!({"point": [0, 0, -20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "Base"})).unwrap();
+        s.execute("sketch.create3d", &json!({"name": "Mk_base"})).unwrap();
+        s.execute("sketch.point3d", &json!({"point": [20, 0, -10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+
+        s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 50, "name": "B_plane"})).unwrap();
+        let route = s.execute("sketch.create", &json!({"plane": "B_plane", "name": "B_route"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.options", &json!({"sketch_3d": true})).unwrap();
+        let included = s
+            .execute(
+                "sketch.include_3d",
+                &json!({"refs": [{"point": "q2", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_arm"}, {"point": "q1", "sketch": "Mk_base"}]}),
+            )
+            .unwrap();
+        let links: Vec<String> = included["links"].as_array().unwrap().iter().map(|l| l["link"].as_str().unwrap().to_string()).collect();
+        let q_wires: Vec<String> = {
+            let st = s.model.state();
+            let k = &st.sketch(route).unwrap().sketch;
+            links.iter().map(|link| k.wires[k.link_wires(link)[0]].id.clone()).collect()
+        };
+        let lines: Vec<String> = s.execute("sketch.line3d", &json!({"points": [[0, 0, -20], [0, 0, -10], [20, 0, -10]]})).unwrap()["curves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_string())
+            .collect();
+        s.execute("sketch.constraint.coincident", &json!({"a": format!("{}.start", lines[0]), "b": &q_wires[0]})).unwrap();
+        s.execute("sketch.constraint.coincident", &json!({"a": format!("{}.end", lines[0]), "b": &q_wires[1]})).unwrap();
+        s.execute("sketch.constraint.coincident", &json!({"a": format!("{}.end", lines[1]), "b": &q_wires[2]})).unwrap();
+        let arc =
+            s.execute("sketch.fillet", &json!({"a": &lines[0], "b": &lines[1], "radius": 3})).unwrap()["curves"][0].as_str().unwrap().to_string();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        s.execute("construct.plane.along_path", &json!({"path": {"curve": &lines[0], "sketch": "B_route"}, "t": 0, "name": "B_start"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "B_start", "name": "B_section"})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 1})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute(
+            "solid.sweep",
+            &json!({"name": "B_sweep", "sketch": "B_section", "path_sketch": "B_route", "path": [&lines[0], &arc, &lines[1]], "operation": "new", "body_name": "B_pipe"}),
+        )
+        .unwrap();
+
+        s.execute("joint.drive", &json!({"joint": "Hinge", "value": 40})).unwrap();
+        let expected_fit = s.model.state().sketch(route).unwrap().sketch.wires.iter().find(|w| w.id == arc).unwrap().fit.clone();
+        let expected_vol = solidcraft_kernel::measure(&s.model.state().body("B_pipe").unwrap().body).unwrap().volume;
+
+        // Simulate a 0.62.0 save where B_route's 3D wire solve failed at 40° (warning + wires.ok ==
+        // false + stale arc fit points, with an empty `results` tag).
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        for sk_rec in saved.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(route) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+                sk_rec["report"]["wires"]["failing"] = json!(["k5"]);
+                for w in sk_rec["sketch"]["wires"].as_array_mut().unwrap() {
+                    if w["id"].as_str() == Some(arc.as_str()) {
+                        for pt in w["fit"].as_array_mut().unwrap() {
+                            for coord in pt.as_array_mut().unwrap() {
+                                *coord = json!(coord.as_f64().unwrap() + 5.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for feat in saved.records["features"].as_array_mut().unwrap() {
+            if feat["id"].as_u64() == Some(route) {
+                feat["warning"] = json!("the 3D sketch constraints conflict (k5)");
+            }
+        }
+        let path = with_stale_model(dir.path(), "failed-3d-wires.sc", &s.doc, &saved);
+
+        // Windowed open: shows the saved model immediately, then re-solves B_route in the
+        // background rebuild while keeping features before it.
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        assert_eq!(opened.model.recomputed, 0);
+        assert!(opened.rechecking());
+        assert!(!opened.model.state().sketch(route).unwrap().report.wires_ok());
+        assert!(opened.model.result(route).unwrap().warning.is_some());
+
+        let said = opened.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        assert!(!opened.rechecking());
+        assert!(opened.model.recomputed > 0 && opened.model.recomputed < opened.doc.features.len());
+        let st = opened.model.state();
+        let rep = st.sketch(route).unwrap().report.wires.as_ref().expect("wire report");
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        let route_res = opened.model.result(route).unwrap();
+        assert!(route_res.error.is_none() && route_res.warning.is_none(), "{route_res:?}");
+        let actual_fit = &st.sketch(route).unwrap().sketch.wires.iter().find(|w| w.id == arc).unwrap().fit;
+        assert_eq!(actual_fit.len(), expected_fit.len());
+        for (a, e) in actual_fit.iter().zip(&expected_fit) {
+            assert!(a.distance(*e) < 1e-6, "arc fit point mismatch: {a:?} vs {e:?}");
+        }
+        let body = &st.body("B_pipe").expect("B_pipe built").body;
+        assert_eq!(body.topology().face_count(), 5);
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - expected_vol).abs() < 1e-4, "volume {} vs {expected_vol}", measured.volume);
+
+        // Scripted (non-windowed) open: re-solves immediately on open.
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        assert!(!scripted.rechecking());
+        let st = scripted.model.state();
+        let rep = st.sketch(route).unwrap().report.wires.as_ref().expect("wire report");
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        let route_res = scripted.model.result(route).unwrap();
+        assert!(route_res.error.is_none() && route_res.warning.is_none(), "{route_res:?}");
+        let actual_fit = &st.sketch(route).unwrap().sketch.wires.iter().find(|w| w.id == arc).unwrap().fit;
+        for (a, e) in actual_fit.iter().zip(&expected_fit) {
+            assert!(a.distance(*e) < 1e-6, "scripted arc fit point mismatch: {a:?} vs {e:?}");
+        }
     }
 
     /// A window opening a design with an imported STEP file that another build saved takes that

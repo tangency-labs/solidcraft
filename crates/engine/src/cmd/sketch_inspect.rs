@@ -486,6 +486,11 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let definitions = s.model.state();
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
+    // A name that is no body is refused, as inspect.interference refuses it: left out, the answer
+    // was the centre of the other bodies alone.
+    if let Some(n) = names.iter().find(|n| st.body(n).is_none()) {
+        return Err(bad(cmd, super::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
+    }
     let mut out = Vec::new();
     let (mut vol, mut mass, mut moment) = (0.0, 0.0, Vec3::ZERO);
     let mut skipped = Vec::new();
@@ -530,8 +535,7 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             cmd,
             match skipped.first() {
                 Some(why) => format!("no body to measure: `{}`: {}", why.body, why.reason),
-                None if names.is_empty() => "there are no bodies".to_string(),
-                None => "no such bodies".to_string(),
+                None => "there are no bodies".to_string(),
             },
         ));
     }
@@ -728,6 +732,16 @@ mod tests {
             assert!(!at.is_empty() && at.iter().all(|x| (95.0..=105.0).contains(x)), "found on the moved cylinder: {r}");
             assert!((r["min_radius"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
         }
+    }
+
+    /// A body name that is no body is refused, not left out of the answer.
+    #[test]
+    fn center_of_mass_refuses_a_name_that_is_no_body() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        let r = s.execute("inspect.center_of_mass", &json!({"bodies": ["Block", "Blokc"]}));
+        let why = r.expect_err("a misspelled body is not left out").to_string();
+        assert!(why.contains("Blokc"), "{why}");
     }
 
     /// A placed component's sketch curves are combed and measured where the sketch is shown, as

@@ -3280,7 +3280,10 @@ fn end_trim_on_seam(k: &Kernel, b: &mut Brep, face: FaceId, eu: EdgeuseId) -> Re
         let mut cut = trim.copy(k)?;
         let mut piece = Extent1d::from_min_max(lo, hi);
         cut.trim(k, &mut piece, TrimMode::Notify)?;
-        cut.edit_parameterization(k, &whole)?;
+        // The edge owns the shared parameter interval. The lifted trim's natural
+        // interval may differ by rounding, so restoring that interval would leave
+        // the proof unable to cover an endpoint of the edge.
+        cut.edit_parameterization_exactly(k, &b.edge(e)?.interval)?;
         if on_edge_within(k, b, face, eu, &cut, tolerance)? {
             (keep_min, keep_max) = (lo, hi);
             kept = Some(cut);
