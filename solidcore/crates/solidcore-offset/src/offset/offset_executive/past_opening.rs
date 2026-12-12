@@ -284,11 +284,18 @@ fn passes_opening(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Resul
     Ok(None)
 }
 
+/// One side of the opening's plane: the part of the body there, and its faces on the
+/// plane, which its inset keeps open.
+struct Side {
+    part: Brep,
+    open: Vec<FaceId>,
+}
+
 /// `b` cut at `p`: its part on the body's side with the faces on `p` that face as the
 /// opening, and its part beyond with the faces on `p` that face the other way (the
 /// cut). `None` where a cut is not made, or leaves a part that is no solid or has no
 /// such face.
-fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[(Brep, Vec<FaceId>); 2]>> {
+fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
     let mut parts = Vec::new();
     for beyond in [false, true] {
         let Some(cutter) = cutter_beyond(k, b, p)? else {
@@ -320,9 +327,9 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[(Brep, Vec<FaceId
         if open.is_empty() {
             return Ok(None);
         }
-        parts.push((part, open));
+        parts.push(Side { part, open });
     }
-    Ok(<[(Brep, Vec<FaceId>); 2]>::try_from(parts).ok())
+    Ok(<[Side; 2]>::try_from(parts).ok())
 }
 
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where an
@@ -356,7 +363,11 @@ pub(super) fn cavity(
         }
     };
     let mut united: Option<Brep> = None;
-    for (mut part, kept) in parts {
+    for Side {
+        mut part,
+        open: kept,
+    } in parts
+    {
         let Some(mut made) = declined(isolated::private_cavity(k, &mut part, options, &kept))?
         else {
             return Ok(None);
