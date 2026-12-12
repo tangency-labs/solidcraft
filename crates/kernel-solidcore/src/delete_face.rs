@@ -1442,7 +1442,8 @@ fn free_end(
 ) -> Option<Vec3> {
     planes.get(&f)?;
     let face = asm.faces.get(f)?.as_ref()?;
-    let mut best: Option<Vec3> = None;
+    let others: Vec<([f64; 3], f64)> = neighbours.iter().filter(|g| **g != f).filter_map(|g| planes.get(g)).map(|&(n, d)| (arr(n), d)).collect();
+    let mut best: Option<(f64, Vec3)> = None;
     for u in face.loops.iter().flatten() {
         let free = efaces.get(&u.edge).is_some_and(|fs| fs.len() == 1);
         let straight = matches!(asm.edges.get(u.edge as usize).map(|e| &e.curve), Some(Curve::Line { .. }));
@@ -1455,22 +1456,18 @@ fn free_end(
             continue;
         };
         let Some(q) = asm.point(far) else { continue };
-        if !free || !straight || q.dist(p) <= size * 1e-9 {
+        if !free || !straight {
             continue;
         }
-        let dir = q - p;
-        for (n, d) in neighbours.iter().filter(|g| **g != f).filter_map(|g| planes.get(g)) {
-            let along = n.dot(dir);
-            if along.abs() <= 1e-9 * dir.dot(dir).sqrt() {
-                continue;
-            }
-            let x = p + dir * ((d - n.dot(p)) / along);
-            if x.is_finite() && near_gap.contains(x) && best.is_none_or(|c| x.dist(p) < c.dist(p)) {
-                best = Some(x);
+        // where the edge's line meets the other neighbours' planes, measured from `p` (solidcore)
+        for (gap, x) in solidcore_ops::cap::line_planes_points(arr(p), arr(q), &others, size * 1e-9) {
+            let x = Vec3::from(x);
+            if near_gap.contains(x) && best.is_none_or(|(g, _)| gap < g) {
+                best = Some((gap, x));
             }
         }
     }
-    best
+    best.map(|(_, x)| x)
 }
 
 fn on_gap(efaces: &HashMap<u32, Vec<usize>>, del: &BTreeSet<usize>, e: u32) -> bool {

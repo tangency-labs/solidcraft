@@ -125,9 +125,64 @@ pub fn three_planes_meet(planes: [(Vec3, f64); 3]) -> Option<Vec3> {
         .filter(|x| x.x.is_finite() && x.y.is_finite() && x.z.is_finite())
 }
 
+/// Where the line through `from` and `to` meets each plane `normal · x = height` of `planes`
+/// (unit normals), with each point's distance from `from`: none for a plane the line runs
+/// along (`|normal · (to − from)|` within 1e-9 of the segment's length), and none at all when
+/// `from` and `to` lie within `close` of each other.
+#[must_use]
+pub fn line_planes_meet(
+    from: Vec3,
+    to: Vec3,
+    planes: &[(Vec3, f64)],
+    close: f64,
+) -> Vec<(f64, Vec3)> {
+    let dir = to - from;
+    let len = dir.length();
+    if len.is_nan() || len <= close {
+        return Vec::new();
+    }
+    planes
+        .iter()
+        .filter_map(|&(n, d)| {
+            let along = n.dot(dir);
+            if along.abs() <= 1e-9 * len {
+                return None;
+            }
+            let x = from + dir * ((d - n.dot(from)) / along);
+            (x.x.is_finite() && x.y.is_finite() && x.z.is_finite()).then(|| (x.distance(from), x))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_meets_the_planes_it_crosses_and_not_one_it_runs_along() {
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        // The line along x through (0, 1, 2): it crosses x = 5 at distance 5, runs along
+        // y = 1 and z = 0.
+        let met = line_planes_meet(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(1.0, 1.0, 2.0),
+            &[(x, 5.0), (y, 1.0), (z, 0.0)],
+            1e-9,
+        );
+        assert_eq!(met, vec![(5.0, Vec3::new(5.0, 1.0, 2.0))]);
+        // A segment of no length meets nothing.
+        assert!(line_planes_meet(
+            Vec3::new(0.0, 1.0, 2.0),
+            Vec3::new(0.0, 1.0, 2.0),
+            &[(x, 5.0)],
+            1e-9
+        )
+        .is_empty());
+    }
 
     #[test]
     fn three_planes_meet_at_a_box_corner_and_not_along_a_ridge() {
