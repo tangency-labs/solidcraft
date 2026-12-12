@@ -1,4 +1,5 @@
 {
+  "document.link_check_incomplete": "Sprawdzanie łączy projektu {name} osiągnęło limit. W sprawdzonych łączach nie znaleziono cyklu. Możesz dalej pracować w projekcie.",
   "policy.set_by_organization": "Ustawione przez Twoją organizację",
   "prefs.anti_aliasing_amd_dx12": "Wygładzanie krawędzi używa 1×, ponieważ test przy uruchomieniu nic nie narysował z wielopróbkowaniem i przeszedł przy 1×. Możesz wybrać inne ustawienie powyżej; uruchom ponownie, aby je zastosować, jeśli test przejdzie.",
   "prefs.appearance.colour": "Kolor",
@@ -34,6 +35,7 @@
   "prefs.context_menu_ring": "Menu kontekstowe · przytrzymaj, aby otworzyć menu promieniste",
   "prefs.cpu": "CPU (programowo)",
   "prefs.curved_surfaces": "Powierzchnie zakrzywione",
+  "prefs.cut_preview_tint_help": "Podgląd rysuje ściany wycinane przez operację na czerwono, a narzędzie cięcia jako czerwone, półprzezroczyste widmo. Wyłączone: te ściany nie są rysowane na czerwono, a widmo jest w pełni przezroczyste, narysowany jest tylko jego obrys.",
   "prefs.dark_parts_shading_help": "Cieniuje widok w świetle liniowym z miękkim wypełnieniem od nieba, tak że ciemne ściany zachowują gradient zamiast stać się czarne",
   "prefs.design_reopen_views": "Przy następnym otwarciu projektu przywracaj jego widoki",
   "prefs.design_reopen_views_note": "Projekt otwiera się z widokami, które miał przy zamknięciu. Wyłączone: otwiera się tylko z widokiem Model.",
@@ -259,6 +261,7 @@
   "prefs.zoom_stop_at_model": "Zatrzymuj powiększanie na modelu",
   "prefs.zoom_stop_at_model_tip": "Mysz 3D i aplikacja urządzenia powiększają w stronę powierzchni na środku widoku; powiększanie przeciąganiem trzyma punkt, w którym zaczęło się przeciąganie. Wyłączone: powiększanie może przejść przez model. Kółko i szczypanie korzystają osobno z ustawienia Powiększaj w stronę kursora",
   "prefs.zoom_toward_cursor": "Powiększanie w stronę kursora",
+  "sketch.tangent_handles_needed": "Aby wygiąć dwupunktowy splajn `{spline}`, zaznacz go i przeciągnij uchwyt stycznej albo uruchom `sketch.spline.handles`. Potem zastosuj Styczność ponownie.",
   "ui.axes": "Osie",
   "ui.colour_vision": "Widzenie barw",
   "ui.colour_vision_bends": "Gięcia",

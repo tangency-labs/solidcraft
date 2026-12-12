@@ -434,8 +434,9 @@ fn round_the_slanted_chain(b: &Body, r: f64) -> Result<Blended> {
 /// that the round's rail lies past the strip's smooth edge with the 90 round all along, over the
 /// 90 round; but the round's end at (100, 100, 100) is cut off by the back face y = 100, which
 /// does not meet the 90 round (the strip lies between them), so the round has no face to end on
-/// there. It is refused as too large, naming that limit less the kernel's fit margin (a thousand
-/// of the edge's tolerance, 1e-5: 0.01), with the body untouched, and a round of that size
+/// there. It is refused as too large, naming a size under that limit by less than the kernel's
+/// fit margin (a thousand of the edge's tolerance, 1e-5: 0.01), the one a search for the largest
+/// takes next under the limit, with the body untouched, and a round of that size
 /// builds. The limit is found by bisection on the ball's radius, a contact counting as off the
 /// strip once it lies past the strip's edge by more than the body's tolerance (at most 1e-4), so
 /// it is 10 sqrt 2 or up to sqrt 2 times that tolerance more. Before, 14.2 to 30 failed in the
@@ -467,11 +468,11 @@ fn a_chain_round_that_rolls_onto_a_round_its_end_face_misses_names_the_size_that
             }) => size,
             other => panic!("r {r}: not the sized refusal: {other:?}"),
         };
-        let least = limit - 0.01;
-        assert!(
-            least - 1e-9 <= size && size <= least + std::f64::consts::SQRT_2 * 1e-4,
-            "r {r}: {size}"
-        );
+        // the size next under the limit that a search for the largest takes (its steps are
+        // 0.01 for these rounds): 14.14, within the margin of the limit (#27832: the refusal
+        // named the limit less the margin, 14.13, and the search then built 14.14)
+        assert!(limit - 0.01 < size && size < limit, "r {r}: {size}");
+        assert!((size - 14.14).abs() < 1e-9, "r {r}: {size}");
         assert_eq!(
             b.volume(1e-12).unwrap().to_bits(),
             before.to_bits(),

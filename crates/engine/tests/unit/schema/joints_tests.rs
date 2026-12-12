@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -45,6 +46,7 @@ fn schemas_and_the_key_check_agree() {
             "angle",
             "b",
             "b_alignment",
+            "capture",
             "flip",
             "limits",
             "name",
@@ -1855,7 +1857,7 @@ fn replies_of_the_rest_match_the_output_schema() {
         r
     };
     // Fore's tip, with the elbow at 30°.
-    let tip = json!([60.0 + 40.0 * 30f64.to_radians().cos(), 20.0, 0.0]);
+    let tip = json!([60.0 + 40.0 * 30f64.to_radians().det_cos(), 20.0, 0.0]);
     let moved = reach(&mut a, json!({"occurrence": "Fore", "at": tip, "point": [50, 50, 0]}));
     assert!(moved["reached"] == json!(true) && moved["moved"] == json!(true) && moved["occurrence"] == "Fore:1", "{moved}");
     assert!(moved["stopped_by_limit"].is_null() && moved["stopped_by_loop"].is_null() && moved.get("error_deg").is_none(), "{moved}");
@@ -1874,9 +1876,9 @@ fn replies_of_the_rest_match_the_output_schema() {
     let mut f = crate::schema::tests::session_at(ParamCheck::Warn);
     let (o4, p0) = ((45.0f64, 0.0f64), (0.0f64, 20.0f64));
     let (dx, dy) = (o4.0 - p0.0, o4.1 - p0.1);
-    let l = dx.hypot(dy);
-    let along = (50.0f64.powi(2) - 40.0f64.powi(2) + l * l) / (2.0 * l);
-    let off = (50.0f64.powi(2) - along * along).sqrt();
+    let l = dx.det_hypot(dy);
+    let along = (50.0f64.det_powi(2) - 40.0f64.det_powi(2) + l * l) / (2.0 * l);
+    let off = (50.0f64.det_powi(2) - along * along).sqrt();
     let q0 = (p0.0 + dx * along / l - dy * off / l, p0.1 + dy * along / l + dx * off / l);
     for (name, c) in [("Ground", (0.0, 0.0)), ("Crank", p0), ("Coupler", ((p0.0 + q0.0) / 2.0, (p0.1 + q0.1) / 2.0)), ("Rocker", q0)] {
         put(&mut f, "component.activate", json!({"component": "root"}));
@@ -1891,8 +1893,8 @@ fn replies_of_the_rest_match_the_output_schema() {
     pin(&mut f, "revolute", "Crank pin", "Crank", "Coupler", [p0.0, p0.1, 0.0], z);
     pin(&mut f, "revolute", "Rocker pin", "Coupler", "Rocker", [q0.0, q0.1, 0.0], z);
     pin(&mut f, "revolute", "Rocker", "Ground", "Rocker", [o4.0, o4.1, 0.0], z);
-    let start = (q0.1 - o4.1).atan2(q0.0 - o4.0) + 100f64.to_radians();
-    let past = [o4.0 + 40.0 * start.cos(), o4.1 + 40.0 * start.sin(), 0.0];
+    let start = (q0.1 - o4.1).det_atan2(q0.0 - o4.0) + 100f64.to_radians();
+    let past = [o4.0 + 40.0 * start.det_cos(), o4.1 + 40.0 * start.det_sin(), 0.0];
     let stuck = reach(&mut f, json!({"occurrence": "Rocker", "at": [q0.0, q0.1, 0.0], "point": past}));
     assert_eq!(stuck["stopped_by_loop"], json!({"joint": "Rocker pin"}), "{stuck}");
     let fixed = reach(&mut a, json!({"occurrence": "Base", "point": [50, 50, 0]}));
@@ -1930,9 +1932,9 @@ fn cam_replies_match_the_output_schema() {
     // radius 30 + 5 about the cam's centre.
     let (pivot, centre) = ((-50.0f64, 40.0f64), (10.0f64, 0.0f64));
     let (dx, dy) = (centre.0 - pivot.0, centre.1 - pivot.1);
-    let l = dx.hypot(dy);
-    let a = (50.0f64.powi(2) - 35.0f64.powi(2) + l * l) / (2.0 * l);
-    let h = (50.0f64.powi(2) - a * a).sqrt();
+    let l = dx.det_hypot(dy);
+    let a = (50.0f64.det_powi(2) - 35.0f64.det_powi(2) + l * l) / (2.0 * l);
+    let h = (50.0f64.det_powi(2) - a * a).sqrt();
     let start = [pivot.0 + dx * a / l - dy * h / l, pivot.1 + dy * a / l + dx * h / l, 2.5];
     let swing = cam(
         &mut s,

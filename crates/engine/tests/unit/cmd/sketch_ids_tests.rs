@@ -2,6 +2,7 @@
 //! dimensions}` with the real ids of what it added, so a script can dimension and constrain the
 //! new geometry right away; ids are never reused after a delete.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_sketch::{CurveKind, Sketch};
@@ -453,7 +454,7 @@ fn a_curve_id_that_cannot_be_written_into_a_name_is_refused() {
                 assert!(side.starts_with("F2:side:c1"), "only the side has a seam: {name}");
                 let (Some(a), Some(b)) = (points.first(), points.last()) else { panic!("an empty edge: {name}") };
                 assert!(
-                    (a.z - b.z).abs() > 9.999 && (a.x - b.x).hypot(a.y - b.y) < 1e-6 && (a.x.hypot(a.y) - 5.).abs() < 1e-6,
+                    (a.z - b.z).abs() > 9.999 && (a.x - b.x).det_hypot(a.y - b.y) < 1e-6 && (a.x.det_hypot(a.y) - 5.).abs() < 1e-6,
                     "{name}: {a:?} {b:?}"
                 );
             }
@@ -461,4 +462,43 @@ fn a_curve_id_that_cannot_be_written_into_a_name_is_refused() {
         }
     }
     assert!(rims >= 2, "the top and bottom rims: {names:?}");
+}
+
+/// A curve id is also saved where a feature picks a profile by its curves, and a design file
+/// reads no id back there that holds a control character. An id with a line break was taken,
+/// and an extrude of its profile by index then left a design that could not be saved ("this
+/// design would not open again, so it was not written: damaged design: invalid analytic offset
+/// topology or boundary reference"). Such an id is refused where it is given, saying why, and
+/// an id without one is saved in the pick and read back.
+#[test]
+fn a_curve_id_that_a_design_file_cannot_keep_is_refused() {
+    let outline = |id: &str| json!({"points": [[0, 0], [40, 0], [40, 20], [0, 20]], "closed": true, "infer": false, "ids": [id, "b", "c", "d"]});
+    for id in ["a\nb", "edge-1\n", "a\u{1}b", "a\tb"] {
+        let why = "control character";
+        let mut s = new_sketch();
+        let empty = sketch(&s);
+        let commands = [
+            ("sketch.line", outline(id)),
+            ("sketch.circle.center", json!({"center": [0, 0], "radius": 5, "id": id})),
+            ("sketch.point", json!({"point": [1, 1], "id": id})),
+        ];
+        for (command, p) in commands {
+            let e = match s.execute(command, &p) {
+                Ok(v) => panic!("{command} took the id {id:?}: {v:?}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(e.contains(why), "{command} says why {id:?} is refused: {e}");
+        }
+        assert!(sketch(&s) == empty, "a refused id draws nothing");
+    }
+    // The same outline with the line break left off. Its profile is picked by index, which saves
+    // the ids of the curves around it, and the design is written and read back with them.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", outline("edge-1"));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [0], "distance": 2}));
+    let pick = |doc: &solidcraft_doc::Document| serde_json::to_value(&doc.features.last().unwrap().kind).unwrap().to_string();
+    assert!(pick(&s.doc).contains("\"edge-1\""), "the pick is saved by the ids of its curves: {}", pick(&s.doc));
+    let file = solidcraft_io::write_design(&s.doc).unwrap_or_else(|e| panic!("the design saves: {e}"));
+    assert_eq!(pick(&solidcraft_io::read_design(&file).unwrap()), pick(&s.doc), "and opens with the pick as it was saved");
 }

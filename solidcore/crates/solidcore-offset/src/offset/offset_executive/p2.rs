@@ -77,7 +77,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::attributes;
 use super::meeting_index::MeetingIndex;
 use super::p1::{
-    OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
+    EliminatedBand, OffsetExecutive, OffsetOperation, EDGE_NO_VERTEX, NO_NEW_FACE, NO_OFFSET,
     OFFSET_FACE_NO_SURFACE,
 };
 use crate::boolean::merge::p4::{
@@ -1431,6 +1431,11 @@ pub fn offset_brep(
         notifications.original_key_of,
         notifications.attributes,
     )?;
+    attributes::clear_offset_roles_in_store(
+        original,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
     let original_key = original.key();
     // (not upstream) an offset of a manifold solid is a manifold solid or a refusal (the
     // ops contract, `finish`): upstream hands back, e.g., the loop gaps of a box with three
@@ -1449,6 +1454,16 @@ pub fn offset_brep(
         if let Some(what) = lost_manifold(brep_is_closed_manifold(&result)?, || {
             brep_is_manifold_solid(original)
         })? {
+            let separated_face = if options.extend_convex_edges && options.distance > 0.0 {
+                executive.separated_mitre_face(kernel, original, options.distance)?
+            } else {
+                None
+            };
+            if let Some(face) = separated_face {
+                return Err(
+                    Failure::new(OP_OFFSET, OffsetFailure::FacesApart { face }).into_error()
+                );
+            }
             return Err(Failure::new(OP_OFFSET, OffsetFailure::Unsound { what }).into_error());
         }
     }
@@ -1458,6 +1473,82 @@ pub fn offset_brep(
 }
 
 impl OffsetExecutive {
+    /// Name the planar face of an unmated plane/cylinder edge when the outward offset
+    /// supports are disjoint around that edge. The merge can remove an unmated edge
+    /// from a sound result, so this diagnosis runs only after the manifold check fails.
+    fn separated_mitre_face(
+        &self,
+        kernel: &Kernel,
+        original: &Brep,
+        distance: f64,
+    ) -> Result<Option<FaceId>> {
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let shifted = |face| {
+            let use_id = select_offset_faceuse(original, face, true, false, OP_OFFSET)?;
+            super::p1::ignored_unless_defect(faceuse_offset(
+                kernel,
+                original,
+                use_id,
+                distance,
+                original.tolerance(),
+            ))
+            .map(Option::flatten)
+        };
+        for &edgeuse in &self.unmated_edgeuses {
+            kernel.check_cancelled(OP_OFFSET)?;
+            let Some(radial) = eu::radial(original, edgeuse)? else {
+                continue;
+            };
+            let (Some(a), Some(b), Some(edge)) = (
+                eu::face(original, edgeuse)?,
+                eu::face(original, radial)?,
+                eu::edge(original, edgeuse)?,
+            ) else {
+                continue;
+            };
+            let (plane, cylinder, radius) = match (
+                face::surface(original, a)?.map(Surface::kind),
+                face::surface(original, b)?.map(Surface::kind),
+            ) {
+                (Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(c))) if c.cylinder => {
+                    (a, b, c.base_radius())
+                }
+                (Some(SurfaceKind::Cone(c)), Some(SurfaceKind::Plane(_))) if c.cylinder => {
+                    (b, a, c.base_radius())
+                }
+                _ => continue,
+            };
+            let (Some(offset_plane), Some(offset_cylinder)) = (shifted(plane)?, shifted(cylinder)?)
+            else {
+                continue;
+            };
+            if !matches!(offset_cylinder.kind(), SurfaceKind::Cone(c) if c.cylinder && c.base_radius() < radius)
+            {
+                continue;
+            }
+            // Cover the face movement and the additional reach the executive allows
+            // for a meeting beyond the moved edge.
+            let margin = self
+                .original_extension_margin(plane)
+                .max(self.original_extension_margin(cylinder));
+            let apart = super::reach::plane_cylinder_apart_near_edge(
+                kernel,
+                original,
+                edge,
+                &offset_plane,
+                &offset_cylinder,
+                distance,
+                margin,
+            )?;
+            kernel.check_cancelled(OP_OFFSET)?;
+            if apart {
+                return Ok(Some(plane));
+            }
+        }
+        Ok(None)
+    }
+
     /// Ownership-reporting static shell entry point (the thin overload needs no
     /// separate Rust method). `faces` are ids in the owned input, not in a copy.
     ///
@@ -1484,6 +1575,11 @@ impl OffsetExecutive {
             // (not upstream) the source's own attributes go to the caller's stores, as
             // upstream's live on the objects the shell copies and edits
             attributes::seed_attributes(
+                original,
+                notifications.original_key_of,
+                notifications.attributes,
+            )?;
+            attributes::clear_offset_roles_in_store(
                 original,
                 notifications.original_key_of,
                 notifications.attributes,
@@ -1917,6 +2013,17 @@ impl OffsetExecutive {
         if self.operation() == OffsetOperation::LocalOperation {
             self.split_moved_face_pinches(kernel, original)?;
         }
+        // Not upstream (solidcraft#29963): the bands of revolution whose inset is empty
+        // between their two neighbours (a cylinder's rim chamfer under a wall thicker than
+        // it can survive) are found before any face is offset: their sides are cut at the
+        // same angles first, which splits edges of the source
+        if self.inset()
+            && self.extend_convex_edges()
+            && self.local_faces.is_empty()
+            && self.operation() != OffsetOperation::LocalOperation
+        {
+            self.eliminate_closed_bands(kernel, original, notifications)?;
+        }
         // Not upstream (#18239): an inset whose opposite planar walls meet (a square boss
         // inset by half its width) is refused, as a round's collapse is below, unless the
         // walls are a branch certified empty below, whose offsets meet only on one plane and
@@ -2108,6 +2215,45 @@ impl OffsetExecutive {
                 }
             }
 
+            // Not upstream: the intersections of the mates this loop is about to make worked
+            // out ahead on the kept workers, each taken by its mate only where its inputs
+            // read as they did here (`edgeuse::work_out_mates_ahead`). The pairs are the
+            // loop's own, found by the same reads of the input with the marks it will set;
+            // a pair that is not mated, or is mated otherwise, is only work done for
+            // nothing. Nothing here writes to the B-reps, and a failed read only leaves
+            // the mates to work their intersections out themselves.
+            if let Ok(pairs) = (|| -> Result<Vec<(EdgeuseId, EdgeuseId)>> {
+                let mut will_mark = marked.clone();
+                let mut pairs = Vec::new();
+                for &edgeuse in &mapped {
+                    let radial = input_edgeuse_radial(original, edgeuse, OP_EXTENDED)?;
+                    if self.radial_collapsed_face(original, radial)?.is_some() {
+                        continue;
+                    }
+                    will_mark.insert(edgeuse);
+                    if will_mark.contains(&radial) {
+                        continue;
+                    }
+                    let edge = input_edgeuse_edge(original, edgeuse, OP_EXTENDED)?;
+                    // (a lamina edge is extended, not mated)
+                    if eu::edge_is_lamina(original, edge)? {
+                        continue;
+                    }
+                    if let Some(radial) = select_radial(original, radial, &mapped, &will_mark)? {
+                        pairs.push((edgeuse, radial));
+                    }
+                }
+                Ok(pairs)
+            })() {
+                let _ = super::edgeuse::work_out_mates_ahead(
+                    kernel,
+                    self,
+                    original,
+                    &pairs,
+                    notifications.result_key_of,
+                );
+            }
+
             let mut deferred_shell_tangents = Vec::new();
             let open_lenses = self.open_lens_candidates(original)?;
             let mut after_open_lenses = Vec::new();
@@ -2198,6 +2344,8 @@ impl OffsetExecutive {
                 notifications,
                 OP_EXTENDED,
             )?;
+            // (those no mate took)
+            self.mate_ssis_ahead.clear();
 
             for tube in opening_tubes {
                 kernel.check_cancelled(OP_EXTENDED)?;
@@ -2942,6 +3090,65 @@ impl OffsetExecutive {
         Ok(loop_points)
     }
 
+    /// Not upstream (solidcraft#29963): records the bands of revolution of `original` whose
+    /// inset by the offset distance is empty between their two neighbours
+    /// (`eliminated_strip::band`: a cone between a plane and a cylinder about one axis, a
+    /// rim's chamfer), as a local operation's closed bands are ([`Self::set_eliminated_bands`]):
+    /// they get no offset face and their neighbours' offsets are mated across them, each arc
+    /// of one side with the arc over the same angles on the other (`band_pairs`, which first
+    /// splits each side where only the other has a vertex). A band whose sides do not come
+    /// out in matching arcs, or beside another such band, is offset as any other face.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology queries, the surface evaluations and the edge splits.
+    fn eliminate_closed_bands(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let unmoved = self.shell_faces().to_vec();
+        let mut found: Vec<(FaceId, [FaceId; 2])> = Vec::new();
+        for face in bp1::faces(original, None)? {
+            if unmoved.contains(&face) {
+                continue;
+            }
+            if let Some(beside) = super::eliminated_strip::band(
+                kernel,
+                original,
+                face,
+                self.offset_distance(),
+                self.tangency_tol_degrees(),
+                &unmoved,
+            )? {
+                found.push((face, beside));
+            }
+        }
+        let mut bands: Vec<EliminatedBand> = Vec::new();
+        for &(face, beside) in &found {
+            // two bands that close beside each other are not decided here
+            if beside.iter().any(|n| found.iter().any(|(f, _)| f == n)) {
+                continue;
+            }
+            if let Some(pairs) = crate::topology::brep::local_operation::band_pairs(
+                kernel,
+                original,
+                face,
+                beside,
+                notifications,
+            )? {
+                bands.push(EliminatedBand {
+                    face,
+                    beside,
+                    pairs,
+                });
+            }
+        }
+        self.set_eliminated_bands(&bands);
+        Ok(())
+    }
+
     fn offset_face_prefix(
         &mut self,
         kernel: &mut Kernel,
@@ -2951,8 +3158,13 @@ impl OffsetExecutive {
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         // Not upstream (solidcraft#19904): a band the local operation's move closes
-        // (`set_eliminated_bands`) gets no offset face: its neighbours are mated across it
-        if self.operation() == OffsetOperation::LocalOperation && self.is_collapsed_face(id) {
+        // (`set_eliminated_bands`) gets no offset face: its neighbours are mated across it;
+        // nor does (solidcraft#29963) a band of revolution an inset closes
+        // (`eliminate_closed_bands`)
+        if self.is_collapsed_face(id)
+            && (self.operation() == OffsetOperation::LocalOperation
+                || self.eliminated_bands.iter().any(|&(f, _)| f == id))
+        {
             return Ok(());
         }
         let operation = if extended { OP_EXTENDED } else { OP_SOLID };
@@ -3957,6 +4169,16 @@ pub fn local_operation_simple(
     faces: &[FaceId],
     surfaces: Vec<crate::surface::surface::Surface>,
 ) -> Result<()> {
+    local_operation_simple_for_thread(kernel, b, faces, surfaces, false)
+}
+
+pub(crate) fn local_operation_simple_for_thread(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<crate::surface::surface::Surface>,
+    rounded_seam_joined: bool,
+) -> Result<()> {
     if crate::topology::brep::local_operation::contract_complete_cone(kernel, b, faces, &surfaces)?
         .is_some()
     {
@@ -3977,12 +4199,13 @@ pub fn local_operation_simple(
         result_brep: attributes::result_key(EntityRef::Brep(BrepId::from_index(0))),
         merge_identities: Some(&attributes::SimpleIdentities),
     };
-    let result = crate::topology::brep::local_operation::local_operation(
+    let result = crate::topology::brep::local_operation::local_operation_for_thread(
         kernel,
         b,
         faces,
         surfaces,
         &mut notifications,
+        rounded_seam_joined,
     );
     b.set_key(saved_key);
     result
@@ -4290,19 +4513,24 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
-    // A consumed protrusion contributes no inner cavity. Rebuild only the private
-    // offset source: shell_difference must still subtract from the original solid.
+    // Both a consumed protrusion and a chart seam crossed by an expanding bore
+    // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0
         && options.offset.extend_convex_edges
         && brep_is_manifold_solid(original)?
     {
-        let mut attributed = original.clone_standing_for_self()?;
+        let t = -options.offset.distance;
+        let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
         attributes::write_back_attributes(
             &mut attributed,
             notifications.original_key_of,
             notifications.attributes,
         )?;
-        super::consumed::regularize(kernel, &attributed, faces, -options.offset.distance)?
+        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        let was_clipped = clipped.is_some();
+        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let recharted = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
+        (was_clipped || recharted).then_some((source, open))
     } else {
         None
     };

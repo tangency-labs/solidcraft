@@ -475,6 +475,9 @@ pub fn run(
         let left = token.left();
         token.remove();
         let Ok(status) = status else { return Some(1) };
+        if let Some(dir) = crashes {
+            solidcraft_engine::crash::record_exit(dir, &ran, status);
+        }
         let (why, code) = match classify(&status) {
             Exit::Plain(code) => return Some(code),
             Exit::Crash(why, code) => (why, code),
@@ -696,6 +699,23 @@ mod tests {
         };
         log(format!("start restore={:?}", restart.as_ref().map(|r| (r.restore, r.software, r.crashed.len()))));
         match (mode.as_str(), restart) {
+            ("report_exit" | "report_abort" | "read_report", _) => {
+                use solidcraft_engine::crash;
+                let crashes = dir.join("crashes");
+                let reports = crash::install(crashes.clone(), crash::Build::default());
+                if reports.is_empty() && mode != "read_report" {
+                    crash::phase(crash::RUNNING);
+                    if mode == "report_abort" {
+                        std::process::abort();
+                    }
+                    std::process::exit(42);
+                }
+                for summary in reports {
+                    let report = crash::read(&crashes, &summary.id).unwrap();
+                    log(format!("{} {}", report["exit_status"], summary.message));
+                }
+                crash::end_session();
+            }
             ("clean", _) => std::process::exit(0),
             ("fail", _) => std::process::exit(2),
             ("leave", _) => {
@@ -784,6 +804,28 @@ mod tests {
         let (code, log, starts) = watch("leave", "leave", &stop());
         assert_eq!(starts, 1, "{log:?}");
         assert!(matches!(code, Some(c) if c != 0), "{code:?}");
+    }
+
+    #[test]
+    fn the_next_launch_reports_the_supervised_childs_exit_status() {
+        let (code, _, starts) = watch("report-exit", "report_exit", &stop());
+        assert_eq!((code, starts), (Some(42), 1));
+        // An ordinary nonzero exit does not restart. The next manual launch still gets the status.
+        let dir = std::env::temp_dir().join(format!("solidcraft-watchdog-report-exit-{}", std::process::id()));
+        let env = [(TEST_ENV, OsString::from("read_report")), (TEST_DIR, dir.clone().into_os_string())];
+        let exe = std::env::current_exe().unwrap();
+        let code = run(&exe, &args(), &env, Some(&dir.join("crashes")), &stop(), |_| {});
+        assert_eq!(code, Some(0));
+        let log = std::fs::read_to_string(dir.join("out.txt")).unwrap();
+        assert!(log.contains(r#"{"code":42}"#) && log.contains("exit code 42"), "{log}");
+
+        #[cfg(unix)]
+        {
+            let (code, log, starts) = watch("report-abort", "report_abort", &stop());
+            assert_eq!((code, starts), (Some(0), 2));
+            let sig = signal_hook::consts::SIGABRT;
+            assert!(log.iter().any(|l| l.contains(&format!(r#"{{"signal":{sig}}}"#)) && l.contains(&format!("signal {sig}"))), "{log:?}");
+        }
     }
 
     #[test]

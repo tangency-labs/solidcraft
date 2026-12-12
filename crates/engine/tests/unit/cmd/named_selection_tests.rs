@@ -66,6 +66,42 @@ fn named_selections_update_rename_delete_undo_and_are_saved() {
     assert!(s.execute("named_selection.apply", &json!({"selection": "nope"})).is_err());
 }
 
+/// An item is kept as it is given, so one a design file can't hold (a number past the file's
+/// range, values nested too deep) is refused with why: kept, it left a design that could not be
+/// saved. Undoing the refusal is not needed: nothing was kept.
+#[test]
+fn an_item_a_design_file_cannot_hold_is_refused() {
+    let mut s = crate::session();
+    parts(&mut s);
+    let mut deep = json!(1);
+    for _ in 0..70 {
+        deep = json!([deep]);
+    }
+    for (item, why) in [
+        (json!({"type": "face", "body": "Board", "index": 0, "point": [2e9, 0, 0]}), "1e9"),
+        (json!({"type": "body", "name": "Board", "note": -1e300}), "1e9"),
+        (json!({"type": "body", "name": "Board", "note": deep}), "nested"),
+    ] {
+        for command in ["named_selection.save", "named_selection.update"] {
+            let p = if command == "named_selection.update" {
+                run(&mut s, "named_selection.save", json!({"name": "Kept", "items": [{"type": "body", "name": "Board"}]}));
+                json!({"selection": "Kept", "items": [item.clone()]})
+            } else {
+                json!({"name": "Far", "items": [item.clone()]})
+            };
+            let done = s.execute(command, &p);
+            let saved = solidcraft_io::write_design(&s.doc);
+            assert!(saved.is_ok(), "{command} {item}: the design still saves: {:?}", saved.err());
+            let e = done.unwrap_err().to_string();
+            assert!(e.contains(why), "{command} {item}: {e}");
+            s.doc_mut().named_selections.clear();
+        }
+    }
+    let near = json!({"type": "face", "body": "Board", "index": 0, "point": [1e9, 0, 0]});
+    run(&mut s, "named_selection.save", json!({"name": "Near", "items": [near]}));
+    assert!(solidcraft_io::write_design(&s.doc).is_ok(), "a number at the file's limit is kept");
+}
+
 /// A default name says what the selection holds, faces and edges included, and follows an
 /// update; a typed name stays.
 #[test]

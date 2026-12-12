@@ -24,7 +24,7 @@ cargo run --release -p solidcraft-gpu --example penumbra_opus_v -- compose /path
 
 Both modes require a new output directory. The private source design must carry the original `OPUS Master` setup. The timeline generator is deterministic and requires no third-party packages. The preview command writes raw linear EXR plus display PNG per completed frame, and explicit failure JSON for refused frames. Rendering the extensions alone does not qualify the full CAD scene.
 
-The checked-in `compose` command saves and reopens the derivative, then submits its whole-scene check to the tiled Final benchmark host. That host has a 750,000-geometry-triangle admission ceiling in this slice; the recorded 799,032-triangle perimeter derivative exceeds it. Expect a refusal in `whole-scene.json`, not a completed whole-scene image. The private compatibility trials below used separate admission and optical settings and are not reproduced by the command above.
+The checked-in `compose` command saves and reopens the derivative, then submits its whole-scene check to the tiled Final benchmark host. That host has a 1,250,000-geometry-triangle admission ceiling. The recorded 799,032-triangle perimeter derivative is below this ceiling, but this count does not establish that the scene will pass the other admission checks or complete a render. Check `whole-scene.json` for the actual outcome.
 
 ## First qualification and release gates
 

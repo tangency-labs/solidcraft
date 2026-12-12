@@ -1895,6 +1895,111 @@ impl<G: ClassGeometryMut<O>, O: ClassObject> ClassGeometryMut<O> for WithVertexF
     }
 }
 
+/// Attempts to certify `vertex_face_gap <= tol_floor` (exact single-point bound) on a
+/// procedural surface via its certified B-spline net so `vertex_big_gap_tolerance`
+/// (`gap > tolerance`) is proven false without solving exact `S`.
+fn certified_vertex_face_gap_below(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    f: FaceId,
+    tol_floor: f64,
+) -> Result<Option<f64>> {
+    if !k.memoize_curve_caches {
+        return Ok(None);
+    }
+    let Some(vu) = crate::topology::vertex::vertexuse_of_face(b, v, Some(f))? else {
+        return Ok(None);
+    };
+    if b.vertexuse(vu)?.vertex_face_gap.is_init()
+        || !crate::topology::vertexuse::has_vertex_face_gap(b, vu)?
+    {
+        return Ok(None);
+    }
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
+        return Ok(None);
+    };
+    if bound > tol_floor {
+        return Ok(None);
+    }
+    let v_pt = b.vertex(v)?.point;
+    let mut witnesses = Vec::new();
+    let vu_uv = b.vertexuse(vu)?.uv_point;
+    if vu_uv.x.is_finite() && vu_uv.y.is_finite() {
+        witnesses.push(vu_uv);
+    }
+    if let Some(eu) = crate::topology::vertexuse::edgeuse(b, vu)? {
+        if let (Some(e), Some(trim)) = (eu1::edge(b, eu)?, b.edgeuse(eu)?.uv_trim_curve.as_ref()) {
+            let ivl = b.edge(e)?.interval;
+            for t in [ivl.min(), ivl.max()] {
+                if trim.natural_interval().contains_value(t, EFF_ZERO) {
+                    if let Some(p) = ignored(trim.evaluate_point(k, t))? {
+                        witnesses.push(Point2::new(p.x, p.y));
+                    }
+                }
+            }
+        }
+    }
+    crate::heal::gap::certified_pt_srf_upper_bound(k, surface, v_pt, &witnesses, bound, tol_floor)
+}
+
+/// Net-accelerated sampled upper bound for `max_edge_face_gap <= tol_floor` on a
+/// procedural surface: bounds the same 20 sample parameters that `max_edge_face_gap`
+/// measures via the face's certified B-spline net so `IntersectEdges` (`gap > tolerance`)
+/// avoids solving exact `S` when every sample is already bounded `<= tol_floor`.
+///
+/// This is a sampled measurement matching `max_edge_face_gap`, NOT a full-span curve
+/// enclosure (`docs/validity-and-tolerances.md` §10).
+fn sampled_edge_face_gap_below_on_net(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    edge: EdgeId,
+    eu: EdgeuseId,
+    tol_floor: f64,
+) -> Result<Option<f64>> {
+    if !k.memoize_curve_caches {
+        return Ok(None);
+    }
+    if b.edgeuse(eu)?.max_edge_face_gap.is_init() || !eu1::has_edge_face_gap(b, eu)? {
+        return Ok(None);
+    }
+    let Some(surface) = b.face(face)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let Some(bound) = crate::heal::gap::certified_net_bound(k, surface) else {
+        return Ok(None);
+    };
+    if bound > tol_floor {
+        return Ok(None);
+    }
+    let rec = b.edge(edge)?;
+    let interval = rec.interval;
+    if interval.min() == interval.max() {
+        return Ok(None);
+    }
+    let Some(curve) = rec.curve.as_ref() else {
+        return Ok(None);
+    };
+    let uv_trim = match b.edgeuse(eu)?.uv_trim_curve.as_ref() {
+        Some(t) => Some(t),
+        None => match eu1::mate(b, eu)? {
+            Some(m) => b.edgeuse(m)?.uv_trim_curve.as_ref(),
+            None => None,
+        },
+    };
+    let xsect_tol = crate::geom::tol::context_xsect_tol_3d(
+        k,
+        None,
+        crate::geom::tol::SmallTopoType::NormalSize,
+    );
+    let mut gf = crate::heal::gap::GapFunction::crv_srf(xsect_tol, curve, &interval, surface, 20);
+    gf.sampled_crv_srf_upper_bound_on_net(k, uv_trim, bound, tol_floor)
+}
+
 /// Resolve stored edge data and its optional gap on this face, on the face's B-rep
 /// (whose gap cache `GetMaxEdgeFaceGap` fills).
 fn boundary_edge<O: ClassObject>(
@@ -1904,10 +2009,43 @@ fn boundary_edge<O: ClassObject>(
     edge: EdgeId,
     has_big_gaps: bool,
     seam_free: bool,
+    big_gap_source_zone: Option<f64>,
 ) -> Result<BoundaryEdge<O>> {
+    let seam = if seam_free {
+        None
+    } else {
+        seam_ends(k, objects.brep(), edge, face)?
+    };
     let face_gap = if has_big_gaps {
         match crate::topology::edge::edgeuse_of_face(objects.brep(), edge, Some(face))? {
-            Some(eu) => eu1::max_edge_face_gap(k, objects.brep_mut(), eu, false)?.map(|g| g.gap_3d),
+            Some(eu) => {
+                let sampled_net_gap = if let Some(source_zone) = big_gap_source_zone {
+                    let edge_zone = objects.brep().edge(edge)?.tolerance;
+                    let summed =
+                        crate::geom::tol::xsect_tol_3d_from_zones(k, edge_zone, source_zone);
+                    let tol_floor = if seam.is_none() {
+                        summed
+                    } else {
+                        source_zone.min(summed)
+                    };
+                    sampled_edge_face_gap_below_on_net(
+                        k,
+                        objects.brep(),
+                        face,
+                        edge,
+                        eu,
+                        tol_floor,
+                    )?
+                } else {
+                    None
+                };
+                match sampled_net_gap {
+                    Some(upper) => Some(upper),
+                    None => {
+                        eu1::max_edge_face_gap(k, objects.brep_mut(), eu, false)?.map(|g| g.gap_3d)
+                    }
+                }
+            }
             None => None,
         }
     } else {
@@ -1924,11 +2062,7 @@ fn boundary_edge<O: ClassObject>(
         zone_tol_3d: record.tolerance,
         face_gap,
         // (a face known to have no seam edge has no seam to find)
-        seam: if seam_free {
-            None
-        } else {
-            seam_ends(k, objects.brep(), edge, face)?
-        },
+        seam,
     })
 }
 
@@ -2328,7 +2462,7 @@ fn boundary_loops<O: ClassObject>(
             };
             edges.push(BoundaryEdgeuse {
                 edgeuse: objects.edgeuse(eu),
-                edge: boundary_edge(k, objects, face, edge, false, false)?,
+                edge: boundary_edge(k, objects, face, edge, false, false, None)?,
                 trim_curve,
             });
         }
@@ -2496,7 +2630,11 @@ pub fn curve_on_classify_mut_with_seams<O: ClassObject>(
 /// the self-classification of `own_edge` on its own face to `own_edge`, its endpoints, and edges
 /// of `f` adjacent to those endpoints preserves tangent-corner overlaps while preventing an
 /// unrelated vertex or parallel edge of `f` across a narrow `(1e-5, 2e-5]` gap from falsely
-/// splitting `own_edge` on its own face.
+/// splitting `own_edge` on its own face. A point or a range of `own_edge` on such an adjacent
+/// edge that lies in their run to the vertex they share, proved within the tolerance, is
+/// their contact at that vertex ([`crate::intersect::curve_class::shared_vertex_run`],
+/// #15417): the classification names `own_edge` for this run, and its earlier value is
+/// restored before returning.
 #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
     k: &Kernel,
@@ -2512,6 +2650,10 @@ pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
 ) -> Result<bool> {
     let earlier = cc.seam_hint();
     cc.set_seam_hint(face_has_seam_known.map(|s| (objects.face(f), s)));
+    // the own edge is named for this run: its run along a neighbour edge to the vertex
+    // they share is their contact at that vertex (`curve_class::shared_vertex_run`)
+    let earlier_own = cc.own_edge();
+    cc.set_own_edge(own_edge.map(|e| objects.edge(e)));
     let result = curve_on_classify_body(
         k,
         f,
@@ -2524,6 +2666,7 @@ pub(crate) fn curve_on_classify_mut_with_seams_and_own_edge<O: ClassObject>(
         own_edge,
     );
     cc.set_seam_hint(earlier);
+    cc.set_own_edge(earlier_own);
     result
 }
 
@@ -2608,13 +2751,34 @@ fn curve_on_classify_body<O: ClassObject>(
             // bHasBigGaps: each vertex's GetVertexuseOfFace(pFace)->GetVertexFaceGap()
             // (pFace is this face, set on the classification above)
             let gaps = if has_big_gaps {
+                let source_zone = src_zone_tol_3d_of(k, Some(cc));
+                let brep_xsect = if cc.doing_fillets() {
+                    Some(crate::topology::vertex::corner::xsect_tol_3d_of_brep(
+                        k,
+                        objects.brep(),
+                    ))
+                } else {
+                    None
+                };
                 // IntersectVertices reads them with the surface's owner cleared
                 // (SmTemporaryChangeValue on m_pOwner), so a surface cache made for
                 // them is a standalone one
                 let rescue = clear_surface_owner(objects.brep_mut(), f)?;
                 let mut gaps = Ok(Vec::new());
                 for &v in &vertices {
-                    match vertex_face_gap_length(k, objects.brep_mut(), v, f) {
+                    let v_zone = objects.brep().vertex(v).map_or(0.0, |r| r.tolerance);
+                    let summed = crate::geom::tol::xsect_tol_3d_from_zones(k, v_zone, source_zone);
+                    let mut tol_floor = source_zone.min(summed);
+                    if let Some(bx) = brep_xsect {
+                        tol_floor = tol_floor.min(bx);
+                    }
+                    let gap_res =
+                        match certified_vertex_face_gap_below(k, objects.brep(), v, f, tol_floor) {
+                            Ok(Some(upper)) => Ok(Some(upper)),
+                            Ok(None) => vertex_face_gap_length(k, objects.brep_mut(), v, f),
+                            Err(e) => Err(e),
+                        };
+                    match gap_res {
                         Ok(gap) => {
                             if let Ok(g) = gaps.as_mut() {
                                 g.push((objects.vertex(v), gap));
@@ -2975,7 +3139,7 @@ fn cached_ts_bound<O: ClassObject>(
             }
         }
         // SmTol::GetZoneTol3d(pE) as it is now
-        edgeuse.edge = boundary_edge(k, objects, face, edge, false, false)?;
+        edgeuse.edge = boundary_edge(k, objects, face, edge, false, false, None)?;
         ts_bound_edgeuse(k, objects, made_trims, cc, face, edgeuse, true)?;
     }
     Ok(())
@@ -3010,10 +3174,19 @@ fn intersect_edges<O: ClassObject>(
     // IntersectEdges reads the edge/face gaps with the surface's owner cleared
     // (SmTemporaryChangeValue on m_pOwner)
     let seam_free = cc.face_known_seam_free();
+    let big_gap_source_zone = has_big_gaps.then(|| src_zone_tol_3d_of(k, Some(cc)));
     let rescue = clear_surface_owner(objects.brep_mut(), face)?;
     let mut views = Ok(Vec::new());
     for &edge in edges {
-        match boundary_edge(k, objects, face, edge, has_big_gaps, seam_free) {
+        match boundary_edge(
+            k,
+            objects,
+            face,
+            edge,
+            has_big_gaps,
+            seam_free,
+            big_gap_source_zone,
+        ) {
             Ok(view) => {
                 if let Ok(v) = views.as_mut() {
                     v.push(view);

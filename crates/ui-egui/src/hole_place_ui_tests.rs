@@ -6,6 +6,7 @@
 //! picks behave as before. Either way the dialog shows the hole's sizes beside a
 //! section of it.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -583,7 +584,7 @@ fn editing_a_hole_replaces_its_face_instead_of_adding_one() {
 #[test]
 fn editing_a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_keeps_it_there() {
     for deg in [3.37f64, 7.5, 10.37] {
-        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().sin(), 17.0 + 5.0 * deg.to_radians().cos());
+        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().det_sin(), 17.0 + 5.0 * deg.to_radians().det_cos());
         let mut h = Harness::new();
         h.app.set_origin_shown(false);
         h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
@@ -979,4 +980,265 @@ fn edit_holes_on_a_folder_leaves_the_last_hole_s_settings() {
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
     assert_eq!(hole_fields(&h).iter().filter(|(diameter, ..)| diameter == "4 mm").count(), 2, "both holes in the folder were edited");
     assert_eq!(h.app.preferences.hole_last, last);
+}
+
+/// The block's Hole dialog with a place picked at the middle of the top and the extent To
+/// Object, and the reference under `hit` clicked as the view clicks it: the dialog's candidate,
+/// then its pick. The To Object pick it holds, and the `to` OK sends.
+fn hole_to(h: &mut Harness, hit: Hit) -> (Option<Sel>, serde_json::Value) {
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(h, MIDDLE);
+    h.step(&json!({"click": at})).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    crate::dialogs::set_to_object(&mut d.inputs, &mut d.active, true);
+    if let Some(sel) = d.candidate(&h.app.session, &hit) {
+        d.pick(&h.app.session, sel);
+    }
+    let picked = d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()).cloned();
+    let to = crate::dialogs::apply_commands(&h.app, &d).map(|c| c[0].1["to"].clone()).unwrap_or_default();
+    h.app.dialog = Some(d);
+    h.frames(2);
+    (picked, to)
+}
+
+/// To Object takes a construction plane (#8527): the hole ends on it and follows it when a
+/// parameter moves it, and Edit Feature shows the plane again.
+#[test]
+fn a_hole_to_a_construction_plane_follows_it() {
+    let mut h = block_as_installed();
+    h.app.run("parameters.add", json!({"name": "H", "expression": "8 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": "H", "name": "Floor"})).unwrap();
+    let floor = h.app.session.doc.find_feature("Floor").unwrap().id;
+    let plane = Sel::Plane { name: "Floor".into(), feature: Some(floor) };
+    let (picked, to) = hole_to(&mut h, Hit::Plane { name: "Floor".into(), point: Vec3::new(MIDDLE.x, MIDDLE.y, 8.0), feature: Some(floor) });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": floor.to_string()}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 9.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)), "the hole ends at z 8");
+    h.app.run("parameters.change", json!({"name": "H", "expression": "4 mm"})).unwrap();
+    h.settle();
+    assert!(
+        !solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 1.0)),
+        "the hole follows the plane to z 4"
+    );
+    let (id, _) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
+}
+
+/// To Object takes a construction point (#8527): the hole ends at its depth.
+#[test]
+fn a_hole_to_a_construction_point_ends_at_its_depth() {
+    let mut h = block_as_installed();
+    h.app.run("construct.point.vertex", json!({"point": {"point": [5, 5, 6]}, "name": "Tip"})).unwrap();
+    let tip = h.app.session.doc.find_feature("Tip").unwrap().id;
+    let (picked, to) = hole_to(&mut h, Hit::ConstructionPoint { name: "Tip".into(), feature: Some(tip) });
+    assert_eq!(picked, Some(Sel::ConstructionPoint { name: "Tip".into(), feature: Some(tip) }));
+    assert_eq!(to, json!({"construct_point": tip.to_string()}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 7.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 3.0)), "the hole ends at z 6");
+}
+
+/// To Object takes a part's origin plane, as the view names it (`o:<ids>/origin/XY`) (#8527): the
+/// hole ends where the part puts the plane, and Edit Feature shows the plane again.
+#[test]
+fn a_hole_to_a_parts_origin_plane_ends_on_it_and_shows_it_again() {
+    let mut h = block_as_installed();
+    let created = h.app.run("component.create", json!({"name": "Gauge", "grounded": false})).unwrap();
+    let occurrence = created["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 8]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.settle();
+    let key = solidcraft_engine::origins::key(&[occurrence], "XY");
+    let plane = Sel::Plane { name: key.clone(), feature: None };
+    let (picked, to) = hole_to(&mut h, Hit::Plane { name: key.clone(), point: Vec3::new(MIDDLE.x, MIDDLE.y, 8.0), feature: None });
+    assert_eq!(picked.as_ref(), Some(&plane));
+    assert_eq!(to, json!({"plane": key}));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 9.0)) && solid_at(&h, Vec3::new(MIDDLE.x, MIDDLE.y, 5.0)), "the hole ends at z 8");
+    let (id, _) = last_hole(&h);
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().find(|i| i.label == "To Object").and_then(|i| i.items.first()), Some(&plane));
+}
+
+/// `face_sel_on` measures the triangles only of bodies whose box lies within reach of the point,
+/// and picks what measuring them all picks (a hole at a point finds its face this way, for every
+/// hole of a folder, at each frame).
+mod face_scan_boxes {
+    use std::time::Instant;
+
+    use solidcraft_engine::Session;
+    use solidcraft_engine::doc::ModelBody;
+    use solidcraft_engine::kernel::{self, FaceSurface};
+
+    use super::*;
+    use crate::dialogs::{FACE_BODIES_SCANNED, FACE_SCAN_ALL, face_sel_on};
+
+    /// The scan as it was: every triangle of every body, nearest first, the tolerance of the body found.
+    fn reference(s: &Session, only: Option<&str>, p: Vec3) -> Option<Sel> {
+        if !p.is_finite() {
+            return None;
+        }
+        let st = s.world_state().unwrap_or_default();
+        let mut best: Option<(f64, &ModelBody, usize)> = None;
+        for b in st.bodies.iter().filter(|b| only.is_none_or(|n| b.name == n)) {
+            let m = b.mesh();
+            for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+                let Some([a, bb, c]) = m.tri(t) else { continue };
+                let d = crate::preview::point_triangle_dist(p, a, bb, c);
+                if best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
+                    best = Some((d, b, *f as usize));
+                }
+            }
+        }
+        let (d, body, index) = best?;
+        let tolerance = match kernel::face_surface(&body.body, index) {
+            Some(FaceSurface::Plane { .. }) | None => 1e-3,
+            Some(_) => body.display_tol(),
+        } + 1e-6 * p.len();
+        (d <= tolerance).then(|| Sel::Face { body: body.name.clone(), index, point: p })
+    }
+
+    /// The block (40 x 30 x 20) with `n` small spheres beside it.
+    fn crowd(n: usize) -> Harness {
+        let mut h = block_as_installed();
+        for i in 0..n {
+            let center = [(i % 20) as f64 * 10.0, 60.0 + (i / 20) as f64 * 10.0, 0.0];
+            h.app.run("solid.sphere", json!({"radius": 4, "center": center, "operation": "new", "body_name": format!("S{i}")})).unwrap();
+        }
+        h
+    }
+
+    fn scanned(run: impl FnOnce()) -> usize {
+        let before = FACE_BODIES_SCANNED.with(std::cell::Cell::get);
+        run();
+        FACE_BODIES_SCANNED.with(std::cell::Cell::get) - before
+    }
+
+    #[test]
+    fn the_same_face_is_picked_as_measuring_every_body() {
+        let mut h = crowd(30);
+        // A box standing on the block: the two share a face.
+        h.app
+            .run("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 20], "operation": "new", "body_name": "Twin"}))
+            .unwrap();
+        let s = &h.app.session;
+        let block = s.world_state().unwrap().bodies[0].name.clone();
+        // Planar tolerance at (30, 20, 20), and the point that far above the top face, a hair in and out.
+        let tol = 1e-3 + 1e-6 * Vec3::new(30.0, 20.0, 20.0).len();
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let points = [
+            at(30.0, 20.0, 20.0),              // on the face shared by Block and Twin
+            at(30.0, 5.0, 0.0),                // on the block's bottom
+            at(0.0, 60.0, 4.0),                // on a sphere
+            at(0.0, 60.0, 0.0),                // inside a sphere
+            at(20.0, 15.0, 40.0),              // in the air
+            at(30.0, 20.0, 20.0 + tol - 1e-7), // just in the tolerance
+            at(30.0, 20.0, 20.0 + tol + 1e-7), // just out of it
+            at(30.0, 20.0, 5.0),               // inside the block
+            at(1e7, 0.0, 0.0),
+            at(0.0, -1e7, 1e7),
+            at(f64::NAN, 0.0, 0.0),
+            at(0.0, f64::INFINITY, 0.0),
+            at(f64::NEG_INFINITY, f64::NAN, 0.0),
+        ];
+        for p in points {
+            for only in [None, Some(block.as_str()), Some("Twin"), Some("S3"), Some("none")] {
+                let mut fast = None;
+                let n = scanned(|| fast = face_sel_on(s, only, p));
+                assert_eq!(fast, reference(s, only, p), "{p:?} on {only:?}");
+                assert!(n < 3, "{n} bodies measured at {p:?} on {only:?}");
+            }
+        }
+        assert!(matches!(face_sel_on(s, None, points[0]), Some(Sel::Face { ref body, .. }) if *body == block), "the first body of a shared face");
+        assert!(face_sel_on(s, None, points[5]).is_some() && face_sel_on(s, None, points[6]).is_none(), "the tolerance still decides");
+    }
+
+    #[test]
+    fn a_moved_component_is_found_in_its_own_frame() {
+        let mut h = block_as_installed();
+        let lid = h.app.run("component.create", json!({"name": "Lid", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app
+            .run("solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [0, 40, 0], "operation": "new", "body_name": "LidPlate"}))
+            .unwrap();
+        // Offset Surface leaves the face it was made from, and its dialog finds it by its point.
+        h.app
+            .run("surface.offset", json!({"faces": [[5, 50, 5]], "body": "LidPlate", "distance": 8, "body_name": "Skin", "name": "Raised"}))
+            .unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": lid, "translate": [100, 0, 0]})).unwrap();
+        let id = h.app.session.doc.find_feature("Raised").expect("the offset").id;
+        let faces = |h: &Harness| crate::dialogs::for_feature(&h.app, id, None).expect("the offset's dialog").inputs[0].items.clone();
+        let (mut fast, mut all) = (Vec::new(), Vec::new());
+        let n_fast = scanned(|| fast = faces(&h));
+        FACE_SCAN_ALL.with(|a| a.set(true));
+        let n_all = scanned(|| all = faces(&h));
+        FACE_SCAN_ALL.with(|a| a.set(false));
+        assert_eq!(fast, all);
+        // The saved point, (5, 50, 5) in the component, is met where the move shows it.
+        let [Sel::Face { body, point, .. }] = fast.as_slice() else { panic!("one face: {fast:?}") };
+        assert_eq!(body, "LidPlate");
+        assert!((*point - Vec3::new(105.0, 50.0, 5.0)).len() < 1e-9, "{point:?}");
+        assert!(0 < n_fast && n_fast < n_all, "{n_fast} bodies measured, {n_all} without the boxes");
+    }
+
+    /// ms per call of a ten-hole folder's commands (the dialog open on it), over `crowd`'s bodies and
+    /// then over one body, measuring every body (as before) and the boxes' reach, alternately.
+    /// `cargo test -p solidcraft-ui-egui --lib face_scan_boxes::bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench: prints ms per call"]
+    fn bench_ten_holes_over_many_bodies_and_over_one() {
+        for (label, spheres) in [("30 bodies", 30), ("300 bodies", 300), ("one body", 0)] {
+            let mut h = crowd(spheres);
+            let mut names = Vec::new();
+            for i in 0..10 {
+                let name = format!("H{i}");
+                h.app.run("solid.hole", json!({"position": [2 + 4 * i, 25, 20], "diameter": 2, "depth": 3, "name": name})).unwrap();
+                names.push(name);
+            }
+            if spheres == 0 {
+                // One body to measure, two rows of round bumps joined on its top, clear of the holes:
+                // no box can skip it.
+                for i in 0..20 {
+                    let center = [2 + 4 * (i % 10), if i < 10 { 28 } else { 20 }, 20];
+                    h.app.run("solid.sphere", json!({"radius": 1.5, "center": center, "operation": "join"})).unwrap();
+                }
+                assert_eq!(h.app.session.world_state().unwrap().bodies.len(), 1, "one body");
+            }
+            h.app.run("timeline.group", json!({"name": "Ten", "features": names})).unwrap();
+            h.step(&json!({"call": "ui.editFolder", "params": {"folder": "Ten"}})).unwrap();
+            h.frames(3);
+            let run = |h: &Harness| crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().expect("the folder dialog")).unwrap();
+            let (mut old, mut new) = (0.0, 0.0);
+            let (first, second) = (run(&h), {
+                FACE_SCAN_ALL.with(|a| a.set(true));
+                let all = run(&h);
+                FACE_SCAN_ALL.with(|a| a.set(false));
+                all
+            });
+            assert_eq!(first, second, "the same commands");
+            for _ in 0..5 {
+                for all in [true, false] {
+                    FACE_SCAN_ALL.with(|a| a.set(all));
+                    let start = Instant::now();
+                    for _ in 0..4 {
+                        assert_eq!(run(&h).len(), 10);
+                    }
+                    *(if all { &mut old } else { &mut new }) += start.elapsed().as_secs_f64() * 1000.0 / 20.0;
+                }
+            }
+            FACE_SCAN_ALL.with(|a| a.set(false));
+            println!("{label}, 10 holes: {old:.2} ms per call measuring every body, {new:.2} ms with the boxes");
+        }
+    }
 }

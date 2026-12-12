@@ -222,7 +222,8 @@ fn plane_at_angle_about_a_named_axis_follows_the_axis() {
     let solidcraft_doc::FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::AtAngle { line, .. } } = &feature.kind else {
         panic!("at_angle plane: {:?}", feature.kind)
     };
-    assert!(matches!(line.as_deref(), Some(solidcraft_doc::construct::GeoRef::Axis { name }) if *name == "Rim"), "{line:?}");
+    let rim = s.doc.find_feature("Rim").unwrap().id;
+    assert!(matches!(line.as_deref(), Some(solidcraft_doc::construct::GeoRef::Axis { feature }) if *feature == rim), "{line:?}");
     let half = 0.5_f64.sqrt();
     let pl = slanted(&s);
     assert!(pl.height(Vec3::new(0.0, 0.0, 20.0)).abs() < 1e-6, "through the rim: {pl:?}");
