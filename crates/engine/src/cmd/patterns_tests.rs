@@ -1336,6 +1336,67 @@ fn a_saved_pattern_of_a_gone_component_does_not_stop_later_patterns() {
     assert_eq!(placements_of(&s, "Nut"), 2);
 }
 
+fn pattern_copies(doc: &solidcraft_doc::Document, pattern: u64) -> Vec<u64> {
+    match doc.feature(pattern).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { occurrences, .. }) => occurrences.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Opens a design saved with a Pattern of components [Screw, Washer] of `count` whose Screw was
+/// deleted, as deleting it left the pattern before (still naming Screw and its copies), then
+/// refreshes three times. The Washer keeps the copies it had, with their ids, the pattern names
+/// only the Washer, and no copy is added or left outside the pattern.
+fn an_old_pattern_of_a_gone_and_a_kept_component_stays_put(count: usize) {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    placed_box_component(&mut s, "Washer");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw", "Washer"], "dir1": [1, 0, 0], "count1": count, "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    let mut doc = (*s.doc).clone();
+    let id_of = |name: &str| doc.components.iter().find(|c| c.name == name).map(|c| c.id).expect("component");
+    let (screw, washer) = (id_of("Screw"), id_of("Washer"));
+    let component_of = |id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| o.component);
+    let washer_copies: Vec<u64> = pattern_copies(&doc, pattern).into_iter().filter(|id| component_of(*id) == Some(washer)).collect();
+    let copies = count - 1;
+    assert_eq!(washer_copies.len(), copies);
+    assert_eq!(pattern_copies(&doc, pattern).len(), 2 * copies);
+    let placed: std::collections::BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.component == screw).map(|o| o.id).collect();
+    doc.remove_occurrences(&placed);
+    doc.features.retain(|f| f.component != screw);
+    doc.components.retain(|c| c.id != screw);
+
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).expect("saved design"));
+    for refresh in 1..=3 {
+        s.refresh();
+        assert_eq!(pattern_copies(&s.doc, pattern), washer_copies, "refresh {refresh}");
+        assert_eq!(s.doc.occurrences.len(), copies + 1, "refresh {refresh}");
+    }
+    match s.doc.feature(pattern).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, .. }) => assert_eq!(components, &[washer]),
+        other => panic!("the pattern must stay: {other:?}"),
+    }
+}
+
+/// Two copies per component: before, the Washer's copies got new ids on every refresh.
+#[test]
+fn an_old_pattern_of_three_with_a_gone_component_keeps_the_other_copies() {
+    an_old_pattern_of_a_gone_and_a_kept_component_stays_put(3);
+}
+
+/// One copy per component: before, the Washer's copy was left outside the pattern and another
+/// was added on every refresh.
+#[test]
+fn an_old_pattern_of_two_with_a_gone_component_keeps_the_other_copy() {
+    an_old_pattern_of_a_gone_and_a_kept_component_stays_put(2);
+}
+
+/// Three copies per component: before, both happened.
+#[test]
+fn an_old_pattern_of_four_with_a_gone_component_keeps_the_other_copies() {
+    an_old_pattern_of_a_gone_and_a_kept_component_stays_put(4);
+}
+
 /// A Pattern of two components keeps patterning the one left when the other is deleted, and
 /// still follows its count.
 #[test]
