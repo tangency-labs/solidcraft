@@ -214,7 +214,8 @@ pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// `SM_ERR` without NURB data; those of the Bézier decomposition.
+/// `SM_ERR` without NURB data; `InvalidInput` for a section or stored control value that is not
+/// a number; those of the Bézier decomposition.
 pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
     // A control point that is not a number, a weight that is not positive (no point where the
     // homogeneous denominator vanishes), or a section origin that is not a number lies on no
@@ -224,22 +225,52 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
     // `4 w^2` is not a normal double (it underflows or overflows) is refused too: the residual
     // reads that product, and once rounded to zero it would hold on patches off the conic.
     // A surface with no NURBS data goes on to the traversal, which reports it.
-    let (origin, weight) = match *c {
-        ConicSection::Sweep { origin, weight, .. } | ConicSection::Turn { origin, weight, .. } => {
-            (origin, weight)
-        }
+    //
+    // Values that are not numbers (in the section or the stored controls) are a typed invalid
+    // input, so a caller can tell them from finite geometry that is not on the section (#30695
+    // review); finite data the check cannot certify (a weight not positive, a `4 w^2` that is
+    // not normal) is `Ok(false)`.
+    let finite3 = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    let (origin, weight, forms_finite) = match *c {
+        ConicSection::Sweep {
+            origin,
+            weight,
+            forms,
+            offsets,
+        } => (
+            origin,
+            weight,
+            forms.into_iter().all(finite3) && offsets.iter().all(|o| o.is_finite()),
+        ),
+        ConicSection::Turn {
+            origin,
+            axis,
+            weight,
+            forms,
+        } => (
+            origin,
+            weight,
+            finite3(axis) && forms.iter().flatten().all(|f| f.is_finite()),
+        ),
     };
-    let refused = |c: &crate::nurbs::math::CPoint| {
-        let w = if c.w == NOW { 1.0 } else { c.w };
+    let weight_of = |c: &crate::nurbs::math::CPoint| if c.w == NOW { 1.0 } else { c.w };
+    let finite_control = |c: &crate::nurbs::math::CPoint| {
         let z = if c.z == NOZ { 0.0 } else { c.z };
-        !(c.x.is_finite() && c.y.is_finite() && z.is_finite() && w.is_finite() && w > 0.0)
+        c.x.is_finite() && c.y.is_finite() && z.is_finite() && weight_of(c).is_finite()
     };
     if let Some(nurb) = form.gw_nurb() {
-        let checkable = origin.x.is_finite()
-            && origin.y.is_finite()
-            && origin.z.is_finite()
-            && (4.0 * weight * weight).is_normal()
-            && !nurb.rows().flatten().any(refused);
+        let finite = finite3(origin)
+            && weight.is_finite()
+            && forms_finite
+            && nurb.rows().flatten().all(finite_control);
+        if !finite {
+            return Err(SolidError::invalid_input(
+                OP_CONIC,
+                "a section or control point value that is not a number",
+            ));
+        }
+        let checkable = (4.0 * weight * weight).is_normal()
+            && nurb.rows().flatten().all(|c| weight_of(c) > 0.0);
         if !checkable {
             return Ok(false);
         }
@@ -5019,12 +5050,19 @@ mod tests {
             if let ConicSection::Sweep { origin, .. } = &mut nan_origin {
                 origin.z = f64::NAN;
             }
-            assert!(
-                !lies_on_conic(&net, &nan_origin).unwrap(),
-                "shift {shift:?}: NaN origin"
+            let e = lies_on_conic(&net, &nan_origin).unwrap_err();
+            assert_eq!(
+                e.kind(),
+                crate::error::ErrorKind::InvalidInput,
+                "shift {shift:?}: NaN origin is an invalid input, not a mismatch"
             );
-            // #30695 review: the net extruded to the largest double along Z, which the forms
-            // do not read, still lies on the section.
+            // a surface with no NURBS data reports that, whatever the section
+            let e = lies_on_conic(&BSplineSurface::new(), &nan_origin).unwrap_err();
+            assert_eq!(e.surface_failure(), Some(&SurfaceFailure::NoNurb));
+            assert_eq!(e.upstream_status(), Some(SM_ERR));
+            // #30695 review: the net extruded to the most negative double along Z, which the
+            // forms do not read, still lies on the section (+f64::MAX on Z is the 2D marker
+            // NOZ, read as 0, so it would not reach the size the old precheck overflowed on).
             let canonical = |points: &[Point3], weights: &[f64]| {
                 BSplineSurface::create_canonical(&CanonicalSurfaceData {
                     u_degree: 2,
@@ -5043,7 +5081,7 @@ mod tests {
             };
             let long: Vec<Point3> = [f0, [0.0, 0.0], f2]
                 .iter()
-                .flat_map(|&p| [at(p, 0.0), at(p, f64::MAX)])
+                .flat_map(|&p| [at(p, 0.0), at(p, -f64::MAX)])
                 .collect();
             let long = canonical(&long, &[1.0, 1.0, w, w, 1.0, 1.0]);
             assert!(
@@ -5051,6 +5089,47 @@ mod tests {
                 "shift {shift:?}: extruded to f64::MAX"
             );
         }
+    }
+
+    /// #30695 review: a section whose `4 w^2` underflows is refused, not certified. The strip
+    /// x in [0, 0.5], y = 0, z in [0, 1] against the forms ((1 - x - d y) / 2, d y,
+    /// (1 + x - d y) / 2) with weight d = 1e-170 has the exact residual -d^2 (1 - x^2), off the
+    /// conic; computed, every coefficient rounds to zero, so without the guard the strip would
+    /// be taken to lie on it.
+    #[test]
+    fn a_conic_whose_weight_squared_underflows_is_refused() {
+        let d = 1e-170;
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 1.0),
+            Point3::new(0.5, 0.0, 0.0),
+            Point3::new(0.5, 0.0, 1.0),
+        ];
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0; 4]),
+            uv_domain: None,
+        })
+        .unwrap();
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-0.5, -0.5 * d, 0.0),
+                Vec3::new(0.0, d, 0.0),
+                Vec3::new(0.5, -0.5 * d, 0.0),
+            ],
+            offsets: [0.5, 0.0, 0.5],
+            weight: d,
+        };
+        assert!(!lies_on_conic(&net, &section).unwrap());
     }
 
     /// (#30689) A two-distance fillet round a cylinder's foot on a plane, turned a quarter
