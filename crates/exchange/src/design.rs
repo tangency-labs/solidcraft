@@ -173,6 +173,7 @@ impl Design {
                             body: solidcraft_doc::BodyName(body.0.clone()),
                             plane: solidcraft_doc::PlaneRef::Custom { plane: cut_plane },
                             keep_name_at: None,
+                            plane_trim: None,
                             tool: None,
                             tool_plane: false,
                             tool_sheet: solidcraft_doc::SplitSheet::default(),

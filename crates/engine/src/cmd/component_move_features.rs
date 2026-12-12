@@ -167,16 +167,21 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
             }
-            FeatureKind::Split { body, keep_name_at: Some(point), .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
-                // Use the target body's frame even when the split lives in a different component.
-                if let Some(FeatureKind::Split { keep_name_at: Some(saved), .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
-                    point.0 = saved.0;
-                    if moved_bodies.contains(body.as_ref())
-                        && let Some(target) = s.model.state_before(f.id).body(body.as_ref())
-                    {
-                        let owner = s.doc.model_body_component(target);
-                        let delta = mat_mul(&to_dest, &s.doc.component_transform(owner));
-                        point.0 = solidcraft_doc::apply_point(&delta, point.0);
+            FeatureKind::Split { body, keep_name_at, plane_trim, .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
+                // Both points are in the target body's frame, even when the split lives elsewhere.
+                if let Some(FeatureKind::Split { keep_name_at: saved_name, plane_trim: saved_trim, .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
+                    let trim_point = plane_trim.as_mut().and_then(|trim| trim.keep_piece.as_mut()).and_then(|piece| piece.at.as_mut());
+                    let saved_trim_point = saved_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).and_then(|piece| piece.at.as_ref());
+                    let delta = if moved_bodies.contains(body.as_ref()) {
+                        s.model.state_before(f.id).body(body.as_ref()).map(|target| {
+                            let owner = s.doc.model_body_component(target);
+                            mat_mul(&to_dest, &s.doc.component_transform(owner))
+                        })
+                    } else {
+                        None
+                    };
+                    for (point, saved) in [keep_name_at.as_mut().zip(saved_name.as_ref()), trim_point.zip(saved_trim_point)].into_iter().flatten() {
+                        point.0 = delta.as_ref().map_or(saved.0, |delta| solidcraft_doc::apply_point(delta, saved.0));
                     }
                 }
             }

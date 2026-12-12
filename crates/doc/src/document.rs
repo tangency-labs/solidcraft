@@ -15,6 +15,8 @@ pub const MAX_FEATURES: usize = 10_000;
 pub const MAX_PARAMS: usize = 100_000;
 /// Limit the quadratic number of pair checks in a finger-joint feature.
 pub const MAX_FINGER_JOINT_BODIES: usize = 32;
+/// Maximum number of planes in one body trim.
+pub const MAX_PLANE_TRIM_PLANES: usize = 16;
 /// Largest feature id a replayed feature may keep (`Document::insert_feature`): exact in JSON
 /// numbers, and far from overflowing the next id.
 pub const MAX_FEATURE_ID: u64 = 1 << 52;
@@ -71,6 +73,26 @@ pub enum MorphMapMode {
     NormalToNormal,
     /// Preserve the 3D offset vector directly (`P + (S_target - S_base)`).
     Translate,
+}
+
+/// An ordered set of planes and the piece to retain in a body trim.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct PlaneTrim {
+    pub planes: Vec<PlaneRef>,
+    /// Absent while previewing every piece.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_piece: Option<PlaneTrimPiece>,
+}
+
+/// A piece of a body trim, independent of the order in which the preview lists the pieces.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct PlaneTrimPiece {
+    /// True for the positive side of a plane, in tool order.
+    pub sides: Vec<bool>,
+    /// A position in the target body's frame that identifies a connected piece when more than one
+    /// piece has the same sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Position>,
 }
 
 /// Where a sketch lies.
@@ -2127,6 +2149,9 @@ pub enum FeatureKind {
         /// A point in the target body's own frame. The piece at the point keeps the body's name.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keep_name_at: Option<Position>,
+        /// When set, partition the solid by these planes and retain the chosen piece.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plane_trim: Option<PlaneTrim>,
         // The tool face is picked (and named), so the split follows it (#11674).
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]

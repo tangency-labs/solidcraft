@@ -650,6 +650,31 @@ fn split_body_keeps_its_name_point_when_only_the_split_moves() {
     assert!(named.min.x.abs() < 1e-6 && (named.max.x - 4.0).abs() < 1e-6, "{named:?}");
 }
 
+#[test]
+fn split_body_plane_trim_keeps_the_same_piece_when_only_the_trim_moves() {
+    let mut s = Session::default();
+    for (body, x) in [("Block", 0), ("Other", 50)] {
+        run(&mut s, "solid.box", json!({"corner": [x, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": body}));
+    }
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Other"], "operation": "join"}));
+    let trim = run(
+        &mut s,
+        "solid.split_body",
+        json!({
+            "body": "Block",
+            "trim_planes": [{"origin": [0, 0, 5], "normal": [0, 0, 1]}],
+            "trim_piece": {"sides": [true], "at": [10, 10, 7.5]}
+        }),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let part = run(&mut s, "component.create", json!({"name": "Destination"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [-50, 0, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "component.move_features", json!({"features": [trim], "component": part["component"]}));
+    let kept = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!(kept.min.x.abs() < 1e-6 && (kept.max.x - 20.0).abs() < 1e-6, "{kept:?}");
+}
+
 /// A plane built square to a line carries two picks of the model. Moving its feature into a
 /// placed component re-expresses both picks in the component's frame, so the plane keeps its
 /// place in the world (#11134).

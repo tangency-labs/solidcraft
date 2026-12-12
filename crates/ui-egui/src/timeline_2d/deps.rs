@@ -180,13 +180,16 @@ impl DependencyGraph {
                         collect_link_source_prereqs(&link.source, &mut prereqs, &name_to_id, &body_producers);
                     }
                 }
-                FeatureKind::Split { body, plane, sketch, .. } => {
+                FeatureKind::Split { body, plane, plane_trim, sketch, .. } => {
                     if let Some(&creator) = body_producers.get(body.as_ref())
                         && creator != f.id
                     {
                         prereqs.insert(creator);
                     }
-                    collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
+                    let planes = plane_trim.as_ref().map_or(std::slice::from_ref(plane), |trim| trim.planes.as_slice());
+                    for plane in planes {
+                        collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
+                    }
                     if let Some(sk) = sketch
                         && sk.0 != f.id
                         && id_to_index.contains_key(&sk.0)
