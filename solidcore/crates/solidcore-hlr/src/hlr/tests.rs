@@ -8493,3 +8493,213 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
         );
     }
 }
+
+/// The uncovered pieces of each end circle of `body` (edges 0 and 1, at z = 0 and z = `h`), seen
+/// along `dir` with up +Z: what is drawn of each rim.
+fn drawn_rims(body: &Brep, dir: Vec3) -> Vec<(usize, Vec<Piece>)> {
+    let opts = Options {
+        threads: 1,
+        ..Options::default()
+    };
+    let view = View::new(dir, Vec3::new(0., 0., 1.)).unwrap();
+    let def = prepare(body, &opts).unwrap();
+    let d = hidden_lines(
+        std::slice::from_ref(&def),
+        &[identity(0, [0.; 3])],
+        &view,
+        &opts,
+        &never,
+    )
+    .unwrap();
+    [0, 1]
+        .into_iter()
+        .map(|edge| {
+            let line = edge_line(&d, 0, edge);
+            (
+                edge,
+                line.pieces.iter().filter(|p| !p.covered).cloned().collect(),
+            )
+        })
+        .collect()
+}
+
+/// The four side views and the phases of the circles' start: the app's 35.1 degrees (#19078) and
+/// others on either side of each fold.
+const EDGE_ON_VIEWS: [[f64; 3]; 4] = [[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.], [0., -1., 0.]];
+const EDGE_ON_PHASES: [f64; 5] = [0.3, 0.6131, 2.0, 3.5, 4.0];
+
+#[test]
+fn an_edge_on_circle_is_one_line_wherever_its_seam_is() {
+    // Seen side-on, a circle is a straight line 2r long. Where its start falls (the seam) must
+    // not split that line in two: the join showed as a dot on the sheet (#19078).
+    let (r, h) = (10., 30.);
+    for phase in EDGE_ON_PHASES {
+        for dir in EDGE_ON_VIEWS {
+            let body = cylinder_phased(r, h, phase);
+            for (edge, pieces) in drawn_rims(&body, Vec3::new(dir[0], dir[1], dir[2])) {
+                let what = format!("phase {phase} view {dir:?} edge {edge}");
+                assert_eq!(
+                    pieces.len(),
+                    1,
+                    "{what}: {} drawn pieces, t {:?}",
+                    pieces.len(),
+                    pieces
+                        .iter()
+                        .map(|p| (p.t, p.visibility, &p.geometry, p.accuracy))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(pieces[0].visibility, Visibility::Visible, "{what}");
+                let extent = screen_extent(&pieces[0]);
+                assert!(
+                    (extent - 2. * r).abs() < 1e-9,
+                    "{what}: the line is {extent} mm, not {}",
+                    2. * r
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_on_circle_is_drawn_once() {
+    // The two halves of a circle seen side-on lie on one line: drawn, they cover it once, so what
+    // is drawn adds up to 2r. The back view drew part of it twice (#19078).
+    let (r, h) = (10., 30.);
+    for phase in EDGE_ON_PHASES {
+        for dir in EDGE_ON_VIEWS {
+            let body = cylinder_phased(r, h, phase);
+            for (edge, pieces) in drawn_rims(&body, Vec3::new(dir[0], dir[1], dir[2])) {
+                let drawn: f64 = pieces.iter().map(screen_extent).sum();
+                assert!(
+                    (drawn - 2. * r).abs() < 1e-9,
+                    "phase {phase} view {dir:?} edge {edge}: {drawn} mm drawn of a {} mm line",
+                    2. * r
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_on_rim_hidden_in_part_keeps_its_gap() {
+    // A cylinder (r 10, z 0 to 30) with a box in front of half its bottom rim, seen along -Y (the
+    // eye at +Y; screen x is -X, screen y is Z). The box covers X from -20 to 0 at Z -5 to 5, so
+    // on screen the rim is visible from x = -10 to 0 and hidden from 0 to 10: one run each, meeting
+    // at x = 0, wherever the circle's seam falls.
+    let opts = Options {
+        threads: 1,
+        ..Options::default()
+    };
+    let view = View::new(Vec3::new(0., -1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    for phase in EDGE_ON_PHASES {
+        let cylinder = prepare(&cylinder_phased(10., 30., phase), &opts).unwrap();
+        let front = prepare(&cuboid([-20., 15., -5.], [0., 25., 5.]), &opts).unwrap();
+        let d = hidden_lines(
+            &[cylinder, front],
+            &[identity(0, [0.; 3]), identity(1, [0.; 3])],
+            &view,
+            &opts,
+            &never,
+        )
+        .unwrap();
+        let line = edge_line(&d, 0, 0);
+        let drawn: Vec<&Piece> = line.pieces.iter().filter(|p| !p.covered).collect();
+        let span = |p: &Piece| {
+            let xs: Vec<f64> = p
+                .geometry
+                .iter()
+                .flat_map(|g| [g.point_at(0.).x, g.point_at(1.).x])
+                .collect();
+            (
+                xs.iter().copied().fold(f64::MAX, f64::min),
+                xs.iter().copied().fold(f64::MIN, f64::max),
+            )
+        };
+        let runs = |v: Visibility| {
+            drawn
+                .iter()
+                .filter(|p| p.visibility == v)
+                .map(|p| span(p))
+                .collect::<Vec<_>>()
+        };
+        let (visible, hidden) = (runs(Visibility::Visible), runs(Visibility::Hidden));
+        let what = format!("phase {phase}: visible {visible:?}, hidden {hidden:?}");
+        assert_eq!((visible.len(), hidden.len()), (1, 1), "{what}");
+        let near = |x: f64, want: f64| (x - want).abs() < 1e-6;
+        assert!(near(visible[0].0, -10.) && near(visible[0].1, 0.), "{what}");
+        assert!(near(hidden[0].0, 0.) && near(hidden[0].1, 10.), "{what}");
+    }
+}
+
+/// A piece of an edge-on line from screen x `x0` to `x1` at y = 2, as the geometry step leaves it.
+fn flat_piece(t: [f64; 2], visibility: Visibility, covered: bool, x0: f64, x1: f64) -> Piece {
+    Piece {
+        t,
+        visibility,
+        covered,
+        geometry: vec![Seg2::Line {
+            a: Vec2::new(x0, 2.),
+            b: Vec2::new(x1, 2.),
+        }],
+        accuracy: CurveAccuracy::Analytic,
+        points: vec![[x0, 2.], [x1, 2.]],
+        sag: 0.,
+    }
+}
+
+/// What `join_edge_on` leaves of `pieces`: each uncovered piece's visibility and screen x range.
+fn joined(pieces: Vec<Piece>) -> Vec<(Visibility, f64, f64)> {
+    let mut line = Line {
+        placement: 0,
+        source: Source::Edge {
+            edge: 0,
+            tangent: false,
+        },
+        pieces,
+    };
+    join_edge_on(&mut line, 1e-9);
+    let mut out: Vec<(Visibility, f64, f64)> = line
+        .pieces
+        .iter()
+        .filter(|p| !p.covered)
+        .map(|p| {
+            let (a, b) = (p.geometry[0].point_at(0.).x, p.geometry[0].point_at(1.).x);
+            (p.visibility, a.min(b), a.max(b))
+        })
+        .collect();
+    out.sort_by(|x, y| x.1.total_cmp(&y.1));
+    out
+}
+
+#[test]
+fn an_edge_on_lines_visible_run_wins_over_what_lies_under_it() {
+    // A point of an edge-on line is the image of two points of the curve, and it is drawn as
+    // the more visible of them: a hidden far half under a visible near half is drawn only where
+    // nothing more visible lies, and an uncertain stretch only where nothing visible does.
+    let v = Visibility::Visible;
+    let u = Visibility::Uncertain;
+    let h = Visibility::Hidden;
+    assert_eq!(
+        joined(vec![
+            flat_piece([0., 3.], v, false, -5., 5.),
+            flat_piece([3., 6.], h, false, 10., -10.)
+        ]),
+        [(h, -10., -5.), (v, -5., 5.), (h, 5., 10.)],
+    );
+    assert_eq!(
+        joined(vec![
+            flat_piece([0., 2.], u, false, -10., 0.),
+            flat_piece([2., 4.], v, false, -2., 3.),
+            flat_piece([4., 6.], h, false, -10., 10.),
+        ]),
+        [(u, -10., -2.), (v, -2., 3.), (h, 3., 10.)],
+    );
+    // A covered piece stays as it is and takes no part.
+    assert_eq!(
+        joined(vec![
+            flat_piece([0., 3.], v, false, -5., 5.),
+            flat_piece([3., 6.], v, true, -10., 10.)
+        ]),
+        [(v, -5., 5.)],
+    );
+}
