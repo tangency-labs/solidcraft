@@ -39,7 +39,7 @@
 use cad_geom::det::DetMath;
 use solidcraft_kernel::api::Vec3;
 pub use solidcraft_kernel::bead::End;
-use solidcraft_kernel::bead::{self, Meet, Placed, Run, Size};
+use solidcraft_kernel::bead::{self, JointRead, Meet, Placed, Run, Size};
 use solidcraft_kernel::{Body, KernelError, affine, profiles};
 
 use crate::weld_tolerance::{FILLET_CORNER_DEGREES, FILLET_T_DEGREES, Family, Level};
@@ -176,6 +176,10 @@ pub enum FilletNotice {
     /// part ends, `length` of the edge's `edge_length` (T208). Given only where the weld's spans
     /// reach that end (spans are fractions of the joint, the stretch the faces meet along).
     StopsAtPartEnd { joint: usize, length: f64, edge_length: f64 },
+    /// Joint `joint` runs in `stretches` stretches with gaps between them (a hole, cope or notch in
+    /// the joint's path, #24180 W19): the bead stops at each gap and restarts past it, `length` in
+    /// all. Told for a whole weld, not one of spans or intermittent lengths, which say where it runs.
+    StopsAtGap { joint: usize, stretches: usize, length: f64 },
     /// The intermittent lengths ([`Row`]) reach past the end of joint `joint`, `length` long
     /// (T345): `built` of the `saved` lengths are built, the last one cut at the joint's end where
     /// it runs past.
@@ -283,6 +287,8 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
     let mut runs = Vec::new();
     let mut joints = Vec::new();
     let mut notices = Vec::new();
+    // each face pick's pieces of joint: their ends and lengths
+    let mut pieces: Vec<(usize, Vec<JointRead>)> = Vec::new();
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
@@ -302,17 +308,20 @@ pub fn fillet_weld(weld: &FilletWeld) -> Result<Fillet> {
                 if f == g {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
-                let shared = shared_edges(weld.part, f, g);
+                let shared = joint_edges(weld.part, f, g)?;
                 if shared.is_empty() {
                     return Err(FilletRefusal::FacesApart { joint });
                 }
-                for edge in shared {
-                    runs.push(Run { edge, faces: Some([f, g]), size });
+                let edges: Vec<usize> = shared.iter().map(|&(e, _)| e).collect();
+                pieces.push((joint, edge_pieces(weld.part, &edges)?));
+                for (edge, faces) in shared {
+                    runs.push(Run { edge, faces: Some(faces), size });
                     joints.push(joint);
                 }
             }
         }
     }
+    gap_notices(weld, &pieces, &mut notices)?;
     let mut angles = Vec::with_capacity(runs.len());
     let mut sides = Vec::with_capacity(runs.len());
     for (run, &joint) in runs.iter().zip(&joints) {
@@ -427,6 +436,62 @@ fn corner(part: &Body, edge: usize, other_side: bool, joint: usize, notices: &mu
         ([first, _, ..], false) => *first,
         ([_, second, ..], true) => *second,
     })
+}
+
+/// The joint's pieces along record edges `edges` of `part`: each edge's ends and its length.
+fn edge_pieces(part: &Body, edges: &[usize]) -> Result<Vec<JointRead>> {
+    edges
+        .iter()
+        .map(|&edge| {
+            let ends = edge_ends(part, edge).ok_or(FilletRefusal::Invalid("the joint's edge has no ends"))?;
+            Ok(JointRead { ends: ends.map(<[f64; 3]>::from), length: edge_length(part, edge)? })
+        })
+        .collect()
+}
+
+/// [`FilletNotice::StopsAtGap`] for each joint of `pieces` (a face pick's joint and its pieces) in
+/// more than one stretch ([`bead::stretches`]), when `weld` is whole (no spans, no intermittent
+/// lengths).
+fn gap_notices(weld: &FilletWeld, pieces: &[(usize, Vec<JointRead>)], notices: &mut Vec<FilletNotice>) -> Result<()> {
+    if !weld.spans.is_empty() || weld.row.is_some() {
+        return Ok(());
+    }
+    let reach = profiles::zone_tolerance()?;
+    for (joint, pieces) in pieces {
+        let (count, length) = bead::stretches(pieces, reach);
+        if count > 1 {
+            notices.push(FilletNotice::StopsAtGap { joint: *joint, stretches: count, length });
+        }
+    }
+    Ok(())
+}
+
+/// The joint between faces `f` and `g` of one body `part`: the edges `f` shares with `g`, with
+/// each other face beside `f` flush with `g`, and with each other face beside `g` flush with `f`
+/// (one plane, facing the same way: [`Body::faces_flush_with`], #24180 W19). A notch or slot that
+/// splits either picked face in two leaves the joint's stretch past it on another face, as two
+/// parts' joint runs on past it, whichever face was picked first. Each edge with its two faces,
+/// `f`'s side first.
+fn joint_edges(part: &Body, f: usize, g: usize) -> Result<Vec<(usize, [usize; 2])>> {
+    let edges = part.edge_faces_and_points();
+    let beside = |a: usize| -> Vec<usize> {
+        edges
+            .iter()
+            .filter(|(faces, _)| faces.contains(&(a as u32)))
+            .flat_map(|(faces, _)| faces.iter().map(|&h| h as usize))
+            .filter(|&h| h != f && h != g)
+            .collect::<std::collections::BTreeSet<usize>>()
+            .into_iter()
+            .collect()
+    };
+    let mut found: Vec<(usize, [usize; 2])> = shared_edges(part, f, g).into_iter().map(|e| (e, [f, g])).collect();
+    for h in part.faces_flush_with(g, &beside(f))? {
+        found.extend(shared_edges(part, f, h).into_iter().map(|e| (e, [f, h])));
+    }
+    for h in part.faces_flush_with(f, &beside(g))? {
+        found.extend(shared_edges(part, h, g).into_iter().map(|e| (e, [h, g])));
+    }
+    Ok(found)
 }
 
 /// The record edges of `part` between its faces `f` and `g`.
@@ -675,6 +740,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     // the last meet's first joint as the kernel reads it (its count of joints, its length and
     // its ends), which a row's spans are laid along
     let mut meet_joint = None;
+    let mut pieces: Vec<(usize, Vec<JointRead>)> = Vec::new();
     for (i, pick) in weld.picks.iter().enumerate() {
         let joint = i + 1;
         match *pick {
@@ -711,12 +777,14 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                     if f == g {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
-                    let shared = shared_edges(parts[a], f, g);
+                    let shared = joint_edges(parts[a], f, g)?;
                     if shared.is_empty() {
                         return Err(FilletRefusal::FacesApart { joint });
                     }
-                    for edge in shared {
-                        placed.push((Placed::Run { part: a, run: Run { edge, faces: Some([f, g]), size } }, joint, None));
+                    let edges: Vec<usize> = shared.iter().map(|&(e, _)| e).collect();
+                    pieces.push((joint, edge_pieces(parts[a], &edges)?));
+                    for (edge, faces) in shared {
+                        placed.push((Placed::Run { part: a, run: Run { edge, faces: Some(faces), size } }, joint, None));
                     }
                     continue;
                 }
@@ -725,9 +793,14 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
                 let Some(read) = bead::meet_read(&parts, &meet)? else {
                     return Err(FilletRefusal::FacesApart { joint });
                 };
+                // an end at a gap in the joint is told as the gap, not as the part's end
                 for cut in &read.cut_short {
-                    cut_ends.push((cut.ends, FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length }));
+                    let ends = [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]);
+                    if ends.contains(&true) {
+                        cut_ends.push((ends, FilletNotice::StopsAtPartEnd { joint, length: cut.length, edge_length: cut.edge_length }));
+                    }
                 }
+                pieces.push((joint, read.each.clone()));
                 meet_joint = Some((read.joints, read.length, read.ends.map(Vec3::from)));
                 placed.push((Placed::Meet(meet), joint, Some((read.angle, Vec3::from(read.middle)))));
             }
@@ -781,6 +854,7 @@ fn among(weld: &FilletWeld, size: Size, sagitta: f64) -> Result<Fillet> {
     let reaches = |[start, end]: [bool; 2]| spans.is_empty() || spans.iter().any(|&[from, to]| (start && from <= 0.0) || (end && to >= 1.0));
     let told: Vec<FilletNotice> = cut_ends.into_iter().filter(|(ends, _)| reaches(*ends)).map(|(_, n)| n).collect();
     notices.splice(0..0, told);
+    gap_notices(weld, &pieces, &mut notices)?;
     let joints: Vec<Placed> = placed.into_iter().map(|(j, _, _)| j).collect();
     let body = bead::weld_among(&parts, &joints, sagitta, &spans, weld.ends)?;
     Ok(Fillet { body, notices, start })
@@ -1075,6 +1149,72 @@ mod tests {
         w.spans = vec![[0.5, 1.0]];
         let got = fillet_weld(&w).unwrap();
         assert!(matches!(got.notices.as_slice(), [FilletNotice::StopsAtPartEnd { joint: 1, .. }]), "{:?}", got.notices);
+    }
+
+    /// A gap in the joint (#24180 W19): a web 100 long on a base, with a slot through the base under
+    /// the web's foot (y from 30 to 50) or a cope in the web's foot over the same stretch, the
+    /// web's side and the base's top picked. The bead stops at the gap and restarts past it (the
+    /// triangle of legs 6 along 30 and 50) and says so: two stretches, 80 in all, and not that a
+    /// part ends there. The same on one body (the two welded into one). A weld of spans is not
+    /// whole: its spans say where it runs, and no gap is told.
+    #[test]
+    fn a_fillet_weld_over_a_gap_in_the_joint_says_it_stops_there() {
+        let cut = |a: Body, lo: [f64; 3], hi: [f64; 3]| {
+            let tool = box_solid(Vec3::from(lo), Vec3::from(hi)).unwrap();
+            solidcraft_kernel::boolean(&a, &tool, BoolOp::Cut).unwrap().unwrap()
+        };
+        let web = || box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = || box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let cases = [
+            ("slot", web(), cut(base(), [40.0, 30.0, -1.0], [60.0, 50.0, 11.0])),
+            ("cope", cut(web(), [44.0, 30.0, 9.0], [56.0, 50.0, 20.0]), base()),
+        ];
+        let picks = vec![FilletPick::Faces([[45.0, 10.0, 30.0], [30.0, 10.0, 10.0]])];
+        let legs = FilletSize::Legs([6.0, 6.0]);
+        let told = |name: &str, got: &Fillet| {
+            let v = got.body.volume_at(1e-9).unwrap();
+            assert!((v - 18.0 * 80.0).abs() <= 1e-2, "{name}: {v}");
+            assert!(
+                matches!(got.notices.as_slice(), [FilletNotice::StopsAtGap { joint: 1, stretches: 2, length }] if (length - 80.0).abs() <= 1e-3),
+                "{name}: {:?}",
+                got.notices
+            );
+        };
+        for (name, web, base) in &cases {
+            let mut two = weld(web, picks.clone(), legs, FilletFace::Flat);
+            two.others = vec![base];
+            told(name, &fillet_weld(&two).unwrap());
+            let one = solidcraft_kernel::boolean(web, base, BoolOp::Union).unwrap().unwrap();
+            told(&format!("{name}, one body"), &fillet_weld(&weld(&one, picks.clone(), legs, FilletFace::Flat)).unwrap());
+            two.spans = vec![[0.2, 0.8]];
+            let got = fillet_weld(&two).unwrap();
+            assert!(!got.notices.iter().any(|n| matches!(n, FilletNotice::StopsAtGap { .. })), "{name}: {:?}", got.notices);
+        }
+    }
+
+    /// A notch on one welded body (#24180 W19): a web on a base, welded into one body, with a notch
+    /// cut from the base's edge to under the web's foot (y from 45 to 55) that splits the base's top
+    /// beside the web into two faces. Picking the web's side and one of them, in either order, takes
+    /// the joint past the notch too, as on two parts: the triangle of legs 6 along 45 and 45, in two
+    /// stretches.
+    #[test]
+    fn a_fillet_weld_on_one_body_runs_on_past_a_notch() {
+        let web = box_solid(Vec3::new(45.0, 0.0, 10.0), Vec3::new(55.0, 100.0, 60.0)).unwrap();
+        let base = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 10.0)).unwrap();
+        let one = solidcraft_kernel::boolean(&web, &base, BoolOp::Union).unwrap().unwrap();
+        let notch = box_solid(Vec3::new(-1.0, 45.0, -1.0), Vec3::new(47.0, 55.0, 11.0)).unwrap();
+        let one = solidcraft_kernel::boolean(&one, &notch, BoolOp::Cut).unwrap().unwrap();
+        // Either face picked first: the web's side, or the base's top beside it.
+        for faces in [[[45.0, 20.0, 30.0], [30.0, 20.0, 10.0]], [[30.0, 20.0, 10.0], [45.0, 20.0, 30.0]]] {
+            let got = fillet_weld(&weld(&one, vec![FilletPick::Faces(faces)], FilletSize::Legs([6.0, 6.0]), FilletFace::Flat)).unwrap();
+            let v = got.body.volume_at(1e-9).unwrap();
+            assert!((v - 18.0 * 90.0).abs() <= 1e-2, "{faces:?}: {v}");
+            assert!(
+                matches!(got.notices.as_slice(), [FilletNotice::StopsAtGap { joint: 1, stretches: 2, length }] if (length - 90.0).abs() <= 1e-3),
+                "{faces:?}: {:?}",
+                got.notices
+            );
+        }
     }
 
     /// A fillet weld round a rod standing on a plate, two separate parts (T289): the rod's side and

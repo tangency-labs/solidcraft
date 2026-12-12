@@ -118,6 +118,27 @@ pub enum WeldNotice {
     SpansNotShown,
 }
 
+/// A notice as the user is told it ([`WeldNotice::told`]): a stable code the panel words, and the
+/// numbers its words take, by name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    pub code: &'static str,
+    pub values: Vec<(&'static str, f64)>,
+}
+
+impl WeldNotice {
+    /// This notice as the user is told it, for the notices the weld panel words (#24180 W19);
+    /// `None` for the others, which `weld.status` gives in the builder's words only.
+    pub fn told(&self) -> Option<Told> {
+        match self {
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsAtGap { joint, stretches, length }) => {
+                Some(Told { code: "stops_at_gap", values: vec![("joint", *joint as f64), ("stretches", *stretches as f64), ("length", *length)] })
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Why a weld does not build: its picks, or its builder's refusal.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum WeldBuildRefusal {

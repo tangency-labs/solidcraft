@@ -129,28 +129,32 @@ pub struct WeldNotice {
     pub kind: NoticeKind,
     /// A catalog id, never an untranslated sentence.
     pub message: &'static str,
+    /// `message` already worded with its numbers in the app's language (a built weld's notice,
+    /// #24180 W19); none: `message`'s own words.
+    pub text: Option<String>,
     pub action: Option<NoticeAction>,
 }
 
 impl WeldNotice {
     pub fn fillet_samples() -> Vec<Self> {
         vec![
-            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.tight", action: None },
-            Self { kind: NoticeKind::Refusal, message: "ui.weld.notice.fit", action: Some(NoticeAction::UseFit("6.2".into())) },
+            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.tight", text: None, action: None },
+            Self { kind: NoticeKind::Refusal, message: "ui.weld.notice.fit", text: None, action: Some(NoticeAction::UseFit("6.2".into())) },
         ]
     }
     pub fn all_samples() -> Vec<Self> {
         let mut items = Self::fillet_samples();
         items.extend([
-            Self { kind: NoticeKind::Clash, message: "ui.weld.notice.clash", action: None },
+            Self { kind: NoticeKind::Clash, message: "ui.weld.notice.clash", text: None, action: None },
             Self {
                 kind: NoticeKind::Refusal,
                 message: "ui.weld.notice.section",
+                text: None,
                 action: Some(NoticeAction::Stretches(vec!["ui.weld.stretch.first".into(), "ui.weld.stretch.second".into()])),
             },
-            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.iso", action: None },
-            Self { kind: NoticeKind::Lost, message: "ui.weld.notice.lost", action: Some(NoticeAction::PickAgain) },
-            Self { kind: NoticeKind::Info, message: "ui.weld.notice.depth", action: None },
+            Self { kind: NoticeKind::Warn, message: "ui.weld.notice.iso", text: None, action: None },
+            Self { kind: NoticeKind::Lost, message: "ui.weld.notice.lost", text: None, action: Some(NoticeAction::PickAgain) },
+            Self { kind: NoticeKind::Info, message: "ui.weld.notice.depth", text: None, action: None },
         ]);
         items
     }
@@ -344,12 +348,15 @@ impl WeldPanelState {
                     WeldNotice {
                         kind: NoticeKind::Refusal,
                         message: "ui.weld.notice.section",
+                        text: None,
                         action: Some(NoticeAction::Stretches(vec!["ui.weld.stretch.first".into(), "ui.weld.stretch.second".into()])),
                     },
-                    WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.depth", action: None },
+                    WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.depth", text: None, action: None },
                 ];
             }
-            WeldType::Spot => state.notices.push(WeldNotice { kind: NoticeKind::Refusal, message: "ui.weld.notice.sheets", action: None }),
+            WeldType::Spot => {
+                state.notices.push(WeldNotice { kind: NoticeKind::Refusal, message: "ui.weld.notice.sheets", text: None, action: None })
+            }
             _ => {}
         }
         state
