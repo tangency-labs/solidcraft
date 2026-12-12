@@ -2829,9 +2829,10 @@ const PIECE_SAMPLES: u32 = 16;
 
 /// Not upstream (#29335): whether each piece of the UV trim `uv` on `surface`, trimmed to its UV
 /// interval and remapped onto its part of the split edge, is proved within the split edge's
-/// tolerance of the curve of the edge whose interval is that part, at every parameter of the
-/// part ([`trim_same_parameter_gap_bound_within`]). `edges` are the split edge and the new one,
-/// which takes the split edge's tolerance after this. A piece that no edge's interval matches,
+/// tolerance of the curve of the edge the split gives it, at every parameter of the part
+/// ([`trim_same_parameter_gap_bound_within`]). Each piece names its edge, as the split attaches
+/// the trims (by the edge use's orientation), and the split edge's tolerance applies to both: the
+/// new edge takes it after this. A piece whose interval is not its edge's (within the tolerance),
 /// one with no exact data to bound it from, one whose gap is not enclosed, and a NaN bound are
 /// not.
 ///
@@ -2843,27 +2844,20 @@ const PIECE_SAMPLES: u32 = 16;
 fn pieces_on_edge_within(
     k: &Kernel,
     b: &Brep,
-    edges: [EdgeId; 2],
+    split: EdgeId,
     surface: &Surface,
     uv: &Curve,
-    pieces: [(Extent1d, Extent1d); 2],
+    pieces: [(EdgeId, Extent1d, Extent1d); 2],
 ) -> Result<bool> {
     // (the new edge gets its tolerance after this: both parts keep the split edge's)
-    let [split, _] = edges;
     let tolerance = edge::tolerance(b, split)?;
-    for (mut uv_interval, interval) in pieces {
-        let mut on = None;
-        for e in edges {
-            let own = b.edge(e)?.interval;
-            if (own.min() - interval.min()).abs() <= tolerance
-                && (own.max() - interval.max()).abs() <= tolerance
-            {
-                on = Some(e);
-            }
-        }
-        let Some(e) = on else {
+    for (e, mut uv_interval, interval) in pieces {
+        let own = b.edge(e)?.interval;
+        if (own.min() - interval.min()).abs() > tolerance
+            || (own.max() - interval.max()).abs() > tolerance
+        {
             return Ok(false);
-        };
+        }
         let Some(curve) = b.edge(e)?.curve.as_ref() else {
             return Ok(false);
         };
@@ -3049,10 +3043,16 @@ fn split_uv_trim_curve(
         && !pieces_on_edge_within(
             k,
             b,
-            [edge_to_split, new_edge],
+            edge_to_split,
             &surface,
             &new_uv_curve,
-            [(ivl1, ivl1_3d), (ivl2, ivl2_3d)],
+            // (as the trims are attached below: the split edge's use takes the first part when it
+            // runs with the edge, the second otherwise, and the new edge's use the other)
+            if orient == OrientType::Same {
+                [(edge_to_split, ivl1, ivl1_3d), (new_edge, ivl2, ivl2_3d)]
+            } else {
+                [(new_edge, ivl1, ivl1_3d), (edge_to_split, ivl2, ivl2_3d)]
+            },
         )?
     {
         ignored(eu1::set_uv_trim_curve(
