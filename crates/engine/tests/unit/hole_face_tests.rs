@@ -3204,21 +3204,20 @@ fn a_tapped_hole_pointing_away_from_the_face_removes_nothing_like_an_untapped_on
     }
 }
 
-/// Where material is removed, a thread that cannot be placed still fails the hole: 50 mm of thread
-/// in a 5 mm hole is refused, never skipped.
+/// Where material is removed, the thread is never skipped: 50 mm of thread in a 5 mm hole threads
+/// the whole wall and says so (#30844).
 #[test]
-fn a_tapped_hole_that_removes_material_still_fails_when_its_thread_does_not_fit() {
+fn a_tapped_hole_that_removes_material_threads_its_whole_wall_when_the_thread_runs_past_it() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Part"}));
-    let refused = s
-        .execute(
-            "solid.hole",
-            &json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
-        )
-        .err()
-        .map(|e| e.to_string())
-        .unwrap_or_default();
-    assert!(refused.contains("thread depth"), "{refused}");
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 10, 10.01], "direction": [0, 0, -1], "diameter": 5, "depth": 5, "thread": "M6", "thread_depth": 50, "name": "Hole"}),
+    );
+    let warning = said(&s, "Hole");
+    assert!(warning.contains("thread depth 50 mm is longer than the") && warning.contains("threaded along the whole wall"), "{warning}");
+    assert_eq!(s.model.state().threads.len(), 1);
 }
 
 /// The copies of a tapped hole pointing away remove nothing either, and the row says no error; a
