@@ -2328,9 +2328,24 @@ jobs:
         working-directory: solidcore
     env:
       CARGO_INCREMENTAL: 0
+    outputs:
+      # On a pull request, the main commit this build merged the PR onto (merge-main) and the
+      # merged tree: every shard runs the archive on that same merge, not on main as it is when the
+      # shard starts. The tests read their data (tests/data, goldens) from the shard's checkout, so
+      # a shard that merged a newer main ran these binaries against another tree's files, and a
+      # re-run of the failed shards reuses this build. Empty for other events, whose checkout is
+      # already fixed (a merge group's or batch's commit, a push).
+      main_sha: ${{ steps.merged.outputs.main_sha }}
+      tree: ${{ steps.merged.outputs.tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
+      - id: merged
+        name: Record the merge the shards run on
+        if: github.event_name == 'pull_request'
+        run: |
+          echo "main_sha=$(git rev-parse HEAD~1)" | tee -a "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_OUTPUT"
       - name: Toolchain (solidcore/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       # Main saves the cache; every other run restores it, read-only.
@@ -2390,6 +2405,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
+        with:
+          base-sha: ${{ needs.solidcore-tests-build.outputs.main_sha }}
+      - name: Check the tree is the one the archive was built from
+        if: github.event_name == 'pull_request'
+        working-directory: .
+        env:
+          BUILT_TREE: ${{ needs.solidcore-tests-build.outputs.tree }}
+          MAIN_SHA: ${{ needs.solidcore-tests-build.outputs.main_sha }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "Running on main $MAIN_SHA: tree $tree, built from $BUILT_TREE"
+          test "$tree" = "$BUILT_TREE"
       - name: Toolchain (solidcore/rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
