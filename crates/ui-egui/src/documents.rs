@@ -1676,13 +1676,13 @@ fn restore_views_in(app: &mut SolveApp, path: &str, dir: &std::path::Path) {
 
 /// Give the design just opened from `path` the views it was closed with (`saved`): those that
 /// can still be shown ([`can_restore`]). The design shown also shows its active one.
-fn restore_views_from(app: &mut SolveApp, path: &str, saved: Option<Value>) {
+fn restore_views_from(app: &mut SolveApp, path: &str, saved: Option<Value>) -> bool {
     if !app.preferences.design_reopen_views {
-        return;
+        return false;
     }
-    let Some(session) = session_at(app, path) else { return };
+    let Some(session) = session_at(app, path) else { return false };
     let Some(mut set) = saved.and_then(|saved| crate::view_memory::restorable(&saved, |kind, subject| can_restore(session, kind, subject))) else {
-        return;
+        return false;
     };
     let windows: Vec<_> = set.windows().iter().map(|window| window.id).collect();
     for window in windows {
@@ -1724,24 +1724,33 @@ fn restore_views_from(app: &mut SolveApp, path: &str, saved: Option<Value>) {
         slot.inspect.clear();
         slot.navigation = navigation;
         slot.restore_views = true;
+    } else {
+        return false;
     }
+    true
 }
 
 /// A design from the file `path` has just finished opening (shown or behind): it gets its
 /// remembered views back, and the shown one takes the view the command line asked to start on
 /// (`--view`, once).
 pub(crate) fn design_opened(app: &mut SolveApp, path: &str) {
+    let mut placed = false;
     if app.preferences.design_reopen_views {
         let saved = app.docs.view_memory.recall(path);
-        restore_views_from(app, path, saved);
+        placed = restore_views_from(app, path, saved);
     }
     if app.session.path.as_deref().is_some_and(|p| same_path(p, path))
         && let Some(kind) = crate::new_window::take_start_view().and_then(|key| ViewKind::from_key(&key))
     {
         view_open(app, kind, None, true);
+        placed = true;
     }
-    // A part, assembly or drawing file starts where its kind does.
-    crate::file_kind_start::opened(app, path);
+    // A part, assembly or drawing file starts where its kind does, unless the open has already
+    // put it on views the person asked for (`--view`, or the views it was closed with): entering
+    // the kind's workspace would move them off it.
+    if !placed {
+        crate::file_kind_start::opened(app, path);
+    }
     // New Drawing File waits for this design to make its drawing.
     crate::new_linked::after_open(app);
 }
@@ -8029,6 +8038,44 @@ mod tests {
                 "browser: {browser}, open: {open}"
             );
         }
+    }
+
+    /// A part file starts on the MODEL tab in modelling (`file_kind_start`), but not over views the
+    /// person asked for: a `--view` start view, or the views the file was closed with, stay shown
+    /// and keep the tab they found, with the workspace following the view.
+    #[test]
+    fn a_files_kind_start_never_overrides_a_start_view_or_restored_views() {
+        let open = |start_view: Option<&str>, remembered: bool| {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.design_reopen_views = true;
+            h.app.preferences.workspace_follows_view = true;
+            h.app.ui.tab = "INSPECT".into();
+            let path = h.dir.join("plate.scprt").to_string_lossy().into_owned();
+            h.app.session.path = Some(path.clone());
+            if remembered {
+                let mut saved = ViewSet::new();
+                saved.open(ViewKind::Render, None, false);
+                h.app.docs.view_memory.remember(&path, saved.to_json()).unwrap();
+                crate::view_memory::wait_for_pending().unwrap();
+            }
+            if let Some(view) = start_view {
+                crate::new_window::set_start_view(view);
+            }
+            design_opened(&mut h.app, &path);
+            h.frames(2);
+            let shown = (h.app.docs.views.active().kind, h.app.ui.tab.clone());
+            // nothing left over for another test
+            let _ = crate::new_window::take_start_view();
+            shown
+        };
+        assert_eq!(open(None, false), (ViewKind::Model, "MODEL".to_string()), "a part starts modelling");
+        let (kind, tab) = open(Some("render"), false);
+        assert_eq!(kind, ViewKind::Render, "--view render stays");
+        assert_ne!(tab, "MODEL", "the part's start did not run over the start view");
+        let (kind, tab) = open(None, true);
+        assert_eq!(kind, ViewKind::Render, "the view it was closed with stays");
+        assert_ne!(tab, "MODEL", "the part's start did not run over the restored views");
     }
 
     #[test]
