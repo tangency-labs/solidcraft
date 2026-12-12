@@ -1213,6 +1213,8 @@ solid.cell_grid .cell_origin<PointExpr2>.y LengthExpr
 solid.cell_grid .cell_origin<PointExpr2>[] LengthExpr
 solid.cell_grid .corner_radius LengthExpr
 solid.cell_grid .depth LengthExpr
+solid.cell_grid .face<FaceRef> Point3
+solid.cell_grid .face<FaceRef>.point Point3
 solid.cell_grid .margin LengthExpr
 solid.cell_grid .pitch_x LengthExpr
 solid.cell_grid .pitch_y LengthExpr
