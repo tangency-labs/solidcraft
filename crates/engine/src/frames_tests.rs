@@ -523,6 +523,33 @@ fn a_move_about_an_edge_of_a_moved_and_turned_part_turns_about_that_edge() {
     }
 }
 
+/// A design saved by 0.62.0 with that Move, made with the root active, kept the block turned about
+/// the edge as found in the root's frame. Opened by a build that evaluates as the one that saved
+/// it (its saved model is checked by fingerprint, `Model::adopt`), the Move is made again rather
+/// than its saved result taken: the block is turned about the edge, as with the part active.
+#[test]
+fn a_saved_move_about_an_edge_of_a_moved_part_is_made_again_on_open() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    };
+    let (mut flat, frame) = turned_part(block, false, (Active::Part, true));
+    let y = solidcraft_doc::apply_vector(&frame, Vec3::Y);
+    run(
+        &mut flat,
+        "solid.move",
+        json!({"bodies": ["Block"], "origin": shown(&frame, 40.0, 0.0, 10.0), "axis": [y.x, y.y, y.z], "angle": "10 deg",
+        "about": {"edge": shown(&frame, 40.0, 15.0, 10.0), "body": "Block"}}),
+    );
+    let want = own_bounds(&flat, "Block");
+    let bytes = include_bytes!("tests/fixtures/move-about-edge-of-moved-part-0.62.0.sc");
+    let mut reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes[..])).unwrap();
+    let (saved, _) = reader.geometry_any_build().unwrap();
+    let doc = reader.read_document().unwrap();
+    let s = Session::opened(doc, Some(&saved));
+    let got = own_bounds(&s, "Block");
+    assert!(near(got.0, want.0) && near(got.1, want.1), "opened: {got:?}, want {want:?}");
+}
+
 /// Edit Feature passes a primitive's placement through as saved, so changing the radius of
 /// Leaf B's rod in the Hinge Assembly leaves the leaf where it was (#2926).
 #[test]
