@@ -24,7 +24,10 @@ use super::certificate::{
     SpanReuse,
 };
 use super::definition_box::{definition_enclosable, gn_def_face_of, GnDefs};
-use super::form::{gn_form, gn_form_normalized, hermite_knots, hermite_points_sided};
+use super::form::{
+    c1_at, gn_form, gn_form_normalized, hermite_knots, hermite_knots_held, hermite_points_sided,
+    without_double,
+};
 use super::series::{Trunc, VSer};
 use super::station::{
     feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
@@ -948,7 +951,9 @@ pub(crate) const fn section_width(n: usize) -> usize {
 /// The net of a blend's Hermite spans (`Build`'s): the spans' homogeneous rows joined
 /// along s (a span's first row is the one before's last) on the stations `ss`, cubic along
 /// s, of `ld` control points across, its control points the rows divided by their weights
-/// and its weights scaled by `1 / sqrt(w_min w_max)`.
+/// and its weights scaled by `1 / sqrt(w_min w_max)`. At each inner station `double` marks
+/// (where the rows are C1, [`c1_spans`]) the net holds the knot twice and leaves out the
+/// station's row (#30754).
 ///
 /// # Errors
 ///
@@ -958,8 +963,9 @@ pub(crate) fn net_of_spans(
     ss: &[f64],
     spans: &[(Vec<Vec3>, Vec<f64>)],
     ld: usize,
+    double: &[bool],
 ) -> Result<BSplineSurface> {
-    let (u_knots, u_mult) = hermite_knots(ss);
+    let (u_knots, u_mult) = hermite_knots_held(ss, double);
     let lnu = 3 * spans.len() + 1;
     if spans.len() + 1 != ss.len() {
         return Err(SolidError::blend(
@@ -1003,6 +1009,8 @@ pub(crate) fn net_of_spans(
     let w_scale = 1.0 / crate::geom::vector3d::sqrt(w_min * w_max);
     let mut cps: Vec<Point3> = Vec::new();
     let mut wts: Vec<f64> = Vec::new();
+    let homog = without_double(&homog, ld, double);
+    let wv = without_double(&wv, ld, double);
     for (&h, &w) in homog.iter().zip(&wv) {
         cps.push(h * (1.0 / w));
         wts.push(w * w_scale);
@@ -1020,6 +1028,28 @@ pub(crate) fn net_of_spans(
         weights: Some(&wts),
         uv_domain: None,
     })
+}
+
+/// The stations at which the spans' homogeneous rows (`W P` and `W`, each of the `ld` across)
+/// are all C1 to their rounding ([`c1_at`]), where [`net_of_spans`] holds the knot twice
+/// (#30754). A traced round's feet follow the centre line's position, which is C1, so this is
+/// every inner station but those on a face's knot line and the leader's corners.
+pub(crate) fn c1_spans(ss: &[f64], spans: &[(Vec<Vec3>, Vec<f64>)], ld: usize) -> Vec<bool> {
+    // the joined rows' point `i` along s, `c` across: span `i / 3`'s row `i % 3`, the last
+    // station's from the span ending there
+    let at = |i: usize, c: usize| -> Option<[f64; 4]> {
+        let (k, r) = if i > 0 && i % 3 == 0 {
+            (i / 3 - 1, 3)
+        } else {
+            (i / 3, i % 3)
+        };
+        let (h, w) = spans.get(k)?;
+        let (p, w) = (h.get(r * ld + c)?, w.get(r * ld + c)?);
+        Some([p.x, p.y, p.z, *w])
+    };
+    (0..ss.len())
+        .map(|j| (0..ld).all(|c| c1_at(ss, j, &|i| at(i, c))))
+        .collect()
 }
 
 /// How a blend's net follows its stations: the section's order, its thumbweight (the
@@ -2042,7 +2072,30 @@ impl GnSectionFsg {
             k.check_cancelled(OP_BUILD)?;
             spans.push(net_form.span(a, ra, b, rb));
         }
-        let surface = net_of_spans(&ss, &spans, ld)?;
+        // the feet's uv curves, the definition's seeds (below): the Hermite interpolants of
+        // the stations' feet
+        let uv_rows: Vec<Vec<Vec3>> = (0..2)
+            .map(|f| {
+                let at = |o: usize, p: &dyn Fn(&GnStation, usize, usize, usize) -> f64| {
+                    stations
+                        .iter()
+                        .map(|st| Vec3::new(p(st, 2 * f, o, 0), p(st, 2 * f + 1, o, 0), 0.0))
+                        .collect::<Vec<Vec3>>()
+                };
+                hermite_points_sided(&ss, &at(0, &param), &at(1, &param), &at(1, &param_in))
+            })
+            .collect();
+        // the stations where the net, its rails and the uv curves are all C1: there each
+        // holds the knot twice, a row fewer for the same curves (#30754)
+        let mut double = c1_spans(&ss, &spans, ld);
+        for cps in jets.iter().filter_map(|j| j.first()).chain(&uv_rows) {
+            let row = |i: usize| cps.get(i).map(|p| [p.x, p.y, p.z, 1.0]);
+            for (j, dj) in double.iter_mut().enumerate() {
+                *dj = *dj && c1_at(&ss, j, &row);
+            }
+        }
+        let (held_knots, held_mult) = hermite_knots_held(&ss, &double);
+        let surface = net_of_spans(&ss, &spans, ld, &double)?;
         // each span's own Hermite rows, which its certificate bounds against the
         // definition: at the station ending it, the values of the pieces before the
         // station, where the net's row there holds the values of the pieces after it. The
@@ -2067,38 +2120,19 @@ impl GnSectionFsg {
             own_spans.push(net_form.span(a, ra, b, &rb_own));
         }
 
-        // the feet's uv curves: the Hermite interpolants of the stations' feet, the
-        // definition's seeds (4a10ed8); the rails and uv curves become them with
-        // `replace_rails`
+        // the feet's uv curves (`uv_rows`): the definition's seeds (4a10ed8); the rails and uv
+        // curves become them with `replace_rails`, all on the net's knots
         let mut seeds: Vec<BSplineCurve> = Vec::new();
         for (f, (rail, uv)) in [rail1, rail2].into_iter().zip(uvs).enumerate() {
-            let v: Vec<Vec3> = stations
-                .iter()
-                .map(|st| Vec3::new(param(st, 2 * f, 0, 0), param(st, 2 * f + 1, 0, 0), 0.0))
-                .collect();
-            let d: Vec<Vec3> = stations
-                .iter()
-                .map(|st| Vec3::new(param(st, 2 * f, 1, 0), param(st, 2 * f + 1, 1, 0), 0.0))
-                .collect();
-            let d_in: Vec<Vec3> = stations
-                .iter()
-                .map(|st| {
-                    Vec3::new(
-                        param_in(st, 2 * f, 1, 0),
-                        param_in(st, 2 * f + 1, 1, 0),
-                        0.0,
-                    )
-                })
-                .collect();
-            let uv_cps = hermite_points_sided(&ss, &v, &d, &d_in);
+            let uv_cps = without_double(uv_rows.get(f).map_or(&[][..], Vec::as_slice), 1, &double);
             let dim = uv.dim;
             let uv_data = CanonicalData {
                 dim,
                 degree: 3,
                 control_points: &uv_cps,
                 form: BSplineCurveForm::Unspecified,
-                knot_multiplicities: &u_mult,
-                knots: &u_knots,
+                knot_multiplicities: &held_mult,
+                knots: &held_knots,
                 knot_type: KnotType::Unspecified,
                 weights: None,
                 trim: None,
@@ -2109,13 +2143,14 @@ impl GnSectionFsg {
             seeds.push(seed);
             if replace_rails {
                 let rail_cps: Vec<Point3> = (0..lnu).map(|i| jet(f, 0, i)).collect();
+                let rail_cps = without_double(&rail_cps, 1, &double);
                 rail.set_canonical(&CanonicalData {
                     dim: 3,
                     degree: 3,
                     control_points: &rail_cps,
                     form: BSplineCurveForm::Unspecified,
-                    knot_multiplicities: &u_mult,
-                    knots: &u_knots,
+                    knot_multiplicities: &held_mult,
+                    knots: &held_knots,
                     knot_type: KnotType::Unspecified,
                     weights: None,
                     trim: None,
@@ -3171,7 +3206,7 @@ mod tests {
 
     #[test]
     fn spans_that_are_not_the_stations_are_a_typed_failure() {
-        let error = net_of_spans(&[0.0], &[(Vec::new(), Vec::new())], 3).unwrap_err();
+        let error = net_of_spans(&[0.0], &[(Vec::new(), Vec::new())], 3, &[]).unwrap_err();
         assert!(
             matches!(error.blend_failure(), Some(BlendFailure::Defect { .. })),
             "{error:?}"

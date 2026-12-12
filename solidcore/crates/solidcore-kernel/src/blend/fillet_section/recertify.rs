@@ -48,7 +48,7 @@ use core::cmp::Ordering;
 use super::certificate::{gn_certify_span, gn_certify_span_reusing, NurbsCurve, SpanReuse};
 use super::continuation::{growth, section_degree, section_weight_range};
 use super::section::{
-    certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
+    c1_spans, certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
     NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
 };
 use super::series::Trunc;
@@ -438,40 +438,106 @@ fn span_grid(homog: &[Vec3], w: &[f64], ld: usize) -> Vec<Vec<Hpt>> {
 /// weights and its weights scaled, each rounded, so the net is off the rows by those
 /// roundings, which the definition's bound takes in.
 ///
+/// At a station whose knot the net holds twice (where its rows are C1, #30754) the station's
+/// row is the one a third knot inserts: `(h2 A + h1 B) / (h1 + h2)` of the rows either side,
+/// in homogeneous coordinates, `h1` and `h2` the spans either side. That row is compared with
+/// the span's own, so how far the C1 row is from it counts, and so does its rounding: each
+/// of its homogeneous coordinates is within `gamma_6 (|A| + |B|)` of the exact insertion (two
+/// differences of knots, their sum, a product each, a sum and a quotient), and a homogeneous
+/// error `(dx, dw)` of control points moves the net by at most
+/// `(|dx| + |X| |dw|) / (w_min - |dw|)`, `X` a point of the net (within its largest control
+/// point) and `w_min` its smallest weight (the basis sums to one).
+///
 /// # Errors
 ///
-/// `SM_ERR` where the net is not the spans' (its size); those of [`net_distance`].
+/// `SM_ERR` where the net is not the spans' (its size or knots); those of [`net_distance`].
 pub(crate) fn stored_net_distance(
     net: &BSplineSurface,
     spans: &[(Vec<Vec3>, Vec<f64>)],
     ld: usize,
 ) -> Result<f64> {
-    let (nu, nv, stored) = net.control_points()?;
-    if nv != ld || nu != 3 * spans.len() + 1 {
-        return Err(SolidError::blend(
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let not_its = || {
+        SolidError::blend(
             OP,
             BlendFailure::Defect {
                 why: "the net is not its spans' size: it is built from those spans, three \
-                      rows each and one more, of the section's width",
+                      rows each and one more (two at a station held twice), of the \
+                      section's width",
             },
-        ));
+        )
+    };
+    let (nu, nv, stored) = net.control_points()?;
+    let (knots, mult) = net.knots(SurfParamType::U, None)?;
+    let last = spans.len();
+    let held: Vec<bool> = mult
+        .iter()
+        .enumerate()
+        .map(|(j, &m)| j > 0 && j < last && m == 2)
+        .collect();
+    let held_count = held.iter().filter(|&&h| h).count();
+    if nv != ld || knots.len() != last + 1 || nu + held_count != 3 * last + 1 {
+        return Err(not_its());
+    }
+    let at = |r: usize, c: usize| -> Hpt {
+        stored.get(r * ld + c).map_or((Vec3::ZERO, f64::NAN), |p| {
+            (Vec3::new(p.x, p.y, p.z), if p.w == NOW { 1.0 } else { p.w })
+        })
+    };
+    // the rows three to a span, each held station's put back
+    let mut rows: Vec<Vec<Hpt>> = Vec::with_capacity(3 * last + 1);
+    let (mut dx, mut dw) = (0.0_f64, 0.0_f64);
+    let mut r = 0;
+    for i in 0..=3 * last {
+        let j = i / 3;
+        if i % 3 != 0 || !held.get(j).copied().unwrap_or(false) {
+            rows.push((0..ld).map(|c| at(r, c)).collect());
+            r += 1;
+            continue;
+        }
+        let (Some(&s0), Some(&s1), Some(&s2)) = (
+            j.checked_sub(1).and_then(|q| knots.get(q)),
+            knots.get(j),
+            knots.get(j + 1),
+        ) else {
+            return Err(not_its());
+        };
+        let (h1, h2) = (s1 - s0, s2 - s1);
+        let a: Vec<Hpt> = rows.last().cloned().ok_or_else(not_its)?;
+        let size = |p: Vec3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+        let mut row = Vec::with_capacity(ld);
+        for (c, &(pa, wa)) in a.iter().enumerate() {
+            let (pb, wb) = at(r, c);
+            row.push((
+                (pa * h2 + pb * h1) * (1.0 / (h1 + h2)),
+                (h2 * wa + h1 * wb) / (h1 + h2),
+            ));
+            dx = dx.max(gamma(6) * (size(pa) + size(pb)));
+            dw = dw.max(gamma(6) * (wa.abs() + wb.abs()));
+        }
+        rows.push(row);
+    }
+    if r != nu {
+        return Err(not_its());
     }
     let mut d = 0.0_f64;
     for (k, (h, w)) in spans.iter().enumerate() {
-        let b: Vec<Vec<Hpt>> = (0..4)
-            .map(|i| {
-                (0..ld)
-                    .map(|j| {
-                        stored
-                            .get((3 * k + i) * ld + j)
-                            .map_or((Vec3::ZERO, f64::NAN), |c| {
-                                (Vec3::new(c.x, c.y, c.z), if c.w == NOW { 1.0 } else { c.w })
-                            })
-                    })
-                    .collect()
-            })
-            .collect();
-        d = d.max(net_distance(&b, &span_grid(h, w, ld))?);
+        let b = rows.get(3 * k..3 * k + 4).ok_or_else(not_its)?;
+        d = d.max(net_distance(b, &span_grid(h, w, ld))?);
+    }
+    if held_count > 0 {
+        let (mut reach, mut w_min) = (0.0_f64, f64::INFINITY);
+        for i in 0..nu {
+            for c in 0..ld {
+                let (p, w) = at(i, c);
+                reach = reach.max((p * (1.0 / w)).length());
+                w_min = w_min.min(w);
+            }
+        }
+        if !(w_min > dw) {
+            return Err(not_its());
+        }
+        d += (3.0_f64.sqrt() * dx + reach * dw) / (w_min - dw) * (1.0 + gamma(4));
     }
     Ok(d)
 }
@@ -1090,7 +1156,7 @@ pub(crate) fn net_of_definition(
     target: f64,
 ) -> Result<(BSplineSurface, f64)> {
     let (ss, spans, certified, ld, _) = spans_of_definition(k, pb, target, None)?;
-    let net = net_of_spans(&ss, &spans, ld)?;
+    let net = net_of_spans(&ss, &spans, ld, &c1_spans(&ss, &spans, ld))?;
     let faces = pb.supports();
     let bound = certified
         + stored_net_distance(&net, &spans, ld)?

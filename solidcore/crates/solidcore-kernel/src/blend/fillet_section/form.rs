@@ -206,6 +206,71 @@ pub fn hermite_knots(s: &[f64]) -> (Vec<f64>, Vec<usize>) {
     (s.to_vec(), mult)
 }
 
+/// [`hermite_knots`] with the inner stations `double` marks held twice (#30754): there the
+/// curves are C1 ([`c1_at`]), and their row at the station is the one a third knot would
+/// insert, so the curves are the same with one row fewer ([`without_double`]).
+#[must_use]
+pub fn hermite_knots_held(s: &[f64], double: &[bool]) -> (Vec<f64>, Vec<usize>) {
+    let (knots, mut mult) = hermite_knots(s);
+    let last = s.len().saturating_sub(1);
+    for (j, m) in mult.iter_mut().enumerate() {
+        if j > 0 && j < last && double.get(j).copied().unwrap_or(false) {
+            *m = 2;
+        }
+    }
+    (knots, mult)
+}
+
+/// The Hermite control points `cps` (`3 (N - 1) + 1` rows of `width`, as
+/// [`hermite_points_sided`] lays them out) without the row of each inner station `double`
+/// marks: the control points of the same curves on [`hermite_knots_held`].
+#[must_use]
+pub fn without_double<T: Copy>(cps: &[T], width: usize, double: &[bool]) -> Vec<T> {
+    let last = double.len().saturating_sub(1);
+    cps.chunks(width.max(1))
+        .enumerate()
+        .filter(|&(i, _)| {
+            let j = i / 3;
+            i % 3 != 0 || j == 0 || j >= last || !double.get(j).copied().unwrap_or(false)
+        })
+        .flat_map(|(_, row)| row.iter().copied())
+        .collect()
+}
+
+/// Whether piecewise cubic Hermite rows are C1 at the inner station `j` of `s` to their
+/// rounding (#30754): `row(i)` is control point `i` along s of one row, as coordinates.
+/// The points either side of the station were each made as `v -+ d h / 3`
+/// ([`hermite_points_sided`]); with one derivative `d` on both sides they lie on a line
+/// with the station's `v`, in the ratio of the spans `h1 : h2`, and `v` is
+/// `(h2 P- + h1 P+) / (h1 + h2)`. Rounded, each side is off by a few ulps of its size
+/// (`v` and `d h / 3` each rounded, then their sum) and the ratio by a few more: within
+/// 8 epsilon of `|v| + |P-| + |P+|`, coordinate by coordinate. A station where the two
+/// derivatives differ (a face's knot line under a foot, a corner of the leader) is off by
+/// `h1 h2 / (3 (h1 + h2))` times the difference, past that unless the difference is itself
+/// rounding. Whatever is dropped, the net's bound measures it ([`super::recertify::stored_net_distance`]).
+#[must_use]
+pub fn c1_at(s: &[f64], j: usize, row: &dyn Fn(usize) -> Option<[f64; 4]>) -> bool {
+    let (Some(&s0), Some(&s1), Some(&s2)) = (
+        j.checked_sub(1).and_then(|i| s.get(i)),
+        s.get(j),
+        s.get(j + 1),
+    ) else {
+        return false;
+    };
+    let (h1, h2) = (s1 - s0, s2 - s1);
+    if !(h1 > 0.0 && h2 > 0.0) {
+        return false;
+    }
+    let (Some(a), Some(v), Some(b)) = (row(3 * j - 1), row(3 * j), row(3 * j + 1)) else {
+        return false;
+    };
+    (0..4).all(|c| {
+        let (a, v, b) = (a[c], v[c], b[c]);
+        let x = (h2 * a + h1 * b) / (h1 + h2);
+        (x - v).abs() <= 8.0 * f64::EPSILON * (v.abs() + a.abs() + b.abs())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,5 +455,45 @@ mod tests {
         let (knots, mult) = hermite_knots(&s);
         assert_eq!(knots, s.to_vec());
         assert_eq!(mult, vec![4, 3, 4]);
+    }
+
+    /// One derivative at a station: its row is where a third knot would insert it, so the
+    /// curve holds the knot twice without that row; two derivatives: three times (#30754).
+    #[test]
+    fn a_station_with_one_derivative_holds_its_knot_twice() {
+        let s = [0.0, 1.0, 3.0];
+        let v = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+        ];
+        let d = [
+            Vec3::new(1.0, 2.0, 0.0),
+            Vec3::new(3.0, 0.0, 0.0),
+            Vec3::new(0.0, -1.0, 0.0),
+        ];
+        let row = |c: &[Vec3]| {
+            let c = c.to_vec();
+            move |i: usize| c.get(i).map(|p| [p.x, p.y, p.z, 1.0])
+        };
+        let smooth = hermite_points_sided(&s, &v, &d, &d);
+        assert!(c1_at(&s, 1, &row(&smooth)));
+        let mut d_in = d;
+        d_in[1] = Vec3::new(3.0, 1e-9, 0.0);
+        let kinked = hermite_points_sided(&s, &v, &d, &d_in);
+        assert!(!c1_at(&s, 1, &row(&kinked)));
+        // ends are never held twice
+        assert!(!c1_at(&s, 0, &row(&smooth)) && !c1_at(&s, 2, &row(&smooth)));
+
+        let double = [false, true, false];
+        let (knots, mult) = hermite_knots_held(&s, &double);
+        assert_eq!((knots, mult), (s.to_vec(), vec![4, 2, 4]));
+        let held = without_double(&smooth, 1, &double);
+        assert_eq!(held.len(), smooth.len() - 1);
+        assert_eq!(&held[..3], &smooth[..3]);
+        assert_eq!(&held[3..], &smooth[4..]);
+        // the dropped row is the one a knot inserted at s = 1 (alpha = 1 / 3) puts back
+        let back = held[2] * (2.0 / 3.0) + held[3] * (1.0 / 3.0);
+        assert!((back - smooth[3]).length() < 1e-15);
     }
 }
