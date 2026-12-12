@@ -41,6 +41,36 @@ fn boss_from_a_face_pick() {
     assert_eq!(c[0].1["params"]["direction"], json!([0.0, 0.0, 1.0]));
 }
 
+/// Edit Feature on a boss whose ribs were given a count but no sizes (as a command or a script
+/// leaves them) keeps the boss's own sizes on OK. The dialog showed 1, 3 and 1 mm there, and OK
+/// wrote them in: a 10 mm boss's 1.5 mm ribs, 5 mm long and up to its top, became 1 mm thick,
+/// 3 mm long and 1 mm below it. A boss with no ribs still offers those sizes for new ribs.
+#[test]
+fn editing_a_boss_keeps_the_rib_sizes_it_left_to_the_boss() {
+    let mut app = app_with(&[
+        ("solid.box", json!({"length": 60, "width": 60, "height": 3})),
+        ("plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 4, "ribs": 4})),
+    ]);
+    let volume = |app: &mut SolveApp| app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut app);
+    let id = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    let p = &c[0].1["params"];
+    assert!(p.get("rib_thickness").is_none() && p.get("rib_length").is_none() && p.get("rib_offset").is_none(), "{p}");
+    run_all(&mut app, c);
+    assert!((volume(&mut app) - before).abs() < 1e-6, "OK changed the boss: {} mm³ before, {} after", before, volume(&mut app));
+    // A boss without ribs: adding them in Edit Feature starts from the dialog's sizes.
+    let app = app_with(&[
+        ("solid.box", json!({"length": 60, "width": 60, "height": 3})),
+        ("plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12})),
+    ]);
+    let id = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, id, None).unwrap();
+    assert!(matches!(&e.kind, Kind::Plastic(Pl::Boss { rib_thickness, rib_length, rib_offset, .. })
+        if rib_thickness == "1 mm" && rib_length == "3 mm" && rib_offset == "1 mm"));
+}
+
 /// Two bodies touching at the picked point: Edit Feature keeps the feature on the body it is on.
 #[test]
 fn edit_keeps_the_body_of_a_plastic_feature_where_two_bodies_touch() {

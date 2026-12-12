@@ -28,9 +28,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             draft: String = String::new() => shown_expr(&s(draft), ValueKind::Angle),
             fillet: String = String::new() => shown_expr(&s(fillet), ValueKind::Length),
             ribs: String = "0".into() => ribs.as_deref().map(str::to_string).unwrap_or_else(|| "0".into()),
-            rib_thickness: String = "1 mm".into() => rib_thickness.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_else(|| "1 mm".into()),
-            rib_length: String = "3 mm".into() => rib_length.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_else(|| "3 mm".into()),
-            rib_offset: String = "1 mm".into() => rib_offset.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_else(|| "1 mm".into()),
+            rib_thickness: String = "1 mm".into() => rib_size(rib_thickness, ribs, "1 mm"),
+            rib_length: String = "3 mm".into() => rib_size(rib_length, ribs, "3 mm"),
+            rib_offset: String = "1 mm".into() => rib_size(rib_offset, ribs, "1 mm"),
         } => json!({"diameter": diameter, "height": height});
         Lip("plastic.lip", "LIP", [("Rim face", FACES, false)],
             FeatureKind::Lip { groove, width, height, gap, outside, .. }) {
@@ -431,6 +431,17 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
         }
     }
     Ok(vec![(cmd.to_string(), p)])
+}
+
+/// A boss's rib size as Edit Feature shows it. A size its ribs were given none of (a count of ribs
+/// and no size, as a command or a script may leave it) stays empty, so OK keeps the size the boss
+/// takes itself; the dialog's `default` is only for a boss that had no ribs yet.
+fn rib_size(size: &Option<solidcraft_engine::doc::Expr>, ribs: &Option<solidcraft_engine::doc::Expr>, default: &str) -> String {
+    match size {
+        Some(v) => shown_expr(v, ValueKind::Length),
+        None if ribs.is_some() => String::new(),
+        None => default.into(),
+    }
 }
 
 fn s(o: &Option<solidcraft_engine::doc::Expr>) -> String {
