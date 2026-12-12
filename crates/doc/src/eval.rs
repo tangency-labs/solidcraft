@@ -12065,7 +12065,7 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, translate, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?);
@@ -12076,7 +12076,7 @@ pub(crate) fn move_motion(
     let axis = rotate_axis.map(Vec3::from).unwrap_or(Vec3::Z);
     let origin = origin.as_ref().map(|p| point(vals, p)).transpose()?.unwrap_or(Vec3::ZERO);
     let (origin, axis) = match rotate_about {
-        Some(about) => move_turn_line(doc, st, f.component, about, origin, axis, warning)?,
+        Some(about) => move_turn_line(doc, st, f.component, bodies, about, origin, axis, warning)?,
         None => (origin, axis),
     };
     Ok((t, origin, axis, angle))
@@ -32629,17 +32629,33 @@ fn designed_world_reusing(doc: &Document, st: &ModelState) -> Result<ModelState>
 
 /// The line a Move's turn picked on the edge or round face `about` turns about now: where `about`
 /// is in the model before the move, pointing the way the saved `axis` does, so the turn keeps its
-/// sense (#17974). `origin` and `axis` are the line saved when it was picked.
+/// sense (#17974). `origin` and `axis` are the line saved when it was picked, in the frame of the
+/// bodies it moves.
+///
+/// The edge is found in the Move's own component's frame, as a construction's references are
+/// (`construction_state`), while the Move turns its bodies in their own frame. The two differ for
+/// a Move made with the design or another component active on the bodies of a moved component:
+/// the line is taken from the one frame into the other, or the bodies would turn about the edge's
+/// place in the wrong frame.
+#[allow(clippy::too_many_arguments)]
 fn move_turn_line(
     doc: &Document,
     st: &ModelState,
     comp: u64,
+    bodies: &[crate::BodyName],
     about: &crate::construct::GeoRef,
     origin: Vec3,
     axis: Vec3,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3)> {
     let found = construction_state(doc, st, comp).and_then(|cs| crate::construct::model_axis_in(Some(doc), &cs, about, comp));
+    let found_frame = if comp == 0 && !doc.occurrences.is_empty() { crate::IDENTITY } else { doc.component_transform(comp) };
+    let bodies_frame = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n)).map(|b| body_world(doc, b));
+    let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
+    let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
+        Some(m) => (crate::apply_point(&m, o), crate::apply_vector(&m, d)),
+        None => (o, d),
+    });
     match found {
         Ok((o, d)) => match solidcraft_kernel::affine::same_sense(d.into(), axis.into()).filter(|_| o.is_finite()) {
             Some(d) => Ok((o, Vec3::from(d))),
