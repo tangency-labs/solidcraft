@@ -307,6 +307,11 @@ pub struct Dimension {
     /// drawing's height ([`super::Drawing::text_height`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
+    /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
+    /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
+    /// always a decimal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_format: Option<LengthFormat>,
     /// Tolerance or ISO 286 fit code on this dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<DimensionTolerance>,
@@ -534,6 +539,9 @@ impl Drawing {
         require(d.decimals <= MAX_DECIMALS, || format!("it shows at most {MAX_DECIMALS} decimals"))?;
         require(d.text_height.is_none_or(|height| super::TEXT_HEIGHT_MM.contains(&height)), || {
             format!("its text height is {} to {} mm", super::TEXT_HEIGHT_MM.start(), super::TEXT_HEIGHT_MM.end())
+        })?;
+        require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
+            "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
         })?;
         require(d.last_good.is_none_or(is_last_good), || format!("its last good value is from 0 to {MAX_REAL}"))?;
         let name_fits = |model: &ModelDimension| {
@@ -1374,7 +1382,7 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(d.view)?.basis;
-                Ok(lookup.resolve(d, &basis, units, drawing.length_format, number))
+                Ok(lookup.resolve(d, &basis, units, d.length_format.unwrap_or(drawing.length_format), number))
             })
             .collect()
     }

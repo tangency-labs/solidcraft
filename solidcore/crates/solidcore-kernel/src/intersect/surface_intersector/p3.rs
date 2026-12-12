@@ -3144,6 +3144,28 @@ mod tests {
         assert!(si.clipped_by_through_point);
     }
 
+    /// A trace is on its extension once it has no given point left to reach (#30537): past
+    /// its last through point with no end point, or running back from its start.
+    #[test]
+    fn a_trace_is_on_its_extension_past_its_last_given_point() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        let mut si = intersector(k, &a, &b);
+        let p0 = si.alloc_point(crossing(&si, 0.2, 0.0));
+        let th = si.alloc_point(crossing(&si, 0.4, -1.0));
+        let end = si.alloc_point(crossing(&si, 0.9, -1.0));
+        let next = si.alloc_point(crossing(&si, 0.6, 0.4));
+        si.add_point_to_curve(p0).expect("curve");
+        si.add_through_point(th).expect("through");
+        assert!(!si.on_extension(), "a through point ahead");
+        assert_eq!(si.test_point(&Kernel::default(), next).expect("test"), None);
+        assert!(si.on_extension(), "past the last through point");
+        si.end_point = Some(end);
+        assert!(!si.on_extension(), "an end point ahead");
+        si.extending_back = true;
+        assert!(si.on_extension(), "back from the start");
+    }
+
     /// A through point at v 0.03 against a span at v 0.98..1.08: (matched, next v, stored v).
     fn through_point_one_period_away(period: Option<f64>) -> (bool, f64, f64) {
         through_point_one_period_away_on(period, [0.98, 1.08])

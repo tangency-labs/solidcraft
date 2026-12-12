@@ -82,6 +82,10 @@ fn asme_metric_dimensions_omit_trailing_zeros() {
     let dimension = run(&mut s, ADD, json!({"view": view["view"], "kind": width}));
     reads(&dimension, 50.0, "50");
     reads(&run(&mut s, ADD, json!({"view": view["view"], "kind": height})), 0.5, "0.5");
+    // A fractional override falls back to the profile's decimal presentation in millimetres.
+    let fractional = run(&mut s, ADD, json!({"view": view["view"], "kind": height, "length_format": "fractional_inch", "offset_mm": 20}));
+    assert_eq!(fractional["record"]["length_format"], json!({"fractional_inch": {"denominator": 16}}));
+    reads(&fractional, 0.5, "0.5");
     let scene = run(&mut s, "drawing.scene", json!({"sheet": "Sheet 1"}));
     let id = ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
     let group = scene["scene"]["groups"].as_array().unwrap().iter().find(|group| group["object"] == id).unwrap();
@@ -180,6 +184,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         decimals: None,
         override_text: None,
         text_height: None,
+        length_format: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet: false,

@@ -1289,14 +1289,26 @@ fn sketch_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 
 /// A joint origin from parameters: a named origin, or a snap given in world coordinates.
 pub(crate) fn origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointOrigin> {
-    let origin = read_origin_param(s, v, cmd)?;
+    origin_param_with_options(s, v, cmd, false)
+}
+
+/// [`origin_param`] for assembly constraints: when a `circle` origin is given with a `z` hint
+/// (for example a 180° slot arc or blind-hole rim whose flat face normal points opposite the
+/// cylinder's outward end axis), still keep a coaxial round face or exact circular edge axis
+/// instead of degrading to a static point.
+pub(crate) fn constraint_origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointOrigin> {
+    origin_param_with_options(s, v, cmd, true)
+}
+
+fn origin_param_with_options(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_circle_axis: bool) -> Result<JointOrigin> {
+    let origin = read_origin_param(s, v, cmd, allow_opposite_circle_axis)?;
     if persistent_alignment(&origin).is_some() {
         check_alignment_path(s, &origin, cmd)?;
     }
     Ok(origin)
 }
 
-fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointOrigin> {
+fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_circle_axis: bool) -> Result<JointOrigin> {
     let v = v.ok_or_else(|| bad(cmd, "joint origins `a` and `b` are required"))?;
     if let Value::String(name) = v {
         if let Some(o) = s.doc.assembly.origins.iter().find(|o| &o.name == name) {
@@ -1323,7 +1335,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointO
     let world = world.or_else(|| v.get("frame").and_then(|f| f.get("origin")).and_then(vec3));
     // A between-faces origin is placed by its first face's point.
     let world = world.or_else(|| faces.map(|[at, _]| at));
-    let Some(path) = picked_placement(s, v, world, cmd)? else { return origin_on_part(s, v, cmd) };
+    let Some(path) = picked_placement(s, v, world, cmd)? else { return origin_on_part(s, v, cmd, allow_opposite_circle_axis) };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
     // Validate and resolve any `snap` on a between-faces origin whose placement is a repeated
     // sub-assembly copy before projecting points into the part's first placement.
@@ -1367,7 +1379,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str) -> Result<JointO
     }
     // A part in a sub-assembly placed more than once is found on its first placement, then the
     // origin goes on the copy it was picked on (#11426).
-    let mut o = origin_on_part(s, &on_part, cmd)?;
+    let mut o = origin_on_part(s, &on_part, cmd, allow_opposite_circle_axis)?;
     if let Some(inner) = named_inner_snap
         && let Snap::BetweenFaces { snap, .. } = &mut o.snap
     {
@@ -1424,7 +1436,7 @@ fn read_inner_snap(s: &Session, snap_val: &Value, occurrence: u64, cmd: &str) ->
         m.remove("path");
         m.insert("occurrence".into(), json!(occurrence));
     }
-    let inner = read_origin_param(s, Some(&inner_val), cmd)?;
+    let inner = read_origin_param(s, Some(&inner_val), cmd, false)?;
     if !inner.inside.is_empty() || inner.occurrence != occurrence {
         return Err(bad(cmd, "between-faces `snap` must be on the same occurrence"));
     }
@@ -1435,7 +1447,7 @@ fn read_inner_snap(s: &Session, snap_val: &Value, occurrence: u64, cmd: &str) ->
 }
 
 /// [`origin_param`] for a snap on one occurrence's own component, read at its first placement.
-fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
+fn origin_on_part(s: &Session, v: &Value, cmd: &str, allow_opposite_circle_axis: bool) -> Result<JointOrigin> {
     // A face given by its name, as `model.faces` lists it.
     if let Some((what, name)) = ["face", "circle"].iter().find_map(|k| v.get(*k).and_then(Value::as_str).map(|n| (*k, n))) {
         return origin_by_name(s, v, what, name, cmd);
@@ -1472,14 +1484,21 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             // The face's name, which it is found by from then on (a circle's is its wall's).
             let face = joints::face_name_at(&s.doc, &st, component, pick, what == "circle");
             let x = x_param(s, v, component, &inv, cmd)?;
-            // A circle given by its centre, where no face lies (#393): the round end centred
-            // there, by its face's name and its end's, before the nearest wall could take it and
-            // keep only the pick (which would not follow the hole as the part changes).
-            let centred = if what == "circle" && face.is_none() { joints::round_end_at(&s.doc, &st, component, pick) } else { None };
+            let face_is_round = face.as_deref().is_some_and(|n| joints::face_is_round(&s.doc, &st, component, pick, n));
+            // A circle given by its centre, where no round face lies (#393): the round end centred
+            // there, by its face's name and its end's, before the nearest wall (or a flat face
+            // holding the rim) could take it and keep only the pick (which would not follow the
+            // hole as the part changes).
+            let centred = if what == "circle" && !face_is_round {
+                let z = given_z(v, &local_dir, cmd)?;
+                joints::round_ends_at(&s.doc, &st, component, pick, z).into_iter().next()
+            } else {
+                None
+            };
             match centred {
                 Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x },
                 _ => {
-                    let round = what == "circle" || face.as_deref().is_some_and(|n| joints::face_is_round(&s.doc, &st, component, pick, n));
+                    let round = what == "circle" || face_is_round;
                     if round { Snap::CircleCenter { pick, face, end: None, x } } else { Snap::FaceCenter { pick, face, x } }
                 }
             }
@@ -1510,7 +1529,7 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
                     let at = corner.unwrap_or(local(world));
                     let point = Snap::Point { point: at, z: Some(z), x: None };
                     let followed = snap.ok().map(|snap| joints::edge_axis(&s.doc, &st, component, snap, z));
-                    let o = followed.map(|snap| JointOrigin::new(occurrence, snap)).filter(|o| same_frame(s, o, at, z));
+                    let o = followed.map(|snap| JointOrigin::new(occurrence, snap)).filter(|o| same_frame(s, o, at, z, false));
                     return Ok(o.unwrap_or(JointOrigin::new(occurrence, point)));
                 }
             }
@@ -1544,22 +1563,47 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         let at = local(world);
         if let Snap::CircleCenter { x: Some(x @ (XRef::Reference { .. } | XRef::Planar { .. })), .. } = &o.snap {
             // This reference cannot become a point or a captured direction during centre recovery.
-            if let Ok(kept) = settle(s, o.clone(), v, cmd)
-                && same_frame(s, &kept, at, z)
+            let settled_wall = settle(s, o.clone(), v, cmd).ok();
+            if let Some(kept) = settled_wall.as_ref().filter(|kept| same_frame(s, kept, at, z, false)) {
+                return Ok(kept.clone());
+            }
+            let candidates: Vec<JointOrigin> = joints::round_ends_at(&s.doc, &st, component, at, Some(z))
+                .into_iter()
+                .filter_map(|snap| match snap {
+                    Snap::CircleCenter { pick, face: Some(face), end, .. } => {
+                        let snap = Snap::CircleCenter { pick, face: Some(face), end, x: Some(x.clone()) };
+                        settle(s, JointOrigin::new(occurrence, snap), v, cmd).ok()
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some(kept) = candidates.iter().find(|kept| same_frame(s, kept, at, z, false)) {
+                return Ok(kept.clone());
+            }
+            if allow_opposite_circle_axis
+                && let Some(kept) = settled_wall
+                    .filter(|kept| same_frame(s, kept, at, z, true))
+                    .or_else(|| candidates.into_iter().find(|kept| same_frame(s, kept, at, z, true)))
             {
                 return Ok(kept);
             }
-            let Some(Snap::CircleCenter { pick, face: Some(face), end, .. }) = joints::round_end_at(&s.doc, &st, component, at) else {
+            let Some(Snap::CircleCenter { pick, face: Some(face), end, .. }) =
+                joints::round_ends_at(&s.doc, &st, component, at, Some(z)).into_iter().next()
+            else {
                 return Err(bad(cmd, "secondary axis alignment needs a persistent round origin"));
             };
             let snap = Snap::CircleCenter { pick, face: Some(face), end, x: Some(x.clone()) };
             let kept = settle(s, JointOrigin::new(occurrence, snap), v, cmd)?;
-            if !same_frame(s, &kept, at, z) {
+            if !same_frame(s, &kept, at, z, allow_opposite_circle_axis) {
                 return Err(bad(cmd, "the round origin does not keep the requested axis and centre"));
             }
             return Ok(kept);
         }
         // The turn the point gave, kept.
+        let explicit_x = match &o.snap {
+            Snap::CircleCenter { x, .. } => x.clone(),
+            _ => None,
+        };
         let point = Snap::Point { point: at, z: Some(z), x: None };
         let px = joints::resolve_origin(&s.doc, &st, &JointOrigin::new(occurrence, point.clone())).ok().map(|m| Vec3::new(m[0][0], m[0][1], m[0][2]));
         let turn = |snap: Snap| match (snap, px) {
@@ -1567,12 +1611,32 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             (snap, _) => snap,
         };
         let by_wall = settle(s, JointOrigin::new(occurrence, turn(o.snap.clone())), v, cmd).ok();
-        let by_centre = || {
-            let snap = joints::round_end_at(&s.doc, &st, component, at)?;
-            settle(s, JointOrigin::new(occurrence, turn(snap)), v, cmd).ok()
-        };
-        let found = by_wall.filter(|o| same_frame(s, o, at, z)).or_else(|| by_centre().filter(|o| same_frame(s, o, at, z)));
-        return Ok(found.unwrap_or(JointOrigin::new(occurrence, point)));
+        let by_centres: Vec<JointOrigin> = joints::round_ends_at(&s.doc, &st, component, at, Some(z))
+            .into_iter()
+            .filter_map(|snap| settle(s, JointOrigin::new(occurrence, turn(snap)), v, cmd).ok())
+            .collect();
+        let exact = by_wall
+            .as_ref()
+            .filter(|o| same_frame(s, o, at, z, false))
+            .cloned()
+            .or_else(|| by_centres.iter().find(|o| same_frame(s, o, at, z, false)).cloned());
+        if let Some(found) = exact {
+            return Ok(found);
+        }
+        if allow_opposite_circle_axis {
+            let coaxial = by_wall
+                .filter(|o| same_frame(s, o, at, z, true))
+                .or_else(|| by_centres.into_iter().find(|o| same_frame(s, o, at, z, true)))
+                .or_else(|| {
+                    let Snap::Axis { axis, pick, .. } = joints::round_edge_axis_at(&s.doc, &st, component, at, Some(z))? else { return None };
+                    let snap = Snap::Axis { axis, pick, x: explicit_x.clone().or_else(|| px.map(XRef::Dir)) };
+                    settle(s, JointOrigin::new(occurrence, snap), v, cmd).ok().filter(|o| same_frame(s, o, at, z, true))
+                });
+            if let Some(found) = coaxial {
+                return Ok(found);
+            }
+        }
+        return Ok(JointOrigin::new(occurrence, point));
     }
     let secondary_axis = matches!(&o.snap, Snap::CircleCenter { x: Some(XRef::Reference { .. } | XRef::Planar { .. }), .. });
     match settle(s, o, v, cmd) {
@@ -1580,11 +1644,24 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         // A circle given by its centre, where no face lies (#393): that end of the cylinder, by
         // its face's name and its end's (a face without a name: the point and axis there).
         Err(e) if what == "circle" => {
-            let snap = match joints::round_end_at(&s.doc, &st, component, local(world)) {
-                Some(Snap::CircleCenter { pick, face, end, .. }) => Snap::CircleCenter { pick, face, end, x: x_param(s, v, component, &inv, cmd)? },
-                _ if secondary_axis => return Err(e),
-                _ => circle_centre(s, occurrence, local(world)).ok_or(e)?,
-            };
+            let x = x_param(s, v, component, &inv, cmd)?;
+            for snap in joints::round_ends_at(&s.doc, &st, component, local(world), None) {
+                let Snap::CircleCenter { pick, face, end, .. } = snap else { continue };
+                let candidate = Snap::CircleCenter { pick, face, end, x: x.clone() };
+                if let Ok(settled) = settle(s, JointOrigin::new(occurrence, candidate), v, cmd) {
+                    return Ok(settled);
+                }
+            }
+            if secondary_axis {
+                return Err(e);
+            }
+            if allow_opposite_circle_axis
+                && let Some(Snap::Axis { axis, pick, .. }) = joints::round_edge_axis_at(&s.doc, &st, component, local(world), None)
+                && let Ok(settled) = settle(s, JointOrigin::new(occurrence, Snap::Axis { axis, pick, x: x.clone() }), v, cmd)
+            {
+                return Ok(settled);
+            }
+            let snap = circle_centre(s, occurrence, local(world)).ok_or(e)?;
             settle(s, JointOrigin::new(occurrence, snap), v, cmd)
         }
         Err(e) => Err(e),
@@ -1602,12 +1679,16 @@ fn given_z(v: &Value, local_dir: &dyn Fn(Vec3) -> Vec3, cmd: &str) -> Result<Opt
     }
 }
 
-/// Whether origin `o` resolves, now, to the frame at `at` with z along `z` (component coordinates)
-/// that its pick showed.
-fn same_frame(s: &Session, o: &JointOrigin, at: Vec3, z: Vec3) -> bool {
+/// Whether origin `o` resolves, now, to the frame at `at` with z along `z` (component coordinates;
+/// or opposite `z` when `allow_opposite` is true) that its pick showed.
+fn same_frame(s: &Session, o: &JointOrigin, at: Vec3, z: Vec3, allow_opposite: bool) -> bool {
     let Ok(m) = joints::resolve_origin(&s.doc, &s.model.state(), o) else { return false };
     let (o, oz) = (Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(m[2][0], m[2][1], m[2][2]));
-    o.dist(at) <= 1e-6 * at.len().max(100.0) && z.normalized().is_some_and(|z| oz.dot(z) > 1.0 - 1e-9)
+    o.dist(at) <= 1e-6 * at.len().max(100.0)
+        && z.normalized().is_some_and(|z| {
+            let d = oz.dot(z);
+            if allow_opposite { d.abs() > 1.0 - 1e-9 } else { d > 1.0 - 1e-9 }
+        })
 }
 
 /// The longest face name a joint origin takes. A face that cuts split and merged keeps the names
