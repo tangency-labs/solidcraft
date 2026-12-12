@@ -11,7 +11,7 @@
 //!
 //! **The event.** The open faces lie on a plane P, the body reaches past P, and a concave
 //! edge E on the body's side of P, parallel to P, is the side towards P of a plane face
-//! N1, where it meets a face N2 on a plane, cone, cylinder or sphere whose material hides the line of
+//! N1, where it meets a face N2 on a plane, cone or cylinder whose material hides the line of
 //! N1 and P (a cylinder joined across the end wall of a notch, lying through the
 //! opening's plane: the wall ends on the cylinder, above P). Inset by the wall, N1's
 //! plane between E and P lies wholly outside N2's inset, so the two insets meet beyond P
@@ -236,7 +236,10 @@ fn inset_passes(
     }
     // and concave: `n1`'s plane runs on past it inside the material (a convex edge's
     // faces are cut back to their mitre, which lies on `n1`'s own side of `e`). Read at
-    // five points of the edge, as `thin_features` reads the edges round a feature.
+    // five points of the edge, as `thin_features` reads the edges round a feature; the read
+    // holds for the whole edge wherever the event is proved below: `e` runs at one height
+    // on `n1`'s plane, so it is a straight segment, and the proof takes only an `n2` whose
+    // inset is a plane, cone or cylinder, whose normal is the same all along such a line.
     let Some(own) = face2::outer_faceuse(b, n1)? else {
         return Ok(false);
     };

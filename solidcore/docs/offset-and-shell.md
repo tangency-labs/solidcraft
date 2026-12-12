@@ -760,8 +760,8 @@ stitch:
 **An opening the body passes through** (`offset_executive/past_opening.rs`). The open faces
 lie on one plane P, the body reaches past P only in faces that pass through it (or lie on the
 surface of one that does, the piece a seam splits off), and a concave edge E on the body's
-side of P, parallel to P, is the side towards P of a plane face N1, where it meets a face N2 on a plane, cone,
-cylinder or sphere whose material hides the line of N1 and P (a cylinder joined across the end
+side of P, parallel to P, is the side towards P of a plane face N1, where it meets a face N2 on a plane, cone
+or cylinder whose material hides the line of N1 and P (a cylinder joined across the end
 wall of a notch and lying through the opening's plane). From some wall on, N1's inset between E and P
 lies wholly outside N2's inset: the cavity has no edge for E, N1's inset ends on P along an
 edge with the opening that the input does not have, and N2's inset closes round beyond P. An
