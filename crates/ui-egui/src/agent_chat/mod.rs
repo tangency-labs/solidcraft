@@ -585,6 +585,9 @@ struct ManualEdits {
     to: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_CONVERSATION_SCROLL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct AgentChat {
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
@@ -802,6 +805,14 @@ pub struct AgentChat {
     pending_model_probes: Vec<agents::Entry>,
     #[cfg(not(target_arch = "wasm32"))]
     active_model_probe: Option<ModelProbe>,
+    /// Stable per-conversation scroll owner and last `ScrollArea` state, carried with `AgentChat`
+    /// across tab swaps so switching design tabs never resets or rewinds scroll (#28309).
+    #[cfg(not(target_arch = "wasm32"))]
+    conversation_scroll_id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) scroll_state: Option<egui::scroll_area::State>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) last_scroll_area_id: Option<egui::Id>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -823,6 +834,25 @@ impl Drop for AgentChat {
 
 /// What the chat panel asks of the conversation while drawing, from the chat's own state.
 impl AgentChat {
+    /// Stable per-conversation identity for syncing `ScrollArea` state across tab hosts (#28309).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ensure_conversation_scroll_id(&mut self) -> u64 {
+        if self.conversation_scroll_id == 0 {
+            self.conversation_scroll_id = NEXT_CONVERSATION_SCROLL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.conversation_scroll_id
+    }
+
+    /// Forget saved transcript scroll state when starting a fresh conversation (#28309).
+    pub(crate) fn reset_scroll(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.conversation_scroll_id = 0;
+            self.scroll_state = None;
+            self.last_scroll_area_id = None;
+        }
+    }
+
     /// New chat would lose something: a turn running, queued messages or attached files.
     pub fn new_chat_needs_confirm(&self) -> bool {
         self.state() == State::Busy || !self.pending.is_empty() || self.files() > 0
@@ -3249,6 +3279,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.reset_scroll();
     chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;
