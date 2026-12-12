@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints;
-use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_mul};
+use solidcraft_doc::{Document, IDENTITY, Mat, apply_point, mat_inverse, mat_mul};
 use solidcraft_feature_contact::{FlatPair, MetLayers, Outline, outlines};
 use solidcraft_geom::{Aabb3, Bvh, Mesh};
 use solidcraft_kernel::api::record::Vec3;
@@ -75,11 +75,33 @@ struct CachedBody {
     /// shape), else the chord tolerance it was tessellated to.
     chord: f64,
     outlines: Outlines,
+    /// The axis it is a solid of revolution about, read when first asked for.
+    axis: Arc<OnceLock<Option<(Vec3, Vec3)>>>,
 }
+
+/// Most faces read to find a body's axis of revolution.
+const MAX_AXIS_FACES: usize = 4096;
 
 impl CachedBody {
     fn outlines(&self) -> &[Outline] {
         self.outlines.get_or_init(|| outlines(&self.body))
+    }
+
+    /// A point on the axis it is a solid of revolution about and the axis's direction, in its own
+    /// frame: every face is a plane square to that axis or a surface turned about it
+    /// ([`solidcraft_kernel::common_axis`]). `None` for any other body.
+    fn axis(&self) -> Option<(Vec3, Vec3)> {
+        *self.axis.get_or_init(|| {
+            let faces = self.body.face_count();
+            if faces == 0 || faces > MAX_AXIS_FACES {
+                return None;
+            }
+            let all: Vec<(&solidcraft_kernel::Body, usize)> = (0..faces).map(|f| (&self.body, f)).collect();
+            match solidcraft_kernel::common_axis(&all).ok()? {
+                solidcraft_kernel::CommonAxis::About { origin, axis, .. } => Some((Vec3::from(origin), Vec3::from(axis).normalized()?)),
+                _ => None,
+            }
+        })
     }
 }
 
@@ -385,6 +407,7 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 size: body.body.size(),
                 chord,
                 outlines,
+                axis: Arc::default(),
             });
         }
     }
@@ -863,8 +886,43 @@ impl ContactGeometry {
     /// How deep the bodies of each pair pass into each other in `s` (0 where they don't), in
     /// the order of the pairs. `work` adds up the cost, refused past `budget`.
     pub(super) fn depths(&self, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<f64>> {
+        Ok(self.depths_but(s, work, budget, |_| false)?.into_iter().map(|d| d.unwrap_or(0.0)).collect())
+    }
+
+    /// [`ContactGeometry::depths`] of the pairs `skip` does not take; `None` for those it takes,
+    /// which are not measured and cost nothing.
+    pub(super) fn depths_but(&self, s: &Session, work: &mut usize, budget: usize, skip: impl Fn(usize) -> bool) -> Result<Vec<Option<f64>>> {
         let placed = self.place(s)?;
-        (0..self.pairs.len()).map(|i| Ok(self.depth(i, &placed, work, budget)?.unwrap_or(0.0))).collect()
+        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { Ok(Some(self.depth(i, &placed, work, budget)?.unwrap_or(0.0))) }).collect()
+    }
+
+    /// Whether the bodies of pair `i` stand in `to` as they stood in `from` but for a turn of one
+    /// of them about its own axis of revolution (a shaft in its bearing): seen from the other body,
+    /// that axis has not moved by more than `tol`, and a point off it is as far from it and as far
+    /// along it. Such a turn leaves the pair's shape as it was, so it cannot take the bodies any
+    /// further into each other.
+    pub(super) fn turned_in_place(&self, i: usize, from: &Document, to: &Document, tol: f64) -> bool {
+        let Some((a, b, _, _)) = self.pairs.get(i) else { return false };
+        [(*a, *b), (*b, *a)].into_iter().any(|(me, other)| self.turned_about_own_axis(me, other, from, to, tol))
+    }
+
+    /// [`ContactGeometry::turned_in_place`] for body `me` turning, seen from body `other`.
+    fn turned_about_own_axis(&self, me: usize, other: usize, from: &Document, to: &Document, tol: f64) -> bool {
+        let (Some(body), Some(seen_from)) = (self.bodies.get(me), self.bodies.get(other)) else { return false };
+        let Some((on, dir)) = body.axis() else { return false };
+        // Where `me` stands in the other body's own frame.
+        let seen = |doc: &Document| -> Option<Mat> {
+            let (mine, theirs) = (Self::frame_in(body, doc).ok()?, Self::frame_in(seen_from, doc).ok()?);
+            Some(mat_mul(&mat_inverse(&theirs)?, &mine))
+        };
+        let (Some(x), Some(y)) = (seen(from), seen(to)) else { return false };
+        let reach = body.size.max(1.0);
+        let across = if dir.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+        let Some(side) = dir.cross(across).normalized() else { return false };
+        let (p, q, off) = (on, on + dir * reach, on + side * reach);
+        let still = |v: Vec3| apply_point(&x, v).dist(apply_point(&y, v)) <= tol;
+        let (px, qx, ox, oy) = (apply_point(&x, p), apply_point(&x, q), apply_point(&x, off), apply_point(&y, off));
+        still(p) && still(q) && (ox.dist(px) - oy.dist(px)).abs() <= tol && (ox.dist(qx) - oy.dist(qx)).abs() <= tol
     }
 
     /// The set members pair `i` is between.
