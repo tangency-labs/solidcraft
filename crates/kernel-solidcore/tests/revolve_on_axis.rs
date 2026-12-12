@@ -94,7 +94,7 @@ fn a_half_slot_revolved_about_a_centreline_in_a_face_cuts_it() {
 /// A curved end that the sketch solver left a hair past the axis (tangency-labs/solidcore#3598)
 /// goes onto the axis with the line that meets it there, as a corner between two lines
 /// does (#17528): the profile revolves to the volume it has drawn exactly on the axis. A profile
-/// past the axis by far more than that is still refused.
+/// past the snap reach is still refused.
 #[test]
 fn a_curved_end_a_hair_past_the_axis_revolves_as_on_it() {
     let sphere = 4.0 / 3.0 * PI * R.det_powi(3);
@@ -117,7 +117,7 @@ fn a_curved_end_a_hair_past_the_axis_revolves_as_on_it() {
     let x = Vec2::new(1.0, 0.0);
     let y = Vec2::new(0.0, 1.0);
     let mut failed = Vec::new();
-    for past in [1e-8, 1e-6, 1e-5, 5e-5] {
+    for past in [1e-8, 1e-6, 1e-5, 5e-5, 9e-5] {
         for (name, r, axis, full) in [
             ("quarter disc", quarter_disc(past, 0.0), x, sphere / 2.0),
             ("quarter disc 1e3 along", quarter_disc(past, 1e3), x, sphere / 2.0),
@@ -146,10 +146,16 @@ fn a_curved_end_a_hair_past_the_axis_revolves_as_on_it() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-    // Far past the axis, both cross it.
-    for (name, r, axis) in [("quarter disc", quarter_disc(0.01, 0.0), x), ("quarter ellipse", quarter_ellipse(0.01), y)] {
-        let refused = revolve(&Plane::XY, std::slice::from_ref(&r), Vec2::ZERO, axis, TAU);
-        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("crosses the revolve axis")), "{name}: {:?}", refused.map(|v| v.len()));
+    // Just outside the snap reach, as well as far past it, both still cross the axis.
+    for past in [1.5e-4, 2e-4, 0.01] {
+        for (name, r, axis) in [("quarter disc", quarter_disc(past, 0.0), x), ("quarter ellipse", quarter_ellipse(past), y)] {
+            let refused = revolve(&Plane::XY, std::slice::from_ref(&r), Vec2::ZERO, axis, TAU);
+            assert!(
+                refused.as_ref().is_err_and(|e| e.to_string().contains("crosses the revolve axis")),
+                "{name} {past} past the axis: {:?}",
+                refused.map(|v| v.len())
+            );
+        }
     }
 }
 
