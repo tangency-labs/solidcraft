@@ -2364,7 +2364,8 @@ impl FootBlend {
 
     /// Which toes' strips lie over a hole of their face (#24180 W19 item 2): for each support, the
     /// strip from the root to its toe at `legs` over the weld's spans `within` (none: the whole
-    /// joint), proved against the rims of its face's [`hole_loops`] only, as
+    /// joint), proved against the rims of the [`hole_loops`] of its face and of the faces the toe
+    /// runs on onto past a split of it ([`FootBlend::onward`]) only, as
     /// [`FootBlend::toes_on_bodies`] proves it against the rest. `true` where a hole's rim lies in
     /// it, or the proof does not finish (so the weld tells of a hole it may be built over). A hole
     /// that cuts the joint is a gap, not a hole under the toe, and is never reported: a joint
@@ -2422,7 +2423,13 @@ impl FootBlend {
             let (Some(face), Some(target)) = (side.face, targets.get(i)) else {
                 continue;
             };
-            let asked = hole_loops(k, target, face)?;
+            // the holes of the face and of the faces its toe runs on onto past a split of it
+            // ([`FootBlend::onward`]), as the build leaves them all out of its proof
+            let onward = self.onward(k, target, face, legs)?;
+            let mut asked = hole_loops(k, target, face)?;
+            for &f in &onward {
+                asked.extend(hole_loops(k, target, f)?);
+            }
             if asked.is_empty() {
                 continue;
             }
@@ -2431,7 +2438,7 @@ impl FootBlend {
                 i,
                 target,
                 face,
-                &[],
+                &onward,
                 legs,
                 within,
                 &Rims::HolesOnly(asked),

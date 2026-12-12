@@ -1145,7 +1145,8 @@ pub fn bead_body_with_notices(
 
 /// Which toes of the beads `joints` among `parts` lie over a hole of their face (#24180 W19 item
 /// 2), each bead at its sizes `sizes` (`ChamferSize::Distances`, as [`beads_among`] takes them)
-/// over the spans `spans` ([`FootBlend::strips_over_holes`]): `(joint, part)`, the bead's index
+/// over the spans `spans`, merged as the build merges them ([`BeadSpan::along`];
+/// [`FootBlend::strips_over_holes`]): `(joint, part)`, the bead's index
 /// in `joints` and the part whose hole lies under its toe. A bead of another size tells nothing.
 /// The parts are only read.
 ///
@@ -1161,13 +1162,19 @@ pub fn holes_under(
     sizes: &[ChamferSize],
     spans: &[BeadSpan],
 ) -> Result<Vec<(usize, usize)>> {
+    // the spans merged as the build merges them: two that meet are one, with no end between them
+    let spans = if spans.is_empty() {
+        Vec::new()
+    } else {
+        BeadSpan::along(&spans.iter().map(|s| (s.from, s.to)).collect::<Vec<_>>())?
+    };
     let mut found = Vec::new();
     for (i, joint) in joints.iter().enumerate() {
         let Some(ChamferSize::Distances(legs)) = sizes.get(i) else {
             continue;
         };
         let blend = joint.blend(k, parts)?;
-        let within = span_parameters(k, &blend, spans)?;
+        let within = span_parameters(k, &blend, &spans)?;
         let over = match joint {
             BeadJoint::Edge { body, .. } => {
                 blend.strips_over_holes_on(k, part(parts, *body)?, *legs, &within)?

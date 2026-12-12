@@ -1513,9 +1513,70 @@ fn holes_under_names_the_part_with_a_hole_under_its_toe() {
     );
 }
 
+/// Spans that meet are one span to the hole query as to the build (#24180 W19 item 2): a narrow
+/// hole across the base's top under the toe at y = 50 (49.996 to 50.004), the weld in two spans
+/// that meet there. The bead is built over the hole whole, and the hole is told, as for the one
+/// span `[0, 1]`: no end margin between the two spans clears it.
+#[test]
+fn spans_that_meet_tell_a_hole_where_they_meet() {
+    use solidcore_ops::bead::{holes_under, HoleUnder};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let hole = make_box([40.0, 49.996, -1.0], [4.0, 0.008, 12.0]).unwrap();
+    let base = boolean(base, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let w = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let (side, web_order) = record_face_at(&w, [45.0, 20.0, 35.0]);
+    let (top, base_order) = record_face_at(&base, [20.0, 10.0, 10.0]);
+    let parts = [(&w, &web_order), (&base, &base_order)];
+    let meet = Placed::Meet(Meet {
+        parts: [0, 1],
+        faces: [side, top],
+        size: Size::Legs([LEG, LEG]),
+    });
+    let told = [HoleUnder { joint: 0, part: 1 }];
+    assert_eq!(
+        holes_under(&parts, &[meet], 0.0, &[[0.0, 1.0]]).unwrap(),
+        told
+    );
+    assert_eq!(
+        holes_under(&parts, &[meet], 0.0, &[[0.0, 0.5], [0.5, 1.0]]).unwrap(),
+        told
+    );
+}
+
+/// A hole in the piece a toe runs on onto past a split of its face lies under the toe too
+/// (#24180 W19 item 2): the tee's base top split 3 mm from the joint (an imprint along x = 42,
+/// [`split_at_42`]), a hole cut through the next piece at x from 39.5 to 41.5, under the toe at
+/// legs 6 (which reaches x = 39). The bead is built over it, and the hole is told as one on the
+/// face the joint lies on is.
+#[test]
+fn a_hole_past_a_split_of_the_toe_s_face_is_told() {
+    use solidcore_ops::bead::{holes_under, HoleUnder};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let hole = make_box([39.5, 41.0, -1.0], [2.0, 8.0, 12.0]).unwrap();
+    let holed = boolean(tee(0.0), hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let t = split_at_42(holed);
+    let (edge, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let run = Run {
+        edge,
+        faces: None,
+        size: Size::Legs([LEG, LEG]),
+    };
+    let bead = weld_body(&t, &order, &[run], 0.0, &[], [End::Square; 2]).unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!((v - LEG * LEG / 2.0 * LENGTH).abs() <= 1e-5, "{v}");
+    assert_eq!(
+        holes_under(&[(&t, &order)], &[Placed::Run { part: 0, run }], 0.0, &[]).unwrap(),
+        [HoleUnder { joint: 0, part: 0 }]
+    );
+}
+
 /// Parts with no hole (no face of more than one loop) answer [`holes_under`] at once, without
 /// finding their joints, which every fillet weld would pay for (#24180 W19 item 2): the web's
-/// side and the base's bottom, which don't meet, answer none, where building the weld refuses.
+/// side and the base's bottom, which don't meet, answer none, where building the weld refuses;
+/// an unusable span is still refused.
 #[test]
 fn holes_under_answers_none_at_once_for_parts_with_no_hole() {
     use solidcore_ops::bead::holes_under;
@@ -1531,6 +1592,11 @@ fn holes_under_answers_none_at_once_for_parts_with_no_hole() {
     });
     assert!(weld_among(&parts, &[apart], 0.0, &[], [End::Square; 2]).is_err());
     assert_eq!(holes_under(&parts, &[apart], 0.0, &[]).unwrap(), []);
+    // an unusable span is refused there too, as on parts with a hole
+    assert!(matches!(
+        holes_under(&parts, &[apart], 0.0, &[[0.8, 0.2]]),
+        Err(Error::Argument)
+    ));
 }
 
 /// One body whose station toe lands inside a hole (x from 38 to 44, y from 44 to 56): the exact
