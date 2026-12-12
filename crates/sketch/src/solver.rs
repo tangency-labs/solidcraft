@@ -3101,10 +3101,13 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
     let report = if report.keeps_orientation() {
         report
     } else {
-        match before.and_then(|before| solve_in_steps(&before, &old, analysis, &mut budget)) {
-            Some((stepped, stepped_report)) => {
-                *sk = stepped;
-                stepped_report
+        let retry = before
+            .and_then(|before| solve_in_steps(&before, &old, analysis, &mut budget))
+            .or_else(|| solve_narrower_tangent_gap(sk, &old, &drawn, &report, analysis, &mut budget));
+        match retry {
+            Some((solved, retry_report)) => {
+                *sk = solved;
+                retry_report
             }
             None => report,
         }
@@ -3176,6 +3179,72 @@ pub fn keep_point_order(stored: &mut ConstraintKind, solved: &ConstraintKind) {
     {
         (*p, *q) = (*sp, *sq);
     }
+}
+
+/// Retry a shrinking point-to-line gap when the usual solve folds a tangent corner. First
+/// compress the coupled free points across the gap. If that pose fails,
+/// try scaling along the line too, so the seed keeps the arcs round even for a very small gap.
+/// The solver must still satisfy every original constraint and keep the original orientations.
+fn solve_narrower_tangent_gap(
+    start: &Sketch,
+    old: &DrivingValues,
+    drawn: &[Vec2],
+    failed: &SolveReport,
+    analysis: Analysis,
+    budget: &mut Budget,
+) -> Option<(Sketch, SolveReport)> {
+    if failed.folded.is_empty() || budget.numeric_exhausted() || start.points.iter().map(|p| p.pos).ne(drawn.iter().copied()) {
+        return None;
+    }
+    let mut changed = start.constraints.iter().filter(|c| !c.driven).filter_map(|c| {
+        let was = *old.get(&c.id)?;
+        let value = c.kind.value()?;
+        (was != value).then_some((&c.kind, was))
+    });
+    let (kind @ ConstraintKind::PointLineDistance { p, l, value }, was) = changed.next()? else { return None };
+    if changed.next().is_some() || !was.is_finite() || !(0.0 < *value && *value < was) {
+        return None;
+    }
+
+    let folded: std::collections::BTreeSet<&str> = failed.folded.iter().map(String::as_str).collect();
+    let line_and_arc = |a: usize, b: usize| {
+        matches!(
+            (start.curves.get(a).map(|c| &c.kind), start.curves.get(b).map(|c| &c.kind)),
+            (Some(CurveKind::Line { .. }), Some(CurveKind::Arc { .. })) | (Some(CurveKind::Arc { .. }), Some(CurveKind::Line { .. }))
+        )
+    };
+    if start.constraints.iter().any(|c| folded.contains(c.id.as_str()) && !matches!(c.kind, ConstraintKind::Tangent { a, b } if line_and_arc(a, b)))
+        || !solved_for(start, old)
+    {
+        return None;
+    }
+
+    let CurveKind::Line { a, b } = start.curves.get(*l)?.kind else { return None };
+    let line_start = start.point(a)?;
+    let along = (start.point(b)? - line_start).normalized()?;
+    let normal = along.perp();
+    let point = start.point(*p)?;
+    let anchor = point - normal * (point - line_start).dot(normal);
+    let scale = value / was - 1.0;
+    let (coupled, _) = start.coupled(&start.constraint_points(kind), &[]);
+    let locked = start.locked_points();
+    for along_scale in [0.0, scale] {
+        if budget.numeric_exhausted() {
+            return None;
+        }
+        let mut trial = start.clone();
+        for ((point, &coupled), &locked) in trial.points.iter_mut().zip(&coupled).zip(&locked) {
+            if coupled && !locked {
+                let offset = point.pos - anchor;
+                point.pos += normal * (offset.dot(normal) * scale) + along * (offset.dot(along) * along_scale);
+            }
+        }
+        let report = solve_from(&mut trial, &Hold::default(), Some(drawn), analysis, None, budget);
+        if report.keeps_orientation() && flips_from_stored(&trial, start).is_empty() && fillets_kept(start, &trial) {
+            return Some((trial, report));
+        }
+    }
+    None
 }
 
 /// A value edit solved in [`EDIT_STEPS`] steps (each a few times more of them than the last
