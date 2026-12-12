@@ -264,6 +264,26 @@ bound and adds the motion's rounding where the round now lies (six operations pe
 coordinate, on its coordinates there). Where plain
 intervals over-estimate, the remedy is a tighter enclosure [3, 4, 31], never a sampled check.
 
+The net, its rails and the seeds hold each inner station's knot three times, except at a station where
+the span ending there and the span starting there take one s-derivative to their rounding (the rows
+either side and the station's lie on one line in the ratio of the spans, within 16 u of the sum of their
+sizes, `blend::fillet_section::section::c1_spans`): there the net is C1, the station's row is the one a
+third knot would insert, and they hold the knot twice without that row. The feet follow the leader's
+position, which is C1, so a station keeps three only where a foot crosses a support's knot line, at the
+leader's corners, or where the two sides' rows differ by more than that rounding (2 of 235 inner
+stations on the rim of a cap on two lofted fit-point splines, rounded with radius 2). The rails
+stay the net's boundary rows, as both leave out the same rows. The stored net's distance from the
+Hermite rows is taken with each such row put back by that knot insertion and compared with the span's
+own (`recertify::stored_net_distance`); the insertion's rounding is added, there and where a recertified
+net is cut into pieces at its knots (`recertify::insertion_rounding`): γ₈ of twice the net's largest
+homogeneous coordinate and weight, moving the net by at most (√3 |dx| + |X| |dw|) / (w_min − |dw|). That
+term is on the stored coordinates, so it grows with them, like the motion's rounding above.
+
+![A cubic net's rows A, the station's and B on one line, in the ratio of the spans h1 and h2: the station's knot is held twice and its row left out, put back by inserting the knot.](generic-blend/held-station.svg)
+
+*Figure 4. A station held twice: the station's row (the open point) lies on the line from A to B
+in the ratio h1 : h2, so the net is C1 there and the row is left out.*
+
 **Certified again.** A round rebuilt from its record proves its net within ε anew
 (`blend::fillet_section::recertify`), as the Ball's sphere patch is checked to lie on its sphere.
 The stations are the seeds' knots. On each span between two stations the stations are solved again
@@ -556,7 +576,7 @@ c sᵏ with k = n + 1. The end curve therefore follows **a ∝ s^(k/2)**:
 
 ![Plan view of the tangent end: the rail, the seam and the three end laws from P.](generic-blend/tangent-end.svg)
 
-*Figure 4. The end curve leaves P with a ∝ s^(1/2), s, s^(3/2) for the chamfer, the round and the
+*Figure 5. The end curve leaves P with a ∝ s^(1/2), s, s^(3/2) for the chamfer, the round and the
 curvature round. Each is built from P outward, never marched into P.*
 
 No regular parametrization has unbounded curvature, so the order-2 end is held in t = √s: the end
@@ -611,7 +631,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 
 ![Plan views of the four corner kinds: mitre crease, swept torus, ball sphere patch, setback hole.](generic-blend/corner-events.svg)
 
-*Figure 5. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the
+*Figure 6. Corner events. Mitre: the rounds run on and are cut on their crossing, a crease on the
 bisector. Swept: the section revolved about the side edge. Ball: one rational patch on the corner
 ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
 
@@ -885,7 +905,7 @@ certified. This replaces building a blend and subtracting the overflow afterward
 
 ![Cross-section of a round whose rail would land past a narrow top face, trimmed where it meets the cliff wall.](generic-blend/overflow-crease.svg)
 
-*Figure 6. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
+*Figure 7. Keep the blend: the round keeps its radius and is trimmed in place at its crease with the
 continued cliff face, so the rim moves down.*
 
 For a concave round whose rail leaves its face over a sharp convex far edge, the default is edge
@@ -955,7 +975,7 @@ Other concave hanging-cliff overflows remain refused. Convex overflow still move
 
 ![Left: offsets of a concave face collapse at its curvature radius. Right: a ball in a slot fits up to half the width.](generic-blend/refusal-size.svg)
 
-*Figure 7. Two refusal causes. Fold: the offset collapses at the face's curvature radius. Room: the
+*Figure 8. Two refusal causes. Fold: the offset collapses at the face's curvature radius. Room: the
 ball must fit between the faces.*
 
 Every refusal (no room, fold, too large, overflow that cannot be trimmed, a setback that does not fit)

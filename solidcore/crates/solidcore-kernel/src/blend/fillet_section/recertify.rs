@@ -48,8 +48,8 @@ use core::cmp::Ordering;
 use super::certificate::{gn_certify_span, gn_certify_span_reusing, NurbsCurve, SpanReuse};
 use super::continuation::{growth, section_degree, section_weight_range};
 use super::section::{
-    certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law, varying,
-    NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
+    c1_spans, certificate_faces, crosses_knot, inner_knots, net_of_spans, param, section_law,
+    varying, NetForm, StationSystem, GN_THUMBWEIGHT_EQUAL_AREA,
 };
 use super::series::Trunc;
 use super::station::{as_b_spline, GnStation, Nurbs, STATION_ROUNDING_ULPS, STATION_STEP};
@@ -438,42 +438,168 @@ fn span_grid(homog: &[Vec3], w: &[f64], ld: usize) -> Vec<Vec<Hpt>> {
 /// weights and its weights scaled, each rounded, so the net is off the rows by those
 /// roundings, which the definition's bound takes in.
 ///
+/// At a station whose knot the net holds twice (where its rows are C1,
+/// `section::c1_spans`) the station's row is the one a third knot inserts:
+/// `(h2 A + h1 B) / (h1 + h2)` of the rows either side, in homogeneous coordinates, `h1`
+/// and `h2` the spans either side. That row is compared with the span's own, so how far the
+/// C1 row is from it counts, and so does the rounding of putting it back
+/// ([`insertion_rounding`]).
+///
 /// # Errors
 ///
-/// `SM_ERR` where the net is not the spans' (its size); those of [`net_distance`].
+/// `SM_ERR` where the net is not the spans' (its size or knots) or its distance is not
+/// finite; those of [`net_distance`] and [`insertion_rounding`].
 pub(crate) fn stored_net_distance(
     net: &BSplineSurface,
     spans: &[(Vec<Vec3>, Vec<f64>)],
     ld: usize,
 ) -> Result<f64> {
-    let (nu, nv, stored) = net.control_points()?;
-    if nv != ld || nu != 3 * spans.len() + 1 {
-        return Err(SolidError::blend(
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let not_its = || {
+        SolidError::blend(
             OP,
             BlendFailure::Defect {
                 why: "the net is not its spans' size: it is built from those spans, three \
-                      rows each and one more, of the section's width",
+                      rows each and one more (two at a station held twice), of the \
+                      section's width",
             },
-        ));
+        )
+    };
+    let (nu, nv, stored) = net.control_points()?;
+    let (knots, mult) = net.knots(SurfParamType::U, None)?;
+    let last = spans.len();
+    let held: Vec<bool> = mult
+        .iter()
+        .enumerate()
+        .map(|(j, &m)| j > 0 && j < last && m == 2)
+        .collect();
+    let held_count = held.iter().filter(|&&h| h).count();
+    if nv != ld || knots.len() != last + 1 || nu + held_count != 3 * last + 1 {
+        return Err(not_its());
+    }
+    let at = |r: usize, c: usize| -> Hpt {
+        stored.get(r * ld + c).map_or((Vec3::ZERO, f64::NAN), |p| {
+            (Vec3::new(p.x, p.y, p.z), if p.w == NOW { 1.0 } else { p.w })
+        })
+    };
+    // the rows three to a span, each held station's put back
+    let mut rows: Vec<Vec<Hpt>> = Vec::new();
+    let mut r = 0;
+    for i in 0..=3 * last {
+        let j = i / 3;
+        if i % 3 != 0 || !held.get(j).copied().unwrap_or(false) {
+            rows.push((0..ld).map(|c| at(r, c)).collect());
+            r += 1;
+            continue;
+        }
+        let (Some(&s0), Some(&s1), Some(&s2)) = (
+            j.checked_sub(1).and_then(|q| knots.get(q)),
+            knots.get(j),
+            knots.get(j + 1),
+        ) else {
+            return Err(not_its());
+        };
+        let (h1, h2) = (s1 - s0, s2 - s1);
+        let a: Vec<Hpt> = rows.last().cloned().ok_or_else(not_its)?;
+        let row = a
+            .iter()
+            .enumerate()
+            .map(|(c, &(pa, wa))| {
+                let (pb, wb) = at(r, c);
+                (
+                    (pa * h2 + pb * h1) / (h1 + h2),
+                    (h2 * wa + h1 * wb) / (h1 + h2),
+                )
+            })
+            .collect();
+        rows.push(row);
+    }
+    if r != nu {
+        return Err(not_its());
     }
     let mut d = 0.0_f64;
     for (k, (h, w)) in spans.iter().enumerate() {
-        let b: Vec<Vec<Hpt>> = (0..4)
-            .map(|i| {
-                (0..ld)
-                    .map(|j| {
-                        stored
-                            .get((3 * k + i) * ld + j)
-                            .map_or((Vec3::ZERO, f64::NAN), |c| {
-                                (Vec3::new(c.x, c.y, c.z), if c.w == NOW { 1.0 } else { c.w })
-                            })
-                    })
-                    .collect()
-            })
-            .collect();
-        d = d.max(net_distance(&b, &span_grid(h, w, ld))?);
+        let b = rows.get(3 * k..3 * k + 4).ok_or_else(not_its)?;
+        d = d.max(net_distance(b, &span_grid(h, w, ld))?);
+    }
+    let d = d + insertion_rounding(net)?;
+    if !d.is_finite() {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "the net's distance from its rows is not finite: its rows and weights \
+                      are finite and its weights positive",
+            },
+        ));
     }
     Ok(d)
+}
+
+/// How far a knot inserted into `net` may move it by its rounding. Where an inner knot is
+/// held one time fewer than the degree (a station held twice, #30754), putting it back (by
+/// [`stored_net_distance`], or by [`decompose_to_bez`] cutting the net into pieces) makes
+/// one control point from the two stored either side, `A` and `B`, with a ratio of knot
+/// differences: each homogeneous coordinate is within `gamma_8 (|A| + |B|)` of the exact
+/// insertion (two knot differences, their quotient or sum, one minus it, a product each, a
+/// sum and a quotient), so within `dx = 2 gamma_8 M` and `dw = 2 gamma_8 W`, `M` and `W`
+/// the net's largest homogeneous coordinate and weight. Where a knot is held fewer times,
+/// the insertions build on each other: then `gamma_8` is `gamma_8k`, `k` the count of every
+/// insertion. A homogeneous error `(dx, dw)` of the control points moves the net by at most
+/// `(sqrt 3 dx + |X| dw) / (w_min - dw)`, `X` a point of the net (within its farthest
+/// control point) and `w_min` its least weight (the basis sums to one). Zero where every
+/// inner knot is held as often as the degree.
+///
+/// # Errors
+///
+/// `SM_ERR` for a net with no NURBS data, or whose control points are not finite or whose
+/// least weight is not past that error.
+pub(crate) fn insertion_rounding(net: &BSplineSurface) -> Result<f64> {
+    use crate::nurbs::b_spline_surface::SurfParamType;
+    let mut k = 0_usize;
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        let p = net.degree(dir);
+        let (_, mult) = net.knots(dir, None)?;
+        let inner = mult.get(1..mult.len().saturating_sub(1)).unwrap_or(&[]);
+        let missing: Vec<usize> = inner.iter().map(|&m| p.saturating_sub(m)).collect();
+        // (at most one insertion at each knot: each new point from two stored ones)
+        k += if missing.iter().all(|&x| x <= 1) {
+            missing.iter().copied().max().unwrap_or(0)
+        } else {
+            missing.iter().sum()
+        };
+    }
+    if k == 0 {
+        return Ok(0.0);
+    }
+    let (_, _, cps) = net.control_points()?;
+    let (mut size, mut w_hi, mut w_min, mut reach) = (0.0_f64, 0.0_f64, f64::INFINITY, 0.0_f64);
+    for c in &cps {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        if ![c.x, c.y, c.z, w].iter().all(|x| x.is_finite()) {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::Defect {
+                    why: "a control point of the net is not finite: a built net's are",
+                },
+            ));
+        }
+        size = size.max(c.x.abs().max(c.y.abs()).max(c.z.abs()));
+        w_hi = w_hi.max(w.abs());
+        w_min = w_min.min(w);
+        reach = reach.max((Vec3::new(c.x, c.y, c.z) / w).length());
+    }
+    let g = gamma(8 * k);
+    let (dx, dw) = (2.0 * g * size, 2.0 * g * w_hi);
+    if w_min.partial_cmp(&dw) != Some(Ordering::Greater) {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "the net's least weight is not past its insertion's rounding: a built \
+                      net's weights are positive",
+            },
+        ));
+    }
+    Ok((3.0_f64.sqrt() * dx + reach * dw) / (w_min - dw) * (1.0 + gamma(4)))
 }
 
 /// The net's Bezier pieces over the definition's (s, t), each net ordered by increasing s
@@ -694,6 +820,9 @@ fn recertify_in_frame(
 
     // each piece's span
     let pieces = pieces(pb, ld, 3)?;
+    // (the pieces are the net cut at its knots: a knot held fewer times than the degree is
+    // inserted, and that rounding moves the pieces off the net)
+    let shift = shift + insertion_rounding(pb.net())?;
     let floor = precision_floor(k, faces, d.order, pb.net())?;
     let mut span_of = Vec::new();
     let mut used = vec![false; sigma.len()];
@@ -1090,7 +1219,7 @@ pub(crate) fn net_of_definition(
     target: f64,
 ) -> Result<(BSplineSurface, f64)> {
     let (ss, spans, certified, ld, _) = spans_of_definition(k, pb, target, None)?;
-    let net = net_of_spans(&ss, &spans, ld)?;
+    let net = net_of_spans(&ss, &spans, ld, &c1_spans(&ss, &spans, ld))?;
     let faces = pb.supports();
     let bound = certified
         + stored_net_distance(&net, &spans, ld)?
@@ -1267,6 +1396,70 @@ fn sign(x: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A net holding a station's knot twice (#30754) is measured with the station's row put
+    /// back as a third knot inserts it, `(h2 A + h1 B) / (h1 + h2)`. On spans of 1 and 3
+    /// with weights growing along s and across, rows that are C1 (Hermite rows of one cubic
+    /// in homogeneous coordinates) are the net to rounding; with the row after the station
+    /// moved by `delta` in x (a kink, held twice anyway) the row put back is off the station's
+    /// by `h1 / (h1 + h2) delta`, a quarter of it, in homogeneous x with the weight its own:
+    /// off by `delta / (4 W)` at the station, `W` the least weight there, and that is the
+    /// distance (the nets' weights the same).
+    #[test]
+    fn a_net_holding_a_station_twice_is_measured_with_its_row_put_back() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let ld = 2;
+        let ss = [0.0, 1.0, 4.0];
+        // per column c: X(s) a cubic, W(s) linear and positive
+        let x = |s: f64, c: f64| {
+            Vec3::new(
+                1.0 + s - 0.3 * s * s + 0.05 * s * s * s,
+                2.0 * c - 0.1 * s * s,
+                0.5 * s + c,
+            )
+        };
+        let dx = |s: f64| Vec3::new(1.0 - 0.6 * s + 0.15 * s * s, -0.2 * s, 0.5);
+        let w = |s: f64, c: f64| 1.0 + 0.1 * s + 0.2 * c;
+        let dw = 0.1;
+        let span = |a: f64, b: f64, kink: Vec3| -> (Vec<Vec3>, Vec<f64>) {
+            let h = b - a;
+            let mut homog = Vec::new();
+            let mut ws = Vec::new();
+            for i in 0..4 {
+                for c in [0.0, 1.0] {
+                    let (p, q) = match i {
+                        0 => (x(a, c), w(a, c)),
+                        1 => (x(a, c) + dx(a) * (h / 3.0) + kink, w(a, c) + dw * h / 3.0),
+                        2 => (x(b, c) - dx(b) * (h / 3.0), w(b, c) - dw * h / 3.0),
+                        _ => (x(b, c), w(b, c)),
+                    };
+                    homog.push(p);
+                    ws.push(q);
+                }
+            }
+            (homog, ws)
+        };
+        let held = [false, true, false];
+
+        let c1 = [span(0.0, 1.0, Vec3::ZERO), span(1.0, 4.0, Vec3::ZERO)];
+        assert!(c1_spans(&ss, &c1, ld)[1], "one cubic's rows are C1");
+        let net = net_of_spans(&ss, &c1, ld, &held).unwrap();
+        assert_eq!(net.knots(SurfParamType::U, None).unwrap().1, vec![4, 2, 4]);
+        assert_eq!(net.control_points().unwrap().0, 6);
+        let d = stored_net_distance(&net, &c1, ld).unwrap();
+        assert!(d < 1e-13, "C1 rows put back: {d}");
+
+        let delta = 1e-3;
+        let kinked = [
+            span(0.0, 1.0, Vec3::ZERO),
+            span(1.0, 4.0, Vec3::new(delta, 0.0, 0.0)),
+        ];
+        assert!(!c1_spans(&ss, &kinked, ld)[1], "a kink is not C1");
+        let net = net_of_spans(&ss, &kinked, ld, &held).unwrap();
+        let d = stored_net_distance(&net, &kinked, ld).unwrap();
+        let off = delta / (4.0 * w(1.0, 0.0));
+        assert!((d - off).abs() < 1e-13, "a kink put back: {d}, not {off}");
+    }
 
     /// `T_m(x)` for `x >= 1` by its closed form, independent of the recurrence.
     fn cheb(m: usize, x: f64) -> f64 {

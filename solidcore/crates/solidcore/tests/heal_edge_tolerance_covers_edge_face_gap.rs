@@ -591,10 +591,13 @@ fn bottle_e8_fillet_moved_by_the_lazy_raise_stays_within_its_proved_bounds() {
     // (the third moved 6.1e-12 relative, 4.0730163673638e-5 to 4.07301636733882e-5, when
     // the offset's extension became the default, and 9.3e-11 relative, to
     // 4.073016367715601e-5, when the fillet trace's extension back from its start ran its
-    // full distance (#26569); each still covers every edge end above, its rounding counted)
+    // full distance (#26569), and 2.4e-12 relative, to 4.073016367705887e-5, when the
+    // round's net and rails held its C1 stations' knots twice (#30754: the same curves, their
+    // ends evaluated through other control points, so rounded differently); each still covers
+    // every edge end above, its rounding counted)
     assert_eq!(
         lowered,
-        [4e-5, 4e-5, 4.073016367715601e-5],
+        [4e-5, 4e-5, 4.073016367705887e-5],
         "the lowered vertices"
     );
 

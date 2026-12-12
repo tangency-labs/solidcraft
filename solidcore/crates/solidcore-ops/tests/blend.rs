@@ -19292,18 +19292,42 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                 };
                 rails += 1;
                 // the bound, and the Hausdorff distance of the rail from its row at rounding
-                // (the part is 40 mm across: a few hundred ulps of 40 are under 1e-11)
+                // (the part is 40 mm across: a few hundred ulps of 40 are under 1e-11). The
+                // rail and its row hold the net's C1 stations twice (#30754); the certified
+                // Hausdorff cuts both into Bezier pieces, a knot inserted at each, and counts
+                // gamma_(12 (h + 1)) 2 S on each curve's coordinates for h insertions, S the
+                // largest coordinate in their own frame (moved by the rail's first control
+                // point, so up to the rim's width), twice each in its bound:
+                // 8 gamma_(12 (h + 1)) S more
+                let e = eu1::edge(b, eu)?.unwrap();
+                let Some(solidcore::curve::curve::CurveKind::BSpline(curve)) = b
+                    .edge(e)?
+                    .curve
+                    .as_ref()
+                    .map(solidcore::curve::curve::Curve::kind)
+                else {
+                    panic!("a rail is a B-spline");
+                };
+                let (_, mults) = curve.knots(None)?;
+                let held = mults.iter().filter(|&&m| m == 2).count();
+                let cps = curve.control_points()?;
+                let first = cps[0];
+                let size = cps.iter().fold(0.0_f64, |m, p| {
+                    m.max((p.x - first.x).abs())
+                        .max((p.y - first.y).abs())
+                        .max((p.z - first.z).abs())
+                });
+                let inserted = 8.0 * solidcore::nurbs::math::gamma(12 * (held + 1)) * size;
                 assert!(
                     rail.gap_3d >= bound,
                     "{eu:?}: {} under {bound}",
                     rail.gap_3d
                 );
                 assert!(
-                    rail.gap_3d - bound < 1e-11,
-                    "{eu:?}: {} against {bound}",
+                    rail.gap_3d - bound < 1e-11 + inserted,
+                    "{eu:?}: {} against {bound} ({held} knots held twice)",
                     rail.gap_3d
                 );
-                let e = eu1::edge(b, eu)?.unwrap();
                 let sampled = edge_face_gap_samples(k, b, e, f)?
                     .iter()
                     .map(|s| s.distance.value)
@@ -19315,6 +19339,86 @@ fn a_rounds_rails_take_their_gap_from_the_nets_certificate() {
                 );
                 let gap = eu1::calc_max_edge_face_gap(k, b, eu, false)?;
                 assert_eq!(gap.gap_3d.to_bits(), rail.gap_3d.to_bits(), "{eu:?}");
+            }
+        }
+        assert!(rails >= 4, "two rails per round: {rails}");
+        Ok(Some(()))
+    })
+    .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// A traced round's net is C1 along its rails wherever the stations' solves take the same
+/// support pieces on both sides (#30754): the feet follow the centre line's position, and the
+/// centre line is a C1 Hermite trace, so the span ending at such a station and the one starting
+/// there take the same s-derivative. The net and its rails, its rows, then hold that station's
+/// knot twice, not three times: one control point fewer per station, the curve the same. The
+/// spline prism's side is two Bezier patches meeting at y = 0, so off y = 0 no station sits on a
+/// knot line of either support, and every inner knot of a rail there is at most double.
+#[test]
+fn a_traced_rounds_rails_hold_a_double_knot_where_their_net_is_c1() {
+    use solidcore::nurbs::b_spline_surface::SurfParamType;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    all_fixes();
+    let body = spline_prism_rim_rounded(2.0);
+    solidcore_ops::session::with_body("rail knots", &body, |k, b| {
+        let mut rails = 0;
+        for &f in &b.face_list().to_vec() {
+            let Some(SurfaceKind::ProceduralBlend(pb)) = b
+                .face(f)?
+                .surface
+                .as_ref()
+                .map(solidcore::surface::surface::Surface::kind)
+            else {
+                continue;
+            };
+            // the net's multiplicities along the round, which the rails hold as its rows
+            let along = if pb.definition_map().2 {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            let net_mults = pb.net().knots(along, None)?.1;
+            let Some(fu) = solidcore::topology::face::p2::upward_faceuse(b, f)? else {
+                continue;
+            };
+            for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+                if eu1::face(b, eu)? != Some(f) || eu1::blend_rail_gap(k, b, eu)?.is_none() {
+                    continue;
+                }
+                let e = eu1::edge(b, eu)?.unwrap();
+                let Some(solidcore::curve::curve::CurveKind::BSpline(curve)) = b
+                    .edge(e)?
+                    .curve
+                    .as_ref()
+                    .map(solidcore::curve::curve::Curve::kind)
+                else {
+                    panic!("a rail is a B-spline");
+                };
+                let (breaks, mults) = curve.knots(None)?;
+                let reversed: Vec<usize> = mults.iter().rev().copied().collect();
+                assert!(
+                    mults == net_mults || reversed == net_mults,
+                    "{eu:?}: the rail's knots are held as its net's: {mults:?}, {net_mults:?}"
+                );
+                let inner = breaks.len().saturating_sub(2);
+                assert!(inner > 8, "a spline rim's rail has many stations: {inner}");
+                let mut double = 0;
+                for (&t, &m) in breaks.iter().zip(&mults).skip(1).take(inner) {
+                    // (the stations at the patches' joint are solved to 1e-9 of the part)
+                    let y = curve.evaluate_point(t)?.y;
+                    assert!(
+                        m == 2 || (m == 3 && y.abs() < 1e-7),
+                        "{eu:?}: knot {t} at y = {y} held {m} times"
+                    );
+                    double += usize::from(m == 2);
+                }
+                // a station is held three times only where a foot leaves a face's piece
+                assert!(
+                    double + 2 >= inner,
+                    "{eu:?}: {double} of {inner} stations held twice"
+                );
+                rails += 1;
             }
         }
         assert!(rails >= 4, "two rails per round: {rails}");
