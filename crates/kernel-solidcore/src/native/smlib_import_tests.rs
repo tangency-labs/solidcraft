@@ -212,3 +212,133 @@ fn a_hole_in_a_dome_by_its_seam_measures_as_smlib_cuts_it() {
     let m = crate::measure(&back).unwrap();
     assert!((m.volume - exact).abs() <= 2e-4 * exact, "mesh volume {} ({}), exact {exact}", m.volume, m.measured_by);
 }
+
+/// The operations that tag their operand's SMLib form, each on a block of its own.
+fn tagging_operations() -> [(&'static str, fn(&Body) -> crate::Result<Body>); 5] {
+    [
+        ("fillet", |b| crate::fillet(b, &[v(20., 0., 20.)], 3.0)),
+        ("chamfer", |b| crate::chamfer(b, &[v(40., 15., 20.)], 2.0)),
+        ("shell", |b| crate::shell(b, &[v(20., 15., 20.)], 2.0)),
+        ("draft", |b| crate::draft(b, &[v(40., 15., 10.)], &solidcore_record::Plane::XY, Vec3::Z, 5f64.to_radians())),
+        ("offset faces", |b| crate::offset_faces(b, &[v(20., 15., 20.)], 2.0)),
+    ]
+}
+
+fn block() -> Body {
+    box_solid(v(0., 0., 0.), v(40., 30., 20.)).unwrap()
+}
+
+/// `op` on a new block, traced: the SMLib copies made, the bodies tagged, and how many of
+/// those were such a copy.
+fn traced_copies(name: &str, op: fn(&Body) -> crate::Result<Body>) -> (usize, usize, usize) {
+    use solidcraft_smlib::trace::{Event, Run};
+    let body = block();
+    let trace = Run::new();
+    trace.within(|| op(&body)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let events = trace.take();
+    let copies: std::collections::BTreeSet<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Call { op: "copy", outputs: Ok(made), .. } => Some(made.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let tagged: Vec<u64> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Call { op: "tagged", inputs, .. } => Some(inputs.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let tagged_copies = tagged.iter().filter(|i| copies.contains(i)).count();
+    (copies.len(), tagged.len(), tagged_copies)
+}
+
+/// A fillet, chamfer, shell, draft or offset of faces tags the SMLib form the body keeps, as a
+/// boolean does: the tag is a copy itself, so no other copy is made first.
+#[test]
+fn tagging_operations_tag_the_kept_form_without_copying_it_first() {
+    for (name, op) in tagging_operations() {
+        let (_, tagged, tagged_copies) = traced_copies(name, op);
+        assert!(tagged > 0, "{name}: nothing tagged");
+        assert_eq!(tagged_copies, 0, "{name}: a copy of the body's SMLib form was tagged");
+    }
+}
+
+/// Tagging the form the body keeps gives, bit for bit, what tagging a copy of it gave: the
+/// tagged body, what an operation builds on it, and that result's history.
+#[test]
+fn tagging_the_kept_form_matches_tagging_a_copy_of_it() {
+    use solidcraft_smlib::Brep;
+    fn outcome(r: solidcraft_smlib::Result<Brep>) -> String {
+        match r {
+            Err(e) => format!("error: {e}"),
+            Ok(b) => {
+                let raw = b.history().map(|h| format!("{h:?}")).unwrap_or_else(|e| format!("no history: {e}"));
+                let native = b
+                    .to_native_ordered()
+                    .map(|(record, order)| format!("{} {order:?}", serde_json::to_string(&record).unwrap_or_else(|e| e.to_string())))
+                    .unwrap_or_else(|e| format!("no export: {e}"));
+                format!("{raw}\n{native}")
+            }
+        }
+    }
+    let plain = block();
+    let tool = cylinder(v(20., 15., -1.), Vec3::Z, 5., 30.).unwrap();
+    let drilled = crate::boolean(&plain, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+    let rounded = crate::fillet(&plain, &[v(20., 0., 20.)], 3.0).unwrap();
+    let stretch = [[1.5, 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 0.5, 0.], [0., 0., 0., 1.]];
+    let ops: [(&str, &dyn Fn(&Brep) -> solidcraft_smlib::Result<Brep>); 5] = [
+        ("tag", &|b| b.try_clone()),
+        ("chamfer", &|b| b.chamfer(&[[40., 15., 20.]], 0.5, 2.0)),
+        ("offset", &|b| b.offset_faces_by_index(&[0], 1.5)),
+        ("shell", &|b| b.shell_faces(&[0], -2.0)),
+        ("stretch", &|b| b.transformed(&stretch)),
+    ];
+    let mut built = 0;
+    for (body_name, body) in [("block", &plain), ("drilled", &drilled), ("rounded", &rounded)] {
+        let (copy, copy_order) = super::smlib_body_ordered(body).unwrap();
+        let (kept, kept_order) = super::smlib_operand_ordered(body).unwrap();
+        assert_eq!(copy_order, kept_order, "{body_name}");
+        for (op_name, op) in &ops {
+            let before = outcome(copy.tagged(0).and_then(|t| op(&t)));
+            let after = outcome(kept.tagged(0).and_then(|t| op(&t)));
+            built += usize::from(!before.starts_with("error: "));
+            assert!(before == after, "{body_name} {op_name}: tagging the kept form builds something else");
+        }
+    }
+    assert!(built >= 5, "only {built} operations built");
+}
+
+/// Measurement: the SMLib copies the tagging operations make on a block, and a digest of
+/// what they build (`SMLIBCOPY` line).
+#[test]
+#[ignore = "measurement: cargo test -p solidcraft-kernel-solidcore --lib -- smlib_copy_measure --ignored --nocapture"]
+fn smlib_copy_measure() {
+    use std::hash::{Hash, Hasher};
+    let (mut copies, mut tagged, mut tagged_copies) = (0, 0, 0);
+    for (name, op) in tagging_operations() {
+        let (c, t, tc) = traced_copies(name, op);
+        copies += c;
+        tagged += t;
+        tagged_copies += tc;
+    }
+    // untraced: what the operations build, and how long they take
+    let mut digest = std::hash::DefaultHasher::new();
+    let rounds = 3;
+    let start = std::time::Instant::now();
+    for _ in 0..rounds {
+        for (name, op) in tagging_operations() {
+            let out = op(&block()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            serde_json::to_string(out.record()).unwrap().hash(&mut digest);
+        }
+    }
+    let ms = start.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "SMLIBCOPY ops={} copies={copies} tagged={tagged} tagged_copies={tagged_copies} digest={:016x} ms={ms:.1}",
+        tagging_operations().len(),
+        digest.finish()
+    );
+}
