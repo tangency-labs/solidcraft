@@ -2249,18 +2249,27 @@ impl Body {
     /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
     /// not converted now.
     pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        self.ops_body_unkept_read().ok().flatten()
+    }
+
+    /// [`Body::ops_body_unkept`], telling a body that has no form (a mesh, or one whose
+    /// conversion is refused for good: `Ok(None)`, the same answer every time) from a conversion
+    /// that failed now (`Err`), which a caller that keeps what it reads must not keep.
+    pub(crate) fn ops_body_unkept_read(&self) -> std::result::Result<Option<OpsForm>, ()> {
         if let Some(own) = self.own() {
-            return own.ops_body_unkept();
+            return own.ops_body_unkept_read();
         }
         if self.is_mesh() || self.ops.refusal().is_some() {
-            return None;
+            return Ok(None);
         }
         if let Some(form) = self.ops.get() {
-            return Some(form);
+            return Ok(Some(form));
         }
         solidcraft_smlib::start();
         let fast = self.unchecked_faces();
-        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
+            .map(|form| Some(std::sync::Arc::new(form)))
+            .map_err(|e| log::debug!("no form for this look: {e}"))
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.

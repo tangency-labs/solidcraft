@@ -1651,12 +1651,13 @@ pub(crate) fn crease_closings(body: &Body) -> Vec<usize> {
     crease_closings_read(body).unwrap_or_default()
 }
 
-/// [`crease_closings`], with `None` where the query failed (cancelled, or the kernel refused
-/// it) rather than an empty list: a caller that keeps what it reads must not keep a failure as
-/// "no crease closes".
+/// [`crease_closings`], with `None` where the query failed (the form's conversion failed now,
+/// the query was cancelled, or the kernel refused it) rather than an empty list: a caller that
+/// keeps what it reads must not keep a failure as "no crease closes". A body with no form for
+/// good (a mesh, a refused conversion) has no closings, every time.
 pub(crate) fn crease_closings_read(body: &Body) -> Option<Vec<usize>> {
     // the form only for this look: the body keeps its record alone (#19629)
-    let Some(form) = body.ops_body_unkept() else { return Some(Vec::new()) };
+    let Some(form) = body.ops_body_unkept_read().ok()? else { return Some(Vec::new()) };
     let (ops, order) = &*form;
     ops.crease_closings(order, TANGENT).map_err(|e| log::debug!("no crease closings: {e}")).ok()
 }
