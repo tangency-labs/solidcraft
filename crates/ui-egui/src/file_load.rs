@@ -4062,6 +4062,48 @@ M30
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Measure the lock pass of a frame in which designs open (the same writes as the refresh
+    /// every minute): how long the window thread spends in it, and how many lock files are already
+    /// there when it returns. Every lock is then checked to be this app's, and closing removes them
+    /// all. `cargo test -p solidcraft-ui-egui --lib -- file_load::tests::locks_tick_bench --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn locks_tick_bench() {
+        use solidcraft_engine::io::design_lock;
+        const DESIGNS: usize = 16;
+        const ROUNDS: usize = 5;
+        let ctx = egui::Context::default();
+        let (mut tick_ns, mut at_return, mut settled) = (0u128, 0usize, 0usize);
+        for round in 0..ROUNDS {
+            let dir = std::env::temp_dir().join(format!("solidcraft-locks-bench-{}-{round}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let files: Vec<_> = (0..DESIGNS).map(|i| dir.join(format!("design-{i}.sc"))).collect();
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            crate::open_elsewhere::start(&mut app);
+            app.session.path = Some(files[0].to_string_lossy().into_owned());
+            for file in &files[1..] {
+                let mut session = Session::default();
+                session.path = Some(file.to_string_lossy().into_owned());
+                crate::documents::open_tab_behind(&mut app, session).unwrap();
+            }
+            let start = std::time::Instant::now();
+            crate::open_elsewhere::tick(&mut app, &ctx);
+            tick_ns += start.elapsed().as_nanos();
+            at_return += files.iter().filter(|f| design_lock::read(f).is_some()).count();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while files.iter().any(|f| design_lock::read(f).is_none()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            settled += files.iter().filter(|f| design_lock::read(f).is_some_and(|l| l.is_mine())).count();
+            crate::open_elsewhere::close(&mut app);
+            assert!(files.iter().all(|f| !design_lock::lock_path(f).exists()), "closing removes every lock");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(settled, DESIGNS * ROUNDS, "every open design gets this app's lock");
+        println!("LOCKS_TICK designs={DESIGNS} rounds={ROUNDS} settled={settled} written_at_return={at_return} tick_us={}", tick_ns / 1000);
+    }
+
     #[test]
     fn finished_open_reuses_existing_dirty_tab_and_scope_still_applies() {
         let mut app = SolveApp::new(Session::default(), Default::default());
