@@ -157,6 +157,31 @@ impl GuideProfile {
         }
     }
 
+    /// A guide over an edge, from the pick a client makes: `point` on the edge the corner
+    /// rounds (the support face's own edge, sharp or virtual), `along` the way the cable
+    /// runs over it (the support behind, the far side ahead), `normal` the support face's
+    /// outward one, `corner_radius` the rounding, `cable_radius` the cable's own half. The
+    /// profile the solve leans on is the centreline's: the corner's arc grown by the
+    /// cable's radius, the support plane lifted by it, both about the material's own
+    /// corner centre.
+    pub fn over_edge(point: Vec3, along: Vec3, normal: Vec3, corner_radius: f64, cable_radius: f64) -> Option<Self> {
+        let along = along.normalized().filter(|v| v.is_finite())?;
+        let normal = normal.normalized().filter(|v| v.is_finite())?;
+        // The edge runs along the face: its direction lies in the face's plane.
+        if along.dot(normal).abs() > 1e-6 {
+            return None;
+        }
+        if !corner_radius.is_finite() || !(0.0..=1e6).contains(&corner_radius) || !cable_radius.is_finite() || cable_radius < 0.0 {
+            return None;
+        }
+        Some(GuideProfile {
+            join: point + normal * cable_radius - along * corner_radius,
+            centre: point - along * corner_radius - normal * corner_radius,
+            along,
+            radius: corner_radius + cable_radius,
+        })
+    }
+
     /// The profile's parameter at a point: the support's own distance before the join, the
     /// corner's own unwound arc, the far edge's own distance past the quarter.
     pub fn param(&self, p: Vec3) -> f64 {
