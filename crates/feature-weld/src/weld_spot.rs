@@ -1047,11 +1047,11 @@ pub fn spot_site_curved(sheets: &[&Body], picked: usize, face: usize, point: [f6
                 }
             }
             let face_sheet = face_sheet(b, hit.face, tol)?;
-            if !single_valued(&face_sheet, hit.point, normal, r, reach)? {
+            if !single_valued(&face_sheet, hit.point, normal, r)? {
                 folded = folded.or(Some((sheet, hit.face)));
                 // the largest radius proved on every face so far, if this one holds there too
-                if proved > 0.0 && !(proved < r && single_valued(&face_sheet, hit.point, normal, proved, reach)?) {
-                    proved = largest_that(proved, |x| single_valued(&face_sheet, hit.point, normal, x, reach))?.unwrap_or(0.0);
+                if proved > 0.0 && !(proved < r && single_valued(&face_sheet, hit.point, normal, proved)?) {
+                    proved = largest_that(proved, |x| single_valued(&face_sheet, hit.point, normal, x))?.unwrap_or(0.0);
                 }
             }
         }
@@ -1132,23 +1132,34 @@ pub fn face_sheet(b: &Body, face: usize, tol: f64) -> Result<Body> {
     Ok(offset_surface(b, &[face], 0.0, tol.clamp(1e-6, 10.0))?)
 }
 
-/// The cylinder of radius `r` about the line through `at` along unit `u`, `reach` each way.
-fn column(at: [f64; 3], u: [f64; 3], r: f64, reach: f64) -> Result<Body> {
-    Ok(cylinder(v3(along(at, u, -reach)), v3(u), r, 2.0 * reach)?)
+/// How far `b` reaches along the line through `at` along unit `u`, `[low, high]`, and `margin`
+/// more each way: its box's span, so every point of `b` lies within it and a column over it holds
+/// all of `b` within its radius of the line. Columns as long as the sheets' boxes summed (some
+/// 950 mm, 16 a spot) cost the kernel seconds a spot on a tilted line.
+fn span(b: &Body, at: [f64; 3], u: [f64; 3], margin: f64) -> Result<[f64; 2]> {
+    let bb = b.exact_bounds()?;
+    let [low, high] = affine::span_along([bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.max.y, bb.max.z], at, u)?;
+    Ok([low - margin, high + margin])
+}
+
+/// The cylinder of radius `r` about the line through `at` along unit `u`, from `low` to `high`
+/// along it.
+fn column(at: [f64; 3], u: [f64; 3], r: f64, [low, high]: [f64; 2]) -> Result<Body> {
+    Ok(cylinder(v3(along(at, u, low)), v3(u), r, high - low)?)
 }
 
 /// The part of the face sheet `sheet` within `r` of the line through `at` along `u`; `None`
 /// where there is none.
-fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64, reach: f64) -> Result<Option<Body>> {
-    Ok(boolean(sheet, &column(at, u, r, reach)?, BoolOp::Intersect)?)
+fn footprint(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<Option<Body>> {
+    Ok(boolean(sheet, &column(at, u, r, span(sheet, at, u, r)?)?, BoolOp::Intersect)?)
 }
 
 /// Whether the face sheet `sheet` is proved single-valued within `r` of the line through `at`
 /// along `u` (module docs): one piece there, every face of it with its normals proved within a
 /// quarter turn of the line, all the same way. The caller has checked that the face's edges lie
 /// at least `r` from the line.
-fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64, reach: f64) -> Result<bool> {
-    let Some(patch) = footprint(sheet, at, u, r, reach)? else {
+fn single_valued(sheet: &Body, at: [f64; 3], u: [f64; 3], r: f64) -> Result<bool> {
+    let Some(patch) = footprint(sheet, at, u, r)? else {
         return Ok(false);
     };
     if patch.lumps()?.len() != 1 {
@@ -1192,7 +1203,6 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
     };
     let (at, u) = (site.at, site.normal);
     let down = u.map(|v| -v);
-    let reach = reach(b_low, diameter)? + reach(b_up, diameter)? + layout.t_u + layout.t_l;
     // where the line crosses the two outer faces (the site's thicknesses are lengths along it)
     let (up_at, low_at) = (along(at, u, layout.t_u), along(at, u, -layout.t_l));
     let up_sheet = face_sheet(b_up, upper.far, tol)?;
@@ -1204,7 +1214,7 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
         pieces.push(inside(profiles::ball(at, r, None)?));
     }
     if let Some((r, [upper_end, lower_end])) = layout.pin {
-        let mut pin = curved_pin(at, u, r, reach, [(&up_sheet, up_at), (&low_sheet, low_at)])?;
+        let mut pin = curved_pin(at, u, r, [(&up_sheet, up_at), (&low_sheet, low_at)])?;
         // a dished end: the flat look's sphere through the end's rim and its middle, `c` in
         for (c, p, out) in [(upper_end, up_at, u), (lower_end, low_at, down)] {
             let Some(c) = c else {
@@ -1226,22 +1236,23 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
                 continue;
             }
             let slab = match top {
-                Top::Flat(h) => match mark_slab(face_sheet, p, out, zones[2] + h, h, reach)? {
+                Top::Flat(h) => match mark_slab(face_sheet, p, out, zones[2] + h, h)? {
                     Ok(slab) => slab,
-                    Err(e) => return Err(fold_fit(e, face_sheet, p, out, diameter, zones[2], h, reach, sheet, face)?),
+                    Err(e) => return Err(fold_fit(e, face_sheet, p, out, diameter, zones[2], h, sheet, face)?),
                 },
                 Top::Dish { rim, middle } => {
                     let dish = DishSphere::of(zones[2], rim, middle);
-                    if !dish_clear(face_sheet, p, out, &dish, tol, reach)? {
+                    if !dish_clear(face_sheet, p, out, &dish, tol)? {
                         let fits = largest_that(diameter, |d| {
                             let k = d / diameter;
-                            dish_clear(face_sheet, p, out, &dish.scaled(k), (0.5 * k * middle).max(tol), reach)
+                            dish_clear(face_sheet, p, out, &dish.scaled(k), (0.5 * k * middle).max(tol))
                         })?;
                         return Err(SpotRefusal::DishUnderFace { sheet, face, diameter, fits });
                     }
-                    dish_solid(face_sheet, p, out, &dish, reach)?
+                    dish_solid(face_sheet, p, out, &dish)?
                 }
             };
+            let slab_span = span(&slab, p, out, zones[2])?;
             let radii = [0.0, zones[0], zones[1], zones[2]];
             for (i, zone) in [SpotZone::Core, SpotZone::Band, SpotZone::Edge].into_iter().enumerate() {
                 let (inner, outer) = (radii[i], radii[i + 1]);
@@ -1249,11 +1260,11 @@ pub fn spot_weld_on(sheets: &[&Body], site: &SpotSite, diameter: f64, style: Spo
                 if outer <= inner {
                     continue;
                 }
-                let Some(mut body) = boolean(&slab, &column(p, out, outer, reach)?, BoolOp::Intersect)? else {
+                let Some(mut body) = boolean(&slab, &column(p, out, outer, slab_span)?, BoolOp::Intersect)? else {
                     return bad("a spot mark zone that came out empty");
                 };
                 if inner > 0.0 {
-                    let Some(cut) = boolean(&body, &column(p, out, inner, reach)?, BoolOp::Cut)? else {
+                    let Some(cut) = boolean(&body, &column(p, out, inner, slab_span)?, BoolOp::Cut)? else {
                         return bad("a spot mark zone that came out empty");
                     };
                     body = cut;
@@ -1283,8 +1294,8 @@ fn flat_stack(sheets: &[&Body], site: &SpotSite) -> Result<bool> {
 /// The footprint of the face sheet `face_sheet` within `r` of the line through `p` along `out`,
 /// thickened by `h` off the face (the side the face looks out to): `Err` inside for the kernel's
 /// refusal of the thickening.
-pub fn mark_slab(face_sheet: &Body, p: [f64; 3], out: [f64; 3], r: f64, h: f64, reach: f64) -> Result<std::result::Result<Body, KernelError>> {
-    let Some(patch) = footprint(face_sheet, p, out, r, reach)? else {
+pub fn mark_slab(face_sheet: &Body, p: [f64; 3], out: [f64; 3], r: f64, h: f64) -> Result<std::result::Result<Body, KernelError>> {
+    let Some(patch) = footprint(face_sheet, p, out, r)? else {
         return bad("a spot footprint that came out empty");
     };
     Ok(thicken(&patch, h, false))
@@ -1302,7 +1313,6 @@ pub fn fold_fit(
     diameter: f64,
     r_edge: f64,
     h: f64,
-    reach: f64,
     sheet: usize,
     face: usize,
 ) -> Result<SpotRefusal> {
@@ -1310,7 +1320,7 @@ pub fn fold_fit(
         KernelError::WallFolds { largest: Some(w), .. } if positive(*w) && *w < h => Some(diameter * *w / h),
         _ => largest_that(diameter, |d| {
             let k = d / diameter;
-            Ok(mark_slab(face_sheet, p, out, k * (r_edge + h), k * h, reach)?.is_ok())
+            Ok(mark_slab(face_sheet, p, out, k * (r_edge + h), k * h)?.is_ok())
         })?,
     };
     Ok(match fits {
@@ -1350,8 +1360,8 @@ impl DishSphere {
 /// Whether the face sheet `face_sheet`, within the dish's rim radius of the line through `p`
 /// along `out`, stays outside the dish's sphere (placed at `p`) by at least `gap`: the kernel's
 /// closest point of the footprint to the sphere's centre is at least the radius and `gap` away.
-fn dish_clear(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere, gap: f64, reach: f64) -> Result<bool> {
-    let Some(patch) = footprint(face_sheet, p, out, dish.ro, reach)? else {
+fn dish_clear(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere, gap: f64) -> Result<bool> {
+    let Some(patch) = footprint(face_sheet, p, out, dish.ro)? else {
         return Ok(false);
     };
     let faces: Vec<usize> = (0..patch.face_count()).collect();
@@ -1366,12 +1376,14 @@ fn dish_clear(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere, 
 /// of the sphere's centre (where the sphere is wider than the dish), less the sphere. The caller
 /// cuts each zone from it by cylinders no wider than the dish, so the column's own wall is never
 /// a zone's.
-fn dish_solid(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere, reach: f64) -> Result<Body> {
+fn dish_solid(face_sheet: &Body, p: [f64; 3], out: [f64; 3], dish: &DishSphere) -> Result<Body> {
     let top = dish.centre();
-    let col = cylinder(v3(along(p, out, -reach)), v3(out), 1.05 * dish.ro, reach + top)?;
-    let Some(cutter) = footprint(face_sheet, p, out, 1.1 * dish.ro, reach)? else {
+    let Some(cutter) = footprint(face_sheet, p, out, 1.1 * dish.ro)? else {
         return bad("a spot footprint that came out empty");
     };
+    // from past the cutter's far side
+    let [low, _] = span(&cutter, p, out, dish.ro)?;
+    let col = column(p, out, 1.05 * dish.ro, [low, top])?;
     let above = piece_holding(split_by(vec![col], &cutter)?, along(p, out, 0.5 * dish.middle))?
         .ok_or(SpotRefusal::Invalid("a dished spot mark whose piece above the face was not found"))?;
     let Some(solid) = boolean(&above, &profiles::ball(along(p, out, top), dish.radius, None)?, BoolOp::Cut)? else {
@@ -1405,14 +1417,22 @@ fn piece_holding(pieces: Vec<Body>, at: [f64; 3]) -> Result<Option<Body>> {
 /// A pin of radius `r` about the line through `at` along `u`: the cylinder about the line cut by
 /// each outer face (given as a face sheet and where the line crosses it), the piece that holds
 /// `at`.
-fn curved_pin(at: [f64; 3], u: [f64; 3], r: f64, reach: f64, outers: [(&Body, [f64; 3]); 2]) -> Result<Body> {
-    let mut pieces = vec![column(at, u, r, reach)?];
+fn curved_pin(at: [f64; 3], u: [f64; 3], r: f64, outers: [(&Body, [f64; 3]); 2]) -> Result<Body> {
+    let mut cutters = Vec::new();
+    // the column runs from `at` past both cutters
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
     for (face_sheet, p) in outers {
         // a footprint a little wider than the pin, so its rim stays clear of the pin's wall
-        let Some(cutter) = footprint(face_sheet, p, u, 1.05 * r, reach)? else {
+        let Some(cutter) = footprint(face_sheet, p, u, 1.05 * r)? else {
             return bad("a spot footprint that came out empty");
         };
-        pieces = split_by(pieces, &cutter)?;
+        let [l, h] = span(&cutter, at, u, r)?;
+        (low, high) = (low.min(l), high.max(h));
+        cutters.push(cutter);
+    }
+    let mut pieces = vec![column(at, u, r, [low, high])?];
+    for cutter in &cutters {
+        pieces = split_by(pieces, cutter)?;
     }
     piece_holding(pieces, at)?.ok_or(SpotRefusal::Invalid("a spot pin whose piece between the outer faces was not found"))
 }
