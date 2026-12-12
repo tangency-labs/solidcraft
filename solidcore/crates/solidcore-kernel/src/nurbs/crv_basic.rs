@@ -132,10 +132,15 @@ fn invalid(operation: &'static str, reason: &'static str) -> SolidError {
 /// Knot storage shared copy-on-write across curve clones, caching the length of its
 /// leading finite non-decreasing prefix so repeated span queries avoid rescanning long
 /// knot vectors.
-#[derive(Debug)]
 struct KnotStorage {
     knots: Vec<f64>,
     nondecreasing_prefix: OnceLock<usize>,
+}
+
+impl std::fmt::Debug for KnotStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.knots, f)
+    }
 }
 
 impl KnotStorage {
