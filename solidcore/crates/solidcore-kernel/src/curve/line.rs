@@ -648,6 +648,19 @@ impl Line {
             Extent1d::from_min_max(self.anal_domain.min() + h, self.anal_domain.max() + h);
     }
 
+    /// The same line at the speed `scale` on its STEP parameters (`SetLineScale`), its point
+    /// moved so that the middle of its analytic domain stays where it was. Not upstream: a
+    /// cone's generator whose speed was read off a short stretch of its form is set to the
+    /// semi-angle's speed (`implicit::AnalyticSupport::build`, #29944). A domain without a
+    /// finite middle only takes the speed.
+    pub(crate) fn set_line_scale_about_middle(&mut self, scale: f64) {
+        let middle = 0.5 * (self.anal_domain.min() + self.anal_domain.max());
+        if middle.is_finite() {
+            self.point += middle * self.vector * (self.scale - scale);
+        }
+        self.scale = scale;
+    }
+
     /// `TRUE` (`IsAnalytic`).
     #[must_use]
     pub const fn is_analytic(&self) -> bool {

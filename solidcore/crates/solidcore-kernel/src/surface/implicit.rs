@@ -2694,6 +2694,24 @@ impl AnalyticSupport {
                 )?;
                 c.base_radius = base_radius;
                 c.semi_angle_deg = semi_angle_deg;
+                // the generator's speed is the semi-angle's, 1/cos (the cone's own check, "Bad
+                // Cone GenCurve LineScale"; `Cone::transform_using` keeps it so, #3386).
+                // `on_axis_from` takes it from the ratio of the form's heights to the recognised
+                // ones, which on a band 0.007 mm tall 14 m from the axis rounded 2.5e-10 off it
+                // (#29944); the line keeps its point at the middle of the heights, and
+                // `evaluates_as` proves the result
+                let speed = 1.0 / det::cos(semi_angle_deg * PI / 180.0);
+                if let Some(crate::curve::curve::CurveKind::Line(line)) = c
+                    .rev
+                    .gen_curve
+                    .as_mut()
+                    .map(crate::curve::curve::Curve::kind_mut)
+                {
+                    let tol = crate::math::EFF_ZERO * (1.0 + line.line_scale());
+                    if !crate::geom::tol::are_same_to_tol(line.line_scale(), speed, tol) {
+                        line.set_line_scale_about_middle(speed);
+                    }
+                }
                 if about.is_some() {
                     own_converter(k, c, &form)?;
                 } else {
