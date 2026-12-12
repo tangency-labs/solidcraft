@@ -878,7 +878,7 @@ impl Cone {
                     cone.semi_angle_deg = next_up(cone.semi_angle_deg);
                 }
                 let top = cone.radius(height);
-                let near = top - top_radius <= EFF_ZERO_SQRT * (1.0 + bot_radius.abs());
+                let near = (top - top_radius).abs() <= EFF_ZERO_SQRT * (1.0 + bot_radius.abs());
                 if !(top >= 0.0 && near) {
                     cone.semi_angle_deg = rounded;
                 }
