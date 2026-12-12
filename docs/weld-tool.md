@@ -5,14 +5,20 @@ local settings. **OK** saves one graphic and closes the panel; **New weld bead**
 saves it and keeps the settings for the next number. **Cancel** or Esc discards
 the current form. Undo removes the last saved graphic.
 
-Welds are saved separately from timeline features. A weld whose picks place it
-builds its bead as a body of the design, after every feature: `W1 bead` (or the
-weld's label followed by `bead`; a weld built as several bodies adds `(2)`,
-`(3)`…). Beads are shown in a bronze colour unless the body is given a look of its
-own, and they count in mass properties and go into exports like any
-other body. No feature is built on a bead. A weld that does not build (its part or
-face is gone, or the size does not fit) adds no bead; `weld.status` says why. A
-weld is built again only when its settings or the parts its picks name change.
+Welds are saved separately from timeline features and bodies. A weld whose picks
+place it builds its bead after every feature, display only, for the Welds folder:
+`W1 bead` (or the weld's label followed by `bead`; a weld built as several bodies
+adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
+under Bodies, does not count in mass properties and is not exported. Most welds
+need no real body. Beads become bodies only through "Convert welds to bodies",
+which is not built yet. A weld that does not build when the design is opened, or
+that never built in this session, has no bead; `weld.status` says why. A weld that
+built earlier in the session and then stops building (its part or face is gone, or
+the size does not fit) keeps its last good shape: the bead it last built stays in
+the Welds folder, `weld.status` marks it `last_good_shape: true`, and the folder
+shows the bead in the theme's error colour, the app's one error red in both themes.
+The keeping lasts only for the session: nothing new is saved. A weld is built again
+only when its settings or the parts its picks name change.
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 

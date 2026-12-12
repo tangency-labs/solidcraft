@@ -1,5 +1,5 @@
-//! Welds: saved and undoable, with no timeline feature. Each weld that builds adds its beads to
-//! the model after every feature (`solidcraft_doc::weld_beads`).
+//! Welds: saved and undoable, with no timeline feature. Each weld that builds has its beads built
+//! after every feature, display only (`solidcraft_doc::weld_beads`): they are not bodies.
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
     CommandSpec::new("weld.status", "Weld Status", crate::checked!("weld.status", status))
         .icon("weld").noundo().read_only().contract(&STATUS).output(output_schema_for::<WeldStatuses>)
-        .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, size?, fits_mm?, part?, faces?}], each weld found again by its picks' names on the parts as they are now; nothing saved"),
+        .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; nothing saved"),
     CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
         .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
         .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
@@ -143,7 +143,9 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
                 fits_mm: None,
                 part: None,
                 faces: Vec::new(),
+                last_good_shape: false,
             };
+            entry.last_good_shape = !matches!(w.status, WeldStatus::Built) && s.model.weld_shows_last_good(w.id);
             match w.status {
                 WeldStatus::Built => {}
                 WeldStatus::NoLongerFits { why, size, fits } => {
