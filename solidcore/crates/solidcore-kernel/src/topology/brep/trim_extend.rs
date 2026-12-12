@@ -13,10 +13,13 @@
 //! kept), and the result is checked valid.
 //!
 //! A face on a curved surface grows its trim the same way in the surface's parameter plane, the
-//! surface continued past its box where the new trim needs it ([`curved`]).
+//! surface continued past its box where the new trim needs it ([`curved`]). Faces of one sheet
+//! whose picked edges meet at a corner grow together, the side they share carried on to one
+//! point ([`corner`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+pub mod corner;
 pub mod curved;
 
 use std::collections::BTreeMap;

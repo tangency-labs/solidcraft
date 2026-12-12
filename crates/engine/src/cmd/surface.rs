@@ -4359,6 +4359,57 @@ mod tests {
         run(s, "surface.extrude", json!({"sketch": "Arc", "curves": [arc], "distance": 20, "body_name": name}));
     }
 
+    /// #31079, the issue's script: a floor, a flat wall A on x = 0 and a fit-point spline wall B
+    /// stitched into one sheet whose three faces meet at the origin, trimmed by the plane through
+    /// (0, 0, 8) with normal (0.2, 0.3, 1) so both wall tops are trimmed edges, and both tops
+    /// extended 5. Grown alone the walls would part along the edge they share (A's top, falling
+    /// 0.3 a unit of y, carries it up to z = 8 + 5√1.09; B's, all but level where it leaves the
+    /// corner, lower); grown together A sets the corner and is what it is alone, its area from
+    /// 100 (160 − 60) to 100 + 20 · 5√1.09, B moves on to meet it, and the floor stays
+    /// 400 − 100/3 (the square less the corner the plane cut off, ½ · 10 · 20/3). One sheet of
+    /// three faces, in every mode; the design reopens to the same. Picking only one top is
+    /// refused (its neighbour's edge at the crease is not picked) and leaves the design as it was.
+    #[test]
+    fn extend_both_trimmed_tops_of_a_three_face_corner() {
+        let rise = 5.0 * 1.09f64.sqrt();
+        let areas = |s: &Session| -> Vec<f64> {
+            let st = s.world_state().unwrap();
+            let b = &st.body("Floor").unwrap().body;
+            (0..b.face_count()).map(|f| crate::cmd::measure_exact::face_area(b, f).unwrap()).collect()
+        };
+        let has = |areas: &[f64], want: f64| areas.iter().any(|a| (a - want).abs() < want * 1e-6);
+        for mode in ["natural", "tangent", "curvature"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "F"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "F", "body_name": "Floor"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "WA"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["a"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "WA", "curves": ["a"], "distance": 10, "body_name": "WallA"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "WB"}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [7, -3], [14, -2], [20, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "WB", "distance": 10, "body_name": "WallB", "curves": ["s1"]}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["Floor", "WallA", "WallB"], "allow_open": true}));
+            run(&mut s, "surface.trim", json!({"body": "Floor", "plane": {"origin": [0, 0, 8], "normal": [0.2, 0.3, 1]}, "keep": [10, 10, 0]}));
+            let before = s.doc.features.len();
+            let one = json!({"body": "Floor", "edges": [[0, 10, 5]], "distance": 5, "mode": mode});
+            let e = s.execute("surface.extend", &one).unwrap_err().to_string();
+            assert!(e.contains("crease"), "{mode}: {e}");
+            assert_eq!(s.doc.features.len(), before, "{mode}");
+            run(&mut s, "surface.extend", json!({"body": "Floor", "edges": [[0, 10, 5], [10, -2.4, 6.5]], "distance": 5, "mode": mode}));
+            assert_eq!(s.world_state().unwrap().body("Floor").unwrap().body.face_count(), 3, "{mode}");
+            let got = areas(&s);
+            assert!(has(&got, 100.0 + 20.0 * rise), "{mode}: no face of {} in {got:?}", 100.0 + 20.0 * rise);
+            assert!(has(&got, 400.0 - 100.0 / 3.0), "{mode}: the floor changed: {got:?}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            let again = areas(&cold);
+            assert!(got.iter().zip(&again).all(|(a, b)| (a - b).abs() < 1e-9), "{mode}: {got:?} vs {again:?}");
+        }
+    }
+
     /// Extend a cylinder strip: naturally 5 along its axis (10 · π/2 · 25, one face, still a
     /// cylinder), up to the plane z = 30 (10 · π/2 · 30), and by tangent and curvature run-offs
     /// along a straight edge, 20 long: each SMLib's G1 or G2 extension of the surface, so the

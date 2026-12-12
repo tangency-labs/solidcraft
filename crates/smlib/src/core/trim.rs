@@ -137,6 +137,57 @@ pub(crate) fn extend_sheet(sheet: &Body, point: [f64; 3], tol: f64, distance: f6
     ops_as(CALL, &[("sheet", sheet)], extend_error, || solidcore_ops::extend::extend_sheet(sheet, &order, edge, distance, how))
 }
 
+/// The sheet `sheet` with its edges nearest each of `points` (within `tol`, each the nearest by
+/// the kernel's closest point, the first of equal ones in the body's order) moved `distance`
+/// outward across their faces together, as `how` says, the faces meeting at a corner ending on
+/// one point of the side they share: solidcore-ops' corner Extend
+/// ([`solidcore_ops::extend::extend_sheet_at_corners`]), the faces and edges carrying the
+/// attributes of those they continue. A point near no edge is [`Error::NoMatch`] (its index); a
+/// sheet ops cannot extend this way is [`Error::Unported`] with ops' reason; a distance the
+/// extension cannot meet is [`Error::NotExact`].
+pub(crate) fn extend_sheet_at_corners(sheet: &Body, points: &[[f64; 3]], tol: f64, distance: f64, how: Continuation) -> Result<Body> {
+    const CALL: &str = "smlib_extend_sheet_at_corners";
+    if points.is_empty()
+        || !points.iter().flatten().all(|x| x.is_finite())
+        || !tol.is_finite()
+        || !(tol > 0.0)
+        || !distance.is_finite()
+        || !(distance > 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let order = sheet.own_order();
+    let mut edges = Vec::with_capacity(points.len());
+    for (i, point) in points.iter().enumerate() {
+        let mut distances = Vec::with_capacity(order.edges.len());
+        for e in 0..order.edges.len() {
+            let at = ops_as(CALL, &[("sheet", sheet)], corner_error, || sheet.edge_closest_point(&order, e, *point))?;
+            distances.push(at.map(|c| c.distance));
+        }
+        edges.push(nearest_within(distances, tol).ok_or(Error::NoMatch { point: i })?);
+    }
+    let how = match how {
+        Continuation::Natural => solidcore_ops::extend::Continuation::Natural,
+        Continuation::Tangent => solidcore_ops::extend::Continuation::Tangent,
+        Continuation::Curvature => solidcore_ops::extend::Continuation::Curvature,
+    };
+    ops_as(CALL, &[("sheet", sheet)], corner_error, || solidcore_ops::extend::extend_sheet_at_corners(sheet, &order, &edges, distance, how))
+}
+
+/// solidcore-ops' refusal of a corner Extend as this crate words it: a sheet it cannot extend so
+/// is [`Error::Unported`] with ops' reason, kept for the application to show; a distance it
+/// cannot meet exactly is [`Error::NotExact`]; the rest as solidcore-ops' calls are worded
+/// ([`refused`]).
+fn corner_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
+    use solidcore_ops::Error as Ops;
+    match e {
+        Ops::Argument => Error::Argument,
+        Ops::Unsupported(why) => Error::Unported(why),
+        Ops::NotExact | Ops::TooFar { .. } | Ops::NoEffect => Error::NotExact,
+        e => refused(call, e, detail),
+    }
+}
+
 /// solidcore-ops' refusal of an Extend as the capi words it: a sheet it cannot extend is
 /// [`Error::Unsupported`]; a distance it cannot meet exactly, or one too short for the side to
 /// carry, is [`Error::NotExact`]; the rest as solidcore-ops' calls are worded ([`refused`]).

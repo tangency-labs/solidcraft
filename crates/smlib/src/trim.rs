@@ -91,6 +91,25 @@ impl Brep {
         r
     }
 
+    /// The sheet `self` with its edges nearest each of `points` (within `tolerance`, one edge a
+    /// face) moved `distance` outward across their faces together, as `how` says: each face's trim
+    /// grown within its surface, and the faces whose picked edges meet at a side they share
+    /// ending on one point of it (solidcore's `trim_extend::corner`). The other faces are kept;
+    /// faces and edges carry the tags of those they continue. A sheet that cannot be extended so
+    /// is [`crate::Error::Unported`] with the reason.
+    pub fn extend_sheet_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Brep> {
+        let r = core::trim::extend_sheet_at_corners(self.core(), points, tolerance, distance, how).map(Brep::made_core);
+        trace::made("extend_sheet_at_corners", &[self], &r, || {
+            let how = match how {
+                Continuation::Natural => "natural",
+                Continuation::Tangent => "tangent",
+                Continuation::Curvature => "curvature",
+            };
+            json!({"edges": trace::picks(self, trace::PickKind::NearestEdge, points, tolerance), "distance": distance, "how": how})
+        });
+        r
+    }
+
     /// A point inside each face, in SMLib's face order: on the face's surface, inside its trims
     /// (`SmFace::CalculateAnInternalPoint`).
     pub fn face_points(&self) -> Result<Vec<[f64; 3]>> {
