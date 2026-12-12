@@ -651,9 +651,7 @@ fn rib_tool(
     };
     let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
         let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
-        let k = along.len();
-        let dir1 = k.checked_sub(2).and_then(|i| (along[k - 1] - along[i]).normalized()).unwrap_or(chord);
-        let dir0 = (along[0] - along[1.min(k - 1)]).normalized().unwrap_or(chord * -1.0);
+        let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
         (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
     };
     if symmetric {
