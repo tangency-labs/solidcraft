@@ -86,6 +86,7 @@ use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{self, Dimension, DimensionKind};
+use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef, FlatShape};
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
 use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
@@ -635,6 +636,69 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+}
+
+/// A place of a flat pattern view's flat under a point (#19754): a straight edge, a bend line or a
+/// round cut-out, as a dimension on the view names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatHit {
+    pub view: u64,
+    /// The sheet metal body whose flat the view draws.
+    pub body: String,
+    pub place: FlatRef,
+    /// How far the point is from it, on paper.
+    pub distance_mm: f64,
+    /// The place as the view draws it, in paper millimetres from the sheet's lower-left corner.
+    pub path: Vec<Seg2>,
+    /// How far the view is turned on its sheet, as `path` is drawn.
+    pub turn: crate::drawing_dimension_paper::Turn,
+}
+
+/// The place of a flat pattern view's flat under `point_mm` on sheet `sheet` of the drawing open,
+/// within `band_mm`: in the view [`hit`] there, when it is a flat pattern view drawn now, the
+/// nearest of its body's straight edges, bend lines and round cut-outs, of two as near the first.
+/// The sheet's views out of date are drawn first when `draw`, as [`line_at`] draws them.
+pub fn flat_line_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<FlatHit>> {
+    let d = s.drawing(CMD)?.clone();
+    let answer = if draw {
+        extract(s, sheet)?;
+        settle(s, &d);
+        extract(s, sheet)?
+    } else {
+        extract(s, sheet)?
+    };
+    let views: Vec<SheetObject> = answer.objects.iter().filter(|o| o.kind == ObjectKind::View).copied().collect();
+    let Some(view) = hit(&views, point_mm, band_mm).map(|h| h.object) else { return Ok(None) };
+    let Some(FlatOf { body, .. }) = d.resolve_view(view).ok().and_then(|resolved| resolved.flat) else { return Ok(None) };
+    if !answer.views.iter().any(|v| v.view == view && v.status == Status::Drawn) {
+        return Ok(None);
+    }
+    let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
+    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
+    let Some(frame) = entry.drawn.frame else { return Ok(None) };
+    let state = s.model.state();
+    let Some(sheet_metal) = state.surface_sheets.iter().find(|x| x.body == body).filter(|x| x.flat_matches_body().is_ok()) else { return Ok(None) };
+    let flat = FlatFeatures::of(sheet_metal);
+    // Each place as the view draws it: its flat point taken through the view's turned basis, as the
+    // flat's lines are drawn, then moved as the sheet draws it.
+    let on_paper = |p: Vec2| frame.to_paper(p.extend(0.0)) + centre;
+    let paper = |shape: FlatShape| match shape {
+        FlatShape::Line([a, b]) => Seg2::Line { a: on_paper(a), b: on_paper(b) },
+        FlatShape::Circle(c, r) => Seg2::Arc { center: on_paper(c), radius: r * frame.paper_map().scale(), start: 0.0, sweep: std::f64::consts::TAU },
+        FlatShape::Point(p) => Seg2::Line { a: on_paper(p), b: on_paper(p) },
+    };
+    let kinds = [FlatKind::Edge, FlatKind::Bend, FlatKind::Hole];
+    let near = flat.places(&kinds).into_iter().map(|(place, shape)| {
+        let path = paper(shape);
+        let distance_mm = match path {
+            Seg2::Arc { center, radius, .. } => (center.dist(point_mm) - radius).abs(),
+            _ => path.distance_to(point_mm),
+        };
+        (distance_mm, place, path)
+    });
+    let found = near.filter(|(distance, ..)| *distance <= band_mm).min_by(|x, y| x.0.total_cmp(&y.0));
+    let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
+    Ok(found.map(|(distance_mm, place, path)| FlatHit { view, body, place, distance_mm, path: vec![path], turn }))
 }
 
 /// The id of the sheet `named` names in `drawing` (its id or its one name), refused as `cmd`: the
@@ -2067,8 +2131,9 @@ fn draw_dimensions<'a>(
     let mut ballooned = drawn_balloons(s, sessions, d, &balloons, &frame, &lettering).into_iter();
     let one = |at: usize, record: &Arc<Dimension>| match read.as_ref().map(|all| all.get(at)) {
         Ok(Some(resolved)) => {
-            // On a view that draws none of the model's edges, it has no place to draw.
-            let placed = !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
+            // On a view that draws none of the model's edges, only one that measures its flat has a place to draw.
+            let flat = record.kind.flat_body().is_some();
+            let placed = flat || !d.view(record.view).is_some_and(|view| crate::drawing_view::no_model_edges(view).is_some());
             let rotation = view_turn(d, record.view);
             let paper = frame(record.view).filter(|_| placed).and_then(|(frame, lines)| {
                 let breaks = d.view(record.view)?.break_map(frame.scale()).ok()?;

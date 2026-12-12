@@ -483,6 +483,57 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
+    /// On a flat pattern view: the distance between two places of its body's flat, a corner or a
+    /// hole's centre to another, a point to a line square to it, or across two parallel lines.
+    FlatDistance {
+        a: FlatPlaceParam,
+        b: FlatPlaceParam,
+        /// As a linear dimension's; `aligned` (the default) is square to lines.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: the length of a straight edge or a bend line of its body's flat.
+    FlatLength {
+        /// An edge or a bend.
+        line: FlatPlaceParam,
+        /// As a linear dimension's.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: a round cut-out's diameter, or its radius.
+    FlatRadial {
+        /// A hole.
+        hole: FlatPlaceParam,
+        /// Its diameter (the default), or with `false` its radius.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "bool")]
+        diameter: Option<bool>,
+    },
+}
+
+/// A place on a flat pattern view's flat, by a point in the flat's own millimetres (as
+/// `sheet.flat_pattern` reports them, before the view's turn): the nearest of its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlatPlaceParam {
+    /// A straight edge of the outline or of a cut-out that isn't round: a point on it.
+    Edge([f64; 2]),
+    /// A bend line: its number in the bend table, or a point on it.
+    Bend(BendParam),
+    /// Where two straight edges meet.
+    Corner([f64; 2]),
+    /// A round cut-out: its centre.
+    Hole([f64; 2]),
+}
+
+/// A bend line by its number in the bend table, or by a point on it.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BendParam {
+    Number(usize),
+    At([f64; 2]),
 }
 
 /// Symmetric or asymmetric deviations from the nominal, in the drawing's units (degrees for an angle).

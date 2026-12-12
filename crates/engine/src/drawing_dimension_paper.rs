@@ -450,7 +450,13 @@ fn pieces(
     let (offset, place) = (dimension.offset_mm, &dimension.text);
     let text = || set_dimension_text(resolved, lettering, cap_mm);
     match (&dimension.kind, on) {
-        (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b]) => {
+        (
+            DimensionKind::Linear { direction, .. }
+            | DimensionKind::Length { direction, .. }
+            | DimensionKind::FlatDistance { direction, .. }
+            | DimensionKind::FlatLength { direction, .. },
+            &[a, b],
+        ) => {
             let coords = LineCoords::forward(*direction, b - a)?;
             Some(vec![linear(a, b, coords, offset, place, text())])
         }
@@ -460,7 +466,7 @@ fn pieces(
         (DimensionKind::Cone { .. }, &[a0, a1, b0, b1]) => {
             Some(vec![angular([a0, a1], [b0, b1], (a1 - a0).dot(b1 - b0) < 0.0, offset, place, text())?])
         }
-        (DimensionKind::Radial { diameter, .. }, &[centre, start, mid, end]) => {
+        (DimensionKind::Radial { diameter, .. } | DimensionKind::FlatRadial { diameter, .. }, &[centre, start, mid, end]) => {
             Some(vec![radial(centre, [start, mid, end], *diameter, offset, place, text())?])
         }
         (DimensionKind::Chain { direction, .. }, points) => chain(points, *direction, offset, resolved, set),
@@ -549,7 +555,14 @@ pub(crate) fn dragged(
         if text.pending { Err(NotDragged::TextWaits) } else { Ok(text.half) }
     };
     match (&dimension.kind, on.as_slice(), drag) {
-        (DimensionKind::Linear { direction, .. } | DimensionKind::Length { direction, .. }, &[a, b], _) => {
+        (
+            DimensionKind::Linear { direction, .. }
+            | DimensionKind::Length { direction, .. }
+            | DimensionKind::FlatDistance { direction, .. }
+            | DimensionKind::FlatLength { direction, .. },
+            &[a, b],
+            _,
+        ) => {
             let coords = LineCoords::forward(*direction, b - a).ok_or(NotDragged::NoPlace)?;
             linear_dragged(a, b, coords, place, &sizes, drag, &half)
         }
@@ -577,10 +590,12 @@ pub(crate) fn dragged(
             })
         }
         // Its text is the offset past the rim, towards its place.
-        (DimensionKind::Radial { .. } | DimensionKind::Sphere { .. }, &[centre, start, _, _], _) => Ok(match drag {
-            Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
-            Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
-        }),
+        (DimensionKind::Radial { .. } | DimensionKind::FlatRadial { .. } | DimensionKind::Sphere { .. }, &[centre, start, _, _], _) => {
+            Ok(match drag {
+                Drag::Text(p) => (p.dist(centre) - centre.dist(start), TextPlace::At([p.x, p.y])),
+                Drag::Line(p) => (offset, TextPlace::At([p.x, p.y])),
+            })
+        }
         // Its nearest line is the offset past the outermost point on the offset's side: on the side
         // whose outermost point gives that sign.
         (DimensionKind::Baseline { direction, .. }, points, Drag::Line(p)) => {

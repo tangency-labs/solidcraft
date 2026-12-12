@@ -85,7 +85,9 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
 use super::coverage::{edge_makers, face_maker};
+use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches};
+use super::view::{MAX_BODY_BYTES, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
@@ -384,6 +386,21 @@ pub enum DimensionKind {
     /// The distance between two flat, parallel faces, on a view that sees both edge-on. An outside
     /// cylinder or sphere can bound it at its tangent square to the direction measured.
     Faces { a: ModelFace, b: ModelFace, direction: LinearDirection },
+    /// On a flat pattern view of sheet metal body `body`: the distance between two places of its
+    /// flat (#19754). Two points are measured between; a point to a line square to the line; two
+    /// parallel lines (an edge and a bend line, two opposite edges) across where they face.
+    FlatDistance { body: String, a: FlatRef, b: FlatRef, direction: LinearDirection },
+    /// On a flat pattern view of sheet metal body `body`: the length of a straight edge or a bend
+    /// line of its flat.
+    FlatLength { body: String, line: FlatRef, direction: LinearDirection },
+    /// On a flat pattern view of sheet metal body `body`: a round cut-out's radius, or with
+    /// `diameter` its diameter.
+    FlatRadial {
+        body: String,
+        hole: FlatRef,
+        #[serde(default, skip_serializing_if = "is_false")]
+        diameter: bool,
+    },
 }
 
 impl DimensionKind {
@@ -401,6 +418,16 @@ impl DimensionKind {
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } => vec![Reference::Face(face)],
             DimensionKind::Silhouettes { a, b, .. } => vec![Reference::Face(&a.face), Reference::Face(&b.face)],
             DimensionKind::Faces { a, b, .. } => vec![Reference::Face(a), Reference::Face(b)],
+            // The flat's own places, which name no model edge or face.
+            DimensionKind::FlatDistance { .. } | DimensionKind::FlatLength { .. } | DimensionKind::FlatRadial { .. } => Vec::new(),
+        }
+    }
+
+    /// The sheet metal body whose flat it measures, for one measured on a flat pattern view.
+    pub fn flat_body(&self) -> Option<&str> {
+        match self {
+            DimensionKind::FlatDistance { body, .. } | DimensionKind::FlatLength { body, .. } | DimensionKind::FlatRadial { body, .. } => Some(body),
+            _ => None,
         }
     }
 
@@ -522,6 +549,28 @@ impl Drawing {
                 check_face(b)?;
                 check_direction(*direction, Reading::Projected)?;
             }
+            DimensionKind::FlatDistance { body, a, b, direction } => {
+                check_flat_body(body)?;
+                a.check()?;
+                b.check()?;
+                check_direction(*direction, Reading::Projected)?;
+            }
+            DimensionKind::FlatLength { body, line, direction } => {
+                check_flat_body(body)?;
+                line.check()?;
+                let straight = matches!(line, FlatRef::Edge { .. } | FlatRef::Bend { .. });
+                require(straight, || "a flat pattern length is a straight edge's or a bend line's".into())?;
+                check_direction(*direction, Reading::Projected)?;
+            }
+            DimensionKind::FlatRadial { body, hole, .. } => {
+                check_flat_body(body)?;
+                hole.check()?;
+                require(matches!(hole, FlatRef::Hole { .. }), || "a flat pattern radius or diameter is a round cut-out's".into())?;
+            }
+        }
+        if let Some(body) = d.kind.flat_body() {
+            let flat_of_it = self.view(d.view).is_some_and(|view| matches!(&view.kind, ViewKind::Flat { body: of, .. } if of == body));
+            require(flat_of_it, || format!("it measures the flat of `{body}`, so it is on a flat pattern view of that body"))?;
         }
         let off_paper = || format!("its offset and its text's place are at most {MAX_SIDE_MM} mm on paper");
         let text = match d.text {
@@ -593,6 +642,11 @@ pub fn check_set_targets(set: SetKind, targets: usize) -> Result<()> {
 pub(crate) fn check_edge(edge: &ModelEdge) -> Result<()> {
     check_body(&edge.body, edge.origin_feature, &edge.path)?;
     check_edge_name(&edge.name)
+}
+
+/// A flat pattern dimension's body name: 1 to [`MAX_BODY_BYTES`] bytes.
+fn check_flat_body(body: &str) -> Result<()> {
+    require(!body.is_empty() && body.len() <= MAX_BODY_BYTES, || format!("its body's name is 1 to {MAX_BODY_BYTES} bytes"))
 }
 
 /// A point reference's rules.
@@ -1370,8 +1424,9 @@ impl Document {
             .iter()
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
-                let basis = drawing.resolve_view(d.view)?.basis;
-                Ok(lookup.resolve(d, &basis, units, drawing.length_format))
+                let view = drawing.resolve_view(d.view)?;
+                let flat = view.flat.as_ref().map(|of| of.body.as_str());
+                Ok(lookup.resolve(d, &view.basis, flat, units, drawing.length_format))
             })
             .collect()
     }
@@ -1390,6 +1445,8 @@ pub(super) struct Lookup<'a> {
     curved: BTreeMap<usize, Vec<Option<Curved>>>,
     /// Each body a lost reference names: its leads, read on its first miss.
     leads: BTreeMap<usize, Leads>,
+    /// Each sheet metal body a flat pattern dimension names: its flat's places, by body name.
+    flats: BTreeMap<String, std::result::Result<Arc<FlatFeatures>, Status>>,
 }
 
 /// A curved surface a face lies on, in its body's own frame: the kinds a dimension reads by a face
@@ -1697,11 +1754,11 @@ fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
 
 impl<'a> Lookup<'a> {
     pub(super) fn new(doc: &'a Document, model: &'a Model) -> Lookup<'a> {
-        Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new() }
+        Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
     }
 
-    fn resolve(&mut self, d: &Dimension, basis: &Plane, units: &str, format: LengthFormat) -> Resolved {
-        let (status, found) = match self.measure(d, basis) {
+    fn resolve(&mut self, d: &Dimension, basis: &Plane, flat: Option<&str>, units: &str, format: LengthFormat) -> Resolved {
+        let (status, found) = match self.measure(d, basis, flat) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
             Ok(found) => {
@@ -1729,9 +1786,15 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// `d` found and measured on the view through `basis`, else the status that says why not.
-    fn measure(&mut self, d: &Dimension, basis: &Plane) -> std::result::Result<Found, Status> {
+    /// `d` found and measured on the view through `basis`, a flat pattern view of body `flat` if
+    /// that is given, else the status that says why not.
+    fn measure(&mut self, d: &Dimension, basis: &Plane, flat: Option<&str>) -> std::result::Result<Found, Status> {
         let unmeasurable = |e: Invalid| Status::Unmeasurable(e.0.to_string());
+        if let Some(body) = d.kind.flat_body()
+            && flat != Some(body)
+        {
+            return Err(Status::Unmeasurable(format!("it measures the flat of `{body}`, and its view doesn't draw that flat")));
+        }
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
                 let a = self.point(a, Some(basis))?;
@@ -1818,7 +1881,45 @@ impl<'a> Lookup<'a> {
             DimensionKind::Cone { face } => self.cone(face, basis),
             DimensionKind::Silhouettes { a, b, direction } => self.silhouettes(a, b, *direction, basis),
             DimensionKind::Faces { a, b, direction } => self.faces(a, b, *direction, basis),
+            DimensionKind::FlatDistance { body, a, b, direction } => {
+                let flat = self.flat(body)?;
+                let [p, q] = flat_ref::span(flat.find(a)?, flat.find(b)?)?;
+                let (p, q) = (p.extend(0.0), q.extend(0.0));
+                let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
+                Ok(Found::new(measured, vec![p, q], true))
+            }
+            DimensionKind::FlatLength { body, line, direction } => {
+                let FlatPlace::Line([p, q]) = self.flat(body)?.find(line)? else {
+                    return Err(Status::Unmeasurable("a flat pattern length is a straight edge's or a bend line's".into()));
+                };
+                let (p, q) = (p.extend(0.0), q.extend(0.0));
+                let measured = measure::linear(basis, p, q, *direction, Reading::Projected).map_err(unmeasurable)?;
+                Ok(Found::new(measured, vec![p, q], true))
+            }
+            DimensionKind::FlatRadial { body, hole, diameter } => {
+                let (centre, radius) = self.flat(body)?.hole(hole)?;
+                let value = if *diameter { 2.0 * radius } else { radius };
+                let points = flat_ref::circle_points(centre, radius).map(|p| p.extend(0.0));
+                Ok(Found::new(Measured { value, foreshortened: false }, points.to_vec(), true))
+            }
         }
+    }
+
+    /// The places of sheet metal body `body`'s flat, worked out once for the call. Lost when no
+    /// sheet metal body has that name; unmeasurable when its flat doesn't match the body.
+    fn flat(&mut self, body: &str) -> std::result::Result<Arc<FlatFeatures>, Status> {
+        if !self.flats.contains_key(body) {
+            let read = match self.state.surface_sheets.iter().find(|sheet| sheet.body == body) {
+                None => Err(Status::lost(crate::sheet::not_sheet_metal(body))),
+                Some(sheet) => match sheet.flat_matches_body() {
+                    Ok(()) => Ok(Arc::new(FlatFeatures::of(sheet))),
+                    Err(DocError::Invalid(why)) => Err(Status::Unmeasurable(why)),
+                    Err(e) => Err(Status::Unmeasurable(e.to_string())),
+                },
+            };
+            self.flats.insert(body.to_string(), read);
+        }
+        self.flats.get(body).cloned().unwrap_or_else(|| Err(Status::lost(crate::sheet::not_sheet_metal(body))))
     }
 
     /// The body a reference names, as the model has it now: its index, and the frame its geometry
@@ -2617,12 +2718,17 @@ fn ray_on(
 fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
     match kind {
         DimensionKind::Angle { .. } | DimensionKind::Cone { .. } => Some(LabelKind::Angle),
-        DimensionKind::Radial { diameter: false, .. } => Some(LabelKind::Radius),
-        DimensionKind::Radial { diameter: true, .. } | DimensionKind::Cylinder { .. } => Some(LabelKind::Diameter),
-        DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
-        DimensionKind::Linear { .. } | DimensionKind::Length { .. } | DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => {
-            Some(LabelKind::Length)
+        DimensionKind::Radial { diameter: false, .. } | DimensionKind::FlatRadial { diameter: false, .. } => Some(LabelKind::Radius),
+        DimensionKind::Radial { diameter: true, .. } | DimensionKind::FlatRadial { diameter: true, .. } | DimensionKind::Cylinder { .. } => {
+            Some(LabelKind::Diameter)
         }
+        DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. } | DimensionKind::Sphere { .. } => None,
+        DimensionKind::Linear { .. }
+        | DimensionKind::Length { .. }
+        | DimensionKind::Silhouettes { .. }
+        | DimensionKind::Faces { .. }
+        | DimensionKind::FlatDistance { .. }
+        | DimensionKind::FlatLength { .. } => Some(LabelKind::Length),
     }
 }
 

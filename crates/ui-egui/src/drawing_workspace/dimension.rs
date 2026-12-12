@@ -24,6 +24,7 @@ use solidcraft_engine::sketch::{LinearAxis, in_sector, linear_axis};
 use solidcraft_engine::{
     doc::{
         drawing::dimension::{EdgePick, RoundFace},
+        drawing::flat_ref::FlatRef,
         ids,
     },
     drawing_dimension_paper::Turn,
@@ -90,7 +91,9 @@ impl Draft {
     /// Whether the picks are one straight edge along the view's width or height, the only thing an
     /// overall size is asked of: a slanted edge is not offered it, since it would measure the edge.
     fn offers_overall(&self) -> bool {
-        matches!(self.picks.as_slice(), [one] if matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
+        // A flat pattern view's edge has no model body to size: its blank is between two edges.
+        let model = |one: &Picked| !matches!(one.of, Of::Flat(_));
+        matches!(self.picks.as_slice(), [one] if model(one) && matches!(one.on_view(), Shape::Straight([a, b]) if overall_direction(a, b).is_some()))
     }
 
     /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
@@ -159,11 +162,14 @@ pub(crate) struct Picked {
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
-/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines.
+/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines. On
+/// a flat pattern view, a place of the body's flat: a straight edge, a bend line or a round cut-out
+/// (#19754).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Of {
     Edge(usize),
     Outline(usize),
+    Flat(FlatRef),
 }
 
 /// What a picked edge is on paper, read from the stroke the view draws for it.
@@ -294,6 +300,8 @@ impl Picked {
     fn index(&self) -> usize {
         match self.of {
             Of::Edge(index) | Of::Outline(index) => index,
+            // A flat's place is named by where it lies ([`Picked::flat_place`]), never by an index.
+            Of::Flat(_) => usize::MAX,
         }
     }
 
@@ -332,6 +340,12 @@ impl Picked {
 
     fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
+    }
+
+    /// Its place on a flat pattern view's flat, as `drawing.dimension.add`'s flat kinds take one.
+    fn flat_place(&self) -> Option<Value> {
+        let Of::Flat(place) = self.of else { return None };
+        Some(json!({ place.kind().name(): place.at() }))
     }
 
     /// Whether it is the outline of only part of a cylinder in its view, such as a fillet's
@@ -376,6 +390,9 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
     let at = picks.first()?.turn.back(at);
     if picks.iter().any(Picked::is_outline) {
         return outline_kind(picks, at);
+    }
+    if picks.iter().any(|p| matches!(p.of, Of::Flat(_))) {
+        return flat_kind(picks, at);
     }
     Some(match picks {
         [one] => match one.on_view() {
@@ -461,6 +478,31 @@ fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     }
 }
 
+/// The `kind` picks on a flat pattern view make (#19754), with the pointer at `at` on the view's own
+/// axes: one straight edge or bend line is its length, one round cut-out its diameter; two places
+/// the distance between them: across two parallel lines, square to a line from a hole, or between
+/// two holes along the axis the pointer is off them. Two lines at an angle measure nothing.
+fn flat_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
+    match picks {
+        [one] => match (one.of, one.on_view()) {
+            (Of::Flat(FlatRef::Hole { .. }), _) => Some(json!({"flat_radial": {"hole": one.flat_place()?}})),
+            (Of::Flat(_), Shape::Straight([a, b])) => {
+                Some(json!({"flat_length": {"line": one.flat_place()?, "direction": axis_name(linear_axis(a, b, at))}}))
+            }
+            _ => None,
+        },
+        [first, second] => {
+            let direction = match (first.on_view(), second.on_view()) {
+                (Shape::Round(c), Shape::Round(d)) => axis_name(linear_axis(c, d, at)),
+                (Shape::Straight(a), Shape::Straight(b)) if smaller_angle(a, b).is_some() => return None,
+                _ => "aligned",
+            };
+            Some(json!({"flat_distance": {"a": first.flat_place()?, "b": second.flat_place()?, "direction": direction}}))
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     let picked = app.drawing_workspace.dimension.as_ref().is_some_and(|draft| !draft.picks.is_empty());
     let refused = refusal(app).map(str::to_owned);
@@ -519,7 +561,24 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
 /// thread.
 fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
     let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
-    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
+    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else {
+        // A flat pattern view draws no model lines: there, a place of its flat.
+        let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+        return Ok(flat.map(|hit| {
+            let picked = Picked {
+                body: hit.body,
+                of: Of::Flat(hit.place),
+                path: Vec::new(),
+                shape: shape_of(&hit.path),
+                stroke: hit.path,
+                turn: hit.turn,
+                outline: None,
+                round: None,
+                ends: None,
+            };
+            (hit.view, picked)
+        }));
+    };
     let of = match hit.source {
         Source::Edge { edge, .. } => Of::Edge(edge),
         Source::Silhouette { face } => Of::Outline(face),

@@ -17,9 +17,9 @@ use solidcraft_doc::ids;
 use super::CommandSpec;
 use crate::drawing_scene::{BalloonState, CMD, DimensionState, NoteState, TableState};
 use crate::schema::drawing_scene::{
-    DimensionStatusResult, DrawingStatusParams, DrawingStatusResult, DrawingUpdateParams, DrawingUpdateResult, HitResult, LineHitResult,
-    SheetHitParams, SheetHitResult, SheetLineParams, SheetLineResult, SheetPaperScene, SheetSceneBalloon, SheetSceneDimension, SheetSceneNote,
-    SheetSceneParams, SheetSceneResult, SheetSceneTable, SheetSceneTag, ViewStatusResult,
+    DimensionStatusResult, DrawingStatusParams, DrawingStatusResult, DrawingUpdateParams, DrawingUpdateResult, FlatHitResult, HitResult,
+    LineHitResult, SheetHitParams, SheetHitResult, SheetLineParams, SheetLineResult, SheetPaperScene, SheetSceneBalloon, SheetSceneDimension,
+    SheetSceneNote, SheetSceneParams, SheetSceneResult, SheetSceneTable, SheetSceneTag, ViewStatusResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(STATUS, "Drawing Status
     .doc_only()
     .contract(&LINE_CONTRACT)
     .output(output_schema_for::<SheetLineResult>)
-    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how far from a line the point may be (default 1) → {line: {view, occurrence, body, reference, source: {kind: edge, edge, tangent} or {kind: silhouette, face}, distance_mm} or null}: in the view drawing.scene.hit finds there (over the views alone), the nearest line within the band, of two as near the one drawn on top, named as drawing.view.snapshot names its lines. The sheet's views out of date are drawn first, as the page draws them; a view that can't be drawn has no lines. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
+    .params("sheet: id or name; point_mm: [x, y] on paper; band_mm?: how far from a line the point may be (default 1) → {line: {view, occurrence, body, reference, source: {kind: edge, edge, tangent} or {kind: silhouette, face}, distance_mm} or null}: in the view drawing.scene.hit finds there (over the views alone), the nearest line within the band, of two as near the one drawn on top, named as drawing.view.snapshot names its lines; flat?: on a flat pattern view, which draws no model lines, {view, body, place: {edge: [x, y]}, {bend: [x, y]} or {hole: [x, y]} in the flat's own mm, as drawing.dimension.add's flat kinds take it, distance_mm}: its nearest straight edge, bend line or round cut-out within the band. The sheet's views out of date are drawn first, as the page draws them; a view that can't be drawn has no lines. Read-only; a view of another configuration evaluates a copy of the design; the design is unchanged."),
     CommandSpec::new(CMD, "Draw Sheet", crate::checked!("drawing.scene", scene))
     .icon("export")
     .in_drawing()
@@ -131,6 +131,16 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let sheet = crate::drawing_scene::sheet_id(s.drawing(LINE)?, &request.sheet, LINE)?;
     let found = crate::drawing_scene::line_at(s, sheet, request.point_mm.0, request.band_mm)?;
+    // A flat pattern view draws no model lines: there, the place of its flat.
+    let flat = match found {
+        Some(_) => None,
+        None => crate::drawing_scene::flat_line_at(s, sheet, request.point_mm.0, request.band_mm, true)?.map(|hit| FlatHitResult {
+            view: ids::encode(hit.view),
+            body: hit.body,
+            place: flat_place_json(&hit.place),
+            distance_mm: hit.distance_mm,
+        }),
+    };
     let line = found.map(|l| LineHitResult {
         view: ids::encode(l.view),
         occurrence: l.body.path,
@@ -139,7 +149,12 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
         source: l.source.into(),
         distance_mm: l.distance_mm,
     });
-    serde_json::to_value(SheetLineResult { line, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+    serde_json::to_value(SheetLineResult { line, flat, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// A flat's place as `drawing.dimension.add`'s flat kinds take it: its kind and a point on it.
+pub(crate) fn flat_place_json(place: &solidcraft_doc::drawing::flat_ref::FlatRef) -> serde_json::Value {
+    serde_json::json!({ place.kind().name(): place.at() })
 }
 
 /// Each dimension of a scene in the words of a reply.
