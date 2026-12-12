@@ -3166,6 +3166,8 @@ pub(crate) fn edge_inside_whole_face(body: &ModelBody, name: &str, at: Vec3) -> 
 /// the whole face whatever piece it was saved on; no other feature may use this.
 fn recover_numbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, _) = numbered_whole_face(body, name, pick)?;
+    // Thread recovery may project a stale pick only onto a face certified by history.
+    // Keep this requirement here even when other whole-face callers need no certificate.
     if !naming::names(body).verified(face) {
         return None;
     }
