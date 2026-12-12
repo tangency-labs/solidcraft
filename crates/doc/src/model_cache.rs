@@ -1411,6 +1411,7 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 dogbones: Default::default(),
                 origin_frames: origin_frames.clone(),
+                origin_failures: Default::default(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
                 sketches: ids("sketches", sketches.len())?.into_iter().filter_map(|i| sketches.get(i).cloned()).collect(),
                 // A world state's alone: a model's own state has none.

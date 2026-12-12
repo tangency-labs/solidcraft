@@ -1423,6 +1423,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // diameter is typed in the box.
     let mut dir = dir;
     // Extrude taper: a handle beside the arrow tip; dragging it sideways tilts the walls.
+    let mut taper_grabbed = false;
     let cam_right = app.cam.basis().0;
     if let (Kind::Extrude { direction: 0 | 1, distance, taper, taper_present, to_offset, smart, .. }, Some(n)) = (&mut d.kind, dir) {
         let n = n * sign;
@@ -1449,7 +1450,10 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
                 })
                 .collect();
             let limits = taper_limits(taper_radii_kept(&mut smart.taper_radii, &regions), l.abs());
-            taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
+            taper_grabbed = taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
+            if taper_grabbed {
+                ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
+            }
             if *taper != before {
                 *taper_present = true;
             }
@@ -1608,6 +1612,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Read before `primary` borrows the dialog. Extrude, and Section which already did this, put
     // the box past the arrow. Other tools keep the old step up and to the right (#25902).
     let along_arrow = matches!(d.kind, Kind::Extrude { .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) | Kind::Section { .. });
+    // The taper handle grabbed after the distance arrow: the box shows and edits Taper Angle (a
+    // copy, written back below) until the arrow is grabbed again (#31135).
+    let taper_box = taper_box_id(d.opened);
+    let taper_before = match &d.kind {
+        Kind::Extrude { direction: 0 | 1, taper, .. } if ui.ctx().data(|m| m.get_temp::<bool>(taper_box)) == Some(true) => Some(taper.clone()),
+        _ => None,
+    };
     let Some((label, kind, value)) = d.primary() else {
         draw_secondary_boxes(ui, d, secondary_boxes, BoxPlace { handle_obstacles: &handles, ..box_place(app, proj) });
         return;
@@ -1716,6 +1727,16 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         second = None;
         label = "Distance 1";
     }
+    // The distance arrow grabbed or moved: the box goes back to Distance.
+    let arrow_moved = crate::motion::primary_dragging(ui.ctx(), arrow_id) || *value != before;
+    if arrow_moved {
+        ui.ctx().data_mut(|m| m.remove::<bool>(taper_box));
+    }
+    let taper_before = taper_before.filter(|_| !arrow_moved);
+    let mut taper_shown = taper_before.clone();
+    if taper_shown.is_some() {
+        label = "Taper Angle";
+    }
     if on_second && let Some(t2) = tip2 {
         box_at = t2 + vec2(14.0, -12.0);
         anchor = t2;
@@ -1744,6 +1765,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // must give this field the keyboard, or the previously focused form row takes it back.
     let changed = dragged1
         || dragged2
+        || taper_grabbed
         || *value != before
         || match (&second, &second_before) {
             (Some(now), Some(was)) => now != was,
@@ -1752,12 +1774,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let select_all = focus || changed;
     let Some((_, _, value)) = d.primary() else { return };
     let mut typed = String::new();
-    let shown = match second.as_mut() {
-        Some(second) => second,
-        None if shows_all => &mut typed,
-        None => &mut *value,
+    let shown = match (taper_shown.as_mut(), second.as_mut()) {
+        (Some(taper), _) => taper,
+        (None, Some(second)) => second,
+        (None, None) if shows_all => &mut typed,
+        (None, None) => &mut *value,
     };
-    let hint = if shows_all { "All" } else { "" };
+    let hint = if shows_all && taper_before.is_none() { "All" } else { "" };
     value_box_noted(ui, label, shown, box_at, select_all, hint, note.as_deref(), BoxPlace { dialog: None, ..place });
     // The box's distance, or the arrow's, is the one being edited now.
     let box_has_keyboard = ui.ctx().memory(|m| m.has_focus(egui::Id::unique("sc_canvas_value")));
@@ -1784,6 +1807,13 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         && let Kind::Fillet { distance2, .. } = &mut d.kind
     {
         *distance2 = text;
+    }
+    if let (Some(text), Some(was)) = (taper_shown, taper_before)
+        && text != was
+        && let Kind::Extrude { taper, taper_present, .. } = &mut d.kind
+    {
+        *taper = text;
+        *taper_present = true;
     }
     if let Some(k) = editing_now {
         set_chamfer_editing(d, k);
@@ -3635,11 +3665,11 @@ fn taper_handle(
     limits: (f64, f64),
     value: &mut String,
     handles: &mut Vec<egui::Rect>,
-) {
+) -> bool {
     let t = Tokens::get();
     let l = span.len();
     let end = foot + span + e * (l * angle.det_tan().clamp(-10.0, 10.0));
-    let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return };
+    let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return false };
     let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
     handles.push(r.rect);
     crate::scenario::publish_handle("taper", es);
@@ -3666,6 +3696,13 @@ fn taper_handle(
         let txt = format!("{deg:.1}");
         *value = format!("{} deg", txt.trim_end_matches('0').trim_end_matches('.'));
     }
+    r.is_pointer_button_down_on() || r.dragged()
+}
+
+/// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
+/// view's box: its taper handle was grabbed after its distance arrow (#31135).
+fn taper_box_id(opened: u64) -> egui::Id {
+    egui::Id::unique("sc_taper_in_box").with(opened)
 }
 
 /// The revolve axis (a point on it and its unit direction).
