@@ -5667,8 +5667,13 @@ fn remembered_primary_press(ui: &egui::Ui, canvas: egui::Id, on_canvas: bool, na
     let (down, released, origin) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.press_origin()));
     // A Primary press this frame begins a new press, even at the old one's origin (a Space pan
     // that came back to it): it starts with its own eligibility (#29994 review).
-    let pressed_now =
-        ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. })));
+    let pressed_at = ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } => Some(*pos),
+            _ => None,
+        })
+    });
+    let pressed_now = pressed_at.is_some();
     PRESS.with(|presses| {
         let mut presses = presses.borrow_mut();
         let mine = presses.iter().position(|press| press.key == key);
@@ -5682,6 +5687,16 @@ fn remembered_primary_press(ui: &egui::Ui, canvas: egui::Id, on_canvas: bool, na
                     Some(press) => *press = fresh,
                     None => presses.push(fresh),
                 }
+            }
+        } else if let Some(o) = pressed_at {
+            // A whole click batched in one frame (its press and release together): egui keeps no
+            // origin for it, and it is its own press, never the one remembered before it, which
+            // ended in an earlier frame (#29997 review). A release alone still ends the press
+            // remembered, as a quick drag does.
+            let fresh = Press { key, origin: o, on_canvas, navigated: navigating };
+            match mine.and_then(|i| presses.get_mut(i)) {
+                Some(press) => *press = fresh,
+                None => presses.push(fresh),
             }
         } else if !released {
             presses.retain(|press| press.key != key);

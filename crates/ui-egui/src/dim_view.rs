@@ -260,6 +260,14 @@ struct DimensionDraft {
 }
 
 impl DimensionDraft {
+    /// The kind of the dimension this draft adds, as its preview holds it: found by its
+    /// parameter `key`, or for a driven one (which has none) by its id.
+    fn kind(&self, key: &str) -> Option<ConstraintKind> {
+        let solved = self.preview.sketch(self.sketch)?;
+        let ours = |c: &&solidcraft_engine::sketch::Constraint| c.param.as_deref() == Some(key) || (c.driven && c.id == key);
+        solved.sketch.constraints.iter().find(ours).map(|c| c.kind.clone())
+    }
+
     fn valid(&self, app: &SolveApp) -> bool {
         Arc::ptr_eq(&self.baseline, &app.session.doc)
             && app.session.active_sketch == Some(self.sketch)
@@ -437,8 +445,13 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         PLACEMENT.with(|preview| *preview.borrow_mut() = None);
         RADIAL_MODE.with(|mode| mode.set(None));
         let mut params = json!({"entities": entities_value(&draft.entities), "text_at": [at.x, at.y], "driven": true});
-        // Added at once, so where Automatic placement showed it is where it goes (#29994).
-        apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
+        // Added at once, so where Automatic placement showed it is where it goes (#29994), but
+        // only a spot chosen for this very dimension: a click in another sector of an angle,
+        // handled before the preview is laid out again, has the same key and another kind, and
+        // the previous sector's spot would make the command measure that sector (#29997 review).
+        if draft.kind(&param).is_some_and(|kind| auto_spot_is_for(&param, &kind)) {
+            apply_auto_spot(&param, &mut params, |k| unsolved_frame(app, k));
+        }
         if let Some(diameter) = draft.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
@@ -1747,6 +1760,11 @@ fn apply_auto_spot(key: &str, params: &mut serde_json::Value, frame_now: impl Fn
             }
         }
     });
+}
+
+/// Whether the spot Automatic placement keeps for `key` was chosen for a dimension of `kind`.
+fn auto_spot_is_for(key: &str, kind: &ConstraintKind) -> bool {
+    AUTO_SPOT.with(|s| s.borrow().as_ref().is_some_and(|(k, _, cached, ..)| k == key && cached == kind))
 }
 
 /// `major` or `minor` when `kind` is the distance from an ellipse's centre to the end of that

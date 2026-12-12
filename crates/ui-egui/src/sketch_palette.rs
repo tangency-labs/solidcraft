@@ -886,10 +886,14 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         section_alias("sketch_palette:options_fold", more);
         // More's own header, folded or open: the click that opens it leaves a value being typed
         // open too, so Automatic placement under it is reached with the value kept (#29994
-        // review). Its width is the palette's rows' (`min_rect`), not the window's.
+        // review). Its width is the palette's rows' (`min_rect`), not the window's, and only its
+        // visible part counts: a header scrolled below a short palette takes no canvas click.
+        // A part wholly out of view is no rect at all, so it adds nothing to the union.
         let fold_bottom = content_top.unwrap_or_else(|| ui.min_rect().bottom());
-        let fold = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), fold_top..=fold_bottom);
-        crate::dim_view::set_palette_orientation_rect([dim_controls, auto_row, Some(fold)].into_iter().flatten().reduce(|a, b| a.union(b)));
+        let fold = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), fold_top..=fold_bottom).intersect(ui.clip_rect());
+        crate::dim_view::set_palette_orientation_rect(
+            [dim_controls, auto_row, Some(fold)].into_iter().flatten().filter(|r| r.is_positive()).reduce(|a, b| a.union(b)),
+        );
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
         // A detected pen gets a way out of the tool without a keyboard. Mouse-only sessions
