@@ -163,7 +163,7 @@ fn glass(body: &str, ior: f64) -> OpticsPlan {
 
 /// The OpenPBR transmission properties of the appearances of `built` with optics: each one's index
 /// of refraction and base colour.
-fn optical(built: &export_build::Built) -> Vec<(Option<f64>, Option<[f32; 4]>)> {
+fn optical(built: &export_build::Built) -> Vec<(Option<f64>, Option<[f64; 4]>)> {
     built
         .ir
         .model
@@ -199,8 +199,8 @@ fn placements_are_written_as_deep_as_the_design_walks_them() {
     let model = ExportModel { structure: Some(structure), ..flat("Chain", vec![shown(body("Body1", &one))]) };
     let built = cadir(&model);
     assert_eq!(walked.iter().map(Vec::len).max(), Some(MAX_PLACEMENT_DEPTH + 1));
-    // The design's walk holds the root too, as the written root occurrence.
-    assert_eq!(built.ir.model.occurrences.len(), walked.len(), "{:?}", built.warnings);
+    // The design's walk holds the root too, which is the root definition, placed by no occurrence.
+    assert_eq!(built.ir.model.occurrences.len(), walked.len() - 1, "{:?}", built.warnings);
     assert!(built.warnings.iter().any(|w| w.contains("too large or too deep")), "{:?}", built.warnings);
 }
 
@@ -233,7 +233,7 @@ fn a_face_with_its_own_look_gets_its_own_material() {
     assert!(top.triangles.len() >= 2 && top.triangles.len() < triangles.len());
     let red = model_ir.appearances.iter().find(|a| a.name.as_deref() == Some("Red")).unwrap();
     let bound = |pick: fn(&cadmpeg_ir::appearance::AppearanceTarget) -> bool| {
-        model_ir.appearance_bindings.iter().filter(|b| b.appearance == red.id && pick(&b.target)).count()
+        model_ir.appearance_bindings.iter().filter(|b| b.appearance == red.id && pick(&b.target.entity)).count()
     };
     use cadmpeg_ir::appearance::AppearanceTarget as T;
     assert_eq!(bound(|t| matches!(t, T::TriangleGroup { .. })), 1);
@@ -241,10 +241,11 @@ fn a_face_with_its_own_look_gets_its_own_material() {
 }
 
 /// Placements of a component the design does not have are left out once, and the rest keep their
-/// place among all their parent's children: a damaged design with many of them under a part
-/// placed twice still finishes, each needle at the ordinal the design gives it.
+/// order among their parent's children: a damaged design with many of them under a part placed
+/// twice still finishes, the needles in the order the design gives them (CADIR 11 places a
+/// component's children in its definition's list, so a placement left out leaves no gap).
 #[test]
-fn placements_of_missing_components_keep_the_others_ordinals() {
+fn placements_of_missing_components_keep_the_others_order() {
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
     let mut model = galvanometer(&frame, &needle, &[], 0);
     let structure = model.structure.as_mut().unwrap();
@@ -255,15 +256,23 @@ fn placements_of_missing_components_keep_the_others_ordinals() {
     let built = cadir(&model);
     let occurrences = &built.ir.model.occurrences;
     assert!(occurrences.iter().all(|o| !o.name.as_deref().unwrap_or("").starts_with("Missing")));
-    let mut ordinals: Vec<u32> =
-        occurrences.iter().filter(|o| o.name.as_deref().is_some_and(|n| n.starts_with("Needle"))).map(|o| o.ordinal).collect();
-    ordinals.sort_unstable();
-    assert_eq!(ordinals, [1, 2]);
+    // Each frame placement's needles, in the order the design gives them.
+    let name = |id: &cadmpeg_ir::ids::OccurrenceId| occurrences.iter().find(|o| o.id == *id).and_then(|o| o.name.clone()).unwrap_or_default();
+    let lists: Vec<Vec<String>> = built
+        .ir
+        .model
+        .product_definitions
+        .iter()
+        .map(|d| d.occurrences.iter().map(name).filter(|n| n.starts_with("Needle")).collect::<Vec<_>>())
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert!(!lists.is_empty() && lists.iter().all(|l| l == &["Needle:1", "Needle:2"]), "{lists:?}");
 }
 
 /// With physics, a frame placed twice grounds its grounded needle in both placements, as the
 /// design does, and every placement of a part with mass is a rigid body, joined or not: the two
-/// frames and the four needles.
+/// frames and the four needles. Each frame placement places its own needles, so the written
+/// OpenUSD file holds a fixed joint for each, on two different needle prims.
 #[test]
 fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
@@ -280,9 +289,15 @@ fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
-    let grounded = built.ir.model.assembly_joints.iter().filter(|j| j.native_ref.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
+    let grounded = built.ir.design.features.iter().filter(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
     assert_eq!(grounded, 2, "{:?}", built.warnings);
     assert_eq!(built.ir.model.rigid_bodies.len(), 6, "{:?}", built.warnings);
+    let usda = String::from_utf8(export(&model, Format::Usd, &options).unwrap().bytes).unwrap();
+    let fixed: Vec<&str> = usda.split("def PhysicsFixedJoint").skip(1).collect();
+    assert_eq!(fixed.len(), 2, "{usda}");
+    let target = |joint: &str| joint.lines().find(|l| l.contains("physics:body0") || l.contains("physics:body1")).map(str::trim).map(str::to_string);
+    let targets: std::collections::HashSet<_> = fixed.iter().filter_map(|j| target(j)).collect();
+    assert_eq!(targets.len(), 2, "two needle prims: {fixed:?}");
 }
 
 /// A hidden placement's image does not count: the needle's shown placement has image B, its
@@ -365,7 +380,7 @@ fn chosen_bodies_leave_the_pictures_out() {
     let corners = [[0.0, 0.0, 30.0], [10.0, 0.0, 30.0], [10.0, 5.0, 30.0], [0.0, 5.0, 30.0]];
     let image = SurfaceMap { sha256: "f00d".into(), bytes: std::sync::Arc::from(tiny_png()) };
     let decals = vec![DecalPlan { name: "Logo".into(), component: 0, local: corners, world: corners, image }];
-    let logo = |built: &export_build::Built| built.ir.model.bodies.iter().any(|b| b.name.as_deref() == Some("Logo"));
+    let logo = |built: &export_build::Built| built.ir.geometry.bodies.iter().any(|b| b.name.as_deref() == Some("Logo"));
     let mut model = flat("Box", vec![shown(body("Body1", &one))]);
     model.decals = decals;
     let all = cadir(&model);
@@ -404,7 +419,7 @@ fn bodies_of_different_colours_with_one_glass_keep_their_colours() {
     let mut model = coloured_pair(&boxes);
     model.optics = vec![glass("Body1", 1.5), glass("Body2", 1.5)];
     let built = cadir(&model);
-    let colours: Vec<Option<[f32; 4]>> = optical(&built).into_iter().map(|(_, c)| c).collect();
+    let colours: Vec<Option<[f64; 4]>> = optical(&built).into_iter().map(|(_, c)| c).collect();
     assert_eq!(colours.len(), 2, "{colours:?}");
     assert_ne!(colours[0], colours[1], "{colours:?}");
 }
@@ -424,26 +439,31 @@ fn a_box_exports_to_rhino_named_after_the_body() {
     assert!(exported.bytes.starts_with(b"3D Geometry File Format "), "{:?}", exported.bytes.get(..32));
     assert!(exported.warnings.is_empty(), "{:?}", exported.warnings);
     let ir = rhino_model(&exported.bytes);
-    let names: Vec<_> = ir.model.bodies.iter().filter_map(|b| b.name.clone()).collect();
+    let names: Vec<_> = ir.geometry.bodies.iter().filter_map(|b| b.name.clone()).collect();
     assert_eq!(names, vec!["Body1".to_string()]);
 }
 
 /// A body's look is its colour in the Rhino file, sRGB as SolidCraft keeps it (a Rhino colour is
-/// the bytes themselves); a cylinder, whose round faces cadmpeg's Rhino writer cannot write
-/// exactly yet, is written as its mesh, and that mesh spans the cylinder: radius 6 mm, 15 mm high,
-/// at x = 80 mm.
+/// the bytes themselves). A cylinder is written exactly (cadmpeg 0.7.1 writes cylinder faces to
+/// Rhino), with its colour; a sphere, whose round faces cadmpeg's Rhino writer cannot write
+/// exactly yet, is written as its mesh, and that mesh spans the sphere: radius 6 mm, at x = 80 mm.
 #[test]
-fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
+fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
     let one = block(Vec3::ZERO);
-    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let cylinder = solidcraft_kernel::cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let sphere = solidcraft_kernel::sphere(Vec3::new(80.0, 0.0, 0.0), 6.0).unwrap();
     let look = |rgb| Some(Look::custom(rgb, 1.0));
-    let (mut a, mut b) = (body("Body1", &one), body("Body2", &cylinder));
-    (a.look, b.look) = (look([255, 128, 0]), look([0, 64, 255]));
-    let exported = export(&flat("Parts", vec![shown(a), shown(b)]), Format::Rhino, &options("parts.3dm")).unwrap();
+    let (mut a, mut b, mut c) = (body("Body1", &one), body("Body2", &sphere), body("Body3", &cylinder));
+    (a.look, b.look, c.look) = (look([255, 128, 0]), look([0, 64, 255]), look([0, 255, 0]));
+    let exported = export(&flat("Parts", vec![shown(a), shown(b), shown(c)]), Format::Rhino, &options("parts.3dm")).unwrap();
     let ir = rhino_model(&exported.bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
-    let c = block.color.unwrap();
-    assert_eq!([c.r(), c.g(), c.b(), c.a()], [1.0, 128.0 / 255.0, 0.0, 1.0]);
+    let colour = |name: &str| {
+        let body = ir.geometry.bodies.iter().find(|b| b.name.as_deref() == Some(name)).unwrap_or_else(|| panic!("{name} is exact"));
+        let c = body.color.unwrap();
+        [c.r(), c.g(), c.b(), c.a()]
+    };
+    assert_eq!(colour("Body1"), [1.0, 128.0 / 255.0, 0.0, 1.0]);
+    assert_eq!(colour("Body3"), [0.0, 1.0, 0.0, 1.0]);
     let [mesh] = ir.model.tessellations.as_slice() else { panic!("one mesh: {}", ir.model.tessellations.len()) };
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -454,26 +474,26 @@ fn rhino_export_keeps_colours_and_writes_a_cylinder_as_its_mesh() {
             hi[k] = hi[k].max(v);
         }
     }
-    for (got, want) in lo.iter().chain(&hi).zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
-        // Within the mesh's chord tolerance (2e-4 of the cylinder's 22.6 mm diagonal).
+    for (got, want) in lo.iter().chain(&hi).zip([74.0, -6.0, -6.0, 86.0, 6.0, 6.0]) {
+        // Within the mesh's chord tolerance (2e-4 of the sphere's 20.8 mm diagonal).
         assert!((got - want).abs() < 0.01, "{lo:?} {hi:?}");
     }
 }
 
-/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden cylinder, which
+/// A hidden body Rhino writes as its exact shape is hidden in the file; a hidden sphere, which
 /// cadmpeg's Rhino writer writes as a mesh with no visibility, is said to be written shown.
 #[test]
 fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let one = block(Vec3::ZERO);
-    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let sphere = solidcraft_kernel::sphere(Vec3::new(80.0, 0.0, 0.0), 6.0).unwrap();
     let hidden = |name, b| ShownBody { hidden: true, ..shown(body(name, b)) };
-    let model = flat("Parts", vec![hidden("Body1", &one), hidden("Body2", &cylinder)]);
+    let model = flat("Parts", vec![hidden("Body1", &one), hidden("Body2", &sphere)]);
     let exported = export(&model, Format::Rhino, &options("parts.3dm")).unwrap();
     let said = |name: &str| exported.warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
     assert!(said("Body2"), "{:?}", exported.warnings);
     assert!(!said("Body1"), "{:?}", exported.warnings);
     let ir = rhino_model(&exported.bytes);
-    let block = ir.model.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
+    let block = ir.geometry.bodies.iter().find(|b| b.name.as_deref() == Some("Body1")).unwrap();
     assert_eq!(block.visible, Some(false));
 }
 
@@ -519,27 +539,31 @@ fn a_meshes_only_export_falls_back_to_the_exact_shape() {
 fn single_precision_is_said_for_a_mesh_alone_that_it_moves() {
     use cadmpeg_ir::ids::BodyId;
     use cadmpeg_ir::math::Point3;
-    use cadmpeg_ir::tessellation::{Tessellation, TessellationId, TessellationMesh};
-    use cadmpeg_ir::topology::{Body, BodyKind};
+    use cadmpeg_ir::tessellation::{Meshed, Tessellation, TessellationId, TessellationMesh};
+    use cadmpeg_ir::topology::{Body, BodyKind, Region};
     let triangle = |at: f64, body: Option<&str>| {
         let positions = vec![Point3::new(at, 0.0, 0.0), Point3::new(at + 1.0, 0.0, 0.0), Point3::new(at, 1.0, 0.0)];
         let lanes = TessellationMesh::from_list_lanes(positions, vec![[0, 1, 2]], None).unwrap();
         let id = TessellationId::try_from("test:model:tessellation#0".to_string()).unwrap();
-        Tessellation::new(id, lanes, Vec::new()).unwrap().with_body(body.map(|b| BodyId::try_from(b.to_string()).unwrap()))
+        let mesh = Tessellation::new(id, lanes, Vec::new()).unwrap();
+        match body {
+            Some(b) => mesh.with_of(Meshed::Body { body: BodyId::try_from(b.to_string()).unwrap(), faces: Vec::new() }),
+            None => mesh,
+        }
     };
-    let body = |id: &str, regions: Vec<cadmpeg_ir::ids::RegionId>| Body {
-        id: BodyId::try_from(id.to_string()).unwrap(),
-        kind: BodyKind::General,
-        regions,
-        transform: None,
-        name: None,
-        color: None,
-        visible: None,
+    // A body with an exact region (a region record naming it), or with none.
+    let body = |id: &str, regions: Vec<cadmpeg_ir::ids::RegionId>| {
+        let id = BodyId::try_from(id.to_string()).unwrap();
+        let regions: Vec<Region> = regions.into_iter().map(|r| Region::new(r, id.clone(), Vec::new())).collect();
+        (Body { id, kind: BodyKind::General, transform: None, name: None, color: None, visible: None, unstated: None }, regions)
     };
-    let with = |t: Tessellation, b: Option<Body>| {
+    let with = |t: Tessellation, b: Option<(Body, Vec<Region>)>| {
         let mut ir = cadmpeg_ir::document::CadIr::empty();
         ir.model.tessellations.push(t);
-        ir.model.bodies.extend(b);
+        if let Some((b, regions)) = b {
+            ir.geometry.bodies.push(b);
+            ir.geometry.regions.extend(regions);
+        }
         ir
     };
     let region = cadmpeg_ir::ids::RegionId::try_from("test:model:region#0".to_string()).unwrap();
@@ -560,24 +584,109 @@ fn a_usd_file_name_picks_its_encoding() {
     assert_eq!([target("x.usda"), target("x.usdc"), target("x.usd"), target("x.usdz")], [Some("usda"), Some("usdc"), Some("usdc"), Some("usdz")]);
 }
 
-/// A shape the writer writes is exported with no mesh given, and one it cannot write (a cylinder to
-/// Rhino) asks for its mesh, listed with every other such body, and is then written as its mesh.
+/// A shape the writer writes (a box or a cylinder to Rhino) is exported with no mesh given, and one
+/// it cannot write (a sphere to Rhino) asks for its mesh, listed with every other such body, and
+/// is then written as its mesh.
 #[test]
 fn a_mesh_is_asked_for_only_where_the_shape_cannot_be_written() {
     let one = block(Vec3::ZERO);
-    let cylinder = solidcraft_kernel::cylinder(Vec3::new(80.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let round = solidcraft_kernel::cylinder(Vec3::new(40.0, 0.0, 0.0), Vec3::Z, 6.0, 15.0).unwrap();
+    let sphere = solidcraft_kernel::sphere(Vec3::new(80.0, 0.0, 0.0), 6.0).unwrap();
     let meshless = |name: &str, b: &solidcraft_kernel::Body| {
         let mut e = body(name, b);
         e.mesh = None;
         shown(e)
     };
-    let written = export(&flat("Block", vec![meshless("Body1", &one)]), Format::Rhino, &options("block.3dm")).unwrap();
+    let written = export(&flat("Block", vec![meshless("Body1", &one), meshless("Body2", &round)]), Format::Rhino, &options("block.3dm")).unwrap();
     assert!(written.warnings.is_empty(), "{:?}", written.warnings);
-    let mut model = flat("Parts", vec![meshless("Body1", &cylinder)]);
+    let mut model = flat("Parts", vec![meshless("Body1", &sphere)]);
     assert!(matches!(export(&model, Format::Rhino, &options("parts.3dm")), Err(ExchangeError::MeshesWanted(w)) if w == [0]));
-    model.shown.as_mut().unwrap()[0].body.mesh = Some(mesh_of(&cylinder));
+    model.shown.as_mut().unwrap()[0].body.mesh = Some(mesh_of(&sphere));
     let exported = export(&model, Format::Rhino, &options("parts.3dm")).unwrap();
     assert!(exported.warnings.iter().any(|w| w.starts_with("Body1: written as its mesh only")), "{:?}", exported.warnings);
-    let many = flat("Parts", vec![meshless("Body1", &one), meshless("Body2", &cylinder), meshless("Body3", &cylinder)]);
+    let many = flat("Parts", vec![meshless("Body1", &one), meshless("Body2", &sphere), meshless("Body3", &sphere)]);
     assert!(matches!(export(&many, Format::Rhino, &options("parts.3dm")), Err(ExchangeError::MeshesWanted(w)) if w == [1, 2]));
+}
+
+/// A grounded part placed off the origin is fixed where it is: the fixed joint's world side is the
+/// part's world placement (here 100 mm along x), so its two frames coincide at the joint's zero.
+#[test]
+fn a_grounded_part_is_fixed_where_it_is_placed() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    for p in structure.placements.iter_mut().filter(|p| p.component == FRAME) {
+        // Column-major: the fourth column is the move.
+        let along_x = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+        p.transform = solidcraft_doc::mat_mul(&along_x, &p.transform);
+        p.grounded = true;
+    }
+    let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+    structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    let options = ExportOptions { physics: true, ..options("design.usda") };
+    let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
+    let joint = built.ir.design.features.iter().find(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).unwrap();
+    let cadmpeg_ir::design::feature::FeatureOperation::Joint(j) = &joint.definition.operation else { panic!("not a joint") };
+    let cadmpeg_ir::design::ops::shared::JointConnector::Frame(world) = &j.connectors[1] else { panic!("not a frame") };
+    let origin = world.resolved.as_ref().unwrap().origin.get();
+    assert!((origin.x - 100.0).abs() < 1e-9 && origin.y.abs() < 1e-9 && origin.z.abs() < 1e-9, "{origin:?}");
+}
+
+/// A subassembly placed on two paths, one of them past the design's walk: the written placements
+/// are the walked paths alone. Each frame placement places its own needles, so the deep frame,
+/// left out, takes none of the shallow frame's into the file.
+#[test]
+fn a_cut_off_placement_shares_none_of_its_children() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    // A second frame placement whose needles the walk does not reach.
+    structure.placements.push(placement(13, FRAME, 0, "Frame:2"));
+    structure.walked.insert(vec![13]);
+    structure.complete = false;
+    let built = cadir(&model);
+    let occurrences = &built.ir.model.occurrences;
+    let by_id: HashMap<&str, &cadmpeg_ir::products::Occurrence> = occurrences.iter().map(|o| (o.id.as_str(), o)).collect();
+    let defs: HashMap<&str, &cadmpeg_ir::products::ProductDefinition> =
+        built.ir.model.product_definitions.iter().map(|d| (d.id.as_str(), d)).collect();
+    // Every path of written occurrence names, from the root.
+    let mut paths = Vec::new();
+    let root = built.ir.model.product_definitions.iter().find(|d| d.is_root()).unwrap();
+    let mut stack: Vec<(&cadmpeg_ir::products::ProductDefinition, Vec<String>)> = vec![(root, Vec::new())];
+    while let Some((d, at)) = stack.pop() {
+        for o in d.occurrences.iter().filter_map(|o| by_id.get(o.as_str())) {
+            let mut here = at.clone();
+            here.push(o.name.clone().unwrap_or_default());
+            paths.push(here.join("/"));
+            if let Some(next) = defs.get(o.prototype.as_str()) {
+                stack.push((next, here));
+            }
+        }
+    }
+    paths.sort();
+    let needles: Vec<&String> = paths.iter().filter(|p| p.contains("Needle")).collect();
+    assert_eq!(needles, ["Frame:1/Needle:1", "Frame:1/Needle:2"], "{paths:?}");
+    assert!(paths.contains(&"Frame:2".to_string()), "{paths:?}");
+}
+
+/// A needle hidden in one frame placement only stays shown in the other: each frame placement
+/// places its own needles.
+#[test]
+fn a_placement_hidden_on_one_path_only_is_hidden_there_alone() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    let structure = model.structure.as_mut().unwrap();
+    structure.placements.push(placement(13, FRAME, 0, "Frame:2"));
+    structure.walked.insert(vec![13]);
+    for n in NEEDLE_AT {
+        structure.walked.insert(vec![13, n]);
+    }
+    structure.hidden_placements.insert(vec![13, NEEDLE_AT[0]]);
+    let built = cadir(&model);
+    let needle_one: Vec<Option<bool>> =
+        built.ir.model.occurrences.iter().filter(|o| o.name.as_deref() == Some("Needle:1")).map(|o| o.visible).collect();
+    assert_eq!(needle_one.len(), 2, "{needle_one:?}");
+    assert_eq!(needle_one.iter().filter(|v| **v == Some(false)).count(), 1, "{needle_one:?}");
+    assert!(!built.warnings.iter().any(|w| w.contains("written shown")), "{:?}", built.warnings);
 }
