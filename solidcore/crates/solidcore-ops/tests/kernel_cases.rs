@@ -4737,6 +4737,7 @@ fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
 
     let reopened =
         reimport_thread_offset_case("shell/31237-offset-tilted-rounded-thread-moved-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 169.8);
     assert!(
         reopened.faces.iter().enumerate().any(|(index, face)| {
             matches!(
@@ -4755,35 +4756,61 @@ fn tilted_thread_offset_keeps_the_round_with_a_moved_cap() {
     );
 }
 
-/// The positive offset grows both lands and leaves the two unselected end planes fixed.
-#[test]
-fn tilted_thread_offset_expands_both_lands_with_a_fixed_cap() {
+/// Reimport must preserve both signed land offsets and the stationary shoulder.
+fn assert_thread_offset_lands_and_planes(reopened: &Record, offset: f64, cap_height: f64) {
     use solidcore_ops::datum::{face_analytic, Analytic};
 
-    let reopened = reimport_thread_offset_case(
-        "shell/31237-offset-tilted-rounded-thread-fixed-cap-outward.json",
-    );
     let surfaces: Vec<_> = (0..reopened.faces.len())
-        .filter_map(|index| face_analytic(&reopened, index).ok())
+        .filter_map(|index| face_analytic(reopened, index).ok())
         .collect();
-    // The fixture starts with a 10 mm crest and an 8.646835306586814 mm root.
-    for expected in [10.0 + 0.05, 8.646835306586814 + 0.05] {
+    // Both fixtures start with a 10 mm crest and an 8.646835306586814 mm root.
+    for input_radius in [10.0, 8.646835306586814] {
+        let expected = input_radius + offset;
         assert!(
             surfaces.iter().any(|surface| matches!(surface,
                 Analytic::Cylinder { radius, .. } if (radius - expected).abs() < 1e-5
             )),
-            "the reimported thread is missing the expanded land radius {expected} mm"
+            "the reimported thread is missing land radius {expected} mm at offset {offset} mm"
         );
     }
-    for height in [155.0, 170.0] {
+    for height in [155.0, cap_height] {
         assert!(
             surfaces.iter().any(|surface| matches!(surface,
                 Analytic::Plane { point, normal } if (point[2] - height).abs() < 1e-5
                     && normal[0].abs() < 1e-5 && normal[1].abs() < 1e-5
             )),
-            "the reimported result is missing the fixed plane at {height} mm"
+            "the reimported result is missing the plane at {height} mm"
         );
     }
+}
+
+#[test]
+fn tilted_thread_offset_keeps_the_unrounded_cap_stationary_when_unselected() {
+    let reopened = reimport_thread_offset_case("shell/31237-offset-tilted-thread-fixed-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 170.0);
+}
+
+#[test]
+fn tilted_thread_offset_moves_the_selected_unrounded_cap() {
+    let reopened =
+        reimport_thread_offset_case("shell/31237-offset-tilted-thread-unrounded-moved-cap.json");
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 169.8);
+}
+
+#[test]
+fn tilted_thread_offset_keeps_the_rounded_cap_stationary_when_unselected() {
+    let reopened = reimport_thread_offset_case(
+        "shell/31237-offset-tilted-rounded-thread-fixed-cap-inward.json",
+    );
+    assert_thread_offset_lands_and_planes(&reopened, -0.2, 170.0);
+}
+
+#[test]
+fn tilted_thread_offset_expands_both_lands_with_a_fixed_cap() {
+    let reopened = reimport_thread_offset_case(
+        "shell/31237-offset-tilted-rounded-thread-fixed-cap-outward.json",
+    );
+    assert_thread_offset_lands_and_planes(&reopened, 0.05, 170.0);
 }
 
 /// Two bands on one torus can have different trims and identical surface charts. A rim's
