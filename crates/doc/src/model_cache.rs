@@ -1116,21 +1116,32 @@ impl SavedModel {
     /// The model another build saved, kept up to the first feature whose result this build may
     /// make otherwise: one whose tag of kernel families and their numbers
     /// (`kernel::result_versions`) is not this build's, or that has no tag, or whose saved state
-    /// carries a 3D sketch with a failing wire solve (`report.wires.ok` not `true`). That feature
+    /// carries a 3D sketch with a failing wire solve (`report.wires.ok` not `true`), or that is a
+    /// Delete Face of `doc` whose tag does not name the offset family (one saved before Delete
+    /// Face was marked of it, whose result no offset number held, so an unchecked heal saved then
+    /// is made again once: every Delete Face evaluated since names it). That feature
     /// and every one after it lose their states, so [`Model::adopt`] evaluates them again as it
     /// does those a file left out; the features before keep that build's results, whose fingerprints
     /// must match. `None` when the first feature already differs (nothing to keep) or the records
     /// are not well formed.
     #[must_use]
-    pub fn up_to_first_changed(&self) -> Option<SavedModel> {
+    pub fn up_to_first_changed(&self, doc: &Document) -> Option<SavedModel> {
         let features = self.records.get("features")?.as_array()?;
+        let delete_faces: std::collections::HashSet<u64> =
+            doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::DeleteFace { .. })).map(|f| f.id).collect();
         let states = self.records.get("states")?.as_array()?;
         let sketches = self.records.get("sketches")?.as_array()?;
         let failing_sketches: Vec<bool> = sketches.iter().map(sketch_wires_failed).collect();
         let any_failed_wires = failing_sketches.iter().any(|&failed| failed);
         let mut first = features.len();
         for (i, r) in features.iter().enumerate() {
-            if saved_results(r).is_none() {
+            let Some(results) = saved_results(r) else {
+                first = i;
+                break;
+            };
+            if !results.has(kernel::result_versions::Family::Offset)
+                && r.get("id").and_then(Json::as_u64).is_some_and(|id| delete_faces.contains(&id))
+            {
                 first = i;
                 break;
             }
@@ -2753,13 +2764,13 @@ mod tests {
         let saved = model.saved(&doc).expect("saved model");
 
         // Every tag this build's: nothing evaluated.
-        let taken = Model::adopt(&doc, &saved.up_to_first_changed().expect("kept")).expect("taken");
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
         assert_eq!(taken.last_recomputed, 0);
 
         // That build's fillets were another number: the fillet is evaluated again, the box kept.
         let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
         other.records["features"][1]["results"]["blend"] = json!(version(Family::Blend) + 1);
-        let taken = Model::adopt(&doc, &other.up_to_first_changed().expect("kept up to the fillet")).expect("taken");
+        let taken = Model::adopt(&doc, &other.up_to_first_changed(&doc).expect("kept up to the fillet")).expect("taken");
         assert_eq!(taken.last_recomputed, 1, "only the fillet");
         assert!(taken.results.iter().all(|r| r.error.is_none() && r.results.is_some()));
         let volume = |m: &Model| m.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum::<f64>();
@@ -2768,7 +2779,86 @@ mod tests {
         // A first feature without a tag leaves nothing to take.
         let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
         untagged.records["features"][0].as_object_mut().expect("record").remove("results");
-        assert!(untagged.up_to_first_changed().is_none());
+        assert!(untagged.up_to_first_changed(&doc).is_none());
+    }
+
+    /// A Delete Face's saved result names the offset family, the family whose number its heals
+    /// raise. One saved before it did (0.62.0 and earlier: Delete Face ran no routed operation, so
+    /// its tag named no offset number and no raise of it ever made the result again) is evaluated
+    /// again once on open, the features before it kept; so is one saved under another offset
+    /// number. The 20 mm box with one edge rounded r2, the round deleted, is the box again.
+    #[test]
+    fn a_saved_delete_face_without_the_offset_family_is_made_again() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("delete face result versions");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+            },
+            None,
+        )
+        .unwrap();
+        // The round's middle: its axis runs along x at y = 2, z = 18.
+        let on_round = Vec3::new(10.0, 2.0 - std::f64::consts::SQRT_2, 18.0 + std::f64::consts::SQRT_2);
+        doc.add_feature(FeatureKind::DeleteFace { faces: vec![crate::FacePick(on_round)], body: None, heal: true, grow: false }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let volume = |m: &Model| m.state().bodies.iter().map(|b| b.body.volume_at(1e-6).unwrap_or(0.0)).sum::<f64>();
+        assert!((volume(&model) - 8000.0).abs() < 1e-6, "{}", volume(&model));
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][2]["results"]["offset"], json!(version(Family::Offset)), "{}", saved.records["features"][2]);
+
+        // Saved by this build: nothing evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // Saved before Delete Face named the offset family: it alone is evaluated again, and the
+        // result it makes now names it.
+        let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        untagged.records["features"][2]["results"].as_object_mut().expect("tag").remove("offset");
+        let kept = untagged.up_to_first_changed(&doc).expect("kept up to the Delete Face");
+        assert!(kept.records["features"][1].get("state").is_some() && kept.records["features"][2].get("state").is_none());
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the Delete Face");
+        assert!(taken.results[2].results.is_some_and(|u| u.has(Family::Offset)));
+        assert!((volume(&taken) - 8000.0).abs() < 1e-6, "{}", volume(&taken));
+        // Saved again, it holds: the next open evaluates nothing.
+        let resaved = taken.saved(&doc).expect("saved again");
+        assert_eq!(Model::adopt(&doc, &resaved.up_to_first_changed(&doc).expect("kept")).expect("taken").last_recomputed, 0);
+
+        // Saved under another offset number: evaluated again too.
+        let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        other.records["features"][2]["results"]["offset"] = json!(version(Family::Offset) + 1);
+        let taken = Model::adopt(&doc, &other.up_to_first_changed(&doc).expect("kept up to the Delete Face")).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the Delete Face");
+
+        // A feature of another kind needs no offset family: the fillet's tag holds without it.
+        assert!(saved.records["features"][1]["results"].get("offset").is_none());
     }
 
     /// A 3D sketch whose saved 3D wire solve failed (`report.wires.ok` not `true`) must not stand
@@ -2818,7 +2908,7 @@ mod tests {
         let saved = model.saved(&doc).expect("saved model");
 
         // Healthy 3D sketch: kept by up_to_first_changed, nothing re-evaluated.
-        let taken = Model::adopt(&doc, &saved.up_to_first_changed().expect("kept")).expect("taken");
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
         assert_eq!(taken.last_recomputed, 0);
 
         // Simulate a 0.62.0 save where the 3D wire solve failed (warning + wires.ok == false + stale
@@ -2841,7 +2931,7 @@ mod tests {
         }
         failing.records["features"][1]["warning"] = json!("the 3D sketch constraints conflict (k5)");
 
-        let kept = failing.up_to_first_changed().expect("keeps box before failing sketch");
+        let kept = failing.up_to_first_changed(&doc).expect("keeps box before failing sketch");
         assert!(kept.records["features"][0].get("state").is_some());
         assert!(kept.records["features"][1].get("state").is_none());
 
@@ -2862,7 +2952,7 @@ mod tests {
         // Malformed sketch run bounds return None without panicking.
         let mut malformed = SavedModel { records: failing.records.clone(), bodies: failing.bodies.clone() };
         malformed.records["states"][1]["sketches"] = json!([[999, 1]]);
-        assert!(malformed.up_to_first_changed().is_none());
+        assert!(malformed.up_to_first_changed(&doc).is_none());
 
         // A failing 3D sketch at index 0 leaves nothing to keep.
         let (sk_only, _) = build_filleted_3d_sketch();
@@ -2877,7 +2967,7 @@ mod tests {
                 sk_rec["report"]["wires"]["ok"] = json!(false);
             }
         }
-        assert!(first_saved.up_to_first_changed().is_none());
+        assert!(first_saved.up_to_first_changed(&doc).is_none());
     }
 
     /// A saved model from before the face list, opened with Certify geometry off, names the
