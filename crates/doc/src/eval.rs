@@ -23526,7 +23526,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         let FeatureKind::Pattern { features, pattern, components, .. } = &f.kind else {
             continue;
         };
-        if !doc.validate_component_pattern(f.id)? {
+        // One that is not a valid pattern of components is not reconciled, and does not keep the
+        // others from being.
+        if !doc.validate_component_pattern(f.id).unwrap_or(false) {
             continue;
         }
         let kind = if !components.is_empty() {
@@ -23597,7 +23599,15 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     n => previous.len() / n,
                 };
                 for (ci, component) in components.into_iter().enumerate() {
-                    let src = doc.occurrence_of(component).cloned().ok_or_else(|| DocError::Unknown(format!("component {component}")))?;
+                    let start = ci.saturating_mul(old_per);
+                    let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
+                    // A component no longer placed (its seed deleted in a design saved before
+                    // that took its pattern with it) has nothing to copy: its copies go, and the
+                    // design's other patterns are still placed.
+                    let Some(src) = doc.occurrence_of(component).cloned() else {
+                        leftover.extend(block.iter().copied());
+                        continue;
+                    };
                     // The first placement is the pattern's seed; keep it by id so later adds of
                     // this reconcile do not change which occurrence we read as the source.
                     let seed = src.id;
@@ -23605,8 +23615,6 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                     if seen_full.insert(seed) {
                         full.push(seed);
                     }
-                    let start = ci.saturating_mul(old_per);
-                    let block = previous.get(start..start.saturating_add(old_per)).unwrap_or(&[]);
                     let mut old = block.iter().copied();
                     // The copies are made in the pattern's component; the seed may sit in a
                     // subassembly placed and turned inside it, as a chained pattern's may.

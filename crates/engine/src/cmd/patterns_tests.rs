@@ -1280,6 +1280,88 @@ fn component_pattern_follows_its_count_parameter() {
     assert_eq!(names(&reopened), ["Unit:1", "Unit:2", "Unit:3"], "{:?}", names(&reopened));
 }
 
+/// A component made of one box, placed once at the root.
+fn placed_box_component(s: &mut Session, name: &str) {
+    run(s, "component.create", json!({"name": name}));
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"}));
+    run(s, "component.activate", json!({"component": "root"}));
+}
+
+fn placements_of(s: &Session, name: &str) -> usize {
+    let Some(id) = s.doc.components.iter().find(|c| c.name == name).map(|c| c.id) else { return 0 };
+    s.doc.occurrences.iter().filter(|o| o.component == id).count()
+}
+
+/// Deleting the component a Pattern of components copies takes the pattern with it, and a
+/// pattern made afterwards places its copies. Before, the pattern stayed in the timeline
+/// placing nothing, and every later pattern of components placed no copy, with no error.
+#[test]
+fn deleting_a_patterned_component_takes_its_pattern_and_later_patterns_still_place() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    assert_eq!(placements_of(&s, "Screw"), 3);
+
+    run(&mut s, "component.delete", json!({"component": "Screw"}));
+    assert!(s.doc.feature(pattern).is_none(), "the pattern of the deleted component stays in the timeline");
+
+    placed_box_component(&mut s, "Nut");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Nut"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(placements_of(&s, "Nut"), 2);
+}
+
+/// A design saved with a Pattern of components whose component is gone (as deleting it left
+/// one before) still places the copies of a pattern made after it.
+#[test]
+fn a_saved_pattern_of_a_gone_component_does_not_stop_later_patterns() {
+    let mut s = Session::default();
+    placed_box_component(&mut s, "Screw");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    // The component and its placements go, the pattern stays, as a deletion left them before.
+    let mut doc = (*s.doc).clone();
+    let screw = doc.components.iter().find(|c| c.name == "Screw").map(|c| c.id).expect("component");
+    let placed: std::collections::BTreeSet<u64> = doc.occurrences.iter().filter(|o| o.component == screw).map(|o| o.id).collect();
+    doc.remove_occurrences(&placed);
+    doc.features.retain(|f| f.component != screw);
+    doc.components.retain(|c| c.id != screw);
+    assert!(doc.feature(pattern).is_some());
+
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).expect("saved design"));
+    placed_box_component(&mut s, "Nut");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Nut"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(placements_of(&s, "Nut"), 2);
+}
+
+/// A Pattern of two components keeps patterning the one left when the other is deleted, and
+/// still follows its count.
+#[test]
+fn deleting_one_of_two_patterned_components_keeps_the_pattern_of_the_other() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": ""}));
+    placed_box_component(&mut s, "Screw");
+    placed_box_component(&mut s, "Washer");
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Screw", "Washer"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 30}));
+    let pattern = r["feature"].as_u64().expect("pattern feature");
+    assert_eq!((placements_of(&s, "Screw"), placements_of(&s, "Washer")), (2, 2));
+
+    run(&mut s, "component.delete", json!({"component": "Screw"}));
+    let washer = s.doc.components.iter().find(|c| c.name == "Washer").map(|c| c.id).expect("washer");
+    match s.doc.feature(pattern).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, occurrences, .. }) => {
+            assert_eq!(components, &[washer]);
+            assert_eq!(occurrences.len(), 1);
+        }
+        other => panic!("the pattern must stay: {other:?}"),
+    }
+    assert_eq!(placements_of(&s, "Washer"), 2);
+    run(&mut s, "parameters.change", json!({"name": "n", "expression": "3"}));
+    assert_eq!(placements_of(&s, "Washer"), 3);
+}
+
 #[test]
 fn inactive_component_patterns_keep_their_occurrences_and_joints() {
     let mut s = Session::default();
