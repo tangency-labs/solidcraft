@@ -4673,6 +4673,45 @@ fn a_modelled_threads_groove_turns_with_the_part() {
     assert_eq!(saved_start_on_face(&old_turned.2), None, "an older thread saves no start_on_face");
 }
 
+/// #16875: on a rod built as a primitive along a world axis, a new thread's groove starts on the y
+/// axis of the plane the rod was built on: its record frame, turned by the seam's angle, turned
+/// back with the same sine and cosine, with no rounding across that axis. Along Z, X and -X that
+/// is where an older thread (no `start_on_face`) starts, the thread's axis crossed with world X
+/// (world Y along X), so the two are one solid, to the last bit of their volume and centre of
+/// mass. Along -Z, Y and -Y it is half a turn round from there: the same volume, and the centre of
+/// mass turned half a turn about the axis.
+#[test]
+fn a_new_thread_on_a_world_axis_rod_starts_where_an_older_one_does_or_half_a_turn_round() {
+    let thread = |axis: Vec3, start_on_face: Option<bool>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 8, "axis": [axis.x, axis.y, axis.z], "body_name": "T"}));
+        let across = if axis.z == 0.0 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        let face = across * 5.0 + axis * 4.0;
+        let mut p = json!({"face": [face.x, face.y, face.z], "designation": "M10", "modeled": true, "from": [0, 0, 0]});
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        run(&mut s, "solid.thread", p);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        let c = |i: usize| b["center_of_mass"][i].as_f64().unwrap();
+        (b["volume_mm3"].as_f64().unwrap(), Vec3::new(c(0), c(1), c(2)))
+    };
+    let (x, y, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    for axis in [z, x, -x] {
+        let (new, old) = (thread(axis, None), thread(axis, Some(false)));
+        assert_eq!(new, old, "along {axis:?}: a new thread and an older one");
+    }
+    for axis in [-z, y, -y] {
+        let (new, old) = (thread(axis, None), thread(axis, Some(false)));
+        assert!((new.0 - old.0).abs() <= 1e-9 * old.0, "along {axis:?}: volume {} vs {}", new.0, old.0);
+        let off = |c: Vec3| c - axis * c.dot(axis);
+        assert!(off(old.1).len() > 1e-3, "along {axis:?}: the groove moves the centre of mass off the axis: {:?}", old.1);
+        assert!((new.1.dot(axis) - old.1.dot(axis)).abs() <= 1e-8, "along {axis:?}: {:?} vs {:?}", new.1, old.1);
+        assert!((off(new.1) + off(old.1)).len() <= 1e-8, "along {axis:?}: {:?} is not {:?} turned half a turn", new.1, old.1);
+    }
+}
+
 /// #310: a plain `solid.move` (no copy) that lists the same body more than once applies that
 /// one rigid motion once per listing, to the body and to each of that body's thread records.
 /// The record ends where the body ends. Hand, feature id, designation, class, start and end

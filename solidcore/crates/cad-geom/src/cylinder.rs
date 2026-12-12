@@ -1,4 +1,4 @@
-//! Points on a cylinder's wall, and directions round its axis, on `[x, y, z]` points.
+//! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
 use crate::vector::{add, dot, scaled, sub};
@@ -37,14 +37,17 @@ pub fn wall_point(
     ))
 }
 
-/// The unit direction square to the axis of the cylinder `origin + v z + r (cos u x + sin u y)` at
-/// the angle `u` round it, from the cylinder frame's unit `x` and `y` axes: `cos u x + sin u y`.
-/// A record cylinder is framed so (`solidcore_record::brep::Surface::Cylinder`), its seam at
-/// `u = 0`.
+/// The y axis of the frame that, turned by the angle `u` about its normal, gives the unit frame
+/// `x`, `y`: `sin u x + cos u y`. A frame turned from the axes `a`, `b` is
+/// `x = cos u a + sin u b`, `y = -sin u a + cos u b`; turned back with the same `sin u` and
+/// `cos u`, the terms that cancel are the same floating-point products, so a frame turned from
+/// world axes comes back to them exactly across them (`sin u cos u - cos u sin u` is 0), and
+/// within a rounding of unit length along them. A record cylinder built on a plane is framed so
+/// (`solidcore_record::brep::Surface::Cylinder`), turned by the angle its seam starts at.
 #[must_use]
-pub fn direction_at(x: [f64; 3], y: [f64; 3], u: f64) -> [f64; 3] {
+pub fn y_turned_back(x: [f64; 3], y: [f64; 3], u: f64) -> [f64; 3] {
     let (s, c) = crate::det::sin_cos(u);
-    add(scaled(x, c), scaled(y, s))
+    add(scaled(x, s), scaled(y, c))
 }
 
 /// How far a region reaches from its `centre` across a wall's tangent plane, at the widest: the
@@ -149,24 +152,39 @@ mod tests {
     }
 
     #[test]
-    fn a_direction_round_the_axis_turns_from_x_towards_y() {
-        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(p, q)| (p - q).abs() <= 1e-15);
-        let (x, y) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
-        assert_eq!(direction_at(x, y, 0.0), x);
-        assert!(near(direction_at(x, y, std::f64::consts::FRAC_PI_2), y));
-        assert!(near(
-            direction_at(x, y, std::f64::consts::PI),
-            [-1.0, 0.0, 0.0]
-        ));
-        // A frame turned by `s` about z (its seam at `s` from world x): a quarter turn less `s` on
-        // from its x axis is world y, cos(pi/2 - s) x + sin(pi/2 - s) y = (sin s cos s - cos s sin s,
-        // sin² s + cos² s, 0).
-        let (sn, cs) = crate::det::sin_cos(0.6131);
-        let (xs, ys) = ([cs, sn, 0.0], [-sn, cs, 0.0]);
-        assert!(near(
-            direction_at(xs, ys, std::f64::consts::FRAC_PI_2 - 0.6131),
-            y
-        ));
+    fn a_frame_turned_from_world_axes_turns_back_onto_them_exactly() {
+        let u = 0.6131;
+        let (s, c) = crate::det::sin_cos(u);
+        // the plane's axes `a`, `b`, and the frame turned by `u` from them, as a cylinder's record
+        // frame is built: y comes back with no rounding across it
+        for (a, b) in [
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            ([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]),
+        ] {
+            let x = add(scaled(a, c), scaled(b, s));
+            let y = add(scaled(a, -s), scaled(b, c));
+            let back = y_turned_back(x, y, u);
+            for (got, want) in back.into_iter().zip(b) {
+                if want == 0.0 {
+                    assert_eq!(got, 0.0, "{a:?} {b:?}: {back:?}");
+                } else {
+                    assert!((got - want).abs() <= f64::EPSILON, "{a:?} {b:?}: {back:?}");
+                }
+            }
+        }
+        // a frame off the world axes turns back within a rounding of its plane's y
+        let (a, b) = ([0.6, 0.8, 0.0], [0.0, 0.0, 1.0]);
+        let back = y_turned_back(
+            add(scaled(a, c), scaled(b, s)),
+            add(scaled(a, -s), scaled(b, c)),
+            u,
+        );
+        assert!(
+            back.into_iter().zip(b).all(|(p, q)| (p - q).abs() <= 1e-15),
+            "{back:?}"
+        );
     }
 
     #[test]
