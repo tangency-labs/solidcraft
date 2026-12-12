@@ -1487,7 +1487,6 @@ fn square_to_sweep(
 fn oblique_line_wall(
     k: &mut Kernel,
     brep: &mut Brep,
-    region: Option<RegionId>,
     line: &Curve,
     (start, end): (Vec3, Vec3),
     sweep_dir: Vec3,
@@ -1516,7 +1515,8 @@ fn oblique_line_wall(
         far,
         Curve::from(Line::create_line_segment(3, start + offset, start, None)?),
     ];
-    let faces = planar_faces(k, brep, region, &quad, brep.tolerance())?;
+    // in the B-rep's infinite region, where the other walls are made
+    let faces = planar_faces(k, brep, None, &quad, brep.tolerance())?;
     for face in faces {
         let Some(surface) = brep.face(face)?.surface.as_ref() else {
             continue;
@@ -1640,7 +1640,6 @@ impl PrimitiveCreation {
                     } else if oblique_line_wall(
                         k,
                         brep,
-                        self.region(),
                         curve,
                         (ends.start, ends.end),
                         sweep_dir,

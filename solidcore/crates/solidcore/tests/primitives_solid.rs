@@ -607,6 +607,31 @@ fn an_oblique_linear_sweep_of_a_rectangle_is_a_prism_of_planes() {
         assert!((v - want).abs() <= 1e-9 * want, "sliver walls: volume {v}");
     }
 
+    // A parallelogram no wider than the B-rep's tolerance (1e-5) either way is made no
+    // plane, and is swept as before: a line of length 1 swept 5 at an angle whose sine is
+    // 5e-6 (5e-6 between the lines its ends sweep), and a line of length 10 swept 1e-5 at
+    // 45 degrees (7.1e-6 between the line and its far copy).
+    for (label, end, dir, dist) in [
+        (
+            "nearly along the sweep",
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 5e-6, 0.0),
+            5.0,
+        ),
+        (
+            "a sweep shorter than the tolerance across",
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            1e-5,
+        ),
+    ] {
+        let line =
+            Curve::from(Line::create_line_segment(3, Vec3::new(0.0, 0.0, 0.0), end, None).unwrap());
+        let mut k = Kernel::default();
+        let b = create_linear_sweep(&mut k, &[Some(&line)], dir, dist, false).unwrap();
+        assert_eq!(planes(&b), 0, "{label}: the sliver is made no plane");
+    }
+
     // without caps the four walls are an open sheet of planes, each facing along
     // `t x d` (its line's direction crossed with the sweep's)
     {
