@@ -1429,6 +1429,10 @@ pub struct Session {
     /// How calls that break a command's parameter contract are treated (off by default). It
     /// belongs to the session, not the design, so it survives opening and starting designs.
     pub param_check: schema::ParamCheck,
+    /// Overlaps declared intended (`inspect.interference` with `exclude_pairs: [[a, b, reason]]`):
+    /// later checks call them intended and a step's delta leaves them out. Opening or starting a
+    /// design forgets them.
+    pub(crate) declared_overlaps: Vec<cmd::interference::DeclaredOverlap>,
     /// How the host uploads a model to EasyPrint (`file.open_in_easyprint`); `None`: it can't. It
     /// belongs to the session like `param_check`, so it survives opening and starting designs.
     pub easyprint_upload: Option<EasyPrintUpload>,
@@ -2472,6 +2476,7 @@ impl Session {
             plugin_forms_interactive: false,
             libraries: built_in_libraries(),
             param_check: schema::ParamCheck::Off,
+            declared_overlaps: Vec::new(),
             easyprint_upload: None,
             keep_print_faces: true,
             keep_step_evaluations: true,
@@ -4986,7 +4991,24 @@ impl Session {
                 if keep {
                     continue;
                 }
-                let why = k.report.failure(|f| format!("its constraints would conflict ({f})"));
+                // The solve names the constraints it gave up on, which may take in ones the
+                // conflict does not need: the dimensions the value changed, with the constraints
+                // they conflict with (as a refused edit names them), when that set can be found.
+                let mut report = k.report.clone();
+                let now = own_values(&k.sketch);
+                let changed: Vec<String> = k
+                    .sketch
+                    .constraints
+                    .iter()
+                    .filter(|c| now.get(&c.id).is_some_and(|v| before.get(&c.id) != Some(v)))
+                    .map(|c| c.id.clone())
+                    .collect();
+                let probed = if changed.is_empty() { Vec::new() } else { cmd::conflict_probe(&k.sketch, &changed) };
+                if !probed.is_empty() && report.folded.is_empty() {
+                    report.failing =
+                        k.sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
+                }
+                let why = report.failure(|f| format!("its constraints would conflict ({f})"));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
@@ -5237,6 +5259,9 @@ impl Session {
             }
             _ => None,
         };
+        // With the history rolled back the features after the marker are not built: a suppress
+        // checks them on the whole history, as a delete does (#3471).
+        let rolled_back_before = (spec.id == "timeline.suppress" && self.doc.marker.is_some()).then(|| (self.doc.clone(), self.model.clone()));
         // Before anything changes: a refusal leaves the session exactly as it was.
         let form_before = (spec.id.starts_with("form.")
             && !matches!(spec.id, "form.prototype.inspect" | "form.prototype.validate" | "form.blend.export"))
@@ -5567,7 +5592,12 @@ impl Session {
                     self.trim_undo_history();
                     self.redo.retain(|step| step.part != part);
                 }
-                if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
+                if let Some((before_doc, before)) = &rolled_back_before {
+                    let failing = cmd::newly_failing_in_history(self, before_doc, before);
+                    if !failing.is_empty() {
+                        v["failing"] = serde_json::json!(failing);
+                    }
+                } else if let Some(worked) = working_before.filter(|worked| !worked.is_empty()) {
                     let failing = cmd::newly_failing_features(self, &worked);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
@@ -6000,6 +6030,7 @@ impl Session {
             plugin_forms_interactive: self.plugin_forms_interactive,
             libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
+            declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: self.easyprint_upload.clone(),
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,
@@ -6243,6 +6274,7 @@ impl Session {
             plugin_forms_interactive: self.plugin_forms_interactive,
             libraries: std::sync::Arc::clone(&self.libraries),
             param_check: self.param_check,
+            declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: None,
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,

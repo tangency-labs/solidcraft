@@ -1092,17 +1092,22 @@ impl PendingChecks {
 struct SavedFaceInfo(Vec<String>, std::collections::BTreeSet<String>, bool, Vec<String>, #[serde(default)] Option<String>);
 
 impl SavedModel {
-    /// The model another build saved, kept up to the first feature whose result this build may
-    /// make otherwise: one whose tag of kernel families and their numbers
-    /// (`kernel::result_versions`) is not this build's, or that has no tag. That feature and every
-    /// one after it lose their states, so [`Model::adopt`] evaluates them again as it does those a
+    /// The model another build saved for `doc`, kept up to the first feature whose result this
+    /// build may make otherwise: one whose tag of kernel families and their numbers
+    /// (`kernel::result_versions`) is not this build's, or that has no tag, or a sketch whose tag
+    /// names no sketch solve (saved before sketches were numbered). That feature and every one
+    /// after it lose their states, so [`Model::adopt`] evaluates them again as it does those a
     /// file left out; the features before keep that build's results, whose fingerprints must
     /// match. `None` when the first feature already differs (nothing to keep) or the records are
     /// not well formed.
     #[must_use]
-    pub fn up_to_first_changed(&self) -> Option<SavedModel> {
+    pub fn up_to_first_changed(&self, doc: &Document) -> Option<SavedModel> {
         let features = self.records.get("features")?.as_array()?;
-        let first = features.iter().position(|r| saved_results(r).is_none()).unwrap_or(features.len());
+        let first = features
+            .iter()
+            .enumerate()
+            .position(|(i, r)| saved_results(r, doc.features.get(i).and_then(|f| required_family(&f.kind))).is_none())
+            .unwrap_or(features.len());
         if first == 0 {
             return None;
         }
@@ -1406,6 +1411,7 @@ impl SavedModel {
                 frame_bodies: Default::default(),
                 dogbones: Default::default(),
                 origin_frames: origin_frames.clone(),
+                origin_failures: Default::default(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
                 sketches: ids("sketches", sketches.len())?.into_iter().filter_map(|i| sketches.get(i).cloned()).collect(),
                 // A world state's alone: a model's own state has none.
@@ -2067,6 +2073,12 @@ impl Model {
                     body.names.cached_construction = construction.get(&key).copied();
                 }
             }
+            // A state saved before its feature's kind named its family (`required_family`) is not
+            // known to be this build's result: never taken as this build's own. Another build's
+            // model, taken only to show at once, keeps it.
+            if fingerprints_match && state.is_some() && lacks_required_family(r, required_family(&f.kind)) {
+                return Err(bad("saved model: results saved before their family was numbered need reevaluation"));
+            }
             let state = state.map(|at| states.get(at).cloned().ok_or_else(|| bad("saved model: state"))).transpose()?;
             if exact
                 && pose_only(f)
@@ -2096,7 +2108,7 @@ impl Model {
                 skipped: r.get("skipped").and_then(Json::as_bool).ok_or_else(|| bad("saved model: skipped"))?,
                 stale: false,
                 fingerprint: prev,
-                results: saved_results(r),
+                results: saved_results(r, required_family(&f.kind)),
                 unkept: state.is_none(),
                 unkept_error: errored && !failed,
                 state: state.unwrap_or_else(|| before.clone()),
@@ -2349,15 +2361,73 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
     )
 }
 
-/// [`lost_records`] read back.
-/// The kernel families a saved feature record's tag names, when it holds for this build
-/// ([`kernel::result_versions::from_tag`]): `None` for a record without one, or another build's.
-fn saved_results(r: &Json) -> Option<kernel::result_versions::Used> {
-    let tag = r.get("results")?.as_object()?;
-    let numbers: Option<Vec<(&str, u64)>> = tag.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect();
-    kernel::result_versions::from_tag(numbers?)
+/// The family every evaluated feature of `kind` names in its tag, for work no routed kernel
+/// operation marks, so a tag saved before it was named leaves it out (an empty tag holds under
+/// every later build): a sketch's solve; Delete Face's face removal; a sheet metal conversion,
+/// which reads a modelled thread as a plain hole by deleting its faces. The evaluation adds it to
+/// each such feature's tag, and a saved record of that kind whose tag leaves it out is not known
+/// to hold ([`saved_results`]), so a design saved before evaluates it again once. One table for
+/// every such kind: add a line here, never a check of its own.
+///
+/// Not covered yet: these kinds still reach solidcore operations that skip [`kernel::which`]
+/// (the crate root re-exports the adapter whole), so they save an empty or partial tag, and a
+/// change to those operations does not reach a design saved before it. Follow-up: the
+/// bypass-class PR, which gives each operation a facade that marks its family and adds the kinds
+/// here.
+/// - `Loft`: `loft_regions_shaped`, `loft_with_rails_shaped`, `loft_along_centerline`.
+/// - `Form`: `nurbs_sheet`, `fitted_nurbs_sheet`, `fitted_nurbs_region_sheet`.
+/// - `SheetBase`, `SheetFlange`, `SheetContour`, `SheetFold`, `SheetUnfold`, `SheetHem`,
+///   `SheetPerforate`, `SheetTab`, `SheetJog`, `SheetBead`: `planar_regions_boolean_with_history`
+///   (and their own geometry in `feature-sheet-metal`, which is no kernel family).
+/// - `Patch`: `patch_edges`, `patch_edges_on_face`, `patch_region`.
+/// - `Stitch`: `stitch`, `sew_touching_traced`, `stitch_split`. `Unstitch`: `unstitch`.
+///   `ReverseNormal`: `reverse_faces`.
+/// - `SurfaceExtrude`, `SurfaceRevolve`, `SurfaceSweep`, `SurfaceLoft`: the sheet facades
+///   (`extrude_sheet`, `revolve_sheet`, `sweep_sheet_with`, `loft_sheet_with_rails`),
+///   `extrude_sheet_tapered`, `extrude_to_next`, `loft_sheet_*`.
+/// - `SurfaceExtend`: `extend`, `extend_surface`. `SurfaceBlend`: `blend_between`.
+/// - `SurfaceBoundary`, `SurfaceNetwork`: `boundary_patch`, `boundary_surface`, `boundary_join`.
+/// - `SurfaceRuled`: `ruled_surface_with`. `SurfaceOffset`: `surfaces::offset_faces`.
+/// - `SurfaceMatch`: `match_surface`. `SurfaceFair`: `fair_faces`. `SurfaceMorph`: `morph_surface`.
+/// - `SurfaceUntrim`: `untrim`. `SurfaceTrim`: `mutual_trim`, `trim_sheet_keep`,
+///   `split_sheet_where_it_cuts`.
+/// - `Split` by a plane: `half_space`, `behind_planes`. `Combine` of bodies apart: `join_apart`,
+///   `union_apart`.
+/// - `MeshConvert`, `MeshReduce`: `mesh_body`, `reduce_mesh`. `Repair`: `repair`.
+pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versions::Family> {
+    use kernel::result_versions::Family;
+    match kind {
+        FeatureKind::Sketch { .. } => Some(Family::Sketch),
+        FeatureKind::DeleteFace { .. }
+        | FeatureKind::SheetConvert { .. }
+        | FeatureKind::SheetSurfaceConvert { .. }
+        | FeatureKind::SheetRecognize { .. } => Some(Family::Offset),
+        _ => None,
+    }
 }
 
+/// Whether the saved record `r` was evaluated (not skipped) under a tag that holds for this build
+/// yet leaves out `required`: saved before its kind named that family.
+fn lacks_required_family(r: &Json, required: Option<kernel::result_versions::Family>) -> bool {
+    let Some(family) = required else { return false };
+    let skipped = r.get("skipped").and_then(Json::as_bool).unwrap_or(false);
+    let tag = r.get("results").and_then(Json::as_object);
+    let numbers: Option<Vec<(&str, u64)>> = tag.and_then(|t| t.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect());
+    !skipped && numbers.and_then(kernel::result_versions::from_tag).is_some_and(|used| !used.has(family))
+}
+
+/// The kernel families a saved feature record's tag names, when it holds for this build
+/// ([`kernel::result_versions::from_tag`]): `None` for a record without one, or another build's,
+/// or one evaluated without naming `required` ([`required_family`]). A record skipped
+/// (suppressed, past the marker) evaluated nothing and needs no family.
+fn saved_results(r: &Json, required: Option<kernel::result_versions::Family>) -> Option<kernel::result_versions::Used> {
+    let tag = r.get("results")?.as_object()?;
+    let numbers: Option<Vec<(&str, u64)>> = tag.iter().map(|(name, v)| v.as_u64().map(|v| (name.as_str(), v))).collect();
+    let used = kernel::result_versions::from_tag(numbers?)?;
+    (!lacks_required_family(r, required)).then_some(used)
+}
+
+/// [`lost_records`] read back.
 fn lost_from(v: &Json) -> Result<Vec<crate::LostProjection>> {
     let refused = || bad("saved model: lost projections");
     let text = |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| s.len() <= MAX_TEXT).map(str::to_owned).ok_or_else(refused);
@@ -2714,13 +2784,13 @@ mod tests {
         let saved = model.saved(&doc).expect("saved model");
 
         // Every tag this build's: nothing evaluated.
-        let taken = Model::adopt(&doc, &saved.up_to_first_changed().expect("kept")).expect("taken");
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
         assert_eq!(taken.last_recomputed, 0);
 
         // That build's fillets were another number: the fillet is evaluated again, the box kept.
         let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
         other.records["features"][1]["results"]["blend"] = json!(version(Family::Blend) + 1);
-        let taken = Model::adopt(&doc, &other.up_to_first_changed().expect("kept up to the fillet")).expect("taken");
+        let taken = Model::adopt(&doc, &other.up_to_first_changed(&doc).expect("kept up to the fillet")).expect("taken");
         assert_eq!(taken.last_recomputed, 1, "only the fillet");
         assert!(taken.results.iter().all(|r| r.error.is_none() && r.results.is_some()));
         let volume = |m: &Model| m.state().bodies.iter().map(|b| b.body.volume_at(1e-3).unwrap_or(0.0)).sum::<f64>();
@@ -2729,7 +2799,367 @@ mod tests {
         // A first feature without a tag leaves nothing to take.
         let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
         untagged.records["features"][0].as_object_mut().expect("record").remove("results");
-        assert!(untagged.up_to_first_changed().is_none());
+        assert!(untagged.up_to_first_changed(&doc).is_none());
+    }
+
+    /// A Delete Face's saved result names the offset family, the family whose number its heals
+    /// raise. One saved before it did (0.62.0 and earlier: Delete Face ran no routed operation, so
+    /// its tag named no offset number and no raise of it ever made the result again) is evaluated
+    /// again once on open, the features before it kept; so is one saved under another offset
+    /// number. The 20 mm box with one edge rounded r2, the round deleted, is the box again.
+    #[test]
+    fn a_saved_delete_face_without_the_offset_family_is_made_again() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("delete face result versions");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        doc.add_feature(
+            FeatureKind::Fillet {
+                faces: Vec::new(),
+                edges: vec![crate::Position(Vec3::new(10.0, 0.0, 20.0))],
+                radius: "2".into(),
+                body: None,
+                style: Default::default(),
+                fit: Default::default(),
+                corner: Default::default(),
+                setbacks: Vec::new(),
+                turn: crate::FilletTurn::Auto,
+                tangent_chain: false,
+                edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
+            },
+            None,
+        )
+        .unwrap();
+        // The round's middle: its axis runs along x at y = 2, z = 18.
+        let on_round = Vec3::new(10.0, 2.0 - std::f64::consts::SQRT_2, 18.0 + std::f64::consts::SQRT_2);
+        doc.add_feature(FeatureKind::DeleteFace { faces: vec![crate::FacePick(on_round)], body: None, heal: true, grow: false }, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let volume = |m: &Model| m.state().bodies.iter().map(|b| b.body.volume_at(1e-6).unwrap_or(0.0)).sum::<f64>();
+        assert!((volume(&model) - 8000.0).abs() < 1e-6, "{}", volume(&model));
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][2]["results"]["offset"], json!(version(Family::Offset)), "{}", saved.records["features"][2]);
+
+        // Saved by this build: nothing evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // Saved before Delete Face named the offset family: it alone is evaluated again, and the
+        // result it makes now names it.
+        let mut untagged = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        untagged.records["features"][2]["results"].as_object_mut().expect("tag").remove("offset");
+        let kept = untagged.up_to_first_changed(&doc).expect("kept up to the Delete Face");
+        assert!(kept.records["features"][1].get("state").is_some() && kept.records["features"][2].get("state").is_none());
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the Delete Face");
+        assert!(taken.results[2].results.is_some_and(|u| u.has(Family::Offset)));
+        assert!((volume(&taken) - 8000.0).abs() < 1e-6, "{}", volume(&taken));
+        // Saved again, it holds: the next open evaluates nothing.
+        let resaved = taken.saved(&doc).expect("saved again");
+        assert_eq!(Model::adopt(&doc, &resaved.up_to_first_changed(&doc).expect("kept")).expect("taken").last_recomputed, 0);
+
+        // Saved under another offset number: evaluated again too.
+        let mut other = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        other.records["features"][2]["results"]["offset"] = json!(version(Family::Offset) + 1);
+        let taken = Model::adopt(&doc, &other.up_to_first_changed(&doc).expect("kept up to the Delete Face")).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the Delete Face");
+
+        // A feature of another kind needs no offset family: the fillet's tag holds without it.
+        assert!(saved.records["features"][1]["results"].get("offset").is_none());
+    }
+
+    /// A box, then a 20 x 20 square sketched beside it and extruded: the sketch's id.
+    fn box_and_extruded_sketch(doc: &mut Document) -> u64 {
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let mut sk = Sketch::new();
+        let p = [Vec2::new(30.0, 0.0), Vec2::new(50.0, 0.0), Vec2::new(50.0, 20.0), Vec2::new(30.0, 20.0)].map(|q| sk.add_point(q, None).unwrap());
+        for k in 0..4 {
+            sk.add_line_pts(p[k], p[(k + 1) % 4], None).unwrap();
+        }
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                thin: None,
+                sketch: crate::SketchId(sketch),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+        sketch
+    }
+
+    /// A sketch's saved result names the sketch solver's number (`Family::Sketch`), so a build
+    /// whose solver gives another result solves it again instead of keeping the saved solve, and
+    /// a design saved before sketches were numbered (an empty tag) has its sketches solved again
+    /// once. Here the saved solve is moved off what this build solves, standing for an older
+    /// solver's. One saved with this build's number keeps its solve. Meanwhile the model is shown
+    /// as saved: taking it as it is never refuses.
+    #[test]
+    fn a_sketch_saved_by_another_solver_is_solved_again() {
+        use kernel::result_versions::{Family, version};
+        let mut doc = Document::new("sketch result versions");
+        let sketch = box_and_extruded_sketch(&mut doc);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+        assert!(model.results[1].results.expect("evaluated here").has(Family::Sketch));
+        assert!(!model.results[0].results.expect("evaluated here").has(Family::Sketch), "only sketches solve");
+        let saved = model.saved(&doc).expect("saved model");
+        assert_eq!(saved.records["features"][1]["results"], json!({"sketch": version(Family::Sketch)}));
+
+        let first_x = |m: &Model| m.state().sketch(sketch).expect("solved").sketch.points[0].pos.x;
+        let here = first_x(&model);
+        // The saved model with its sketch's solve moved, as another solver left it, and `tag`.
+        let older = |tag: Json| {
+            let mut o = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+            for s in o.records["sketches"].as_array_mut().expect("sketches").iter_mut().filter(|s| s["feature"] == json!(sketch)) {
+                let mut sk: Sketch = serde_json::from_value(s["sketch"].clone()).expect("sketch");
+                sk.points[0].pos.x += 1.0;
+                s["sketch"] = serde_json::to_value(&sk).expect("sketch");
+            }
+            o.records["features"][1]["results"] = tag;
+            o
+        };
+
+        // Saved with this build's number: the solve is kept as saved, nothing evaluated.
+        let current = older(json!({"sketch": version(Family::Sketch)}));
+        let taken = Model::adopt(&doc, &current.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+        assert!((first_x(&taken) - (here + 1.0)).abs() < 1e-9);
+
+        // Saved before sketches were numbered, or by another solver: the sketch and what follows
+        // it are evaluated again, the box before it kept.
+        for tag in [json!({}), json!({"sketch": version(Family::Sketch) + 1})] {
+            let o = older(tag.clone());
+            let kept = o.up_to_first_changed(&doc).expect("kept up to the sketch");
+            assert!(kept.records["features"][0].get("state").is_some() && kept.records["features"][1].get("state").is_none(), "{tag}");
+            let taken = Model::adopt(&doc, &kept).expect("taken");
+            assert_eq!(taken.last_recomputed, 2, "the sketch and the extrusion: {tag}");
+            assert!((first_x(&taken) - here).abs() < 1e-9, "solved by this build: {tag}");
+            assert!(taken.results.iter().all(|r| r.error.is_none() && r.results.is_some_and(|u| u.has(Family::Sketch) == (r.id == sketch))));
+            // An older tag is no reason to refuse the model as it was saved.
+            let shown = Model::adopt_from_another_build(&doc, &o).expect("shown as saved");
+            assert_eq!(shown.last_recomputed, 0);
+            assert!((first_x(&shown) - (here + 1.0)).abs() < 1e-9);
+            if tag == json!({}) {
+                // Saved before sketches were numbered: never taken as this build's own model.
+                assert!(Model::adopt(&doc, &o).is_err());
+            } else {
+                assert_eq!(Model::adopt(&doc, &o).expect("adopted").results[1].results, None, "{tag}: not known to hold");
+            }
+        }
+
+        // A sketch suppressed or past the marker solved nothing: it needs no sketch number.
+        let sketch_family = Some(Family::Sketch);
+        assert!(saved_results(&json!({"results": {}, "skipped": true}), sketch_family).is_some());
+        assert!(saved_results(&json!({"results": {}, "skipped": false}), sketch_family).is_none());
+        assert!(saved_results(&json!({"results": {}, "skipped": false}), None).is_some());
+    }
+
+    /// Delete Face and the sheet metal conversions (which read a modelled thread through a plate
+    /// as a plain hole by deleting its faces) remove faces through no routed operation, so their
+    /// tags name the offset family whatever they ran (`required_family`). A save from before, with
+    /// no offset in the tag, is evaluated again once by the rebuild and never taken as this build's
+    /// own model, while the window still shows it as saved.
+    #[test]
+    fn delete_face_and_sheet_conversions_name_the_offset_family() {
+        use kernel::result_versions::{Family, version};
+        let block = |doc: &mut Document, size: [&str; 3]| {
+            doc.add_feature(
+                FeatureKind::Box {
+                    corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                    length: size[0].into(),
+                    width: size[1].into(),
+                    height: size[2].into(),
+                    centred: false,
+                    operation: Operation::NewBody,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let mut opened = Document::new("delete face");
+        block(&mut opened, ["20", "20", "20"]);
+        opened
+            .add_feature(
+                FeatureKind::DeleteFace { faces: vec![crate::FacePick(Vec3::new(10.0, 10.0, 20.0))], body: None, heal: false, grow: false },
+                None,
+            )
+            .unwrap();
+        let mut plate = Document::new("recognized plate");
+        block(&mut plate, ["60", "40", "2"]);
+        let mut first = Model::new();
+        first.evaluate(&plate);
+        let body = crate::BodyName(first.state().bodies[0].name.clone());
+        plate.add_feature(FeatureKind::SheetRecognize { body, face: None, skip: Vec::new(), bends: Vec::new(), rule: None }, None).unwrap();
+
+        for doc in [&opened, &plate] {
+            let mut model = Model::new();
+            model.evaluate(doc);
+            assert!(
+                model.results.iter().all(|r| r.error.is_none()),
+                "{}: {:?}",
+                doc.name,
+                model.results.iter().map(|r| &r.error).collect::<Vec<_>>()
+            );
+            assert!(model.results[1].results.expect("evaluated here").has(Family::Offset), "{}", doc.name);
+            let saved = model.saved(doc).expect("saved model");
+            assert_eq!(saved.records["features"][1]["results"]["offset"], json!(version(Family::Offset)), "{}", doc.name);
+            assert_eq!(Model::adopt(doc, &saved.up_to_first_changed(doc).expect("kept")).expect("taken").last_recomputed, 0);
+
+            // As 0.62.0 saved it: the tag leaves offset out.
+            let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+            let tag = older.records["features"][1]["results"].as_object_mut().expect("tag");
+            tag.remove("offset");
+            let kept = older.up_to_first_changed(doc).expect("kept up to it");
+            assert!(kept.records["features"][0].get("state").is_some() && kept.records["features"][1].get("state").is_none(), "{}", doc.name);
+            let taken = Model::adopt(doc, &kept).expect("taken");
+            assert_eq!(taken.last_recomputed, 1, "{}: only it is made again", doc.name);
+            assert!(taken.results[1].results.is_some_and(|u| u.has(Family::Offset)));
+            assert!(Model::adopt(doc, &older).is_err(), "{}: not this build's own model", doc.name);
+            assert_eq!(Model::adopt_from_another_build(doc, &older).expect("shown as saved").last_recomputed, 0);
+        }
+    }
+
+    /// A 3D sketch whose 3D wire solve failed in a 0.62.0 save (`report.wires.ok` not `true`, an
+    /// empty result tag) does not stand across builds in `up_to_first_changed`: its tag names no
+    /// sketch solve, so opening re-solves it with this solver while keeping the features before
+    /// it. One saved by this build keeps its solve, failed or not: the same solver fails it the
+    /// same way, and a solver fix raises the sketch number.
+    #[test]
+    fn another_builds_failing_3d_sketch_state_does_not_stand_on_open() {
+        use solidcraft_sketch::{WireConstraintKind, WireSpace};
+
+        let build_filleted_3d_sketch = || {
+            let mut sk = Sketch::new();
+            let p0 = Vec3::new(0.0, 0.0, -20.0);
+            let p1 = Vec3::new(0.0, 0.0, -10.0);
+            let p2 = Vec3::new(20.0, 0.0, -10.0);
+            let l0 = sk.add_drawn_wire_in(&[p0, p1], WireSpace::Component).unwrap();
+            let l1 = sk.add_drawn_wire_in(&[p1, p2], WireSpace::Component).unwrap();
+            sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+            for (r, pos) in [(format!("{l0}.start"), p0), (format!("{l0}.end"), p1), (format!("{l1}.end"), p2)] {
+                let wp = sk.wire_point(&r).unwrap();
+                sk.add_wire_constraint(WireConstraintKind::Fix { p: wp, at: pos, exprs: Default::default() }).unwrap();
+            }
+            let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+            sk.add_wire_dimension(WireConstraintKind::Radius { arc: done.arc.clone(), value: 3.0 }, None, false).unwrap();
+            (sk, done.arc)
+        };
+
+        let (sk, arc_id) = build_filleted_3d_sketch();
+        let mut doc = Document::new("failing 3d sketch");
+        doc.add_feature(
+            FeatureKind::Box {
+                corner: [crate::Expr::from("0"), crate::Expr::from("0"), crate::Expr::from("0")],
+                length: "20".into(),
+                width: "20".into(),
+                height: "20".into(),
+                centred: false,
+                operation: Operation::NewBody,
+                turn: None,
+            },
+            None,
+        )
+        .unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).expect("saved model");
+
+        // Healthy 3D sketch: kept by up_to_first_changed, nothing re-evaluated.
+        let taken = Model::adopt(&doc, &saved.up_to_first_changed(&doc).expect("kept")).expect("taken");
+        assert_eq!(taken.last_recomputed, 0);
+
+        // Simulate a 0.62.0 save where the 3D wire solve failed (warning + wires.ok == false + stale
+        // arc coordinates, while keeping an empty `results` tag).
+        let mut failing = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+        for sk_rec in failing.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(sk_id) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+                sk_rec["report"]["wires"]["failing"] = json!(["k5"]);
+                for w in sk_rec["sketch"]["wires"].as_array_mut().unwrap() {
+                    if w["id"].as_str() == Some(arc_id.as_str()) {
+                        for pt in w["fit"].as_array_mut().unwrap() {
+                            for coord in pt.as_array_mut().unwrap() {
+                                *coord = json!(coord.as_f64().unwrap() + 5.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        failing.records["features"][1]["warning"] = json!("the 3D sketch constraints conflict (k5)");
+
+        // Saved by this build's solver, the failure stands: the same solver fails it again.
+        let same_solver = failing.up_to_first_changed(&doc).expect("kept");
+        assert!(same_solver.records["features"][1].get("state").is_some());
+
+        failing.records["features"][1]["results"] = json!({});
+        let kept = failing.up_to_first_changed(&doc).expect("keeps box before failing sketch");
+        assert!(kept.records["features"][0].get("state").is_some());
+        assert!(kept.records["features"][1].get("state").is_none());
+
+        let taken = Model::adopt(&doc, &kept).expect("taken");
+        assert_eq!(taken.last_recomputed, 1, "only the failing 3D sketch is evaluated again");
+        let taken_state = taken.state();
+        let solved_sk = taken_state.sketch(sk_id).expect("sketch");
+        let rep = solved_sk.report.wires.as_ref().expect("wire report");
+        assert!(rep.ok && rep.dof == 0, "{rep:?}");
+        assert!(taken.result(sk_id).unwrap().warning.is_none());
+        let expected_fit = model.state().sketch(sk_id).unwrap().sketch.wires.iter().find(|w| w.id == arc_id).unwrap().fit.clone();
+        let actual_fit = solved_sk.sketch.wires.iter().find(|w| w.id == arc_id).unwrap().fit.clone();
+        assert_eq!(actual_fit.len(), expected_fit.len());
+        for (a, e) in actual_fit.iter().zip(&expected_fit) {
+            assert!(a.dist(*e) < 1e-6, "arc fit point mismatch: {a:?} vs {e:?}");
+        }
+
+        // A failing 3D sketch at index 0 leaves nothing to keep.
+        let (sk_only, _) = build_filleted_3d_sketch();
+        let mut first_doc = Document::new("failing first 3d sketch");
+        let first_sk_id =
+            first_doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk_only }, None).unwrap();
+        let mut first_model = Model::new();
+        first_model.evaluate(&first_doc);
+        let mut first_saved = first_model.saved(&first_doc).expect("saved");
+        for sk_rec in first_saved.records["sketches"].as_array_mut().unwrap() {
+            if sk_rec["feature"].as_u64() == Some(first_sk_id) {
+                sk_rec["report"]["wires"]["ok"] = json!(false);
+            }
+        }
+        first_saved.records["features"][0]["results"] = json!({});
+        assert!(first_saved.up_to_first_changed(&first_doc).is_none());
     }
 
     /// A saved model from before the face list, opened with Certify geometry off, names the

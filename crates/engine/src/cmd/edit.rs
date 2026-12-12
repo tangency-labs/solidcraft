@@ -243,7 +243,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "feature: id|name, set: {fields to change, merged into the feature's definition as timeline.inspect returns it, \
          e.g. {\"extent\": {\"distance\": \"30\"}} (extrude), {\"angle\": \"90 deg\"} (revolve); \
          a dotted key names a nested field ({\"plane.distance\": \"8 mm\"} = {\"plane\": {\"distance\": \"8 mm\"}}); \
-         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
+         expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
@@ -749,6 +749,9 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Features that work now; any of them failing after the delete is reported (a later
     // feature that names a deleted body, #267).
     let worked = super::working_features(s);
+    // With the history rolled back, the features after the marker are not built, so they are
+    // checked on the whole history (#3471, as `selection.delete` checks them).
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
@@ -799,7 +802,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
-    let failing = super::newly_failing_features(s, &worked);
+    let failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
     let out = TimelineDeleteResult {
         deleted: gone,
         joints: (!joints.is_empty()).then_some(joints),
@@ -1869,6 +1875,7 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("step", "the imported STEP text"),
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
+            ("records", "the imported B-rep records (a linked design's bodies)"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -1891,14 +1898,26 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = feature_id(s, p.get("feature"), cmd)?;
     let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
-    let mut def = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
+    // An import's B-rep records (a linked design's bodies) are its whole geometry: hundreds of MB
+    // as JSON for a large linked assembly. They are taken out before serialising, not after.
+    let without_records = match &f.kind {
+        FeatureKind::Import { records: Some(_), .. } => {
+            let mut light = f.clone();
+            if let FeatureKind::Import { records, .. } = &mut light.kind {
+                *records = None;
+            }
+            Some(light)
+        }
+        _ => None,
+    };
+    let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     if let Some(o) = def.as_object_mut() {
         for k in NOT_EDITABLE {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() {
+            if o.remove(*k).is_some() || (*k == "records" && without_records.is_some()) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
@@ -2023,6 +2042,18 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let id = feature_id(s, p.get("feature"), cmd)?;
     let set = p.get("set").filter(|v| v.is_object()).ok_or_else(|| bad(cmd, "`set` must be an object of fields"))?;
     let f = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
+    // A feature's name, its suppression and the component that holds it are not its definition:
+    // their own commands change them, with their checks (a name taken, a feature others read).
+    // One given at the value it has is no change.
+    for (field, now, command) in [
+        ("name", Value::from(f.name.as_str()), "timeline.rename"),
+        ("suppressed", Value::from(f.suppressed), "timeline.suppress"),
+        ("component", Value::from(f.component), "component.move_features"),
+    ] {
+        if set.get(field).is_some_and(|given| *given != now) {
+            return Err(bad(cmd, format!("an edit does not change a feature's `{field}`: {command} does")));
+        }
+    }
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
@@ -2047,6 +2078,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     refuse_hole_clearance_edit(&set, &f.kind, cmd)?;
     let set = hole_position_expressions(set, &f.kind);
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
+    // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
+    let align = matches!(f.kind, FeatureKind::Align { .. });
+    let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };
+    let repick_align =
+        align && (align_picks.iter().any(Option::is_some) || super::features_more::ALIGN_WAY_KEYS.iter().any(|k| set.get(k).is_some()));
     // A Frame Member's corner entry may give a Flip, input only: saved as an order below, as `frame.member` saves it.
     let mut flips = Vec::new();
     if matches!(f.kind, FeatureKind::FrameMember { .. }) {
@@ -2107,6 +2143,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the feature type cannot change"));
     }
     keeps_source(&f.kind, &nf.kind, cmd)?;
+    if repick_align {
+        super::features_more::repick_align(s, id, nf.component, &f.kind, &mut nf.kind, align_picks)?;
+    }
     // An Endplate Connector's mark, variant and ends are checked against the other types and the
     // model by its command, so only a redefine changes them.
     if let (
@@ -2991,6 +3030,7 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
                 .chain(&on.dimensions)
                 .chain(&on.balloons)
                 .chain(&on.notes)
+                .chain(&on.tables)
                 .filter(|object| d.has_object(**object))
                 .take(MAX_SELECTION + 1)
                 .map(|object| Sel::Drawing { drawing: open, object: *object })
