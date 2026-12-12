@@ -22,8 +22,11 @@ winit = { version = "0.30", default-features = false, features = ["rwh_06", "way
 
 # The runner (native only: in a browser the page runs the loop). Its input; winit's own platform
 # features come from it.
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "ios")))'.dependencies]
 egui-winit = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "links", "serde", "wayland", "x11"] }
+# iPadOS: no Wayland or X11 (their clipboard crates don't build there).
+[target.'cfg(target_os = "ios")'.dependencies]
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "links", "serde"] }
 
 [dev-dependencies]
 # Native backends, so the example opens a window (the app picks its own).

@@ -166,11 +166,13 @@ required-features = ["raytrace-cpu"]
 # Component-model sandbox; no WASI, cache deserialization, network or process imports.
 craft-plugin-wasm = { workspace = true, optional = true }
 
-[target.'cfg(any(unix, windows))'.dependencies]
+[target.'cfg(any(windows, all(unix, not(target_os = "ios"))))'.dependencies]
 # Every shipped app ships stripped and carries a symbol index for its crash reports instead
 # (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
-# demangle the names it holds.
+# demangle the names it holds. Not on iOS: backtrace 0.3.77's dyld calls are macOS-only in libc.
 backtrace = "0.3"
+
+[target.'cfg(any(unix, windows))'.dependencies]
 flate2 = "1"
 rustc-demangle = "0.1"
 # Shared GitHub fetches for plugin installation and desktop updates. `win-system-proxy` lets the

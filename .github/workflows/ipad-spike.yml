@@ -1,5 +1,6 @@
-# Throwaway iPadOS spike (branch spike/ipad-native only, never on PRs or main): how far does the
-# desktop app get when compiled for iOS? Collects every compile error with --keep-going.
+# Throwaway iPadOS spike (branch spike/ipad-native only, never on PRs or main).
+# Run 2: build the minimal iOS host (apps/solidcraft-ios) for the iPad simulator, run it, screenshot it;
+# and read (GET only) what App Store Connect already has for an iPad build.
 name: iPad spike
 
 on:
@@ -10,54 +11,60 @@ permissions:
   contents: read
 
 jobs:
-  ios-check:
-    name: iOS check ${{ matrix.target }}
+  asc-probe:
+    name: App Store Connect (read-only)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Probe
+        env:
+          MAS_API_KEY_ID: ${{ secrets.MAS_API_KEY_ID }}
+          MAS_API_KEY_P8: ${{ secrets.MAS_API_KEY_P8 }}
+          MAS_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          k="$RUNNER_TEMP/k.p8"; (umask 077 && printf '%s\n' "$MAS_API_KEY_P8" >"$k")
+          sudo ln -sf "$(command -v openssl)" /usr/bin/openssl 2>/dev/null || true
+          python3 -I apps/solidcraft-ios/asc_probe.py "$k" "$MAS_API_KEY_ID" "$MAS_API_ISSUER"
+          rm -f "$k"
+
+  ios-sim:
+    name: iPad simulator run
     runs-on: blacksmith-6vcpu-macos-15
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-ios, aarch64-apple-ios-sim]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
-          targets: ${{ matrix.target }}
-      - name: Toolchain
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphonesimulator --show-sdk-version
-          rustc -vV
-      - name: Check core crates one by one
+          targets: aarch64-apple-ios-sim, aarch64-apple-ios
+      - name: Build for the simulator
+        run: cargo build --profile profiling --target aarch64-apple-ios-sim -p solidcraft-ios --message-format short 2>&1 | grep -v "^ *Compiling" | tail -80
+      - name: Build for a device (link test)
         continue-on-error: true
+        run: cargo build --profile profiling --target aarch64-apple-ios -p solidcraft-ios --message-format short 2>&1 | grep -v "^ *Compiling" | tail -40
+      - name: Bundle and run in an iPad simulator
         run: |
-          mkdir -p logs
-          for p in solidcraft-engine solidcraft-engine-app solidcraft-viewport-gpu solidcraft-ui-egui craft-plugin-wasm solidcraft-cli; do
-            echo "== $p"
-            if cargo check --target ${{ matrix.target }} -p "$p" --message-format short >"logs/$p.log" 2>&1; then
-              echo "OK $p" | tee -a logs/summary.txt
-            else
-              echo "FAIL $p" | tee -a logs/summary.txt
-              grep -E '^(error|warning: build failed)|error\[' "logs/$p.log" | head -40
-            fi
+          mkdir -p out
+          ls -la target/aarch64-apple-ios-sim/profiling/solidcraft-ios
+          apps/solidcraft-ios/bundle.sh target/aarch64-apple-ios-sim/profiling/solidcraft-ios out/SolidCraft.app iphonesimulator
+          codesign --force --sign - out/SolidCraft.app
+          xcrun simctl list devices available | grep -i ipad | tee out/devices.txt
+          UDID=$(xcrun simctl list devices available | grep -i "iPad Pro" | head -1 | grep -oE '[0-9A-F-]{36}')
+          [ -n "$UDID" ] || UDID=$(xcrun simctl list devices available | grep -i "iPad" | head -1 | grep -oE '[0-9A-F-]{36}')
+          echo "UDID=$UDID"
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" out/SolidCraft.app
+          xcrun simctl launch --console-pty --terminate-running-process "$UDID" io.tangencylabs.solidcraft >out/console.txt 2>&1 &
+          for t in 20 60 120; do
+            sleep $(( t == 20 ? 20 : (t == 60 ? 40 : 60) ))
+            xcrun simctl io "$UDID" screenshot "out/shot-${t}s.png" || true
           done
-      - name: Check the app (mas features), every error
-        continue-on-error: true
-        run: |
-          cargo check --keep-going --target ${{ matrix.target }} -p solidcraft --no-default-features \
-            --features solidcore,profile,mesh-convert,cadir,mas --message-format short >logs/app.log 2>&1 \
-            && echo "OK app" | tee -a logs/summary.txt || echo "FAIL app" | tee -a logs/summary.txt
-          grep -E '^[^ ]+:[0-9]+:[0-9]+: error|^error' logs/app.log | sort | uniq | head -300
-      - name: Build the app binary (link test)
-        continue-on-error: true
-        run: |
-          cargo build --target ${{ matrix.target }} -p solidcraft --no-default-features \
-            --features solidcore,profile,mesh-convert,cadir,mas --message-format short >logs/app-build.log 2>&1 \
-            && echo "OK app-build" | tee -a logs/summary.txt || echo "FAIL app-build" | tee -a logs/summary.txt
-          tail -60 logs/app-build.log
+          xcrun simctl spawn "$UDID" launchctl list | grep -i solidcraft || echo "app process not listed (exited or crashed?)"
+          cat out/console.txt | tail -80
+          ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -i solidcraft && cp ~/Library/Logs/DiagnosticReports/*SolidCraft* out/ 2>/dev/null || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ios-logs-${{ matrix.target }}
-          path: logs/
+          name: ipad-sim
+          path: out/
