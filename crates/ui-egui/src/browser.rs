@@ -23,6 +23,8 @@ mod occurrence_gizmo_tests;
 mod model;
 
 mod features;
+mod manufacturing_intent;
+pub(crate) use manufacturing_intent::{Pick as IntentPick, item_items as intent_item_items};
 mod point_clouds;
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
@@ -430,6 +432,9 @@ pub struct TreeState {
     pub picked_canvases: Vec<u64>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
+    /// The manufacturing intent item picked in the tree: its overlay is drawn highlighted and its
+    /// panel is open.
+    pub(crate) picked_intent: Option<IntentPick>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
     pub picked_links: Vec<usize>,
     /// Folders picked in the feature history (features use the engine selection).
@@ -2242,6 +2247,7 @@ pub(crate) fn cancel_content_drag(ctx: &egui::Context, session: u64) {
 pub(crate) fn editors(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::browser_prompts::capture_prompt(app, ui.ctx());
     crate::browser_canvas::panel(app, ui.ctx());
+    manufacturing_intent::panel(app, ui.ctx());
     point_clouds::panel(app, ui.ctx());
     crate::sketch_attachment_ui::panel(app, ui.ctx());
 }
@@ -2469,6 +2475,8 @@ fn component_rows_inner(
         // The design's joints head the tree: in a hybrid design part and assembly features share
         // one history, so the folder can't sit between them.
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
+        // Next to Joints: intent items are records, not features.
+        manufacturing_intent::rows(app, rows, d, acts);
         if !searching {
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
@@ -2906,6 +2914,25 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
             app.design_properties = None;
         } else {
             app.start("document.metadata");
+        }
+    }
+    // The design's setups and the active one: saved with the design (#21070).
+    let manufacturing = format!(
+        "{}: {}",
+        solidcraft_ui_text::tr_by_id("ui.intent.manufacturing"),
+        app.session.doc.active_setup().map_or_else(|| solidcraft_ui_text::tr_by_id("ui.intent.setup_none").to_string(), |s| s.name.clone())
+    );
+    if node_row(
+        rows,
+        Spec { key: "manufacturing_settings", ..Default::default() },
+        Row { depth: depth + 1, icon: "settings", label: &manufacturing, ..Default::default() },
+    )
+    .clicked
+    {
+        if app.manufacturing_settings.is_some() {
+            crate::manufacturing_settings::close(app);
+        } else {
+            crate::manufacturing_settings::open(app);
         }
     }
 }

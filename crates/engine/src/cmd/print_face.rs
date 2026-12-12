@@ -146,12 +146,26 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
     }
 }
 
+/// [`lay_on_print_faces_with`] where the export added no bodies.
+#[cfg(test)]
+pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)]) -> Laid {
+    lay_on_print_faces_with(s, state, bodies, parts, &[])
+}
+
 /// Lay the bodies of `state` named in `bodies` (all of them when it is empty) on their print faces.
 /// The bodies that are parts of one 3MF object (`parts`, `objects: component`) move together, so
 /// the object keeps its shape: turning one part on its own would pull it out of the rest. The
 /// object is laid on the print face of its one part that has one (#27495); with print faces on
 /// several of its parts none says which way is down, and the object stays as it lies.
-pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)]) -> Laid {
+/// Each `(added, host)` body an export added (a manufacturing intent's floor) moves with its host,
+/// so the two stay together.
+pub(super) fn lay_on_print_faces_with(
+    s: &Session,
+    state: &mut ModelState,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    hosts: &[(String, String)],
+) -> Laid {
     let mut laid = Laid::default();
     // Each move: the bodies it turns, the one whose print face it is, and the transform.
     let mut moves: Vec<(Vec<usize>, usize, [[f64; 4]; 4])> = Vec::new();
@@ -194,6 +208,17 @@ pub(super) fn lay_on_print_faces(s: &Session, state: &mut ModelState, bodies: &[
                 "`{}` was exported as it lies: it is a part of the object `{object}`, which keeps its shape and has print faces on several parts",
                 b.name
             ));
+        }
+    }
+    // What an export added to a body moves with it, and with the object that body is a part of.
+    for (added, host) in hosts {
+        let (Some(h), Some(i)) = (state.bodies.iter().position(|b| &b.name == host), state.bodies.iter().position(|b| &b.name == added)) else {
+            continue;
+        };
+        if let Some((together, ..)) = moves.iter_mut().find(|(together, ..)| together.contains(&h))
+            && !together.contains(&i)
+        {
+            together.push(i);
         }
     }
     for (together, with_face, m) in moves {

@@ -1100,7 +1100,11 @@ pub(crate) fn export(app: &mut SolveApp, path: &str, params: Value, status_error
 fn say_export(app: &mut SolveApp, request: &Request, r: &Result<Value, String>) {
     let Kind::Export { status_error } = request.kind else { return };
     match r {
-        Ok(result) => crate::toolbar::exported(app, &request.path, result),
+        Ok(result) => {
+            crate::toolbar::exported(app, &request.path, result);
+            // What the file says about manufacturing intent, when it was asked for.
+            crate::export_intent::noted(app, &request.command().1);
+        }
         Err(e) if status_error => app.set_status(e.clone(), true),
         Err(_) => {}
     }

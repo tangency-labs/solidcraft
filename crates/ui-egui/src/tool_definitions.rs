@@ -190,6 +190,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Gusset { .. }
         | Kind::FramePlate { .. }
         | Kind::CapturePosition { .. }
+        | Kind::Intent(_)
         | Kind::Appearance { .. }
         | Kind::Motion { .. }
         | Kind::Package(_)

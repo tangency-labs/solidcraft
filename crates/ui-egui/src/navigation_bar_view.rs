@@ -641,6 +641,11 @@ fn display_menu(app: &SolveApp) -> Menu {
     let mut browser = row("browser_tree", tr!(app, "cmd.view_browser"), "list", "view:browser_tree", crate::browser::panel_open(app));
     browser.tip = Some(tr!(app, "help.view.browser").to_owned());
     entries.push(browser);
+    // Manufacturing intent (#21070): every visible item that applies in the design's mode, drawn
+    // over the model whatever tool is open.
+    let mut intent = row("intent_shown", tr!(app, "ui.intent.show"), "select", "view:intent_shown", app.intent_shown.get());
+    intent.tip = Some(tr!(app, "ui.intent.show_help").to_owned());
+    entries.push(intent);
     // The History timeline bar closes from its own host menu too, so keep a toggle here (#25216).
     let mut timeline = row("timeline", tr!(app, "cmd.view_timeline"), "list", "view:timeline", crate::timeline::panel_open(app));
     timeline.tip = Some(tr!(app, "help.view.timeline").to_owned());
@@ -701,6 +706,9 @@ fn display_pick(app: &mut SolveApp, item: &str) {
         }
         "browser_tree" => {
             let _ = app.run("view.browser", json!({}));
+        }
+        "intent_shown" => {
+            let _ = app.run("intent.show", json!({}));
         }
         "timeline" => {
             let _ = app.run("view.timeline", json!({}));

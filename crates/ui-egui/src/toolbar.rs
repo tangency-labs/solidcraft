@@ -1288,6 +1288,8 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
             params["format"] = json!(format);
         }
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
+        // With the view's Show manufacturing intent on, the file matches the screen.
+        crate::export_intent::with_export_intent(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
         // Written on the file worker. A refused export says why on the status line (`run`

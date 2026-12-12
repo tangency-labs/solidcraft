@@ -42,6 +42,7 @@ pub mod fuzz;
 pub mod generator;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpg;
+pub mod intent;
 pub mod licences;
 mod mesh_lines;
 pub mod occurrences;
@@ -7801,11 +7802,13 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         markup_images,
         linked_bodies_left_out,
         container_generator,
+        manufacturing_intent,
         kernel,
         // The names of deleted features change only with the features.
         deleted_feature_names: _,
     } = a;
     *plugin_data == b.plugin_data
+        && *manufacturing_intent == b.manufacturing_intent
         && *plugin_data_omissions == b.plugin_data_omissions
         && *markup_images == b.markup_images
         && *linked_bodies_left_out == b.linked_bodies_left_out

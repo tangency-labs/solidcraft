@@ -82,6 +82,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("feature-shaft-spline", Class::Layer(1)),
     ("feature-mesh-fit", Class::Layer(1)),
     ("feature-plastic", Class::Layer(1)),
+    // print bridges: the one-layer floors a hole needs, found on a record through the kernel interface
+    ("feature-print-bridges", Class::Layer(1)),
     // weld symbols and their drawing, on geom's shapes; spot, seam and projection weld bodies through the kernel adapter
     ("feature-weld", Class::Layer(1)),
     // the older wrapper over solidcore, which the adapter still calls for the families not yet on solidcore-ops
@@ -195,6 +197,7 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["kernel", "feature-holes"],
     &["kernel", "feature-mesh-fit"],
     &["kernel", "feature-plastic"],
+    &["kernel", "feature-print-bridges"],
     &["kernel", "feature-shaft-spline"],
     &["kernel", "feature-sheet-metal"],
     &["kernel", "feature-weld"],

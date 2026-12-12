@@ -541,6 +541,187 @@ fn a_double_toggle_of_the_browser_tree_leaves_it_open() {
     assert!(crate::browser::panel_open(&h.app), "the tree is open again");
 }
 
+/// The Design ribbon's Manufacturing group, the View menu and the Browser's eye are one setting:
+/// `intent.show` sets and toggles it, and Setups... opens Document Settings, Manufacturing, while a
+/// programmatic `intent.setups` opens nothing.
+#[test]
+fn the_manufacturing_group_shows_intent_and_opens_the_setups_without_a_dialog_from_a_call() {
+    let mut h = Harness::new();
+    assert!(!h.app.intent_shown.get());
+    h.app.run("intent.show", json!({})).unwrap();
+    assert!(h.app.intent_shown.get(), "no parameter toggles it on");
+    h.app.run("intent.show", json!({"visible": false})).unwrap();
+    assert!(!h.app.intent_shown.get(), "visible: false hides it");
+    h.app.run("intent.show", json!({"visible": true})).unwrap();
+    assert!(h.app.intent_shown.get(), "visible: true shows it");
+    assert!(h.app.run("intent.show", json!({"nope": 1})).is_err(), "an unknown key is refused");
+    // A call reads the setups and opens no window; the ribbon's button opens the window.
+    let answer = h.app.run("intent.setups", json!({})).unwrap();
+    assert!(answer.get("setups").is_some(), "{answer}");
+    assert!(h.app.manufacturing_settings.is_none(), "a call opens no window");
+    h.app.start("intent.setups");
+    assert!(h.app.manufacturing_settings.is_some(), "Setups... opens the Manufacturing window");
+}
+
+/// A plate with a counterbore opening downwards, printed with +Z up, and an FDM setup: one print
+/// bridge. Returns its first face, as `intent.list` names it.
+fn plate_with_a_bridge(h: &mut Harness) -> String {
+    h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+    h.app
+        .run(
+            "solid.hole",
+            json!({"diameter": 6, "type": "counterbore", "cb_diameter": 11, "cb_depth": 4, "position": [15, 15, 0], "direction": [0, 0, 1]}),
+        )
+        .unwrap();
+    h.app.run("intent.setup.add", json!({"name": "FDM", "process": "fdm"})).unwrap();
+    let items = h.app.run("intent.list", json!({})).unwrap();
+    items["items"][0]["target"][0].as_str().unwrap_or_default().to_string()
+}
+
+/// A manufacturing intent item is picked in the Browser, has an item menu of its own (state, style,
+/// Delete: each an `intent.set`, never a dialog) and shows its style; the Print bridges tool can set
+/// the style of each pick too.
+#[test]
+fn an_intent_item_has_its_own_menu_style_and_pick() {
+    use crate::context_menu::{Target, items, run_item};
+    let mut h = Harness::new();
+    let face = plate_with_a_bridge(&mut h);
+    let entry = crate::dialogs_intent::computed(&h.app).entries[0].clone();
+    let pick = crate::browser::IntentPick::of(&entry);
+    assert_eq!((pick.kind.as_str(), pick.face.as_str()), ("print_bridge", face.as_str()));
+    let target = Target::IntentItem { kind: pick.kind.clone(), body: pick.body.clone(), face: pick.face.clone() };
+    // The menu: the three states, the two styles, Show/Hide and Delete, as `intent.set` calls.
+    let menu = items(&h.app, &target);
+    let labels: Vec<&str> = menu.iter().filter(|i| !i.is_sep()).map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["Auto", "On", "Off", "Criss-cross", "Floor", "Show/Hide", "Delete"], "{labels:?}");
+    assert!(menu.iter().filter(|i| !i.is_sep()).all(|i| i.id == "intent.set" && i.params.is_some()));
+    let checked = |menu: &[crate::ui_kit::Item], label: &str| menu.iter().find(|i| i.label == label).and_then(|i| i.checked);
+    assert_eq!((checked(&menu, "Auto"), checked(&menu, "Criss-cross"), checked(&menu, "Floor")), (Some(true), Some(true), Some(false)));
+    assert!(!menu.iter().find(|i| i.label == "Delete").is_some_and(|i| i.enabled), "nothing is saved for it yet: nothing to delete");
+    // Floor, then Off, through the menu: the item says so, and no dialog opens.
+    let floor = menu.iter().find(|i| i.label == "Floor").unwrap().clone();
+    run_item(&mut h.app, &floor, egui::pos2(0.0, 0.0));
+    let listed = h.app.run("intent.list", json!({})).unwrap();
+    assert_eq!(listed["items"][0]["style"], "floor", "{listed}");
+    let menu = items(&h.app, &target);
+    let off = menu.iter().find(|i| i.label == "Off").unwrap().clone();
+    run_item(&mut h.app, &off, egui::pos2(0.0, 0.0));
+    let listed = h.app.run("intent.list", json!({})).unwrap();
+    assert_eq!((listed["items"][0]["state"].as_str(), listed["items"][0]["style"].as_str()), (Some("off"), Some("floor")), "{listed}");
+    assert!(h.app.dialog.is_none() && h.app.tool.is_none(), "the menu runs commands and opens nothing");
+    // Delete forgets the choices: auto and the default style again.
+    let menu = items(&h.app, &target);
+    let delete = menu.iter().find(|i| i.label == "Delete").unwrap().clone();
+    assert!(delete.enabled);
+    run_item(&mut h.app, &delete, egui::pos2(0.0, 0.0));
+    let listed = h.app.run("intent.list", json!({})).unwrap();
+    assert_eq!((listed["items"][0]["state"].as_str(), listed["items"][0]["style"].as_str()), (Some("auto"), Some("criss_cross")), "{listed}");
+    // The Print bridges tool takes a style for each pick: Keep sends none, the others send theirs.
+    let value = |style| crate::dialogs_intent::style_value(&h.app, &crate::dialogs_intent::Intent { state: 0, style });
+    assert_eq!(
+        (value(0), value(1), value(2)),
+        (None, Some(json!({"mode": "fdm", "text": "criss_cross"})), Some(json!({"mode": "fdm", "text": "floor"})))
+    );
+    // A pick of the Browser row is remembered, and an item that is gone lets it go.
+    h.app.tree.picked_intent = Some(pick);
+    assert!(h.app.tree.picked_intent.is_some());
+}
+
+/// The item panel is a floating card: a modal dialog opening closes it, so it never draws under one.
+#[test]
+fn the_intent_item_panel_closes_when_a_dialog_opens() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    let entry = crate::dialogs_intent::computed(&h.app).entries[0].clone();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.tree.picked_intent = Some(crate::browser::IntentPick::of(&entry));
+    h.frames(2);
+    assert!(h.app.tree.picked_intent.is_some(), "the panel stays while nothing else opens");
+    h.app.start("file.save_mesh");
+    h.frames(3);
+    assert!(h.app.tree.picked_intent.is_none(), "the panel closed under the dialog");
+}
+
+/// Save As Mesh says what the file includes in a line that wraps (no form row clips it to one line),
+/// and the plain-design box sits under it: both are drawn, and the line is as wide as the dialog's body.
+#[test]
+fn save_as_mesh_shows_the_intent_line_in_full() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.app.start("file.save_mesh");
+    h.frames(4);
+    let line = crate::scenario::rect_of("dialog:hint:intent_export_line").expect("the dialog says the file includes the intent");
+    let text = crate::export_intent::line(&h.app).expect("the line");
+    assert!(text.contains("1 print bridge"), "{text}");
+    assert!(line.width() > 100.0 && line.height() >= 10.0, "{line:?}");
+}
+
+/// The export asks the view as it is when the file is written, not as it was when the dialog
+/// opened: turning the intent off (or on) after opening changes what is requested.
+#[test]
+fn save_as_mesh_follows_the_views_intent_switch_after_the_dialog_opens() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+    h.app.start("file.save_mesh");
+    h.frames(4);
+    let asks = |h: &Harness| {
+        let d = h.app.dialog.as_ref().expect("the dialog is open");
+        crate::dialogs::apply_commands(&h.app, d).expect("commands")[0].1.get("manufacturing_intent").cloned()
+    };
+    assert_eq!(asks(&h), Some(json!(true)));
+    h.app.intent_shown.set(false);
+    assert_eq!(asks(&h), None, "intent was turned off after the dialog opened");
+    h.app.intent_shown.set(true);
+    assert_eq!(asks(&h), Some(json!(true)));
+}
+
+/// Send uses the current view at apply time; the plain-design override wins in both views.
+#[test]
+fn send_to_slicer_follows_the_views_intent_switch_after_the_dialog_opens() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Plate"}]})).unwrap();
+    h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
+    h.app.start("file.send_to_slicer");
+    h.frames(4);
+    {
+        let d = h.app.dialog.as_mut().expect("the dialog is open");
+        let crate::dialogs::Kind::SaveMesh(k) = &mut d.kind else { panic!("mesh dialog") };
+        k.slicer = "prusa".into();
+        k.copy = false;
+    }
+    for plain in [false, true] {
+        let d = h.app.dialog.as_mut().unwrap();
+        let crate::dialogs::Kind::SaveMesh(k) = &mut d.kind else { panic!("mesh dialog") };
+        k.plain = plain;
+        for shown in [false, true, false] {
+            h.app.intent_shown.set(shown);
+            let d = h.app.dialog.as_ref().unwrap();
+            let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+            assert_eq!(commands[0].0, "file.send_to_slicer");
+            assert_eq!(commands[0].1.get("manufacturing_intent").cloned(), (shown && !plain).then_some(json!(true)));
+        }
+    }
+}
+
+/// The intent is drawn whether the highlight is built fresh or taken from its cache (a zoom with
+/// nothing hovered reuses it): the bridge does not disappear on the second frame.
+#[test]
+fn the_intent_is_drawn_on_the_cached_highlight_too() {
+    let mut h = Harness::new();
+    plate_with_a_bridge(&mut h);
+    h.app.intent_shown.set(true);
+    h.frames(3);
+    let first = crate::viewport::build_highlight(&h.app);
+    let again = crate::viewport::build_highlight(&h.app);
+    assert!(!first.trans.is_empty(), "the intent is drawn");
+    assert_eq!(first.trans.len(), again.trans.len(), "and again from the cache");
+}
+
 /// Whether the panel layout holds the History timeline open, and how it is asked to be.
 fn timeline_layout_open(app: &crate::SolveApp) -> Option<bool> {
     app.panel_runtime()

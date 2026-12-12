@@ -39,6 +39,8 @@ solidcraft-feature-weld = { path = "crates/feature-weld", default-features = fal
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms" }
+# Print bridges: the one-layer floors a hole needs, found on a record through the kernel interface
+solidcraft-feature-print-bridges = { path = "crates/feature-print-bridges", default-features = false }
 solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
 solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,

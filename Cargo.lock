@@ -6555,6 +6555,7 @@ dependencies = [
  "solidcraft-feature-holes",
  "solidcraft-feature-mesh-fit",
  "solidcraft-feature-plastic",
+ "solidcraft-feature-print-bridges",
  "solidcraft-feature-route",
  "solidcraft-feature-shaft-spline",
  "solidcraft-feature-sheet-metal",
@@ -6740,6 +6741,15 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-math",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "solidcraft-feature-print-bridges"
+version = "0.61.0"
+dependencies = [
+ "cad-geom",
+ "solidcraft-kernel",
  "thiserror 2.0.21",
 ]
 

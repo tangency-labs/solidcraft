@@ -721,6 +721,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Weld(Box<crate::dialogs_weld::WeldDialog>),
             /// Dogbone reliefs in inside corners (`dialogs_dogbone`).
             Dogbone(crate::dialogs_dogbone::Dogbone),
+            /// Manufacturing intent (`dialogs_intent`): the print bridges editor and the mode.
+            Intent(crate::dialogs_intent::Intent),
             /// Tab and Slot (`dialogs_tab_slot`).
             TabSlot(crate::dialogs_tab_slot::TabSlot),
             /// Cell Grid (`dialogs_cell_grid`).
@@ -852,8 +854,10 @@ pub struct HoleOpts {
     pub thread_class: Option<String>,
     /// User-entered drill diameters are specific to their thread designation.
     pub drill_overrides: std::collections::BTreeMap<String, String>,
-    /// Counterbore: the thickness of each 3D-printing bridge layer below its floor; empty for none.
-    pub bridge: String,
+    /// An older design's counterbore that has printing layers built into the model: the layer's
+    /// thickness, read only (a new hole cannot set it; Move to manufacturing intent converts it).
+    /// Empty for every other hole.
+    pub legacy_bridge: String,
     /// Countersink: cylindrical access pocket depth above the cone; empty for none.
     pub head_clearance: String,
     /// The seat on the far side, where the hole comes out (#17908): an index into
@@ -899,7 +903,7 @@ impl Default for HoleOpts {
             drill: None,
             thread_class: None,
             drill_overrides: Default::default(),
-            bridge: String::new(),
+            legacy_bridge: String::new(),
             head_clearance: String::new(),
             far: 0,
             far_diameter: "10 mm".into(),
@@ -1899,6 +1903,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_end_plate::start(app, id))
                     .or_else(|| crate::dialogs_weld::start(app, id))
                     .or_else(|| crate::dialogs_dogbone::start(app, id))
+                    .or_else(|| crate::dialogs_intent::start(app, id))
                     .or_else(|| crate::dialogs_tab_slot::start(app, id))
                     .or_else(|| crate::dialogs_cell_grid::start(app, id))
                     .or_else(|| crate::dialogs_rotate_member::start(app, id))
@@ -4690,6 +4695,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::EndPlate(_) => "ui.end_plate_title",
         Kind::Weld(_) => "cmd.weld.create",
         Kind::Dogbone(_) => "ui.dogbone_title",
+        Kind::Intent(_) => crate::dialogs_intent::title(),
         Kind::TabSlot(_) => "ui.tab_slot_title",
         Kind::CellGrid(_) => "ui.cell_grid_title",
         Kind::RotateMember(_) => "ui.rotate_member_title",
@@ -11326,13 +11332,6 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                             params["cb_diameter"] = json!(cb_diameter);
                             params["cb_depth"] = json!(cb_depth);
                         }
-                        let bridge = opts.bridge.trim();
-                        if !bridge.is_empty() {
-                            if !app.session.doc.eval(bridge, ValueKind::Length).is_ok_and(|t| t > 0.0) {
-                                return Err("the bridge layer must be a positive length, such as 0.2 mm, or empty for none".into());
-                            }
-                            params["bridge"] = json!(bridge);
-                        }
                     }
                     2 => {
                         // A clearance countersink sized to a countersunk screw's head sends the
@@ -11584,7 +11583,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::Sheet(k) => return crate::dialogs_sheet::commands(app, k, &d.inputs, &d.extra),
         Kind::Surface(k) => return crate::dialogs_surface::commands(app, k, &d.inputs, &d.extra),
         Kind::SketchModify(k) => return crate::sketch_modify_ui::commands(app, k, &d.inputs, &d.extra),
-        Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands(k, &d.inputs),
+        Kind::SaveMesh(k) => return crate::dialogs_save_mesh::commands_now(app, k, &d.inputs),
         Kind::UrdfExport(_) | Kind::SdfExport(_) | Kind::Package(_) | Kind::ViewDxf { .. } | Kind::ViewNavigator(_) | Kind::InsertDesign(_) => {
             return Ok(Vec::new());
         }
@@ -11598,6 +11597,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
         Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
         Kind::Weld(k) => return crate::dialogs_weld::params(k).map(|p| vec![("weld.create".into(), p)]),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
+        Kind::Intent(k) => return crate::dialogs_intent::commands(app, k, &d.inputs),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
         Kind::RotateMember(k) => return crate::dialogs_rotate_member::commands(app, k, &d.inputs, &d.extra, d.editing.is_some()),
@@ -13724,7 +13724,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                         // typed by hand has none.
                         opts.head = head_of(1);
                         opts.head_filled = (opts.head != 0).then(|| (opts.head, opts.clearance_size.trim().to_string()));
-                        opts.bridge = bridge.as_ref().map(ToString::to_string).unwrap_or_default();
+                        opts.legacy_bridge = bridge.as_ref().map(ToString::to_string).unwrap_or_default();
                         *cb_diameter = a.to_string();
                         *cb_depth = b.to_string();
                         if let Some(angle) = tip_angle {
@@ -16056,39 +16056,6 @@ mod refused_ok_tests {
         assert!(h.app.dialog.is_none());
         assert_eq!(h.app.session.doc.feature(id).unwrap().participants, vec!["Wall"]);
         assert!(has_bore(&h, "Wall") && !has_bore(&h, "Back") && !has_bore(&h, "Third"));
-    }
-
-    #[test]
-    fn bridge_shows_for_counterbores_only_and_sends_a_valid_layer() {
-        let mut h = hole_dialog();
-        let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
-        let set_bridge = |h: &mut Harness, text: &str| {
-            if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
-                opts.bridge = text.into();
-            }
-            h.frames(2);
-        };
-        h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:Bridge").is_none(), "a simple hole has no bridge layers");
-        if let Kind::Hole { kind, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
-            *kind = 1;
-        }
-        h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:Bridge").is_some());
-        assert!(commands(&h).unwrap()[0].1.get("bridge").is_none(), "empty by default: no bridge");
-        set_bridge(&mut h, "0.2 mm");
-        assert_eq!(commands(&h).unwrap()[0].1["bridge"], "0.2 mm");
-        for bad in ["0", "-0.2 mm", "abc"] {
-            set_bridge(&mut h, bad);
-            assert!(commands(&h).is_err(), "bridge {bad:?} is refused");
-        }
-        set_bridge(&mut h, "0.2 mm");
-        if let Kind::Hole { kind, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
-            *kind = 2;
-        }
-        h.frames(2);
-        assert!(crate::scenario::rect_of("dialog:widget:Bridge").is_none(), "a countersink has no bridge layers");
-        assert!(commands(&h).unwrap()[0].1.get("bridge").is_none());
     }
 
     #[test]

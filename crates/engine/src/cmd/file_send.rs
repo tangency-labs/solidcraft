@@ -76,6 +76,8 @@ pub(super) struct Send<'a> {
     pub copy: Option<Copy>,
     pub single_instance: bool,
     pub wait: Wait,
+    /// The active setup's manufacturing intent on the sent file's copy, when asked for.
+    pub intent: super::IntentOpt,
     /// An app only: send a copy of the design file (`sc`) instead of a mesh; `format` is then not read.
     pub design: bool,
     /// An app only: how long to wait, in milliseconds, for the program to end and report its exit code.
@@ -104,7 +106,7 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
         return Err(bad(r.cmd, format!("{} does not take {}", target.name, format_name(r.format))));
     }
     let mut out = match r.dest {
-        Dest::Path(path) => export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality)?,
+        Dest::Path(path) => export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, r.intent)?,
         Dest::Folder => write_in_folder(s, &r)?,
     };
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -177,7 +179,8 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
-    if r.format == Format::Step {
+    // A STEP with the setup's intent goes the way the meshes do, which applies it.
+    if r.format == Format::Step && !r.intent.on {
         let mut bodies = r.bodies.clone();
         if bodies.is_empty() {
             bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
@@ -198,7 +201,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         )?;
         return Ok(Exported { bytes, ext: "step", fell_back: false, bodies, laid: Default::default() });
     }
-    export_bodies(s, r.cmd, &r.bodies, r.format)
+    export_bodies(s, r.cmd, &r.bodies, r.format, r.intent)
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the
@@ -398,6 +401,7 @@ mod tests {
             copy,
             single_instance: false,
             wait: Wait::No,
+            intent: Default::default(),
             design: true,
             wait_ms: 0,
         }

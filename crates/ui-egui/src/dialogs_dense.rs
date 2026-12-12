@@ -112,6 +112,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::EndCap(_) => Some("frame.end_cap"),
         Kind::EndPlate(_) => Some("frame.end_plate"),
         Kind::Dogbone(_) => Some("solid.dogbone"),
+        Kind::Intent(_) => Some("intent.set"),
         Kind::TabSlot(_) => Some("solid.tab_slot"),
         Kind::CellGrid(_) => Some("solid.cell_grid"),
         Kind::Weld(_) => Some("weld.create"),
@@ -1425,10 +1426,20 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 );
                 opts.angled = tip == 1;
             }
-            // Counterbore only: the thickness of the layers a 3D printer bridges across its
-            // floor; empty for none.
-            if *kind == 1 {
-                enter |= render(host, [Field::expr("bridge", "Bridge", &mut opts.bridge, solidcraft_ui_text::tr_label("None"))]);
+            // Older modelled printing layers can be moved to manufacturing intent.
+            if *kind == 1 && !opts.legacy_bridge.is_empty() && d.editing.is_some() {
+                let note = tr!("ui.hole_legacy_bridge", layer = &opts.legacy_bridge);
+                let mut move_bridge = false;
+                render(
+                    host,
+                    [
+                        Field::hint("legacy_bridge", &note),
+                        Field::action("move_bridge_to_intent", "cmd.intent.move_from_hole", true, &mut move_bridge),
+                    ],
+                );
+                if move_bridge {
+                    d.extra.insert("move_bridge_to_intent".into(), json!(true));
+                }
             }
             // Countersink only: cylindrical access pocket above the cone; empty for none.
             if *kind == 2 {
@@ -1448,6 +1459,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
+    }
+    // Move to manufacturing intent, asked in the Hole window: the command runs once the rows are
+    // drawn, and the window then shows the hole without its layers.
+    if d.extra.remove("move_bridge_to_intent").is_some()
+        && let Some((feature, _)) = d.editing
+        && app.run("intent.move_from_hole", json!({ "feature": feature })).is_ok()
+        && let Kind::Hole { opts, .. } = &mut d.kind
+    {
+        opts.legacy_bridge.clear();
     }
     enter |= edit_name_row(d, host);
     crate::hole_presets::options(app, host, d);
@@ -2310,6 +2330,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::EndCap(k) => enter |= crate::dialogs_end_cap::rows(app, host, k, &d.inputs),
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
+        Kind::Intent(k) => enter |= crate::dialogs_intent::rows(app, host, k),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),

@@ -368,7 +368,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
-            "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
+            "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from); bridge?: refused on a new hole (a printing bridge is manufacturing intent: see intent.set; an older design's counterbore keeps its bridge layers, which intent.move_from_hole converts); ",
             "cs_diameter?, cs_angle?, head_clearance?: length (countersink: cylindrical access pocket above the cone, from where the hole starts; e.g. 1 mm); ",
             "far?: {type: counterbore, cb_diameter, cb_depth} | {type: countersink, cs_diameter, cs_angle? (default 90°)} | \"same\" (the type's own counterbore or countersink) (a seat on the far side, cut into the face where the hole comes out of the part for the last time along its axis; needs Through All, or a depth or `to` that ends on that face); ",
             "thread?: the tapped thread's designation as the thread service reads it, of any of its series: \"M6\", \"M7x0.9\", \"1/4-20 UNC\", \"1/4-32 UNEF\", \"1/4-20 BSW\", \"G 1/4\", \"Rp 1/4\", \"Rc 1/4\", \"1/4-18 NPT\", \"Pg 9\", \"Tr20x4\", \"1/2-10 ACME\", or a custom thread off the standards' lists, \"Custom <d>x<P>x<angle>\" for a V (20 to 90 degrees) or \"Custom <symbol><d>x<P>\" for Tr, Acme, S, Butt or Square, in mm (\"Custom 10x1.5x60\", \"Custom Tr20x2.5\"), drilled to its basic minor diameter (cosmetic unless modeled; a designation without a class suffix: the class is `thread_class`); ",
@@ -379,6 +379,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "ease_out?: expr|standard|short (modelled tapped threads: the inner end, towards the bottom, fades out over this length, ISO 3508's runout, standard 2.5 P, short 1.25 P; without it the groove stops square at thread_depth, or clear of a blind hole's bottom); ",
             "targets?: [body] (the bodies to drill; holes at the points of a sketch on a body's face default to that body, found along the holes' direction on it alone; explicit targets or participants override, [\"*\"] every body); ",
             "old_surface_start?: bool (sketch points: a point inside a body starts the hole at the body's surface whatever plane the sketch lies on, as designs saved before #11538 drilled; set on those holes, keeps them as they were when edited); ",
+            "legacy_bridge?: length (an older design's counterbore keeps its bridge layers when edited: set by the edit, never by a new hole; see `bridge`); ",
             "mirror_outward?: bool (a direction that leaves the face the hole starts on is mirrored into it, as designs saved before an explicit direction was kept drilled; set on those holes, keeps them as they were when edited)",
         )),
     CommandSpec::new("solid.pipe", "Pipe", crate::checked!("solid.pipe", pipe)).begins_edit()
@@ -6897,6 +6898,9 @@ fn hole(s: &mut Session, p: &Value) -> Result<Value> {
     hole_with(s, p, "solid.hole", None)
 }
 
+/// Why a new hole is refused a printing bridge.
+pub(crate) const BRIDGE_IS_INTENT: &str = "a printing bridge is now manufacturing intent: use intent.set (after intent.setup.add), or Move to manufacturing intent (intent.move_from_hole) for a hole that has one";
+
 /// A hole: `solid.hole`'s, or the mounting hole of press-in hardware (`sheet.hardware`, #17752),
 /// which names its `hardware` and has no thread of its own.
 pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware: Option<solidcraft_doc::Hardware>) -> Result<Value> {
@@ -7186,12 +7190,15 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         let e = req_expr(cmd, p, k)?;
         Ok(e)
     };
-    // Given but unreadable (`true`, a list, an empty text): refused, never a plain counterbore.
-    let bridge = match (expr(p, "bridge"), p.get("bridge")) {
-        (Some(b), _) => Some(b),
-        (None, None | Some(Value::Null)) => None,
-        (None, v) => return Err(bad(cmd, format!("`bridge` {}", expr_problem(v)))),
-    };
+    // A printing bridge is manufacturing intent now: a new hole cannot set one. An older design's
+    // counterbore keeps the layers it has: an edit carries them in `legacy_bridge` (set by
+    // `feature.edit` from the hole it replaces), and only that value is accepted.
+    let legacy_bridge = expr(p, "legacy_bridge");
+    let given_bridge = expr(p, "bridge");
+    if !matches!(p.get("bridge"), None | Some(Value::Null)) && (given_bridge.is_none() || given_bridge != legacy_bridge) {
+        return Err(bad(cmd, BRIDGE_IS_INTENT));
+    }
+    let bridge = legacy_bridge;
     // Given but unreadable (`true`, a list, an empty text): refused, never a plain countersink.
     let head_clearance = match (expr(p, "head_clearance"), p.get("head_clearance")) {
         (Some(hc), _) => Some(hc),
@@ -7258,10 +7265,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         },
         other => return Err(bad(cmd, format!("unknown hole type `{other}`"))),
     };
-    match (&kind, &bridge) {
-        (solidcraft_doc::HoleKind::Counterbore { .. }, Some(b)) => check_expr(s, b, Kind::Length, cmd, "bridge")?,
-        (_, Some(_)) => return Err(bad(cmd, "`bridge` needs `type: counterbore`")),
-        _ => {}
+    // An older design's layers stay with a counterbore; any other type drops them.
+    if let solidcraft_doc::HoleKind::Counterbore { bridge: Some(b), .. } = &kind {
+        check_expr(s, b, Kind::Length, cmd, "bridge")?;
     }
     match (&kind, &head_clearance) {
         (solidcraft_doc::HoleKind::Countersink { .. }, Some(hc)) => {

@@ -9444,6 +9444,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     hover_drawn(&crate::snap_wake::lit_face(app)).hash(&mut h);
     hovered_body(app).hash(&mut h);
     app.preferences.show_selected_hidden_edges.hash(&mut h);
+    crate::dialogs_intent::scene_key(app).hash(&mut h);
     // The edge under the pointer is drawn at the width Preferences › Appearance sets (#22042).
     crate::prefs::hover_edge_width(&app.preferences).to_bits().hash(&mut h);
     app.viewport.hover_feature.hash(&mut h);
@@ -10474,6 +10475,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         sc.hover_instanced = cached.hover_instanced;
         sc.hover_body = cached.hover_body;
         sc.selected_instanced = cached.selected_instanced;
+        // The intent is not in the cache: it is drawn on this path too, or it vanishes on a zoom.
+        crate::dialogs_intent::scene(app, &mut sc);
         return sc;
     }
     let mut feedback = GpuScene { palette: std::sync::Arc::new((*sc.palette).clone()), ..Default::default() };
@@ -11235,6 +11238,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             sc.selected_instanced.len(),
         );
     }
+    // The manufacturing intent: a translucent green solid in the scene, depth-tested (#21070).
+    crate::dialogs_intent::scene(app, &mut sc);
     sc
 }
 

@@ -28,7 +28,7 @@ pub(super) struct Exported {
 /// Export the bodies (the selected ones when none are named), each laid on its print face (a STEP
 /// file too: the bodies are turned before they are written). A 3MF that can't be written is
 /// written as an STL, and `fell_back` says so.
-pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format) -> Result<Exported> {
+pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Format, ix: super::IntentOpt) -> Result<Exported> {
     let mut bodies = named.to_vec();
     if bodies.is_empty() {
         bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
@@ -40,15 +40,26 @@ pub(super) fn export_bodies(s: &Session, cmd: &str, named: &[String], format: Fo
     // placed component are one object: they stay where they are to each other (#27495). It is one
     // mesh with each body a shell of its own, not an object with components, which SuperSlicer
     // splits into its parts and drops onto the bed one by one (#28199).
-    let parts = if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) { sent_component_parts(s, &bodies) } else { Vec::new() };
-    let mut doc = s.doc.painted(&*s.world_state()?);
-    let mut laid = super::print_face::lay_on_print_faces(s, &mut doc, &bodies, &parts);
+    let mut parts = if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) { sent_component_parts(s, &bodies) } else { Vec::new() };
+    let world = s.world_state()?;
+    let mut doc = s.doc.painted(&world);
+    // The bodies asked for; `listed` also holds what the intent added to the copy.
+    let mut listed = bodies.clone();
+    let note = crate::cmd::intent::for_export(s, cmd, ix.on, ix.anyway, &world, &mut doc, format, &mut listed)?;
+    // What the intent added to a part of an object is a part of it too, or it would drop on its own.
+    for (added, host) in &note.hosts {
+        if let Some((_, members)) = parts.iter_mut().find(|(_, members)| members.contains(host)) {
+            members.push(added.clone());
+        }
+    }
+    let mut laid = super::print_face::lay_on_print_faces_with(s, &mut doc, &listed, &parts, &note.hosts);
+    laid.warnings.extend(note.warnings);
     // What meshing the bodies reported goes with the print-face warnings. Only a 3MF has parts.
     let write = |format| {
         let parts = if matches!(format, Format::ThreeMf | Format::ThreeMfTagged) { parts.as_slice() } else { &[] };
         solidcraft_io::export_with_parts_as_noted(
             &doc,
-            &bodies,
+            &listed,
             parts,
             solidcraft_io::PartsAs::OneMesh,
             format,
@@ -104,7 +115,7 @@ pub(super) fn open_in_easyprint(s: &mut Session, p: &Value) -> Result<Value> {
     if !bool_(p, "consent").unwrap_or(false) {
         return Err(bad(cmd, "this uploads the model to Printables' servers: ask the user, then pass `consent: true`"));
     }
-    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &string_list(cmd, p, "bodies")?, format)?;
+    let Exported { bytes, ext, fell_back, laid, .. } = export_bodies(s, cmd, &string_list(cmd, p, "bodies")?, format, super::IntentOpt::default())?;
     if bytes.len() > MAX_BYTES {
         let mb = bytes.len().div_ceil(1_000_000);
         return Err(bad(cmd, format!("the model is {mb} MB and EasyPrint takes {} MB at most: send fewer bodies", MAX_BYTES / 1_000_000)));

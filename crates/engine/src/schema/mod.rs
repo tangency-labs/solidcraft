@@ -127,6 +127,7 @@ pub mod holes;
 pub mod insert_mesh;
 pub mod insert_step;
 pub mod inspect;
+pub mod intent;
 pub mod interference;
 pub mod joint_sweep;
 pub mod joints;

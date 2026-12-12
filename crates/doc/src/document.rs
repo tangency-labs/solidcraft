@@ -5058,7 +5058,8 @@ pub enum HoleKind {
         tip_angle: Option<Expr>,
         /// Printing aid: two bridge layers this thick below the counterbore's floor (a slot along
         /// X, then a square), so a printer bridges the step instead of sagging into it. Absent:
-        /// a plain counterbore.
+        /// a plain counterbore. Older designs only: a new hole cannot set it (a printing bridge is
+        /// manufacturing intent now), and `intent.move_from_hole` moves one to the intent layer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Bridge layer")]
         bridge: Option<Expr>,
@@ -6985,6 +6986,11 @@ pub struct Document {
     /// Named Section Analyses: sets of cutting planes that can be shown again (#20649).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_sections: Vec<crate::saved_sections::SavedSection>,
+    /// How the design is meant to be made (#21070, RFC 0023): the fabrication mode, each mode's
+    /// settings and the intent items (print bridges first). Kept apart from the features: no body
+    /// changes, an export adds what the mode's intent says to its own copy.
+    #[serde(default, skip_serializing_if = "crate::manufacturing_intent::ManufacturingIntent::is_default")]
+    pub manufacturing_intent: crate::manufacturing_intent::ManufacturingIntent,
     /// Construction planes dragged to a size of their own, by feature id: `[x0, y0, x1, y1]` in the
     /// plane's own coordinates, mm. Others are drawn at their automatic size. Display only.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -7419,6 +7425,7 @@ impl Document {
             named_selections: Vec::new(),
             home_view: None,
             saved_sections: Vec::new(),
+            manufacturing_intent: Default::default(),
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             notes: Vec::new(),
@@ -7489,6 +7496,7 @@ impl Document {
                 face.body = new.to_string();
                 self.print_faces.insert(new.to_string(), face);
             }
+            self.rename_intent_body(old, new);
             if let Some(rule) = self.plastic.assigned.remove(old) {
                 self.plastic.assigned.insert(new.to_string(), rule);
             }
