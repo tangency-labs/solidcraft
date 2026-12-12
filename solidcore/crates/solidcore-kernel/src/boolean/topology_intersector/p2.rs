@@ -171,7 +171,9 @@ use super::coincident_strip::{
     crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
 };
 use super::curved_strip::drop_strip_crossings;
-use super::duplicate_edge_run::drop_duplicate_edge_runs;
+use super::duplicate_edge_run::{
+    drop_duplicate_edge_runs, drop_grazing_edge_spurs, merge_runs_read_on_neighbour_edges,
+};
 use super::edge_along_face::merge_runs_beside_edges;
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
@@ -1975,6 +1977,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // (module docs of `edge_along_face`).
         merge_runs_beside_edges(k, brep, &mut intersections)?;
 
+        // Not upstream (tangency-labs/solidcraft#29265): a run along an edge that the
+        // classification splits where it enters a neighbour edge's zone is one run along
+        // that edge (module docs of `duplicate_edge_run`).
+        merge_runs_read_on_neighbour_edges(k, &*brep, &mut intersections)?;
+
         // Not upstream (WR-647): a curve's run along part of an edge that another curve of
         // the same pair is from end to end is a second copy of that edge, no event
         // (module docs of `duplicate_edge_run`).
@@ -1985,6 +1992,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // it by their coincident pair, is a second copy of that edge (module docs of
         // `coincident_copy_run`).
         drop_runs_along_coincident_copies(k, &*brep, &mut intersections, approx_tol)?;
+
+        // Not upstream (tangency-labs/solidcraft#30355): a grazing stub along a boundary edge E
+        // whose UV piece is certified outside E's trim on the face right before E's vertex V,
+        // unsupported by E's other faces Z or any other event at its free end, is no edge.
+        drop_grazing_edge_spurs(k, brep, &mut intersections)?;
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
@@ -2123,6 +2135,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge list"))?;
             let mut jj = ii + 1;
             while jj < mgr.proto_edges().len() {
+                if mgr.proto_edge(pe1).is_none() {
+                    break;
+                }
                 let pe2 = *mgr
                     .proto_edges()
                     .get(jj)
@@ -2147,9 +2162,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // (status unchecked upstream; passed on here, WR-658)
                 let d = mgr.split_intersecting_proto_edges_with_boxes(k, brep, pe1, pe2, b1, b2)?;
                 deleted.extend(d);
-                jj += 1;
+                if mgr.proto_edge(pe1).is_none() {
+                    break;
+                }
+                if mgr.proto_edge(pe2).is_some() {
+                    jj += 1;
+                }
             }
-            ii += 1;
+            if mgr.proto_edge(pe1).is_some() {
+                ii += 1;
+            }
         }
 
         // 2. for every ProtoEdge/ProtoVertex pair - remove edge-less proto vertices
@@ -3041,20 +3063,24 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 }
 
                 // Update tolerances (statuses unchecked upstream; passed on here, WR-658).
-                brep.update_object_tolerance(k, e1, dist_to_edge, 0.0, false)?;
-                brep.update_object_tolerance(k, e2, dist_to_edge, 0.0, false)?;
+                let tol_e1 = tol_of(brep, e1)?;
+                let tol_e2 = tol_of(brep, e2)?;
+                brep.update_object_tolerance(k, e1, dist_to_edge, 0.0, false, tol_e2)?;
+                brep.update_object_tolerance(k, e2, dist_to_edge, 0.0, false, tol_e1)?;
                 let check_gaps = dist_to_edge > self.this_approx_tol_3d / 4.0;
+                // the surviving split vertex inherits the first edge's tolerance, so the
+                // second curve's tolerance completes the two inputs' sum (validity §8)
                 for &v in &split.new_verts {
-                    brep.update_object_tolerance(k, v, dist_to_edge, 0.0, check_gaps)?;
+                    brep.update_object_tolerance(k, v, dist_to_edge, 0.0, check_gaps, tol_e2)?;
                 }
                 // (UpdateObjectTolerance of a null topology returns SM_SUCCESS)
                 for &e in split.new_edges1.iter().flatten() {
                     let t = tol_of(brep, e1)?;
-                    brep.update_object_tolerance(k, e, dist_to_edge, t, false)?;
+                    brep.update_object_tolerance(k, e, dist_to_edge, t, false, tol_e2)?;
                 }
                 for &e in split.new_edges2.iter().flatten() {
                     let t = tol_of(brep, e2)?;
-                    brep.update_object_tolerance(k, e, dist_to_edge, t, false)?;
+                    brep.update_object_tolerance(k, e, dist_to_edge, t, false, tol_e1)?;
                 }
             }
             ii += 1;
@@ -3271,13 +3297,15 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         out.processed_faces.push(nf);
                         out.split_faces.push(f);
                         let t = tol_of(brep, f)?;
-                        brep.update_object_tolerance(k, nf, dev, t, false)?;
+                        brep.update_object_tolerance(k, nf, dev, t, false, edge_tol)?;
                     }
 
                     // A new edge would be glued to the edge it was made from.
                     if let Some(ne) = new_edge {
-                        brep.update_object_tolerance(k, ne, dev, edge_tol, false)?;
-                        brep.update_object_tolerance(k, f, dev, edge_tol, false)?;
+                        let ne_tol = tol_of(brep, ne)?;
+                        let face_tol = tol_of(brep, f)?;
+                        brep.update_object_tolerance(k, ne, dev, edge_tol, false, face_tol)?;
+                        brep.update_object_tolerance(k, f, dev, edge_tol, false, ne_tol)?;
 
                         // (the curve owner reset of upstream has no counterpart here)
                         // glue pE/pNewE edge pair - keep the original edge, pE

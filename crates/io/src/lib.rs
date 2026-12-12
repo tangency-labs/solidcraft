@@ -496,7 +496,16 @@ fn generic_name(n: &str) -> bool {
 pub fn translator_name(n: &str) -> bool {
     let n = n.trim();
     let lower = n.to_ascii_lowercase();
-    lower.contains("step translator") || lower.contains("step processor") || n.starts_with("=>[")
+    // The words are a translator's label only as words of their own followed by its version
+    // number or nothing: a "Two-step processor housing" is a part.
+    let label = |words: &str| {
+        lower.match_indices(words).any(|(i, _)| {
+            let before = lower.get(..i).unwrap_or_default();
+            let after = lower.get(i + words.len()..).unwrap_or_default().trim_start();
+            (before.is_empty() || before.ends_with(' ')) && after.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ' ')
+        })
+    };
+    label("step translator") || label("step processor") || n.starts_with("=>[")
 }
 
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
@@ -1334,12 +1343,15 @@ pub(crate) fn display_mesh_at(b: &solidcraft_kernel::Body, quality: MeshQuality)
 /// of the first such side, so a mesh a slicer would refuse or repair is never written silently.
 /// `as_f32`: the file stores its coordinates as `f32` (STL, plain 3MF), so vertices that round
 /// to the same point are one, as a reader sees them. `None` when every side is used twice.
+#[cfg(test)]
 pub(crate) fn unsealed_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
     mesh_topology_note(positions, triangles, as_f32, true)
 }
 
-/// Check incidence at the file's precision. A sheet can have edges used once along its boundary.
-fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> Option<String> {
+/// Count edges used once (`once`), edges used more than twice (`over`), edges shared by two
+/// triangles whose boundary runs go the same way (`flipped`), and the lowest invalid edge at file
+/// precision (`as_f32` merges vertices that round to the same `f32` coordinates).
+fn mesh_topology_counts(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> (usize, usize, usize, Option<(u32, u32)>) {
     use std::collections::HashMap;
     // The vertex each index is in the file: itself, or the first with the same f32 point.
     let canon: Vec<u32> = if as_f32 {
@@ -1356,31 +1368,45 @@ fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, 
         (0..positions.len()).map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect()
     };
     let at = |i: u32| canon.get(i as usize).copied().unwrap_or(i);
-    let mut uses: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3 / 2);
+    let mut uses: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(triangles.len() * 3 / 2);
     for t in triangles {
         let t = t.map(at);
         if t[0] == t[1] || t[1] == t[2] || t[2] == t[0] {
             continue;
         }
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            *uses.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            let counts = uses.entry((a.min(b), a.max(b))).or_insert((0, 0));
+            if a < b {
+                counts.0 += 1;
+            } else {
+                counts.1 += 1;
+            }
         }
     }
-    let (mut over, mut once, mut first) = (0usize, 0usize, None::<(u32, u32)>);
-    for (&side, &n) in &uses {
-        if n == 2 || (n == 1 && !require_closed) {
+    let (mut over, mut once, mut flipped, mut first) = (0usize, 0usize, 0usize, None::<(u32, u32)>);
+    for (&side, &(fwd, bwd)) in &uses {
+        let n = fwd + bwd;
+        if (fwd == 1 && bwd == 1) || (n == 1 && !require_closed) {
             continue;
         }
         if n > 2 {
-            over += 1
+            over += 1;
+        } else if n == 1 {
+            once += 1;
         } else {
-            once += 1
+            flipped += 1;
         }
         // the lowest side, so the place named is the same from one run to the next
         if first.is_none_or(|f| side < f) {
             first = Some(side);
         }
     }
+    (once, over, flipped, first)
+}
+
+/// Check incidence at the file's precision. A sheet can have edges used once along its boundary.
+fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, require_closed: bool) -> Option<String> {
+    let (once, over, flipped, first) = mesh_topology_counts(positions, triangles, as_f32, require_closed);
     let p = positions.get(first?.0 as usize)?;
     // (to the micrometre, a hair below zero reading 0)
     let um = |v: f64| (v * 1e6).round() / 1e6 + 0.0;
@@ -1392,6 +1418,9 @@ fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, 
     if over > 0 {
         what.push(format!("{} used by more than two triangles (non-manifold: a defect, or parts touching along an edge)", sides(over)));
     }
+    if flipped > 0 {
+        what.push(format!("{} shared by two triangles facing opposite ways (inverted winding)", sides(flipped)));
+    }
     let problem = if require_closed { "is not a clean closed surface" } else { "has non-manifold edges" };
     Some(format!(
         "the mesh written {problem}: {}; a vertex of the first is at ({}, {}, {}). Slicers will report or repair it",
@@ -1400,6 +1429,134 @@ fn mesh_topology_note(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, 
         um(p.y),
         um(p.z)
     ))
+}
+
+/// Result of [`weld_closed_lines`]: welded vertices, triangles, preserved triangle tags, tracked
+/// polylines, the weld distance used, and any topology defect warning.
+type WeldedMesh = (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>, f64, Option<String>);
+
+/// Topology check required for a welded body mesh: `Some(true)` for a closed solid, `Some(false)`
+/// for a single-face surface (no non-manifold edges, open boundary allowed), `None` otherwise.
+fn topology_check(b: &solidcraft_kernel::Body) -> Option<bool> {
+    let surface = b.is_surface();
+    (!b.is_mesh() && (!surface || b.face_count() == 1)).then_some(!surface)
+}
+
+/// Whether at least one triangle survives serialization (`f32` quantization when `as_f32`).
+pub(crate) fn has_surviving_facets(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> bool {
+    if !as_f32 {
+        return !triangles.is_empty();
+    }
+    let bits = |i: u32| -> Option<[u32; 3]> {
+        let p = positions.get(i as usize)?;
+        Some([p.x as f32, p.y as f32, p.z as f32].map(|c| (c + 0.0).to_bits()))
+    };
+    triangles.iter().any(|t| matches!((bits(t[0]), bits(t[1]), bits(t[2])), (Some(a), Some(b), Some(c)) if a != b && b != c && c != a))
+}
+
+/// Triangle count stored in the 4-byte binary STL header field (0 if shorter than 84 bytes).
+pub(crate) fn stl_binary_facet_count(bytes: &[u8]) -> u32 {
+    bytes.get(80..84).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
+}
+
+/// Scale `positions` to metres, run `f32`-precision exact welding/fold cancellation for `b`,
+/// and report `(metres_mesh, has_surviving_f32_facets, closed_manifold_in_f32)`.
+pub(crate) fn prepare_metres_stl(b: &solidcraft_kernel::Body, positions: &[Vec3], triangles: &[[u32; 3]]) -> (Mesh, bool, bool) {
+    let in_metres: Vec<Vec3> = positions.iter().map(|p| *p * 1e-3).collect();
+    let (pos, tris, _, _, _, _) = weld_closed_lines(&in_metres, triangles, &[], &[], 0.0, topology_check(b), true);
+    let has_facets = has_surviving_facets(&pos, &tris, true);
+    let closed_in_f32 = has_facets && mesh_topology_note(&pos, &tris, true, true).is_none();
+    (Mesh { positions: pos, triangles: tris, ..Mesh::default() }, has_facets, closed_in_f32)
+}
+
+/// Retry smaller weld distances (down to exact `0.0` bit-equality, and if needed `f32`
+/// quantization with exact `0.0` fold cancellation) when `original` fails topology checks.
+#[allow(clippy::too_many_arguments)]
+fn retry_smaller_welds(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tags: &[u32],
+    lines: &[Vec<Vec3>],
+    eps: f64,
+    original: (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>),
+    require_closed: bool,
+    as_f32: bool,
+) -> WeldedMesh {
+    if triangles.is_empty() {
+        return (original.0, original.1, original.2, original.3, eps, None);
+    }
+    let defect = |pos: &[Vec3], tris: &[[u32; 3]], f32_prec: bool| -> Option<String> {
+        if !has_surviving_facets(pos, tris, f32_prec) {
+            return Some(if f32_prec {
+                "the mesh written lost every triangle at 32-bit float precision".to_string()
+            } else {
+                "welding collapsed every triangle".to_string()
+            });
+        }
+        mesh_topology_note(pos, tris, f32_prec, require_closed)
+    };
+    let Some(note) = defect(&original.0, &original.1, as_f32) else {
+        return (original.0, original.1, original.2, original.3, eps, None);
+    };
+    let mut f64_clean = (as_f32 && defect(&original.0, &original.1, false).is_none())
+        .then(|| (original.0.clone(), original.1.clone(), original.2.clone(), original.3.clone(), eps));
+    for factor in [0.1, 0.01, 0.001, 0.0001, 1e-6, 0.0] {
+        let distance = eps * factor;
+        let candidate = threemf::weld_tagged_lines(positions, triangles, tags, distance, lines);
+        if candidate.1.is_empty() {
+            continue;
+        }
+        if defect(&candidate.0, &candidate.1, as_f32).is_none() {
+            return (candidate.0, candidate.1, candidate.2, candidate.3, distance, None);
+        }
+        if f64_clean.is_none() && as_f32 && defect(&candidate.0, &candidate.1, false).is_none() {
+            f64_clean = Some((candidate.0, candidate.1, candidate.2, candidate.3, distance));
+        }
+    }
+    if let Some((clean_pos, clean_tris, clean_tags, clean_paths, distance)) = f64_clean {
+        // Sub-ULP slivers can close in f64 while snapping onto an opposite-winding fold in f32:
+        // quantizing once and welding at 0.0 drops degenerate triangles and cancels those folds.
+        let snap_f32 = |p: Vec3| {
+            let [x, y, z] = p.to_f32().map(f64::from);
+            Vec3::new(x, y, z)
+        };
+        let qpos: Vec<Vec3> = clean_pos.iter().copied().map(snap_f32).collect();
+        let qlines: Vec<Vec<Vec3>> = clean_paths.iter().map(|path| path.iter().filter_map(|&v| qpos.get(v as usize).copied()).collect()).collect();
+        let snapped = threemf::weld_tagged_lines(&qpos, &clean_tris, &clean_tags, 0.0, &qlines);
+        if defect(&snapped.0, &snapped.1, true).is_none() {
+            return (snapped.0, snapped.1, snapped.2, snapped.3, distance, None);
+        }
+    }
+    (original.0, original.1, original.2, original.3, eps, Some(note))
+}
+
+/// Weld a mesh at `eps`, stepping down to smaller distances if `require_closed` is `Some(...)` and
+/// welding breaks topology.
+fn weld_closed_lines(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tags: &[u32],
+    lines: &[Vec<Vec3>],
+    eps: f64,
+    require_closed: Option<bool>,
+    as_f32: bool,
+) -> WeldedMesh {
+    let original = threemf::weld_tagged_lines(positions, triangles, tags, eps, lines);
+    match require_closed {
+        Some(closed) => retry_smaller_welds(positions, triangles, tags, lines, eps, original, closed, as_f32),
+        None => (original.0, original.1, original.2, original.3, eps, None),
+    }
+}
+
+/// Weld (`positions`, `triangles`) for body `b`, preserving closure / manifoldness for solids and single-face sheets.
+pub(crate) fn weld_body_mesh(
+    b: &solidcraft_kernel::Body,
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    as_f32: bool,
+) -> (Vec<Vec3>, Vec<[u32; 3]>, Option<String>) {
+    let (positions, triangles, _, _, _, note) = weld_closed_lines(positions, triangles, &[], &[], weld_eps(b), topology_check(b), as_f32);
+    (positions, triangles, note)
 }
 
 /// Distance within which an exported mesh's vertices are welded (STL, 3MF and OBJ alike).
@@ -1423,21 +1580,27 @@ pub fn inertia_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassProp
 /// Returns `None` when that mesh does not close.
 pub fn mass_properties(b: &solidcraft_kernel::Body) -> Result<Option<MassProperties>> {
     let m = display_mesh_at(b, MeshQuality::Standard)?;
-    let (positions, triangles) = weld(&m.positions, &m.triangles, weld_eps(b));
+    let (positions, triangles, _) = weld_body_mesh(b, &m.positions, &m.triangles, false);
     Ok(Mesh { positions, triangles, ..Mesh::default() }.mass_properties())
 }
 
-/// Binary STL of several meshes (one solid).
+/// Binary STL of several meshes (one solid), skipping triangles whose vertices collapse in `f32`.
 pub fn stl_binary(meshes: &[Mesh], name: &str) -> Vec<u8> {
     let n: usize = meshes.iter().map(|m| m.triangles.len()).sum();
     let mut out = Vec::with_capacity(84 + n * 50);
     let mut header = format!("SolidCraft STL {name}").into_bytes();
     header.resize(80, b' ');
     out.extend_from_slice(&header);
-    out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let f32_bits = |v: Vec3| v.to_f32().map(|c| (c + 0.0).to_bits());
+    let mut written = 0u32;
     for m in meshes {
         for t in &m.triangles {
             let Some([a, b, c]) = m.tri(t) else { continue };
+            let (ka, kb, kc) = (f32_bits(a), f32_bits(b), f32_bits(c));
+            if ka == kb || kb == kc || kc == ka {
+                continue;
+            }
             let nrm = (b - a).cross(c - a).normalized().unwrap_or_default();
             for v in [nrm, a, b, c] {
                 for x in v.to_f32() {
@@ -1445,7 +1608,11 @@ pub fn stl_binary(meshes: &[Mesh], name: &str) -> Vec<u8> {
                 }
             }
             out.extend_from_slice(&[0, 0]);
+            written = written.saturating_add(1);
         }
+    }
+    if let Some(count) = out.get_mut(80..84) {
+        count.copy_from_slice(&written.to_le_bytes());
     }
     out
 }
@@ -1501,9 +1668,11 @@ pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: im
     let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
         let (m, mut n) = body_mesh(b, body, quality)?;
         let count = u32::try_from(m.triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
-        let (positions, triangles, origin) = threemf::weld_tagged(&m.positions, &m.triangles, &(0..count).collect::<Vec<_>>(), weld_eps(&b.body));
-        if !b.body.is_surface() && !b.body.is_mesh() {
-            n.extend(unsealed_note(&positions, &triangles, true).map(|note| format!("{}: {note}", b.name)));
+        let source: Vec<u32> = (0..count).collect();
+        let (positions, triangles, origin, _, _, note) =
+            weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), false);
+        if let Some(note) = note {
+            n.push(format!("{}: {note}", b.name));
         }
         let faces: Vec<u32> = origin.iter().map(|t| m.tri_face.get(*t as usize).copied().unwrap_or(0)).collect();
         Ok(((Mesh { positions, triangles, ..Mesh::default() }, faces), n))
@@ -1580,6 +1749,11 @@ pub fn obj(meshes: &[(String, Mesh)]) -> String {
 /// takes the rest of the line); the material of a body takes its name with the characters a
 /// material name cannot hold replaced by an underscore.
 pub fn obj_files(bodies: &[ObjBody<'_>], mtl_name: &str) -> ObjFiles {
+    obj_files_checked(bodies, &[], mtl_name)
+}
+
+/// [`obj_files`], using each body's optional topology check when known from its B-rep.
+fn obj_files_checked(bodies: &[ObjBody<'_>], checks: &[Option<bool>], mtl_name: &str) -> ObjFiles {
     let materials = material_names(bodies);
     let mut obj = String::from("# SolidCraft OBJ export (mm)\n");
     let mut mtl = String::new();
@@ -1587,6 +1761,7 @@ pub fn obj_files(bodies: &[ObjBody<'_>], mtl_name: &str) -> ObjFiles {
         obj += &format!("mtllib {mtl_name}\n");
         mtl = String::from("# SolidCraft material library\n");
     }
+    let mut warnings = Vec::new();
     let (mut vbase, mut nbase) = (1usize, 1usize);
     for (i, b) in bodies.iter().enumerate() {
         let name: String = b.name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -1595,21 +1770,54 @@ pub fn obj_files(bodies: &[ObjBody<'_>], mtl_name: &str) -> ObjFiles {
             obj += &format!("usemtl {material}\n");
             mtl += &format!("newmtl {material}\nKd {}\n", kd(color));
         }
-        let (text, vb, nb) = mesh_text(b.mesh, vbase, nbase);
+        let (text, vb, nb, note) = mesh_text(b.mesh, checks.get(i).copied(), vbase, nbase);
+        if let Some(note) = note {
+            warnings.push(format!("{}: {note}", b.name));
+        }
         obj += &text;
         vbase = vb;
         nbase = nb;
     }
-    ObjFiles { obj, mtl, warnings: Vec::new() }
+    ObjFiles { obj, mtl, warnings }
+}
+
+fn weld_obj_mesh(positions: &[Vec3], triangles: &[[u32; 3]], source: &[u32], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, f64) {
+    let original = threemf::weld_tagged_lines(positions, triangles, source, eps, &[]);
+    if triangles.is_empty() {
+        return (original.0, original.1, original.2, eps);
+    }
+    let (once, over, flipped, _) = mesh_topology_counts(&original.0, &original.1, false, true);
+    if !original.1.is_empty() && once == 0 && over == 0 && flipped == 0 {
+        return (original.0, original.1, original.2, eps);
+    }
+    let mut best_manifold = None;
+    let mut best_nonempty = None;
+    for factor in [0.1, 0.01, 0.001, 0.0001, 1e-6, 0.0] {
+        let distance = eps * factor;
+        let candidate = threemf::weld_tagged_lines(positions, triangles, source, distance, &[]);
+        if candidate.1.is_empty() {
+            continue;
+        }
+        let (c_once, c_over, c_flipped, _) = mesh_topology_counts(&candidate.0, &candidate.1, false, true);
+        if c_once == 0 && c_over == 0 && c_flipped == 0 {
+            return (candidate.0, candidate.1, candidate.2, distance);
+        }
+        if (original.1.is_empty() || over > 0 || flipped > 0) && best_manifold.is_none() && c_over == 0 && c_flipped == 0 {
+            best_manifold = Some((candidate.0, candidate.1, candidate.2, distance));
+        } else if original.1.is_empty() && best_nonempty.is_none() {
+            best_nonempty = Some((candidate.0, candidate.1, candidate.2, distance));
+        }
+    }
+    best_manifold.or(best_nonempty).unwrap_or((original.0, original.1, original.2, eps))
 }
 
 /// The mesh of a body, welded as STL and 3MF are ([`weld`]: vertices closer than
 /// [`weld_distance`] merged, and sides split where another face's vertex lies on them), so
 /// neighbouring faces share their edge points and the file opens again as a closed solid
 /// (#9074). Each corner keeps the normal it had ([`corner_normals`]), so edges between faces
-/// stay sharp. Vertices and normals are each written once per distinct value. Returns the text
-/// and the bases the next body carries on from.
-fn mesh_text(mesh: &Mesh, vbase: usize, nbase: usize) -> (String, usize, usize) {
+/// stay sharp. Vertices and normals are each written once per distinct value. Returns the text,
+/// the bases the next body carries on from, and any topology defect warning.
+fn mesh_text(mesh: &Mesh, check: Option<Option<bool>>, vbase: usize, nbase: usize) -> (String, usize, usize, Option<String>) {
     use std::collections::HashMap;
     use std::fmt::Write as _;
     let mut bounds = solidcraft_geom::Aabb3::EMPTY;
@@ -1618,8 +1826,18 @@ fn mesh_text(mesh: &Mesh, vbase: usize, nbase: usize) -> (String, usize, usize) 
     }
     let eps = weld_distance(bounds.diagonal());
     // Each welded triangle is tagged with the triangle it came from, for its normals.
-    let source: Vec<u32> = (0..mesh.triangles.len()).map(|k| u32::try_from(k).unwrap_or(u32::MAX)).collect();
-    let (positions, triangles, from) = threemf::weld_tagged(&mesh.positions, &mesh.triangles, &source, eps);
+    let raw_triangles = &mesh.triangles;
+    let source: Vec<u32> = (0..raw_triangles.len()).map(|k| u32::try_from(k).unwrap_or(u32::MAX)).collect();
+    let (positions, triangles, from, used_eps, note) = match check {
+        Some(req) => {
+            let (positions, triangles, from, _, used_eps, note) = weld_closed_lines(&mesh.positions, raw_triangles, &source, &[], eps, req, false);
+            (positions, triangles, from, used_eps, note)
+        }
+        None => {
+            let (positions, triangles, from, used_eps) = weld_obj_mesh(&mesh.positions, raw_triangles, &source, eps);
+            (positions, triangles, from, used_eps, None)
+        }
+    };
     let mut s = String::new();
     for p in &positions {
         let _ = writeln!(s, "v {} {} {}", p.x, p.y, p.z);
@@ -1631,8 +1849,8 @@ fn mesh_text(mesh: &Mesh, vbase: usize, nbase: usize) -> (String, usize, usize) 
     for (t, k) in triangles.iter().zip(&from) {
         let (a, b, c) = (t[0] as usize + vbase, t[1] as usize + vbase, t[2] as usize + vbase);
         let at = t.map(|i| positions.get(i as usize).copied());
-        let normals = match (mesh.triangles.get(*k as usize), at) {
-            (Some(o), [Some(pa), Some(pb), Some(pc)]) => corner_normals(mesh, *o, [pa, pb, pc], eps),
+        let normals = match (raw_triangles.get(*k as usize), at) {
+            (Some(o), [Some(pa), Some(pb), Some(pc)]) => corner_normals(mesh, *o, [pa, pb, pc], used_eps),
             _ => None,
         };
         let Some(normals) = normals else {
@@ -1650,7 +1868,7 @@ fn mesh_text(mesh: &Mesh, vbase: usize, nbase: usize) -> (String, usize, usize) 
         let _ = writeln!(faces, "f {a}//{na} {b}//{nb} {c}//{nc}");
     }
     s += &faces;
-    (s, vbase + positions.len(), nbase + nmap.len())
+    (s, vbase + positions.len(), nbase + nmap.len(), note)
 }
 
 /// The normals at the corners `at` of a welded piece of triangle `t` of `mesh` (the whole
@@ -1859,9 +2077,13 @@ pub fn export_obj(state: &ModelState, bodies: &[String], mtl_name: &str, quality
 
 /// The OBJ export of the given bodies: the mesh file and the material library beside it.
 fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshOptions) -> Result<ObjFiles> {
-    let (items, warnings) = per_placed_body(sel, MeshFailures::KeepSuccessfulBodies, |b, body| body_mesh(b, body, quality))?;
+    let (items, mut warnings) = per_placed_body(sel, MeshFailures::KeepSuccessfulBodies, |b, body| body_mesh(b, body, quality))?;
     let bodies: Vec<ObjBody<'_>> = items.iter().map(|(b, mesh)| ObjBody { name: b.name.as_str(), mesh, color: b.body.color() }).collect();
-    Ok(ObjFiles { warnings, ..obj_files(&bodies, mtl_name) })
+    let checks: Vec<Option<bool>> = items.iter().map(|(b, _)| topology_check(&b.body)).collect();
+    let mut files = obj_files_checked(&bodies, &checks, mtl_name);
+    warnings.append(&mut files.warnings);
+    files.warnings = warnings;
+    Ok(files)
 }
 
 /// A body's export mesh as [`shared_placements`] gives it: its part's mesh placed
@@ -2228,24 +2450,38 @@ pub fn export_with_parts_as_noted(
         Format::StlBinary | Format::StlAscii => {
             // Each body welded on its own (as for 3MF), so shared vertices are written identically
             // and the file is closed where faces meet.
+            let as_f32 = format == Format::StlBinary;
             let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
                 let (m, mut n) = body_mesh(b, body, quality)?;
-                let (positions, triangles) = weld(&m.positions, &m.triangles, weld_eps(&b.body));
-                if !b.body.is_surface() && !b.body.is_mesh() {
-                    n.extend(unsealed_note(&positions, &triangles, true).map(|note| format!("{}: {note}", b.name)));
+                let (positions, triangles, note) = weld_body_mesh(&b.body, &m.positions, &m.triangles, as_f32);
+                if let Some(note) = note {
+                    n.push(format!("{}: {note}", b.name));
+                } else if as_f32 && !has_surviving_facets(&positions, &triangles, true) {
+                    n.push(format!("{}: every triangle collapsed at 32-bit float precision; no facets written", b.name));
                 }
                 Ok((Mesh { positions, triangles, ..Mesh::default() }, n))
             })?;
             let meshes: Vec<Mesh> = items.into_iter().map(|(_, m)| m).collect();
-            let bytes = if format == Format::StlBinary { stl_binary(&meshes, name) } else { stl_ascii(&meshes, name).into_bytes() };
+            let bytes = if as_f32 {
+                let bytes = stl_binary(&meshes, name);
+                if stl_binary_facet_count(&bytes) == 0 {
+                    return Err(IoError::Invalid("STL export produced no triangles at 32-bit float precision".into()));
+                }
+                bytes
+            } else {
+                stl_ascii(&meshes, name).into_bytes()
+            };
             (bytes, notes)
         }
         Format::Obj => {
             // One file, so no material library: a mesh file that names a library nobody wrote
             // would come out in the reader's default grey.
-            let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| body_mesh(b, body, quality))?;
-            let meshes: Vec<(String, Mesh)> = items.into_iter().map(|(b, m)| (b.name.clone(), m)).collect();
-            (obj(&meshes).into_bytes(), notes)
+            let (items, mut notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| body_mesh(b, body, quality))?;
+            let bodies: Vec<ObjBody<'_>> = items.iter().map(|(b, mesh)| ObjBody { name: b.name.as_str(), mesh, color: None }).collect();
+            let checks: Vec<Option<bool>> = items.iter().map(|(b, _)| topology_check(&b.body)).collect();
+            let files = obj_files_checked(&bodies, &checks, "");
+            notes.extend(files.warnings);
+            (files.obj.into_bytes(), notes)
         }
         Format::Step => {
             let (bytes, notes, _) = export_step_bodies(&sel, name, meta, None, None)?;
@@ -2314,8 +2550,9 @@ pub fn tagged_mesh_with_edges(body: &solidcraft_kernel::Body, tolerance: f64) ->
     // Weld with each triangle's own index as its tag: the pieces of a split triangle keep it,
     // and its face follows from it.
     let n = u32::try_from(triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
-    let (positions, triangles, origin, paths) =
-        threemf::weld_tagged_lines(&positions, &triangles, &(0..n).collect::<Vec<_>>(), weld_eps(body), &edges);
+    let source: Vec<u32> = (0..n).collect();
+    let (positions, triangles, origin, paths, _, _) =
+        weld_closed_lines(&positions, &triangles, &source, &edges, weld_eps(body), topology_check(body), false);
     let tri_faces: Vec<u32> = origin.iter().map(|t| tri_face.get(*t as usize).copied().unwrap_or(0)).collect();
     let most = tri_faces.iter().max().map_or(0, |f| f.saturating_add(1));
     let faces = u32::try_from(body.face_count()).unwrap_or(u32::MAX).max(most);
@@ -2330,24 +2567,12 @@ type TaggedTriangles = (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>);
 fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &mut Vec<String>) -> Result<TaggedTriangles> {
     let n = u32::try_from(m.triangles.len()).map_err(|_| IoError::Invalid("mesh too large".into()))?;
     let source: Vec<u32> = (0..n).collect();
-    let eps = weld_eps(&b.body);
-    let weld = |distance| threemf::weld_tagged(&m.positions, &m.triangles, &source, distance);
-    let original = weld(eps);
-    let surface = b.body.is_surface();
-    let check = |vertices: &[Vec3], triangles: &[[u32; 3]]| mesh_topology_note(vertices, triangles, !tagged, !surface);
-    if !b.body.is_mesh()
-        && (!surface || b.body.face_count() == 1)
-        && let Some(note) = check(&original.0, &original.1)
-    {
-        for fraction in [0.1, 0.01, 0.001, 0.0001] {
-            let candidate = weld(eps * fraction);
-            if !candidate.1.is_empty() && check(&candidate.0, &candidate.1).is_none() {
-                return Ok(candidate);
-            }
-        }
+    let (positions, triangles, origin, _, _, note) =
+        weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), !tagged);
+    if let Some(note) = note {
         notes.push(format!("{}: {note}", b.name));
     }
-    Ok(original)
+    Ok((positions, triangles, origin))
 }
 
 /// A body as a 3MF mesh: welded watertight (T-junctions split), coloured, and with `tagged`
@@ -2807,6 +3032,22 @@ mod tests {
         }
         for n in ["Terminal", "R63ARK FPV", "SM08B-GHS-TB", "Mid_Body", "0603 capacitor"] {
             assert!(!placeholder_name(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn translator_names_are_labels_not_any_name_with_those_words() {
+        for n in ["Open CASCADE STEP translator 7.8 1", "open cascade step translator 6.8 1.1", "Open CASCADE STEP translator", "=>[0:1:1:2]"] {
+            assert!(translator_name(n), "{n:?}");
+        }
+        for n in [
+            "Two-step processor housing",
+            "Two step processor housing",
+            "3-step translator bracket",
+            "Footstep translator 2",
+            "Two step processor 2 housing",
+        ] {
+            assert!(!translator_name(n), "{n:?}");
         }
     }
 
@@ -3573,6 +3814,7 @@ mod tests {
                 turn: Default::default(),
                 tangent_chain: true,
                 edge_radii: Vec::new(),
+                overflow: solidcraft_doc::FilletOverflow::RollPast,
             },
             None,
         )
@@ -3883,6 +4125,7 @@ mod tests {
                 turn: Default::default(),
                 tangent_chain: true,
                 edge_radii: Vec::new(),
+                overflow: solidcraft_doc::FilletOverflow::RollPast,
             },
             None,
         )
@@ -3933,6 +4176,319 @@ mod tests {
         let mut xml = String::new();
         zip.by_name("3D/3dmodel.model").unwrap().read_to_string(&mut xml).unwrap();
         assert!(!xml.contains("ft:"));
+    }
+
+    /// #20804: `stl_binary` skips triangles whose corners collapse onto the same point in `f32`
+    /// and writes the count of surviving triangles into the header.
+    #[test]
+    fn stl_binary_skips_f32_degenerate_triangles_and_counts_written() {
+        let mesh = Mesh {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(100.0, 0.0, 0.0),
+                Vec3::new(100.0 + 1e-9, 0.0, 0.0),
+                Vec3::new(100.0, 1.0, 0.0),
+            ],
+            triangles: vec![[0, 1, 2], [3, 4, 5]],
+            ..Mesh::default()
+        };
+        let bytes = stl_binary(&[mesh], "degen");
+        let count = u32::from_le_bytes(bytes[80..84].try_into().unwrap());
+        assert_eq!(count, 1);
+        assert_eq!(bytes.len(), 84 + 50);
+    }
+
+    /// #20804: STL, OBJ, and `weld_body_mesh` fall back to finer weld distances (down to `0.0`
+    /// exact bit-equality) when spatial welding collapses thin gaps or creates `f32` folds, and
+    /// cancel `f32`-snapped opposite-winding folds without leaving non-manifold edges.
+    #[test]
+    fn exports_preserve_closure_across_thin_gaps_and_f32_folds() {
+        let (_, model) = model();
+        let body = &model.state().bodies[0];
+
+        // (a) Disjoint tetrahedra separated by `1e-7 * weld_eps` (narrower than `0.0001 * eps`,
+        // so only exact `0.0` welding keeps them closed and manifold).
+        let gap = 1e-7 * weld_eps(&body.body);
+        let positions = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.], [0., -gap, 0.], [1., -gap, 0.], [0., -1., 0.], [0., -1., -1.]]
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .to_vec();
+        let tetrahedron = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let triangles: Vec<[u32; 3]> = tetrahedron.into_iter().chain(tetrahedron.map(|t| t.map(|i| i + 4))).collect();
+        let thin_gap_mesh = Mesh { positions, triangles, ..Mesh::default() };
+        for as_f32 in [false, true] {
+            let (v, t, note) = weld_body_mesh(&body.body, &thin_gap_mesh.positions, &thin_gap_mesh.triangles, as_f32);
+            assert!(note.is_none(), "as_f32={as_f32}: {note:?}");
+            assert_eq!((v.len(), t.len()), (8, 8));
+            assert!(unsealed_note(&v, &t, as_f32).is_none());
+        }
+        let obj_text = obj(&[("B".into(), thin_gap_mesh)]);
+        assert_eq!(obj_text.lines().filter(|l| l.starts_with("v ")).count(), 8);
+        assert_eq!(obj_text.lines().filter(|l| l.starts_with("f ")).count(), 8);
+
+        // (b) Closed polyhedron in `f64` with a `1e-7`-thick flange at `x = 30.0` (sub-ULP in
+        // `f32`): closed in `f64`, non-manifold (4 triangles on one edge) when naively cast to
+        // `f32`, and cleaned to a closed manifold box once `f32` folds cancel.
+        let (x0, x1, x2) = (20.0, 30.0 - 1e-7, 30.0);
+        let y_slice = |y: f64| {
+            [
+                Vec3::new(x0, y, 0.0),  // 0: bottom-left
+                Vec3::new(x2, y, 0.0),  // 1: bottom-right
+                Vec3::new(x2, y, 10.0), // 2: mid-right
+                Vec3::new(x2, y, 15.0), // 3: flange top-right
+                Vec3::new(x1, y, 15.0), // 4: flange top-left
+                Vec3::new(x1, y, 10.0), // 5: flange base-left
+                Vec3::new(x0, y, 10.0), // 6: top-left
+            ]
+        };
+        let mut p = Vec::new();
+        p.extend_from_slice(&y_slice(0.0));
+        p.extend_from_slice(&y_slice(10.0));
+        let mut t = vec![
+            // y = 0 cap (outward -Y)
+            [0, 1, 2],
+            [0, 2, 5],
+            [0, 5, 6],
+            [2, 3, 4],
+            [2, 4, 5],
+            // y = 10 cap (outward +Y)
+            [7, 9, 8],
+            [7, 12, 9],
+            [7, 13, 12],
+            [9, 11, 10],
+            [9, 12, 11],
+        ];
+        for e in 0..7 {
+            let next = (e + 1) % 7;
+            let (a, b, a2, b2) = (e as u32, next as u32, (e + 7) as u32, (next + 7) as u32);
+            if e == 4 {
+                // Match diagonal orientation on the opposite flange wall so `f32` snap cancels both triangles.
+                t.push([a, b2, b]);
+                t.push([a, a2, b2]);
+            } else {
+                t.push([a, a2, b]);
+                t.push([a2, b2, b]);
+            }
+        }
+        let fold_mesh = Mesh { positions: p, triangles: t, ..Mesh::default() };
+        assert!(unsealed_note(&fold_mesh.positions, &fold_mesh.triangles, false).is_none());
+        assert!(unsealed_note(&fold_mesh.positions, &fold_mesh.triangles, true).is_some());
+        let (v, t, note) = weld_body_mesh(&body.body, &fold_mesh.positions, &fold_mesh.triangles, true);
+        assert!(note.is_none(), "{note:?}");
+        assert!(!t.is_empty());
+        assert!(unsealed_note(&v, &t, true).is_none());
+
+        // (c) Inverted triangle orientation on an otherwise 2-regular closed mesh is caught.
+        let flipped_tri_pos = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let flipped_tri = vec![[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let note = unsealed_note(&flipped_tri_pos, &flipped_tri, false).expect("flipped triangle noted");
+        assert!(note.contains("inverted winding"), "{note}");
+
+        // (d) Outward tetrahedron smaller than `eps` recovers via smaller retry tolerances
+        // instead of accepting an empty weld.
+        let small_pos = vec![Vec3::ZERO, Vec3::new(0.005, 0.0, 0.0), Vec3::new(0.0, 0.005, 0.0), Vec3::new(0.0, 0.0, 0.005)];
+        let outward_tet = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        let (wv, wt, _, _, used_eps, note) = weld_closed_lines(&small_pos, &outward_tet, &[], &[], 0.01, Some(true), false);
+        assert!(note.is_none(), "{note:?}");
+        assert_eq!((wv.len(), wt.len()), (4, 4));
+        assert!(used_eps < 0.01);
+
+        // (e) Imported 0.01 mm closed tetrahedron near (1e6, 1e6, 1e6) fails binary STL when all
+        // triangles collapse in `f32`, while ASCII STL still succeeds in full `f64`.
+        let base = Vec3::new(1e6, 1e6, 1e6);
+        let tiny_pos = [base, base + Vec3::new(0.01, 0.0, 0.0), base + Vec3::new(0.0, 0.01, 0.0), base + Vec3::new(0.0, 0.0, 0.01)];
+        let mut obj_tet = String::new();
+        for p in tiny_pos {
+            obj_tet += &format!("v {} {} {}\n", p.x, p.y, p.z);
+        }
+        for t in outward_tet {
+            obj_tet += &format!("f {} {} {}\n", t[0] + 1, t[1] + 1, t[2] + 1);
+        }
+        let imp = mesh_import_feature(obj_tet.as_bytes(), "tiny.obj").unwrap();
+        let mut imp_doc = Document::new("tiny");
+        let imp_id = imp_doc.add_feature(imp.kind, Some(&imp.name)).unwrap();
+        let mut imp_model = Model::new();
+        imp_model.evaluate(&imp_doc);
+        assert!(imp_model.result(imp_id).unwrap().error.is_none());
+        let imp_state = imp_model.state();
+        assert!(matches!(
+            export_with_parts_noted(&imp_state, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None),
+            Err(IoError::Invalid(_))
+        ));
+        let (ascii_stl, _) =
+            export_with_parts_noted(&imp_state, &[], &[], Format::StlAscii, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        assert_eq!(read_stl(&ascii_stl).unwrap().len(), 4);
+
+        // (f) Unresolved solid topology defects are reported by both OBJ export routes.
+        let open_tet = Mesh { positions: flipped_tri_pos, triangles: flipped_tri[..3].to_vec(), ..Mesh::default() };
+        let obj_checked = obj_files_checked(&[ObjBody { name: "OpenSolid", mesh: &open_tet, color: None }], &[Some(true)], "");
+        assert_eq!(obj_checked.warnings.len(), 1);
+        assert!(obj_checked.warnings[0].contains("OpenSolid"), "{:?}", obj_checked.warnings);
+    }
+
+    fn thin_crescent_solid() -> solidcraft_kernel::Body {
+        use solidcraft_kernel::api::BoolOp;
+        use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2};
+        use solidcraft_kernel::{boolean, box_solid, extrude, revolve, transform_matrix};
+
+        let (a, through, c) = (Vec2::new(30.0, 15.0), Vec2::new(28.5355551, 18.5355551), Vec2::new(25.0, 20.0));
+        let ([ux, uy], radius, mag) =
+            solidcraft_kernel::planar::three_point_circle([a.x, a.y], [c.x, c.y], [through.x, through.y]).expect("arc circle");
+        let center = Vec2::new(ux, uy);
+        let start = (a.y - center.y).det_atan2(a.x - center.x);
+        let sweep = if (through.x - a.x) * (c.y - a.y) - (through.y - a.y) * (c.x - a.x) >= 0.0 { mag } else { -mag };
+
+        let profile = Region2 {
+            outer: Loop2 {
+                segs: vec![
+                    Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(30.0, 0.0) },
+                    Seg2::Line { a: Vec2::new(30.0, 0.0), b: a },
+                    Seg2::Arc { center, radius, start, sweep },
+                    Seg2::Line { a: c, b: Vec2::new(0.0, 20.0) },
+                    Seg2::Line { a: Vec2::new(0.0, 20.0), b: Vec2::new(0.0, 0.0) },
+                ],
+            },
+            holes: Vec::new(),
+        };
+        let block = extrude(&Plane::YZ, &[profile], 0.0, 91.0).unwrap().pop().unwrap();
+        let cutter = box_solid(Vec3::new(15.0, 22.0, 17.0), Vec3::new(25.0, 35.0, 25.0)).unwrap();
+        let cone_plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let cone_region = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(5.0, 0.0), Vec2::new(0.0, 3.0)]), holes: Vec::new() };
+        let cone_base = revolve(&cone_plane, &[cone_region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap();
+        let cone1 =
+            transform_matrix(&cone_base, [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [15.0, 25.0, 15.0, 1.0]]).unwrap();
+        let cutter = boolean(&cutter, &cone1, BoolOp::Cut).unwrap().unwrap();
+        let cone2 =
+            transform_matrix(&cone_base, [[0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [25.0, 25.0, 15.0, 1.0]]).unwrap();
+        let cutter = boolean(&cutter, &cone2, BoolOp::Cut).unwrap().unwrap();
+        let solid = boolean(&block, &cutter, BoolOp::Cut).unwrap().unwrap();
+        assert_eq!(solid.face_count(), 15);
+        solid
+    }
+
+    fn assert_stl_closed(bytes: &[u8], label: &str) {
+        let tris = read_stl(bytes).unwrap();
+        assert!(!tris.is_empty(), "{label}: empty STL");
+        let mut edges: std::collections::HashMap<([u32; 3], [u32; 3]), (usize, i32)> = std::collections::HashMap::with_capacity(tris.len() * 3 / 2);
+        for t in &tris {
+            let k = t.map(|v| v.map(|c| (c + 0.0).to_bits()));
+            assert!(k[0] != k[1] && k[1] != k[2] && k[2] != k[0], "{label}: degenerate f32 triangle {t:?}");
+            for (u, v) in [(k[0], k[1]), (k[1], k[2]), (k[2], k[0])] {
+                let (key, dir) = if u <= v { ((u, v), 1) } else { ((v, u), -1) };
+                let entry = edges.entry(key).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 += dir;
+            }
+        }
+        let bad = edges.values().filter(|&&(uses, net)| uses != 2 || net != 0).count();
+        assert_eq!(bad, 0, "{label}: {bad} open, non-manifold, or inverted edges");
+    }
+
+    fn assert_mesh_closed(positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool, label: &str) {
+        assert!(!triangles.is_empty(), "{label}: empty mesh");
+        let (once, over, flipped, _) = mesh_topology_counts(positions, triangles, as_f32, true);
+        assert_eq!((once, over, flipped), (0, 0, 0), "{label}: once={once} over={over} flipped={flipped}");
+    }
+
+    fn assert_no_defect_notes(notes: &[String], label: &str) {
+        assert!(
+            notes.iter().all(|n| !n.contains("clean closed surface") && !n.contains("non-manifold") && !n.contains("inverted winding")),
+            "{label}: {notes:?}"
+        );
+    }
+
+    /// #20804: a valid solid with a very thin planar crescent (`lens.json`) exports closed STL and
+    /// valid mass properties at `Standard` quality without folds or defects.
+    #[test]
+    fn thin_crescent_solid_exports_closed_stl_standard() {
+        let solid = thin_crescent_solid();
+        let mut st = (*model().1.state()).clone();
+        st.bodies[0].body = solid.clone();
+
+        let (stl, notes) = export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        assert_no_defect_notes(&notes, "standard-stl");
+        assert_stl_closed(&stl, "standard-stl");
+        assert!(inertia_properties(&solid).unwrap().is_some());
+        assert!(mass_properties(&solid).unwrap().is_some());
+    }
+
+    /// #20804: a valid solid with a very thin planar crescent (`lens.json`) exports closed 3MF at
+    /// `Standard` quality and re-imports as a closed mesh.
+    #[test]
+    fn thin_crescent_solid_exports_closed_3mf_standard() {
+        let solid = thin_crescent_solid();
+        let mut st = (*model().1.state()).clone();
+        st.bodies[0].body = solid;
+
+        let (bytes, notes) = export_with_parts_noted(&st, &[], &[], Format::ThreeMf, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        assert_no_defect_notes(&notes, "standard-3mf");
+        let (raw_objs, raw_notes) = read_3mf(&bytes).unwrap();
+        assert!(raw_notes.is_empty(), "{raw_notes:?}");
+        assert_eq!(raw_objs.len(), 1);
+        assert_mesh_closed(&raw_objs[0].positions, &raw_objs[0].triangles, true, "standard-3mf-raw");
+        let f = mesh_import_feature(&bytes, "thin.3mf").unwrap();
+        let mut d2 = Document::new("m");
+        let id = d2.add_feature(f.kind, Some(&f.name)).unwrap();
+        let mut m2 = Model::new();
+        m2.evaluate(&d2);
+        assert!(m2.result(id).unwrap().error.is_none());
+        assert!(m2.state().bodies[0].body.is_closed_mesh());
+    }
+
+    /// #20804: a valid solid with a very thin planar crescent (`lens.json`) exports closed OBJ at
+    /// `Standard` quality and re-imports as a closed mesh.
+    #[test]
+    fn thin_crescent_solid_exports_closed_obj_standard() {
+        let solid = thin_crescent_solid();
+        let mut st = (*model().1.state()).clone();
+        st.bodies[0].body = solid;
+
+        let (obj_bytes, notes) = export_with_parts_noted(&st, &[], &[], Format::Obj, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+        assert_no_defect_notes(&notes, "standard-obj");
+        let (raw_objs, raw_notes) = read_obj(&obj_bytes, "t").unwrap();
+        assert!(raw_notes.is_empty(), "{raw_notes:?}");
+        assert_eq!(raw_objs.len(), 1);
+        assert_mesh_closed(&raw_objs[0].positions, &raw_objs[0].triangles, false, "standard-obj-raw");
+        let f = mesh_import_feature(&obj_bytes, "thin.obj").unwrap();
+        let mut d2 = Document::new("m");
+        let id = d2.add_feature(f.kind, Some(&f.name)).unwrap();
+        let mut m2 = Model::new();
+        m2.evaluate(&d2);
+        assert!(m2.result(id).unwrap().error.is_none());
+        assert!(m2.state().bodies[0].body.is_closed_mesh());
+    }
+
+    /// #20804: the same thin planar crescent solid exports closed with zero `solidcore-tess`
+    /// boundary refusals or `f32` folds at chord `0.0061` (exterior slit) and chord `0.012`
+    /// (pinched crescent tip lobe) to STL and 3MF.
+    #[test]
+    fn thin_crescent_solid_exports_closed_at_exterior_slit_chord() {
+        let solid = thin_crescent_solid();
+        let mut st = (*model().1.state()).clone();
+        st.bodies[0].body = solid;
+
+        for (chord, label) in [(0.0061, "chord-0.0061"), (0.012, "chord-0.012")] {
+            let (stl, notes) =
+                export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Chord(chord), None).unwrap();
+            assert_no_defect_notes(&notes, &format!("{label}-stl"));
+            assert_stl_closed(&stl, &format!("{label}-stl"));
+
+            let (tmf, notes) =
+                export_with_parts_noted(&st, &[], &[], Format::ThreeMf, "t", &Metadata::default(), MeshQuality::Chord(chord), None).unwrap();
+            assert_no_defect_notes(&notes, &format!("{label}-3mf"));
+            let (raw_objs, raw_notes) = read_3mf(&tmf).unwrap();
+            assert!(raw_notes.is_empty(), "{label}: {raw_notes:?}");
+            assert_eq!(raw_objs.len(), 1);
+            assert_mesh_closed(&raw_objs[0].positions, &raw_objs[0].triangles, true, &format!("{label}-3mf-raw"));
+            let f = mesh_import_feature(&tmf, "thin.3mf").unwrap();
+            let mut d2 = Document::new("m");
+            let id = d2.add_feature(f.kind, Some(&f.name)).unwrap();
+            let mut m2 = Model::new();
+            m2.evaluate(&d2);
+            assert!(m2.result(id).unwrap().error.is_none());
+            assert!(m2.state().bodies[0].body.is_closed_mesh(), "{label}-3mf not closed on re-import");
+        }
     }
 }
 
