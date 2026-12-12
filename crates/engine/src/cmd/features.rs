@@ -7597,6 +7597,14 @@ fn body_of_other_component_at(s: &Session, p: Vec3, picked: Option<&[String]>) -
     (s.doc.model_body_component(body) != s.active_component).then(|| body.name.clone())
 }
 
+/// The model body under a vertex, face or edge pick (`{vertex|face|edge: p}`), when the running
+/// command picked it on the placed model (the first body [`crate::frames::picked`] gives).
+fn picked_body(s: &Session, v: &Value) -> Option<String> {
+    let p = ["vertex", "face", "edge"].iter().find_map(|k| v.get(*k).and_then(crate::params::vec3))?;
+    let under = crate::frames::picked(p)?.into_iter().next()?;
+    s.model.state().bodies.iter().find(|b| b.definition_name() == under).map(|b| b.name.clone())
+}
+
 /// The bodies of the model a pick at `p` met, when the running command picked it on the placed
 /// model (as a face pick reads them, #419); `None` otherwise.
 pub(super) fn picked_bodies(s: &Session, p: Vec3) -> Option<Vec<String>> {
@@ -8880,7 +8888,14 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(_) if p.get("origin").is_some_and(|o| !o.is_null()) => return Err(bad(cmd, "give `origin` or `about`, not both")),
         Some(Value::String(c)) if c == "centre" || c == "center" => Some(solidcraft_doc::ScaleAbout::Centre),
-        Some(v) => Some(solidcraft_doc::ScaleAbout::Pick { at: super::construct::geo(s, Some(v), cmd, "about")? }),
+        // A pick on the placed model is named on the body under it, which the pick was taken into
+        // the frame of: another body whose own frame has a face there is not taken instead.
+        Some(v) => Some(solidcraft_doc::ScaleAbout::Pick {
+            at: match picked_body(s, v) {
+                Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "about", &body)?,
+                None => super::construct::geo(s, Some(v), cmd, "about")?,
+            },
+        }),
     };
     add_feature(
         s,
