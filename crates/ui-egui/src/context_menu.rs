@@ -2288,9 +2288,17 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         "Export",
         "export",
         vec![
-            // The component names the exported file only while it is exported alone.
+            // The component names the exported file only while it is exported alone. The top row
+            // is the whole design: no bodies named, so it writes what File > Export does, a STEP
+            // assembly where there are components (#31156).
             act("ui.export", "Export…", "export")
-                .with(if several { json!({ "bodies": selected_names }) } else { json!({ "bodies": names, "component": id }) })
+                .with(if several {
+                    json!({ "bodies": selected_names })
+                } else if id == 0 {
+                    json!({ "bodies": [], "component": id })
+                } else {
+                    json!({ "bodies": names, "component": id })
+                })
                 .on(has_selected_bodies),
             act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": selected_names })).on(has_selected_bodies),
             act("ui.sendToSlicer", "Send to Slicer", "export")
@@ -6311,5 +6319,21 @@ mod workspace_menu_tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #31156: the top row's Export… names no bodies, so a STEP keeps the assembly; a
+    /// component's names its own.
+    #[test]
+    fn the_top_rows_export_names_no_bodies() {
+        fn params(items: &[Item]) -> Option<Value> {
+            items.iter().find_map(|i| if i.id == "ui.export" { i.params.clone() } else { params(&i.children) })
+        }
+        let mut h = crate::scenario::Harness::new();
+        let part = h.app.run("component.create", json!({"name": "Part"})).unwrap()["component"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.frames(2);
+        assert_eq!(params(&component_items(&h.app, 0, None)).unwrap()["bodies"], json!([]));
+        assert_eq!(params(&component_items(&h.app, part, None)).unwrap()["bodies"].as_array().map(Vec::len), Some(1));
     }
 }
