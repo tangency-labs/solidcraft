@@ -1,0 +1,1 @@
+offset: a closed edge whose offset curve gives its one end twice, a rounding apart at the curve's seam, is offset whole instead of as a sliver, so a shell that was refused with a zero-length vector now builds (#29948)

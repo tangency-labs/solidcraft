@@ -6687,6 +6687,12 @@ impl OffsetGeometryCreation {
             // (#26099) the distance from the base vertex of the nearest candidate passed over
             // as the first trim point again
             let mut again_dist = BIG_DOUBLE;
+            // (not upstream, #29948) the first trim point, for a closed edge
+            let first_point = if closed_second {
+                Some(curve_of(brep, curve_3d)?.evaluate_point(k, trim_ivl.min())?)
+            } else {
+                None
+            };
             for (ix, sol) in solutions.as_slice().iter().enumerate() {
                 let t = sol.start.param(0)?;
                 let twin = if closed_second {
@@ -6696,6 +6702,21 @@ impl OffsetGeometryCreation {
                 };
                 for (t, is_twin) in std::iter::once((t, false)).chain(twin.map(|t| (t, true))) {
                     let pnt = curve_of(brep, curve_3d)?.evaluate_point(k, t)?;
+                    // (not upstream, #29948) a closed edge's second trim point on the curve's
+                    // seam that is the first one again is taken only as its twin, the seam's
+                    // other end: the edge runs the whole turn. The solutions can give the
+                    // first point a second time a few parameter roundings along the curve
+                    // (1.7e-12 on a closed intersection curve 119 380 mm round, a 20 m
+                    // cylinder's chamfered rim shelled 2000 mm): `are_same` keeps it, as a
+                    // parameter apart, and taken first, its twin no nearer the base vertex,
+                    // it left the edge a sliver of the curve with no tangent. Where the twin is
+                    // the first trim point itself, the solution is the seam's other end already.
+                    if !is_twin
+                        && twin.is_some_and(|twin| !are_same(twin, trim_ivl.min()))
+                        && first_point.is_some_and(|first| distance(pnt, first) <= same_tol)
+                    {
+                        continue;
+                    }
 
                     // search for the best solution
                     let dist_moved = distance(pnt, base_point);
