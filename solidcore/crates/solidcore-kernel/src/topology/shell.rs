@@ -1659,8 +1659,15 @@ where
                 .classification
                 .set_class_object(PointClassType::Unknown, None);
         }
-        if parameter < EFF_ZERO * (1.0 + input.start.max_dimension()) {
-            return Err(SolidError::topology(OP, TopologyFailure::RayHitsAtStart));
+        let tolerance = EFF_ZERO * (1.0 + input.start.max_dimension());
+        if parameter < tolerance {
+            return Err(SolidError::topology(
+                OP,
+                TopologyFailure::HitAtRayStart {
+                    distance: parameter,
+                    tolerance,
+                },
+            ));
         }
         let object = chosen.objects.first().copied().flatten().ok_or_else(|| {
             Failure::new(
