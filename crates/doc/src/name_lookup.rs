@@ -2147,6 +2147,35 @@ pub fn locate_level_face_on_body(st: &ModelState, body: Option<&str>, name: &str
         .or_else(|| numbered_level_face(st, body, name, p))
 }
 
+/// For an extrude's To or From face whose name several bodies' faces carry, when an edit moved the
+/// face it was picked on off the saved point `p`: the one of them `p` stands straight above or
+/// below (its nearest point to `p` lies along its normal there). A face moved along that normal (a
+/// height edited) still holds the point's foot, and a same-named face beside it does not (#31231).
+/// `None` when a face still holds the point, or when no face or several stand under it.
+pub fn face_moved_along_normal(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    if !p.is_finite() || name.is_empty() || legacy_name(name).is_some() {
+        return None;
+    }
+    let mut under = None;
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        let tolerance = (b.body.size() * 1e-3).max(1e-3);
+        for face in (0..names.faces.len()).filter(|&f| crate::history_names::matches(&names, f, name).is_some_and(exactly)) {
+            let (distance, point) = nearest_on_face(&b.mesh(), face, p)?;
+            if distance <= tolerance {
+                return None;
+            }
+            if b.body.face_normal_at(face, point).ok().flatten().is_some_and(|n| (p - point).cross(n).len() <= tolerance) {
+                if under.is_some() {
+                    return None;
+                }
+                under = Some(FaceHit { body: bi, face, point, verified: names.verified(face), on_point: false });
+            }
+        }
+    }
+    under
+}
+
 /// For a hole's start face saved under a name that several bodies' faces carry exactly at the
 /// saved point `p`: the one face the hole's `axis` enters, its outward normal against the
 /// drilling direction. A Combine that keeps its tool leaves such a pair (#25379): the cut body's
