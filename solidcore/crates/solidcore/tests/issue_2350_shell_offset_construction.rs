@@ -2322,7 +2322,7 @@ fn s2b_classify_edge_pair_sharp_tangent_step_and_tilting_spline() {
 
 #[test]
 fn s2b_sharp_mitre_curves_and_certified_offset_edges() {
-    use solidcore::curve::curve::CurveKind;
+    use solidcore::curve::curve::{Curve, CurveKind};
     use solidcore::math::Point3;
     use solidcore::offset::construction::mitres::edges::{
         is_lamina_edge, offset_edge_curve, sharp_mitre_curves,
@@ -2553,6 +2553,138 @@ fn s2b_sharp_mitre_curves_and_certified_offset_edges() {
         );
         let _ = SheetSide::Forward;
     }
+
+    // 3. Whole-interval iso-line guard on an S1 B-spline sheet: a spline edge lying exactly on
+    //    `parabola_sheet` that sits on the `v = 0` iso-line at EVERY station in
+    //    `{0, 0.25, 0.5, 0.75, 1.0}` while bulging strictly off `v = 0` in `(0.56, 0.74)` must
+    //    NOT be accepted as the flat `v = 0` iso-curve; `offset_edge_curve` must refuse with
+    //    `OffsetFailure::NotCertified` (both with a consistent wavy 2D pcurve and even if a
+    //    stale flat 2D pcurve were left attached).
+    let mut wavy = parabola_sheet(&mut k, false);
+    let wavy_tol = wavy.tolerance();
+    let wavy_plan = build_offset_sheets(
+        &k,
+        &mut wavy,
+        &OffsetSpec::SolidOffset { distance: 1.0 },
+        &opts,
+    )
+    .unwrap();
+    let wavy_sheet = &wavy_plan.sheets[0];
+    let wavy_fu = face::p2::outer_faceuse(&wavy, wavy_sheet.source_face)
+        .unwrap()
+        .unwrap();
+    let mut v0_eu = None;
+    for lu in wavy.faceuse(wavy_fu).unwrap().loopuses.clone() {
+        if !loopuse::is_edge_loopuse(&wavy, lu).unwrap() {
+            continue;
+        }
+        for eu in eu1::loopuse_edgeuses(&wavy, lu).unwrap() {
+            let e_id = eu1::edge(&wavy, eu).unwrap().unwrap();
+            let e = wavy.edge(e_id).unwrap();
+            let c = e.curve.as_ref().unwrap();
+            let p0 = c.evaluate_point(&k, e.interval.min()).unwrap();
+            let p1 = c.evaluate_point(&k, e.interval.max()).unwrap();
+            if p0.z.abs() < 1e-9 && p1.z.abs() < 1e-9 {
+                v0_eu = Some((eu, e_id, p0.x > p1.x));
+                break;
+            }
+        }
+    }
+    let (v0_eu, v0_edge_id, reverse_wavy) = v0_eu.expect("parabola_sheet v = 0 edge");
+
+    // Marsden-identity cubic B-spline lying identically on `parabola_sheet`:
+    // x(t) = -10 + 20t, y(t) = 20 t (1 - t), z(t) = 4.0 * N_{4,3}(t) with support (0.56, 0.74).
+    let wk = [
+        0.0, 0.0, 0.0, 0.0, 0.56, 0.60, 0.65, 0.70, 0.74, 1.0, 1.0, 1.0, 1.0,
+    ];
+    let mut w_pts_3d = Vec::with_capacity(9);
+    let mut w_pts_2d = Vec::with_capacity(9);
+    for i in 0..9 {
+        let u_i = (wk[i + 1] + wk[i + 2] + wk[i + 3]) / 3.0;
+        let u2_i = (wk[i + 1] * wk[i + 2] + wk[i + 2] * wk[i + 3] + wk[i + 3] * wk[i + 1]) / 3.0;
+        let v_i = if i == 4 { 0.2 } else { 0.0 };
+        w_pts_3d.push(CPoint::new(
+            -10.0 + 20.0 * u_i,
+            20.0 * (u_i - u2_i),
+            20.0 * v_i,
+            1.0,
+        ));
+        w_pts_2d.push(CPoint::new(u_i, v_i, 0.0, 1.0));
+    }
+    let mut wavy_3d = Curve::from(
+        solidcore::nurbs::b_spline_curve::p1::BSplineCurve::from_data(
+            3,
+            8,
+            wk.len() - 1,
+            3,
+            &w_pts_3d,
+            &wk,
+        )
+        .unwrap(),
+    );
+    let mut wavy_2d = Curve::from(
+        solidcore::nurbs::b_spline_curve::p1::BSplineCurve::from_data(
+            2,
+            8,
+            wk.len() - 1,
+            3,
+            &w_pts_2d,
+            &wk,
+        )
+        .unwrap(),
+    );
+    if reverse_wavy {
+        let iv3 = wavy_3d.natural_interval();
+        wavy_3d.reverse_parameterization(&k, &iv3).unwrap();
+        let iv2 = wavy_2d.natural_interval();
+        wavy_2d.reverse_parameterization(&k, &iv2).unwrap();
+    }
+    // Sanity-check fixture: on v = 0 (z = 0) at all 5 stations, bulges off v = 0 at t = 0.65,
+    // and stays identically on the parabolic surface everywhere.
+    let w_ivl = wavy_3d.natural_interval();
+    for s in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let p = wavy_3d.evaluate_point(&k, w_ivl.evaluate(s)).unwrap();
+        assert!(
+            p.z.abs() < 1e-12,
+            "station s={s} must sit on z=0, got {}",
+            p.z
+        );
+    }
+    let bulge_s = if reverse_wavy { 0.35 } else { 0.65 };
+    let p_bulge = wavy_3d.evaluate_point(&k, w_ivl.evaluate(bulge_s)).unwrap();
+    assert!(p_bulge.z > 1.0, "bulge must leave z=0, got z={}", p_bulge.z);
+    let y_on_parabola = 5.0 - p_bulge.x * p_bulge.x / 20.0;
+    assert!(
+        (p_bulge.y - y_on_parabola).abs() < 1e-12,
+        "bulge must lie exactly on parabola_sheet"
+    );
+
+    // Replace the 3D edge curve while leaving the flat iso 2D pcurve first (tests 3D guard),
+    // then also attach the consistent wavy 2D pcurve (tests pcurve convex-hull guard).
+    {
+        let e_mut = wavy.edge_mut(v0_edge_id).unwrap();
+        e_mut.interval = w_ivl;
+        e_mut.curve = Some(wavy_3d);
+    }
+    let stale_pcurve_err = offset_edge_curve(&k, &mut wavy, v0_eu, wavy_sheet, wavy_tol)
+        .expect_err("wavy spline leaving v=0 between stations must not certify as flat iso-curve");
+    assert!(
+        matches!(
+            stale_pcurve_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::NotCertified { .. }))
+        ),
+        "expected OffsetFailure::NotCertified (stale pcurve), got {stale_pcurve_err:?}"
+    );
+    wavy.edgeuse_mut(v0_eu).unwrap().uv_trim_curve = Some(wavy_2d);
+    let wavy_pcurve_err = offset_edge_curve(&k, &mut wavy, v0_eu, wavy_sheet, wavy_tol)
+        .expect_err("wavy spline with consistent wavy pcurve must refuse with NotCertified");
+    assert!(
+        matches!(
+            wavy_pcurve_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::NotCertified { .. }))
+        ),
+        "expected OffsetFailure::NotCertified (wavy pcurve), got {wavy_pcurve_err:?}"
+    );
 }
 
 #[test]

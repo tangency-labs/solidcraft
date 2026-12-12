@@ -49,7 +49,7 @@ use solidcore_kernel::geom::extent1d::Extent1d;
 use solidcore_kernel::geom::extent2d::Extent2d;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::tol::model_size_estimate;
-use solidcore_kernel::geom::vector2d::{Point2, Vec2};
+use solidcore_kernel::geom::vector2d::Vec2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{det, EFF_ZERO, EFF_ZERO_SQRT, PI};
@@ -59,7 +59,6 @@ use solidcore_kernel::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamTyp
 use solidcore_kernel::nurbs::b_spline_surface::IsoCurveOptions;
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore_kernel::nurbs::crv_fit::p1::ParamMethod;
-use solidcore_kernel::query::api_queries::surface_closest_point;
 use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use solidcore_kernel::surface::plane::Plane;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
@@ -738,8 +737,12 @@ pub fn select_curve_for_endpoints<'a>(
 ///   preserving the inherited input tolerance).
 /// - Straight line with constant face normal (proved on the offset sheet): exact shifted line.
 /// - Coaxial circular arc/circle (proved on the offset sheet): exact shifted circle.
-/// - Iso-curve on an S1-certified B-spline sheet: exact iso-curve of `sheet.base_surface`
-///   proved on `OffsetSurface(def.base(), def.distance())` to `cert_tol`.
+/// - Iso-curve on an S1-certified B-spline sheet: when the edgeuse's 2D UV trim curve is
+///   proved over its entire interval to lie on a constant `u` or `v` iso-line (convex hull
+///   of control points / line endpoints) and the 3D edge curve is proved over its entire
+///   interval to match the source iso-curve (or lie in a proved whole-curve defining edge
+///   plane), extracts the corresponding iso-curve of `sheet.base_surface` and proves it via
+///   [`curve_on_surfaces`] to `cert_tol`.
 /// - General curved edge: adaptive cubic B-spline fit via
 ///   [`BSplineCurve::interpolate_points`] proved over the entire curve via
 ///   [`curve_on_surfaces`] against both the exact offset surface and a proved whole-curve
@@ -865,10 +868,19 @@ pub fn offset_edge_curve(
     }
 
     // 4. Iso-curve on an S1-certified B-spline sheet (`B(u, v)` shares `S`'s parameterization
-    //    with proved error `<= sheet.tolerance` everywhere on the domain).
-    if let Some(iso) =
-        try_iso_curve_on_certified_sheet(k, brep, eu, sheet, proof_surf.as_ref(), cert_tol)?
-    {
+    //    with proved error `<= sheet.tolerance` everywhere on the domain), only when proved
+    //    over the edge's entire interval (never from point stations alone).
+    if let Some(iso) = try_iso_curve_on_certified_sheet(
+        k,
+        brep,
+        eu,
+        &orig_curve,
+        orig_ivl,
+        sheet,
+        proof_surf.as_ref(),
+        tol,
+        cert_tol,
+    )? {
         return Ok(iso);
     }
 
@@ -1007,15 +1019,213 @@ fn try_exact_offset_circle(
     Ok(Some((curve, ivl)))
 }
 
-/// If `sheet.base_surface` is an S1-certified `BSplineSurface` and `eu` runs along a constant
-/// `u` or `v` iso-line of `sheet.source_surface`, extracts the corresponding iso-curve of
-/// `sheet.base_surface` and certifies it via `curve_on_surfaces`.
+/// Proves from the edgeuse's own 2D UV trim curve (with no point-only sampling) whether `eu`
+/// lies identically on a constant `u` or `v` iso-line of `src_dom` over its entire interval.
+///
+/// Returns `Ok(Some((param_type, iso_val, span_lo, span_hi)))` when every control point (or
+/// both line endpoints) of the 2D UV trim curve stays within parameter tolerance of a single
+/// constant `u` or `v` value (convex-hull property for positive-weight B-splines).
+fn pcurve_exact_iso_line(
+    k: &Kernel,
+    brep: &Brep,
+    eu: EdgeuseId,
+    src_dom: &Extent2d,
+) -> Result<Option<(SurfParamType, f64, f64, f64)>> {
+    let (Some(pcurve), _) = eu1::uv_trim_curve(brep, eu)? else {
+        return Ok(None);
+    };
+    let u_tol = EFF_ZERO_SQRT * (1.0 + src_dom.u_interval().length());
+    let v_tol = EFF_ZERO_SQRT * (1.0 + src_dom.v_interval().length());
+
+    let pts: Vec<Point3> = match pcurve.kind() {
+        CurveKind::Line(_) => {
+            let ivl = pcurve.natural_interval();
+            vec![
+                pcurve.evaluate_point(k, ivl.min())?,
+                pcurve.evaluate_point(k, ivl.max())?,
+            ]
+        }
+        CurveKind::BSpline(bsp) => {
+            let (pts, weights) = bsp.control_polygon()?;
+            if pts.len() < 2 || weights.iter().any(|&w| w <= 0.0) {
+                return Ok(None);
+            }
+            pts
+        }
+        _ => return Ok(None),
+    };
+
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else {
+        return Ok(None);
+    };
+    let u_const = pts.iter().all(|p| (p.x - first.x).abs() <= u_tol);
+    let v_const = pts.iter().all(|p| (p.y - first.y).abs() <= v_tol);
+    if u_const == v_const {
+        return Ok(None);
+    }
+
+    if u_const {
+        let v_lo = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        let v_hi = pts.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        let end_lo = first.y.min(last.y);
+        let end_hi = first.y.max(last.y);
+        if v_hi - v_lo <= v_tol || (v_lo - end_lo).abs() > v_tol || (v_hi - end_hi).abs() > v_tol {
+            return Ok(None);
+        }
+        Ok(Some((SurfParamType::U, first.x, v_lo, v_hi)))
+    } else {
+        let u_lo = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let u_hi = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        let end_lo = first.x.min(last.x);
+        let end_hi = first.x.max(last.x);
+        if u_hi - u_lo <= u_tol || (u_lo - end_lo).abs() > u_tol || (u_hi - end_hi).abs() > u_tol {
+            return Ok(None);
+        }
+        Ok(Some((SurfParamType::V, first.y, u_lo, u_hi)))
+    }
+}
+
+/// Proves algebraically (over the whole interval) that two `BSplineCurve`s have identical
+/// degree, matching normalized knots, matching positive weights, and Euclidean control points
+/// within `tol` (in forward or reversed orientation).
+fn bspline_curves_coincide(a: &BSplineCurve, b: &BSplineCurve, tol: f64) -> Result<bool> {
+    if a.degree()? != b.degree()? {
+        return Ok(false);
+    }
+    let (pa, wa) = a.control_polygon()?;
+    let (pb, wb) = b.control_polygon()?;
+    if pa.len() != pb.len() || pa.len() < 2 || wa.len() != wb.len() {
+        return Ok(false);
+    }
+    if wa.iter().any(|&w| w <= 0.0) || wb.iter().any(|&w| w <= 0.0) {
+        return Ok(false);
+    }
+    let (ka, ma) = a.knots(None)?;
+    let (kb, mb) = b.knots(None)?;
+    if ka.len() != kb.len() || ka.len() < 2 || ma.len() != mb.len() {
+        return Ok(false);
+    }
+    let (Some(&a0), Some(&a1)) = (ka.first(), ka.last()) else {
+        return Ok(false);
+    };
+    let (Some(&b0), Some(&b1)) = (kb.first(), kb.last()) else {
+        return Ok(false);
+    };
+    let span_a = a1 - a0;
+    let span_b = b1 - b0;
+    if span_a <= EFF_ZERO || span_b <= EFF_ZERO {
+        return Ok(false);
+    }
+
+    let check_dir = |reversed: bool| -> bool {
+        let knots_ok = if reversed {
+            ka.iter()
+                .zip(kb.iter().rev())
+                .zip(ma.iter().zip(mb.iter().rev()))
+                .all(|((&u, &v), (&mu, &mv))| {
+                    let nu = (u - a0) / span_a;
+                    let nv = 1.0 - (v - b0) / span_b;
+                    mu == mv && (nu - nv).abs() <= EFF_ZERO_SQRT
+                })
+        } else {
+            ka.iter()
+                .zip(kb.iter())
+                .zip(ma.iter().zip(mb.iter()))
+                .all(|((&u, &v), (&mu, &mv))| {
+                    let nu = (u - a0) / span_a;
+                    let nv = (v - b0) / span_b;
+                    mu == mv && (nu - nv).abs() <= EFF_ZERO_SQRT
+                })
+        };
+        if !knots_ok {
+            return false;
+        }
+        let weights_ok = if reversed {
+            wa.iter()
+                .zip(wb.iter().rev())
+                .all(|(&u, &v)| (u - v).abs() <= EFF_ZERO_SQRT * (1.0 + u.abs() + v.abs()))
+        } else {
+            wa.iter()
+                .zip(wb.iter())
+                .all(|(&u, &v)| (u - v).abs() <= EFF_ZERO_SQRT * (1.0 + u.abs() + v.abs()))
+        };
+        if !weights_ok {
+            return false;
+        }
+        if reversed {
+            pa.iter()
+                .zip(pb.iter().rev())
+                .all(|(p, q)| p.distance(*q) <= tol)
+        } else {
+            pa.iter().zip(pb.iter()).all(|(p, q)| p.distance(*q) <= tol)
+        }
+    };
+
+    Ok(check_dir(false) || check_dir(true))
+}
+
+/// Proves via the convex-hull property that every point of `curve` lies within `tol` of the
+/// straight segment `[seg_a, seg_b]`.
+fn curve_collinear_with_segment(
+    k: &Kernel,
+    curve: &Curve,
+    seg_a: Point3,
+    seg_b: Point3,
+    tol: f64,
+) -> Result<bool> {
+    let seg = seg_b - seg_a;
+    let seg_len = seg.length();
+    if seg_len <= tol {
+        return Ok(false);
+    }
+    let dir = seg * (1.0 / seg_len);
+    let point_on_seg = |p: Point3| -> bool {
+        let v = p - seg_a;
+        let t = v.dot(dir);
+        if t < -tol || t > seg_len + tol {
+            return false;
+        }
+        let proj = seg_a + dir * t;
+        p.distance(proj) <= tol
+    };
+    match curve.kind() {
+        CurveKind::Line(_) => {
+            let ivl = curve.natural_interval();
+            Ok(point_on_seg(curve.evaluate_point(k, ivl.min())?)
+                && point_on_seg(curve.evaluate_point(k, ivl.max())?))
+        }
+        CurveKind::BSpline(bsp) => {
+            let (pts, weights) = bsp.control_polygon()?;
+            if pts.len() < 2 || weights.iter().any(|&w| w <= 0.0) {
+                return Ok(false);
+            }
+            Ok(pts.into_iter().all(point_on_seg))
+        }
+        _ => Ok(false),
+    }
+}
+
+/// If `sheet.base_surface` is an S1-certified `BSplineSurface` and `eu` is proved over its
+/// entire interval to run along a constant `u` or `v` iso-line of `sheet.source_surface`,
+/// extracts the corresponding iso-curve of `sheet.base_surface` and proves it via
+/// [`curve_on_surfaces`] to `cert_tol`.
+///
+/// Requires BOTH:
+/// 1. `eu`'s own 2D UV trim curve is an exact whole-interval iso-line (convex hull of all
+///    control points or line endpoints — never inferred from point samples); AND
+/// 2. The trimmed 3D `orig_curve` is proved over its whole interval to coincide with the
+///    source surface's iso-curve (exact B-spline control-net match, convex-hull collinear
+///    segment match, or proved `defining_edge_plane` + `curve_on_surfaces([ps, edge_plane])`).
+#[allow(clippy::too_many_arguments)]
 fn try_iso_curve_on_certified_sheet(
     k: &Kernel,
     brep: &mut Brep,
     eu: EdgeuseId,
+    orig_curve: &Curve,
+    orig_ivl: Extent1d,
     sheet: &PreparedSheet,
     proof_surf: Option<&Surface>,
+    tol: f64,
     cert_tol: f64,
 ) -> Result<Option<OffsetEdgeCurve>> {
     let SurfaceKind::BSpline(off_bsp) = sheet.base_surface.kind() else {
@@ -1030,72 +1240,123 @@ fn try_iso_curve_on_certified_sheet(
     let off_dom = off_bsp.natural_uv_domain();
     let src_dom = sheet.source_surface.natural_uv_domain_with_nurb(k)?;
 
-    // Sample UV coordinates on `sheet.source_surface` along `eu` (using mapped parameters).
-    let stations = [0.0, 0.25, 0.5, 0.75, 1.0];
-    let mut uvs: Vec<Point2> = Vec::new();
-    let mut expected_pts: Vec<Point3> = Vec::new();
-    for s in stations {
-        k.check_cancelled(OP)?;
-        let ev = eval_binormal_along_eu(k, brep, eu, s)?;
-        let n = ev.face_normal.unitize()?;
-        expected_pts.push(ev.point + n * sheet.displacement);
-        let cp = surface_closest_point(k, &sheet.source_surface, ev.point)?;
-        if cp.closest.distance > cert_tol {
-            return Ok(None);
-        }
-        let Some(&uv) = cp.uvs.first() else {
-            return Ok(None);
-        };
-        uvs.push(uv);
-    }
-    let (Some(&uv0), Some(&uv1)) = (uvs.first(), uvs.last()) else {
+    // 1. Whole-interval 2D pcurve iso-line proof (no 5-station sampling).
+    let Some((surf_param, iso_val, span_lo, span_hi)) =
+        pcurve_exact_iso_line(k, brep, eu, &src_dom)?
+    else {
         return Ok(None);
     };
 
     let u_tol = EFF_ZERO_SQRT * (1.0 + src_dom.u_interval().length());
     let v_tol = EFF_ZERO_SQRT * (1.0 + src_dom.v_interval().length());
-    let u_const = uvs.iter().all(|uv| (uv.x - uv0.x).abs() <= u_tol);
-    let v_const = uvs.iter().all(|uv| (uv.y - uv0.y).abs() <= v_tol);
-    if u_const == v_const {
-        return Ok(None);
+    let (off_sub_dom, src_sub_dom) = match surf_param {
+        SurfParamType::U => {
+            if iso_val < off_dom.min().x - u_tol
+                || iso_val > off_dom.max().x + u_tol
+                || span_lo < off_dom.min().y - v_tol
+                || span_hi > off_dom.max().y + v_tol
+            {
+                return Ok(None);
+            }
+            (
+                Extent2d::from_bounds(
+                    off_dom.min().x,
+                    span_lo.max(off_dom.min().y),
+                    off_dom.max().x,
+                    span_hi.min(off_dom.max().y),
+                ),
+                Extent2d::from_bounds(
+                    src_dom.min().x,
+                    span_lo.max(src_dom.min().y),
+                    src_dom.max().x,
+                    span_hi.min(src_dom.max().y),
+                ),
+            )
+        }
+        SurfParamType::V => {
+            if iso_val < off_dom.min().y - v_tol
+                || iso_val > off_dom.max().y + v_tol
+                || span_lo < off_dom.min().x - u_tol
+                || span_hi > off_dom.max().x + u_tol
+            {
+                return Ok(None);
+            }
+            (
+                Extent2d::from_bounds(
+                    span_lo.max(off_dom.min().x),
+                    off_dom.min().y,
+                    span_hi.min(off_dom.max().x),
+                    off_dom.max().y,
+                ),
+                Extent2d::from_bounds(
+                    span_lo.max(src_dom.min().x),
+                    src_dom.min().y,
+                    span_hi.min(src_dom.max().x),
+                    src_dom.max().y,
+                ),
+            )
+        }
+        _ => return Ok(None),
+    };
+
+    // 2. Whole-interval 3D consistency proof between `orig_curve` (trimmed to `orig_ivl`) and
+    //    the source surface's iso-curve at `(surf_param, iso_val)`.
+    let mut trimmed_orig = orig_curve.clone();
+    let nat_orig = trimmed_orig.natural_interval();
+    let orig_param_tol = EFF_ZERO_SQRT * (1.0 + nat_orig.length());
+    if (orig_ivl.min() - nat_orig.min()).abs() > orig_param_tol
+        || (orig_ivl.max() - nat_orig.max()).abs() > orig_param_tol
+    {
+        let mut span = orig_ivl;
+        trimmed_orig.trim(k, &mut span, TrimMode::Silent)?;
     }
 
-    let (surf_param, iso_val, sub_dom, reverse) = if u_const {
-        let v_lo = uv0.y.min(uv1.y);
-        let v_hi = uv0.y.max(uv1.y);
-        if v_hi - v_lo <= v_tol || v_lo < off_dom.min().y - v_tol || v_hi > off_dom.max().y + v_tol
-        {
-            return Ok(None);
+    let mut orig_proved_on_iso = false;
+    if let Some(src_bsp) = with_nurb(k, &sheet.source_surface)? {
+        let src_iso = src_bsp.create_iso_parametric_curve(
+            k,
+            surf_param,
+            iso_val,
+            IsoCurveOptions {
+                domain: Some(src_sub_dom),
+                uv_iso_curve: false,
+            },
+        )?;
+        let src_iso_curve = Curve::from(src_iso.curve.clone());
+        if let CurveKind::BSpline(orig_bsp) = trimmed_orig.kind() {
+            if bspline_curves_coincide(orig_bsp, &src_iso.curve, cert_tol)? {
+                orig_proved_on_iso = true;
+            }
         }
-        (
-            SurfParamType::U,
-            uv0.x,
-            Extent2d::from_bounds(
-                off_dom.min().x,
-                v_lo.max(off_dom.min().y),
-                off_dom.max().x,
-                v_hi.min(off_dom.max().y),
-            ),
-            uv1.y < uv0.y,
-        )
+        if !orig_proved_on_iso {
+            let si_ivl = src_iso_curve.natural_interval();
+            let sp0 = src_iso_curve.evaluate_point(k, si_ivl.min())?;
+            let sp1 = src_iso_curve.evaluate_point(k, si_ivl.max())?;
+            if curve_collinear_with_segment(k, &src_iso_curve, sp0, sp1, cert_tol)?
+                && curve_collinear_with_segment(k, &trimmed_orig, sp0, sp1, cert_tol)?
+            {
+                orig_proved_on_iso = true;
+            }
+        }
+    }
+
+    let edge_plane = if orig_proved_on_iso {
+        None
     } else {
-        let u_lo = uv0.x.min(uv1.x);
-        let u_hi = uv0.x.max(uv1.x);
-        if u_hi - u_lo <= u_tol || u_lo < off_dom.min().x - u_tol || u_hi > off_dom.max().x + u_tol
-        {
+        let Some(ep) = defining_edge_plane(
+            k,
+            brep,
+            eu,
+            orig_curve,
+            orig_ivl,
+            sheet,
+            sheet.displacement,
+            tol,
+        )?
+        else {
             return Ok(None);
-        }
-        (
-            SurfParamType::V,
-            uv0.y,
-            Extent2d::from_bounds(
-                u_lo.max(off_dom.min().x),
-                off_dom.min().y,
-                u_hi.min(off_dom.max().x),
-                off_dom.max().y,
-            ),
-            uv1.x < uv0.x,
-        )
+        };
+        Some(ep)
     };
 
     let iso = off_bsp.create_iso_parametric_curve(
@@ -1103,36 +1364,39 @@ fn try_iso_curve_on_certified_sheet(
         surf_param,
         iso_val,
         IsoCurveOptions {
-            domain: Some(sub_dom),
+            domain: Some(off_sub_dom),
             uv_iso_curve: false,
         },
     )?;
     let mut curve = Curve::from(iso.curve);
     let ivl = curve.natural_interval();
-    if reverse {
+
+    // Orient along `eu` by matching displaced edgeuse endpoints.
+    let ev0 = eval_binormal_along_eu(k, brep, eu, 0.0)?;
+    let ev1 = eval_binormal_along_eu(k, brep, eu, 1.0)?;
+    let p_start = ev0.point + ev0.face_normal.unitize()? * sheet.displacement;
+    let p_end = ev1.point + ev1.face_normal.unitize()? * sheet.displacement;
+    let c0_raw = curve.evaluate_point(k, ivl.min())?;
+    let c1_raw = curve.evaluate_point(k, ivl.max())?;
+    if c0_raw.distance(p_end) + c1_raw.distance(p_start)
+        < c0_raw.distance(p_start) + c1_raw.distance(p_end)
+    {
         curve.reverse_parameterization(k, &ivl)?;
     }
     let out_ivl = curve.natural_interval();
-
-    // Verify endpoints and interior stations match `e + d n` AND prove curve lies on exact
-    // `OffsetSurface(def.base(), def.distance())` everywhere via `curve_on_surfaces`.
-    let (Some(&p_start), Some(&p_mid), Some(&p_end)) = (
-        expected_pts.first(),
-        expected_pts.get(2),
-        expected_pts.last(),
-    ) else {
-        return Ok(None);
-    };
     let c0 = curve.evaluate_point(k, out_ivl.min())?;
-    let cm = curve.evaluate_point(k, out_ivl.evaluate(0.5))?;
     let c1 = curve.evaluate_point(k, out_ivl.max())?;
-    if c0.distance(p_start) > cert_tol
-        || c1.distance(p_end) > cert_tol
-        || cm.distance(p_mid) > cert_tol * 2.0
-    {
+    if c0.distance(p_start) > cert_tol || c1.distance(p_end) > cert_tol {
         return Ok(None);
     }
-    if !curve_on_surfaces(k, &curve, out_ivl, [ps, ps], cert_tol)? {
+
+    // Prove the extracted iso-curve lies on the exact offset surface (and on `edge_plane`
+    // when certified via `defining_edge_plane`) everywhere via `curve_on_surfaces`.
+    let surfaces = match edge_plane.as_ref() {
+        Some(ep) => [ps, ep],
+        None => [ps, ps],
+    };
+    if !curve_on_surfaces(k, &curve, out_ivl, surfaces, cert_tol)? {
         return Ok(None);
     }
     Ok(Some(OffsetEdgeCurve {
