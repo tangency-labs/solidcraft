@@ -1,1 +1,0 @@
-blend: rounding all outer edges of a hollow body far from the origin keeps its closed cavity (#30822)

@@ -180,6 +180,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         decimals: None,
         override_text: None,
         text_height: None,
+        length_format: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet: false,
@@ -3867,6 +3868,28 @@ fn a_half_way_inch_dimension_rounds_as_its_tolerance_does() {
     reads(&run(&mut s, ADD, json!({"view": view_id, "kind": kind, "decimals": 2})), 34.925, "1.38");
     let toleranced = json!({"view": view_id, "kind": kind, "decimals": 2, "tolerance": {"plus": 0.005, "minus": 0.005}});
     reads(&run(&mut s, ADD, toleranced), 34.925, "1.38 ±0.005");
+}
+
+#[test]
+fn a_decimal_override_uses_the_drafting_profiles_decimal_marker() {
+    use solidcraft_doc::display_units::DecimalMarker;
+    use solidcraft_doc::drafting_profile::DraftingProfile;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 34.925, "width": 10, "height": 10, "body_name": "Box"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let mut drawing = (**s.drawing("test").unwrap()).clone();
+    let mut profile = DraftingProfile::default();
+    profile.number.marker = DecimalMarker::Comma;
+    drawing.drafting_profile = Some(profile);
+    s.doc_mut().put_drawing(Arc::new(drawing));
+    run(&mut s, "drawing.set", json!({"units": "in", "length_format": "fractional_inch"}));
+
+    let view = ids::encode(view);
+    let kind = json!({"length": {"edge": [17.4625, 0, 10]}});
+    reads(&run(&mut s, ADD, json!({"view": view, "kind": kind, "decimals": 2})), 34.925, "1 3/8");
+    let decimal = json!({"view": view, "kind": kind, "decimals": 2, "length_format": "decimal"});
+    reads(&run(&mut s, ADD, decimal), 34.925, "1,38");
 }
 
 /// In a deferred drawing the layout reads the model as it is now, as `value` and `text` do, while the
