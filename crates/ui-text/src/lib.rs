@@ -395,6 +395,13 @@ pub fn system_language() -> &'static str {
 
 static SYSTEM_LANGUAGE: OnceLock<&'static str> = OnceLock::new();
 
+/// The system's own locale tag, as the OS gives it (`en-AU`, `en_AU.UTF-8`; `navigator.language` in
+/// the browser), for what follows the region rather than the language, such as how a date is
+/// written. `None` when the system gives none.
+pub fn system_locale() -> Option<String> {
+    sys_locale::get_locale()
+}
+
 /// `cfg!(test)` for the tests outside this crate, which link it without that: their harness
 /// calls this first, so the system language reads as English on every PC.
 pub fn pin_system_language() {

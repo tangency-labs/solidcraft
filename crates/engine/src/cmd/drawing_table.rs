@@ -28,7 +28,7 @@ use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_table::{
     AddParams, DeleteParams, DeleteResult, EditParams, InspectOverride, InspectParams, InspectResult, InspectRow, InspectWarning, KindParam, ListSet,
-    TableResult, TableSet,
+    RevisionTableParams, TableResult, TableSet,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -37,6 +37,8 @@ const ADD: &str = "drawing.table.add";
 /// Paper gap kept between a default-placed table and existing tables it moves past (#28974).
 const TABLE_GAP_MM: f64 = 5.0;
 const ADD_CONTRACT: TypedContract<AddParams> = TypedContract::new();
+const REVISION_TABLE: &str = "drawing.revision_table";
+const REVISION_TABLE_CONTRACT: TypedContract<RevisionTableParams> = TypedContract::new();
 const EDIT: &str = "drawing.table.edit";
 const EDIT_CONTRACT: TypedContract<EditParams> = TypedContract::new();
 const DELETE: &str = "drawing.table.delete";
@@ -57,6 +59,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              list saves the numbers its view shows, if it has none saved, so what is printed doesn't move. One undo step; no \
              model is evaluated.",
         ),
+    CommandSpec::new(REVISION_TABLE, "Revision Table", crate::checked!("drawing.revision_table", add_revision_table)).begins_edit()
+        .at("DRAWING PARTS", "TABLES")
+        .icon("drawing_revision_table")
+        .in_drawing()
+        .doc_only()
+        .contract(&REVISION_TABLE_CONTRACT)
+        .output(output_schema_for::<TableResult>)
+        .params("sheet: id or name → as drawing.table.add with kind revision: the drawing's revision rows, at the sheet's bottom left. One undo step; no model is evaluated."),
     CommandSpec::new(EDIT, "Edit Table", crate::checked!("drawing.table.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .in_drawing()
@@ -91,6 +101,12 @@ pub static COMMANDS: &[CommandSpec] = &[
              list showing a mass weighs the design.",
         ),
 ];
+
+/// `drawing.revision_table`: `drawing.table.add` with kind `revision`, the ribbon's Revision Table.
+fn add_revision_table(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: RevisionTableParams = crate::schema::read(REVISION_TABLE, p)?;
+    add(s, &serde_json::json!({"sheet": request.sheet, "kind": "revision"}))
+}
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AddParams = crate::schema::read(ADD, p)?;
