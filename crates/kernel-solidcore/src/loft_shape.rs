@@ -379,20 +379,7 @@ pub fn loft_outline_place(points: &[Vec3], lengths: &[f64], point: Vec3) -> f64 
     solidcore_ops::sweep::loft_outline_place(&given, lengths, point.into())
 }
 
-/// What a loft end's arrows are drawn from: their foot, the other end's foot, the kernel's frame
-/// there ([`LoftEndFrame`]; each part `None` where it gives none), and the section's outline with
-/// its [`loft_outline_lengths`].
-#[derive(Clone, Copy, Debug)]
-pub struct LoftArrowsGiven<'a> {
-    pub foot: Vec3,
-    pub other: Option<Vec3>,
-    pub leaving: Option<Vec3>,
-    pub normal: Option<Vec3>,
-    pub tangent: Option<Vec3>,
-    pub outward: Option<Vec3>,
-    pub outline: &'a [Vec3],
-    pub lengths: &'a [f64],
-}
+pub use solidcraft_kernel_api::op_values::LoftArrowsGiven;
 
 /// The directions a loft end's arrows stand in: the unit direction of the strength arrow at
 /// angle 0, and the unit direction square to it a positive angle turns it towards (`None` where

@@ -48,19 +48,7 @@ const GAP_SAMPLES: usize = 16;
 /// items, as they already fail on an import's edges that lie off their faces by more.
 const TOLERANCE_BOUND_TESTS: [u32; 4] = [5, 6, 59, 82];
 
-/// What a repair may do.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct RepairOptions {
-    /// The widest gap between two free edges that is sewn, mm (> 0).
-    pub gap: f64,
-    /// Patch the loops of free edges no pair explains (missing faces), and sew the patches in.
-    pub patch_holes: bool,
-    /// Heal the part's tolerance-scale defects first, when SMLib takes it and its check fails
-    /// ([`crate::heal_tolerance_defects`]); the app passes its preference
-    /// ([`crate::heals_tolerance_defects`]). Off: the repair starts from the part as it is, as
-    /// before the heal.
-    pub heal_first: bool,
-}
+pub use solidcraft_kernel_api::op_values::RepairOptions;
 
 /// A face rebuilt so SMLib takes it.
 #[derive(Clone, Debug, PartialEq)]
