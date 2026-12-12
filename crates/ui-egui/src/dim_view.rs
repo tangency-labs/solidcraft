@@ -2206,9 +2206,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         return;
     };
-    // The spot Automatic placement chose is the view's that draws the sketch: a view without it
-    // (a Model card beside it) painted between the preview and the click must not clear it.
-    AUTO_SPOT.with(|s| *s.borrow_mut() = None);
+    // The spot Automatic placement chose is the view's the pointer is in, where the click will
+    // land: another view drawing the same sketch (a second Model view, a passive tile) painted
+    // between the preview and the click neither clears it nor replaces it with a spot chosen at
+    // its own scale (#29997 review).
+    let pointer_here = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| proj.rect.contains(p) && !crate::shell::covered(app, p));
+    if pointer_here {
+        AUTO_SPOT.with(|s| *s.borrow_mut() = None);
+    }
     // Editing a sketch closes a value opened from the model view.
     EDIT.with(|e| {
         let mut e = e.borrow_mut();
@@ -2305,7 +2310,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
         // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
-        if is_draft && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        if is_draft && pointer_here && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
             let others: Vec<([Pos2; 2], bool)> =
                 drawn.iter().flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs))).collect();
             // Panels over the view, and the constraint glyphs already drawn: a value is never

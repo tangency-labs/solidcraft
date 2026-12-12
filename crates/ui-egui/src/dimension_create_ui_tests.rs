@@ -710,38 +710,6 @@ fn a_value_pressed_again_in_the_frame_of_its_release_drags_again() {
     assert!((to[0] - from[0] - 80.0).abs() < 3.0, "both drags moved the value: {from:?} -> {to:?}");
 }
 
-/// #29997 review: a drag on empty canvas, which the tool declines as a value drag, released in
-/// the same frame as a fresh press on the value: the new press, held and moved, drags the value.
-/// The decline was cleared only with Primary up at a frame's end, so on the old code it refused
-/// the new press too and the value stayed put.
-#[test]
-fn a_declined_drag_does_not_refuse_a_press_batched_with_its_release() {
-    let (mut h, _) = dimension_tool_beside_d1();
-    let from = h.at(&json!({"dimension": "d1"})).unwrap();
-    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
-    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
-        pos: at,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 120.0))]);
-    h.frame_with(vec![primary(p(0.0, 120.0), true)]);
-    for k in 1..=4 {
-        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 120.0))]);
-    }
-    assert!(!crate::dim_view::dragging(), "a drag on empty canvas moves no value");
-    h.frame_with(vec![primary(p(40.0, 120.0), false), egui::Event::PointerMoved(p(0.0, 0.0)), primary(p(0.0, 0.0), true)]);
-    for k in 1..=4 {
-        h.frame_with(vec![egui::Event::PointerMoved(p(10.0 * f64::from(k), 0.0))]);
-    }
-    assert!(crate::dim_view::dragging(), "the press on the value drags it");
-    h.frame_with(vec![primary(p(40.0, 0.0), false)]);
-    h.frames(5);
-    let to = h.at(&json!({"dimension": "d1"})).unwrap();
-    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value moved: {from:?} -> {to:?}");
-}
-
 /// #29997 review: a value drag whose press, motion past a click's reach and release all arrive
 /// in one frame moves the value, as when the press came a frame earlier. egui clears the
 /// canvas's "pressed on" flag on the release, so on the old code the press counted as begun

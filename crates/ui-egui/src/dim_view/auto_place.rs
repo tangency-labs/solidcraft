@@ -201,6 +201,12 @@ fn cost(lay: &DimLayout, size: egui::Vec2, px: f64, to: &dyn Fn(Vec2) -> Option<
             return None;
         }
     }
+    // Nor over its own arrows: the value is painted over them, so an arrow tip under it is
+    // hidden (a short span with a wider value, centred on it); the spots beside the arrows are
+    // tried instead (#29997 review).
+    if lay.arrows.iter().any(|(tip, _)| to(*tip).is_some_and(|t| text.contains(t))) {
+        return None;
+    }
     // Nor its arrowheads, drawn as the drawing loop draws them: their sides may cross other
     // extension lines, as its extension lines may, but no dimension line and no value, with the
     // same margin as its lines keep (#29994 review).
@@ -331,6 +337,22 @@ mod tests {
         assert!((spot.y - 25.0).abs() > 5.0, "moved off the panel: {spot:?}");
         let text = Rect::from_center_size(Pos2::new(50.0, spot.y as f32), egui::vec2(20.0, 10.0)).expand(2.5);
         assert!(!panel[0].intersects(text), "clear of it, margin included: {spot:?}");
+    }
+
+    /// #29997 review: a span of 10 points under a value 20 points wide: centred above it, the
+    /// value hides both arrow tips, at x 0 and 10. The value goes beside the arrows instead, and
+    /// neither tip is under it. On the old code the centred spot (0, 25) was taken.
+    #[test]
+    fn a_short_span_does_not_hide_its_arrows_under_its_value() {
+        let frame = DimFrame::Linear { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(10.0, 0.0), dir: Vec2::new(1.0, 0.0) };
+        let to = |p: Vec2| Some(Pos2::new(p.x as f32, p.y as f32));
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
+        let (half, size) = (Vec2::new(10.0, 5.0), egui::vec2(20.0, 10.0));
+        let spot = choose(&frame, Vec2::new(5.0, 30.0), 1.0, half, [None, None], size, &to, &|_| true, &scene).unwrap();
+        assert!(spot.x.abs() > 1.0, "not centred over the arrows: {spot:?}");
+        let lay = dim_layout_reaching(&frame, Some(spot), 1.0, half, [None, None]);
+        let text = Rect::from_center_size(to(lay.text).unwrap(), size);
+        assert!(!lay.arrows.iter().any(|(tip, _)| text.contains(to(*tip).unwrap())), "an arrow under the value: {spot:?}");
     }
 
     #[test]
