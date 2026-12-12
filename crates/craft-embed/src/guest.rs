@@ -38,6 +38,11 @@ pub enum GuestEvent {
     PartRemoved(Role),
     /// Run command `command` with `params` and answer with [`Guest::ran`] (feature `commands`).
     Run { serial: u32, command: String, params: serde_json::Value },
+    /// The host named its design as the geometry, or closed it; answer with [`Guest::design_answer`]
+    /// (feature `design`).
+    Design(crate::design::DesignRequest),
+    /// The host's camera moved (feature `layer3d`).
+    Camera(crate::protocol::Camera),
 }
 
 /// What device to ask the GPU for, given the adapter: the same function eframe's
@@ -311,6 +316,14 @@ impl Guest {
                 Some(HostToGuest::DrawNext { .. }) => events.push(GuestEvent::DrawNext),
                 Some(HostToGuest::Save { serial }) => events.push(GuestEvent::Save { serial }),
                 Some(HostToGuest::Run { serial, command, params }) => events.push(GuestEvent::Run { serial, command, params }),
+                Some(HostToGuest::DesignOpened { serial, path, name, bodies }) => {
+                    events.push(GuestEvent::Design(crate::design::DesignRequest::Opened { serial, path, name, bodies }));
+                }
+                Some(HostToGuest::DesignChanged { serial, path, bodies }) => {
+                    events.push(GuestEvent::Design(crate::design::DesignRequest::Changed { serial, path, bodies }));
+                }
+                Some(HostToGuest::DesignClosed) => events.push(GuestEvent::Design(crate::design::DesignRequest::Closed)),
+                Some(HostToGuest::Camera(camera)) => events.push(GuestEvent::Camera(camera)),
                 Some(HostToGuest::Close) | None => {
                     self.host_gone |= message.is_none();
                     self.closed = true;
@@ -453,6 +466,15 @@ impl Guest {
     pub fn ran(&mut self, serial: u32, result: std::result::Result<serde_json::Value, String>) -> Result<()> {
         self.send(&GuestToHost::Ran { serial, result })?;
         Ok(())
+    }
+
+    /// Answer the host's design message number `serial`: `Ok` when the design was opened.
+    pub fn design_answer(&mut self, serial: u32, result: std::result::Result<(), String>) -> Result<()> {
+        let message = match result {
+            Ok(()) => GuestToHost::DesignTaken { serial },
+            Err(reason) => GuestToHost::DesignRefused { serial, reason },
+        };
+        self.send(&message)
     }
 
     /// Ask the host for one [`GuestEvent::DrawNext`].

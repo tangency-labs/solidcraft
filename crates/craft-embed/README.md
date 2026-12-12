@@ -25,6 +25,7 @@ File › Save saves the guest's work) already in.
 | `surfaces` | feature `surfaces` for an `eframe_guest` app: a part of its interface drawn as an egui viewport into its own textures, for the host to place |
 | `tool_sets` | the host's choice of an `eframe_guest` app's tool sets, through its egui context |
 | `commands` | feature `commands` for an `eframe_guest` app: the host runs the app's control-channel methods through the embedding channel |
+| `design` | feature `design` for an `eframe_guest` app: the host's design file is its geometry |
 | `locate` | finding another Craft app's program: an environment variable, beside this one, the installed app, `PATH` |
 | `ui` | egui on both sides: `OffscreenUi` draws a guest with no window, `GuestPanel` shows one in a host |
 | `app` | a ready-made shell: one `ui` function runs standalone, hosts its partner, or is hosted |
