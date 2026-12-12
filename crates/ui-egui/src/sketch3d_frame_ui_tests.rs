@@ -1269,6 +1269,10 @@ fn mixed_3d_constraint_glyph_is_pickable_and_deletable() {
         .unwrap()
         .id
         .clone();
+    let point = state.sketch(sketch).unwrap().sketch.wire_constraints.iter().find(|c| c.id == id).unwrap().kind.points()[0].clone();
+    h.app.ui.constraint_glyphs_selected_only = true;
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{}@{}", point.wire, point.index) }];
+    h.frames(3);
     let glyphs = crate::sketch_tools::glyph_positions();
     let positions: Vec<_> = glyphs.iter().filter(|(c, _)| c == &id).collect();
     assert_eq!(positions.len(), 1, "the drawn 3D line carries the mixed constraint badge");

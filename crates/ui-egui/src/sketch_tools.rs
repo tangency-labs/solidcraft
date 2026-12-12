@@ -3200,6 +3200,7 @@ fn glyphs(app: &SolveApp, painter: &egui::Painter, proj: &Proj, hover: Option<Po
             && !app.session.selection.iter().any(|s| match s {
                 solidcraft_engine::Sel::SketchConstraint { id } => id == &c.id,
                 solidcraft_engine::Sel::SketchCurve { id, .. } => c.kind.wires().contains(&id.as_str()),
+                solidcraft_engine::Sel::SketchPoint { id } => ss.sketch.wire_point(id).is_some_and(|p| c.kind.points().contains(&p)),
                 _ => false,
             })
         {
