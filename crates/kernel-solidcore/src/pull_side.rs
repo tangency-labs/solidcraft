@@ -9,7 +9,7 @@ use solidcore_ops::pull_side as ps;
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::pull_side::{Catch, FaceFacts, Lie, Pull, Shape, Tangent};
 
-use crate::{Body, FaceSurface, KernelError, Result, face_surface};
+use crate::{Body, FaceSurface, KernelError, Result};
 
 fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -26,9 +26,11 @@ fn analytic(s: Option<FaceSurface>) -> Option<Analytic> {
     })
 }
 
-/// The analytic surface of each face of `b`, in record order.
+/// The analytic surface of each face of `b`, in record order: exactly as the record holds it
+/// (`surface_of`), never a torus recognised by fitting a spline, so the facts are read from
+/// surfaces that are what they say.
 fn surfaces(b: &Body) -> Vec<Option<Analytic>> {
-    (0..b.face_count()).map(|k| analytic(face_surface(b, k))).collect()
+    (0..b.face_count()).map(|k| analytic(crate::surface_kind::surface_of(b.record(), k))).collect()
 }
 
 fn ops_pull(pull: &Pull, size: f64) -> ps::Pull {
@@ -69,21 +71,20 @@ fn facts(f: ps::FaceFacts) -> FaceFacts {
 /// The facts about each face of `b` against `pull`, by record face index.
 ///
 /// # Errors
-/// [`KernelError::Failed`] for a mesh body, a record solidcore can't take, a pull with no
-/// direction and solidcore's failure.
+/// [`KernelError::Failed`] for a mesh body; why solidcore can't take an exact body's record;
+/// solidcore's refusal of a pull with no direction and its failure, a caught panic as
+/// [`KernelError::Internal`].
 pub fn pull_side_facts(b: &Body, pull: &Pull) -> Result<Vec<FaceFacts>> {
-    let Some(form) = b.ops_body() else {
-        return Err(KernelError::Failed("pull side: the body has no exact faces".into()));
-    };
+    let form = b.ops_body_result("pull side", || KernelError::Failed("pull side: the body has no exact faces".into()))?;
     let (body, order) = &*form;
-    let side = body.pull_side(order, &surfaces(b), &ops_pull(pull, b.size())).map_err(|e| KernelError::Failed(format!("pull side: {e}")))?;
+    let side = body.pull_side(order, &surfaces(b), &ops_pull(pull, b.size())).map_err(|e| crate::body::ops_failure("pull side", e))?;
     Ok(side.faces.into_iter().map(facts).collect())
 }
 
 /// How many faces of `b` are planes lying in the plane `pull` starts from.
 ///
 /// # Errors
-/// None in practice: a body with no exact faces has none.
+/// [`KernelError::Invalid`] for a pull with no direction, as [`pull_side_facts`] refuses it.
 pub fn faces_on_pull_plane(b: &Body, pull: &Pull) -> Result<usize> {
-    Ok(ps::faces_on_plane(&surfaces(b), &ops_pull(pull, b.size())))
+    ps::faces_on_plane(&surfaces(b), &ops_pull(pull, b.size())).ok_or_else(|| KernelError::Invalid("pull side: a pull with no direction".into()))
 }

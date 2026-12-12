@@ -423,6 +423,7 @@ mod tests {
         assert_eq!(crate::pull_side::faces_on_pull_plane(&holed, &pull).unwrap(), 1);
         let none = Pull { direction: Vec3::ZERO, ..pull };
         assert!(crate::pull_side::pull_side_facts(&holed, &none).is_err());
+        assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body

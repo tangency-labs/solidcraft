@@ -53,9 +53,9 @@ pub fn lie(surface: Option<Analytic>, pull: &Pull) -> Lie {
 }
 
 /// How many of `surfaces` are planes lying in the plane `pull` starts from (the kernel's
-/// [`ps::faces_on_plane`]).
+/// [`ps::faces_on_plane`]); `None` for a pull with no direction.
 #[must_use]
-pub fn faces_on_plane(surfaces: &[Option<Analytic>], pull: &Pull) -> usize {
+pub fn faces_on_plane(surfaces: &[Option<Analytic>], pull: &Pull) -> Option<usize> {
     ps::faces_on_plane(&kernel_surfaces(surfaces), &pull.kernel())
 }
 

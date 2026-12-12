@@ -2180,6 +2180,39 @@ fn pull_side_finds_each_face_s_facts_on_a_block() {
         "{tops:?} {ids:?}"
     );
 
+    // A window 0.02 mm high through a block 10 m across: the ray starts 0.014 mm under the
+    // ceiling (x = 7), so it meets the floor (x = 6.98) 0.006 mm on, which still counts.
+    let big = || make_box([-20.0, -5000.0, -5000.0], [40.0, 10000.0, 10000.0]).unwrap();
+    let narrow = make_box([6.98, -6000.0, -5.0], [0.02, 12000.0, 10.0]).unwrap();
+    let b = boolean(big(), narrow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let wide = Pull {
+        size: 14200.0,
+        ..pull
+    };
+    let faces = b.pull_side(&order, &surfaces, &wide).unwrap().faces;
+    let ceiling = surfaces.iter().position(|s| {
+        matches!(s, Some(solidcore_ops::face_surface::Analytic::Plane { normal, point }) if normal[0] < -0.99 && (point[0] - 7.0).abs() < 1e-9)
+    });
+    assert!(
+        ceiling.is_some_and(|f| faces.get(f).is_some_and(|x| x.catch == Catch::Overhang)),
+        "{ceiling:?} {faces:?}"
+    );
+    // A window from behind the plane (x = -3) to x = 7: the ray from its ceiling meets nothing
+    // before the plane, as the window opens onto it.
+    let across = make_box([-3.0, -20.0, -5.0], [10.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), across, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let faces = facts(&b);
+    assert!(
+        faces.iter().all(|f| f.catch != Catch::Overhang),
+        "{faces:?}"
+    );
+
     let b = block();
     let (record, order) = b.to_record().unwrap();
     let surfaces = analytic_surfaces(&b, &record, &order);
