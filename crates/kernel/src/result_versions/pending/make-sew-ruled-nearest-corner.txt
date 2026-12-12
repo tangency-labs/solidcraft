@@ -1,1 +1,0 @@
-make: a sheet metal fold at a tiny angle sews its narrow ruled bend faces, each edge end placed at its nearest corner (#29826)
