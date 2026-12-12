@@ -1183,9 +1183,12 @@ fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     };
     // The plug must be all air: where it reaches other material of the part (a pin's tip under
     // an overhang), the union would join them.
-    let (Some(before), Some(after), Some(plug_volume)) = (body.volume_at(0.0), result.volume_at(0.0), tool.volume_at(0.0)) else {
-        return Ok(None);
+    let volume = |b: &Body| match b.measured_volume() {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if stopped() => Err(e),
+        Err(_) => Ok(None),
     };
+    let (Some(before), Some(after), Some(plug_volume)) = (volume(body)?, volume(&result)?, volume(&tool)?) else { return Ok(None) };
     if ((after - before) - plug_volume).abs() > 1e-6 * plug_volume + 1e-9 * before {
         return Ok(None);
     }
