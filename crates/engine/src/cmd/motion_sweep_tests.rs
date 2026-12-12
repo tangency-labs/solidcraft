@@ -280,6 +280,57 @@ fn a_sweep_finds_a_listed_part_inside_an_unlisted_subassembly() {
     assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
 }
 
+/// A nested part named by its path from the top, names or ids with `/` between (as replies spell
+/// it), is the part that name alone gives: `occurrences`, `against` and `exclude_pairs` take it.
+/// A path that is not one, from the top down, is refused with the path itself.
+#[test]
+fn a_sweep_takes_a_nested_part_by_its_path() {
+    let mut s = door();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Stop", "parent": "Frame"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 50, "corner": [60, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let ids = format!("{}/{}", id_of(&s, "Frame:1"), id_of(&s, "Stop:1"));
+    let by_name = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Stop:1"]}));
+    assert!(by_parts(&by_name["stopped_by"], "Door:1", "Stop:1"), "{by_name}");
+    // The path the reply gives the stop, spelt with `/`.
+    let by = &by_name["stopped_by"];
+    let side = if by["b"] == "Stop:1" { "b_part" } else { "a_part" };
+    let spelt = by[side]["path"].as_array().map(|p| p.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("/")).unwrap_or_default();
+    assert_eq!(spelt, "Frame:1/Stop:1", "{by_name}");
+    for stop in [json!(spelt), json!(" Frame:1 / Stop:1 "), json!(ids)] {
+        for p in [
+            json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", stop]}),
+            json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door"], "against": [stop]}),
+        ] {
+            let r = run(&mut s, "joint.sweep", p.clone());
+            assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{p}: {r}");
+            assert_eq!(r["stopped_at"], by_name["stopped_at"], "{p}: {r}");
+        }
+        let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "exclude_pairs": [["Door", "Block"], ["Door", stop]]}));
+        assert!(r["stopped_by"].is_null(), "{stop}: {r}");
+    }
+    for wrong in ["Frame:1/Nope", "Stop:1/Frame:1", "Door:1/Stop:1", "Frame:1/Stop:1/", "/Stop:1"] {
+        let p = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", wrong]});
+        let e = s.execute("joint.sweep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(&format!("no occurrence `{wrong}`")), "{wrong}: {e}");
+    }
+    // Stop's one occurrence stands for its first placement: a path through a second Frame is
+    // refused, not taken as the first.
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Frame", "translate": [0, 0, 200]}))["occurrence"].as_u64().unwrap_or_default();
+    let second = format!("{copy}/{}", id_of(&s, "Stop:1"));
+    let p = json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", second]});
+    let e = s.execute("joint.sweep", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("inside another copy"), "{e}");
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Hinge", "from": 0, "to": 90, "occurrences": ["Door", "Frame:1/Stop:1"]}));
+    assert!(by_parts(&r["stopped_by"], "Door:1", "Stop:1"), "{r}");
+}
+
+fn id_of(s: &Session, name: &str) -> u64 {
+    s.doc.occurrences.iter().find(|o| o.name == name).map(|o| o.id).unwrap_or_else(|| panic!("no {name}"))
+}
+
 /// A contact drive past its sample budget fails, as it always has, unless the call asks it to
 /// stop: then it stops at the last placement checked clear (#5963). The door turns 5000° with a
 /// block well out of its reach in its contact set: far more than 4096 samples.

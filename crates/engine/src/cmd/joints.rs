@@ -755,12 +755,39 @@ pub(crate) fn occurrence_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result
         return Ok(o.id);
     }
     // A component name: its first occurrence.
-    s.doc
-        .resolve_component(&key)
-        .map_err(|error| bad(cmd, error.to_string()))?
-        .and_then(|c| s.doc.occurrence_of(c))
-        .map(|o| o.id)
-        .ok_or_else(|| bad(cmd, format!("no occurrence `{key}`")))
+    let named = s.doc.resolve_component(&key).map_err(|error| bad(cmd, error.to_string()))?.and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id);
+    match named {
+        Some(id) => Ok(id),
+        None => occurrence_on_path(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no occurrence `{key}`"))),
+    }
+}
+
+/// The occurrence a path from the top of the assembly names: occurrence names or ids with `/`
+/// between, each placed in the one before (`Frame:1/Stop:1`), as replies spell a nested
+/// occurrence. `None` when it is no such path. An occurrence id stands for its first placement,
+/// so a path through another copy of a sub-assembly is refused rather than taken as the first.
+fn occurrence_on_path(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> {
+    if !key.contains('/') {
+        return Ok(None);
+    }
+    let active: Vec<&solidcraft_doc::Occurrence> = s.doc.active_occurrences().collect();
+    let (mut component, mut path) = (0, Vec::new());
+    for step in key.split('/').map(str::trim) {
+        if path.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+            return Ok(None);
+        }
+        let Some(o) = active.iter().find(|o| o.parent == component && (o.name == step || o.id.to_string() == step)) else { return Ok(None) };
+        component = o.component;
+        path.push(o.id);
+    }
+    let Some(&id) = path.last() else { return Ok(None) };
+    if s.doc.occurrence_path(id).as_ref() != Some(&path) {
+        return Err(bad(
+            cmd,
+            format!("`{key}` is inside another copy of its sub-assembly: name the part by its first placement, or the copy itself"),
+        ));
+    }
+    Ok(Some(id))
 }
 
 /// The occurrence whose bodies are nearest a world point (0 = root bodies).
