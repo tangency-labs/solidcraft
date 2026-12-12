@@ -1597,18 +1597,14 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             match f.plane_normal {
                 Some(n) => (body.as_str(), SnapPt { at: f.centroid, z: n, kind: SnapKind::FaceCenter, param: json!({"face": pt(*point)}) }),
                 None => {
-                    let c = solidcraft_engine::kernel::cylinder_face_at(&b.body, *point)?;
-                    let sv = (*point - c.axis_point).dot(c.axis);
-                    let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };
-                    (
-                        body.as_str(),
-                        SnapPt {
-                            at: c.axis_point + c.axis * at,
-                            z: c.axis * dir,
-                            kind: SnapKind::CircleCenter,
-                            param: json!({"circle": pt(*point)}),
-                        },
-                    )
+                    let (at, z) = solidcraft_engine::doc::joints::round_face_end_near(&b.body, *index, *point).or_else(|| {
+                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, &b.mesh(), *index)
+                            .or_else(|| solidcraft_engine::kernel::cylinder_face_at(&b.body, *point))?;
+                        let sv = (*point - c.axis_point).dot(c.axis);
+                        let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };
+                        Some((c.axis_point + c.axis * at, c.axis * dir))
+                    })?;
+                    (body.as_str(), SnapPt { at, z, kind: SnapKind::CircleCenter, param: json!({"circle": pt(*point)}) })
                 }
             }
         }
@@ -1616,7 +1612,8 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
             let b = st.body(body)?;
             let m = b.mesh();
             let e = m.edges.get(*index)?;
-            match circle_of(e) {
+            let circle = solidcraft_engine::kernel::edge_circle(&b.body, *index).map(|ec| (ec.center, ec.axis.vec())).or_else(|| circle_of(e));
+            match circle {
                 Some((c, n)) => {
                     // The axis points out of the material: away from the faces' side.
                     let faces = m.edge_faces.get(*index).cloned().unwrap_or_default();
@@ -1757,7 +1754,9 @@ fn centre_source(st: &solidcraft_engine::doc::ModelState, body: &str, at: Vec3) 
     let b = st.body(body)?;
     let near = |p: Vec3| p.dist(at) <= 1e-6 * (1.0 + at.len());
     let m = b.mesh();
-    if let Some((i, e)) = m.edges.iter().enumerate().find(|(_, e)| circle_of(e).is_some_and(|(c, _)| near(c))) {
+    if let Some((i, e)) = m.edges.iter().enumerate().find(|(i, e)| {
+        solidcraft_engine::kernel::edge_circle(&b.body, *i).map(|ec| ec.center).or_else(|| circle_of(e).map(|(c, _)| c)).is_some_and(near)
+    }) {
         return Some(Sel::Edge { body: body.into(), index: i, point: *e.first()? });
     }
     let tol = (b.body.size() * 2e-3).max(1e-3);
@@ -1832,16 +1831,17 @@ fn face_tied(s: &Session, sel: &Sel, kind: solidcraft_engine::snap::SnapKind, fr
     use solidcraft_engine::snap::SnapKind as Kind;
     let Sel::Vertex { body, point } = sel else { return None };
     let (face, normal) = (from.face?, from.normal?);
-    let (kind, mut param) = match kind {
+    let (kind, param) = match kind {
         Kind::End => (SnapKind::Vertex, json!({"edge": pt(from.edge?), "corner": pt(*point), "on": pt(face)})),
         Kind::Middle => (SnapKind::EdgeMid, json!({"edge": pt(from.edge?), "on": pt(face)})),
         Kind::Centre => (SnapKind::CircleCenter, json!({"circle": pt(*point), "z": pt(normal)})),
         _ => return None,
     };
-    if let (Some(occ), Value::Object(m)) = (occurrence_of_body(s, body), &mut param) {
-        m.insert("occurrence".into(), json!(occ));
+    let mut snap = SnapPt { at: *point, z: normal, kind, param };
+    if let Some(path) = placement_of_body(s, body) {
+        placed_on(&mut snap, &path);
     }
-    Some(SnapPt { at: *point, z: normal, kind, param })
+    Some(snap)
 }
 
 /// The snap an input's pick stands for: tied to the face it came from when a hovered face

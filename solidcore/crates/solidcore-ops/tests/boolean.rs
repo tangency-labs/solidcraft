@@ -8101,6 +8101,138 @@ fn issue_19680s_second_hole_is_cut_beside_the_first_holes_thin_wall() {
     }
 }
 
+/// The prism of `profile` 1 high along z, at B-rep tolerance `brep_tol` and its edges and
+/// vertices at `tol`.
+fn prism_at_tolerances(profile: &[Curve], brep_tol: f64, tol: f64) -> Body {
+    let body = extrude(
+        profile,
+        [0.0, 0.0, 1.0],
+        1.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let (mut record, _) = body.to_record().unwrap();
+    record.tolerance = brep_tol;
+    for edge in &mut record.edges {
+        edge.tolerance = tol;
+    }
+    for vertex in &mut record.vertices {
+        vertex.tolerance = tol;
+    }
+    let (body, _) = Body::from_record(&record, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    body
+}
+
+/// solidcore#3670: two prisms stacked on the plane z = 1, both of the same outline except
+/// over its top, which is a circular arc of radius 0.8 on the lower one and an elliptic arc
+/// through the same ends on the upper one, `gap` inside the circle at the top. Both are at
+/// B-rep tolerance 2e-5 with edges and vertices at `tol`, as fillets carry them. Their union
+/// left a two-edge lens on z = 1 between the arcs, which `SmFace` test 33 calls coincident
+/// because the arcs lie within the sum of the two edges' tolerances; the lens collapse proved
+/// them together only within the larger one and kept the lens, and the check refused the
+/// union ("Face has Coincident Edges"). The union is one valid solid of the two prisms'
+/// volumes added, with no face left on z = 1. Arcs farther apart than the sum (the last
+/// case, 2e-4 against 8e-5) keep their lens: one face on z = 1, which the check accepts.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn prisms_on_a_plane_whose_arcs_lie_within_their_tolerances_sum_unite() {
+    all_fixes();
+    let r = 0.8;
+    let c = r / 2.0_f64.sqrt();
+    let sides = |z: f64| {
+        vec![
+            Curve::Line {
+                start: [-c, c, z],
+                end: [-c, -1.0, z],
+            },
+            Curve::Line {
+                start: [-c, -1.0, z],
+                end: [c, -1.0, z],
+            },
+            Curve::Line {
+                start: [c, -1.0, z],
+                end: [c, c, z],
+            },
+        ]
+    };
+    // (edge tolerance, gap, faces left on z = 1)
+    for (tol, gap, lenses) in [
+        (4e-5, 5e-5, 0),
+        (8e-5, 6e-5, 0),
+        (8e-5, 8e-5, 0),
+        (4e-5, 2e-4, 1),
+    ] {
+        // the ellipse x^2/a^2 + y^2/b^2 = 1 through (±c, c), its top b = r - gap
+        let b = r - gap;
+        let a = c / (1.0 - c * c / (b * b)).sqrt();
+        let t0 = det::atan2(c / b, c / a);
+        let mut lower = vec![Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: PI / 4.0,
+            end: 3.0 * PI / 4.0,
+        }];
+        lower.extend(sides(0.0));
+        // the unit circle's arc from t0 to pi - t0 as a rational quadratic, scaled by (a, b)
+        let w = det::sin(t0);
+        let mut upper = vec![Curve::Nurbs {
+            degree: 2,
+            points: vec![[c, c, 1.0, 1.0], [0.0, b / w, 1.0, w], [-c, c, 1.0, 1.0]],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }];
+        upper.extend(sides(1.0));
+        let square = 2.0 * c * (c + 1.0);
+        let circle_cap = r * r / 2.0 * (PI / 2.0 - 1.0);
+        let span = PI - 2.0 * t0;
+        let ellipse_cap = a * b / 2.0 * (span - det::sin(span));
+        let want = 2.0 * square + circle_cap + ellipse_cap;
+
+        let joined = boolean(
+            prism_at_tolerances(&lower, 2e-5, tol),
+            prism_at_tolerances(&upper, 2e-5, tol),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "tol {tol}, gap {gap}: {}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1, "tol {tol}, gap {gap}");
+        let v = joined.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "tol {tol}, gap {gap}: volume {v}, closed form {want}"
+        );
+        // the upper prism covers the lower one's top but for the lens, which goes unless
+        // its arcs lie farther apart than the sum of their tolerances
+        let (record, _) = joined.to_record().unwrap();
+        let on_z1 = |p: [f64; 3]| (p[2] - 1.0).abs() <= 1e-12;
+        let at_z1 = record
+            .faces
+            .iter()
+            .filter(|face| match &face.surface {
+                Surface::Plane {
+                    origin,
+                    u_axis,
+                    v_axis,
+                } => on_z1(*origin) && u_axis[2].abs() <= 1e-12 && v_axis[2].abs() <= 1e-12,
+                Surface::PlaneThrough {
+                    origin,
+                    u_point,
+                    v_point,
+                } => on_z1(*origin) && on_z1(*u_point) && on_z1(*v_point),
+                _ => false,
+            })
+            .count();
+        assert_eq!(at_z1, lenses, "tol {tol}, gap {gap}: faces on z = 1");
+    }
+}
+
 /// #22596: countersinks cut one by one into a plate far from the origin. Each boolean there
 /// moves both operands to the origin and back, and each move bounds every trim of the plate
 /// again (`cover_moved_trims`): the rims of every earlier countersink's cone were bisected
