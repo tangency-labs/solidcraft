@@ -2923,3 +2923,35 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
 }
+
+/// The issue's planar/3D perpendicular pair retains free translation and rotation.
+#[test]
+fn move_copy_3d_perpendicular_uses_free_directions() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let plane = run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}))["curves"][0].as_str().unwrap().to_string();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a":plane,"b":line}));
+    let before = stored_wire(&s, sketch, &line);
+    // A turn asks for an X component the perpendicular relation forbids. The
+    // translation in Y and Z remains available; the targets must not become pins.
+    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,4],"angle":30,"z":2}));
+    let after = stored_wire(&s, sketch, &line);
+    let direction = after.fit[1] - after.fit[0];
+    assert!(direction.len() > 1.0);
+    assert!(direction.dot(Vec3::new(1.0, 0.0, 0.0)).abs() / direction.len() < 1e-6);
+    assert!(after.fit.iter().zip(&before.fit).any(|(a, b)| (a.y - b.y).abs() > 1e-6));
+    assert!(after.fit.iter().zip(&before.fit).all(|(a, b)| (a.z - b.z - 2.0).abs() < 1e-6));
+}
+
+#[test]
+fn move_copy_3d_fully_fixed_line_stays_fixed() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.end")}));
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,4],"z":2})).unwrap_err();
+    assert!(error.to_string().contains("fixed"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(stored_wire(&s, sketch, &line).fit.len(), 2);
+}

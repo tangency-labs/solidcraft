@@ -501,3 +501,23 @@ pub mod values {
         Vec3::new(x, y, z)
     }
 }
+
+/// Whether a feasible target correction made measurable progress. The positional
+/// threshold is the caller's constraint acceptance tolerance, in the same units.
+pub fn target_progress(
+    points: impl IntoIterator<Item = (V<f64>, V<f64>, V<f64>)>,
+    tolerance: f64,
+) -> bool {
+    let mut movement = 0.0;
+    let mut old_cost = 0.0;
+    let mut new_cost = 0.0;
+    for (before, after, target) in points {
+        let moved = after - before;
+        let old = target - before;
+        let new = target - after;
+        movement += moved.dot(moved);
+        old_cost += old.dot(old);
+        new_cost += new.dot(new);
+    }
+    movement > tolerance * tolerance && new_cost < old_cost
+}
