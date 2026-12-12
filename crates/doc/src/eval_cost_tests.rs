@@ -2396,6 +2396,29 @@ fn placed_bodies_taken_as_before_keep_their_measure() {
     assert_eq!(counted(|| assert_eq!(again.bodies[0].measure().unwrap().centroid, centroid)).measures, 0);
 }
 
+/// #7961 review: a placed body taken as before keeps the whole edges' table a hover made, so the
+/// next hover after the world is rebuilt (another active component) reads it instead of working
+/// the body's faces out again.
+#[test]
+fn placed_bodies_taken_as_before_keep_their_whole_edge_table() {
+    let mut doc = Document::new("placed whole edges");
+    let component = doc.add_component(Some("Part"), 0).unwrap();
+    doc.body_components.insert("Pin".into(), component);
+    doc.occurrences[0].transform = rigid(Vec3::new(10.0, 0.0, 0.0), Vec3::ZERO, Vec3::Y, 0.3);
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let mut state = ModelState::default();
+    state.bodies.push(ModelBody::new("Pin".into(), kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap(), 1));
+    let mut cache = PlacedBodies::default();
+    let before = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    let hovered = before.bodies[0].whole_edge(0);
+    assert!(before.bodies[0].running_on_ready(), "the hover made the table");
+    let again = world_state_reusing(&doc, &state, &mut cache).unwrap();
+    assert!(again.bodies[0].running_on_ready(), "the placed body taken again keeps it");
+    assert!(Arc::ptr_eq(&before.bodies[0].running_on(), &again.bodies[0].running_on()), "one table");
+    assert_eq!(again.bodies[0].whole_edge(0), hovered);
+}
+
 #[test]
 fn shared_evaluation_requires_its_actual_model_and_unmodified_geometry_inputs() {
     let mut doc = Document::new("shared evaluation");
@@ -17248,4 +17271,79 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
     doc.features.insert(sketch_at, mirror);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[sketch]), 0);
     assert_eq!(super::Model::first_replaying_before(&doc, 1, &[mirror_id]), 1, "its own source is not before it");
+}
+
+/// Hovering edge after edge of an imported body asked `whole_edge` of each, and each ask read the
+/// body's exact record again (#7961: 1 to 1.6 s an edge on a ball screw). The pieces now come
+/// from the table [`ModelBody::running_on`] works out once per geometry: the first ask makes it
+/// and later ones read it, with the kernel's own answers. On the old code the asks left the
+/// table unmade.
+#[test]
+fn whole_edges_of_one_body_are_read_from_one_table() {
+    // a slot across a pin's top: the side's seam ends on one rim arc, two pieces of one edge
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let b = ModelBody::new("Pin".into(), slotted.clone(), 0);
+    assert!(!b.running_on_ready());
+    let edges = b.mesh().edges.len();
+    assert!(edges > 0);
+    let first = b.whole_edge(0);
+    assert!(b.running_on_ready(), "the first ask makes the table");
+    let table = b.running_on();
+    let mut gathered = 0;
+    for e in 0..edges + 2 {
+        let got = if e == 0 { first.clone() } else { b.whole_edge(e) };
+        assert_eq!(got, kernel::whole_edge(&slotted, e), "edge {e}");
+        gathered += usize::from(got.len() == 2);
+    }
+    assert_eq!(gathered, 2, "the slotted rim arc's two pieces each gather both");
+    assert!(Arc::ptr_eq(&table, &b.running_on()), "every ask read the one table");
+}
+
+/// A `ModelBody` whose `body` is replaced after its edge table was kept (a configuration clone
+/// does this) answers from the new body, not from the old table: hovering the slotted pin's
+/// rim after it became a plain pin gathers no pieces, and the old table stays as it was.
+#[test]
+fn whole_edges_after_a_body_replacement_follow_the_new_body() {
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let mut b = ModelBody::new("Pin".into(), slotted.clone(), 0);
+    let edges = b.mesh().edges.len();
+    let _ = b.whole_edge(0);
+    let table = b.running_on();
+    let old: Vec<_> = (0..edges).map(|e| table.whole_edge(e)).collect();
+    assert!(old.iter().any(|g| g.len() == 2), "the slotted body has an edge in two pieces");
+    b.body = pin.clone();
+    assert!(!b.running_on_ready(), "the kept table is for the old body");
+    for e in 0..edges + 2 {
+        assert_eq!(b.whole_edge(e), kernel::whole_edge(&pin, e), "edge {e} follows the new body");
+    }
+    let still: Vec<_> = (0..edges).map(|e| table.whole_edge(e)).collect();
+    assert_eq!(still, old, "the old table is left as it was");
+}
+
+/// #30729 review: after a `ModelBody`'s `body` is replaced, the table worked out for the new body
+/// is kept in the old one's place, so asking again reuses it: before, every `running_on()` on
+/// the replaced body worked a new table out and dropped it. The table is the new body's, and
+/// the old table, held elsewhere, is untouched.
+#[test]
+fn a_replaced_body_keeps_its_own_edge_table() {
+    let pin = kernel::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slot = kernel::box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap();
+    let slotted = kernel::boolean(&pin, &slot, kernel::BoolOp::Cut).unwrap().unwrap();
+    let mut b = ModelBody::new("Pin".into(), pin.clone(), 0);
+    let old = b.running_on();
+    b.body = slotted.clone();
+    let edges = b.mesh().edges.len();
+    let first = b.running_on();
+    assert!(b.running_on_ready(), "the replaced body's table is kept");
+    assert!(Arc::ptr_eq(&first, &b.running_on()), "asked again, the one table");
+    assert!(!Arc::ptr_eq(&first, &old), "a table of its own");
+    for e in 0..edges + 2 {
+        assert_eq!(first.whole_edge(e), kernel::whole_edge(&slotted, e), "edge {e} is the new body's");
+    }
+    assert!((0..edges).any(|e| first.whole_edge(e).len() == 2), "the slotted body has an edge in two pieces");
+    assert!(first.complete() && old.complete(), "a solidcore body's table reads everything");
 }

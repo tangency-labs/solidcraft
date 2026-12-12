@@ -309,10 +309,10 @@ pub struct Body {
     /// The exact box ([`Body::exact_bounds`]), measured on first use and shared by clones
     /// because they share the record.
     pub(crate) bounds: std::sync::Arc<std::sync::Mutex<Option<Aabb3>>>,
-    /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
-    /// far a hit may stand off the exact box. Worked out on first use and shared by clones
-    /// because they share the record.
-    pub(crate) ray_tolerance: std::sync::Arc<std::sync::OnceLock<f64>>,
+    /// What a ray's culling reads besides the exact box ([`RayKept`]): worked out on first use
+    /// and shared by clones because they share the record. One field, so the body does not
+    /// grow (it is held by value in large enums).
+    pub(crate) ray_kept: std::sync::Arc<RayKept>,
     /// The record's faces as a ray's hit reads them ([`Body::fire_rays`]): read on first use and
     /// shared by clones because they share the record (#24499).
     pub(crate) ray_faces: std::sync::Arc<RayFaces>,
@@ -361,6 +361,17 @@ pub struct Body {
 
 /// A body's record as solidcore-ops' body, with the order of its entities ([`Body::ops_body`]).
 pub type OpsForm = std::sync::Arc<(solidcore_ops::Body, solidcore_ops::Order)>;
+
+/// What a body's ray culling keeps beside its exact box, each worked out on first use.
+#[derive(Debug, Default)]
+pub(crate) struct RayKept {
+    /// The largest of the record's own tolerance and its edges' ([`Body::ray_tolerance`]): how
+    /// far a hit may stand off the body's box.
+    tolerance: std::sync::OnceLock<f64>,
+    /// The box rays are culled and ordered by while the exact box is not measured
+    /// ([`Body::ray_box`]); kept only once worked out, so a failure (a cancellation) is tried again.
+    bounds: std::sync::OnceLock<Aabb3>,
+}
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
 /// [`Body::kernel_forms_snapshot`] and consumed by [`Body::release_kernel_forms_since`].
@@ -1099,7 +1110,7 @@ impl Body {
             volume: Some(std::sync::Arc::new(std::sync::Mutex::new(None))),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: std::sync::Arc::default(),
             mesh,
@@ -2238,18 +2249,27 @@ impl Body {
     /// use asks for a form (#19629). None where [`Body::ops_body`] gives none, or the record is
     /// not converted now.
     pub(crate) fn ops_body_unkept(&self) -> Option<OpsForm> {
+        self.ops_body_unkept_read().ok().flatten()
+    }
+
+    /// [`Body::ops_body_unkept`], telling a body that has no form (a mesh, or one whose
+    /// conversion is refused for good: `Ok(None)`, the same answer every time) from a conversion
+    /// that failed now (`Err`), which a caller that keeps what it reads must not keep.
+    pub(crate) fn ops_body_unkept_read(&self) -> std::result::Result<Option<OpsForm>, ()> {
         if let Some(own) = self.own() {
-            return own.ops_body_unkept();
+            return own.ops_body_unkept_read();
         }
         if self.is_mesh() || self.ops.refusal().is_some() {
-            return None;
+            return Ok(None);
         }
         if let Some(form) = self.ops.get() {
-            return Some(form);
+            return Ok(Some(form));
         }
         solidcraft_smlib::start();
         let fast = self.unchecked_faces();
-        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)).ok().map(std::sync::Arc::new)
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
+            .map(|form| Some(std::sync::Arc::new(form)))
+            .map_err(|e| log::debug!("no form for this look: {e}"))
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -2792,7 +2812,7 @@ impl Body {
             volume: self.volume.clone(),
             mass: std::sync::Arc::default(),
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -2840,7 +2860,7 @@ impl Body {
             mass: std::sync::Arc::default(),
             // The kernel's box of the moved body, asked when wanted ([`Body::held_bounds`]).
             bounds: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            ray_tolerance: std::sync::Arc::default(),
+            ray_kept: std::sync::Arc::default(),
             ray_faces: std::sync::Arc::default(),
             face_areas: self.face_areas.clone(),
             mesh: None,
@@ -4743,12 +4763,53 @@ impl Body {
         classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
 
-    /// Whether the forward ray from `origin` along `dir` meets this body's exact bounding box
-    /// (with a conservative tolerance margin, from the largest of the record's tolerance and its
-    /// edges', [`Body::ray_tolerance`]). Returns `true` when exact bounds are unavailable or empty
-    /// so callers using this for culling never skip a body prematurely.
+    /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
+    /// loose one is already kept, so a pick needs no warm-up for this body.
+    pub(crate) fn has_ray_box(&self) -> bool {
+        self.has_cached_bounds() || self.ray_kept.bounds.get().is_some()
+    }
+
+    /// A box every point of the body lies in, for culling and ordering rays
+    /// ([`Body::ray_meets_exact_bounds`], [`Body::ray_bounds_entry`]): the exact box
+    /// ([`Body::exact_bounds`]) when it is already measured, else the kernel's loose box
+    /// (`solidcore_ops::Body::loose_bounds`: its vertices' and its edges' and faces' own boxes,
+    /// each grown by its tolerance, with no extremum solved), worked out once and kept with the
+    /// body. Every hit of a ray lies in either, so culling by the looser one skips no hit; the
+    /// exact box can take minutes on a large imported spline body (#7961: 229 s on a ball
+    /// screw), all of it on the first pick. A body with no kernel form of its own takes the
+    /// exact box as before, and so do a body another kernel holds (its kernel gives the box
+    /// without an export, which would fail for good where the kernel cannot export) and a rigidly
+    /// placed copy (its template's box is measured once for every copy, where a loose box would
+    /// make each copy's own record). A loose box that fails (a cancellation) is not kept: the
+    /// next ray tries again, and this one gets `None`, which culls nothing. `None` when no box is
+    /// available.
+    pub(crate) fn ray_box(&self) -> Option<Aabb3> {
+        if let Some(bb) = self.cached_bounds() {
+            return Some(bb);
+        }
+        if self.is_mesh() || self.has_cached_bounds() || self.held_body().is_some() || self.record.lazy().is_some() {
+            return self.exact_bounds().ok();
+        }
+        if let Some(bb) = self.ray_kept.bounds.get() {
+            return Some(*bb);
+        }
+        match self.ops_body() {
+            Some(form) => {
+                let (lo, hi) = form.0.loose_bounds().ok()?;
+                let bb = Aabb3 { min: v3(lo), max: v3(hi) };
+                Some(*self.ray_kept.bounds.get_or_init(|| bb))
+            }
+            None => self.exact_bounds().ok(),
+        }
+    }
+
+    /// Whether the forward ray from `origin` along `dir` meets this body's box ([`Body::ray_box`]:
+    /// the exact box when measured, else the loose one), with a conservative tolerance margin,
+    /// from the largest of the record's tolerance and its edges' ([`Body::ray_tolerance`]).
+    /// Returns `true` when no box is available or it is empty, so callers using this for culling
+    /// never skip a body prematurely.
     pub fn ray_meets_exact_bounds(&self, origin: Vec3, dir: Vec3) -> bool {
-        let Ok(bb) = self.exact_bounds() else { return true };
+        let Some(bb) = self.ray_box() else { return true };
         if bb.is_empty() {
             return true;
         }
@@ -4766,7 +4827,7 @@ impl Body {
     /// exact box, as [`Body::fire_ray`] accepts a hit that far off a face. Worked out once and kept
     /// with the body.
     pub fn ray_tolerance(&self) -> f64 {
-        *self.ray_tolerance.get_or_init(|| {
+        *self.ray_kept.tolerance.get_or_init(|| {
             if self.held_body().is_some() {
                 // The tolerances its kernel gives ([`Body::edge_tolerance`], [`Body::tolerance`]).
                 let edges = self.topology().edge_count();
@@ -4881,15 +4942,15 @@ impl Body {
             .collect()
     }
 
-    /// Where the forward ray from `origin` along `dir` enters this body's exact bounding box
-    /// ([`Body::exact_bounds`], measured once and kept with the body), grown by the margin
+    /// Where the forward ray from `origin` along `dir` enters this body's box ([`Body::ray_box`]:
+    /// the exact box when measured, else the loose one, kept with the body), grown by the margin
     /// [`Body::ray_meets_exact_bounds`] grows it by (from [`Body::ray_tolerance`]): the distance along the ray, 0 when it starts
     /// inside, `None` exactly where [`Body::ray_meets_exact_bounds`] is `false`. No hit of the
     /// ray on the body ([`Body::fire_ray`]) is nearer, so a caller fires at bodies nearest entry
-    /// first and stops at a body that starts beyond its nearest hit. `Some(0.0)` when the exact
-    /// bounds are unavailable or empty, so such a caller never skips a body it should fire at.
+    /// first and stops at a body that starts beyond its nearest hit. `Some(0.0)` when no box is
+    /// available or it is empty, so such a caller never skips a body it should fire at.
     pub fn ray_bounds_entry(&self, origin: Vec3, dir: Vec3) -> Option<f64> {
-        let Ok(bb) = self.exact_bounds() else { return Some(0.0) };
+        let Some(bb) = self.ray_box() else { return Some(0.0) };
         if bb.is_empty() {
             return Some(0.0);
         }

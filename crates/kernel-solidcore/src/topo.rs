@@ -52,15 +52,37 @@ struct Held<'a> {
     exact: Vec<OnceCell<Option<FaceExact>>>,
     curves: Vec<OnceCell<Option<EdgeExact>>>,
     points: Vec<OnceCell<Option<Vec3>>>,
+    /// Whether its kernel gave no answer for an item it lists (a surface, curve or point that
+    /// could not be read): what was worked out from these answers may differ once it gives one.
+    missing: std::cell::Cell<bool>,
 }
 
 impl Held<'_> {
     fn exact(&self, f: usize) -> Option<&FaceExact> {
-        self.exact.get(f)?.get_or_init(|| self.body.face_exact(f)).as_ref()
+        let got = self.exact.get(f)?.get_or_init(|| self.body.face_exact(f)).as_ref();
+        self.missing.set(self.missing.get() || got.is_none());
+        got
     }
 
     fn curve(&self, e: usize) -> Option<&EdgeExact> {
-        self.curves.get(e)?.get_or_init(|| self.body.edge_exact(e)).as_ref()
+        let got = self.curves.get(e)?.get_or_init(|| self.body.edge_exact(e)).as_ref();
+        self.missing.set(self.missing.get() || got.is_none());
+        got
+    }
+
+    /// Which way face `f` faces; no answer marks the table incomplete too, as a missing surface
+    /// does: a seam or continuation worked out without it may differ once its kernel gives it
+    /// (#30729 review).
+    fn sense(&self, f: usize) -> Option<bool> {
+        let got = self.body.face_sense(f);
+        self.missing.set(self.missing.get() || got.is_none());
+        got
+    }
+
+    fn point(&self, v: usize) -> Option<Vec3> {
+        let got = *self.points.get(v)?.get_or_init(|| self.body.vertex_point(v));
+        self.missing.set(self.missing.get() || got.is_none());
+        got
     }
 }
 
@@ -72,9 +94,9 @@ struct Faces<'a> {
     tol: f64,
     /// The body, for what the kernel is asked of it.
     body: &'a Body,
-    /// The vertices where a crease closes ([`crate::blend::crease_closings`]), asked the first
-    /// time one is.
-    closings: OnceCell<Vec<usize>>,
+    /// The vertices where a crease closes ([`crate::blend::crease_closings_read`]), asked the
+    /// first time one is; `None` where the query failed, which leaves the faces incomplete.
+    closings: OnceCell<Option<Vec<usize>>>,
 }
 
 impl<'a> Faces<'a> {
@@ -100,10 +122,22 @@ impl<'a> Faces<'a> {
                     exact: (0..topology.faces.len()).map(|_| OnceCell::new()).collect(),
                     curves: (0..topology.edges.len()).map(|_| OnceCell::new()).collect(),
                     points: (0..topology.vertices).map(|_| OnceCell::new()).collect(),
+                    missing: std::cell::Cell::new(false),
                 };
                 Faces { shape: Shape::Held(held), surfs: cells(topology.faces.len()), tol, body: b, closings: OnceCell::new() }
             }
         }
+    }
+
+    /// Whether every item a body another kernel holds was asked for so far was given: false
+    /// once its kernel gave no answer for one, or once the crease query failed. Otherwise
+    /// always true for a record.
+    fn complete(&self) -> bool {
+        let given = match &self.shape {
+            Shape::Record(_) => true,
+            Shape::Held(h) => !h.missing.get(),
+        };
+        given && !matches!(self.closings.get(), Some(None))
     }
 
     fn face_count(&self) -> usize {
@@ -163,7 +197,7 @@ impl<'a> Faces<'a> {
     fn point(&self, v: u32) -> Option<Vec3> {
         match &self.shape {
             Shape::Record(r) => r.vertices.get(v as usize).map(|v| Vec3::from(v.point)),
-            Shape::Held(h) => *h.points.get(v as usize)?.get_or_init(|| h.body.vertex_point(v as usize)),
+            Shape::Held(h) => h.point(v as usize),
         }
     }
 
@@ -206,9 +240,15 @@ impl<'a> Faces<'a> {
         }
     }
 
-    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings`]).
+    /// Whether a crease closes at vertex `v` ([`crate::blend::crease_closings_read`]). Where the
+    /// query failed (cancelled mid-pick, #30729 review) the crease counts as closing, so the
+    /// pieces stay apart, and [`Self::complete`] is false: a table read from these faces is not
+    /// kept, and the next pick asks again.
     fn closes(&self, v: u32) -> bool {
-        self.closings.get_or_init(|| crate::blend::crease_closings(self.body)).binary_search(&(v as usize)).is_ok()
+        match self.closings.get_or_init(|| crate::blend::crease_closings_read(self.body)) {
+            Some(closings) => closings.binary_search(&(v as usize)).is_ok(),
+            None => true,
+        }
     }
 
     fn surf(&self, f: usize) -> Option<&Surf> {
@@ -220,7 +260,7 @@ impl<'a> Faces<'a> {
                     // A free-form face is none, whichever way it faces: its side is not asked.
                     let surface = &h.exact(f)?.surface;
                     surf_from(surface, true)?;
-                    surf_from(surface, h.body.face_sense(f)?)
+                    surf_from(surface, h.sense(f)?)
                 }
             })
             .as_ref()
@@ -263,7 +303,7 @@ impl<'a> Faces<'a> {
                                     solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
                                     solidcore_record::brep::Surface::PlacedRevolution { .. } | solidcore_record::brep::Surface::RationalSpline { .. },
                                 )
-                            ) && match (h.body.face_sense(a), h.body.face_sense(b)) {
+                            ) && match (h.sense(a), h.sense(b)) {
                                 (Some(sa), Some(sb)) => {
                                     solidcore_ops::face_surface::same_revolution(&x.surface, sa, &y.surface, sb, self.tol).unwrap_or(false)
                                 }
@@ -330,7 +370,8 @@ pub(crate) const MAX_PIECES: usize = 4096;
 /// touch but cross along the pieces (a mitre's ellipse between two tubes, where the tubes are
 /// tangent): a blend takes each side on its own. Just `edge` for a seam, an index out of range or a mesh body.
 /// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
-/// mesh; each step scans the body's edges once.
+/// mesh; each step scans the body's edges once. A caller asking about many edges of one body
+/// (hover, a pick) reads them from [`RunningOn::whole_edge`] instead, worked out once (#7961).
 pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     let faces = Faces::of(b, surface_tol(b));
     if edge >= faces.edge_count() {
@@ -340,17 +381,25 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     if !gathers(&faces, keep, edge) {
         return vec![edge];
     }
+    let f = &faces;
+    let at = |v: u32| (0..f.edge_count()).filter(move |&i| f.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
+    walk(edge, |a| faces.edge_vertices(a), |a, v| runs_on(&faces, keep, a, v, at(v), false))
+}
+
+/// The pieces one edge is to the user, from `edge`: each piece found, through each of its ends
+/// (`ends_of`), the piece it runs on into there (`next`), at most [`MAX_PIECES`]; sorted. The walk
+/// of [`whole_edge`], [`whole_rim`] and [`RunningOn::whole_edge`].
+fn walk(edge: usize, ends_of: impl Fn(usize) -> Option<[u32; 2]>, mut next: impl FnMut(usize, u32) -> Option<usize>) -> Vec<usize> {
     let mut out = vec![edge];
     let mut k = 0;
     while let Some(&a) = out.get(k) {
         k += 1;
-        let Some(ends) = faces.edge_vertices(a) else { continue };
+        let Some(ends) = ends_of(a) else { continue };
         for v in ends {
             if out.len() >= MAX_PIECES {
                 break;
             }
-            let at_v = (0..faces.edge_count()).filter(|&i| faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
-            if let Some(next) = runs_on(&faces, keep, a, v, at_v, false)
+            if let Some(next) = next(a, v)
                 && !out.contains(&next)
             {
                 out.push(next);
@@ -378,25 +427,9 @@ pub(crate) fn whole_rim(b: &Body, edge: usize) -> Vec<usize> {
         return vec![edge];
     }
     let keep = b.split_keep();
-    let mut out = vec![edge];
-    let mut k = 0;
-    while let Some(&a) = out.get(k) {
-        k += 1;
-        let Some(ends) = faces.edge_vertices(a) else { continue };
-        for v in ends {
-            if out.len() >= MAX_PIECES {
-                break;
-            }
-            let at_v = (0..faces.edge_count()).filter(|&i| faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
-            if let Some(next) = runs_on(&faces, keep, a, v, at_v, true)
-                && !out.contains(&next)
-            {
-                out.push(next);
-            }
-        }
-    }
-    out.sort_unstable();
-    out
+    let f = &faces;
+    let at = |v: u32| (0..f.edge_count()).filter(move |&i| f.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
+    walk(edge, |a| faces.edge_vertices(a), |a, v| runs_on(&faces, keep, a, v, at(v), true))
 }
 
 /// The record vertices, sorted, where one piece of an edge runs on into the next as
@@ -405,26 +438,78 @@ pub(crate) fn whole_rim(b: &Body, edge: usize) -> Vec<usize> {
 /// leave them out ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads exact
 /// geometry only; each vertex is asked about the edges that end on it.
 pub fn running_on_vertices(b: &Body) -> Vec<u32> {
-    let faces = Faces::of(b, surface_tol(b));
-    let keep = b.split_keep();
-    let mut at: Vec<Vec<usize>> = vec![Vec::new(); faces.vertex_count()];
-    for i in 0..faces.edge_count() {
-        for v in faces.edge_vertices(i).unwrap_or_default() {
-            if let Some(edges) = at.get_mut(v as usize)
-                && !edges.contains(&i)
-            {
-                edges.push(i);
+    Joins::of(b).inside
+}
+
+/// What [`whole_edge`] reads of a body, worked out once for every record edge: whether each
+/// gathers other pieces, its ends, and through each end the piece it runs on into
+/// ([`runs_on`], asked only of an edge that can be a piece), with the vertices where one does
+/// ([`running_on_vertices`]). The same questions [`whole_edge`] asks edge by edge, asked once,
+/// so its answers read from here are its own (#7961: on an imported ball screw each hovered edge
+/// read the whole record again, 1 to 1.6 s an edge).
+#[derive(Clone, Debug, Default)]
+struct Joins {
+    gathers: Vec<bool>,
+    ends: Vec<Option<[u32; 2]>>,
+    next: Vec<[Option<usize>; 2]>,
+    inside: Vec<u32>,
+    /// Whether every item read for it was given ([`Faces::complete`]).
+    complete: bool,
+}
+
+impl Joins {
+    fn of(b: &Body) -> Self {
+        let faces = Faces::of(b, surface_tol(b));
+        let keep = b.split_keep();
+        let n = faces.edge_count();
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); faces.vertex_count()];
+        for i in 0..n {
+            for v in faces.edge_vertices(i).unwrap_or_default() {
+                if let Some(edges) = at.get_mut(v as usize)
+                    && !edges.contains(&i)
+                {
+                    edges.push(i);
+                }
             }
         }
+        let ends: Vec<Option<[u32; 2]>> = (0..n).map(|a| faces.edge_vertices(a)).collect();
+        let gathers: Vec<bool> = (0..n).map(|a| gathers(&faces, keep, a)).collect();
+        // the walk leaves only pieces (the edge asked about gathers, and runs_on hands on only
+        // pieces), so only pieces are asked
+        let next = (0..n)
+            .zip(&ends)
+            .map(|(a, e)| match *e {
+                Some([s, t]) if is_piece(&faces, a, &faces.edge_faces(a)) => {
+                    let from = |v: u32| runs_on(&faces, keep, a, v, at.get(v as usize).into_iter().flatten().copied(), false);
+                    let first = from(s);
+                    [first, if t == s { first } else { from(t) }]
+                }
+                _ => [None, None],
+            })
+            .collect();
+        let mut joins = Self { gathers, ends, next, inside: Vec::new(), complete: faces.complete() };
+        joins.inside = (0u32..)
+            .zip(&at)
+            .filter(|(v, edges)| {
+                edges.len() >= 2 && edges.iter().any(|&a| joins.gathers.get(a).copied().unwrap_or(false) && joins.next_at(a, *v).is_some())
+            })
+            .map(|(v, _)| v)
+            .collect();
+        joins
     }
-    let mut out = Vec::new();
-    for (v, edges) in (0u32..).zip(&at) {
-        let joins = |a: usize| gathers(&faces, keep, a) && runs_on(&faces, keep, a, v, edges.iter().copied(), false).is_some();
-        if edges.len() >= 2 && edges.iter().any(|&a| joins(a)) {
-            out.push(v);
+
+    /// The piece edge `a` runs on into through its end `v`.
+    fn next_at(&self, a: usize, v: u32) -> Option<usize> {
+        let [s, t] = (*self.ends.get(a)?)?;
+        let [from_s, from_t] = *self.next.get(a)?;
+        if v == s {
+            from_s
+        } else if v == t {
+            from_t
+        } else {
+            None
         }
     }
-    out
 }
 
 /// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) are
@@ -432,21 +517,41 @@ pub fn running_on_vertices(b: &Body) -> Vec<u32> {
 /// of one edge end there. A display edge is the record's edge of its index, its polyline from
 /// start to end.
 #[derive(Clone, Debug, Default)]
-pub struct RunningOn(Vec<[bool; 2]>);
+pub struct RunningOn {
+    ends: Vec<[bool; 2]>,
+    joins: Joins,
+}
 
 impl RunningOn {
     /// Body `b`'s.
     pub fn of(b: &Body) -> Self {
-        let inside = running_on_vertices(b);
+        let joins = Joins::of(b);
         let topology = b.topology();
         let ends = (0..topology.edge_count()).map(|e| topology.edge_vertices(e).unwrap_or_default());
-        Self(ends.map(|vs| vs.map(|v| inside.binary_search(&v).is_ok())).collect())
+        Self { ends: ends.map(|vs| vs.map(|v| joins.inside.binary_search(&v).is_ok())).collect(), joins }
+    }
+
+    /// [`whole_edge`] of the body this was worked out for: the same pieces, read from the table
+    /// instead of the record, so asking about many edges of one body reads it once (#7961).
+    pub fn whole_edge(&self, edge: usize) -> Vec<usize> {
+        if !self.joins.gathers.get(edge).copied().unwrap_or(false) {
+            return vec![edge];
+        }
+        let ends = |a: usize| self.joins.ends.get(a).copied().flatten();
+        walk(edge, ends, |a, v| self.joins.next_at(a, v))
+    }
+
+    /// Whether every surface, curve and point it was worked out from was read: false where a
+    /// body another kernel holds gave no answer for one, so the table may differ once it does
+    /// and is not to be kept (#30729 review).
+    pub fn complete(&self) -> bool {
+        self.joins.complete
     }
 
     /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
     /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
     pub fn at(&self, edge: usize, end: usize) -> bool {
-        self.0.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
+        self.ends.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
     }
 }
 

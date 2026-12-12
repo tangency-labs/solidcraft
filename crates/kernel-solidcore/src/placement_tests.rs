@@ -739,3 +739,21 @@ fn near_full_rim_fillet_measures_after_rotation() {
         );
     }
 }
+
+/// #30729 review: a ray's box for a rigidly placed copy is its template's exact box, moved, which
+/// every copy shares: working it out does not move the copy's record (a loose box would make each
+/// copy's own record and kernel form, so retained geometry would grow with the copy count), and
+/// the box is the template's, shifted.
+#[test]
+fn a_ray_box_of_a_placed_copy_leaves_its_record_unmoved() {
+    let source = periodic_cylinder();
+    let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+    let placed = transform_matrix(&source, shift).unwrap();
+    let bb = placed.ray_box().expect("a placed copy has a ray box");
+    assert!(placed.record.pending() && !placed.lazy_move_made(), "the ray box does not move the record");
+    let template = source.exact_bounds().unwrap();
+    for (got, want) in [(bb.min, template.min), (bb.max, template.max)] {
+        assert!((got.x - (want.x + 100.0)).abs() < 1e-6, "{got:?} against {want:?} moved 100 along x");
+        assert!((got.y - want.y).abs() < 1e-6 && (got.z - want.z).abs() < 1e-6, "{got:?} against {want:?}");
+    }
+}
