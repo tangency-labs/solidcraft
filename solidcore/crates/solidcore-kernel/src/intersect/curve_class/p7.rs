@@ -1920,16 +1920,16 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         let mut other_start_param = start_drop.parameter;
         let mut other_end_param = end_drop.parameter;
 
-        // Not upstream (#3683): on a closed other edge, an end of this edge on its seam
-        // drops to either end of its interval, and the guess picks one. This edge runs along
-        // the piece of the other edge between the two drops that holds its own midpoint. When
-        // the midpoint drops outside the drops' range, the end on the seam is taken at the
-        // interval's other end. With neither end on the seam that piece crosses the seam,
-        // which one trim cannot keep, so this edge keeps its own curve (do no harm, as above).
-        let start_on_seam = start_start_close && start_end_close;
-        let end_on_seam = end_start_close && end_end_close;
+        // Not upstream (#3683): an end of this edge on a closed other edge's seam (within
+        // the tolerance of either of its ends) drops to either end of the other's interval,
+        // and the guess picks one. This edge runs along the piece of the other edge that
+        // holds its own midpoint: where the midpoint lies on the other edge, within the
+        // tolerance, outside the drops' range, the end on the seam is taken at the
+        // interval's other end. Elsewhere the drops stand as upstream has them.
         let other_closed = other_start[0].closer_than(xsect_tol_3d, other_end[0]);
-        if other_closed && !(start_on_seam && end_on_seam) {
+        let start_on_seam = other_closed && (start_start_close || start_end_close);
+        let end_on_seam = other_closed && (end_start_close || end_end_close);
+        if start_on_seam != end_on_seam {
             let mid = sample(this_edge_curve, this_edge_ivl.evaluate(0.5))?[0];
             let mid_drop = ignored(other_edge_curve.drop_point(
                 k,
@@ -1940,25 +1940,23 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
                 None,
                 SolverOperation::Minimize,
             ))?;
-            let Some(mid_drop) = mid_drop.filter(|d| d.success) else {
-                return Ok(());
-            };
-            let lo = min2(other_start_param, other_end_param);
-            let hi = max2(other_start_param, other_end_param);
-            if mid_drop.parameter < lo || mid_drop.parameter > hi {
-                let across = |t: f64| {
-                    if t - other_edge_ivl.min() < other_edge_ivl.max() - t {
-                        other_edge_ivl.max()
+            if let Some(t) = mid_drop.filter(|d| d.success).map(|d| d.parameter) {
+                let on_other = sample(other_edge_curve, t)?[0].closer_than(xsect_tol_3d, mid);
+                let lo = min2(other_start_param, other_end_param);
+                let hi = max2(other_start_param, other_end_param);
+                if on_other && (t < lo || t > hi) {
+                    let across = |u: f64| {
+                        if u - other_edge_ivl.min() < other_edge_ivl.max() - u {
+                            other_edge_ivl.max()
+                        } else {
+                            other_edge_ivl.min()
+                        }
+                    };
+                    if start_on_seam {
+                        other_start_param = across(other_start_param);
                     } else {
-                        other_edge_ivl.min()
+                        other_end_param = across(other_end_param);
                     }
-                };
-                if start_on_seam {
-                    other_start_param = across(other_start_param);
-                } else if end_on_seam {
-                    other_end_param = across(other_end_param);
-                } else {
-                    return Ok(());
                 }
             }
         }
