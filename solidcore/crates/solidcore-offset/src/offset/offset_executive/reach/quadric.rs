@@ -8,7 +8,7 @@
 //! section in the piece, followed by both cones' nappe checks. A tangent, separated or
 //! otherwise unproved meeting is refused. No recursion; the shared solvers have fixed caps.
 
-use super::{mean_value, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
+use super::{mean_value, round_up, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
 use crate::geom::expansion as exact;
 use crate::geom::krawczyk::{inverse_of_columns3, krawczyk, newton};
 
@@ -550,6 +550,58 @@ pub(super) fn plane_apart_near(point: Vec3, normal: Vec3, q: &Implicit, p: Vec3)
         h *= 0.5;
     }
     None
+}
+
+/// Whether the plane and cylinder are disjoint in a ball of radius `h` about `p`.
+/// For `v = x − origin`, let `z = a·v` and `v = za/|a|² + w`. The cylinder's
+/// implicit equation `v·v − z² = r²` gives
+/// `|w|² = r² − (1 − |a|²) z² / |a|²`. Including that term in the radial bound
+/// accounts for rounding in the stored axis. The plane's signed value is enclosed
+/// over the ball's projection `a·(p − origin) ± h|a|` on the axis.
+pub(super) fn plane_cylinder_apart_in_ball(
+    point: Vec3,
+    normal: Vec3,
+    q: &Implicit,
+    p: Vec3,
+    h: f64,
+) -> bool {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return false;
+    };
+    if tan_angle != 0.0 || !h.is_finite() {
+        return false;
+    }
+    let i = Ivl::from;
+    let of = |v: Vec3| [i(v.x), i(v.y), i(v.z)];
+    let dot =
+        |[a, b, c]: I3, [x, y, z]: I3| a.mul_ulp(x).add_ulp(b.mul_ulp(y)).add_ulp(c.mul_ulp(z));
+    let sub = |[a, b, c]: I3, [x, y, z]: I3| [a.sub_ulp(x), b.sub_ulp(y), c.sub_ulp(z)];
+    let (a, n) = (of(axis), of(normal));
+    let norm_sq = dot(a, a);
+    if !norm_sq.is_finite() || norm_sq.lo <= 0.0 {
+        return false;
+    }
+    let axial_radius = i(round_up(norm_sq.sqrt().hi)).mul_ulp(i(h)).hi;
+    let z = dot(a, sub(of(p), of(origin))).add_ulp(Ivl::new(-axial_radius, axial_radius));
+    let defect = i(1.0).sub_ulp(norm_sq).div_ulp(norm_sq);
+    let rho_sq = i(radius)
+        .mul_ulp(i(radius))
+        .sub_ulp(defect.mul_ulp(z.mul_ulp(z)));
+    let along = dot(n, a).div_ulp(norm_sq);
+    let across = sub(n, a.map(|c| c.mul_ulp(along)));
+    let swing = i(round_up(rho_sq.sqrt().hi))
+        .mul_ulp(i(round_up(dot(across, across).sqrt().hi)))
+        .hi;
+    let height = dot(n, sub(of(origin), of(point)))
+        .add_ulp(along.mul_ulp(z))
+        .add_ulp(Ivl::new(-swing, swing));
+    height.lo > 0.0 || height.hi < 0.0
 }
 
 /// The gradient of `q`'s implicit function at `p`, enclosed (`None` for a surface

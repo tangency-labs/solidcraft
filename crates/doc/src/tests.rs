@@ -2532,6 +2532,51 @@ fn a_coil_follows_its_sketch() {
     assert_ne!(summary(&m.state()), before);
 }
 
+/// A fillet keeping its edges (#30466) that fails where rolling past them builds rolls past and
+/// says so: forced to fail (`KEEP_EDGES_FAIL`), the plate's corner round r 3 builds exactly the
+/// body a `roll_past` fillet builds, with the warning [`crate::eval::KEEP_EDGES_ROLLED_PAST`];
+/// not forced, it builds with no warning.
+#[test]
+fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
+    let fillet = |overflow| {
+        let (mut doc, _) = plate_doc();
+        let id = doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
+                    radius: "3".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: true,
+                    edge_radii: Vec::new(),
+                    overflow,
+                },
+                None,
+            )
+            .unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let record = m.state().bodies.first().map(|b| b.body.record().clone()).unwrap();
+        (warning, record)
+    };
+    let (rolled_warning, rolled) = fillet(crate::FilletOverflow::RollPast);
+    assert_eq!(rolled_warning, None);
+    let (kept_warning, _) = fillet(crate::FilletOverflow::KeepEdges);
+    assert_eq!(kept_warning, None);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(true));
+    let (fell_back_warning, fell_back) = fillet(crate::FilletOverflow::KeepEdges);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(false));
+    assert_eq!(fell_back_warning.as_deref(), Some(crate::eval::KEEP_EDGES_ROLLED_PAST));
+    assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
+}
+
 #[test]
 fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
@@ -2548,6 +2593,7 @@ fn box_fillet_cut_timeline() {
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         },
         None,
     )
@@ -2630,6 +2676,7 @@ fn errors_are_reported_not_fatal() {
             join_profile_arcs: false,
             join_profile_curves: false,
             to: None,
+            to_ref: None,
         },
         None,
     )
@@ -2647,6 +2694,7 @@ fn errors_are_reported_not_fatal() {
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         },
         None,
     )
@@ -2854,6 +2902,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             None,
         )
@@ -2939,6 +2988,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: true,
+                blend_copies_together: false,
             },
             None,
         )
@@ -2991,6 +3041,157 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     assert_eq!(doc.body_material("AB_mir"), "Steel");
     doc.materials.insert("B".into(), "Brass".into());
     assert_eq!(doc.body_material("AB_mir"), DEFAULT_MATERIAL);
+}
+
+#[test]
+fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
+    use crate::appearance::Look;
+
+    let mut doc = Document::new("copy-appearances");
+    let red = Look::custom([200, 40, 40], 1.0);
+    let blue = Look::custom([40, 80, 200], 1.0);
+    let green = Look::custom([40, 180, 60], 1.0);
+    let gold = Look::custom([210, 170, 40], 1.0);
+
+    let pat_id = doc
+        .add_feature(
+            FeatureKind::Pattern {
+                features: Vec::new(),
+                pattern: PatternKind::Rectangular {
+                    dir1: Dir(Vec3::X),
+                    count1: "3".into(),
+                    spacing1: "20".into(),
+                    dir2: None,
+                    count2: None,
+                    spacing2: None,
+                    reference1: None,
+                    reference2: None,
+                    extent1: None,
+                    extent2: None,
+                    skip: Vec::new(),
+                    skip_members: Vec::new(),
+                    alignment: Default::default(),
+                    alignment2: Default::default(),
+                    reversed: false,
+                    reversed2: false,
+                    copy_at_end1: false,
+                    copy_at_end2: false,
+                    distance1: Default::default(),
+                    distance2: Default::default(),
+                    spacing_list1: Vec::new(),
+                    spacing_list2: Vec::new(),
+                },
+                bodies: vec!["Seed".into()],
+                placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
+                join: false,
+                blend_copies_together: false,
+                body_name_template: None,
+                body_name_start: None,
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(pat_id).unwrap().body_names = vec!["Seed (2)".into(), "Seed (3)".into(), "Seed (4)".into()];
+
+    let nested_mir = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Seed (2)".into(), "Seed (3)".into()],
+                combine: false,
+                placements: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(nested_mir).unwrap().body_names = vec!["Seed (2) mir".into(), "Seed (3) mir".into()];
+
+    let move_id = doc
+        .add_feature(
+            FeatureKind::Move {
+                bodies: vec!["Seed".into()],
+                translate: [Expr::from("0"), Expr::from("40"), Expr::from("0")],
+                rotate_axis: None,
+                rotate_about: None,
+                origin: None,
+                angle: None,
+                copy: true,
+                carry: Vec::new(),
+                leave: Vec::new(),
+                copy_frames: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(move_id).unwrap().body_names = vec!["Seed moved".into()];
+
+    // Unstyled seed assigned Red propagates to all unstyled copies across pattern, mirror, and move.
+    doc.appearances.bodies.insert("Seed".into(), red.clone());
+    let updated = doc.propagate_copy_appearances(&[("Seed", None)]);
+    assert_eq!(updated.len(), 6, "{updated:?}");
+    for body in ["Seed (2)", "Seed (3)", "Seed (4)", "Seed (2) mir", "Seed (3) mir", "Seed moved"] {
+        assert_eq!(doc.appearances.bodies.get(body), Some(&red), "{body}");
+    }
+
+    // Explicit override on Seed (3) (and its mirror) and explicit clear on Seed (4) survive Seed changing Red -> Blue.
+    doc.appearances.bodies.insert("Seed (3)".into(), green.clone());
+    doc.propagate_copy_appearances(&[("Seed (3)", Some(red.clone()))]);
+    doc.appearances.bodies.remove("Seed (4)");
+    doc.appearances.bodies.insert("Seed".into(), blue.clone());
+    doc.propagate_copy_appearances(&[("Seed", Some(red.clone()))]);
+    assert_eq!(doc.appearances.bodies.get("Seed (2)"), Some(&blue));
+    assert_eq!(doc.appearances.bodies.get("Seed (2) mir"), Some(&blue));
+    assert_eq!(doc.appearances.bodies.get("Seed moved"), Some(&blue));
+    assert_eq!(doc.appearances.bodies.get("Seed (3)"), Some(&green));
+    assert_eq!(doc.appearances.bodies.get("Seed (3) mir"), Some(&green));
+    assert_eq!(doc.appearances.bodies.get("Seed (4)"), None);
+
+    // Clearing Seed clears copies still following Blue while keeping explicit overrides.
+    doc.appearances.bodies.remove("Seed");
+    doc.propagate_copy_appearances(&[("Seed", Some(blue.clone()))]);
+    assert_eq!(doc.appearances.bodies.get("Seed (2)"), None);
+    assert_eq!(doc.appearances.bodies.get("Seed (2) mir"), None);
+    assert_eq!(doc.appearances.bodies.get("Seed moved"), None);
+    assert_eq!(doc.appearances.bodies.get("Seed (3)"), Some(&green));
+    assert_eq!(doc.appearances.bodies.get("Seed (3) mir"), Some(&green));
+
+    // Unanimous multi-seed joined pattern clears when seeds diverge and updates when they reconverge.
+    let joined_id = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "XZ".into() },
+                bodies: vec!["A".into(), "B".into()],
+                combine: true,
+                placements: Vec::new(),
+            },
+            None,
+        )
+        .unwrap();
+    doc.feature_mut(joined_id).unwrap().body_names = vec!["AB_mir".into()];
+    doc.appearances.bodies.insert("A".into(), red.clone());
+    doc.appearances.bodies.insert("B".into(), red.clone());
+    doc.appearances.bodies.insert("AB_mir".into(), red.clone());
+
+    doc.appearances.bodies.insert("A".into(), gold.clone());
+    doc.propagate_copy_appearances(&[("A", Some(red.clone()))]);
+    assert_eq!(doc.appearances.bodies.get("AB_mir"), None);
+
+    doc.appearances.bodies.insert("B".into(), gold.clone());
+    doc.propagate_copy_appearances(&[("B", Some(red.clone()))]);
+    assert_eq!(doc.appearances.bodies.get("AB_mir"), Some(&gold));
+
+    // Batch-coverage helper checks direct copy-lineage sources.
+    let covered = std::collections::HashSet::from(["Seed", "Seed (2)"]);
+    assert!(doc.copy_material_sources_covered_by("Seed (2)", &covered));
+    assert!(doc.copy_material_sources_covered_by("Seed (2) mir", &covered));
+    assert!(!doc.copy_material_sources_covered_by("Seed", &covered));
+    assert!(!doc.copy_material_sources_covered_by("AB_mir", &covered));
+    let both = std::collections::HashSet::from(["A", "B", "AB_mir"]);
+    assert!(doc.copy_material_sources_covered_by("AB_mir", &both));
 }
 
 #[test]
@@ -3101,6 +3302,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         components: Vec::new(),
         occurrences: Vec::new(),
         join: false,
+        blend_copies_together: false,
     };
     let apart = "the joined piece doesn't touch `Body1`, so `Body1` is now in 2 separate pieces";
     let hint = " (New Body makes it a body of its own)";
@@ -3812,6 +4014,19 @@ fn a_second_sketch_cannot_take_an_existing_sketch_name() {
     assert!(doc.add_feature(plane("XY"), Some("Angled X")).is_err());
 }
 
+/// An automatic name skips a name taken in another letter case: two sketches clash in any case,
+/// so the `Sketch1` a new sketch got beside a `sketch1` was refused, and no sketch could be made.
+#[test]
+fn an_automatic_name_skips_a_name_taken_in_another_letter_case() {
+    let sketch = || FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() };
+    let mut doc = Document::new("names");
+    doc.add_feature(sketch(), Some("sketch1")).unwrap();
+    let auto = doc.add_feature(sketch(), None).unwrap();
+    assert_eq!(doc.feature(auto).unwrap().name, "Sketch2");
+    doc.add_feature(sketch(), Some("SKETCH3")).unwrap();
+    assert_eq!(doc.unique_name("Sketch"), "Sketch4");
+}
+
 /// #11258: a feature name belongs to the component that holds the feature. Two components may
 /// hold features with the same name, and a name the same component holds is refused.
 #[test]
@@ -4115,6 +4330,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
             FeatureKind::Split {
                 body: "Body1".into(),
                 plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
+                keep_name_at: None,
                 tool: None,
                 tool_plane: false,
                 tool_sheet: Default::default(),
@@ -4238,6 +4454,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let back: FeatureKind = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
     assert_eq!(back, set);
@@ -4335,6 +4552,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
         turn: Default::default(),
         tangent_chain,
         edge_radii: radii.iter().map(|r| (*r).into()).collect(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let each = fillet(&["1", "2 mm"], false, Default::default());
     let mut doc = Document::new("edge radii");
@@ -4736,6 +4954,7 @@ fn a_revolved_spline_is_one_face_named_by_its_curve() {
                     join_profile_arcs,
                     join_profile_curves,
                     to: None,
+                    to_ref: None,
                 },
                 None,
             )
@@ -6491,14 +6710,18 @@ fn capture_position_is_current_saved_adopt_and_adopt_solved_sketches() {
     // Restore original Revolute doc for adopt_solved_sketches test.
     model.evaluate(&doc);
 
-    // Mutate dx so the linked sketch re-solves, then adopt_solved_sketches.
-    doc.set_param("dx", "55 mm", Some("mm"), None).unwrap();
+    // Mutate dx so the linked sketch re-solves, then adopt it into a shared document. The shared
+    // form keeps the model's proof, so the engine's end of command finds it current without
+    // fingerprinting the whole timeline again.
+    let mut doc = std::sync::Arc::new(doc);
+    std::sync::Arc::make_mut(&mut doc).set_param("dx", "55 mm", Some("mm"), None).unwrap();
     model.evaluate(&doc);
     assert!(model.is_current(&doc));
-    assert_eq!(model.adopt_solved_sketches(&mut doc), 1);
-    assert!(model.is_current(&doc), "is_current must remain true after adopt_solved_sketches");
+    assert_eq!(model.adopt_solved_sketches_shared(&mut doc), 1);
+    assert!(model.is_current(&doc), "is_current must remain true after adopt_solved_sketches_shared");
+    assert!(model.fingerprinted_for(&doc), "the shared adoption keeps the model proven current");
     model.evaluate(&doc);
-    assert_eq!(model.last_recomputed, 0, "evaluate after adopt_solved_sketches must not recompute");
+    assert_eq!(model.last_recomputed, 0, "evaluate after adopt_solved_sketches_shared must not recompute");
 }
 
 #[test]
@@ -6953,6 +7176,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             Some("PatternPre"),
         )
@@ -8519,6 +8743,7 @@ pub(crate) mod copy_lineage {
             components,
             occurrences: Vec::new(),
             join,
+            blend_copies_together: false,
         }
     }
 
@@ -8851,6 +9076,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("Round"),
         )
@@ -8901,6 +9127,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             normal: true,
             extend: false,
             whole_curves: true,
+            symmetric: false,
         },
         Some("Rib"),
     )
@@ -8955,6 +9182,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: false,
+                symmetric: false,
             },
             Some("RibLegacy"),
         )
@@ -8986,6 +9214,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: true,
+                symmetric: false,
             },
             Some("Web"),
         )
@@ -9014,6 +9243,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 normal: true,
                 extend: false,
                 whole_curves: true,
+                symmetric: false,
             },
             Some("ShallowRib"),
         )
@@ -9026,4 +9256,17 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
         body_depth.classify_points(&[Vec3::new(0.0, 0.0, 7.5), Vec3::new(0.0, 0.0, 0.0)]).unwrap(),
         vec![solidcraft_kernel::PointClass::Inside, solidcraft_kernel::PointClass::Outside]
     );
+}
+
+/// A moved point keeps a coordinate typed as `=4` or `2,5` in millimetres. Written into a larger
+/// expression it was read in the design's units: 4 became 4 in.
+#[test]
+fn a_moved_points_marked_number_stays_in_millimetres() {
+    let mut d = Document::new("t");
+    d.units = "in".into();
+    let mut m = IDENTITY;
+    m[3][0] = 10.0;
+    let mut p: PointExpr = ["=4".into(), "2,5".into(), "0".into()];
+    map_point_expr(&m, &mut p);
+    assert_eq!(d.eval_point(&p).unwrap(), Vec3::new(14.0, 2.5, 0.0), "{p:?}");
 }

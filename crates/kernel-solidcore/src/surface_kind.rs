@@ -428,6 +428,26 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
     solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
 }
 
+/// How many model tolerances apart two ends of section pieces of one body may be and still be
+/// one point: two crossings of one vertex, found from each of its edges, can differ by a few
+/// tolerances.
+const SECTION_WELD: f64 = 16.0;
+
+/// Gives the ends of `pieces`, the [`revolved_face_section`]s of `b`'s faces by one plane, that
+/// lie within [`SECTION_WELD`] model tolerances of each other one shared point, in place
+/// ([`solidcore_ops::axial_section::weld_piece_ends`]): an arc's end when there is one, else
+/// where the two exact lines meet, else the first end. Two faces find the vertex they share each
+/// from its own edge; where that edge is held as an approximation of the curve the faces meet in,
+/// the two ends land apart (by 1.8e-6 on a groove's cone meeting a tube's wall), and a sketch
+/// would weld them or not as a parameter moves them, so the section's lines would change ids.
+/// A mesh body moves nothing.
+pub fn weld_section_ends(b: &Body, pieces: &mut [AxialPiece]) {
+    if b.is_mesh() {
+        return;
+    }
+    solidcore_ops::axial_section::weld_piece_ends(pieces, SECTION_WELD * b.record().tolerance);
+}
+
 pub use solidcore_ops::axial_section::CommonAxis;
 
 /// The axis faces `faces` (each a body and a record face index of it; several bodies may take
@@ -497,19 +517,7 @@ fn arr(v: Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
 }
 
-/// The circle (or arc of one) an edge's curve lies on, from its exact curve.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EdgeCircle {
-    pub center: Vec3,
-    /// Normal of the circle's plane, oriented so the edge runs counter-clockwise about it.
-    pub axis: UnitVec3,
-    pub radius: f64,
-    /// The edge's ends (the same point for a closed circle).
-    pub start: Vec3,
-    pub end: Vec3,
-    /// The angle the edge spans (radians, 2π for a whole circle).
-    pub angle: f64,
-}
+pub use solidcraft_kernel_api::picks::EdgeCircle;
 
 /// The record edges that bound face `face` of `b` (none for a face out of range).
 pub fn face_edge_indices(b: &Body, face: usize) -> Vec<usize> {

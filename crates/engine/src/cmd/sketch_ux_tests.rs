@@ -234,6 +234,21 @@ fn fixing_curves_holds_their_points_and_radius() {
 }
 
 #[test]
+fn fixing_counts_only_the_curves_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [50, 0]]}));
+    let fix = |s: &mut Session, entities: Value, fixed: bool| run(s, "sketch.constraint.fix", json!({"entities": entities, "fixed": fixed}));
+    assert_eq!(fix(&mut s, json!(["l1"]), true)["result"]["changed"], 1);
+    // `l1` already is fixed: only the circle changes.
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 1);
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 0, "nothing to change");
+    // A curve listed twice is released once, and counted once.
+    assert_eq!(fix(&mut s, json!(["c1", "c1"]), false)["result"]["changed"], 1);
+    assert!(sketch(&s).curves.iter().all(|c| c.fixed == (c.id == "l1")));
+}
+
+#[test]
 fn projected_geometry_counts_as_fixed() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -2782,6 +2797,32 @@ fn cancel_removes_a_new_sketch_with_its_dimensions_and_undo_brings_it_back() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #30199: after a cancelled sketch the design's id counter is behind the ids the session
+/// gave out, and the next Create Sketch raises it. Cancel still takes that sketch back.
+#[test]
+fn cancel_works_again_on_a_sketch_created_after_a_cancelled_one() {
+    // The id counter moves on past cancelled ids (#28014): the rest of the design comes back.
+    let without_counter = |s: &Session| {
+        let mut doc = (*s.doc).clone();
+        doc.next_id = 0;
+        doc.to_json()
+    };
+    for drawn in [false, true] {
+        let mut s = Session::default();
+        for round in 0..3 {
+            let before = without_counter(&s);
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            if drawn {
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]]}));
+            }
+            let r = run(&mut s, "sketch.cancel", json!({}));
+            assert_eq!(r["removed"], true, "round {round}");
+            assert_eq!(s.active_sketch, None);
+            assert_eq!(without_counter(&s), before, "round {round}");
+        }
+    }
+}
+
 #[test]
 fn cancel_puts_an_edited_sketch_back_as_it_was_opened() {
     let mut s = Session::default();
@@ -3282,4 +3323,62 @@ fn a_long_line_makes_the_same_sketch_through_a_batch_as_one_by_one() {
         assert_eq!(batched, draw(true, ids), "{ids:?}");
         assert_eq!(batched.0.is_ok(), ids[1] == "p9", "{:?}", batched.0);
     }
+}
+
+/// A polygon's sides or angle, an arc's sweep, a conic's rho or a sketch plane's offset given as no number (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out. Before, `sides: 1e10` drew a
+/// hexagon, `angle: true` turned it to the default 90° and `rho: true` drew the default 0.5 conic.
+/// Left out, each still takes its default, and nothing is drawn on a refusal.
+#[test]
+fn a_sketch_number_given_as_no_number_is_refused_naming_it() {
+    let mut s = new_sketch();
+    let cases: [(&str, Value, &[&str]); 4] = [
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8}), &["sides", "angle"]),
+        ("sketch.polygon.circumscribed", json!({"center": [0, 0], "radius": 8}), &["angle"]),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 0], "end": [0, 8]}), &["sweep"]),
+        ("sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 10], "connect": false}), &["rho"]),
+    ];
+    let before = sketch(&s).curves.len();
+    let mut wrong = Vec::new();
+    for (command, p, keys) in &cases {
+        for key in *keys {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number")),
+                (json!([]), format!("`{key}` must be a number")),
+            ] {
+                let mut q = p.clone();
+                q[*key] = given.clone();
+                let want = if *key == "sides" { "sides must be an integer from 3 to 200".to_string() } else { want };
+                match s.execute(command, &q) {
+                    Ok(_) => wrong.push(format!("{command} {key}={given}: drawn")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+    assert_eq!(sketch(&s).curves.len(), before);
+    // Left out, or null: a hexagon at the default angle, and the default conic.
+    let hexagon = curve_ids(&run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8, "sides": null, "angle": null})));
+    assert_eq!(hexagon.len(), 6, "{hexagon:?}");
+    run(&mut s, "sketch.conic", json!({"start": [0, 30], "end": [20, 30], "apex": [10, 40], "connect": false}));
+    // A sketch plane's offset as well: never the plane with no offset.
+    for (given, want) in
+        [(json!(1e10), "`offset` must be a number between -1e9 and 1e9"), (json!(true), "`offset` must be a number or an expression")]
+    {
+        let mut s = Session::default();
+        let e = s.execute("sketch.create", &json!({"plane": "XY", "offset": given})).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(want), "{given}: {e}");
+        assert!(s.doc.features.is_empty(), "{given}");
+    }
+    run(&mut Session::default(), "sketch.create", json!({"plane": "XY", "offset": ""}));
 }

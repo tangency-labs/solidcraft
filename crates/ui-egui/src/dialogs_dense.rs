@@ -69,7 +69,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Thread { .. } => Some("solid.thread"),
         Kind::ReplaceFace => Some("solid.replace_face"),
         Kind::BoundaryFill { .. } => Some("solid.boundary_fill"),
-        Kind::Align { .. } => Some("solid.align"),
+        // Components align through `occurrence.align`, which Assemble mode allows.
+        Kind::Align { components, .. } => Some(if *components { "occurrence.align" } else { "solid.align" }),
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
@@ -81,6 +82,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Extrude { .. } => "surface.extrude",
             crate::dialogs_surface::Surf::Revolve { .. } => "surface.revolve",
             crate::dialogs_surface::Surf::Sweep(_) => "surface.sweep",
+            crate::dialogs_surface::Surf::Midsurface(_) => "surface.midsurface",
             crate::dialogs_surface::Surf::Loft { .. } => "surface.loft",
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
             crate::dialogs_surface::Surf::Boundary { .. } => "surface.boundary",
@@ -168,7 +170,7 @@ const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
 /// The continuity levels of a constant round, as the active kernel builds them
 /// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
 /// Curvature (G2), `type: curvature`, in solidcore. `saved` stays shown.
-fn fillet_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+fn fillet_levels(saved: usize) -> solidcraft_ui_intent::continuity::Levels {
     crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::Fillet, Some(saved))
 }
 
@@ -198,12 +200,12 @@ fn setback_factor() -> String {
 /// The Corners row's levels, as the active kernel builds a fillet's corners
 /// (`Construction::FilletCorner`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays
 /// shown.
-fn fillet_corner_levels(saved: usize) -> solidcraft_panel_layout::continuity::Levels {
+fn fillet_corner_levels(saved: usize) -> solidcraft_ui_intent::continuity::Levels {
     crate::dialogs_surface::offered_keeping(solidcraft_engine::kernel::Construction::FilletCorner, Some(saved))
 }
 
 /// The Corners row's hover text: a line for each choice `levels` offers.
-fn fillet_corner_tip(levels: solidcraft_panel_layout::continuity::Levels) -> String {
+fn fillet_corner_tip(levels: solidcraft_ui_intent::continuity::Levels) -> String {
     let factor = setback_factor();
     let lines: Vec<String> = FILLET_CORNERS
         .iter()
@@ -255,6 +257,16 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
     }
 }
 
+/// Whether Keep Edges changes what the fillet `extra` asks for builds today (#30466): a constant
+/// round of the radius asked, whichever way it turns (convex, or concave once a concave round
+/// keeps its edges too). A variable, chord-width or curvature fillet, or a radius reduced or
+/// tapered to fit, rolls past the edge whatever it says (#30612). The one place that decides
+/// where the toggle is live: a kind of fillet that learns to keep its edges is added here.
+pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant")
+        && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
+}
+
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
 /// distance for every corner), for a Constant radius fillet. Shown only while the edges have a
 /// corner where three or more rounded edges meet, or the fillet already has a smooth patch.
@@ -279,7 +291,7 @@ fn fillet_corner_rows(
     let mut level = if patch { Continuity::G2 } else { Continuity::G1 }.order();
     let levels = fillet_corner_levels(level);
     // Its hover text says what each level builds at a corner, naming the codes as the labels do.
-    solidcraft_panel_layout::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
+    solidcraft_ui_intent::continuity::field("fi_corner", "ui.corners", &mut level, levels, &fillet_corner_tip(levels), |field| {
         render(host, [field.enabled(available)])
     });
     let smooth = level == Continuity::G2.order();
@@ -472,7 +484,7 @@ fn pattern_direction_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let key = PATTERN_OFFSETS[index];
             let label = if index == 0 { "ui.pattern_offset_from" } else { "ui.pattern_offset_from_2" };
             let mut offset = d.extra.get(key).and_then(Value::as_str).unwrap_or("0").to_owned();
-            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_panel_layout::form::Quantity::Length)]);
+            enter |= render(host, [Field::expr(key, label, &mut offset, "").with_quantity(solidcraft_ui_intent::form::Quantity::Length)]);
             d.extra.insert(key.into(), json!(offset));
             return enter;
         }
@@ -678,22 +690,25 @@ fn variable_fillet_rows(
     let n = mids.len();
     let mut removed = vec![false; n];
     station_ids.resize_with(n, Default::default);
-    let ids: Vec<_> = station_ids.iter().map(|id| ["mid_heading", "mid_position", "mid_radius"].map(|role| id.key(role))).collect();
-    for (((position, value), [heading, position_id, radius_id]), remove) in mids.iter_mut().zip(&ids).zip(&mut removed) {
-        fields.extend([
-            Field::accessory(
-                heading,
-                crate::tool_form::Accessory::RemovableHeading {
-                    title: "Mid Radius",
-                    action_name: heading,
-                    tooltip: solidcraft_ui_text::tr_label("Remove this point"),
-                    removed: remove,
-                },
-            ),
-            Field::numeric(position_id, crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
-                .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
-            Field::positive(radius_id, "Mid Radius", value, ""),
-        ]);
+    let identities: Vec<_> = station_ids
+        .iter()
+        .map(|id| {
+            let [heading, position, radius] = ["mid_heading", "mid_position", "mid_radius"].map(|role| id.key(role));
+            let target = format!("dialog:button:{heading}:Delete");
+            [heading, position, radius, target]
+        })
+        .collect();
+    for (((position, value), [heading, position_id, radius_id, target]), remove) in mids.iter_mut().zip(&identities).zip(&mut removed) {
+        fields.push(Field::removable_group(
+            heading,
+            "Mid Radius",
+            vec![
+                Field::numeric(position_id, crate::tool_form::Numeric::Number("Position", position, 0.01..=0.99, 0.01, ""))
+                    .with_help(solidcraft_ui_text::tr_label("Position along the edge, 0 at the start end, 1 at the other")),
+                Field::positive(radius_id, "Mid Radius", value, ""),
+            ],
+            solidcraft_ui_intent::form::CardDelete { tooltip: solidcraft_ui_text::tr_label("Remove this point"), target, clicked: remove },
+        ));
     }
     let mut add = false;
     let previous_smooth = extra.get("smooth").and_then(Value::as_bool).unwrap_or(false);
@@ -1222,9 +1237,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     let note = tr!("ui.fillet_continuity_curvature_note");
                     let levels = fillet_levels(level);
                     let help = crate::dialogs_surface::continuity_help(levels, Some(note));
-                    solidcraft_panel_layout::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| {
-                        render(host, [field])
-                    });
+                    solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
                     rtype = if level >= 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if previous != rtype {
@@ -1270,20 +1283,32 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer && *ctype > 0 {
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
-            render(
-                host,
-                [Field::section(
-                    "fillet_options",
-                    "Options",
-                    true,
-                    vec![
-                        Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
-                            .with_help(tr!("ui.fillet_color_edges_tip")),
-                    ],
-                )],
+            // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
+            // default for a new fillet; off, it rolls past it, as a fillet saved before the
+            // option does. Kept in `extra` as solid.fillet's `overflow`.
+            let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
+            let mut keep_edges = kept_edges;
+            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            if !*chamfer {
+                // Greyed where it has no effect yet: a fillet other than a constant round of the
+                // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
+                // still saves `keep_edges`, so the fillet keeps the edge once those land.
+                // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
+                // always sent, so editing it never changes its choice)
+                let lone = d.inputs.first().is_none_or(|i| i.items.len() <= 1);
+                let applies = keep_edges_applies(&d.extra) && lone;
+                let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
+                options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
+            }
+            options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
+            options.push(
+                Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
+                    .with_help(tr!("ui.fillet_color_edges_tip")),
             );
+            render(host, [Field::section("fillet_options", "Options", true, options)]);
+            if keep_edges != kept_edges {
+                d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
+            }
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
@@ -1416,6 +1441,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
@@ -1584,6 +1610,10 @@ pub(crate) fn primitive_label(key: &str) -> &str {
         "length" => "ui.length",
         "width" => "ui.width",
         "height" => "ui.height",
+        "top_x_min" => "ui.wedge_top_x_min",
+        "top_x_max" => "ui.wedge_top_x_max",
+        "top_z_min" => "ui.wedge_top_z_min",
+        "top_z_max" => "ui.wedge_top_z_max",
         "diameter" => "ui.diameter",
         "radius" => "ui.radius",
         "top_diameter" => "ui.top_diameter",
@@ -1697,7 +1727,10 @@ fn coil_rows(
         extra.get("axis").or(placed_axis.as_ref()).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).unwrap_or_default()
     };
     let before = axis.clone();
-    let axis_enter = !picked_axis && render(host, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
+    // A saved line, or a model edge no longer found, is no direction: the Axis row holds it and
+    // describes it, as it does a pick, and the saved axis stays as it is until replaced (#29824).
+    let held_by_axis_row = picked_axis || (!unresolved_axis && extra.get("axis").is_some_and(Value::is_object));
+    let axis_enter = !held_by_axis_row && render(host, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
     if axis != before {
         if axis.trim().is_empty() {
             extra.remove("axis");
@@ -2120,21 +2153,35 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *cmd == "solid.coil" {
                 enter |= coil_size_row(host, &mut d.extra, &length_default(&app.session, "20"));
             }
-            for (k, v) in fields.iter_mut() {
-                if from_sketch && (*k == "diameter" || *k == "section_size") {
-                    continue;
+            if *cmd == "solid.wedge" {
+                let mut top_fields = Vec::new();
+                for (k, v) in fields.iter_mut() {
+                    if matches!(*k, "top_x_min" | "top_x_max" | "top_z_min" | "top_z_max") {
+                        top_fields.push(Field::expr(k, primitive_label(k), v, ""));
+                    } else {
+                        enter |= render(host, [Field::expr(k, primitive_label(k), v, "")]);
+                    }
                 }
-                // Sized by height: the Height row takes the slot of the field it replaces.
-                if (coil_by == 1 && *k == "revolutions") || (coil_by == 2 && *k == "pitch") {
-                    enter |= coil_height_row(host, &mut d.extra, from_sketch);
-                    continue;
+                if !top_fields.is_empty() {
+                    enter |= render(host, [Field::section("wedge_top_face", "ui.wedge_top_face", true, top_fields)]);
                 }
-                // Revolutions steps by whole turns like the other counts (#7481).
-                enter |= if *k == "revolutions" {
-                    count_row_to(host, &app.session.doc, k, primitive_label(k), v, MAX_COIL_REVOLUTIONS)
-                } else {
-                    render(host, [Field::expr(k, primitive_label(k), v, "")])
-                };
+            } else {
+                for (k, v) in fields.iter_mut() {
+                    if from_sketch && (*k == "diameter" || *k == "section_size") {
+                        continue;
+                    }
+                    // Sized by height: the Height row takes the slot of the field it replaces.
+                    if (coil_by == 1 && *k == "revolutions") || (coil_by == 2 && *k == "pitch") {
+                        enter |= coil_height_row(host, &mut d.extra, from_sketch);
+                        continue;
+                    }
+                    // Revolutions steps by whole turns like the other counts (#7481).
+                    enter |= if *k == "revolutions" {
+                        count_row_to(host, &app.session.doc, k, primitive_label(k), v, MAX_COIL_REVOLUTIONS)
+                    } else {
+                        render(host, [Field::expr(k, primitive_label(k), v, "")])
+                    };
+                }
             }
             if *cmd == "solid.coil" {
                 let picked_axis = d.inputs.get(1).is_some_and(|input| !input.items.is_empty());
@@ -2227,6 +2274,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 d.extra.insert("new_component".into(), json!(new_component));
             }
         }
+        Kind::Surface(crate::dialogs_surface::Surf::Midsurface(o)) => enter |= crate::dialogs_midsurface::rows(app, host, o, &d.inputs),
         Kind::FingerJoint { count, clearance, inverted, edge_offset } => {
             enter |= finger_joint_count_row(host, app, count);
             enter |= render(host, [Field::expr("ui_finger_joint_clearance", "ui.finger_joint_clearance", clearance, "")]);
@@ -2552,7 +2600,7 @@ fn measure_rows(
     }
     let readouts = rows
         .iter()
-        .map(|(key, name, value, choice, copy)| solidcraft_panel_layout::form::Readout {
+        .map(|(key, name, value, choice, copy)| solidcraft_ui_intent::form::Readout {
             key: key.clone(),
             name: name.clone(),
             value: value.clone(),
@@ -3579,6 +3627,28 @@ mod tests {
                     check(&h, &what);
                 }
             }
+        }
+    }
+
+    /// Keep Edges is live for a constant round of the radius asked and greyed for the fillets that
+    /// roll past whatever it says (#30612): variable, chord-width, curvature, spline and two
+    /// distances, and a reduced or tapered radius.
+    #[test]
+    fn keep_edges_is_live_only_where_it_has_an_effect() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut extra = serde_json::Map::new();
+            for (k, v) in pairs {
+                extra.insert((*k).into(), json!(v));
+            }
+            keep_edges_applies(&extra)
+        };
+        assert!(with(&[]));
+        assert!(with(&[("type", "constant"), ("fit", "exact")]));
+        for t in ["variable", "chord", "curvature", "spline", "two_distance"] {
+            assert!(!with(&[("type", t)]), "{t}");
+        }
+        for fit in ["reduce", "taper"] {
+            assert!(!with(&[("fit", fit)]), "{fit}");
         }
     }
 

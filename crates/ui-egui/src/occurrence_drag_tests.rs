@@ -66,7 +66,6 @@ fn release(h: &mut Harness, b: egui::Pos2) {
 #[test]
 fn one_finish_click_after_a_drag_leaves_assemble_mode() {
     let (mut h, _, free) = two_parts();
-    h.app.ui.tab = "ASSEMBLE".into();
     let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
     press_and_move(&mut h, a, b, Default::default());
     release(&mut h, b);
@@ -74,6 +73,40 @@ fn one_finish_click_after_a_drag_leaves_assemble_mode() {
     crate::test_support::click(&mut h, "button:assemble.finish");
     assert!(!h.app.session.assembling(), "one click finishes the mode");
     assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+}
+
+/// Assemble mode opens its own tab, as a sketch opens SKETCH: the assembly tools, with Finish and
+/// Cancel pinned at the ribbon's right end in the Exit group, as Finish Sketch is. Finish and
+/// Cancel each go back to the tab the mode was started from; the ASSEMBLE tab keeps only Start.
+#[test]
+fn assemble_mode_opens_its_own_tab_with_finish_at_the_right_like_a_sketch() {
+    let tab = crate::workspace::ASSEMBLE_MODE_TAB;
+    let (mut h, _, _) = two_parts();
+    for exit in ["assemble.finish", "assemble.cancel"] {
+        h.app.run("assemble.finish", json!({})).ok();
+        h.settle();
+        assert!(!crate::workspace::visible_tabs(&h.app).contains(&tab), "no mode tab outside the mode");
+        crate::test_support::click(&mut h, "tab:ASSEMBLE");
+        h.settle();
+        assert!(crate::scenario::rect_of("button:assemble.finish").is_none(), "the ASSEMBLE tab keeps only Start");
+        crate::test_support::click(&mut h, "button:assemble.begin");
+        h.settle();
+        assert!(h.app.session.assembling());
+        assert_eq!(h.app.ui.tab, tab, "the mode opens its own tab");
+        assert!(crate::toolbar::contextual_tab(&h.app, tab), "styled as SKETCH is");
+        assert!(crate::toolbar::exit_panel(tab, "FINISH ASSEMBLE"), "the Exit group, as FINISH SKETCH");
+        for id in ["joint.create", "joint.rigid_group", "occurrence.ground", "explode.create"] {
+            assert!(crate::scenario::rect_of(&format!("button:{id}")).is_some(), "{id} on the mode tab");
+        }
+        let finish = crate::scenario::rect_of("button:assemble.finish").expect("Finish shown");
+        let cancel = crate::scenario::rect_of("button:assemble.cancel").expect("Cancel shown");
+        let joint = crate::scenario::rect_of("button:joint.create").expect("Joint shown");
+        assert!(finish.left() > joint.right() && cancel.left() > joint.right(), "Finish and Cancel at the right end");
+        crate::test_support::click(&mut h, &format!("button:{exit}"));
+        h.settle();
+        assert!(!h.app.session.assembling(), "{exit} leaves the mode");
+        assert_eq!(h.app.ui.tab, "ASSEMBLE", "{exit} goes back to the tab the mode was started from");
+    }
 }
 
 /// Dragged by its top face, a free part follows the pointer in the plane facing the view, in one
@@ -151,8 +184,8 @@ fn outside_assemble_mode_a_drag_on_a_free_part_moves_nothing() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
-/// A drag from empty space, or with Shift, Ctrl or Alt held on a free part, draws a selection box
-/// and moves nothing.
+/// A drag from empty space, with Alt held there, or with Shift or Ctrl held on a free part, draws
+/// a selection box and moves nothing. (Alt held on a free part turns it: `occurrence_rotate`.)
 #[test]
 fn empty_space_and_modifier_drags_draw_a_selection_box() {
     let (mut h, base, free) = two_parts();
@@ -161,7 +194,7 @@ fn empty_space_and_modifier_drags_draw_a_selection_box() {
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::SHIFT),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::CTRL),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers { command: true, mac_cmd: true, ..Default::default() }),
-        (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::ALT),
+        (Vec3::new(-40.0, 40.0, 0.0), egui::Modifiers::ALT),
     ];
     for (at, modifiers) in cases {
         let undo = h.app.session.undo.len();
@@ -587,7 +620,7 @@ fn the_snap_bar_turns_snapping_off() {
     let (mut h, _, free) = two_parts();
     run(&mut h, "assemble.begin", json!({}));
     h.frames(3);
-    let kinds = ["centres", "middles", "corners", "axes"];
+    let kinds = ["centres", "middles", "corners", "axes", "faces"];
     for kind in kinds {
         let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:assemble_snap_{kind}")).expect("the snap bar shows in Assemble mode");
         h.call("ui.click", json!({"x": at.x, "y": at.y}));
@@ -598,4 +631,108 @@ fn the_snap_bar_turns_snapping_off() {
     run(&mut h, "assemble.finish", json!({}));
     h.frames(3);
     assert!(crate::scenario::handle_at("sketch_palette:toggle:assemble_snap_centres").is_none(), "the bar leaves with the mode");
+}
+
+/// A grounded base (-5..5, -5..5, 0..10) and a free 10 mm cube over a corner of it, its bottom
+/// 2 mm above the base's top (0..10, 0..10, 12..22), seen from the front, in Assemble mode with
+/// only the face snap on: (harness, free occurrence).
+fn cube_over_base() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut occurrences = Vec::new();
+    for (name, corner) in [("Base", [-5, -5, 0]), ("Free", [0, 0, 12])] {
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        occurrences.push(run(&mut h, "component.create", json!({"name": name}))["occurrence"].as_u64().expect("occurrence"));
+        run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    }
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    run(&mut h, "assemble.begin", json!({}));
+    h.app.viewport.assemble_snap = crate::assemble_snap::Kinds { centres: false, middles: false, corners: false, axes: false, faces: true };
+    h.call("ui.view", json!({"view": "front"}));
+    h.app.cam.distance = 200.0;
+    h.frames(3);
+    (h, occurrences[1])
+}
+
+/// While a part is dragged it is drawn see-through, so the faces behind it show, and the rest stay
+/// solid. Brought down to half a millimetre over the base's top face, which it faces and overlaps,
+/// its bottom face lands flush on it, exactly, and both faces are lit; the sideways part of the drag
+/// is kept. With Faces off in the snap bar the same drop stops where the pointer let go.
+#[test]
+fn a_dragged_part_is_see_through_and_lands_flush_on_a_face_it_faces() {
+    for faces in [true, false] {
+        let (mut h, free) = cube_over_base();
+        h.app.viewport.assemble_snap.faces = faces;
+        let (a, b) = (screen(&mut h, Vec3::new(7.0, 0.0, 17.0)), screen(&mut h, Vec3::new(8.0, 0.0, 15.5)));
+        press_and_move(&mut h, a, b, Default::default());
+        let st = h.app.session.model.state();
+        let ghosted: Vec<bool> = st.bodies.iter().map(|body| crate::viewport::assemble_ghosted(&h.app, body)).collect();
+        assert_eq!(ghosted.iter().filter(|g| **g).count(), 1, "only the dragged part is see-through: {ghosted:?}");
+        let flush = h.app.viewport.occurrence_drag.as_ref().and_then(|d| d.flush.clone());
+        assert_eq!(flush.is_some(), faces, "both faces are lit while flush: {flush:?}");
+        release(&mut h, b);
+        let st = h.app.session.model.state();
+        assert!(st.bodies.iter().all(|body| !crate::viewport::assemble_ghosted(&h.app, body)), "solid again once let go");
+        let moved = origin(&h, &[free]);
+        assert!((moved.x - 1.0).abs() < 0.3, "the sideways move is kept: {moved:?}");
+        if faces {
+            assert!((moved.z + 2.0).abs() < 1e-9, "flush on the base's top: {moved:?}");
+        } else {
+            assert!((moved.z + 1.5).abs() < 0.3 && (moved.z + 2.0).abs() > 1e-3, "where it was let go: {moved:?}");
+        }
+    }
+}
+
+/// Align on the Assemble Mode tab opens the Align dialog for components, starting at From: a face
+/// of the part to move, then a face of another part, and the part is the one holding the first
+/// face. It turns and moves so the first face lies flush on the second, facing it (the free cube's
+/// top face down on the base's top, so it stands on the base), in one undo step; Flip puts them
+/// back to back, in one plane (the cube slides beside the base without turning). A second face on
+/// the part that moves is refused.
+#[test]
+fn align_on_the_mode_tab_puts_a_face_flush_on_another_parts_face() {
+    // Off the faces' centres and edges, so the clicks take the faces, not a snap point.
+    let (from, to) = (Vec3::new(23.0, 4.0, 10.0), Vec3::new(1.0, -2.0, 10.0));
+    for flip in [false, true] {
+        let (mut h, _, free) = two_parts();
+        let undo = h.app.session.undo.len();
+        crate::test_support::click(&mut h, "button:occurrence.align");
+        let d = h.app.dialog.as_mut().expect("Align opens");
+        assert!(matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. }), "the components Align");
+        assert_eq!(d.active, 1, "it starts at From");
+        if let crate::dialogs::Kind::Align { flip: on, .. } = &mut d.kind {
+            *on = flip;
+        }
+        for p in [from, to] {
+            let at = screen(&mut h, p);
+            h.call("ui.click", json!({"x": at.x, "y": at.y}));
+            h.frames(2);
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).expect("OK");
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "OK closes it: {:?}", h.app.status);
+        let w = h.app.session.occurrence_placement(&[free]).expect("placement").world;
+        let corner = solidcraft_engine::doc::apply_point(&w, Vec3::new(20.0, 0.0, 0.0));
+        // Where on the faces the clicks land is the view's (a snap point near the pointer may take
+        // them); the faces' planes meet exactly.
+        let moved = solidcraft_engine::doc::apply_point(&w, from);
+        assert!((moved.z - 10.0).abs() < 1e-6, "the top face lies in the base's top plane: {moved:?}");
+        let want = if flip { 0.0 } else { 20.0 };
+        assert!((corner.z - want).abs() < 1e-6, "flip {flip}: a bottom corner at z {want}: {corner:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+        assert!(h.app.session.assembling(), "still in Assemble mode");
+    }
+    let (mut h, _, free) = two_parts();
+    crate::test_support::click(&mut h, "button:occurrence.align");
+    for p in [from, Vec3::new(27.0, 6.0, 10.0)] {
+        let at = screen(&mut h, p);
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+    }
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).ok();
+    h.frames(2);
+    assert!(
+        h.app.session.occurrence_placement(&[free]).expect("placement").world == solidcraft_engine::doc::IDENTITY,
+        "both faces on the part that moves: refused"
+    );
 }
