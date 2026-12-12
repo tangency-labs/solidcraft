@@ -1431,6 +1431,74 @@ fn emboss_face_off_the_part_says_how_far() {
     run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 1, "face": [20, 15, 10]}));
 }
 
+/// `Plate`, 60 x 60 x 20 in the moved and turned component `Part`, and at the top level `Label`,
+/// a sketch on the plate's top where it is shown (x and y along the part's), with a 4 x 5
+/// rectangle at (-2, 5)..(2, 10). Also the part's placement.
+fn label_on_a_turned_plate() -> (Session, solidcraft_doc::Mat) {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [30, 5, 2], "axis": [1, 2, 0], "angle": "35 deg"}));
+    run(&mut s, "component.capture_position", json!({}));
+    let placed = s.doc.component_transform(part["component"].as_u64().unwrap());
+    let o = solidcraft_doc::apply_point(&placed, Vec3::new(20., 20., 20.));
+    let (x, y) = (solidcraft_doc::apply_vector(&placed, Vec3::X), solidcraft_doc::apply_vector(&placed, Vec3::Y));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [o.x, o.y, o.z], "x_dir": [x.x, x.y, x.z], "y_dir": [y.x, y.y, y.z]}, "name": "Label"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-2, 5], "p1": [2, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    (s, placed)
+}
+
+/// Whether the plate of [`label_on_a_turned_plate`] holds the point `local` of its part, where
+/// the part is shown.
+fn plate_holds(s: &Session, placed: &solidcraft_doc::Mat, local: [f64; 3]) -> bool {
+    let world = s.world_state().unwrap();
+    let mesh = world.body("Plate").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap();
+    mesh.contains(solidcraft_doc::apply_point(placed, Vec3::new(local[0], local[1], local[2])))
+}
+
+/// An Emboss with no picked face, made at the top level from a sketch on a moved and turned
+/// part's face with that part's body as its target, raises or sinks the profile where it is drawn
+/// on the face: 4 x 5 x 1 = 20 mm³. It used to meet the body as if the part were not moved, and
+/// added a piece of the profile elsewhere (7.7 mm³).
+#[test]
+fn an_emboss_with_no_face_from_the_top_level_meets_a_moved_parts_body_where_it_is_shown() {
+    for (mode, change, probe) in [("emboss", 20.0, [20.0, 27.5, 20.5]), ("deboss", -20.0, [20.0, 27.5, 19.5])] {
+        let (mut s, placed) = label_on_a_turned_plate();
+        let before = body_volume(&s, "Plate");
+        assert_eq!(plate_holds(&s, &placed, probe), mode == "deboss");
+        run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1, "mode": mode, "targets": ["Plate"]}));
+        let got = body_volume(&s, "Plate") - before;
+        assert!((got - change).abs() < 1e-6, "{mode}: {got}");
+        assert_eq!(plate_holds(&s, &placed, probe), mode == "emboss", "{mode} where the profile is drawn");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((body_volume(&reopened, "Plate") - before - change).abs() < 1e-6, "{mode} reopened");
+    }
+}
+
+/// `emboss-root-sketch-moved-part-0.62.0.sc` was saved by SolidCraft 0.62.0 from
+/// [`label_on_a_turned_plate`] embossed 1 mm into `Plate` (the Emboss `Mark`), when the profile
+/// met the plate as if its part were not moved (7.7 mm³ added, away from where it is drawn).
+/// Opened now, the rebuild beside the window says the plate came out differently, keeps it as it
+/// was saved, and Undo shows it rebuilt: the 20 mm³ where the profile is drawn.
+#[test]
+fn an_emboss_on_a_moved_part_saved_by_0_62_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/emboss-root-sketch-moved-part-0.62.0.sc");
+    let (fresh, placed) = label_on_a_turned_plate();
+    let plate = body_volume(&fresh, "Plate");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = body_volume(&opened, "Plate") - plate;
+    assert!((saved - 20.0).abs() > 1.0, "shown as 0.62.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("72020.000 mm³ rebuilt"), "{said}");
+    assert!((body_volume(&opened, "Plate") - plate - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((body_volume(&opened, "Plate") - plate - 20.0).abs() < 1e-6, "{}", body_volume(&opened, "Plate") - plate);
+    assert!(plate_holds(&opened, &placed, [20.0, 27.5, 20.5]));
+}
+
 /// Whether `p` is in the material of body `name`.
 fn in_body(s: &Session, name: &str, p: [f64; 3]) -> bool {
     let state = s.model.state();
