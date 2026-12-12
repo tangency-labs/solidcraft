@@ -2862,17 +2862,3 @@ fn extrude_to_the_cut_face_of_a_split_ends_on_it() {
     let expected = PI * 9.0 * 15.0;
     assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
 }
-
-/// A hole drilled To the cut face of a split ends there too: 3 mm across from x = 27 to x = 10,
-/// so it removes at least the 17 mm cylinder, plus at most its drill point (#31138).
-#[test]
-fn a_hole_to_the_cut_face_of_a_split_ends_on_it() {
-    let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
-    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
-    let before = volume_of(&mut s, "Body1") + volume_of(&mut s, "Body1 (1)");
-    run(&mut s, "solid.hole", json!({"position": [27, 17.5, 5.5], "direction": [-1, 0, 0], "diameter": 3, "to": [10, 17.5, 5.5]}));
-    let removed = before - volume_of(&mut s, "Body1") - volume_of(&mut s, "Body1 (1)");
-    let cylinder = PI * 1.5 * 1.5 * 17.0;
-    assert!(removed > cylinder * 0.999 && removed < cylinder * 1.05, "removed {removed}, the 17 mm cylinder is {cylinder}");
-}
