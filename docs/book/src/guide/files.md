@@ -582,6 +582,36 @@ selections apart, such as `Bracket-71b989e9a18bb966.3mf`. The control channel se
 `ui.prefs {"slicer_file_name": "{design}-{body}"}`. A script names the file itself, with the
 `name` of `file.send_to_slicer`; the preference does not apply to it.
 
+## Also save as STL, 3MF or STEP
+
+Each design can keep STL, 3MF or STEP copies of itself next to its file. **File → Design
+Properties…** has three checkboxes, **Also save as STL**, **Also save as 3MF** and **Also save as
+STEP**. The choice is per design: it is saved in the design file, so it travels with the design
+and other designs are not affected. A design starts with all three off, and designs saved before
+this option existed open with them off.
+
+With one ticked, each time that design is saved to its file (Save, Save As or Save All) SolidCraft
+also exports the whole design in that format to the same folder with the same name: saving
+`Bracket.sc` also writes `Bracket.stl`, `Bracket.3mf` or `Bracket.step`. Each file is what **File →
+Export** writes with nothing selected and its default options; STEP uses the cadmpeg writer while
+**Export STEP and IGES with cadmpeg** is on.
+
+- **A file already there with that name is overwritten.** Each is written to a temporary file
+  first and then replaces the old one in one step, so a failed export never leaves a half-written
+  file in its place.
+- **The save never waits for the exports.** They are written after the design file, in the
+  background. If one fails, the design is still saved, and the status line and Messages name the
+  format and the reason.
+- **Only explicit saves write them.** A design that has never been saved has no file to put them
+  beside, and autosave keeps only its recovery copy, so neither writes any. A design with no
+  bodies writes none either. Files go only to the design's own folder on this computer, never to
+  a network location.
+
+Scripts and agents set the choice with `document.metadata.set {"key": "also_export", "value":
+["stl", "step"]}` (an empty list turns it off). `file.save` and `file.save_as` follow it, and take
+`also_export` to choose for one save (`[]` for none); the reply's `also_exported` lists each file
+and any error.
+
 ## Default folders
 
 **Preferences → Design → Folders** sets where the save dialogs open. Both settings are empty by

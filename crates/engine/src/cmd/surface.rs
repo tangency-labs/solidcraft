@@ -114,13 +114,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far a fitted face may stray, default 0.01 mm). Planes and cylinders move exactly; other faces are fitted. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
-        .icon("surface_offset")
+        .icon("surface_midsurface")
         .contract(&MIDSURFACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, and round walls), joined where walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
     CommandSpec::new("surface.midsurface_analyze", "Midsurface Analysis", crate::checked!("surface.midsurface_analyze", midsurface_analyze))
         .noundo().read_only()
-        .icon("surface_offset")
+        .icon("surface_midsurface")
         .contract(&MIDSURFACE_ANALYZE_CONTRACT)
         .output(output_schema_for::<MidsurfaceAnalysis>)
         .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, in seam order; rounds that run into each other, as a closed seam's halves, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face (a surface cut into several pieces is refused with first or none, and with a solid under any trim). Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
+        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face (a surface cut into several pieces is refused with first or none, and with a solid under any trim). Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -721,7 +721,8 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     };
     let max = match &max_given {
         Some((_, v)) => *v,
-        None => match mid::suggested_max_thickness(&body).map_err(|e| bad(cmd, e.to_string()))? {
+        // The suggestion is probed from the minimum given, so it lies past it.
+        None => match mid::suggested_max_thickness(&body, min).map_err(|e| bad(cmd, e.to_string()))? {
             Some(v) => v,
             // Nothing confident at any shell-like thickness: look as far as a fifth of the body.
             None => mid::probe_max_thickness(&body),
@@ -1707,8 +1708,12 @@ mod tests {
             let mut s = lens();
             let before = s.doc.features.len();
             let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 1, 0]}, "radius": 3, "trim": trim});
-            let err = s.execute("surface.fillet", &p).expect_err(trim).to_string();
+            let refused = s.execute("surface.fillet", &p).expect_err(trim);
+            let err = refused.to_string();
             assert!(err.contains("the seam through [4, 3, 0] mm") || err.contains("the seam through [-4, 3, 0] mm"), "{trim}: {err}");
+            // The refusal keeps the failure code of the blend of both seams, which the feature's
+            // result stores, though each seam's blend tried alone failed after it.
+            assert!(refused.error_code().is_some(), "{trim}: {refused:?}");
             assert_eq!(s.doc.features.len(), before, "{trim}");
             let st = s.world_state().unwrap();
             assert!(st.body("A").is_some() && st.body("B").is_some() && made_beside_a_and_b(&s).is_empty(), "{trim}");
@@ -4613,6 +4618,30 @@ mod tests {
         let e = s.execute("surface.extend", &p).unwrap_err().to_string();
         assert!(e.contains("never meets the body"), "{e}");
         assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// Law extension up to a face, as the Extend window sends it (#22415): the square sheet's edge
+    /// at x = 10 at 30° up to a box's bottom face at z = 2 (its plane extended) stops the strip 4
+    /// long: 100 + 10 × 4 = 140, its far edge at z = 2, x = 10 + 4 cos 30° = 13.464102. A refused
+    /// angle (90°) leaves the sheet's 100.
+    #[test]
+    fn extend_by_law_up_to_a_face() {
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        run(&mut s, "solid.box", json!({"corner": [30, -5, 2], "length": 5, "width": 20, "height": 10, "body_name": "Block"}));
+        let before = s.doc.features.len();
+        let p = json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "90 deg"});
+        assert!(s.execute("surface.extend", &p).is_err(), "{p}");
+        assert_eq!(s.doc.features.len(), before);
+        assert!((area(&s, "Sheet") - 100.0).abs() < 1e-9);
+        run(
+            &mut s,
+            "surface.extend",
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "mode": "law", "angle": "30 deg", "up_to": {"body": "Block", "point": [32.5, 5, 2]}}),
+        );
+        assert!((area(&s, "Sheet") - 140.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let bb = bbox(&s, "Sheet");
+        assert!((bb.max.z - 2.0).abs() < 1e-9 && (bb.max.x - (10.0 + 4.0 * 30f64.to_radians().det_cos())).abs() < 1e-9, "{bb:?}");
     }
 
     /// The planned surface commands are registered but refuse to run: disabled with the

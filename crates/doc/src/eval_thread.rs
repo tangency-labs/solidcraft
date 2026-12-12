@@ -319,6 +319,10 @@ impl FaceEnds<'_> {
     }
 }
 
+/// The refusal of a thread where no cylindrical face is: [`thread_on`]'s, which a tapped hole
+/// whose bore left no wall words for itself (#3130).
+pub(super) const NO_CYLINDER: &str = "no cylindrical face there to thread";
+
 /// A thread on the cylindrical face at `p`: its size, and the part of the face it runs over.
 pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     thread_on_in(st, feature, None, p, ask)
@@ -354,7 +358,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             let dist = |c: &kernel::CylinderFace| ((p - c.axis_point - c.axis * (p - c.axis_point).dot(c.axis)).len() - c.radius).abs();
             dist(&a.1).total_cmp(&dist(&b.1))
         })
-        .ok_or_else(|| DocError::Invalid("no cylindrical face there to thread".into()))?;
+        .ok_or_else(|| DocError::Invalid(NO_CYLINDER.into()))?;
     let mb = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
     // along all of them, as it does when it was made before the cut (#23507), and a pick on any
@@ -691,6 +695,42 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             if cyl.internal { "hole's mouth" } else { "shaft's end" }
         )));
     }
+    // A modelled groove deeper than the wall it is cut into cuts through it on every turn, and the
+    // part is left a coil (#29912): refused, with the size the wall needs and, in a hole, the
+    // largest thread of the series its wall takes. A taper thread's root runs along its taper. A
+    // runout at a free end fades the groove inside the face, so its full depth stops short of it.
+    let full_depth = (if ends[0] == End::Free { a + ease[0] } else { a }, if ends[1] == End::Free { b - ease[1] } else { b });
+    if ask.modeled
+        && !taper
+        && let Some(wall) = wall_cut_through(&mb.body, &cyl, if cyl.internal { r_hi } else { r_lo }, full_depth)
+    {
+        let m = &thread.designation;
+        if !cyl.internal {
+            return Err(DocError::Invalid(format!(
+                "the groove of a modelled {m} thread reaches in to {} mm across, inside this body's {} mm bore, so it would cut through the wall: make the bore less than {} mm across here",
+                show_mm(2.0 * r_lo),
+                show_mm(2.0 * wall),
+                show_mm(2.0 * r_lo)
+            )));
+        }
+        let mut other: Option<ScrewThread> = None;
+        for size in forms::series_sizes(thread.series) {
+            let Ok(smaller) = forms::read_thread(&size) else { continue };
+            // With the class asked for where the smaller size has it, so the advice is not refused in turn.
+            let root = smaller.modelled_groove(true, class.as_deref()).or_else(|_| smaller.modelled_groove(true, None)).map(|g| g.root_r);
+            let takes = smaller.major_diameter < major && smaller.fits(true, dia) == Ok(true) && root.is_ok_and(|r| r + 1e-6 < wall);
+            if takes && other.as_ref().is_none_or(|o| smaller.major_diameter > o.major_diameter) {
+                other = Some(smaller);
+            }
+        }
+        let alt = other.map(|o| format!(", or thread the hole {}", o.designation)).unwrap_or_default();
+        return Err(DocError::Invalid(format!(
+            "the groove of a modelled {m} thread reaches {} mm across, past this body's outer surface at {} mm, so it would cut through the wall: make the body more than {} mm across here{alt}",
+            show_mm(2.0 * r_hi),
+            show_mm(2.0 * wall),
+            show_mm(2.0 * r_hi)
+        )));
+    }
     // The designation the thread keeps ([`ThreadInfo::designation`]): a Unified callout as given,
     // in capitals; one that gives its lead as given; else the thread service's spelling of the size
     // with the class and hand its designation writes ([`ScrewThread::spelled`]).
@@ -858,6 +898,59 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
     let kept_faces: usize = merged[first..=last].iter().map(|m| m.2).sum();
     let (lo, hi) = (merged[first].0, merged[last].1);
     (kept_faces > 1 && lo < hi).then_some((lo, hi))
+}
+
+/// The radius of a round face of `body` on `cyl`'s axis, on the far side of the wall from `cyl`,
+/// that a modelled groove cutting to radius `root` over `along` (the thread's run, in `cyl`'s axis
+/// coordinate) would cut through: a sleeve's outside nearer the axis than a hole's groove reaches
+/// (#29912), a tube's bore wider than a shaft's groove reaches in to. The deepest cut one when
+/// several are; `None` when the wall stands clear of the groove wherever it runs. Only faces round
+/// the thread's own axis count: a cross hole or a slot the groove opens into leaves the wall round
+/// it standing.
+fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Option<f64> {
+    use kernel::services::face_pair::{CylinderFace, axial_range_in};
+    if body.is_mesh() {
+        return None;
+    }
+    let region = body.exact_bounds().ok()?;
+    let tol = (body.size() * 1e-6).max(1e-6);
+    let gap_tol = tol * 100.0;
+    let arr = |v: Vec3| [v.x, v.y, v.z];
+    let host = CylinderFace { axis_point: arr(cyl.axis_point), axis: arr(*cyl.axis), radius: cyl.radius, material_toward_axis: !cyl.internal };
+    // Read only once a face is in the groove's way: most threads have none.
+    let mut q = None;
+    let mut cut: Option<f64> = None;
+    for f in 0..body.face_count() {
+        let Some(s @ kernel::FaceSurface::Cylinder { origin, axis, radius }) = kernel::face_surface(body, f) else { continue };
+        // A hole's groove reaches out to `root`, a shaft's in to it; a wall exactly at it is gone
+        // too. Past the face only: a post standing in a hole, a pin in a hollow shaft's bore, is
+        // not the wall.
+        let within = if cyl.internal { cyl.radius < radius && radius < root + tol } else { root - tol < radius && radius < cyl.radius };
+        let coaxial = kernel::FaceSurface::Cylinder { origin: cyl.axis_point, axis: cyl.axis, radius };
+        if !within || !kernel::same_surface(&coaxial, &s, gap_tol, &region) {
+            continue;
+        }
+        // The far side of the wall: a hole's outside holds its material toward the axis, a
+        // shaft's bore away from it.
+        let query = q.get_or_insert_with(|| solidcraft_feature_sheet_metal::Query::of(body));
+        let Some((chart, material_inward)) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol) else { continue };
+        if material_inward != cyl.internal {
+            continue;
+        }
+        let (mut a, mut b) = (f64::INFINITY, f64::NEG_INFINITY);
+        for p in chart.outer.polyline(tol) {
+            (a, b) = (a.min(p.x), b.max(p.x));
+        }
+        let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: material_inward };
+        let Ok([x0, x1]) = axial_range_in(&host, &own, [a, b]) else { continue };
+        if x1.min(along.1) - x0.max(along.0) <= gap_tol {
+            continue;
+        }
+        if cut.is_none_or(|c| if cyl.internal { radius < c } else { radius > c }) {
+            cut = Some(radius);
+        }
+    }
+    cut
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -2325,6 +2418,48 @@ mod tests {
         // And a modelled one cuts there as well.
         let on = thread_on(&st, 1, Vec3::new(22.5, 0.0, 10.0), &ask).unwrap();
         assert!(cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).is_ok());
+    }
+
+    /// A modelled thread whose groove reaches through the wall it is cut into is refused, with the
+    /// wall's size and what fits, instead of leaving the part a coil (#29912). An M6 hole in a
+    /// sleeve 5.8 mm across: M6's groove reaches out to its root, at least the 6 mm major, so it
+    /// cuts through on every turn; the largest coarse thread the 4.92 mm hole takes whose root
+    /// stays inside 5.8 mm is M5 (its root at 5 mm). An M6 shaft on a tube with a 5 mm bore: the
+    /// groove reaches in to M6's basic minor, 4.917 mm, inside the bore. With wall to spare, and with a
+    /// cross hole the groove opens into, both take the thread.
+    #[test]
+    fn a_modelled_groove_deeper_than_its_wall_is_refused_not_cut_through() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let tube = |r_out: f64, r_in: f64| {
+            let outer = kernel::cylinder(Vec3::new(0.0, 0.0, 0.0), z, r_out, 10.0).unwrap();
+            let bore = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), z, r_in, 12.0).unwrap();
+            kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap()
+        };
+        let thread = |body: Body, x: f64| {
+            let mut st = ModelState::default();
+            st.bodies.push(ModelBody::new("Part".into(), body, 1));
+            thread_on(&st, 1, Vec3::new(x, 0.0, 5.0), &ThreadAsk { designation: Some("M6"), ..ask() }).map(|_| ())
+        };
+        let m6 = crate::thread_forms::read_thread("M6").unwrap();
+        let reach = 2.0 * m6.modelled_groove(true, None).unwrap().root_r;
+        assert!(reach >= 6.0 - 1e-9, "M6's groove reaches {reach} mm across");
+        let Err(DocError::Invalid(nut)) = thread(tube(2.9, 2.46), 2.46) else { panic!("the M6 thread cut through the 5.8 mm sleeve") };
+        let said = format!("reaches {} mm across, past this body's outer surface at 5.8 mm", show_mm(reach));
+        assert!(nut.contains(&said) && nut.ends_with("or thread the hole M5"), "{nut}");
+        // ISO 68-1's basic profile: the external root at the major less 5H/4, H = √3/2 P.
+        let inner = 2.0 * m6.modelled_groove(false, None).unwrap().root_r;
+        let basic_minor = 6.0 - 1.25 * 3f64.sqrt() / 2.0;
+        assert!((inner - basic_minor).abs() < 1e-6, "M6's groove reaches in to {inner} mm across, not {basic_minor}");
+        let Err(DocError::Invalid(shaft)) = thread(tube(3.0, 2.5), 3.0) else { panic!("the M6 thread cut through the tube's 5 mm bore") };
+        assert!(shaft.contains(&format!("reaches in to {} mm across, inside this body's 5 mm bore", show_mm(inner))), "{shaft}");
+        // Wall to spare: an 8 mm nut, a tube with a 4 mm bore.
+        assert!(thread(tube(4.0, 2.46), 2.46).is_ok());
+        assert!(thread(tube(3.0, 2.0), 3.0).is_ok());
+        // A 2 mm cross hole through the side of the 8 mm nut: the groove opens into it, the wall
+        // round it stands.
+        let cross = kernel::cylinder(Vec3::new(0.0, -5.0, 5.0), Vec3::new(0.0, 1.0, 0.0), 1.0, 10.0).unwrap();
+        let drilled = kernel::boolean(&tube(4.0, 2.46), &cross, BoolOp::Cut).unwrap().unwrap();
+        assert!(thread(drilled, 2.46).is_ok());
     }
 
     /// A tapped hole of a Unified size of the thread catalogue is the thread service's thread of

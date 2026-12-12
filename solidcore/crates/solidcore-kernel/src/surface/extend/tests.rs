@@ -744,6 +744,116 @@ fn a_straight_side_extends_past_the_limit_of_its_growing_weights() {
     }
 }
 
+/// Both ends of a straight direction extended, one after the other: the second is as straight as
+/// the first, though its rows have the first's leg by then. The sheet's weights grow 1.5 times
+/// towards `x = 1` on one edge and 3 times on the other.
+#[test]
+fn both_ends_of_a_straight_side_extend_past_the_limit_of_its_growing_weights() {
+    let s = spline(
+        &[
+            vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
+            vec![[1.5, 0.0, 0.0, 1.5], [3.0, 0.0, 3.0, 3.0]],
+        ],
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    let sides = [BoxSide::UMin, BoxSide::UMax];
+    for d in [0.1, 0.5, 2.0, 5.0] {
+        let e = s
+            .extended_sides(&k(), &sides, Continuity::Tangent, d)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        for side in e.sides.iter().take(2) {
+            assert!(matches!(side, SideExtension::Extended(_)), "{d}: {side:?}");
+        }
+    }
+}
+
+/// A sheet extended on one side, then on the other in a second call, as Extend Sheet does to a
+/// surface an earlier feature already grew: the second call has no source to read, and its rows
+/// are two legs on one line by then. They are straight, so the second side reaches as far as the
+/// first, both ways round.
+#[test]
+fn a_straight_sheet_extended_before_extends_on_its_other_side_too() {
+    let s = spline(
+        &[
+            vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
+            vec![[1.5, 0.0, 0.0, 1.5], [3.0, 0.0, 3.0, 3.0]],
+        ],
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        true,
+    );
+    for (first, second) in [
+        (BoxSide::UMin, BoxSide::UMax),
+        (BoxSide::UMax, BoxSide::UMin),
+    ] {
+        for d in [0.1, 0.5, 2.0] {
+            let once = s
+                .extended_by_distance(&k(), &dom(&s), first, Continuity::Tangent, d)
+                .unwrap_or_else(|e| panic!("{first:?} {d}: {e:?}"))
+                .expect("extended");
+            let grown = &once.surface;
+            let twice = grown
+                .extended_by_distance(&k(), &dom(grown), second, Continuity::Tangent, d)
+                .unwrap_or_else(|e| panic!("{first:?} then {second:?} {d}: {e:?}"))
+                .expect("extended");
+            // the second extension runs on along the sheet's line by d, at mid height
+            let mid = |x: &Surface, u: f64| x.evaluate_point(&k(), Vec2::new(u, 0.5)).unwrap();
+            let (lo, hi) = (dom(grown), dom(&twice.surface));
+            let (edge, end) = if second == BoxSide::UMax {
+                (mid(grown, lo.max().x), mid(&twice.surface, hi.max().x))
+            } else {
+                (mid(grown, lo.min().x), mid(&twice.surface, hi.min().x))
+            };
+            let (along, run) = (mid(&s, 1.0) - mid(&s, 0.0), end - edge);
+            assert!(
+                along.cross(run).length() < 1e-9 * d * along.length(),
+                "{d}: {end:?}"
+            );
+            assert!(
+                (run.length() - d).abs() < 1e-6 * d,
+                "{first:?} {d}: {end:?}"
+            );
+        }
+    }
+}
+
+/// A degree 1 side of two legs that bend, from `(0, 0)` by `(1, 0)` to `(1, 1)`: a Tangent
+/// extension mirrors the bend too, so one of 2 runs by `(1, 2)` back to `(0, 2)`. It is not the
+/// last leg's line, as Ruled's is, which ends at `(1, 3)`.
+#[test]
+fn a_bent_side_of_straight_legs_is_mirrored_not_continued_along_its_last_leg() {
+    let rows = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
+        .iter()
+        .map(|&[x, y]| vec![[x, y, 0.0, 1.0], [x, y, 1.0, 1.0]])
+        .collect::<Vec<_>>();
+    let s = spline(
+        &rows,
+        1,
+        1,
+        &[0.0, 0.0, 1.0, 2.0, 2.0],
+        &[0.0, 0.0, 1.0, 1.0],
+        false,
+    );
+    for (how, to) in [
+        (Continuity::Tangent, Vec3::new(0.0, 2.0, 0.5)),
+        (Continuity::Ruled, Vec3::new(1.0, 3.0, 0.5)),
+    ] {
+        let e = s
+            .extended_by_distance(&k(), &dom(&s), BoxSide::UMax, how, 2.0)
+            .unwrap()
+            .expect("extended");
+        let end = Vec2::new(dom(&e.surface).max().x, 0.5);
+        let p = e.surface.evaluate_point(&k(), end).unwrap();
+        assert!((p - to).length() < 1e-6, "{how:?}: {p:?}");
+    }
+}
+
 /// The budget counts the points an extension adds, not its source's: a flat sheet of more points
 /// than the budget's half still extends by a short distance, which adds one span.
 #[test]
