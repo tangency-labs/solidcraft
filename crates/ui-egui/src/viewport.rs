@@ -5726,15 +5726,24 @@ fn primary_release_ends_press(ui: &egui::Ui) -> bool {
 /// a panel over it is not the canvas's.
 /// egui clears `is_pointer_button_down_on` on the release, so such a gesture would otherwise
 /// count as begun elsewhere and its value drag be refused (#29997 review).
+/// The same when a release comes first and a fresh press after it in one frame, with Primary
+/// down at the end: egui clears the flag on that release too, though the new press is held. A
+/// press held from an earlier frame, or one with no release before it in the frame, is left to
+/// egui's flag.
 fn batched_press_on(app: &SolveApp, ui: &egui::Ui, resp: &egui::Response) -> bool {
     let at = ui.input(|i| {
-        if i.pointer.primary_down() {
-            return None;
+        let mut released = false;
+        let mut last = None;
+        for e in &i.events {
+            if let egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed, pos, .. } = e {
+                if *pressed {
+                    last = Some((*pos, released));
+                } else {
+                    released = true;
+                }
+            }
         }
-        i.events.iter().rev().find_map(|e| match e {
-            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } => Some(*pos),
-            _ => None,
-        })
+        last.and_then(|(pos, after_release)| (!i.pointer.primary_down() || after_release).then_some(pos))
     });
     at.is_some_and(|p| resp.rect.contains(p) && ui.ctx().layer_id_at(p) == Some(resp.layer_id) && !crate::shell::covered(app, p))
 }
@@ -12187,6 +12196,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // release (#29994 review). It runs before the release's fallback click below, so a release
     // that moves a value only moves it: a press held still past the click timeout is already
     // the tool's click, and without this order its release would also open the value's editor.
+    // A fresh Primary press is a gesture of its own: the decline of the press before it (a drag
+    // on empty canvas) must not refuse it, even when its release comes in this same frame and
+    // Primary is down again by the frame's end (#29997 review). It stays for the rest of a press.
+    if ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. }))) {
+        crate::dim_view::forget_declined_value_drag(ui.ctx().viewport_id());
+    }
     let released_at = primary_released_at(ui);
     let held_from = remembered_primary_press(
         ui,
@@ -13143,7 +13158,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // Primary is down again after the frame, but the press is a new one (#29994 review).
         let owns = crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile);
         let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
-        if (owns && released) || (!down && !released) {
+        // While a dialog such as Report an Issue blocks the canvas's input, both buttons read up:
+        // that is no release, and the drag stays until the input is the user's again.
+        if !crate::ui_kit::input_blocked() && ((owns && released) || (!down && !released)) {
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;

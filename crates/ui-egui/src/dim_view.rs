@@ -1814,6 +1814,14 @@ fn linear_orientation(kind: &ConstraintKind) -> Option<&'static str> {
         ConstraintKind::DistanceX { .. } => Some("horizontal"),
         ConstraintKind::DistanceY { .. } => Some("vertical"),
         ConstraintKind::Distance { .. } | ConstraintKind::Length { .. } => Some("aligned"),
+        // Two circles' gap measures along the axis it was drafted with; with no orientation the
+        // command would read the axis again from the new spot, and could measure aligned
+        // instead (#29997 review).
+        ConstraintKind::CircleCircleDistance { axis, .. } => Some(match axis {
+            LinearAxis::Aligned => "aligned",
+            LinearAxis::Horizontal => "horizontal",
+            LinearAxis::Vertical => "vertical",
+        }),
         _ => None,
     }
 }
@@ -3386,6 +3394,29 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 
 #[cfg(test)]
 mod tests {
+    /// #29997 review: two circles' gap is sent with the axis it was drafted with, so the command
+    /// does not read the axis again from the spot Automatic placement chose. Circles at (0, 0)
+    /// and (100, 100), radius 5, drafted horizontal (a gap of 90): with its spot moved to
+    /// (50, 75) and no orientation sent, the command chose Aligned there and measured about
+    /// 131.42. On the old code no orientation was carried for this kind.
+    #[test]
+    fn an_automatic_spot_keeps_the_axis_of_two_circles() {
+        for (axis, want) in [(LinearAxis::Horizontal, "horizontal"), (LinearAxis::Vertical, "vertical"), (LinearAxis::Aligned, "aligned")] {
+            let kind = ConstraintKind::CircleCircleDistance { a: 0, b: 1, value: 90.0, circles: Default::default(), axis };
+            assert_eq!(linear_orientation(&kind), Some(want), "{axis:?}");
+            AUTO_SPOT.with(|s| {
+                *s.borrow_mut() = Some(("d1".into(), Vec2::new(0.0, 25.0), kind.clone(), linear_orientation(&kind), Vec2::new(50.0, 75.0)))
+            });
+            let mut p = json!({"entities": ["c1", "c2"]});
+            apply_auto_spot("d1", &mut p, |_| None);
+            assert_eq!(p["orientation"], json!(want), "{p}");
+            let mut chosen = json!({"entities": ["c1", "c2"], "orientation": "vertical"});
+            apply_auto_spot("d1", &mut chosen, |_| None);
+            assert_eq!(chosen["orientation"], json!("vertical"), "the user's choice stays: {chosen}");
+        }
+        AUTO_SPOT.with(|s| *s.borrow_mut() = None);
+    }
+
     /// #29994 review: a spot Automatic placement chose goes into the command with the
     /// measurement the draft showed, for the driven dimension added at once as for a typed one;
     /// an orientation or type the user chose stays, and another dimension's spot is not used.

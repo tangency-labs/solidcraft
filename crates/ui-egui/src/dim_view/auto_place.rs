@@ -158,10 +158,12 @@ pub(super) fn choose(
 fn cost(lay: &DimLayout, size: egui::Vec2, px: f64, to: &dyn Fn(Vec2) -> Option<Pos2>, scene: &Scene) -> Option<f64> {
     let screen = |line: &Vec<Vec2>| line.iter().map(|p| to(*p)).collect::<Option<Vec<Pos2>>>();
     let text = Rect::from_center_size(to(lay.text)?, size);
-    if !scene.canvas.contains_rect(text) || scene.covered.iter().any(|r| r.intersects(text)) {
+    let clear = text.expand(size.y * 0.25);
+    // On the canvas, and clear of every panel and constraint glyph by the same quarter-height
+    // margin as of the drawing (#29997 review).
+    if !scene.canvas.contains_rect(text) || scene.covered.iter().any(|r| r.intersects(clear)) {
         return None;
     }
-    let clear = text.expand(size.y * 0.25);
     // Nothing drawn under the value or within a quarter of its height of it: no other value,
     // dimension line, arrowhead or sketch curve (a curve through a value makes it unreadable,
     // however cheap the spot is otherwise).
@@ -315,6 +317,20 @@ mod tests {
         assert!((spot.y - 25.0).abs() > 5.0, "moved off the curve: {spot:?}");
         let text = Rect::from_center_size(Pos2::new(50.0, spot.y as f32), egui::vec2(20.0, 10.0)).expand(2.5);
         assert!(!seg_hits_rect(curve[0][0], curve[0][1], text), "clear of it, margin included: {spot:?}");
+    }
+
+    /// #29997 review: a panel that begins just beside the usual spot, inside the quarter-height
+    /// margin (1 point from the value's box at (40, 20)-(60, 30)) but outside the box itself,
+    /// moves the value, as a curve that close does. On the old code only the box was tested
+    /// against panels, so the value stayed at the usual spot (0, 25), crowded against the panel.
+    #[test]
+    fn a_panel_beside_the_usual_spot_moves_the_value() {
+        let panel = [Rect::from_min_max(Pos2::new(-1000.0, 31.0), Pos2::new(1000.0, 1000.0))];
+        let scene = Scene { texts: &[], lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &panel };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
+        assert!((spot.y - 25.0).abs() > 5.0, "moved off the panel: {spot:?}");
+        let text = Rect::from_center_size(Pos2::new(50.0, spot.y as f32), egui::vec2(20.0, 10.0)).expand(2.5);
+        assert!(!panel[0].intersects(text), "clear of it, margin included: {spot:?}");
     }
 
     #[test]
