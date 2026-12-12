@@ -3649,7 +3649,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 // the fork's 49f393d (WR-696): the largest radius at which the overflowing
                 // blends' rails stay on their faces (where a boundary of a face first meets a
                 // rail): open, so less the fit margin (NoteOpenFit)
-                let mut site: Option<(O, FaceFit<O>)> = None;
+                // (not the fork's) the site is the bound whose size is noted: of bounds of
+                // blends with different fit margins, the least noted, not the least bound
+                let mut site: Option<(O, FaceFit<O>, f64)> = None;
                 for &edge in &overflowing {
                     let mut index = 0;
                     while let Some(solver) = self.solvers.get(index).copied() {
@@ -3658,8 +3660,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                             continue;
                         }
                         if let Some(fit) = self.note_fit_on_its_faces(k, access, solver)? {
-                            if site.as_ref().is_none_or(|(_, s)| fit.size < s.size) {
-                                site = Some((edge, fit));
+                            if let Some((noted, _)) =
+                                Self::open_fit(access, fit.size, fit.kind, solver)?
+                            {
+                                if site.as_ref().is_none_or(|(_, _, s)| noted < *s) {
+                                    site = Some((edge, fit, noted));
+                                }
                             }
                         }
                         // not the fork's (#27668): nor past the far end of a side at an
@@ -3673,8 +3679,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                                 continue;
                             }
                             self.note_open_fit(access, true, fit.size, fit.kind, solver)?;
-                            if site.as_ref().is_none_or(|(_, s)| fit.size < s.size) {
-                                site = Some((edge, fit));
+                            if let Some((noted, _)) =
+                                Self::open_fit(access, fit.size, fit.kind, solver)?
+                            {
+                                if site.as_ref().is_none_or(|(_, _, s)| noted < *s) {
+                                    site = Some((edge, fit, noted));
+                                }
                             }
                         }
                     }
@@ -3691,6 +3701,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                         at: Some(at),
                         ..
                     },
+                    _,
                 )) = site
                 {
                     self.error.edge = Some(edge);
@@ -4173,14 +4184,16 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// [`NoRoomReason::RailRunsPastFaceIntoMaterial`]. Each names the largest size at which
     /// its rails stay on their faces ([`Self::note_fit_on_its_faces`]; into the material,
     /// the least of that and of where the rail passes the far end of the side,
-    /// [`EndRun::fit`]), open, so less the fit margin. It runs only after the build has
-    /// failed, so no blend that builds is refused; a failure already refused with its own
-    /// reason, a cancelled call, a blend with no such rail or with no size named keeps
-    /// `failed`, and so does a failure noted elsewhere than on the edge of a blend whose
-    /// rail passes that far end only to within the tolerance ([`EndRun::clear`]).
+    /// [`EndRun::fit`]), open, so less the fit margin, and names the site of that size. It
+    /// runs only after the build has failed, so no blend that builds is refused. Only a
+    /// failure noted at the blend is its own: on its edge, or, for a rail that passes the
+    /// far end by more than the tolerance ([`EndRun::clear`]), at a corner its edge is
+    /// blended into ([`Self::failure_is_at`]). A failure noted elsewhere or nowhere, one
+    /// already refused with its own reason, a cancelled call, a blend with no such rail or
+    /// with no size named keep `failed`; the refusal keeps `failed` as its cause.
     ///
     /// # Errors
-    /// The refusal, or `failed`; those of the sizing.
+    /// The refusal, or `failed`; those of the sizing, where it is cancelled or unported.
     fn refuse_end_run_not_built(
         &mut self,
         k: &mut Kernel,
@@ -4200,7 +4213,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             };
             // a rail through the side's far end to within the tolerance may end there as
             // built: only a failure noted on its own edge is its own
-            if !run.clear && self.error.edge != Some(access.geometry_edge(solver)?) {
+            if !self.failure_is_at(access, solver, run.clear)? {
                 continue;
             }
             let (code, status, comment) = (
@@ -4208,13 +4221,22 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 self.error.status,
                 self.error.comment.clone(),
             );
-            let Ok(mut site) = self.note_fit_on_its_faces(k, access, solver) else {
-                continue;
+            let on_faces = match self.note_fit_on_its_faces(k, access, solver) {
+                Ok(on_faces) => on_faces,
+                Err(stopped) if stopped.is_unported_or_cancelled() => return Err(stopped),
+                Err(_) => continue,
             };
-            if let Some(fit) = run.fit.filter(|_| run.into_material) {
+            // the site of the size noted: of the two bounds, the one noted least
+            let mut site = None;
+            for fit in on_faces
+                .into_iter()
+                .chain(run.fit.filter(|_| run.into_material))
+            {
                 self.note_open_fit(access, true, fit.size, fit.kind, solver)?;
-                if site.as_ref().is_none_or(|s| fit.size < s.size) {
-                    site = Some(fit);
+                if let Some((noted, _)) = Self::open_fit(access, fit.size, fit.kind, solver)? {
+                    if site.is_none_or(|(_, s)| noted < s) {
+                        site = Some((fit, noted));
+                    }
                 }
             }
             if self.fit_radius < 0.0 {
@@ -4243,11 +4265,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             };
             let refused = self.record_no_room(reason, why);
             self.error.edge = Some(edge);
-            if let Some(FaceFit {
-                face: Some(face),
-                at: Some(at),
-                ..
-            }) = site
+            if let Some((
+                FaceFit {
+                    face: Some(face),
+                    at: Some(at),
+                    ..
+                },
+                _,
+            )) = site
             {
                 self.error.vertex = None;
                 self.error.end_face = None;
@@ -4255,9 +4280,44 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 self.error.location = Some(at);
                 self.error.no_room_without_site = false;
             }
-            return refused;
+            return refused.map_err(|_| {
+                Failure::new(OP, BlendFailure::NoRoom(reason))
+                    .caused_by(failed)
+                    .into_error()
+            });
         }
         Err(failed)
+    }
+
+    /// Not the fork's (SolidCraft #27668): whether the failure the error info notes is at
+    /// `solver`'s blend: noted on its edge, or, `at_its_corners`, with no edge noted, at the
+    /// vertex of a corner its edge is blended into. A failure noted nowhere is no blend's.
+    ///
+    /// # Errors
+    /// Those of the edge and corner lookups.
+    fn failure_is_at(
+        &self,
+        access: &impl BrepCreationAccess<O>,
+        solver: O,
+        at_its_corners: bool,
+    ) -> Result<bool> {
+        let edge = access.geometry_edge(solver)?;
+        if let Some(noted) = self.error.edge {
+            return Ok(noted == edge);
+        }
+        let Some(vertex) = self.error.vertex.filter(|_| at_its_corners) else {
+            return Ok(false);
+        };
+        for &corner in &self.corners {
+            if access.vertices_corner_vertex(corner)? == Some(vertex)
+                && access
+                    .geometry_corner_blended_edges(corner)?
+                    .contains(&edge)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Not the fork's (#26589): a corner whose geometry could not be computed
@@ -4786,8 +4846,33 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if !found {
             return Ok(());
         }
-        let Some(fit) = access.creation_solver_fit(solver)? else {
+        let Some((fit_size, edge)) = Self::open_fit(access, limit, kind, solver)? else {
             return Ok(());
+        };
+        if self.fit_radius < 0.0 || fit_size < self.fit_radius {
+            self.note_fit_radius(fit_size, Some(edge), kind);
+            self.fit_open_limit = limit;
+        }
+        Ok(())
+    }
+
+    /// What [`Self::note_open_fit`] notes for `solver`'s open bound `limit` of `kind`: the
+    /// bound less the fit margin (for a factor on two offsets, the margin over the larger),
+    /// with the blended edge it is noted for; `None` where it notes nothing. Refusals that
+    /// choose between bounds of several blends, or of several kinds, compare these, so the
+    /// site they name is the one whose size is noted.
+    ///
+    /// # Errors
+    /// Those of [`BrepCreationAccess::creation_solver_fit`]; `SM_ERR_NULL_POINTER` for a
+    /// scale without both offset surfaces.
+    pub fn open_fit(
+        access: &impl BrepCreationAccess<O>,
+        limit: f64,
+        kind: FitKind,
+        solver: O,
+    ) -> Result<Option<(f64, O)>> {
+        let Some(fit) = access.creation_solver_fit(solver)? else {
+            return Ok(None);
         };
         let mut per_unit = 1.0;
         if kind == FitKind::Scale {
@@ -4804,15 +4889,13 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             })?;
             per_unit = smos_max(d0.abs(), d1.abs());
             if per_unit.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-                return Ok(());
+                return Ok(None);
             }
         }
-        let fit_size = smos_max(0.0, limit - fit.fit_margin / per_unit);
-        if self.fit_radius < 0.0 || fit_size < self.fit_radius {
-            self.note_fit_radius(fit_size, Some(fit.edge), kind);
-            self.fit_open_limit = limit;
-        }
-        Ok(())
+        Ok(Some((
+            smos_max(0.0, limit - fit.fit_margin / per_unit),
+            fit.edge,
+        )))
     }
 
     /// Not the fork's (WR-707, #2299): after
