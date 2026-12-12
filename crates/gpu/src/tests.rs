@@ -26,9 +26,21 @@ fn gpu_form(plan: &GeomPlan) -> TessPlan {
 /// The GPU, or `None` with a note when the machine has no adapter (CI runners without a GPU).
 /// A device that cannot build the pipeline fails the test: that is a shader the device rejects
 /// (as D3D12's FXC once did), not a missing GPU. `SOLIDCRAFT_REQUIRE_GPU=1` (the Windows CI job,
-/// on the WARP software adapter) fails without an adapter too.
+/// on the WARP software adapter) fails without an adapter too. The device is the one this
+/// module's tests share ([`shared_device`]).
 fn gpu() -> Option<TessGpu> {
-    match shared_device().and_then(|(adapter, device, queue)| TessGpu::new(adapter.get_info().name, device, queue)) {
+    usable(shared_device().and_then(|(adapter, device, queue)| TessGpu::new(adapter.get_info().name, device, queue)))
+}
+
+/// [`gpu`] on a device of its own, which closes when the `TessGpu` is dropped: for the test of
+/// device lifetimes, which must open and close a device each time.
+fn fresh_gpu() -> Option<TessGpu> {
+    usable(TessGpu::headless(crate::tests::policy()))
+}
+
+/// The tessellator `opened` gave, or `None` with a note when there is no adapter ([`gpu`]).
+fn usable(opened: Result<TessGpu, GpuError>) -> Option<TessGpu> {
+    match opened {
         Ok(g) => {
             eprintln!("GPU: {}", g.adapter_name());
             Some(g)
@@ -79,7 +91,15 @@ fn shared() -> Result<std::sync::Arc<Opened>, GpuError> {
     // wgpu's snatch lock, which a debug build records in a thread-local of wgpu's. A poll uses
     // that thread-local before `HELD`, so it outlives `HELD` (thread-locals are destroyed in the
     // reverse order of their first use).
+    // On Metal, closing the queue waits for it inside an autorelease pool, which a debug build
+    // of objc2 records in a thread-local of its own; making a buffer opens a pool on Metal (and
+    // does nothing of the kind elsewhere), so that thread-local outlives `HELD` too. As
+    // `solidcraft-viewport-gpu`'s `test_env::shared_headless` does.
     let _ = opened.1.poll(wgpu::PollType::Poll);
+    opened
+        .1
+        .create_buffer(&wgpu::BufferDescriptor { label: None, size: 4, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false })
+        .destroy();
     HELD.with(|held| *held.borrow_mut() = Some(opened.clone()));
     Ok(opened)
 }
@@ -125,7 +145,7 @@ fn fresh_headless_devices_finish_and_their_process_exits() {
                 let _together = Together(&barrier);
                 let mut made = 0;
                 for _ in 0..5 {
-                    let Some(device) = gpu() else { return made };
+                    let Some(device) = fresh_gpu() else { return made };
                     assert!(!device.adapter_name().is_empty());
                     drop(device);
                     made += 1;
