@@ -18,13 +18,25 @@
 //! past its edge continuing the picked one, when the two meet tangent along the side (the faces
 //! of one smooth surface, a spline's spans extruded, grow as one); across a crease it grows only
 //! when that edge is picked as well, and otherwise the extension is refused (it would run past
-//! the face beside it). The lengthened sides must meet again: faces whose extensions part are
-//! refused. Faces that shared no edge are not sewn, even where an extension reaches another. Up to a target, the face is extended
+//! the face beside it). Where the face beside it can't grow (its edge there lies between it and
+//! a third face, as where a second strip leaves the base's next edge) and the side, continued,
+//! leaves every face round the corner (solidcore's test
+//! [`solidcore_ops::extend::past_corner_ordered`]: each turns away from it or stands at an angle
+//! to it), the face grows alone: its side runs on free past the corner, on the face's own
+//! surface continued (a planar law strip's seam on the line of the base's edge), and the face
+//! grown must cross no other face; into or along a face round the corner, or with a second face
+//! grown past that corner too, it is refused. The lengthened sides must meet again: faces whose
+//! extensions part are refused. Faces that shared no edge are not sewn, even where an extension reaches another. Up to a target, the face is extended
 //! past it and trimmed back where the target meets it ([`crate::trim_keep`]: SMLib's exact
 //! intersection). Up to a whole body, it is cut where it first runs into the body's faces as they
 //! are, bounded where they end ([`crate::surface_trim::stop_extension`]). Back to the bounds is the face untrimmed to its surface's box
 //! ([`crate::untrim`]). A plane's straight edges pushed out with their neighbours lengthened
 //! keep the exact planar extension ([`crate::surfaces::extend`]).
+//!
+//! Up to each other ([`ExtendLimit::EachOther`]): the end edges of two faces at a corner they
+//! share (two strips off a base's two edges at its corner), each face continued past its edge
+//! until it reaches the other's surface (continued too), both cut where they meet and sewn
+//! there ([`each_other`]).
 //!
 //! Refused rather than built: edges between two faces, edges of holes, and (not supported yet)
 //! an edge that is not a whole side of its surface's box (a trimmed edge, whose extension is no
@@ -42,6 +54,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::extend::PastCorner;
 use solidcore_ops::ruled_strip::{Reach, far_tolerance, ruling_angle};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
@@ -98,6 +111,11 @@ pub enum ExtendLimit<'a> {
     /// Back to the surface's own bounds (natural only), undoing a trim: a free-form surface's
     /// parameter box, an analytic surface's the box of the face's own span.
     Bounds,
+    /// Two faces at each other: two edges picked, the end edge of each of two faces at a corner
+    /// they share; each face continued past its edge until it reaches the other's surface, both
+    /// cut where they meet and sewn there (natural, tangent or curvature; not law, which builds
+    /// a new strip). See [`each_other`].
+    EachOther,
 }
 
 /// What [`extend_surface`] does.
@@ -141,12 +159,22 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
         ExtendLimit::UpToBody(_) if !matches!(opts.mode, ExtendMode::Natural | ExtendMode::Law) => {
             return Err(KernelError::Invalid("not supported yet: a tangent or curvature extension up to a whole body (pick a face of it)".into()));
         }
+        ExtendLimit::EachOther if opts.mode == ExtendMode::Law => {
+            return Err(KernelError::Invalid(
+                "extending at each other continues each face in its own surface (natural, tangent or curvature): a law extension builds a new strip off the edges".into(),
+            ));
+        }
         _ => {}
     }
     if opts.mode == ExtendMode::Law && ruling_angle(opts.angle).is_none() {
         return Err(KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()));
     }
     let record = crate::native::brep_record(body)?;
+    if let ExtendLimit::EachOther = opts.limit {
+        // The usual refusals: edges between two faces, edges of holes.
+        let picked = picked_edges(&record, body.size(), at)?;
+        return each_other(body, &picked, opts.mode);
+    }
     if opts.mode == ExtendMode::Law {
         // The usual refusals: edges between two faces, edges of holes.
         let picked = picked_edges(&record, body.size(), at)?;
@@ -157,6 +185,8 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
             ExtendLimit::UpToBody(target) => law_up_to_body(body, at, &edges, opts.angle, target),
             // Refused above: a strip leaving the surface has no point of its bounds to stop at.
             ExtendLimit::Bounds => Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
+            // Taken above.
+            ExtendLimit::EachOther => each_other(body, &picked, opts.mode),
         };
     }
     // A plane's straight edges pushed out with their neighbours lengthened: the exact planar
@@ -175,6 +205,8 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
         ExtendLimit::Distance(d) => continued(body, at, &picked, d, opts.mode).map(|(out, _)| out),
         ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode),
         ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, target, opts.mode),
+        // Taken above.
+        ExtendLimit::EachOther => each_other(body, &picked, opts.mode),
     }
 }
 
@@ -231,13 +263,15 @@ fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usiz
 /// with their faces), as `mode` says, and the faces that grew. One face is extended by SMLib
 /// ([`one_face`]); a body of several grows face by face ([`grown`] says which past which edges),
 /// each face extended alone and the faces that shared edges sewn back together, each the face it
-/// was. Faces whose lengthened sides part (no longer one edge) are refused.
+/// was. Faces whose lengthened sides part (no longer one edge) are refused. A side that runs on
+/// free past a corner of the face beside it ([`grown`]) is sewn to that face along its first
+/// part, its edge split where the corner lies on it; the part past the corner is one new edge.
 fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
     if body.face_count() == 1 {
         return Ok((one_face(body, at, distance, mode)?, vec![0]));
     }
     let r = body.record();
-    let grow = grown(body, r, picked)?;
+    let Grown { grow, free } = grown(body, r, picked)?;
     let mut shells = Vec::new();
     for faces in connected_faces(r) {
         let mut pieces = Vec::new();
@@ -245,6 +279,11 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
             let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
             let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
             let longer = one_face(&alone, &points, distance, mode)?;
+            // A side run on free past a corner: the face, grown alone, must cross no other face
+            // (another face grown that way before, or one its new side runs back into).
+            if free.iter().any(|(g, _, _)| *g == f) {
+                crosses_nothing(body, r, f, &longer, &[])?;
+            }
             pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
         }
         let rest: Vec<(usize, bool)> = faces.iter().filter(|f| !grow.contains_key(f)).map(|f| (*f, false)).collect();
@@ -262,7 +301,20 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
     }
     // Only faces that shared an edge are sewn together: an extension that reaches another part
     // of the body leaves the two as they are, each face its own.
-    let out = if shells.len() == 1 {
+    let out = if !free.is_empty() {
+        // A side running on free past a corner is longer than the edge it was sewn along: it is
+        // split where the corner lies on it, then sewn.
+        let tol = 10.0 * body.tolerance();
+        let mut joined = Vec::new();
+        for pieces in shells {
+            if pieces.len() > 1 {
+                joined.push(crate::surfaces::sewn_split(pieces, tol)?);
+            } else {
+                joined.extend(pieces);
+            }
+        }
+        crate::surfaces::sheet_of(joined, false, &[body])?
+    } else if shells.len() == 1 {
         crate::surfaces::sheet_of(shells.into_iter().flatten().collect(), true, &[body])?
     } else {
         let mut joined = Vec::new();
@@ -275,12 +327,21 @@ fn continued(body: &Body, at: &[Vec3], picked: &[(usize, usize)], distance: f64,
         }
         crate::surfaces::sheet_of(joined, false, &[body])?
     };
-    if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count()) {
+    // Each side running on free past a corner adds the one edge past that corner.
+    if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + free.len()) {
         return Err(KernelError::Invalid(
             "the extended faces part along the sides they lengthen: their extensions don't meet again (extend each face on its own)".into(),
         ));
     }
     Ok((out, grow.into_keys().collect()))
+}
+
+/// What [`grown`] says: the boundary edges each face grows past (by face), and the sides that
+/// run on free past a corner of the face beside them (face, side, the corner's record vertex):
+/// one side free at both its ends is two.
+struct Grown {
+    grow: BTreeMap<usize, BTreeSet<usize>>,
+    free: BTreeSet<(usize, usize, u32)>,
 }
 
 /// The faces of `r` in the groups that shared edges connect, each in face order.
@@ -308,9 +369,17 @@ fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
 /// there (solidcore's exact test, [`crate::blend::smooth_joins`]). A side lengthening along a
 /// crease onto a face that does not grow past the edge continuing the grown one is refused: the
 /// extension would run past that face.
-fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<BTreeMap<usize, BTreeSet<usize>>> {
+///
+/// The face beside a side can't grow past its edge continuing the grown one when that edge lies
+/// between it and another face (a base whose next edge carries a second strip). There the face
+/// grows alone and its side runs on free past the corner, when the two meet at a crease and the
+/// continuation leaves every face round the corner ([`runs_free`]); a tangent neighbour, which
+/// would have to grow with it, is refused, and so is a second face grown past an edge ending at
+/// that corner (the two extensions would cross: that is two faces extended at each other).
+fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown> {
     let mut smooth: BTreeMap<usize, bool> = BTreeMap::new();
     let mut grow: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut free: BTreeSet<(usize, usize, u32)> = BTreeSet::new();
     let mut todo = picked.to_vec();
     // (face, its edge that must grow, the creased side between): checked once all have grown.
     let mut creased = Vec::new();
@@ -333,11 +402,6 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<BTree
             // A seam: the face lengthens along it on both sides at once.
             let Some(g) = other else { continue };
             let cont = continuing(r, g, side, at)?;
-            if !matches!(record_edge(r, cont)?.uses.as_slice(), [only] if only.r#loop == 0) {
-                return Err(KernelError::Invalid(format!(
-                    "not supported yet: extending past edge {e}, whose side {side} runs on into the inside of the face next to it"
-                )));
-            }
             let is_smooth = match smooth.get(&side) {
                 Some(&known) => known,
                 None => {
@@ -345,6 +409,18 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<BTree
                     *smooth.entry(side).or_insert(known)
                 }
             };
+            // `g` goes on past the corner into an edge it shares with another face: it can't grow
+            // there, so the face grows alone, its side running on free.
+            if !matches!(record_edge(r, cont)?.uses.as_slice(), [only] if only.r#loop == 0) {
+                if is_smooth {
+                    return Err(KernelError::Invalid(format!(
+                        "not supported yet: extending past edge {e}, whose face runs on tangent into the face next to it along edge {side}: that face would grow with it, past its edge {cont}, which lies between two faces"
+                    )));
+                }
+                runs_free(body, e, side, f, at)?;
+                free.insert((f, side, at));
+                continue;
+            }
             if is_smooth {
                 todo.push((cont, g));
             } else {
@@ -359,7 +435,77 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<BTree
             )));
         }
     }
-    Ok(grow)
+    for &(f, side, at) in &free {
+        for (&g, edges) in &grow {
+            if g == f {
+                continue;
+            }
+            for &e in edges {
+                if record_edge(r, e)?.vertices.contains(&at) {
+                    return Err(KernelError::Invalid(format!(
+                        "extending past edge {e} as well grows two faces past the corner where side {side} runs on free: their extensions would cross there (extend the two at each other: up_to \"each_other\")"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(Grown { grow, free })
+}
+
+/// The faces that share an edge with face `f` of `r`.
+fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
+    r.edges
+        .iter()
+        .filter(|e| e.uses.iter().any(|u| u.face as usize == f))
+        .flat_map(|e| e.uses.iter().map(|u| u.face as usize))
+        .filter(|g| *g != f)
+        .collect()
+}
+
+/// Refuses `piece` (face `f` of `body`, grown or cut alone) where it crosses a face of `body` it
+/// shares no edge with, but those in `skip`: SMLib's imprint of the one by the other
+/// ([`crate::intersection::meeting_edges`]) makes an edge wherever they meet. The faces that
+/// share an edge with `f` are read at the corners its sides run past ([`runs_free`]).
+fn crosses_nothing(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[usize]) -> Result<()> {
+    let near = neighbours(r, f);
+    let chord = body.size().max(1e-6) * 1e-3;
+    for h in 0..r.faces.len() {
+        if h == f || near.contains(&h) || skip.contains(&h) {
+            continue;
+        }
+        if !crate::intersection::meeting_edges(piece, None, body, Some(&[h]), chord)?.is_empty() {
+            return Err(KernelError::Invalid(format!("the extended face would cross face {h} of the surface")));
+        }
+    }
+    Ok(())
+}
+
+/// Whether side `side` of face `f`, grown past edge `e`, may run on free past its end at record
+/// vertex `at`: only out of every other face round that vertex (solidcore's test,
+/// [`past_corner`], at the smooth-join angle): each either turns a corner of less than a
+/// straight angle away from the side's line, or stands at an angle to it. Into a face (a
+/// re-entrant corner, or a face the corner lies on the side of) the side would run across it;
+/// along a face's edge it would lie on that edge: both refused.
+fn runs_free(body: &Body, e: usize, side: usize, f: usize, at: u32) -> Result<()> {
+    match past_corner(body, side, f, at)? {
+        PastCorner::Leaves => Ok(()),
+        PastCorner::Enters => Err(KernelError::Invalid(format!(
+            "extending past edge {e} would run its side {side} on across a face next to it, which turns a re-entrant corner there or goes on past it"
+        ))),
+        PastCorner::Along => Err(KernelError::Invalid(format!(
+            "not supported yet: extending past edge {e}, whose side {side} would run on along an edge of a face next to it"
+        ))),
+    }
+}
+
+/// Where side `side` of face `f`, continued past its end at record vertex `at`, goes against the
+/// faces of `body` round that vertex ([`solidcore_ops::extend::past_corner_ordered`], decided
+/// past the smooth-join angle).
+fn past_corner(body: &Body, side: usize, f: usize, at: u32) -> Result<PastCorner> {
+    let form = body.ops_body_result("a corner", || KernelError::Invalid("a mesh body has no corners".into()))?;
+    let (ops, order) = &*form;
+    solidcore_ops::extend::past_corner_ordered(ops, order, side, f, at as usize, crate::smooth_edges::ANGLE)
+        .map_err(|e| crate::body::ops_failure("deciding where a side runs past a corner", e))
 }
 
 fn record_edge(r: &brep::Brep, e: usize) -> Result<&brep::Edge> {
@@ -506,6 +652,234 @@ fn back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
         return Err(KernelError::Invalid("the edge already lies on its surface's bounds".into()));
     }
     Ok(back)
+}
+
+// ---- Up to each other -----------------------------------------------------------------------
+//
+// Two faces at a corner they share, each with a free end edge there (two law strips off a base's
+// two edges at its corner, leaving a gap between them): each face is continued past its end
+// edge in its own surface (as the mode says) until it reaches the other's surface, continued
+// the same way; both are cut where the surfaces meet, keeping the pieces the faces lie in, and
+// sewn there. The meeting line runs from the corner (both faces' sides reach it); the shorter
+// face's piece ends on its far edge, the taller one's runs on along the meeting line up to its
+// own far edge, past the shorter one's top: the joint is the line from the corner up to the
+// shorter one's top, and the taller face keeps its part above it as a free edge. For that the
+// shorter one's surface is continued past its far edge too (naturally), to cut the taller.
+//
+// Refused: two edges on one face, edges that share no corner, faces that already meet at that
+// corner, a face whose side at either end of its end edge would run across or along a face
+// round that end (as a plain extension past that corner, [`runs_free`]) or would have to take
+// the face beside it along, surfaces that don't meet within [`MEET_REACH`] body sizes of the
+// corner or meet the extension only in part, a meeting that cuts into a face itself (the faces
+// meet behind their end edges), a cut face crossing another face of the sheet, and a result that
+// does not close the corner (no one joint from it, a face parted from a face it was sewn to).
+
+/// How far past their end edges, in body sizes, two faces extended at each other are continued
+/// before each is cut where the other's surface meets it: faces that meet farther out are
+/// refused as not meeting.
+const MEET_REACH: f64 = 4.0;
+
+/// The faces of the two picked end edges (`picked`: edge, face) extended at each other, as
+/// `mode` continues each (module notes above). The result's history is over `[body]`: the two
+/// faces are the faces they were (bounded differently), the others kept.
+fn each_other(body: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Body> {
+    let &[(e1, f1), (e2, f2)] = picked else {
+        return Err(KernelError::Invalid(
+            "extending at each other takes two edges: the end edge of each of two faces at the corner they share".into(),
+        ));
+    };
+    if f1 == f2 {
+        return Err(KernelError::Invalid("the two edges are on one face: pick the end edge of each of two faces at the corner they share".into()));
+    }
+    let r = body.record();
+    let corner = shared_end(r, e1, e2)?.ok_or_else(|| {
+        KernelError::Invalid("the two edges don't meet at a corner: pick the end edges of two faces where they leave one corner".into())
+    })?;
+    if r.edges.iter().any(|e| meets(e, f1, f2) && e.vertices.contains(&corner)) {
+        return Err(KernelError::Invalid("the two faces already meet at that corner".into()));
+    }
+    // Each face's sides at both ends of its end edge run on while the face is continued: out of
+    // every face round those ends, as a plain extension past them must.
+    for (e, f) in [(e1, f1), (e2, f2)] {
+        ends_run_free(body, r, e, f)?;
+    }
+    let reach = body.size().max(1e-6) * MEET_REACH;
+    if reach > MAX_DISTANCE {
+        return Err(KernelError::Invalid(format!(
+            "the surface is too large to extend two faces at each other: they would be continued {reach:.0} mm, past {MAX_DISTANCE} mm"
+        )));
+    }
+    let long1 = continued_alone(body, r, e1, f1, reach, mode)?;
+    let long2 = continued_alone(body, r, e2, f2, reach, mode)?;
+    let tool1 = cut_surface(r, e1, f1, &long1, corner, reach)?;
+    let tool2 = cut_surface(r, e2, f2, &long2, corner, reach)?;
+    let cut1 = cut_where_met(body, r, f1, &long1, &tool2, reach)?;
+    let cut2 = cut_where_met(body, r, f2, &long2, &tool1, reach)?;
+    crosses_nothing(body, r, f1, &cut1, &[f2])?;
+    crosses_nothing(body, r, f2, &cut2, &[f1])?;
+    let out = sewn_at_corner(body, r, [(f1, &cut1), (f2, &cut2)])?;
+    closes_corner(body, r, &out, [f1, f2], corner)?;
+    Ok(out)
+}
+
+/// The vertex record edges `a` and `b` both end at, if any.
+fn shared_end(r: &brep::Brep, a: usize, b: usize) -> Result<Option<u32>> {
+    let [a0, a1] = record_edge(r, a)?.vertices;
+    let bv = record_edge(r, b)?.vertices;
+    Ok([a0, a1].into_iter().find(|v| bv.contains(v)))
+}
+
+/// Whether edge `e` is used by both faces `f` and `g` (two different faces).
+fn meets(e: &brep::Edge, f: usize, g: usize) -> bool {
+    f != g && e.uses.iter().any(|u| u.face as usize == f) && e.uses.iter().any(|u| u.face as usize == g)
+}
+
+/// Refuses face `f` continued past its end edge `e` where a side of it at either end of `e`
+/// can't run on free there ([`runs_free`]: it would run across or along a face round that end),
+/// or is shared with a face that would have to grow with it: one meeting it tangent, or whose
+/// boundary goes on past that end along a free edge (the face beside a plain extension grows
+/// with it there, which extending at each other does not do).
+fn ends_run_free(body: &Body, r: &brep::Brep, e: usize, f: usize) -> Result<()> {
+    for (side, at) in next_to(r, f, e)? {
+        if let Some(g) = record_edge(r, side)?.uses.iter().map(|u| u.face as usize).find(|g| *g != f) {
+            let cont = continuing(r, g, side, at)?;
+            if matches!(record_edge(r, cont)?.uses.as_slice(), [only] if only.r#loop == 0) {
+                return Err(KernelError::Invalid(format!(
+                    "not supported yet: extending at each other past edge {e}, whose side {side} is shared with a face whose edge {cont} goes on past that end: that face would have to grow with it"
+                )));
+            }
+            if crate::blend::smooth_joins(body, &[side])?.first().copied().unwrap_or(false) {
+                return Err(KernelError::Invalid(format!(
+                    "not supported yet: extending at each other past edge {e}, whose face runs on tangent into the face next to it along edge {side}"
+                )));
+            }
+        }
+        runs_free(body, e, side, f, at)?;
+    }
+    Ok(())
+}
+
+/// Face `f` of `body` alone, continued `reach` past its edge `e` as `mode` says.
+fn continued_alone(body: &Body, r: &brep::Brep, e: usize, f: usize, reach: f64, mode: ExtendMode) -> Result<Body> {
+    let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
+    one_face(&alone, &[edge_middle(r, e)?], reach, mode)
+}
+
+/// The surface the other face is cut by: `long` (face `f` of `r` continued past its end edge
+/// `e` as the mode says, so the cut is where the two continuations meet) continued naturally
+/// `reach` past its far edge too (the side of `e` away from `corner`), so the taller face,
+/// running on past this one's top, is cut by this one's surface continued there. A cut tool is
+/// taken over its surface's whole parameter box ([`SplitTool::Face`]), so these two sides are
+/// all it needs.
+///
+/// Continuing a target face's surface for a cut is #31077's job: once that lands this calls it,
+/// so the job keeps one implementation.
+fn cut_surface(r: &brep::Brep, e: usize, f: usize, long: &Body, corner: u32, reach: f64) -> Result<Body> {
+    let Some((far, _)) = next_to(r, f, e)?.into_iter().find(|(_, at)| *at != corner) else { return Ok(long.clone()) };
+    one_face(long, &[edge_middle(r, far)?], reach, ExtendMode::Natural)
+}
+
+/// `long` (face `f` of `body` continued past its end edge) cut where `tool` (the other face's
+/// surface, continued) meets it, keeping the piece face `f` lies in. Refused where the tool
+/// never crosses it; where the piece kept still holds part of the extension's far end (the
+/// meeting turns back inside the extension, or ends in it: [`keeps_far_edge`]); and where the
+/// tool's surface, taken as the cut takes it, cuts face `f` itself anywhere (face `f` alone,
+/// trimmed by it, keeps less than all of itself: the other surface cuts into the face, clips a
+/// corner of it or crosses it in a closed loop), SMLib's exact intersection either way.
+fn cut_where_met(body: &Body, r: &brep::Brep, f: usize, long: &Body, tool: &Body, reach: f64) -> Result<Body> {
+    let inside = crate::surface_untrim::face_point(body, f)?;
+    let cut = match crate::trim_keep(long, &SplitTool::Face { body: tool, face: 0 }, TrimKeep::Regions(&[inside])) {
+        Ok(cut) => cut,
+        Err(KernelError::Invalid(_)) => {
+            return Err(KernelError::Invalid(format!("the two faces don't meet within {reach:.6} mm past their end edges")));
+        }
+        Err(e) => return Err(e),
+    };
+    if keeps_far_edge(body, long, &cut, far_tolerance(body.size(), reach))? {
+        return Err(KernelError::Invalid("the other face's surface meets this face's extension only in part: it doesn't run right across it".into()));
+    }
+    let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
+    let behind = || {
+        KernelError::Invalid("the other face's surface cuts into this face itself: the two faces meet behind their end edges, not past them".into())
+    };
+    match crate::trim_keep(&alone, &SplitTool::Face { body: tool, face: 0 }, TrimKeep::Regions(&[inside])) {
+        // Nothing to cut: the surface touches the face at the corner at most.
+        Err(KernelError::Invalid(_)) => {}
+        Ok(kept) if kept.face_count() != 1 || crate::measure(&kept)?.area < crate::measure(&alone)?.area * (1.0 - 1e-9) => return Err(behind()),
+        Ok(_) => {}
+        Err(e) => return Err(e),
+    }
+    Ok(cut)
+}
+
+/// The faces of `body` but `cuts`' two, kept, sewn to the two cut faces, each the face it was;
+/// a cut face's edge longer than the other's along the meeting line is split where the other's
+/// corner lies on it.
+fn sewn_at_corner(body: &Body, r: &brep::Brep, cuts: [(usize, &Body); 2]) -> Result<Body> {
+    let rest: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| cuts.iter().all(|(c, _)| c != f)).map(|f| (f, false)).collect();
+    let mut pieces = Vec::new();
+    if !rest.is_empty() {
+        let c = Parts::of(r, &rest)?.canonical()?;
+        let kept = c
+            .faces
+            .iter()
+            .map(|p| rest.get(*p).map(|(f, _)| record::from_face(0, *f, Change::Kept)))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| failed("sew", "a face of the rest of the body is missing"))?;
+        pieces.push((c.brep, kept));
+    }
+    for (f, cut) in cuts {
+        let made = (0..cut.face_count()).map(|_| record::from_face(0, f, Change::Modified)).collect();
+        pieces.push((cut.record().clone(), made));
+    }
+    let sewn = crate::surfaces::sewn_split(pieces, 10.0 * body.tolerance())?;
+    crate::surfaces::sheet_of(vec![sewn], false, &[body])
+}
+
+/// Refuses `out` (`body` with faces `faces` extended at each other) unless it closes the corner:
+/// as many faces as before, every two faces that met still meeting, and the two faces meeting
+/// along one edge more than before, the one edge of theirs that ends at `corner` (a vertex of
+/// `body`'s record).
+fn closes_corner(body: &Body, r: &brep::Brep, out: &Body, faces: [usize; 2], corner: u32) -> Result<()> {
+    let h = out.history().ok_or_else(|| failed("corner", "the result has no history"))?;
+    let mut now: BTreeMap<usize, usize> = BTreeMap::new();
+    for (i, fp) in h.faces.iter().enumerate() {
+        if let [FaceOrigin::Face { operand: 0, face }] = fp.origins.as_slice() {
+            now.insert(*face, i);
+        }
+    }
+    if out.face_count() != body.face_count() || now.len() != r.faces.len() {
+        return Err(KernelError::Invalid("the faces extended at each other come apart into more faces than they were".into()));
+    }
+    let o = out.record();
+    for e in &r.edges {
+        let [a, b] = e.uses.as_slice() else { continue };
+        let (Some(&a), Some(&b)) = (now.get(&(a.face as usize)), now.get(&(b.face as usize))) else { continue };
+        if a != b && !o.edges.iter().any(|x| meets(x, a, b)) {
+            return Err(KernelError::Invalid("the faces extended at each other part from a face they were sewn to".into()));
+        }
+    }
+    let [f1, f2] = faces;
+    let (Some(&a), Some(&b)) = (now.get(&f1), now.get(&f2)) else {
+        return Err(failed("corner", "an extended face is missing from the result"));
+    };
+    let before = r.edges.iter().filter(|e| meets(e, f1, f2)).count();
+    let joints: Vec<&brep::Edge> = o.edges.iter().filter(|e| meets(e, a, b)).collect();
+    let v = r.vertices.get(corner as usize).ok_or_else(|| failed("corner", format!("no vertex {corner}")))?;
+    let at_corner = |e: &brep::Edge| {
+        e.vertices
+            .iter()
+            .filter_map(|w| o.vertices.get(*w as usize))
+            .any(|w| solidcore_ops::vertex_meet::points_meet(v.point, v.tolerance, w.point, w.tolerance).is_some())
+    };
+    let from_corner = joints.iter().filter(|e| at_corner(e)).count();
+    if joints.len() != before + 1 || from_corner != 1 {
+        return Err(KernelError::Invalid(format!(
+            "the two faces' extensions don't close the corner: they meet along {} new edges, {from_corner} of them from the corner, not one",
+            joints.len().saturating_sub(before)
+        )));
+    }
+    Ok(())
 }
 
 // ---- Law extension -------------------------------------------------------------------------
@@ -1364,6 +1738,450 @@ mod tests {
         let holed = patch_region(&Plane::XY, &r).unwrap();
         let e = extend_surface(&holed, &[Vec3::new(13.0, 10.0, 0.0)], &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
         assert!(e.to_string().contains("hole"), "{e}");
+    }
+
+    // ---- Two strips at a base's corner (#31078) ----------------------------------------------
+
+    /// The square 0…20 × 0…20 on XY (its normal +z), the issue's base.
+    fn plate() -> Body {
+        let r = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
+            holes: vec![],
+        };
+        patch_region(&Plane::XY, &r).unwrap()
+    }
+
+    /// The plate with the quarter disc of radius 5 about (0, 0) cut away by a sketch arc: a
+    /// trimmed face, 400 − 25π/4, its corner (20, 20) and the edges there as the plate's.
+    fn bitten_plate() -> Body {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: FRAC_PI_2 }];
+        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None };
+        let out = crate::trim(&plate(), &cut, Vec3::new(15.0, 15.0, 0.0)).unwrap();
+        assert!(rel(area(&out), 400.0 - 6.25 * PI) < 1e-6, "{}", area(&out));
+        out
+    }
+
+    /// `base` with law strips off its edges x = 20 (`a`°, `la` long) and y = 20 (`b`°, `lb`
+    /// long), leaving a gap between them at the corner (20, 20, 0).
+    fn with_strips(base: &Body, a: f64, la: f64, b: f64, lb: f64) -> Body {
+        let one = extend_surface(base, &[Vec3::new(20.0, 10.0, 0.0)], &law(a, ExtendLimit::Distance(la))).unwrap();
+        extend_surface(&one, &[Vec3::new(10.0, 20.0, 0.0)], &law(b, ExtendLimit::Distance(lb))).unwrap()
+    }
+
+    /// The middle of the end edge at (20, 20, 0) of the strip off x = 20 (`deg`°, `len` long).
+    fn end_on_x(deg: f64, len: f64) -> Vec3 {
+        let t = deg.to_radians();
+        Vec3::new(20.0 + 0.5 * len * t.det_cos(), 20.0, 0.5 * len * t.det_sin())
+    }
+
+    /// The middle of the end edge at (20, 20, 0) of the strip off y = 20 (`deg`°, `len` long).
+    fn end_on_y(deg: f64, len: f64) -> Vec3 {
+        let t = deg.to_radians();
+        Vec3::new(20.0, 20.0 + 0.5 * len * t.det_cos(), 0.5 * len * t.det_sin())
+    }
+
+    fn at_each_other() -> ExtendOptions<'static> {
+        at_each_other_in(ExtendMode::Natural)
+    }
+
+    fn at_each_other_in(mode: ExtendMode) -> ExtendOptions<'static> {
+        with(mode, ExtendLimit::EachOther, true)
+    }
+
+    /// The continuations that keep a plane on itself (all but law).
+    const CONTINUED: [ExtendMode; 3] = [ExtendMode::Natural, ExtendMode::Tangent, ExtendMode::Curvature];
+
+    /// The issue's sheet with a third strip off y = 0 (15°, 8 long), the 30° strip between the
+    /// two others: 400 + 100 + 160 + 160.
+    fn three_strips() -> Body {
+        let s = with_strips(&plate(), 30.0, 5.0, 15.0, 8.0);
+        extend_surface(&s, &[Vec3::new(10.0, 0.0, 0.0)], &law(15.0, ExtendLimit::Distance(8.0))).unwrap()
+    }
+
+    /// The area of face `f` of `b` alone.
+    fn face_area(b: &Body, f: usize) -> f64 {
+        area(&crate::surfaces::taken(b, b.record(), &[(f, false)]).unwrap())
+    }
+
+    fn point_of(v: &brep::Vertex) -> Vec3 {
+        Vec3::new(v.point[0], v.point[1], v.point[2])
+    }
+
+    /// The edges faces `f` and `g` of `b` share, each with its two ends.
+    fn joints(b: &Body, f: usize, g: usize) -> Vec<(usize, [Vec3; 2])> {
+        let r = b.record();
+        r.edges.iter().enumerate().filter(|(_, e)| meets(e, f, g)).map(|(i, e)| (i, e.vertices.map(|v| point_of(&r.vertices[v as usize])))).collect()
+    }
+
+    /// The edges of face `f`'s loops (record indices), each once.
+    fn face_edges(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
+        r.faces[f]
+            .loops
+            .iter()
+            .filter_map(|l| match l {
+                brep::Loop::Edges { edges } => Some(edges.iter().map(|u| u.edge as usize)),
+                brep::Loop::Vertex { .. } => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    fn has_vertex(b: &Body, p: Vec3, tol: f64) -> bool {
+        b.record().vertices.iter().any(|v| point_of(v).dist(p) < tol)
+    }
+
+    /// The middles of the boundary edges of `b` that end at `corner`: two strips' end edges there.
+    fn ends_at(b: &Body, corner: Vec3) -> Vec<Vec3> {
+        let r = b.record();
+        (0..r.edges.len())
+            .filter(|&i| {
+                let e = &r.edges[i];
+                e.uses.len() == 1 && e.vertices.iter().any(|v| point_of(&r.vertices[*v as usize]).dist(corner) < 1e-6)
+            })
+            .map(|i| edge_middle(r, i).unwrap())
+            .collect()
+    }
+
+    /// The issue's sheet: the end edge of the 30° strip at the base's corner (20, 20) pushed 5
+    /// by a distance. The base can't grow past its edge y = 20 (the 15° strip stands on it), and
+    /// its corner there (90°) turns away from the strip's side: the strip grows alone, its plane
+    /// continued 5 in y, 5 × 5 more, its seam side running on free along the base's edge line
+    /// x = 20, z = 0 to y = 25: one edge more (the side past the corner). The base and the 15°
+    /// strip are untouched. Untrimmed and trimmed bases alike.
+    #[test]
+    fn a_strips_end_edge_at_the_base_corner_extends_alone() {
+        let (c30, c15, s15) = (30f64.to_radians().det_cos(), 15f64.to_radians().det_cos(), 15f64.to_radians().det_sin());
+        for (base, base_area) in [(plate(), 400.0), (bitten_plate(), 400.0 - 6.25 * PI)] {
+            let s = with_strips(&base, 30.0, 5.0, 15.0, 8.0);
+            assert_eq!(s.face_count(), 3);
+            let before = base_area + 100.0 + 160.0;
+            assert!(rel(area(&s), before) < 1e-6, "{}", area(&s));
+            for mode in CONTINUED {
+                // A plane continues as itself in every mode.
+                let out = extend_surface(&s, &[end_on_x(30.0, 5.0)], &with(mode, ExtendLimit::Distance(5.0), true)).unwrap();
+                assert!(rel(area(&out), before + 25.0) < 1e-6, "{mode:?}: {}", area(&out));
+            }
+            let out = extend_surface(&s, &[end_on_x(30.0, 5.0)], &natural(5.0)).unwrap();
+            assert!(rel(area(&out), before + 25.0) < 1e-6, "{} vs {}", area(&out), before + 25.0);
+            assert_eq!((out.face_count(), edges(&out)), (3, edges(&s) + 1));
+            // The side past the corner, on the base's edge line, is the strip's.
+            let strip = out.face_at(Vec3::new(20.0 + 2.5 * c30, 22.5, 1.25), 1e-6).unwrap();
+            assert_eq!(out.face_at(Vec3::new(20.0, 22.5, 0.0), 1e-6), Some(strip));
+            assert!(rel(face_area(&out, strip), 125.0) < 1e-9, "{}", face_area(&out, strip));
+            let floor = out.face_at(Vec3::new(10.0, 10.0, 0.0), 1e-6).unwrap();
+            assert!(rel(face_area(&out, floor), base_area) < 1e-6);
+            let other = out.face_at(Vec3::new(10.0, 20.0 + 4.0 * c15, 4.0 * s15), 1e-6).unwrap();
+            assert!(rel(face_area(&out, other), 160.0) < 1e-9);
+            let bb = measure(&out).unwrap().bbox;
+            assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 2.5).abs() < 1e-9, "{bb:?}");
+        }
+    }
+
+    /// Refused by a distance, each with its reason:
+    /// - past a re-entrant corner of the base (an L, strips off the two edges at its inner corner
+    ///   (10, 10), one 30° up and one 30° down so they don't cross): the side would run on across
+    ///   the base;
+    /// - a 0° strip, tangent to the base, which would have to grow with it past its edge under the
+    ///   other strip;
+    /// - the second strip flat (0°, in the base's plane): the side would run on along its end edge;
+    /// - a face in the base's plane beyond the corner (the square 0…30 × 20…40 sewn to the base's
+    ///   edge y = 20 in place of the second strip): the base turns away, but the side would run on
+    ///   across that face (the corner lies on its edge);
+    /// - both strips' end edges at the corner at once, or one after the other: their extensions
+    ///   cross (that is extending them at each other).
+    #[test]
+    fn a_strips_end_edge_past_a_corner_refused() {
+        let refused = |b: &Body, at: &[Vec3], why: &str| {
+            let e = extend_surface(b, at, &natural(5.0)).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        let (l, inner) = l_with_strips();
+        refused(&l, &[inner[0]], "re-entrant");
+        refused(&with_strips(&plate(), 0.0, 5.0, 15.0, 8.0), &[Vec3::new(22.5, 20.0, 0.0)], "tangent");
+        refused(&with_strips(&plate(), 30.0, 5.0, 0.0, 8.0), &[end_on_x(30.0, 5.0)], "along an edge");
+        let far = {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 20.0), Vec2::new(30.0, 20.0), Vec2::new(30.0, 40.0), Vec2::new(0.0, 40.0)]),
+                holes: vec![],
+            };
+            let h = patch_region(&Plane::XY, &r).unwrap();
+            let both = crate::stitch(&[&plate(), &h], 0.0).unwrap();
+            assert_eq!(both.face_count(), 2);
+            extend_surface(&both, &[Vec3::new(20.0, 10.0, 0.0)], &law(30.0, ExtendLimit::Distance(5.0))).unwrap()
+        };
+        refused(&far, &[end_on_x(30.0, 5.0)], "across");
+        let s = with_strips(&plate(), 30.0, 5.0, 15.0, 8.0);
+        refused(&s, &[end_on_x(30.0, 5.0), end_on_y(15.0, 8.0)], "each_other");
+        // The 15° strip first: it grows alone (5 × 8 more), its side running on along y = 20.
+        let first = extend_surface(&s, &[end_on_y(15.0, 8.0)], &natural(5.0)).unwrap();
+        assert!(rel(area(&first), 700.0) < 1e-6, "{}", area(&first));
+        refused(&first, &[end_on_x(30.0, 5.0)], "cross");
+    }
+
+    /// The 30° strip between two others (off y = 0 and y = 20, 15° each), both its end edges
+    /// pushed 5 in one go: its side runs on free past both corners, two edges more, 5 × 5 more at
+    /// each end: 820 + 50.
+    #[test]
+    fn a_strip_between_two_others_extends_past_both_corners() {
+        let s = three_strips();
+        assert!(rel(area(&s), 820.0) < 1e-6, "{}", area(&s));
+        let c30 = 30f64.to_radians().det_cos();
+        let ends = [end_on_x(30.0, 5.0), Vec3::new(20.0 + 2.5 * c30, 0.0, 1.25)];
+        let out = extend_surface(&s, &ends, &natural(5.0)).unwrap();
+        assert!(rel(area(&out), 870.0) < 1e-6, "{}", area(&out));
+        assert_eq!((out.face_count(), edges(&out)), (4, edges(&s) + 2));
+        assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+    }
+
+    /// The L 0…20 with the quarter 10…20 × 10…20 left out, strips off its edges at the inner
+    /// corner (10, 10): y = 10 (x 10…20) at 30°, x = 10 (y 10…20) at −30°, 5 long each, and the
+    /// middles of their end edges at that corner.
+    fn l_with_strips() -> (Body, [Vec3; 2]) {
+        let pts = [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0), (10.0, 20.0), (0.0, 20.0)];
+        let r = Region2 { outer: Loop2::polygon(&pts.map(|(x, y)| Vec2::new(x, y))), holes: vec![] };
+        let l = patch_region(&Plane::XY, &r).unwrap();
+        let one = extend_surface(&l, &[Vec3::new(15.0, 10.0, 0.0)], &law(30.0, ExtendLimit::Distance(5.0))).unwrap();
+        let two = extend_surface(&one, &[Vec3::new(10.0, 15.0, 0.0)], &law(-30.0, ExtendLimit::Distance(5.0))).unwrap();
+        let c30 = 30f64.to_radians().det_cos();
+        (two, [Vec3::new(10.0, 10.0 + 2.5 * c30, 1.25), Vec3::new(10.0 + 2.5 * c30, 10.0, -1.25)])
+    }
+
+    /// Up to each other: the 30° strip (5 long) and the 15° strip (8 long) at V = (20, 20, 0).
+    /// Their planes z = tan 30° (x − 20) and z = tan 15° (y − 20) meet on the line through V along
+    /// (cot 30°, cot 15°, 1). Each strip runs on in its plane past its end edge to that line: the
+    /// 30° strip by the triangle between its end edge (5 long), its far edge continued
+    /// (z = 2.5) and the line, 5² sin 30° / (2 tan 15°); the 15° strip by 8² sin 15° / (2 tan 30°).
+    /// The 15° strip is the shorter (its top 8 sin 15° = 2.07 < 2.5): the joint runs from V up to
+    /// P = (20 + 8 sin 15° / tan 30°, 20 + 8 cos 15°, 8 sin 15°), where the shorter strip's top
+    /// meets the line, and the taller runs on along the line to its own top
+    /// Q = (20 + 5 cos 30°, 20 + 2.5 / tan 15°, 2.5), a free edge from P. Three faces, ten edges and
+    /// eight vertices as before (each end edge gone; the joint and the free part of the line
+    /// new), the base unchanged. Either order of the picks; the bitten (trimmed) plate alike.
+    #[test]
+    fn two_strips_extended_at_each_other_meet_on_their_planes_line() {
+        let (a, b) = (30f64.to_radians(), 15f64.to_radians());
+        let grow_a = 25.0 * a.det_sin() / (2.0 * b.det_tan());
+        let grow_b = 64.0 * b.det_sin() / (2.0 * a.det_tan());
+        let v = Vec3::new(20.0, 20.0, 0.0);
+        let p = Vec3::new(20.0 + 8.0 * b.det_sin() / a.det_tan(), 20.0 + 8.0 * b.det_cos(), 8.0 * b.det_sin());
+        let q = Vec3::new(20.0 + 5.0 * a.det_cos(), 20.0 + 2.5 / b.det_tan(), 2.5);
+        for (base, base_area) in [(plate(), 400.0), (bitten_plate(), 400.0 - 6.25 * PI)] {
+            let s = with_strips(&base, 30.0, 5.0, 15.0, 8.0);
+            let picks = [end_on_x(30.0, 5.0), end_on_y(15.0, 8.0)];
+            let want = base_area + 260.0 + grow_a + grow_b;
+            // A plane continues as itself in every mode, and so does the cutting surface.
+            for mode in CONTINUED {
+                let out = extend_surface(&s, &picks, &at_each_other_in(mode)).unwrap();
+                assert!(rel(area(&out), want) < 1e-6, "{mode:?}: {} vs {want}", area(&out));
+            }
+            let out = extend_surface(&s, &picks, &at_each_other()).unwrap();
+            assert!(rel(area(&out), want) < 1e-6, "{} vs {want}", area(&out));
+            assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+            assert_eq!((out.face_count(), edges(&out), out.vertex_count()), (3, edges(&s), s.vertex_count()));
+            let fa = out.face_at(Vec3::new(20.0 + 2.5 * a.det_cos(), 10.0, 1.25), 1e-6).unwrap();
+            let fb = out.face_at(Vec3::new(10.0, 20.0 + 4.0 * b.det_cos(), 4.0 * b.det_sin()), 1e-6).unwrap();
+            let floor = out.face_at(Vec3::new(10.0, 10.0, 0.0), 1e-6).unwrap();
+            assert!(rel(face_area(&out, fa), 100.0 + grow_a) < 1e-9, "{}", face_area(&out, fa));
+            assert!(rel(face_area(&out, fb), 160.0 + grow_b) < 1e-9, "{}", face_area(&out, fb));
+            assert!(rel(face_area(&out, floor), base_area) < 1e-6);
+            let joint = joints(&out, fa, fb);
+            let [(_, [x, y])] = joint.as_slice() else { panic!("{joint:?}") };
+            assert!((x.dist(v) < 1e-9 && y.dist(p) < 1e-9) || (x.dist(p) < 1e-9 && y.dist(v) < 1e-9), "{x:?} {y:?}");
+            assert!(has_vertex(&out, q, 1e-9));
+            let bb = measure(&out).unwrap().bbox;
+            assert!((bb.max.y - q.y).abs() < 1e-9 && (bb.max.x - q.x).abs() < 1e-9 && (bb.max.z - 2.5).abs() < 1e-9, "{bb:?}");
+            // The strips are the faces they were, the base kept.
+            let h = out.history().unwrap();
+            assert_eq!(h.faces.iter().filter(|f| f.change == Change::Modified).count(), 2, "{h:?}");
+            assert_eq!(h.faces.iter().filter(|f| f.change == Change::Kept).count(), 1, "{h:?}");
+            let swapped = extend_surface(&s, &[picks[1], picks[0]], &at_each_other()).unwrap();
+            assert!(rel(area(&swapped), want) < 1e-6, "{}", area(&swapped));
+        }
+    }
+
+    /// Two strips of one height (30°, 5 long each) meet on the line x = y through V, the joint
+    /// running all the way from V to both tops, (20 + 5 cos 30°, 20 + 5 cos 30°, 2.5): each grows by
+    /// 5² sin 30° / (2 tan 30°), and the sheet has one edge and one vertex fewer (the two end edges
+    /// become the one joint).
+    #[test]
+    fn two_strips_of_one_height_meet_top_to_top() {
+        let a = 30f64.to_radians();
+        let s = with_strips(&plate(), 30.0, 5.0, 30.0, 5.0);
+        let out = extend_surface(&s, &[end_on_x(30.0, 5.0), end_on_y(30.0, 5.0)], &at_each_other()).unwrap();
+        let grow = 25.0 * a.det_sin() / (2.0 * a.det_tan());
+        assert!(rel(area(&out), 600.0 + 2.0 * grow) < 1e-6, "{}", area(&out));
+        assert_eq!((out.face_count(), edges(&out), out.vertex_count()), (3, edges(&s) - 1, s.vertex_count() - 1));
+        let top = Vec3::new(20.0 + 5.0 * a.det_cos(), 20.0 + 5.0 * a.det_cos(), 2.5);
+        assert!(has_vertex(&out, top, 1e-9));
+    }
+
+    /// Refused up to each other: one edge; the two end edges of one strip; end edges at different
+    /// corners; two faces that already meet at that corner (the walls of an L, their top edges
+    /// meeting at the crease); strips at a re-entrant corner of the base; strips whose surfaces
+    /// meet behind their end edges (the 15° strip turned to −30°, down: its plane
+    /// z = −tan 30° (y − 20) meets the 30° strip's on x − 20 = 20 − y, inside the 30° strip); a
+    /// 0° strip (tangent to the base, which would have to grow with it); the second strip flat
+    /// (0°: the first strip's side would run on along its end edge); a strip whose far edge
+    /// carries another strip (at the far end of its end edge, that strip would have to grow with
+    /// it); a law extension.
+    #[test]
+    fn extending_at_each_other_refused() {
+        let s = with_strips(&plate(), 30.0, 5.0, 15.0, 8.0);
+        let refused = |b: &Body, at: &[Vec3], opts: &ExtendOptions, why: &str| {
+            let e = extend_surface(b, at, opts).unwrap_err().to_string();
+            assert!(e.contains(why), "{why}: {e}");
+        };
+        let (x_end, y_end) = (end_on_x(30.0, 5.0), end_on_y(15.0, 8.0));
+        refused(&s, &[x_end], &at_each_other(), "takes two edges");
+        let x_start = Vec3::new(x_end.x, 0.0, x_end.z);
+        refused(&s, &[x_end, x_start], &at_each_other(), "on one face");
+        let y_start = Vec3::new(0.0, y_end.y, y_end.z);
+        refused(&s, &[x_start, y_start], &at_each_other(), "don't meet at a corner");
+        let l =
+            vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) }, Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) }];
+        let walls = crate::extrude_sheet(&Plane::XY, &[l], 0.0, 20.0).unwrap();
+        refused(&walls, &[Vec3::new(5.0, 0.0, 20.0), Vec3::new(10.0, 5.0, 20.0)], &at_each_other(), "already meet");
+        let (l, inner) = l_with_strips();
+        refused(&l, &inner, &at_each_other(), "re-entrant");
+        let apart = with_strips(&plate(), 30.0, 5.0, -30.0, 8.0);
+        refused(&apart, &[x_end, end_on_y(-30.0, 8.0)], &at_each_other(), "behind their end edges");
+        refused(&with_strips(&plate(), 0.0, 5.0, 15.0, 8.0), &[Vec3::new(22.5, 20.0, 0.0), y_end], &at_each_other(), "tangent");
+        refused(&with_strips(&plate(), 30.0, 5.0, 0.0, 8.0), &[x_end, end_on_y(0.0, 8.0)], &at_each_other(), "along an edge");
+        let c30 = 30f64.to_radians().det_cos();
+        let topped = extend_surface(&s, &[Vec3::new(20.0 + 5.0 * c30, 10.0, 2.5)], &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
+        refused(&topped, &[x_end, y_end], &at_each_other(), "grow with it");
+        let by_law = ExtendOptions { mode: ExtendMode::Law, limit: ExtendLimit::EachOther, neighbours: true, angle: 0.0 };
+        refused(&s, &[x_end, y_end], &by_law, "law extension");
+    }
+
+    /// A strip met at both its corners: the 30° strip between the 15° strips off y = 20 and
+    /// y = 0, extended at each other with the one, then (trimmed now, along the first meeting
+    /// line) with the other at its second corner (20, 0, 0). By the symmetry y → 20 − y each
+    /// corner adds the same two triangles: 820 + 2 (5² sin 30° / (2 tan 15°) + 8² sin 15° /
+    /// (2 tan 30°)), four faces.
+    #[test]
+    fn a_strip_meets_two_others_at_both_its_corners() {
+        let (a, b) = (30f64.to_radians(), 15f64.to_radians());
+        let grow = 25.0 * a.det_sin() / (2.0 * b.det_tan()) + 64.0 * b.det_sin() / (2.0 * a.det_tan());
+        let s = three_strips();
+        let one = extend_surface(&s, &[end_on_x(30.0, 5.0), end_on_y(15.0, 8.0)], &at_each_other()).unwrap();
+        assert!(rel(area(&one), 820.0 + grow) < 1e-6, "{}", area(&one));
+        let second = [Vec3::new(20.0 + 2.5 * a.det_cos(), 0.0, 1.25), Vec3::new(20.0, -4.0 * b.det_cos(), 4.0 * b.det_sin())];
+        let two = extend_surface(&one, &second, &at_each_other()).unwrap();
+        assert!(rel(area(&two), 820.0 + 2.0 * grow) < 1e-6, "{}", area(&two));
+        assert_eq!(two.face_count(), 4);
+        assert!(crate::validity(&two).ok(), "{:?}", crate::validity(&two));
+    }
+
+    /// The biquadratic sheet over 0…20 × 0…20 with heights z_ij = [[0, 1, 0], [1, 4, 1],
+    /// [0, 1, 0]] at (10 i, 10 j): 1.5 high in the middle, its edges x = 20 and y = 20 the arcs
+    /// z = 2t(1 − t) (t = y / 20 and x / 20), its corner (20, 20, 0).
+    fn dome() -> Body {
+        let z = [[0.0, 1.0, 0.0], [1.0, 4.0, 1.0], [0.0, 1.0, 0.0]];
+        let mut points = Vec::new();
+        for j in 0..3 {
+            for (i, row) in z.iter().enumerate() {
+                points.push(Vec3::new(10.0 * i as f64, 10.0 * j as f64, row[j]));
+            }
+        }
+        let knots = [vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+        let surface = solidcraft_geom::bspline::NurbsSurface::new([2, 2], knots, &points, &[1.0; 9]).unwrap();
+        crate::nurbs_sheet(&surface).unwrap()
+    }
+
+    /// The dome's height at (x, y) (its Bernstein form).
+    fn dome_z(x: f64, y: f64) -> f64 {
+        let z = [[0.0, 1.0, 0.0], [1.0, 4.0, 1.0], [0.0, 1.0, 0.0]];
+        let bern = |t: f64| [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+        let (bu, bv) = (bern(x / 20.0), bern(y / 20.0));
+        (0..3).flat_map(|i| (0..3).map(move |j| (i, j))).map(|(i, j)| bu[i] * bv[j] * z[i][j]).sum()
+    }
+
+    /// Curved strips at each other on a curved base: law strips (30°, 5 long; 15°, 8 long) off
+    /// the edges `x_edge` and `y_edge` of `base`, which meet at `corner`, extended at each other.
+    /// The sheet is valid, three faces, larger than before; the two strips share one edge, ending
+    /// at the corner, every point of which lies on both strips and on each strip's own surface
+    /// continued (the strip alone extended 20 past its end edge, as `mode` continues it), and
+    /// every point of the strips' edges lies on its own surface continued. By a distance, the
+    /// first strip's end edge alone grows that strip, one edge more.
+    fn curved_strips_meet(base: &Body, x_edge: Vec3, y_edge: Vec3, corner: Vec3, mode: ExtendMode) {
+        let one = extend_surface(base, &[x_edge], &law(30.0, ExtendLimit::Distance(5.0))).unwrap();
+        let s = extend_surface(&one, &[y_edge], &law(15.0, ExtendLimit::Distance(8.0))).unwrap();
+        let picks = ends_at(&s, corner);
+        assert_eq!(picks.len(), 2, "{picks:?}");
+        // By a distance, the first strip's end edge alone: it grows, its side free past the corner.
+        let alone = extend_surface(&s, &picks[..1], &with(mode, ExtendLimit::Distance(2.0), true)).unwrap();
+        assert_eq!((alone.face_count(), edges(&alone)), (3, edges(&s) + 1));
+        assert!(area(&alone) > area(&s) && crate::validity(&alone).ok(), "{:?}", crate::validity(&alone));
+        let out = extend_surface(&s, &picks, &at_each_other_in(mode)).unwrap();
+        assert!(crate::validity(&out).ok(), "{:?}", crate::validity(&out));
+        assert_eq!(out.face_count(), 3);
+        assert!(area(&out) > area(&s), "{} vs {}", area(&out), area(&s));
+        let tol = 10.0 * out.tolerance();
+        let mut now = Vec::new();
+        let mut own = Vec::new();
+        for pick in &picks {
+            let f = s.face_at(*pick, 1e-6).unwrap();
+            let inside = crate::surface_untrim::face_point(&s, f).unwrap();
+            now.push(out.face_at(inside, 1e-6).unwrap());
+            let alone = crate::surfaces::taken(&s, s.record(), &[(f, false)]).unwrap();
+            own.push(extend_surface(&alone, &[*pick], &with(mode, ExtendLimit::Distance(20.0), true)).unwrap());
+        }
+        let joint = joints(&out, now[0], now[1]);
+        let [(j, ends)] = joint.as_slice() else { panic!("{joint:?}") };
+        assert!(ends.iter().any(|e| e.dist(corner) < tol), "{ends:?} vs {corner:?}");
+        let r = out.record();
+        let edge = &r.edges[*j];
+        let curve = ExactCurve::read(edge.parameters()).unwrap();
+        let [t0, t1] = edge.interval;
+        let alone = |f: usize| crate::surfaces::taken(&out, r, &[(f, false)]).unwrap();
+        let (a, b) = (alone(now[0]), alone(now[1]));
+        for k in 0..=16 {
+            let p = curve.point(t0 + (t1 - t0) * k as f64 / 16.0).unwrap();
+            assert!(a.face_at(p, tol).is_some() && b.face_at(p, tol).is_some(), "{p:?}");
+            assert!(own[0].face_at(p, tol).is_some() && own[1].face_at(p, tol).is_some(), "{p:?}");
+        }
+        for (f, ext) in now.iter().zip(&own) {
+            for e in face_edges(r, *f) {
+                let edge = &r.edges[e];
+                let c = ExactCurve::read(edge.parameters()).unwrap();
+                let [t0, t1] = edge.interval;
+                for k in 0..=8 {
+                    let p = c.point(t0 + (t1 - t0) * k as f64 / 8.0).unwrap();
+                    assert!(ext.face_at(p, tol).is_some(), "face {f}, edge {e}: {p:?}");
+                }
+            }
+        }
+    }
+
+    /// The dome untrimmed: strips off its arcs x = 20 and y = 20, meeting at (20, 20, 0), each
+    /// continued naturally, tangent and keeping its curvature.
+    #[test]
+    fn curved_strips_on_a_spline_base_meet_at_each_other() {
+        for mode in CONTINUED {
+            curved_strips_meet(&dome(), Vec3::new(20.0, 10.0, 0.5), Vec3::new(10.0, 20.0, 0.5), Vec3::new(20.0, 20.0, 0.0), mode);
+        }
+    }
+
+    /// The quarter cylinder strip (radius 10, heights 0…20): a cone strip off its top arc and a
+    /// plane strip off its straight side at 90°, meeting at (0, 10, 20).
+    #[test]
+    fn strips_on_a_cylinder_meet_at_each_other() {
+        let top = Vec3::new(10.0 * FRAC_PI_4.det_cos(), 10.0 * FRAC_PI_4.det_sin(), 20.0);
+        for mode in CONTINUED {
+            curved_strips_meet(&cylinder_strip(FRAC_PI_2), top, Vec3::new(0.0, 10.0, 10.0), Vec3::new(0.0, 10.0, 20.0), mode);
+        }
+    }
+
+    /// The dome trimmed at x = 17 (a trimmed edge, no side of its surface's box): strips off that
+    /// edge and off y = 20, meeting at (17, 20, 2 · 0.85 · 0.15).
+    #[test]
+    fn curved_strips_on_a_trimmed_spline_base_meet_at_each_other() {
+        let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(17.0, 0.0, 0.0), Vec3::X).unwrap());
+        let trimmed = crate::trim(&dome(), &cut, Vec3::new(5.0, 10.0, dome_z(5.0, 10.0))).unwrap();
+        let corner = Vec3::new(17.0, 20.0, dome_z(17.0, 20.0));
+        assert!((corner.z - 2.0 * 0.85 * 0.15).abs() < 1e-12);
+        curved_strips_meet(&trimmed, Vec3::new(17.0, 10.0, dome_z(17.0, 10.0)), Vec3::new(8.5, 20.0, dome_z(8.5, 20.0)), corner, ExtendMode::Natural);
     }
 
     /// Hostile and unsupported requests are refused, never panic.

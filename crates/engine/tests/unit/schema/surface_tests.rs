@@ -378,6 +378,11 @@ fn surface_extend_and_trim_contracts_and_replies() {
         let params = json!({"body": "Sheet", "tool": tool, "keep": [2, 1, 0]});
         assert!(conforms(trim_schema, trim_schema, &params), "{params}");
     }
+    // Two faces extended at each other: `up_to` is the word `each_other`, with two edges.
+    let extend_schema = input_schema_for::<SurfaceExtendParams>();
+    let extend_schema = extend_schema.as_value();
+    let params = json!({"body": "Sheet", "edges": [[22, 20, 1], [20, 24, 1]], "up_to": "each_other"});
+    assert!(conforms(extend_schema, extend_schema, &params), "{params}");
     assert_strict_keeps_todays_errors(&[
         ("surface.extend", json!({})),
         ("surface.extend", json!({"body": 3})),
@@ -395,6 +400,8 @@ fn surface_extend_and_trim_contracts_and_replies() {
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "wavy"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": {"body": 3}}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "bounds", "mode": "tangent"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0]], "up_to": "each_other"}),
+            json!({"body": "Sheet", "edges": [[10, 5, 0], [5, 10, 0]], "up_to": "each_other", "mode": "law"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "angle": "10 deg"}),
             json!({"body": "Sheet", "edges": [[10, 5, 0]], "distance": 5, "mode": "law", "angle": "5 mm"}),
         ],
