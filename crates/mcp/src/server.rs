@@ -270,10 +270,13 @@ that the design follows its parameters, `check_parameters {\"set\": {name: value
 back (errors, cylinder axes), or change them in one `batch` with `coalesce_parameters: true` (one rebuild), `measure`, \
 then set them back the same way before saving.\n\n\
 Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
-saving, run `inspect.interference {}` on what you built (`inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks \
-the bodies you added or moved against the rest; a step's delta hint names them), and fix or declare every overlap: an \
-unintended one is a mistake (move, resize or combine the bodies), and one that is meant to be there is declared with \
-its reason, `exclude_pairs: [[a, b, \"why\"]]`.\n\n\
+saving, run the full `inspect.interference {}` and fix or declare every overlap: an unintended one is a mistake (move, \
+resize or combine the bodies), and one that is meant to be there is declared with its reason, \
+`exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
+the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
+others against each other, so it does not replace the full check. A result with entries in `unchecked`, \
+`budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
+another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
@@ -319,10 +322,13 @@ did not touch. Sizes and positions of holes and bosses come from `body_topology`
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
 Fit: you cannot judge fit from pictures. After building a part of two or more bodies, and before a screenshot or \
-saving, run `inspect.interference {}` on what you built (`inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks \
-the bodies you added or moved against the rest; a step's delta hint names them), and fix or declare every overlap: an \
-unintended one is a mistake (move, resize or combine the bodies), and one that is meant to be there is declared with \
-its reason, `exclude_pairs: [[a, b, \"why\"]]`.\n\n\
+saving, run the full `inspect.interference {}` and fix or declare every overlap: an unintended one is a mistake (move, \
+resize or combine the bodies), and one that is meant to be there is declared with its reason, \
+`exclude_pairs: [[a, b, \"why\"]]`. Between steps, `inspect.interference {\"bodies\": [...], \"against\": \"*\"}` checks only \
+the bodies a step added or moved against the rest (a call made with `delta: true` names them in its hint), never two \
+others against each other, so it does not replace the full check. A result with entries in `unchecked`, \
+`budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
+another way or say which were not checked.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
