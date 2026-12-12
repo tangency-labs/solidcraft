@@ -978,6 +978,9 @@ fn sync_doc_inner(
             let slots = d.feature(feat).map(|f| f.body_name_slots(built.len())).unwrap_or_default();
             built.iter().map(|name| (*name).to_string()).zip(slots).collect()
         };
+        // A suppressed feature builds nothing, so the names it kept may now be the names of bodies
+        // another feature builds: those are not this link's to move or to re-place (#30982).
+        let by_slot = by_slot.into_iter().filter(|(name, _)| state.is_none_or(|st| st.body(name).is_none_or(|b| b.feature == feat))).collect();
         (built, by_slot)
     };
     let (built, by_slot) = slots_for(d, feature, source.bodies.len());
