@@ -10324,6 +10324,162 @@ fn a_stretched_ball_moved_far_out_keeps_its_volume_and_area() {
     }
 }
 
+/// The top of a pin of radius 3 rounded by a fillet of radius 2, cut at the fillet's ends, turned
+/// by `turn` (rows) and moved by `shift`, as a CAD system writes such a fillet: the fillet a
+/// closed rational B-spline face (9 × 3 net, u round the axis from the meridian through +x, v up
+/// the quarter circle of radius 2 about (1, 0, 0) from (3, 0, 0) to (1, 0, 2)), a spindle torus
+/// of major radius 1 and minor radius 2; a plane disk of radius 3 below and one of radius 1 on
+/// top. Three faces, three edges (the two circles and the fillet's seam along the u = 0
+/// meridian) and two vertices, one on each circle at the seam.
+fn spindle_fillet_cap_file(turn: [[f64; 3]; 3], shift: [f64; 3]) -> String {
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let round = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, s2),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, s2),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, s2),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, s2),
+        (1.0, 0.0, 1.0),
+    ];
+    // (distance from the axis, height, weight) of the quarter circle's control points.
+    let quarter = [(3.0, 0.0, 1.0), (3.0, 2.0, s2), (1.0, 2.0, 1.0)];
+    let at = |p: [f64; 3]| {
+        let mut q = [0.0; 3];
+        for (i, row) in turn.iter().enumerate() {
+            q[i] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + shift[i];
+        }
+        q
+    };
+    let towards = |p: [f64; 3]| {
+        let mut q = [0.0; 3];
+        for (i, row) in turn.iter().enumerate() {
+            q[i] = row[0] * p[0] + row[1] * p[1] + row[2] * p[2];
+        }
+        q
+    };
+    let mut lines = Vec::<String>::new();
+    let mut add = |s: String| -> usize {
+        lines.push(s);
+        lines.len()
+    };
+    let point = |q: [f64; 3]| format!("CARTESIAN_POINT('',({:.17},{:.17},{:.17}))", q[0], q[1], q[2]);
+    let direction = |q: [f64; 3]| format!("DIRECTION('',({:.17},{:.17},{:.17}))", q[0], q[1], q[2]);
+    let mut ids = vec![vec![0usize; 3]; 9];
+    for (i, &(cx, cy, _)) in round.iter().enumerate().take(8) {
+        for (j, &(r, z, _)) in quarter.iter().enumerate() {
+            ids[i][j] = add(point(at([r * cx, r * cy, z])));
+        }
+    }
+    ids[8] = ids[0].clone();
+    let refs = |row: &[usize]| row.iter().map(|k| format!("#{k}")).collect::<Vec<_>>().join(",");
+    let weights = |wu: f64| quarter.iter().map(|&(_, _, wv)| format!("{:.17}", wu * wv)).collect::<Vec<_>>().join(",");
+    let net = ids.iter().map(|row| format!("({})", refs(row))).collect::<Vec<_>>().join(",");
+    let net_w = round.iter().map(|&(_, _, wu)| format!("({})", weights(wu))).collect::<Vec<_>>().join(",");
+    let surface = add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({net}),.UNSPECIFIED.,.U.,.F.,.U.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,3),(0.,0.25,0.5,0.75,1.),(0.,1.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({net_w}))REPRESENTATION_ITEM('')SURFACE())"
+    ));
+    let (z_dir, x_dir) = (add(direction(towards([0.0, 0.0, 1.0]))), add(direction(towards([1.0, 0.0, 0.0]))));
+    let mut placement = |height: f64| -> usize {
+        let centre = add(point(at([0.0, 0.0, height])));
+        add(format!("AXIS2_PLACEMENT_3D('',#{centre},#{z_dir},#{x_dir})"))
+    };
+    let (low, high) = (placement(0.0), placement(2.0));
+    let (bottom_circle, top_circle) = (add(format!("CIRCLE('',#{low},3.)")), add(format!("CIRCLE('',#{high},1.)")));
+    let (bottom_plane, top_plane) = (add(format!("PLANE('',#{low})")), add(format!("PLANE('',#{high})")));
+    let (v_low, v_high) = (add(format!("VERTEX_POINT('',#{})", ids[0][0])), add(format!("VERTEX_POINT('',#{})", ids[0][2])));
+    let bottom_edge = add(format!("EDGE_CURVE('',#{v_low},#{v_low},#{bottom_circle},.T.)"));
+    let top_edge = add(format!("EDGE_CURVE('',#{v_high},#{v_high},#{top_circle},.T.)"));
+    let meridian = add(format!(
+        "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.U.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
+        refs(&ids[0]),
+        weights(1.0)
+    ));
+    let ctx2 = add("(GEOMETRIC_REPRESENTATION_CONTEXT(2)PARAMETRIC_REPRESENTATION_CONTEXT()REPRESENTATION_CONTEXT('2D SPACE',''))".into());
+    let mut pcurve = |u: f64| -> usize {
+        let a = add(format!("CARTESIAN_POINT('',({u:.1},0.))"));
+        let b = add(format!("CARTESIAN_POINT('',({u:.1},1.))"));
+        let line = add(format!("B_SPLINE_CURVE_WITH_KNOTS('',1,(#{a},#{b}),.UNSPECIFIED.,.F.,.F.,(2,2),(0.,1.),.UNSPECIFIED.)"));
+        let rep = add(format!("DEFINITIONAL_REPRESENTATION('',(#{line}),#{ctx2})"));
+        add(format!("PCURVE('',#{surface},#{rep})"))
+    };
+    let (p0, p1) = (pcurve(0.0), pcurve(1.0));
+    let seam = add(format!("SEAM_CURVE('',#{meridian},(#{p0},#{p1}),.CURVE_3D.)"));
+    let seam_edge = add(format!("EDGE_CURVE('',#{v_low},#{v_high},#{seam},.T.)"));
+    // The fillet's loop runs round its parameter square: along the bottom circle, up the seam,
+    // back along the top circle and down the seam.
+    let fillet_loop = [(bottom_edge, true), (seam_edge, true), (top_edge, false), (seam_edge, false)]
+        .map(|(e, forward)| add(format!("ORIENTED_EDGE('',*,*,#{e},{})", if forward { ".T." } else { ".F." })));
+    let fillet_loop = add(format!("EDGE_LOOP('',({}))", refs(&fillet_loop)));
+    let fillet_bound = add(format!("FACE_OUTER_BOUND('',#{fillet_loop},.T.)"));
+    let fillet = add(format!("ADVANCED_FACE('',(#{fillet_bound}),#{surface},.T.)"));
+    let mut disk = |edge: usize, plane: usize, up: bool| -> usize {
+        let used = add(format!("ORIENTED_EDGE('',*,*,#{edge},{})", if up { ".T." } else { ".F." }));
+        let edge_loop = add(format!("EDGE_LOOP('',(#{used}))"));
+        let bound = add(format!("FACE_OUTER_BOUND('',#{edge_loop},.T.)"));
+        add(format!("ADVANCED_FACE('',(#{bound}),#{plane},{})", if up { ".T." } else { ".F." }))
+    };
+    let (bottom, top) = (disk(bottom_edge, bottom_plane, false), disk(top_edge, top_plane, true));
+    let shell = add(format!("CLOSED_SHELL('',(#{fillet},#{bottom},#{top}))"));
+    let solid = add(format!("MANIFOLD_SOLID_BREP('cap',#{shell})"));
+    let u1 = add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))".into());
+    let u2 = add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))".into());
+    let u3 = add("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))".into());
+    let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(4.E-5),#{u1},'distance_accuracy_value','confusion accuracy')"));
+    let ctx = add(format!(
+        "(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc}))GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3}))REPRESENTATION_CONTEXT('c','3D'))"
+    ));
+    add(format!("ADVANCED_BREP_SHAPE_REPRESENTATION('cap',(#{solid}),#{ctx})"));
+    let body: String = lines.iter().enumerate().map(|(i, s)| format!("#{}={s};\n", i + 1)).collect();
+    format!(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('t'),'2;1');\nFILE_NAME('t.step','2026-01-01T00:00:00',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN'));\nENDSEC;\nDATA;\n{body}ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+}
+
+/// #30704: a spindle-torus fillet (major radius 1 < minor radius 2) written as a closed rational
+/// B-spline face, the kind the 80-hole plate's fillets are, reads back with the file's own
+/// topology, three faces, three edges and two vertices, in the body and in the kernel's record,
+/// however it is turned or wherever it sits, and with its volume and area. A spindle torus is
+/// read as a general revolution, not a torus; before, that revolution started on a half-plane
+/// fixed by the axis alone, so seam completion cut the fillet a second time where it crossed
+/// that half-plane (one more edge and vertex each, as on the plate's 80 fillets).
+///
+/// The solid is the quarter circle z = 2 sin t, ρ = 1 + 2 cos t (t from 0 to π/2) turned about
+/// the axis, between the planes z = 0 and z = 2. Its volume is π ∫ ρ² dz over z in [0, 2] with
+/// ρ = 1 + √(4 − z²): π ∫ (5 − z² + 2√(4 − z²)) dz = π (10 − 8/3) + 2π · π = 22π/3 + 2π², the
+/// last integral a quarter of the disk of radius 2. Its area is the fillet's ∫ 2πρ · 2 dt =
+/// 4π (π/2 + 2) = 2π² + 8π plus the disks' 9π and π: 2π² + 18π. Only the outer part of the
+/// spindle torus is used (t ≤ π/2 < 2π/3, where the tube crosses the axis), so no part of the
+/// solid is counted twice.
+#[test]
+fn a_spindle_torus_fillet_keeps_the_files_edges_and_vertices() {
+    use std::f64::consts::PI;
+    let (volume, area) = (22.0 * PI / 3.0 + 2.0 * PI * PI, 2.0 * PI * PI + 18.0 * PI);
+    let s2 = std::f64::consts::FRAC_1_SQRT_2;
+    let none = [0.0; 3];
+    let issue = [[0.6, -0.224, 0.768], [0.8, 0.168, -0.576], [0.0, 0.96, 0.28]];
+    let cases = [
+        ("as built", [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], none),
+        ("seam turned 45°", [[s2, -s2, 0.0], [s2, s2, 0.0], [0.0, 0.0, 1.0]], none),
+        ("the issue's turn", issue, none),
+        ("the issue's turn, moved far out", issue, [1.0e5, -2.0e5, 5.0e4]),
+    ];
+    for (name, turn, shift) in cases {
+        let imported = step_import(&spindle_fillet_cap_file(turn, shift)).unwrap();
+        assert_eq!(imported.bodies.len(), 1, "{name}: {:?}", imported.warnings);
+        let body = &imported.bodies[0];
+        assert!(body.closed && body.refused.is_none(), "{name}: {:?}", imported.warnings);
+        let m = measure(&body.body).unwrap();
+        let record = body.body.record();
+        let kernel = (record.faces.len(), record.edges.len(), record.vertices.len());
+        assert_eq!((m.faces, m.edges, m.vertices, kernel), (3, 3, 2, (3, 3, 2)), "{name}: {:?}", imported.warnings);
+        assert!(rel(m.volume, volume) < 1e-9, "{name}: volume {} against {volume}", m.volume);
+        assert!(rel(m.area, area) < 1e-9, "{name}: area {} against {area}", m.area);
+    }
+}
+
 /// Oracle `77-fillet-variable-linear`: a linear variable fillet (2 → 5 mm along a 40 mm box edge)
 /// exports as a rational B-spline surface whose exact support is a tilted cone trimmed obliquely by
 /// the `x = 0` and `x = 40` end planes. Re-importing it recognises the cone cleanly with zero

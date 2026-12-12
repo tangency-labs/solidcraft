@@ -802,34 +802,20 @@ fn profile_nurbs(profile: &Curve, range: Option<[f64; 2]>) -> Option<(Vec<f64>, 
 }
 
 /// A revolution's frame: a point of the axis and the unit axis, x the radial direction of the
-/// profile's first control point off the axis (angle zero), y = axis × x.
+/// profile's first control point off the axis (angle zero), y = axis × x
+/// ([`forms::revolution_axes_of`]).
 ///
-/// Not upstream: the frame's point is the axis point nearest the profile's first
-/// control point, not the record's origin, and x is made square to the axis a second time.
-/// A record's origin is the foot of the world origin on the axis, which for a part placed far
-/// out lies far along the axis from the profile (206 000 mm for a ball moved to
-/// (1e5, -2e5, 5e4)): there the radial part of a control point's offset carries the rounding
-/// of the whole offset, x leans along the axis by about 1e-12, and every ring is pushed off the
-/// axis by that lean times the distance along it, leaving the poles a small circle.
+/// Not upstream: the frame is cad-geom's, which the app's forms of the same record use too, so
+/// the two agree. Its point is the axis point nearest the profile's first control point, not the
+/// record's origin, and x is made square to the axis a second time, so a revolution placed far
+/// from the world origin keeps its rings on its axis.
 fn revolution_frame(
     h: &[[f64; 4]],
     origin: [f64; 3],
     axis: [f64; 3],
 ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
-    let (o, k) = (v3(origin), v3(axis).normalized()?);
-    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
-    let along = h.first().map_or(0.0, |h| (point(h) - o).dot(k));
-    let o = if along.is_finite() { o + k * along } else { o };
-    let x = h.iter().find_map(|h| {
-        let d = point(h) - o;
-        let r = d - k * d.dot(k);
-        if r.len() > 1e-12 * (1.0 + d.len()) {
-            (r - k * r.dot(k)).normalized()
-        } else {
-            None
-        }
-    })?;
-    Some((o, x, k.cross(x), k))
+    let [o, x, y, k] = forms::revolution_axes_of(h, origin, axis)?;
+    Some((v3(o), v3(x), v3(y), v3(k)))
 }
 
 /// An edge's label and NURBS form: a circle about the axis of one of `frames` (the cylinder,
