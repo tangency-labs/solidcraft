@@ -438,10 +438,17 @@ fn face_of<'a>(st: &'a ModelState, at: Vec3, name: &Option<String>) -> Result<(&
         }
     }
     // A mesh body has no faces to pick: say so, rather than let the pick read as a miss (#11469).
-    if let Some(m) = st.bodies.iter().find(|b| lies_on_mesh(b, at)) {
-        return Err(bad(format!("no face at {at}: `{}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first", m.name)));
+    if let Some(why) = mesh_pick_refusal(st, at) {
+        return Err(bad(why));
     }
     Err(bad(format!("no face at {at}")))
+}
+
+/// Why a face pick at `at` finds nothing, where it lies on a mesh body: the body named, and the
+/// way out. None where no mesh body is there.
+pub fn mesh_pick_refusal(st: &ModelState, at: Vec3) -> Option<String> {
+    let m = st.bodies.iter().find(|b| lies_on_mesh(b, at))?;
+    Some(format!("no face at {at}: `{}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first", m.name))
 }
 
 /// Does `at` lie on the surface of a mesh body, within the pick tolerance? Only mesh bodies:
