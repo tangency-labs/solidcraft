@@ -4908,8 +4908,25 @@ impl Session {
             }
         }
         for (id, sketch) in updated {
+            // The copies the pattern no longer makes: a thin wall that followed them lets them go,
+            // as when the pattern itself is edited (#30887).
+            let gone: Vec<String> = self.doc.sketch(id).map_or_else(
+                |_| Vec::new(),
+                |old| {
+                    old.patterns
+                        .iter()
+                        .flat_map(|p| p.instances.iter().flat_map(|i| i.curves.iter()))
+                        .filter(|c| sketch.curve_index(c).is_none())
+                        .cloned()
+                        .collect()
+                },
+            );
             // design-only: a parameter edit rewrites the design's pattern-quantity sketches.
             *self.doc_mut().sketch_mut(id)? = sketch;
+            if !gone.is_empty() {
+                let gone: std::collections::HashSet<&str> = gone.iter().map(String::as_str).collect();
+                forget_thin_curves(&mut self.doc_mut().features, id, &gone);
+            }
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
@@ -7864,6 +7881,22 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *next_component_color_index == b.next_component_color_index
         && *plane_extents == b.plane_extents
         && *view_frame == b.view_frame
+}
+
+/// The thin extrudes on sketch `sketch` stop following the curves in `gone`, copies a pattern no
+/// longer makes, instead of failing on an unknown curve (#30887). A wall that would follow none
+/// keeps its curves, and its error names the one missing.
+pub(crate) fn forget_thin_curves(features: &mut [solidcraft_doc::Feature], sketch: u64, gone: &std::collections::HashSet<&str>) {
+    for f in features {
+        if let solidcraft_doc::FeatureKind::Extrude { sketch: on, thin: Some(thin), .. } = &mut f.kind
+            && on.0 == sketch
+        {
+            let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
+            if !kept.is_empty() {
+                thin.curves = kept;
+            }
+        }
+    }
 }
 
 /// Store `pins` (sketch, link, vertex name, edge name) on the links they name: a name the link
