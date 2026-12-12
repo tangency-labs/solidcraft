@@ -39,6 +39,7 @@ use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::brep::p1;
 use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p4::{delete_edge, DeleteEnv};
+use solidcore::topology::edgeuse::p1::{has_edge_face_gap, max_edge_face_gap};
 use solidcore::topology::face::p2::set_uv_domain;
 use solidcore::topology::topology::NotifyRecords;
 use solidcore::topology::{edge, vertex, EdgeId};
@@ -148,6 +149,44 @@ fn one_face_edges(b: &Brep) -> Vec<EdgeId> {
         .collect()
 }
 
+/// An edge's start and end points.
+fn ends(b: &Brep, e: EdgeId) -> (Point3, Point3) {
+    let (s, t) = edge::start_end_vertices(b, e).unwrap();
+    (
+        vertex::point(b, s.unwrap()).unwrap(),
+        vertex::point(b, t.unwrap()).unwrap(),
+    )
+}
+
+/// The body's `(faces, edges, vertices)`.
+fn counts(b: &Brep) -> (usize, usize, usize) {
+    (
+        p1::faces(b, None).unwrap().len(),
+        p1::edges(b, None).unwrap().len(),
+        p1::vertices(b, None).unwrap().len(),
+    )
+}
+
+/// The largest ratio of a loop edge use's edge/face gap (its distance to the face's surface)
+/// to its edge's tolerance, over the edge uses that have one (the loop edge uses).
+fn largest_gap_over_tolerance(k: &Kernel, b: &mut Brep) -> f64 {
+    let uses: Vec<_> = b.edgeuses().iter().map(|(id, _)| id).collect();
+    let mut largest: f64 = 0.0;
+    for eu in uses {
+        let Some(e) = b.edgeuse(eu).unwrap().edge else {
+            continue;
+        };
+        if !has_edge_face_gap(b, eu).unwrap() {
+            continue;
+        }
+        let gap = max_edge_face_gap(k, b, eu, true).unwrap().unwrap();
+        let tolerance = b.edge(e).unwrap().tolerance;
+        assert!(gap.gap_3d >= 0.0, "{eu:?}: gap {}", gap.gap_3d);
+        largest = largest.max(gap.gap_3d / tolerance);
+    }
+    largest
+}
+
 fn volume(k: &Kernel, b: &mut Brep) -> f64 {
     let store = AttributeStore::default();
     let attrs = PropertyAttributes {
@@ -244,6 +283,12 @@ fn issue_26436_cleanup_keeps_the_seam_it_completes() {
                     is_manifold_solid(&b).unwrap(),
                     one_face_edges(&b).len(),
                     volume(&k, &mut b),
+                    counts(&b),
+                    largest_gap_over_tolerance(&k, &mut b),
+                    one_face_edges(&b)
+                        .into_iter()
+                        .map(|e| ends(&b, e))
+                        .collect::<Vec<_>>(),
                 )
             })
             .map_err(|e| e.to_string());
@@ -254,10 +299,38 @@ fn issue_26436_cleanup_keeps_the_seam_it_completes() {
     let (before, after) = finished
         .recv_timeout(std::time::Duration::from_secs(120))
         .expect("the clean-up ends");
-    let (solid, seams, v) = after.expect("the clean-up succeeds");
+    let (solid, seams, v, counts, gap, seam_ends) = after.expect("the clean-up succeeds");
     assert_eq!(before.0, 1, "the wall has its seam");
     assert!(solid, "a solid");
     assert_eq!(seams, 1, "the wall keeps one seam");
+    // A profile swept and capped: the wall and its two caps; the seam and the two rims; the
+    // seam's two ends. The clean-up has nothing to merge, so the body is the sweep's.
+    assert_eq!(counts, (3, 3, 2), "(faces, edges, vertices)");
+    // Every edge lies on its faces' surfaces within its tolerance, the seam put back among
+    // them: no edge/face gap is larger than its edge's tolerance.
+    assert!(
+        gap <= 1.0,
+        "largest edge/face gap over its edge's tolerance {gap}"
+    );
+    // The seam runs where the profile starts and ends, up the sweep: from its start, the
+    // midpoint of the first and last ring points, (20 cos 15°, 0), at z 0 to the same point at
+    // z 10. Its end is 1e-7 off the start in y, so a seam vertex at either lies within 1e-7,
+    // plus the rounding of coordinates of size 20 (some 1e-14).
+    let x = 20.0 * cos(core::f64::consts::PI / 12.0);
+    let [(s, t)] = seam_ends[..] else {
+        panic!("one seam: {seam_ends:?}")
+    };
+    let (low, high) = if s.z < t.z { (s, t) } else { (t, s) };
+    for (end, want) in [
+        (low, Point3::new(x, 0.0, 0.0)),
+        (high, Point3::new(x, 0.0, 10.0)),
+    ] {
+        let off = end.distance(want);
+        assert!(
+            off <= 1e-7 + 1e-12,
+            "seam end {end:?}, {off:e} off {want:?}"
+        );
+    }
     assert!(
         (v - before.1).abs() <= 1e-6 * before.1,
         "volume {v}, was {}",
