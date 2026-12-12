@@ -9,6 +9,7 @@ use crate::schema::sketch_modify::PatternResult;
 
 pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
     let cmd = if circular { "sketch.pattern.circular" } else { "sketch.pattern.rectangular" };
+    let sketch_id = super::sketch_store::target(s, p, cmd).ok();
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
         if sk.patterns.len() >= solidcraft_sketch::limits::max_constraints() {
             return Err(bad(cmd, "too many sketch patterns"));
@@ -262,8 +263,36 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions,
             count_expression,
         };
+        // Only a sketch a thin extrude follows has curves to take out of it, so only then are the
+        // copies' ids collected.
+        let followed = sketch_id.filter(|id| {
+            doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(_), .. } if sketch.0 == *id))
+        });
+        let copies_before: Vec<String> = if followed.is_some() {
+            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect()
+        } else {
+            Vec::new()
+        };
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
+        // A pattern that now makes fewer copies deletes their curves: a thin extrude that followed
+        // them stops following them instead of failing on an unknown curve (#30887).
+        if let Some(sketch_id) = followed {
+            let now: std::collections::HashSet<&str> = sk.curves.iter().map(|c| c.id.as_str()).collect();
+            let gone: std::collections::HashSet<&str> = copies_before.iter().map(String::as_str).filter(|id| !now.contains(id)).collect();
+            if !gone.is_empty() {
+                for f in &mut doc.features {
+                    if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
+                        && sketch.0 == sketch_id
+                    {
+                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c.as_str())).cloned().collect();
+                        if !kept.is_empty() {
+                            thin.curves = kept;
+                        }
+                    }
+                }
+            }
+        }
         let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let curves: Vec<_> = pattern.instances.iter().flat_map(|instance| instance.curves.iter().take(reported_curve_count).cloned()).collect();
@@ -279,7 +308,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
 /// with a copy along it, as `sketch.offset` makes one for its distance. Its parameter takes the
 /// spacing's expression. A spacing the call gives changes a driving dimension's parameter. For a
 /// driven one, only the spacing it has is taken. A direction that no longer steps loses its
-/// dimension.
+/// dimension, and the pattern keeps a driving one's expression.
 fn spacing_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, index: usize, p: &Value, cmd: &str) -> Result<Vec<String>> {
     let pattern = sk.patterns.get(index).cloned().ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
     let SketchPatternKind::Rectangular { count, count2, spacing, spacing2, row, row2, .. } = &pattern.kind else {
@@ -295,6 +324,9 @@ fn spacing_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, index
             .cloned();
         if n < 2 || row.distance != PatternDistance::CountSpacing {
             if let Some(c) = existing {
+                if let Some(param) = c.param.as_deref().and_then(|p| doc.param(p)) {
+                    expressions.entry(key.to_string()).or_insert_with(|| param.expr.clone());
+                }
                 sk.constraints.retain(|k| k.id != c.id);
             }
             continue;

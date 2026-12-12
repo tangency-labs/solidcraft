@@ -1,7 +1,7 @@
 //! Context-menu actions for camera navigation, visibility, and section views.
 
 use crate::SolveApp;
-use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename, strs};
+use crate::context_menu::{RenameWhat, body_feature, id_of, start_rename};
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
@@ -245,6 +245,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 crate::browser::toggle_group_contents(app, group, scope);
             }
         }
+        "ui.bodiesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_bodies_folder(app, component, scope);
+            }
+        }
         "ui.sketchesFolderVisible" => {
             if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
                 crate::browser::toggle_sketches_folder(app, component, scope);
@@ -256,7 +261,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.originPart" => {
             let show = p.get("show").and_then(Value::as_bool).unwrap_or(true);
-            let keys = strs(p, "keys");
+            // A construction item goes by its feature id (a number), an origin item by its name:
+            // a name may also be a body's (#28152).
+            let keys: Vec<&Value> =
+                p.get("keys").and_then(Value::as_array).map(|a| a.iter().filter(|k| k.is_string() || k.is_u64()).collect()).unwrap_or_default();
             if !keys.is_empty() {
                 let _ = app.run("browser.visibility", json!({ "items": keys, "visible": show }));
             }
