@@ -54,14 +54,7 @@ pub(crate) fn drop_deleted(app: &mut SolveApp) {
 pub(crate) fn filter_selection(session: &solidcraft_engine::Session, owner: (u64, u64), picks: &mut Vec<solidcraft_engine::Sel>) {
     let on = session.doc.drawing(owner.0).map(|drawing| drawing.on_sheet(owner.1));
     picks.retain(|pick| match pick {
-        solidcraft_engine::Sel::Drawing { drawing, object } => {
-            *drawing == owner.0
-                && on.as_ref().is_some_and(|on| {
-                    [&on.views, &on.dimensions, &on.balloons, &on.images, &on.tags, &on.tables, &on.notes, &on.sketches, &on.fills]
-                        .iter()
-                        .any(|objects| objects.contains(object))
-                })
-        }
+        solidcraft_engine::Sel::Drawing { drawing, object } => *drawing == owner.0 && on.as_ref().is_some_and(|on| on.contains(*object)),
         _ => true,
     });
 }
