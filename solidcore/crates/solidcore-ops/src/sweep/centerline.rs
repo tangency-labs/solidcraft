@@ -27,6 +27,10 @@ fn finite(v: &[f64; 3]) -> bool {
 /// is finite.
 fn path_of(centerline: &[Piece]) -> Result<Path> {
     let ok = |p: &Piece| match p {
+        Piece::Spline { points, knots, .. } => {
+            points.iter().all(|p| p.iter().all(|x| x.is_finite()))
+                && knots.iter().all(|x| x.is_finite())
+        }
         Piece::Line { a, b } => finite(a) && finite(b),
         Piece::Arc {
             centre,
@@ -48,7 +52,11 @@ fn path_of(centerline: &[Piece]) -> Result<Path> {
         return Err(Error::Argument);
     }
     Ok(Path {
-        pieces: centerline.iter().map(kernel_piece).collect(),
+        pieces: centerline
+            .iter()
+            .map(kernel_piece)
+            .collect::<solidcore::Result<_>>()
+            .map_err(status)?,
     })
 }
 

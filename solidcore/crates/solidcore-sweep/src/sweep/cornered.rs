@@ -174,7 +174,7 @@ fn tangent(p: &Piece, at_end: bool) -> Option<Vec3> {
             };
             unit(axis.cross(r))
         }
-        Piece::Helix { .. } => None,
+        Piece::Helix { .. } | Piece::Spline(_) => None,
     }
 }
 
@@ -254,6 +254,11 @@ pub fn cornered_sweep(
                 ));
             }
             Piece::Line { .. } | Piece::Arc { .. } => {}
+            Piece::Spline(_) => {
+                return Err(unsupported(
+                    "a spline in an exact piecewise sweep: use the controlled sweep",
+                ))
+            }
             Piece::Helix { .. } => {
                 return Err(unsupported(
                     "a helix: no exact class (the procedural sweep's ledger path-spline)",
@@ -320,6 +325,11 @@ pub fn cornered_sweep(
                     angle * 180.0 / std::f64::consts::PI,
                     false,
                 )?
+            }
+            Piece::Spline(_) => {
+                return Err(unsupported(
+                    "a spline in an exact piecewise sweep: use the controlled sweep",
+                ))
             }
             Piece::Helix { .. } => return Err(unsupported("a helix")),
         };
