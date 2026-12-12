@@ -479,7 +479,9 @@ pub(super) fn show_attention(app: &mut SolveApp, ui: &mut egui::Ui) {
                 super::invalidate_status(app);
             }
             ui.separator();
-            super::panels::pending(ui, solidcraft_ui_text::tr_label("Check Drawing"));
+            if ui_kit::button(ui, solidcraft_ui_text::tr_label("Check Drawing"), ui_kit::Button::Normal).clicked() {
+                super::run_for_the_sheet(app, "drawing.check.planned");
+            }
             if !repaired && ui_kit::button(ui, solidcraft_ui_text::tr_label("Update"), ui_kit::Button::Normal).clicked() {
                 super::update_from_attention(app);
                 return;

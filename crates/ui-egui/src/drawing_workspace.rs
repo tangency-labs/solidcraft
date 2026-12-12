@@ -4664,6 +4664,44 @@ mod repair_through_the_browser {
     use super::*;
     use crate::scenario::Harness;
     #[test]
+    fn attention_check_drawing_button_reports_findings_without_editing() {
+        use serde_json::json;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":3})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","scale":"1:1","position_mm":[150,150]})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.ui.tab = "DRAWING PARTS".into();
+        h.frames(8);
+
+        let check_label = solidcraft_ui_text::tr_label("Check Drawing");
+        assert!(h.widget(check_label).is_none(), "Check Drawing should only appear in the expanded card on this tab");
+        let snapshot = h.app.drawing_workspace.status_controller.snapshot().expect("drawing status");
+        let summary = crate::drawing_attention_card::summary(snapshot);
+        h.step(&json!({"widget":summary})).unwrap();
+        h.frames(4);
+
+        let before = h.app.session.drawing("test").unwrap().clone();
+        let undo_before = h.app.session.undo.len();
+        let mut scratch = h.app.session.scratch();
+        let answer = scratch.execute("drawing.check", &json!({})).unwrap();
+        let count = answer["findings"].as_array().expect("drawing check findings").len();
+        let expected = match count {
+            0 => h.app.tr("ui.drawing_ribbon.check_clean").to_string(),
+            n => h.app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
+        };
+
+        h.app.status = None;
+        h.step(&json!({"widget":check_label})).unwrap();
+
+        assert_eq!(h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error)), Some((expected.as_str(), false)));
+        assert_eq!(h.app.session.drawing("test").unwrap(), &before);
+        assert_eq!(h.app.session.undo.len(), undo_before);
+    }
+
+    #[test]
     fn repair_lost_bore_through_visible_buttons_review_confirm_and_undo() {
         let mut h = Harness::new();
         h.app.home.open = false;
