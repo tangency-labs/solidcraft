@@ -80,6 +80,9 @@ pub struct ParamsDialog {
     pub new_comment: String,
     /// The last error from an action in the dialog.
     pub error: Option<String>,
+    /// What the last action has to say where nothing failed (an export that wrote no parameter,
+    /// #28815): shown as a hint, not as an error.
+    pub notice: Option<String>,
     /// Why adding the add row's draft was refused, kept while the draft and the design document
     /// stay.
     new_refused: Option<NewRefused>,
@@ -482,6 +485,7 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
         d.redesign.demote = None;
         d.renaming = None;
         d.error = None;
+        d.notice = None;
         for salt in &d.grids {
             ui_kit::Grid::forget(ctx, grid_state(d, salt));
         }
@@ -586,6 +590,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 redesign::toolbar(app, ui, &mut d, &all);
                 if let Some(error) = d.banner() {
                     ui_kit::text(ui, error, ui_kit::Text::Error("parameters_error"));
+                }
+                if let Some(notice) = &d.notice {
+                    ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
                 }
                 let filter = d.filter.to_ascii_lowercase();
                 let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();

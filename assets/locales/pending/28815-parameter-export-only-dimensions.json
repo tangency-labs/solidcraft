@@ -1,0 +1,6 @@
+{
+  "en": {
+    "parameters.export.only_dimensions_one": "No user parameters to export. This design has 1 dimension parameter (feature or sketch), which export does not write; add user parameters in the Parameters window to export them.",
+    "parameters.export.only_dimensions_many": "No user parameters to export. This design has {count} dimension parameters (feature or sketch), which export does not write; add user parameters in the Parameters window to export them."
+  }
+}
