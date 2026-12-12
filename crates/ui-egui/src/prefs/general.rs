@@ -308,41 +308,67 @@ fn file_size_rows(app: &mut SolveApp, ui: &mut egui::Ui, labels: f32) {
     });
 }
 
+/// Add `folder` to `folders` after trimming whitespace, ignoring empty paths and duplicates.
+fn add_linked_file_folder(folders: &mut Vec<String>, folder: Option<String>) -> bool {
+    let Some(folder) = folder.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let duplicate = folders.iter().any(|existing| existing == &folder || (cfg!(windows) && existing.eq_ignore_ascii_case(&folder)));
+    if duplicate {
+        return false;
+    }
+    folders.push(folder);
+    true
+}
+
 /// The folders linked files load from when a design opens (`linked_file_folders`): each can be
-/// removed, or all forgotten; a design in one of them that is removed asks again.
+/// added, removed, or all forgotten; a design in one of them that is removed asks again.
 fn link_folders(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     // Wrapped, so a narrow window keeps the notes inside the page.
     ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!(app, "prefs.link_folders_note")));
     if app.preferences.linked_file_folders.is_empty() {
         ui.horizontal_wrapped(|ui| ui_kit::settings_inline_note(ui, tr!(app, "prefs.link_folders_none")));
-        return;
+    } else {
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
+            for (i, folder) in app.preferences.linked_file_folders.iter().enumerate() {
+                let chip = ui_kit::SettingsChip {
+                    key: Some(folder),
+                    monospace: true,
+                    remove: Some(tr!(app, "prefs.link_folders_remove")),
+                    ..Default::default()
+                };
+                let button = ui_kit::settings_chip(ui, folder, chip);
+                crate::scenario::publish_target(&format!("prefs:link_folder:{i}:remove"), button.rect);
+                if button.clicked() {
+                    remove = Some(i);
+                }
+            }
+        });
+        if let Some(i) = remove.filter(|i| *i < app.preferences.linked_file_folders.len()) {
+            app.preferences.linked_file_folders.remove(i);
+        }
     }
-    let mut remove = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(t.space_6, t.space_6);
-        for (i, folder) in app.preferences.linked_file_folders.iter().enumerate() {
-            let chip = ui_kit::SettingsChip {
-                key: Some(folder),
-                monospace: true,
-                remove: Some(tr!(app, "prefs.link_folders_remove")),
-                ..Default::default()
-            };
-            let button = ui_kit::settings_chip(ui, folder, chip);
-            crate::scenario::publish_target(&format!("prefs:link_folder:{i}:remove"), button.rect);
-            if button.clicked() {
-                remove = Some(i);
+    ui.horizontal(|ui| {
+        let can_browse = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
+        let add = ui.add_enabled_ui(can_browse, |ui| ui_kit::button(ui, tr!(app, "prefs.link_folders_add"), ui_kit::Button::Normal)).inner;
+        crate::scenario::publish_target("prefs:link_folders:add", add.rect);
+        if add.clicked() {
+            let start = app.preferences.linked_file_folders.last().cloned().unwrap_or_default();
+            app.pick_folder(&start, |app, folder| {
+                add_linked_file_folder(&mut app.preferences.linked_file_folders, folder);
+            });
+        }
+        if !app.preferences.linked_file_folders.is_empty() {
+            let clear = ui_kit::button(ui, tr!(app, "prefs.link_folders_clear"), ui_kit::Button::Normal);
+            crate::scenario::publish_target("prefs:link_folders:clear", clear.rect);
+            if clear.clicked() {
+                app.preferences.linked_file_folders.clear();
             }
         }
     });
-    if let Some(i) = remove.filter(|i| *i < app.preferences.linked_file_folders.len()) {
-        app.preferences.linked_file_folders.remove(i);
-    }
-    let clear = ui_kit::button(ui, tr!(app, "prefs.link_folders_clear"), ui_kit::Button::Normal);
-    crate::scenario::publish_target("prefs:link_folders:clear", clear.rect);
-    if clear.clicked() {
-        app.preferences.linked_file_folders.clear();
-    }
 }
 
 /// "Saved model compression": how hard a save compresses the saved model (#19988). An
@@ -377,4 +403,27 @@ fn saved_model_compression_row(app: &mut SolveApp, ui: &mut egui::Ui, labels: f3
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::add_linked_file_folder;
+
+    #[test]
+    fn add_linked_file_folder_trims_and_ignores_duplicates() {
+        let mut folders = Vec::new();
+        assert!(!add_linked_file_folder(&mut folders, None));
+        assert!(!add_linked_file_folder(&mut folders, Some("   ".into())));
+        assert!(folders.is_empty());
+
+        assert!(add_linked_file_folder(&mut folders, Some("  /work/parts  ".into())));
+        assert!(!add_linked_file_folder(&mut folders, Some("/work/parts".into())));
+        assert_eq!(folders, ["/work/parts"]);
+
+        if cfg!(windows) {
+            assert!(!add_linked_file_folder(&mut folders, Some("/WORK/PARTS".into())));
+        }
+        assert!(add_linked_file_folder(&mut folders, Some("/work/assemblies".into())));
+        assert_eq!(folders, ["/work/parts", "/work/assemblies"]);
+    }
 }

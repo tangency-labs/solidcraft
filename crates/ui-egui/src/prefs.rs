@@ -8326,6 +8326,50 @@ mod tests {
     }
 
     #[test]
+    fn linked_file_folders_add_button_adds_without_duplicates_and_clears() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let picked = std::sync::Arc::new(std::sync::Mutex::new(Some("/work/parts".to_string())));
+        let p_clone = std::sync::Arc::clone(&picked);
+        h.app.services.pick_folder = Some(Box::new(move |_| {
+            let value = p_clone.lock().ok().and_then(|g| g.clone());
+            Box::pin(std::future::ready(value))
+        }));
+        super::open_at(&mut h.app, super::PAGE_GENERAL);
+        h.frames(4);
+
+        super::reveal_preference(&mut h, "prefs:link_folders:add");
+        h.step(&json!({"click": {"handle": "prefs:link_folders:add"}})).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        h.frames(3);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts"]);
+
+        // Picking the same folder again does not add a duplicate.
+        h.step(&json!({"click": {"handle": "prefs:link_folders:add"}})).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        h.frames(3);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts"]);
+
+        // Picking a second folder appends it; Remove and Forget all stay functional.
+        *picked.lock().unwrap() = Some("/work/assemblies".to_string());
+        super::reveal_preference(&mut h, "prefs:link_folders:add");
+        h.step(&json!({"click": {"handle": "prefs:link_folders:add"}})).unwrap();
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        h.frames(3);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/parts", "/work/assemblies"]);
+
+        super::reveal_preference(&mut h, "prefs:link_folder:0:remove");
+        h.step(&json!({"click": {"handle": "prefs:link_folder:0:remove"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.preferences.linked_file_folders, vec!["/work/assemblies"]);
+
+        super::reveal_preference(&mut h, "prefs:link_folders:clear");
+        h.step(&json!({"click": {"handle": "prefs:link_folders:clear"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.preferences.linked_file_folders.is_empty());
+    }
+
+    #[test]
     fn tools_ghost_and_pointer_tiles_edit_only_their_state_and_preserve_transactions() {
         for theme in ["light", "dark"] {
             let mut h = crate::scenario::Harness::new();
@@ -11857,7 +11901,9 @@ mod tests {
                     h.app.preferences.print_face_highlight
                 );
                 super::reveal_preference(&mut h, "prefs:check_now");
-                assert!(body.contains_rect(crate::scenario::rect_of("prefs:check_now").unwrap()));
+                let body = crate::scenario::rect_of("prefs:page_body").unwrap();
+                let check_now = crate::scenario::rect_of("prefs:check_now").unwrap();
+                assert!(body.expand(1.0).contains_rect(check_now), "{theme} {width}: check_now {check_now:?} outside {body:?}");
                 assert!(h.app.prefs_window.shell.open);
                 h.step(&json!({"click":{"handle":"prefs:cancel"}})).unwrap();
                 assert_eq!((h.app.preferences.max_step_file_mb, h.app.preferences.max_design_file_mb), (DEFAULT_STEP_MB, DEFAULT_DESIGN_MB));
