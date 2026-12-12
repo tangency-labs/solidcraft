@@ -6720,7 +6720,7 @@ impl SolveApp {
                         o.remove("allow_open_design");
                         o.remove("param_check");
                     }
-                    solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params) {
+                    solidcraft_engine::io::vfs::scoped(scope, || match documents::close_clean_tab(self, tab_id, &params, req.chat_turn.as_ref()) {
                         Ok(result) => json!({"ok": true, "result": result}),
                         Err(error) => json!({"ok": false, "error": error}),
                     })

@@ -3242,9 +3242,33 @@ fn mru_next_tab(app: &SolveApp, closing_index: usize) -> usize {
         .unwrap_or_else(|| if closing_index + 1 < app.docs.count() { closing_index + 1 } else { closing_index - 1 })
 }
 
+/// Why the Assistant keeps background tab `tab_id` from closing, if it does. `own_turn`: the request
+/// comes from the shown conversation's running turn, which may close the tab it is attached to.
+fn assistant_close_refusal(app: &SolveApp, slot: &DocSlot, tab_id: u64, own_turn: bool) -> Option<String> {
+    if let Some(call) = slot.jobs.chat_jobs.chat_work_label() {
+        return Some(format!(
+            "cannot close a design tab while an Assistant call is still running or waiting on it (`{call}`); close it once that call has answered"
+        ));
+    }
+    if slot.agent_chat.has_active_turn() {
+        return Some("cannot close a design tab while its own Assistant conversation has a message running".into());
+    }
+    if !own_turn && app.agent_chat.is_busy_on_tab(tab_id) {
+        return Some("cannot close a design tab while an Assistant turn is working on it: the running turn is attached to that tab".into());
+    }
+    None
+}
+
 /// Close only the specified clean background `tab_id` for control/MCP `document.close { document }`,
-/// without changing the active tab unless `then_activate` asks for another tab.
-pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Result<Value, String> {
+/// without changing the active tab unless `then_activate` asks for another tab. `turn` is the
+/// Assistant turn that sent the request, if any: when that turn is attached to `tab_id` (it opened
+/// or showed it behind the active tab), it moves to the tab shown after the close.
+pub(crate) fn close_clean_tab(
+    app: &mut SolveApp,
+    tab_id: u64,
+    p: &Value,
+    turn: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Value, String> {
     use solidcraft_engine::schema::documents::{DocumentCloseParams, DocumentCloseResult};
     let request: DocumentCloseParams = read_params("document.close", p)?;
     let Some(at) = app.docs.tab_index(tab_id) else {
@@ -3268,8 +3292,11 @@ pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Res
     {
         return Err("the targeted document changed; nothing was closed".into());
     }
-    if app.agent_chat.is_busy_on_tab(tab_id) || slot.jobs.chat_jobs.has_chat_work() || slot.agent_chat.has_active_turn() {
-        return Err("cannot close a design tab while an Assistant turn is working on it".into());
+    let own_turn = turn.filter(|t| {
+        t.load(std::sync::atomic::Ordering::Relaxed) && app.agent_chat.active_turn().is_some_and(|active| std::sync::Arc::ptr_eq(&active, t))
+    });
+    if let Some(reason) = assistant_close_refusal(app, slot, tab_id, own_turn.is_some()) {
+        return Err(reason);
     }
     if let Some(path) = slot.session.path.as_deref()
         && solidcraft_engine::io::vfs::check(path).is_err()
@@ -3288,6 +3315,14 @@ pub(crate) fn close_clean_tab(app: &mut SolveApp, tab_id: u64, p: &Value) -> Res
         return Err(dirty_close_error(slot.session.read_only));
     }
     let closed = slot.session.document_id.clone();
+    // The turn closing the tab it works on goes on in the tab shown after the close, as when it
+    // shows that design first; otherwise the close would wait for the user to confirm it.
+    if let Some(turn) = own_turn
+        && app.agent_chat.is_busy_on_tab(tab_id)
+    {
+        let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
+        crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
+    }
     close(app, at, false);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
@@ -9623,11 +9658,45 @@ mod tests {
         open_tab(&mut a, d).unwrap();
         assert_eq!(a.session.document_id, id_d);
         let tab_a = a.docs.slot(0).expect("TabA slot").tab;
-        let bg = close_clean_tab(&mut a, tab_a, &json!({"then_activate": id_b})).unwrap();
+        let bg = close_clean_tab(&mut a, tab_a, &json!({"then_activate": id_b}), None).unwrap();
         assert_eq!(bg["closed_document_id"], id_a, "{bg}");
         assert_eq!(bg["document_id"], id_b, "{bg}");
         assert_eq!(bg["active_document_id"], id_b, "{bg}");
         assert_eq!(a.session.document_id, id_b);
+    }
+
+    /// The Assistant turn attached to a background tab (it opened or showed that design behind the
+    /// active one) may close it once nothing of it runs there: the turn goes on in the tab shown.
+    /// Another caller is told which rule keeps the tab open, and a call still waiting is named.
+    #[test]
+    fn the_turn_attached_to_a_background_tab_may_close_it() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        let main_tab = a.docs.active_tab();
+        let mut b = Session::default();
+        b.mark_saved();
+        let id_b = b.document_id.clone();
+        open_tab_behind(&mut a, b).unwrap();
+        let tab_b = a.docs.slot(1).expect("background slot").tab;
+        a.agent_chat.start_test_turn(&a.session, Some(tab_b));
+        let turn = a.agent_chat.active_turn().unwrap();
+
+        let other = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_b}), None).unwrap_err();
+        assert!(other.contains("attached to that tab"), "{other}");
+
+        let (mut waiting, _reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+        waiting.chat_turn = Some(turn.clone());
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.push_back(waiting);
+        let busy = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_b}), Some(&turn)).unwrap_err();
+        assert!(busy.contains("`solid.box`"), "{busy}");
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.clear();
+
+        let closed = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_b}), Some(&turn)).unwrap();
+        assert_eq!(closed["closed_document_id"], id_b, "{closed}");
+        assert_eq!(a.docs.count(), 1);
+        assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
+        assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
     }
 
     #[test]
