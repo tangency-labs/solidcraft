@@ -1084,6 +1084,12 @@ fn finish_decode(
         {
             sketch.close_open_groups_as_saved();
         }
+        // No command suppresses a driven dimension, a held, pattern or offset constraint (the
+        // solver would drop what a pattern or an offset needs); a file that marks one suppressed
+        // opens with it driving, as the command would leave it (#26053).
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            sketch.clear_refused_suppression();
+        }
     }
     for feature in &mut d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {

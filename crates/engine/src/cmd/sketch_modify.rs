@@ -430,7 +430,8 @@ fn drop_implied_point_on_curve(sk: &mut Sketch, p: usize, q: usize) {
         .constraints
         .iter()
         .map(|k| match k.kind {
-            ConstraintKind::PointOnCurve { p: x, c } => (x == p && ends_at(c, q)) || (x == q && ends_at(c, p)),
+            // A suppressed one is as if deleted (#26053): nothing to drop, and it stays kept.
+            ConstraintKind::PointOnCurve { p: x, c } if k.drives() => (x == p && ends_at(c, q)) || (x == q && ends_at(c, p)),
             _ => false,
         })
         .collect();
@@ -682,7 +683,7 @@ fn rebind_endpoint_tangencies(sk: &mut Sketch, ci: usize, pieces: &[usize], tang
 pub(super) fn boundary_points(sk: &Sketch, ci: usize) -> impl Iterator<Item = (usize, Vec2)> {
     sk.constraints.iter().filter_map(move |k| match k.kind {
         ConstraintKind::PointOnCurve { p, c } | ConstraintKind::PointAlong { p, c, .. } | ConstraintKind::Midpoint { p, l: c }
-            if c == ci && !k.driven =>
+            if c == ci && !k.driven && k.drives() =>
         {
             Some((p, sk.point(p)?))
         }
@@ -1062,7 +1063,7 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
                 },
                 Some(CurveKind::Line { a: p, .. }) => {
                     let p = *p;
-                    if !sk.constraints.iter().any(|c| {
+                    if !sk.driving_constraints().any(|c| {
                         matches!(c.kind,
                         ConstraintKind::Parallel { a, b } if (a == source && b == target) || (a == target && b == source))
                     }) {
@@ -1102,6 +1103,7 @@ fn middle_implied(sk: &Sketch, m: usize, l: usize) -> bool {
 fn held_midpoints(sk: &Sketch, ci: usize) -> Vec<usize> {
     sk.constraints
         .iter()
+        .filter(|k| k.drives())
         .filter_map(|k| match k.kind {
             ConstraintKind::Midpoint { p, l } if l == ci => Some(p),
             _ => None,
@@ -1111,7 +1113,7 @@ fn held_midpoints(sk: &Sketch, ci: usize) -> Vec<usize> {
 
 /// A point a Midpoint constraint holds at `at`, on a line `on` accepts.
 fn held_middle(sk: &Sketch, at: Vec2, on: impl Fn(usize) -> bool) -> Option<usize> {
-    sk.constraints.iter().find_map(|k| match k.kind {
+    sk.constraints.iter().filter(|k| k.drives()).find_map(|k| match k.kind {
         ConstraintKind::Midpoint { p, l } if on(l) && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(p),
         _ => None,
     })
@@ -1137,7 +1139,8 @@ fn hold_cut(sk: &mut Sketch, before: Option<&Sketch>, midpoints: &[usize], pi: u
         // endpoints independently addressable, as for any other endpoint crossing.
         && !sk.curves.get(cutter).and_then(|c| c.kind.ends()).is_some_and(|(a, b)| p == a || p == b)
     {
-        if !sk.constraints.iter().any(|k| !k.driven && k.kind == ConstraintKind::PointOnCurve { p, c: cutter }) {
+        // A suppressed one is as if deleted (#26053): `pin` then unsuppresses it (`add_c`).
+        if !sk.constraints.iter().any(|k| !k.driven && k.drives() && k.kind == ConstraintKind::PointOnCurve { p, c: cutter }) {
             pin(sk, p, cutter)?;
         }
         return Ok(Some(p));
@@ -1210,7 +1213,9 @@ fn remove_piece(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<(Trim
             let line = matches!(sk.curves.get(ci)?.kind, CurveKind::Line { .. });
             (line
                 && (p == ends.0 || p == ends.1)
-                && sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == ci && b == l) || (a == l && b == ci))))
+                && sk
+                    .driving_constraints()
+                    .any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == ci && b == l) || (a == l && b == ci))))
             .then(|| dimension.id.clone())
         })
         .collect();
@@ -2065,7 +2070,7 @@ fn arc_end_held(sk: &Sketch, ci: usize, end: usize) -> bool {
     if sk.curves.iter().enumerate().any(|(i, c)| i != ci && uses(c, end)) {
         return true;
     }
-    sk.constraints.iter().any(|c| {
+    sk.driving_constraints().any(|c| {
         use solidcraft_sketch::ConstraintKind::*;
         match c.kind {
             Coincident { p, q } => p == end || q == end,
@@ -2237,9 +2242,10 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
     // An end that is only held on curves (a coincident to an edge) lets go of them, so the line
     // itself runs on (#25266). When the solve can't put it there, nothing is released.
     let on_curve = |c: &solidcraft_sketch::Constraint| matches!(c.kind, solidcraft_sketch::ConstraintKind::PointOnCurve { p, .. } if p == end);
-    if sk.constraints.iter().any(on_curve) && !sk.constraints.iter().any(|c| !on_curve(c) && holds(&c.kind, end)) {
+    // A suppressed constraint holds nothing (#26053): it neither releases nor keeps the end.
+    if sk.driving_constraints().any(on_curve) && !sk.driving_constraints().any(|c| !on_curve(c) && holds(&c.kind, end)) {
         let mut released = sk.clone();
-        released.constraints.retain(|c| !on_curve(c));
+        released.constraints.retain(|c| !(on_curve(c) && c.drives()));
         if let Some(moved) = move_end(&mut released, end, q, stop, cutter)? {
             *sk = released;
             return Ok(moved);
@@ -2272,7 +2278,7 @@ fn grow_line(sk: &mut Sketch, ci: usize, aim: LineAim) -> Result<String> {
 
     // An end held by a constraint, or lying on a circle or arc, stays where it is too: the
     // extension is a new line from it.
-    let end_is_held = sk.constraints.iter().any(|c| holds(&c.kind, end)) || {
+    let end_is_held = sk.driving_constraints().any(|c| holds(&c.kind, end)) || {
         // Geometric check: does the endpoint lie on any circle or arc?
         let ep = sk.point(end).unwrap_or_default();
         sk.curves.iter().any(|curve| match curve.kind {
@@ -2381,7 +2387,7 @@ fn move_cluster(sk: &mut Sketch, end: usize, q: Vec2, stop: Option<usize>, cutte
 /// can read. A constraint that only holds the old point is left out: the line can leave that
 /// point behind.
 fn constraint_on_the_line(sk: &Sketch, ci: usize) -> Option<&'static str> {
-    for c in &sk.constraints {
+    for c in sk.driving_constraints() {
         let phrase = match c.kind {
             ConstraintKind::Length { l, .. } if l == ci => Some("a length dimension"),
             ConstraintKind::Equal { a, b } if a == ci || b == ci => Some("an Equal constraint"),
@@ -2402,7 +2408,7 @@ fn held_by_a_point(sk: &Sketch, end: usize) -> bool {
     use solidcraft_sketch::ConstraintKind::*;
     let bare = |p: usize| !sk.curves.iter().any(|c| uses(c, p));
     let mut held = sk.points.get(end).is_some_and(|p| p.fixed);
-    for constraint in &sk.constraints {
+    for constraint in sk.driving_constraints() {
         match constraint.kind {
             Fix { p } if p == end => held = true,
             Coincident { p, q } if (p == end && bare(q)) || (q == end && bare(p)) => held = true,
@@ -2701,15 +2707,16 @@ fn weld_corner(sk: &mut Sketch, p: &Value) {
         }
         // The end of `a` held coincident with an end of `b`.
         ea.into_iter().find(|x| {
-            sk.constraints
-                .iter()
+            sk.driving_constraints()
                 .any(|k| matches!(k.kind, ConstraintKind::Coincident { p, q } if (p == *x && eb.contains(&q)) || (q == *x && eb.contains(&p))))
         })
     };
     let Some(mut q) = q else { return };
     // Each pass welds one partner; a pass removes a constraint, so this ends.
     for _ in 0..sk.constraints.len() {
-        let partner = sk.constraints.iter().find_map(|k| {
+        // Only a driving coincidence welds (#26053), and only a driving constraint naming both
+        // points stops it: a suppressed one is as if deleted, as it is for a fillet's merge.
+        let partner = sk.driving_constraints().find_map(|k| {
             let o = match k.kind {
                 ConstraintKind::Coincident { p, q: r } if p == q && r != q => r,
                 ConstraintKind::Coincident { p, q: r } if r == q && p != q => p,
@@ -2720,7 +2727,7 @@ fn weld_corner(sk: &mut Sketch, p: &Value) {
             // twice in one constraint (other than a repeat of this coincidence).
             let twice = sk.constraints.iter().any(|other| {
                 let points = other.kind.indices().0;
-                !matches!(other.kind, ConstraintKind::Coincident { .. }) && points.contains(&o) && points.contains(&q)
+                other.drives() && !matches!(other.kind, ConstraintKind::Coincident { .. }) && points.contains(&o) && points.contains(&q)
             });
             let linked = (0..sk.curves.len()).any(|c| sk.is_linked_curve(c) && sk.curves.get(c).is_some_and(|x| x.kind.uses(o)));
             // A partner with a place of its own (fixed, or set by an expression) would lose it.
@@ -2731,10 +2738,14 @@ fn weld_corner(sk: &mut Sketch, p: &Value) {
         for c in sk.curves.iter_mut() {
             c.kind.map_points(&|x| if x == o { q } else { x });
         }
+        // A suppressed constraint naming both points would name the corner twice and could not
+        // be restored: it goes, as a deleted one would.
+        super::sketch::drop_suppressed_between(sk, o, q);
         for k in sk.constraints.iter_mut() {
             k.kind.remap(&|x| Some(if x == o { q } else { x }), &Some);
         }
-        // The coincidence, and any repeat of it, now joins the corner to itself.
+        // The coincidence, and any repeat of it (a suppressed repeat too), now joins the corner
+        // to itself.
         sk.constraints.retain(|k| !matches!(k.kind, ConstraintKind::Coincident { p, q: r } if p == r));
         sk.remove_points(&[o]);
         if o < q {
@@ -2798,8 +2809,7 @@ fn refuse_group_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     let joined = |mut at: Vec<usize>| {
         loop {
             let more: Vec<usize> = sk
-                .constraints
-                .iter()
+                .driving_constraints()
                 .filter_map(|k| match k.kind {
                     ConstraintKind::Coincident { p, q } if at.contains(&p) && !at.contains(&q) => Some(q),
                     ConstraintKind::Coincident { p, q } if at.contains(&q) && !at.contains(&p) => Some(p),
@@ -2926,7 +2936,7 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     // distance moves to the line's other end, which stays (#24878).
     let slides = |sk: &Sketch, l: usize, e: usize, k: &ConstraintKind| match *k {
         ConstraintKind::PointLineDistance { p, l: from, .. } if p == e && from != l => {
-            sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == l && b == from) || (a == from && b == l)))
+            sk.driving_constraints().any(|c| matches!(c.kind, ConstraintKind::Parallel { a, b } if (a == l && b == from) || (a == from && b == l)))
         }
         _ => false,
     };
@@ -2937,11 +2947,11 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        let held = sk.constraints.iter().any(|k| k.kind.refers_to_point(e) && !slides(sk, l, e, &k.kind));
+        let held = sk.driving_constraints().any(|k| k.kind.refers_to_point(e) && !slides(sk, l, e, &k.kind));
         if e == 0 || other_curve || positioned || sk.is_linked_curve(l) || held {
             return Err(bad(cmd, format!("`{id}` doesn't reach the other line, and its end that would move there is held by other geometry")));
         }
-        let sized = sk.constraints.iter().any(|k| {
+        let sized = sk.driving_constraints().any(|k| {
             matches!(k.kind, ConstraintKind::Length { l: x, .. } | ConstraintKind::Midpoint { l: x, .. } if x == l)
                 || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
         });
@@ -3022,7 +3032,21 @@ fn meet_lines(sk: &mut Sketch, p: &Value, cmd: &str) -> Result<()> {
     let repeats: Vec<bool> = moved
         .iter()
         .enumerate()
-        .map(|(i, (k, changed))| *changed && moved.iter().enumerate().any(|(j, (o, o_changed))| j != i && same(k, o) && (j < i || !*o_changed)))
+        .map(|(i, (k, changed))| {
+            moved.iter().enumerate().any(|(j, (o, o_changed))| {
+                if j == i || !same(k, o) {
+                    return false;
+                }
+                // A suppressed twin is as if deleted (#26053): it never stands for a driving one.
+                // It goes when it or the driving one is this move's; two the move did not touch
+                // stay as they were.
+                match (k.suppressed, o.suppressed) {
+                    (true, false) => *changed || *o_changed,
+                    (false, true) => false,
+                    _ => *changed && (j < i || !*o_changed),
+                }
+            })
+        })
         .collect();
     let kept: Vec<solidcraft_sketch::Constraint> = moved.into_iter().zip(repeats).filter(|(_, repeat)| !repeat).map(|((k, _), _)| k).collect();
     sk.constraints = kept;
@@ -3364,7 +3388,10 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
     let affected = |k: &ConstraintKind| {
         matches!(*k, ConstraintKind::Equal { a, b } if a == line || b == line) || matches!(*k, ConstraintKind::Midpoint { l, .. } if l == line)
     };
-    if !sk.constraints.iter().any(|k| affected(&k.kind)) {
+    // Only what drives decides: a suppressed relation is as if deleted (#26053), so it makes no
+    // support line. When one is made, a suppressed relation moves to it with the others, so
+    // restoring it later still describes the original side.
+    if !sk.driving_constraints().any(|k| affected(&k.kind)) {
         return Ok(Vec::new());
     }
     let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| c.kind.clone()) else { return Ok(Vec::new()) };
@@ -3411,30 +3438,45 @@ struct CornerKept {
 /// Otherwise None: the caller removes the point.
 fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize); 2], retain: bool) -> Result<Option<CornerKept>> {
     let used = sk.curves.iter().any(|x| uses(x, c));
-    let mut moved: Vec<String> = sk.constraints.iter().filter(|k| k.kind.refers_to_point(c)).map(|k| k.id.clone()).collect();
-    for k in sk.constraints.iter_mut() {
-        let ConstraintKind::Length { l, value } = k.kind else { continue };
-        let new_end = if l == ca {
-            na
-        } else if l == cb {
-            nb
-        } else {
-            continue;
-        };
-        let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|x| &x.kind) else { continue };
-        // Same direction as the line, so the dimension keeps its side and text place.
-        k.kind = if *a == new_end { ConstraintKind::Distance { p: c, q: *b, value } } else { ConstraintKind::Distance { p: *a, q: c, value } };
-        moved.push(k.id.clone());
-    }
+    // What makes the corner stay is what drives: a suppressed constraint is as if deleted (#26053).
+    let mut moved: Vec<String> = sk.driving_constraints().filter(|k| k.kind.refers_to_point(c)).map(|k| k.id.clone()).collect();
+    // A line's length becomes the distance from its far end to the corner (a suppressed one only
+    // when the corner stays, and without keeping it by itself).
+    let turn = |sk: &mut Sketch, driving: bool| -> Vec<String> {
+        let mut turned = Vec::new();
+        for i in 0..sk.constraints.len() {
+            let Some(k) = sk.constraints.get(i) else { continue };
+            let ConstraintKind::Length { l, value } = k.kind else { continue };
+            if k.drives() != driving {
+                continue;
+            }
+            let new_end = if l == ca {
+                na
+            } else if l == cb {
+                nb
+            } else {
+                continue;
+            };
+            let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|x| x.kind.clone()) else { continue };
+            // Same direction as the line, so the dimension keeps its side and text place.
+            let kind = if a == new_end { ConstraintKind::Distance { p: c, q: b, value } } else { ConstraintKind::Distance { p: a, q: c, value } };
+            if let Some(k) = sk.constraints.get_mut(i) {
+                k.kind = kind;
+                turned.push(k.id.clone());
+            }
+        }
+        turned
+    };
+    moved.extend(turn(sk, true));
     let positioned = sk.points.get(c).is_some_and(|pt| pt.fixed || pt.exprs.is_some());
     if !retain && moved.is_empty() && !used && c != 0 && !positioned {
         return Ok(None);
     }
+    turn(sk, false);
     for cu in [ca, cb] {
         let k = ConstraintKind::PointOnCurve { p: c, c: cu };
-        if !sk.constraints.iter().any(|x| x.kind == k) {
-            add_c(sk, k)?;
-        }
+        // (`add_c` says nothing twice, and brings a suppressed twin back.)
+        add_c(sk, k)?;
     }
     // A point of its own now: `l1.end` names the line's new end, not the virtual corner.
     let virtual_corner = if used || c == 0 {
@@ -3532,8 +3574,7 @@ fn corner_point(sk: &Sketch, q: &Value) -> Option<usize> {
 /// constraint ties a point to its mirror image, so the corner tied to the one being rounded is
 /// rounded with it (#18075).
 fn symmetric_twins(sk: &Sketch, p: usize) -> Vec<(usize, usize)> {
-    sk.constraints
-        .iter()
+    sk.driving_constraints()
         .filter_map(|k| match k.kind {
             ConstraintKind::Symmetric { p: a, q: b, l } if a == p && b != p => Some((b, l)),
             ConstraintKind::Symmetric { p: a, q: b, l } if b == p && a != p => Some((a, l)),
@@ -3832,11 +3873,11 @@ fn fillet_semicircle(sk: &mut Sketch, la: usize, lb: usize, far: bool, cmd: &str
         let id = sk.curves.get(l).map(|c| c.id.clone()).unwrap_or_default();
         let other_curve = sk.curves.iter().enumerate().any(|(i, c)| i != l && c.kind.uses(e));
         let positioned = sk.points.get(e).is_some_and(|q| q.fixed || q.exprs.is_some() || q.link.is_some());
-        let sized = sk.constraints.iter().any(|k| {
+        let sized = sk.driving_constraints().any(|k| {
             matches!(k.kind, ConstraintKind::Length { l: y, .. } | ConstraintKind::Midpoint { l: y, .. } if y == l)
                 || matches!(k.kind, ConstraintKind::Equal { a, b } if a == l || b == l)
         });
-        if e == 0 || other_curve || positioned || sized || sk.constraints.iter().any(|k| k.kind.refers_to_point(e)) {
+        if e == 0 || other_curve || positioned || sized || sk.driving_constraints().any(|k| k.kind.refers_to_point(e)) {
             return Err(bad(cmd, format!("`{id}` must be cut back to the half circle, and its end or its length is held by other geometry")));
         }
     }
@@ -4396,7 +4437,7 @@ fn chain(sk: &Sketch, start: usize, pool: &[usize], picks: &[usize]) -> (Vec<(us
     let ends = |c: usize| endpoints.get(c).copied().flatten();
     let Some((s0, s1)) = ends(start) else { return (vec![(start, true)], true, Vec::new()) };
     let mut parent: Vec<usize> = (0..sk.points.len()).collect();
-    for constraint in &sk.constraints {
+    for constraint in sk.driving_constraints() {
         if let ConstraintKind::Coincident { p, q } = constraint.kind {
             union_points(&mut parent, p, q);
         }
@@ -5803,7 +5844,7 @@ fn riders(sk: &Sketch, moved: &[usize]) -> Vec<usize> {
         .filter(|&q| sk.points.get(q).is_some_and(|p| !p.fixed && p.link.is_none()))
         .filter(|&q| !sk.curves.iter().any(|c| c.kind.point_ids().contains(&q)))
         .filter(|&q| {
-            let mut tied = sk.constraints.iter().map(|c| sk.constraint_points(&c.kind)).filter(|pts| pts.contains(&q)).peekable();
+            let mut tied = sk.driving_constraints().map(|c| sk.constraint_points(&c.kind)).filter(|pts| pts.contains(&q)).peekable();
             tied.peek().is_some() && tied.all(|pts| pts.iter().all(|p| *p == q || moved.contains(p)))
         })
         .collect()
@@ -6056,7 +6097,9 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
 /// angle and are removed; when the removed ones held both horizontal and vertical lines, parallel
 /// and perpendicular relations between those lines take their place so a rectangle stays one at
 /// the new angle (returned as `{id, kind}`). Every other constraint keeps its meaning under a
-/// rigid move.
+/// rigid move. A suppressed constraint is turned like a driving one where the turn keeps its
+/// meaning (odd quarter turns swap horizontal and vertical) and is kept unchanged where a driving
+/// one would be removed.
 fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, moved: &[usize], angle: f64) -> Result<Vec<Value>> {
     let quarters = angle.rem_euclid(TAU) / FRAC_PI_2;
     let turns = quarters.round();
@@ -6103,6 +6146,11 @@ fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, 
         if odd {
             c.kind = swapped;
         }
+        // A suppressed one is as if deleted (#26053): it asks for no parallel or perpendicular
+        // in its place, and stays kept (still suppressed) instead of being removed.
+        if c.suppressed {
+            return true;
+        }
         if !square {
             match c.kind {
                 Horizontal { l } => level.push(l),
@@ -6142,15 +6190,26 @@ fn keep_rectangles(sk: &mut Sketch, level: &[usize], upright: &[usize]) -> Vec<V
         .chain([Perpendicular { a: h, b: v }]);
     let mut added = Vec::new();
     for kind in wanted {
-        if sk.same_constraint(&kind).is_some() {
+        if sk.same_driving_constraint(&kind) {
             continue;
         }
         let name = kind.name();
+        // A kept twin that add_constraint answers with (a suppressed one it brings back) is the
+        // user's: it is never deleted here, only put back as it was.
+        let twin = sk.same_constraint(&kind).and_then(|t| sk.constraints.iter().find(|c| c.id == t)).map(|c| (c.id.clone(), c.suppressed));
         let Ok(id) = sk.add_constraint(kind, None) else { continue };
+        let was_suppressed = matches!(&twin, Some((t, true)) if *t == id);
+        let was_kept = matches!(&twin, Some((t, _)) if *t == id);
         let mut probe = sk.clone();
         let report = solidcraft_sketch::solve(&mut probe);
         if report.status != solidcraft_sketch::SolveStatus::Solved || report.redundant.contains(&id) {
-            sk.constraints.retain(|c| c.id != id);
+            if was_kept {
+                if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == id) {
+                    c.suppressed = was_suppressed;
+                }
+            } else {
+                sk.constraints.retain(|c| c.id != id);
+            }
         } else {
             added.push(json!({"id": id, "kind": name}));
         }
@@ -6162,9 +6221,11 @@ fn keep_rectangles(sk: &mut Sketch, level: &[usize], upright: &[usize]) -> Vec<V
 /// the geometry it is given, and the origin does not travel with it (#5034).
 fn release_origin_holds(sk: &mut Sketch, pts: &[usize]) {
     let Some(origin) = sk.point_index("origin") else { return };
-    sk.constraints.retain(
-        |c| !matches!(&c.kind, ConstraintKind::Coincident { p, q } if (pts.contains(p) && *q == origin) || (pts.contains(q) && *p == origin)),
-    );
+    // A suppressed one holds nothing (#26053): there is nothing to let go, and it stays kept.
+    sk.constraints.retain(|c| {
+        !c.drives()
+            || !matches!(&c.kind, ConstraintKind::Coincident { p, q } if (pts.contains(p) && *q == origin) || (pts.contains(q) && *p == origin))
+    });
 }
 
 /// Separate drawn wires from planar entities. Their fit points use either the owner's local

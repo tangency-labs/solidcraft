@@ -632,6 +632,7 @@ impl Sketch {
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
             tolerance: None,
             role: Default::default(),
@@ -856,7 +857,7 @@ impl Sketch {
     /// The ids of the driving constraints wholly inside `reach`: every point and curve they name
     /// is a member, a member's point or the axis, and one of them a member.
     fn inside(&self, reach: &Reach) -> Vec<String> {
-        self.constraints.iter().filter(|c| !c.driven && !ties_outside(&c.kind) && reach.holds(&c.kind)).map(|c| c.id.clone()).collect()
+        self.constraints.iter().filter(|c| !c.driven && c.drives() && !ties_outside(&c.kind) && reach.holds(&c.kind)).map(|c| c.id.clone()).collect()
     }
 
     /// What constraints of the curves `members`, the points `loose` and the axis line `axis` reach.

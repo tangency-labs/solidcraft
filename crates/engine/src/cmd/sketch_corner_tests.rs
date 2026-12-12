@@ -608,6 +608,47 @@ fn a_fillet_or_chamfer_brings_two_separate_lines_to_where_they_meet() {
     assert_eq!(sk(&s), before, "refusals change nothing");
 }
 
+/// A suppressed dimension or constraint holds nothing (#26053): a fillet of two lines that do
+/// not meet brings them together as with it deleted. The lines (0, 50)-(10, 50) and
+/// (20, 55)-(20, 70) meet at (20, 50); a radius 2 rounds that corner with its centre at
+/// (18, 52), so the first line ends at (18, 50) and the second starts at (20, 52).
+#[test]
+fn a_fillet_brings_lines_together_past_a_suppressed_length_or_hold() {
+    for hold in ["length", "midpoint", "equal", "point"] {
+        let mut s = new_sketch();
+        let da = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 50], [10, 50]], "connect": false})))[0].clone();
+        let db = curves(&run(&mut s, "sketch.line", json!({"points": [[20, 55], [20, 70]], "connect": false})))[0].clone();
+        match hold {
+            "length" => {
+                run(&mut s, "sketch.dimension", json!({"entities": [da], "value": 10}));
+            }
+            "midpoint" => {
+                run(&mut s, "sketch.point", json!({"point": [5, 50], "id": "m"}));
+                run(&mut s, "sketch.constraint.midpoint", json!({"a": "m", "b": da}));
+            }
+            "equal" => {
+                let other = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+                run(&mut s, "sketch.constraint.equal", json!({"a": da, "b": other}));
+            }
+            _ => {
+                // A bare point tied to the end that moves.
+                run(&mut s, "sketch.point", json!({"point": [10, 50], "id": "m"}));
+                run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": format!("{da}.end")}));
+            }
+        }
+        let ids: Vec<String> = sk(&s).constraints.iter().map(|c| c.id.clone()).collect();
+        run(&mut s, "sketch.suppress", json!({"constraints": ids, "suppressed": true}));
+        run(&mut s, "sketch.fillet", json!({"a": da, "b": db, "radius": 2}));
+        let k = sk(&s);
+        let end = |id: &str, first: bool| {
+            let CurveKind::Line { a, b } = k.curves[k.curve_index(id).unwrap()].kind else { panic!("{id} is a line") };
+            k.point(if first { a } else { b }).unwrap()
+        };
+        assert!(end(&da, false).dist(Vec2::new(18.0, 50.0)) < 1e-6, "{hold}: {:?}", end(&da, false));
+        assert!(end(&db, true).dist(Vec2::new(20.0, 52.0)) < 1e-6, "{hold}: {:?}", end(&db, true));
+    }
+}
+
 /// #24878: two offset lines that do not meet are brought together and rounded. Each offset is
 /// released into a line held parallel to its source at the offset's distance, and that distance
 /// sits on one end of the line. When that end is the one that has to move to the corner, the
@@ -1636,6 +1677,115 @@ fn a_fillet_refuses_a_projected_circle_until_break_link() {
     run(&mut s, "sketch.break_link", json!({"link": link}));
     let r = run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": "3 mm"}));
     assert_eq!(curves(&r).len(), 2, "a round at each crossing: {r}");
+}
+
+/// A suppressed dimension on a corner does not make the corner stay (#26053): as with the
+/// dimension deleted, rounding it leaves no virtual sharp corner. A driving one does: the same
+/// sketch with the height dimension from the origin to the corner keeps one.
+#[test]
+fn a_fillet_keeps_no_virtual_corner_for_a_suppressed_dimension_on_it() {
+    for suppressed in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 100], [80, 100]], "ids": ["riser", "top"]}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "riser.end"], "type": "vertical", "value": 100}));
+        let id = sk(&s).constraints.iter().find(|c| c.kind.is_dimension()).map(|c| c.id.clone()).unwrap();
+        if suppressed {
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        }
+        let f = run(&mut s, "sketch.fillet", json!({"point": "riser.end", "radius": 20}));
+        let corners = f["virtual_corners"].as_array().map(Vec::len).unwrap_or_default();
+        assert_eq!(corners, if suppressed { 0 } else { 1 }, "suppressed {suppressed}: {f}");
+    }
+}
+
+/// A suppressed Equal on a line does not make a support line (#26053): rounding the end of the
+/// line leaves the sketch with its four lines, the arc and the other line, and no construction
+/// line. Driving, the Equal needs the original side, so one is kept as construction geometry.
+#[test]
+fn a_fillet_makes_no_support_line_for_a_suppressed_equal_on_the_line() {
+    for suppressed in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"closed": true, "points": [[-20, 0], [20, 0], [20, 20], [-20, 20]]}));
+        run(&mut s, "sketch.line", json!({"points": [[50, 0], [70, 0]], "ids": ["other"], "connect": false}));
+        run(&mut s, "sketch.constraint.equal", json!({"a": "l1", "b": "other"}));
+        if suppressed {
+            let id =
+                sk(&s).constraints.iter().find(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Equal { .. })).map(|c| c.id.clone()).unwrap();
+            run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        }
+        run(&mut s, "sketch.fillet", json!({"point": "l1.start", "radius": 5}));
+        let k = sk(&s);
+        let support = k.curves.iter().filter(|c| c.construction).count();
+        assert_eq!(support, if suppressed { 0 } else { 1 }, "suppressed {suppressed}: {:?}", k.curves.iter().map(|c| &c.id).collect::<Vec<_>>());
+    }
+}
+
+/// A suppressed point held on a conic refuses nothing (#26053): the fillet that cuts the conic
+/// back is refused while the hold drives (see the refusals above) and made once it is suppressed,
+/// as with the hold deleted.
+#[test]
+fn a_fillet_of_a_conic_is_not_refused_for_a_suppressed_hold_on_it() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+    let c = curves(&run(&mut s, "sketch.conic", json!({"start": format!("{l}.end"), "apex": [20, 5], "end": [20, 10], "rho": 0.5})))[0].clone();
+    let pin = curves(&run(&mut s, "sketch.line", json!({"points": [[19, 4], [25, 0]], "connect": false})))[0].clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{pin}.start"), "b": c}));
+    let k = {
+        let k = sk(&s);
+        let ci = k.curve_index(&c).unwrap();
+        k.constraints.iter().find(|x| matches!(x.kind, solidcraft_sketch::ConstraintKind::PointOnCurve { c, .. } if c == ci)).unwrap().id.clone()
+    };
+    let params = json!({"point": format!("{l}.end"), "radius": 1});
+    assert!(s.execute("sketch.fillet", &params).is_err(), "driving, the hold refuses it");
+    run(&mut s, "sketch.suppress", json!({"constraints": [k], "suppressed": true}));
+    run(&mut s, "sketch.fillet", params);
+}
+
+/// A corner drawn as two points held coincident is welded though a suppressed constraint names
+/// both points (#26053): a suppressed one is as if deleted, so it does not stop the weld, as it
+/// does not stop a fillet's merge of the same points.
+#[test]
+fn a_weld_is_not_stopped_by_a_suppressed_constraint_naming_both_points() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+    let c =
+        curves(&run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 5], "end": [20, 10], "rho": 0.5, "connect": false})))[0].clone();
+    let mut k = sk(&s);
+    let end = k.resolve_point(&format!("{l}.end")).unwrap();
+    let partner = k.resolve_point(&format!("{c}.start")).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p: end, q: partner }, None).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::HorizontalPoints { p: end, q: partner }, None).unwrap();
+    let last = k.constraints.len() - 1;
+    k.constraints[last].suppressed = true;
+    super::weld_corner(&mut k, &json!({"a": l, "b": c}));
+    assert_eq!(k.resolve_point(&format!("{l}.end")), k.resolve_point(&format!("{c}.start")), "welded");
+}
+
+/// A suppressed constraint naming both welded points goes with the weld, as a deleted one would
+/// (#26053): it would otherwise name the corner twice and could never be restored.
+#[test]
+fn a_weld_drops_a_suppressed_constraint_naming_both_points() {
+    let mut s = new_sketch();
+    let l = curves(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false})))[0].clone();
+    let c =
+        curves(&run(&mut s, "sketch.conic", json!({"start": [10, 0], "apex": [20, 5], "end": [20, 10], "rho": 0.5, "connect": false})))[0].clone();
+    let mut k = sk(&s);
+    let end = k.resolve_point(&format!("{l}.end")).unwrap();
+    let partner = k.resolve_point(&format!("{c}.start")).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::Coincident { p: end, q: partner }, None).unwrap();
+    k.add_constraint(solidcraft_sketch::ConstraintKind::HorizontalPoints { p: end, q: partner }, None).unwrap();
+    let last = k.constraints.len() - 1;
+    k.constraints[last].suppressed = true;
+    super::weld_corner(&mut k, &json!({"a": l, "b": c}));
+    assert_eq!(k.resolve_point(&format!("{l}.end")), k.resolve_point(&format!("{c}.start")), "welded");
+    assert!(!k.constraints.iter().any(|x| x.suppressed), "the suppressed one is gone: {:?}", k.constraints);
+    for x in &k.constraints {
+        let points = x.kind.indices().0;
+        let mut seen = points.clone();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), points.len(), "{x:?} names a point twice");
+    }
 }
 
 /// #28556: Sketch Fillet accepts an arc that ends on another arc's middle (such as a T-junction

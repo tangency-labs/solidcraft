@@ -419,3 +419,40 @@ fn three_ends_meeting_by_position_are_one_place_tied_at_once() {
     }
     assert!(loose_ends(&sk).untied.is_empty(), "{:?}", loose_ends(&sk));
 }
+
+/// A suppressed Coincident, PointOnCurve or Midpoint is as if deleted (#26053): it ties no
+/// corner and holds no end, so the end it held shows as loose. One suppressed Coincident of the
+/// four in a square drawn as separate lines leaves its one corner untied; one suppressed hold of
+/// a divider's two ends on the square's sides leaves that one end untied.
+#[test]
+fn a_suppressed_tie_or_hold_leaves_its_end_loose() {
+    let mut sk = Sketch::new();
+    let lines = loose_square(&mut sk);
+    for i in 0..4 {
+        let end = sk.curves[lines[i]].kind.ends().unwrap().1;
+        let start = sk.curves[lines[(i + 1) % 4]].kind.ends().unwrap().0;
+        sk.add_constraint(ConstraintKind::Coincident { p: end, q: start }, None).unwrap();
+    }
+    assert!(loose_ends(&sk).is_empty());
+    sk.constraints[0].suppressed = true;
+    let r = loose_ends(&sk);
+    assert!(r.open.is_empty(), "{r:?}");
+    assert_eq!(r.untied.len(), 1, "{r:?}");
+
+    for midpoint in [false, true] {
+        let mut sk = Sketch::new();
+        let sides = shared_square(&mut sk);
+        let l = sk.add_line(v(5.0, 0.0), v(5.0, 10.0), None, None, None).unwrap();
+        let (bottom_end, top_end) = sk.curves[l].kind.ends().unwrap();
+        let (bottom, top) = (sides[0], sides[2]);
+        let held =
+            if midpoint { ConstraintKind::Midpoint { p: bottom_end, l: bottom } } else { ConstraintKind::PointOnCurve { p: bottom_end, c: bottom } };
+        sk.add_constraint(held, None).unwrap();
+        sk.add_constraint(ConstraintKind::PointOnCurve { p: top_end, c: top }, None).unwrap();
+        assert!(loose_ends(&sk).is_empty(), "{:?}", loose_ends(&sk));
+        sk.constraints[0].suppressed = true;
+        let r = loose_ends(&sk);
+        assert_eq!(r.untied.len(), 1, "midpoint {midpoint}: {r:?}");
+        assert!(r.untied.iter().all(|u| u.point == bottom_end), "midpoint {midpoint}: {r:?}");
+    }
+}

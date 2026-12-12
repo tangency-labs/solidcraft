@@ -382,8 +382,7 @@ pub fn point_on_segment_within(a: Vec2, b: Vec2, p: Vec2, margin: f64) -> bool {
 fn already_tangent(sk: &Sketch, c1: usize, c2: usize) -> bool {
     c1 == c2
         || sk
-            .constraints
-            .iter()
+            .driving_constraints()
             .any(|c| !c.driven && matches!(c.kind, ConstraintKind::Tangent { a, b } if (a == c1 && b == c2) || (a == c2 && b == c1)))
 }
 

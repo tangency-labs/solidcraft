@@ -497,7 +497,7 @@ fn run(s: &mut Session, p: &Value, default_mode: &str) -> Result<Value> {
         }
         if let ("tangent_at", Some(c)) = (mode, reference) {
             let already_on =
-                sk.constraints.iter().any(|k| matches!(k.kind, ConstraintKind::PointOnCurve { p, c: curve } if p == start && curve == c));
+                sk.driving_constraints().any(|k| matches!(k.kind, ConstraintKind::PointOnCurve { p, c: curve } if p == start && curve == c));
             let own_end = sk.curves.get(c).and_then(|c| c.kind.ends()).is_some_and(|(a, b)| a == start || b == start);
             if sk.radius(c).is_some() && !already_on && !own_end {
                 cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: start, c })?);

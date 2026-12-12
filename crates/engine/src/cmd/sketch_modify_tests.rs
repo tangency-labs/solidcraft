@@ -586,6 +586,23 @@ fn two_crossing_lines_trimmed_to_a_corner_keep_one_constraint_there() {
     assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 6);
 }
 
+/// The same trim with the first trim's pin suppressed (#26053): a suppressed Point On Curve is as
+/// if deleted, so the second trim has nothing to drop and the pin stays, kept and suppressed,
+/// beside the one Coincident that holds the corner.
+#[test]
+fn a_trim_to_a_corner_keeps_a_suppressed_pin() {
+    let mut s = new_sketch();
+    let a = ids(&run(&mut s, "sketch.line", json!({"points": [[-5, 0], [10, 0]], "connect": false}))["curves"])[0].clone();
+    let b = ids(&run(&mut s, "sketch.line", json!({"points": [[0, -5], [0, 10]], "connect": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.trim", json!({"curve": a, "at": [-3, 0]}));
+    let pin = sketch(&s).constraints.iter().find(|k| matches!(k.kind, ConstraintKind::PointOnCurve { .. })).map(|k| k.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [pin.clone()], "suppressed": true}));
+    run(&mut s, "sketch.trim", json!({"curve": b, "at": [0, -3]}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|k| k.id == pin && k.suppressed), "{:?}", sk.constraints);
+    assert_eq!(sk.constraints.iter().filter(|k| matches!(k.kind, ConstraintKind::Coincident { .. })).count(), 1, "{:?}", sk.constraints);
+}
+
 /// #15619: a trim that drops a Point On Curve at a corner still moves an end tangency recorded
 /// after it onto the piece that keeps that end (the drop shifts every constraint after it).
 #[test]
@@ -8178,6 +8195,28 @@ fn moving_shapes_held_to_the_origin_moves_them_whole() {
     assert_eq!(sketch(&s).constraints.len(), sk.constraints.len(), "undo brings it back");
 }
 
+/// A suppressed Coincident on the origin holds nothing (#26053), so a move has nothing to let go:
+/// it is not reported as released, stays in the sketch, and is still suppressed. (A guard: the
+/// residual of a suppressed constraint is None, so the move never counted it as broken.)
+#[test]
+fn moving_shapes_does_not_release_a_suppressed_hold() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, -30]}));
+    let sk = sketch(&s);
+    let at_origin = sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Coincident { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [at_origin.clone()], "suppressed": true}));
+    let ids: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    let r = run(&mut s, "sketch.move", json!({"entities": ids, "translate": [15.5, 0]}));
+    assert!(r["released"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let after = sketch(&s);
+    assert!(after.constraints.iter().any(|c| c.id == at_origin && c.suppressed), "kept, still suppressed");
+    // The corner the suppressed hold named went where the move took it, (0, 0) + (15.5, 0).
+    let ConstraintKind::Coincident { p, q } = after.constraints.iter().find(|c| c.id == at_origin).unwrap().kind else { panic!() };
+    let corner = if p == 0 { q } else { p };
+    assert!(after.point(corner).unwrap().dist(Vec2::new(15.5, 0.0)) < 1e-9, "{:?}", after.point(corner));
+}
+
 /// A point far from the move says nothing about how exactly the moved line has to stay level with
 /// the line that stays: a short move still breaks that relation, so it is still let go.
 #[test]
@@ -8475,6 +8514,29 @@ fn a_fillet_reaches_the_corner_symmetric_to_the_one_it_rounds() {
     let area = profiles(&s);
     assert_eq!(area.len(), 1);
     assert!(close(area[0], 800.0 - 50.0 * (1.0 - std::f64::consts::PI / 4.0)), "{area:?}");
+}
+
+/// A suppressed Symmetry does not tie corners (#26053): rounding one corner of the same rectangle
+/// rounds only it, as with the constraint deleted. The corner (-20, 0) rounded with radius 5
+/// moves l1.start to (-15, 0) and l4.end to (-20, 5); the corner (20, 0) stays sharp, so l1.end
+/// stays at (20, 0), with no counterpart, no second virtual corner and no Equal.
+#[test]
+fn a_fillet_does_not_reach_the_corner_a_suppressed_symmetry_ties_to_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"closed": true, "points": [[-20, 0], [20, 0], [20, 20], [-20, 20]]}));
+    run(&mut s, "sketch.constraint.symmetry", json!({"a": "l1.start", "b": "l1.end", "line": "y"}));
+    let id = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Symmetric { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [id.clone()], "suppressed": true}));
+    let f = run(&mut s, "sketch.fillet", json!({"point": "l1.start", "radius": 5}));
+    assert_eq!(ids(&f["curves"]).len(), 1, "one arc only: {f}");
+    let sk = sketch(&s);
+    // (The Symmetry goes with the sharp corner it named, as any constraint does when its point goes.)
+    let _ = id;
+    assert_eq!(sk.constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::Equal { .. })).count(), 0, "{:?}", sk.constraints);
+    for (point, expected) in [("l1.start", Vec2::new(-15.0, 0.0)), ("l1.end", Vec2::new(20.0, 0.0)), ("l4.end", Vec2::new(-20.0, 5.0))] {
+        let actual = sk.point(sk.resolve_point(point).unwrap()).unwrap();
+        assert!(actual.dist(expected) < 1e-6, "{point}: {actual:?}, expected {expected:?}");
+    }
 }
 
 /// #18075: a fillet reaches the mirrored corner of a mirrored copy. The Mirror tool ties every
@@ -9115,6 +9177,75 @@ fn trim_and_extend_3d_handle_non_orthogonal_arcs_and_edge_cases() {
     // 4. Invalid `z` in an object pick is rejected instead of falling back to 2D.
     let bad_z = s.execute("sketch.trim", &json!({"curve": ray, "at": {"x": 10, "y": -65, "z": "bad"}})).unwrap_err().to_string();
     assert!(bad_z.contains("`at` must be a point"), "{bad_z}");
+}
+
+/// Bringing two lines to their meeting point makes their ends one: a pin that follows the merged
+/// end repeats a suppressed pin already there, and it is the suppressed one that goes (#26053):
+/// a suppressed constraint is as if deleted, so it never stands for a driving one.
+#[test]
+fn meeting_two_lines_keeps_a_driving_pin_over_a_suppressed_twin() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["la"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10]], "ids": ["lb"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]], "ids": ["lc"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "la.end", "b": "lc"}));
+    let pin = sketch(&s).constraints.iter().find(|k| matches!(k.kind, ConstraintKind::PointOnCurve { .. })).map(|k| k.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [pin.clone()], "suppressed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "lb.start", "b": "lc"}));
+    let mut sk = sketch(&s);
+    super::meet_lines(&mut sk, &json!({"a": "la", "b": "lb"}), "sketch.fillet").unwrap();
+    let pins: Vec<_> = sk.constraints.iter().filter(|k| matches!(k.kind, ConstraintKind::PointOnCurve { .. })).collect();
+    assert!(pins.iter().any(|k| !k.suppressed), "the driving pin stays: {:?}", sk.constraints);
+    assert!(pins.len() <= 1 || pins.iter().filter(|k| !k.suppressed).count() == 1, "{pins:?}");
+}
+
+/// A suppressed Horizontal or Vertical is as if deleted (#26053): turning a rectangle whose four
+/// are all suppressed asks for no parallel or perpendicular in their place, and leaves the four
+/// kept, listed and still suppressed.
+#[test]
+fn turning_a_rectangle_with_suppressed_horizontals_adds_nothing_and_keeps_them() {
+    let (mut s, sides) = rect_with_sides();
+    let hv: Vec<String> = sketch(&s)
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::Horizontal { .. } | ConstraintKind::Vertical { .. }))
+        .map(|c| c.id.clone())
+        .collect();
+    assert_eq!(hv.len(), 4);
+    run(&mut s, "sketch.suppress", json!({"constraints": hv.clone(), "suppressed": true}));
+    let r = run(&mut s, "sketch.move", json!({"entities": sides, "angle": 30, "center": [1, 1]}));
+    assert!(r["added"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let sk = sketch(&s);
+    for id in &hv {
+        assert!(sk.constraints.iter().any(|c| &c.id == id && c.suppressed), "{id} kept and suppressed: {:?}", sk.constraints);
+    }
+    assert!(
+        !sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Parallel { .. } | ConstraintKind::Perpendicular { .. })),
+        "{:?}",
+        sk.constraints
+    );
+}
+
+/// A relation a turned rectangle would gain that a suppressed one already says is brought back
+/// for the probe solve; when that fails or finds it redundant, the user's suppressed constraint is
+/// put back as it was, not deleted (#26053). Two collinear horizontal lines already imply the
+/// Parallel between them, so bringing the suppressed Parallel back is redundant.
+#[test]
+fn turning_lines_does_not_delete_a_suppressed_parallel_the_probe_rejects() {
+    let mut s = new_sketch();
+    let a = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let b = ids(&run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 0]], "connect": false, "infer": false}))["curves"])[0].clone();
+    let c = ids(&run(&mut s, "sketch.line", json!({"points": [[5, 5], [5, 15]], "connect": false, "infer": false}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": a.clone(), "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": b.clone(), "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": c.clone(), "mode": "vertical"}));
+    run(&mut s, "sketch.constraint.collinear", json!({"a": a.clone(), "b": b.clone()}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": a.clone(), "b": b.clone()}));
+    let par = sketch(&s).constraints.iter().find(|k| matches!(k.kind, ConstraintKind::Parallel { .. })).map(|k| k.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [par.clone()], "suppressed": true}));
+    run(&mut s, "sketch.move", json!({"entities": [a, b, c], "angle": 30, "center": [0, 0]}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|k| k.id == par && k.suppressed), "kept and still suppressed: {:?}", sk.constraints);
 }
 
 // #28132: `copy_through` (mirror, and move or rotate with copy) finds each point's copy in a hash

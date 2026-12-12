@@ -2415,6 +2415,7 @@ fn a_saved_equal_between_two_splines_still_evaluates() {
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
             tolerance: None,
             role: Default::default(),
@@ -3686,6 +3687,25 @@ fn a_dimension_inside_a_closed_group_can_measure_it() {
     assert_eq!(driven(&s), before + 1, "a reference dimension on the group's top edge");
 }
 
+/// A dimension suppressed before its curves become a fixed group is not held by the group, and
+/// unsuppressing it is refused (the group already determines it): it stays suppressed, so a
+/// suppressed constraint never locks a closed group's shape.
+#[test]
+fn unsuppressing_a_dimension_inside_a_fixed_group_is_refused_and_it_stays_suppressed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
+    let made = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    let dim = ids(&made["created"]["dimensions"]).first().cloned().expect("the dimension's id");
+    run(&mut s, "sketch.suppress", json!({"constraints": [dim], "suppressed": true}));
+    let group = run(&mut s, "sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "scale": "fixed", "name": "Plate"}));
+    assert!(!ids(&group["held"]).contains(&dim), "a suppressed dimension is not held: {group}");
+    let why = refused(&mut s, "sketch.suppress", json!({"constraints": [dim], "suppressed": false}));
+    assert!(why.contains("already determined"), "{why}");
+    let sk = sketch(&s);
+    let c = sk.constraints.iter().find(|c| c.id == dim).expect("the dimension is kept");
+    assert!(c.suppressed, "it stays suppressed: {c:?}");
+}
+
 /// Rounding a corner refuses a group's curve only when the curve meets that corner, not when it
 /// meets the far end of one of the corner's lines.
 #[test]
@@ -3897,6 +3917,7 @@ fn saved_sketch_with_coincident_constraints_replays_unchanged() {
                 param: None,
                 driven: false,
                 driven_param: None,
+                suppressed: false,
                 text: None,
                 tolerance: None,
                 role: Default::default(),
@@ -4312,4 +4333,884 @@ fn constraints_project_preselected_external_edges_and_vertices() {
     } else {
         panic!("expected spline");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Suppressed constraints: `sketch.suppress` and `sketch.constraint_list`.
+
+/// A rectangle 40 by 20 with both side lengths dimensioned: the constraint ids of the two
+/// dimensions and their parameters.
+fn dimensioned_rectangle(s: &mut Session) -> ((String, String), (String, String)) {
+    run(s, "sketch.rectangle.two_point", json!({"p0": [10, 5], "p1": [50, 25]}));
+    let a = run(s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    let b = run(s, "sketch.dimension", json!({"entities": ["l2"], "value": 20}));
+    let (pa, pb) = (a["param"].as_str().unwrap().to_string(), b["param"].as_str().unwrap().to_string());
+    ((dimension_id(s, &pa), pa), (dimension_id(s, &pb), pb))
+}
+
+/// The constraint id of the dimension that takes its value from parameter `param`.
+fn dimension_id(s: &Session, param: &str) -> String {
+    sketch(s).constraints.iter().find(|c| c.param.as_deref() == Some(param)).map(|c| c.id.clone()).unwrap()
+}
+
+fn suppressed(s: &Session, id: &str) -> bool {
+    sketch(s).constraints.iter().find(|c| c.id == id).map(|c| c.suppressed).unwrap()
+}
+
+fn freedom(s: &Session) -> usize {
+    s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report.shown_dof()
+}
+
+fn side_length(s: &Session, line: &str) -> f64 {
+    at(s, &format!("{line}.start")).dist(at(s, &format!("{line}.end")))
+}
+
+/// Suppressing and unsuppressing are each one undo step, and undo and redo bring the sketch back
+/// exactly. The suppressed dimension keeps its value and frees its geometry.
+#[test]
+fn suppress_and_unsuppress_are_one_undo_step_each() {
+    let mut s = new_sketch();
+    let ((d1, _), _) = dimensioned_rectangle(&mut s);
+    let dof = freedom(&s);
+    let before = s.doc.to_json();
+    let steps = s.undo.len();
+    let r = run(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": true}));
+    assert_eq!((r["suppressed"].clone(), ids(&r["constraints"])), (json!(true), vec![d1.clone()]), "{r}");
+    assert_eq!(r["sketch"]["dof"], json!(dof + 1), "{r}");
+    assert!(r["sketch"]["solved"].as_bool().unwrap_or(false), "{r}");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    assert!(suppressed(&s, &d1));
+    assert_eq!(freedom(&s), dof + 1, "the geometry the dimension held is free");
+    assert!((side_length(&s, "l1") - 40.0).abs() < 1e-6, "nothing moves when it is suppressed");
+    let after = s.doc.to_json();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    assert!(!suppressed(&s, &d1));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), after);
+    let r = run(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": false}));
+    assert_eq!(r["suppressed"], json!(false), "{r}");
+    assert_eq!(s.undo.len(), steps + 2, "one more undo step");
+    assert!(!suppressed(&s, &d1));
+    assert_eq!(freedom(&s), dof);
+    assert!((side_length(&s, "l1") - 40.0).abs() < 1e-6, "its stored value drives again");
+}
+
+/// With no `suppressed`, the ids are suppressed unless every one is already, then unsuppressed,
+/// like `sketch.construction`; several ids are one step and a duplicate id counts once.
+#[test]
+fn suppress_with_no_direction_toggles_like_construction() {
+    let mut s = new_sketch();
+    let ((d1, _), (d2, _)) = dimensioned_rectangle(&mut s);
+    let dof = freedom(&s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    assert!(suppressed(&s, &d1) && !suppressed(&s, &d2));
+    let steps = s.undo.len();
+    let r = run(&mut s, "sketch.suppress", json!({"constraints": [d1, d2, d1]}));
+    assert_eq!((r["suppressed"].clone(), ids(&r["constraints"])), (json!(true), vec![d1.clone(), d2.clone()]), "{r}");
+    assert!(suppressed(&s, &d1) && suppressed(&s, &d2), "one not yet suppressed: they are all suppressed");
+    assert_eq!(s.undo.len(), steps + 1, "several ids are one undo step");
+    assert_eq!(freedom(&s), dof + 2);
+    let r = run(&mut s, "sketch.suppress", json!({"constraints": [d1, d2]}));
+    assert_eq!(r["suppressed"], json!(false), "{r}");
+    assert!(!suppressed(&s, &d1) && !suppressed(&s, &d2), "all were suppressed: they are all unsuppressed");
+    assert_eq!(freedom(&s), dof);
+    // An id that is not a constraint of the sketch refuses the lot and names it.
+    let before = s.doc.to_json();
+    let e = refused(&mut s, "sketch.suppress", json!({"constraints": [d1, "k999"]}));
+    assert!(e.contains("k999"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!(s.execute("sketch.suppress", &json!({"constraints": []})).is_err());
+    assert!(s.execute("sketch.suppress", &json!({})).is_err());
+}
+
+/// A suppressed constraint is saved with the design and read back suppressed, value and
+/// parameter kept, solving as it did.
+#[test]
+fn a_suppressed_constraint_survives_save_and_open() {
+    let mut s = new_sketch();
+    let ((d1, p1), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    reopened.refresh();
+    let id = s.active_sketch.unwrap();
+    let state = reopened.model.state();
+    let back = state.sketch(id).unwrap();
+    assert_eq!(back.sketch.constraints, sketch(&s).constraints);
+    let c = back.sketch.constraints.iter().find(|c| c.id == d1).unwrap();
+    assert!(c.suppressed && c.param.as_deref() == Some(p1.as_str()) && c.kind.value() == Some(40.0), "{c:?}");
+    assert_eq!(back.report.dof, freedom(&s));
+    assert!(reopened.doc.param(&p1).is_some(), "its parameter is still in the table");
+}
+
+/// A hand-edited file can mark a driven dimension suppressed too, which no command makes (a
+/// driven dimension constrains nothing, so there is nothing to suppress). It opens as driven
+/// only: it is measured again, not left with the stale value the file gives it (#26053). The
+/// rectangle's side l1 is 40 mm long, so the measurement is 40, not the 99 the file says.
+#[test]
+fn a_driven_dimension_saved_suppressed_opens_driven_and_measured() {
+    let mut s = new_sketch();
+    let ((d1, _), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.toggle_driven", json!({"constraint": d1, "driven": true}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn mark(v: &mut Value, id: &str) -> bool {
+        match v {
+            Value::Object(o) if o.get("id").and_then(Value::as_str) == Some(id) && o.get("driven") == Some(&Value::Bool(true)) => {
+                o.insert("suppressed".into(), Value::Bool(true));
+                o.insert("value".into(), json!(99.0));
+                true
+            }
+            Value::Object(o) => o.values_mut().any(|x| mark(x, id)),
+            Value::Array(a) => a.iter_mut().any(|x| mark(x, id)),
+            _ => false,
+        }
+    }
+    assert!(mark(&mut saved, &d1), "the driven dimension is in the file");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    reopened.refresh();
+    let state = reopened.model.state();
+    let back = state.sketch(s.active_sketch.unwrap()).unwrap();
+    let c = back.sketch.constraints.iter().find(|c| c.id == d1).unwrap();
+    assert!(c.driven && !c.suppressed, "{c:?}");
+    assert!((c.kind.value().unwrap() - 40.0).abs() < 1e-6, "{c:?}");
+}
+
+/// The same for every kind `sketch.suppress` refuses (#26053): a hand-edited file that marks an
+/// offset's distance, or the Parallel that keeps the offset beside its source, suppressed opens
+/// with them driving, as no command would leave them (a solve drops what an offset needs).
+#[test]
+fn offset_constraints_saved_suppressed_open_driving() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]], "ids": ["src"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.offset", json!({"curves": ["src"], "distance": 10, "side": [20, 5]}));
+    let live = sketch(&s);
+    let refused: Vec<String> = live.constraints.iter().filter(|c| crate::cmd::suppress_refusal(&live, c).is_some()).map(|c| c.id.clone()).collect();
+    assert!(refused.len() >= 2, "the offset distance and the parallel: {:?}", live.constraints);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn mark(v: &mut Value, ids: &[String]) -> usize {
+        match v {
+            Value::Object(o) => {
+                let own = o.get("id").and_then(Value::as_str).is_some_and(|id| ids.iter().any(|x| x == id))
+                    && matches!(o.get("type").and_then(Value::as_str), Some("offset_distance" | "parallel"));
+                if own {
+                    o.insert("suppressed".into(), Value::Bool(true));
+                }
+                usize::from(own) + o.values_mut().map(|x| mark(x, ids)).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(|x| mark(x, ids)).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(mark(&mut saved, &refused), refused.len(), "every one of them is in the file");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    reopened.refresh();
+    let state = reopened.model.state();
+    let back = state.sketch(s.active_sketch.unwrap()).unwrap();
+    for id in &refused {
+        let c = back.sketch.constraints.iter().find(|c| c.id == *id).unwrap();
+        assert!(!c.suppressed, "{c:?}");
+    }
+}
+
+/// Unsuppressing a constraint that now conflicts is refused, naming the failing constraints, and
+/// the design is untouched.
+#[test]
+fn unsuppressing_a_conflict_is_refused_and_changes_nothing() {
+    let mut s = new_sketch();
+    let ((d1, _), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let other = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 30}));
+    let other = dimension_id(&s, other["param"].as_str().unwrap());
+    let before = s.doc.to_json();
+    let steps = s.undo.len();
+    let e = refused(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": false}));
+    assert!(e.contains("over-constrain") && (e.contains(&d1) || e.contains(&other)), "{e}");
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
+    assert_eq!(s.undo.len(), steps, "and nothing to undo");
+    assert!(suppressed(&s, &d1));
+}
+
+/// Unsuppressing a dimension the others now determine is refused and names what determines it.
+#[test]
+fn unsuppressing_a_redundant_dimension_is_refused_naming_what_determines_it() {
+    let mut s = new_sketch();
+    let ((d1, _), (d2, _)) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let again = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 40}));
+    let again = dimension_id(&s, again["param"].as_str().unwrap());
+    let before = s.doc.to_json();
+    let e = refused(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": false}));
+    assert!(e.contains("already determined by") && e.contains(&again), "{e}");
+    assert_eq!(s.doc.to_json(), before, "it stays suppressed");
+    // Two ids, one of them refused: the other is not unsuppressed either.
+    run(&mut s, "sketch.suppress", json!({"constraints": [d2], "suppressed": true}));
+    let before = s.doc.to_json();
+    let e = refused(&mut s, "sketch.suppress", json!({"constraints": [d2, d1], "suppressed": false}));
+    assert!(e.contains("already determined by"), "{e}");
+    assert_eq!(s.doc.to_json(), before, "all or nothing");
+}
+
+/// Constraints a group holds, the pattern and the offset own, and driven (reference) dimensions
+/// cannot be suppressed: each is refused with its reason and nothing changes.
+#[test]
+fn held_pattern_offset_and_driven_constraints_cannot_be_suppressed() {
+    // A constraint a group holds.
+    let mut s = new_sketch();
+    let made = plate_group(&mut s, "fixed");
+    let held = ids(&made["held"]);
+    assert!(!held.is_empty());
+    let before = s.doc.to_json();
+    for id in &held {
+        let e = refused(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        assert!(e.contains("held by group"), "{id}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+    let listed = run(&mut s, "sketch.constraint_list", json!({}));
+    let row = listed["constraints"].as_array().unwrap().iter().find(|r| r["id"] == json!(held[0])).unwrap();
+    assert_eq!(row["status"], json!("held"), "{row}");
+
+    // What a pattern owns.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 4}));
+    run(&mut s, "sketch.pattern.circular", json!({"entities": ["c1"], "center": [0, 0], "count": 4}));
+    let owned: Vec<String> = sketch(&s)
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. }))
+        .map(|c| c.id.clone())
+        .collect();
+    assert!(!owned.is_empty());
+    let before = s.doc.to_json();
+    for id in &owned {
+        let e = refused(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        assert!(e.contains("pattern"), "{id}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+
+    // A rectangular pattern's spacing dimension: the pattern reads its value, so it is the
+    // pattern's to edit, as its other constraints are.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"id": "seed", "center": [5, 5], "radius": 1}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["seed"], "count": "3", "spacing": "20"}));
+    let spacing: Vec<String> =
+        sketch(&s).constraints.iter().filter(|c| matches!(c.kind, ConstraintKind::PatternSpacing { .. })).map(|c| c.id.clone()).collect();
+    assert!(!spacing.is_empty());
+    let before = s.doc.to_json();
+    for id in &spacing {
+        let e = refused(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        assert!(e.contains("pattern"), "{id}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+
+    // What an offset owns: its distance and the parallels that follow the source.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2", "l3", "l4"], "distance": 2}));
+    let owned: Vec<String> = sketch(&s)
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::Parallel { .. }))
+        .map(|c| c.id.clone())
+        .collect();
+    assert!(owned.len() >= 2);
+    let before = s.doc.to_json();
+    for id in &owned {
+        let e = refused(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+        assert!(e.contains("offset"), "{id}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+
+    // A driven (reference) dimension drives nothing.
+    let mut s = new_sketch();
+    dimensioned_rectangle(&mut s);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["l3"], "driven": true}));
+    assert_eq!(r["driven"], json!(true), "{r}");
+    let driven = sketch(&s).constraints.iter().find(|c| c.driven).map(|c| c.id.clone()).unwrap();
+    let before = s.doc.to_json();
+    let e = refused(&mut s, "sketch.suppress", json!({"constraints": [driven], "suppressed": true}));
+    assert!(e.contains("driven") && e.contains(&driven), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// A suppressed dimension cannot be switched between driving and driven: unsuppress it first.
+#[test]
+fn toggle_driven_refuses_a_suppressed_dimension() {
+    let mut s = new_sketch();
+    let ((d1, _), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let before = s.doc.to_json();
+    for p in [json!({"constraint": d1}), json!({"constraint": d1, "driven": true}), json!({"constraint": d1, "driven": false})] {
+        let e = refused(&mut s, "sketch.toggle_driven", p);
+        assert!(e.contains("Unsuppress it first"), "{e}");
+    }
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": false}));
+    assert_eq!(run(&mut s, "sketch.toggle_driven", json!({"constraint": d1}))["driven"], json!(true));
+}
+
+/// Adding a geometric constraint that a suppressed one already says unsuppresses that one, and
+/// adds no second copy. A dimension on the same entities as a suppressed dimension is a new one.
+#[test]
+fn adding_a_suppressed_twin_unsuppresses_it() {
+    let mut s = new_sketch();
+    let a = ids(&run(&mut s, "sketch.line", json!({"points": [[1, 1], [10, 1]]}))["curves"])[0].clone();
+    let b = ids(&run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 7]]}))["curves"])[0].clone();
+    let first = run(&mut s, "sketch.constraint.parallel", json!({"a": a, "b": b}));
+    let id = first["constraint"].as_str().unwrap().to_string();
+    let held = freedom(&s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [id]}));
+    assert_eq!(freedom(&s), held + 1);
+    let count = sketch(&s).constraints.len();
+    let again = run(&mut s, "sketch.constraint.parallel", json!({"a": b, "b": a}));
+    assert_eq!(again["constraint"], json!(id), "the twin, not a copy: {again}");
+    assert_ne!(again["redundant"], json!(true), "{again}");
+    assert_eq!(sketch(&s).constraints.len(), count);
+    assert!(!suppressed(&s, &id), "the twin drives again");
+    assert_eq!(freedom(&s), held);
+    // A dimension is not a twin of a suppressed one: it is a new constraint, and they are independent.
+    let ((d1, _), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let count = sketch(&s).constraints.len();
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": 25}));
+    assert_eq!(sketch(&s).constraints.len(), count + 1);
+    assert!(suppressed(&s, &d1) && !suppressed(&s, &dimension_id(&s, r["param"].as_str().unwrap())));
+    assert!((side_length(&s, "l1") - 25.0).abs() < 1e-6);
+}
+
+/// Deleting a curve deletes the suppressed constraints on it with it, and undo brings them back,
+/// still suppressed.
+#[test]
+fn deleting_a_curve_deletes_its_suppressed_constraints_and_undo_restores_them() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 5}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": 8}));
+    let id = dimension_id(&s, d["param"].as_str().unwrap());
+    run(&mut s, "sketch.suppress", json!({"constraints": [id]}));
+    let before = s.doc.to_json();
+    run(&mut s, "sketch.delete", json!({"entities": ["c1"]}));
+    assert!(!sketch(&s).constraints.iter().any(|c| c.id == id), "it goes with the circle");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+    assert!(suppressed(&s, &id), "back, and still suppressed");
+    // A suppressed constraint is deleted like any other, by its id.
+    run(&mut s, "sketch.delete", json!({"entities": [id]}));
+    assert!(sketch(&s).constraints.is_empty());
+}
+
+/// A suppressed dimension keeps its parameter: other expressions that use it go on working, with
+/// the stored value, and the value can still be edited; it drives again once unsuppressed.
+#[test]
+fn a_suppressed_dimensions_parameter_still_feeds_other_expressions() {
+    let mut s = new_sketch();
+    let ((d1, p1), (_, _)) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    assert!(s.doc.param(&p1).is_some(), "the parameter stays in the table");
+    // A circle whose diameter is the parameter over eight (a side of the rectangle would be tied to l1).
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 3}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": format!("{p1} / 8")}));
+    let radius = |s: &Session| sketch(s).radius(sketch(s).curve_index("c1").unwrap()).unwrap();
+    assert!((radius(&s) - 2.5).abs() < 1e-6, "{}", radius(&s));
+    run(&mut s, "parameters.change", json!({"name": p1, "expression": "48 mm"}));
+    assert!((radius(&s) - 3.0).abs() < 1e-6, "the expression follows the parameter: {}", radius(&s));
+    assert!((side_length(&s, "l1") - 40.0).abs() < 1e-6, "the suppressed dimension moves nothing");
+    assert!(suppressed(&s, &d1));
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": false}));
+    assert!((side_length(&s, "l1") - 48.0).abs() < 1e-6, "it drives again with the edited value: {}", side_length(&s, "l1"));
+}
+
+/// The constraint list gives every constraint a row; naming curves or points keeps the
+/// constraints on them.
+#[test]
+fn constraint_list_filters_by_curves_and_points() {
+    let mut s = new_sketch();
+    let ((d1, p1), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 5}));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "value": 4}));
+    let radius = dimension_id(&s, r["param"].as_str().unwrap());
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let sk = sketch(&s);
+    let all = run(&mut s, "sketch.constraint_list", json!({}));
+    let rows = all["constraints"].as_array().unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(),
+        sk.constraints.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(all["dof"], json!(freedom(&s)), "{all}");
+    assert_eq!(all["solved"], json!(true), "{all}");
+    let row = rows.iter().find(|r| r["id"] == json!(d1)).unwrap();
+    assert_eq!(
+        (
+            row["dimension"].clone(),
+            row["value"].as_f64(),
+            row["unit"].clone(),
+            row["param"].clone(),
+            row["suppressed"].clone(),
+            row["status"].clone()
+        ),
+        (json!(true), Some(40.0), json!("mm"), json!(p1), json!(true), json!("suppressed")),
+        "{row}"
+    );
+    let row = rows.iter().find(|r| r["id"] == json!(radius)).unwrap();
+    assert_eq!((row["status"].clone(), row["driven"].clone(), row["suppressed"].clone()), (json!("ok"), json!(false), json!(false)), "{row}");
+    let plain = rows.iter().find(|r| r["dimension"] == json!(false)).unwrap();
+    assert!(plain.get("value").is_none_or(Value::is_null), "{plain}");
+    assert!(plain["curves"].is_array() && plain["points"].is_array(), "{plain}");
+
+    // Only what touches the circle.
+    let only = run(&mut s, "sketch.constraint_list", json!({"curves": ["c1"]}));
+    assert_eq!(
+        ids(&json!(only["constraints"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>())),
+        vec![radius.clone()],
+        "{only}"
+    );
+    // What touches line l1 or one of its end points, worked out from the sketch itself.
+    let ci = sk.curve_index("l1").unwrap();
+    let on_l1: Vec<String> = sk
+        .constraints
+        .iter()
+        .filter(|c| {
+            let (ps, cs) = c.kind.indices();
+            cs.contains(&ci) || ps.iter().any(|p| sk.curves[ci].kind.uses(*p))
+        })
+        .map(|c| c.id.clone())
+        .collect();
+    let got = run(&mut s, "sketch.constraint_list", json!({"curves": ["l1"]}));
+    let got: Vec<String> = got["constraints"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(got, on_l1);
+    assert!(got.contains(&d1) && !got.contains(&radius) && got.len() < sk.constraints.len(), "{got:?}");
+    // A point: what names it.
+    let pi = sk.resolve_point("l1.start").unwrap();
+    let on_point: Vec<String> = sk.constraints.iter().filter(|c| c.kind.indices().0.contains(&pi)).map(|c| c.id.clone()).collect();
+    let got = run(&mut s, "sketch.constraint_list", json!({"points": ["l1.start"]}));
+    let got: Vec<String> = got["constraints"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+    assert!(!got.is_empty() && got.iter().all(|g| on_point.contains(g)) || got == on_point, "{got:?} {on_point:?}");
+    // Unknown ids are refused, and the list changes nothing.
+    let before = s.doc.to_json();
+    let steps = s.undo.len();
+    assert!(refused(&mut s, "sketch.constraint_list", json!({"curves": ["nope"]})).contains("nope"));
+    assert!(refused(&mut s, "sketch.constraint_list", json!({"points": ["nope"]})).contains("nope"));
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps));
+}
+
+/// Glyphs say which constraints are suppressed, and still list them.
+#[test]
+fn glyphs_report_suppressed() {
+    let mut s = new_sketch();
+    let ((d1, _), (d2, _)) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let g = run(&mut s, "sketch.glyphs", json!({}));
+    let glyphs = g["glyphs"].as_array().unwrap();
+    let one = glyphs.iter().find(|x| x["id"] == json!(d1)).unwrap_or_else(|| panic!("a suppressed glyph is still listed: {g}"));
+    assert_eq!((one["suppressed"].clone(), one["value"].as_f64(), one["failing"].clone()), (json!(true), Some(40.0), json!(false)), "{one}");
+    let two = glyphs.iter().find(|x| x["id"] == json!(d2)).unwrap();
+    assert_ne!(two["suppressed"], json!(true), "{two}");
+    assert_eq!(glyphs.iter().filter(|x| x["suppressed"] == json!(true)).count(), 1);
+    assert_eq!(g["dof"], json!(freedom(&s)));
+}
+
+/// Rule 3: a value edit on a suppressed dimension stores the value and moves nothing; the stored
+/// value drives again once the dimension is unsuppressed.
+#[test]
+fn editing_a_suppressed_dimensions_value_moves_nothing() {
+    let mut s = new_sketch();
+    let ((d1, p1), _) = dimensioned_rectangle(&mut s);
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1]}));
+    let corners = |s: &Session| ["l1.start", "l1.end", "l2.start", "l2.end"].map(|p| at(s, p));
+    let before = corners(&s);
+    let dof = freedom(&s);
+    run(&mut s, "parameters.change", json!({"name": p1, "expression": "55 mm"}));
+    assert_eq!(corners(&s), before, "no solve-driven move");
+    assert!((side_length(&s, "l1") - 40.0).abs() < 1e-9);
+    assert_eq!(freedom(&s), dof);
+    assert!(suppressed(&s, &d1));
+    let stored = sketch(&s).constraints.iter().find(|c| c.id == d1).and_then(|c| c.kind.value()).unwrap();
+    assert!((stored - 55.0).abs() < 1e-9, "the stored value is the edited one: {stored}");
+    run(&mut s, "sketch.suppress", json!({"constraints": [d1], "suppressed": false}));
+    assert!((side_length(&s, "l1") - 55.0).abs() < 1e-6, "unsuppressing applies the edited value");
+}
+
+/// Two circles made coincident hold a Concentric and an Equal; a suppressed half is not held, so
+/// saying it again brings it back instead of being skipped as already there.
+#[test]
+fn coincident_circles_restore_a_suppressed_half() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 9}));
+    let made = run(&mut s, "sketch.constraint.coincident", json!({"a": "c1", "b": "c2"}));
+    let equal = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Equal { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [equal]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "c1", "b": "c2"}));
+    let sk = sketch(&s);
+    let drives = sk.constraints.iter().filter(|c| c.drives() && matches!(c.kind, ConstraintKind::Equal { .. })).count();
+    assert_eq!(drives, 1, "the Equal drives again: {made}");
+    assert!((sk.radius(0).unwrap() - sk.radius(1).unwrap()).abs() < 1e-6);
+}
+
+/// A PointOnCurve on a point that a suppressed Midpoint no longer holds is a new driving
+/// constraint, not "already there".
+#[test]
+fn point_on_curve_is_not_skipped_for_a_suppressed_midpoint() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "m", "b": "l1"}));
+    let mid = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Midpoint { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [mid]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l1"}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| c.drives() && matches!(c.kind, ConstraintKind::PointOnCurve { .. })), "{:?}", sk.constraints);
+}
+
+/// Midpoint of two lines reuses a point already at a line's middle only when that Midpoint
+/// drives; a suppressed one holds nothing, so the line gets a driving Midpoint of its own.
+#[test]
+fn midpoint_of_two_lines_ignores_a_suppressed_midpoint() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 10]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [40, 20]]}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "l1", "b": "l2"}));
+    let ci = sketch(&s).curve_index("l1").unwrap();
+    let first =
+        sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == ci)).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [first]}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "l1", "b": "l3"}));
+    let sk = sketch(&s);
+    assert!(
+        sk.constraints.iter().any(|c| c.drives() && matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == ci)),
+        "l1's middle is held by a driving Midpoint: {:?}",
+        sk.constraints
+    );
+}
+
+/// "These lines already share their midpoint" is said only when the Midpoint drives.
+#[test]
+fn a_suppressed_shared_midpoint_can_be_said_again() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 10]]}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "l1", "b": "l2"}));
+    let sk = sketch(&s);
+    let l2 = sk.curve_index("l2").unwrap();
+    let second = sk.constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == l2)).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [second]}));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "l1", "b": "l2"}));
+    assert!(!suppressed(&s, &second), "said again, it drives again");
+}
+
+/// A Horizontal that is suppressed fixes no direction, so a dimension from a sketch axis to a
+/// parallel line still keeps the line parallel to it.
+#[test]
+fn a_suppressed_horizontal_does_not_fix_a_dimensioned_lines_direction() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[10, 5], [40, 5]]}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    let h = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Horizontal { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [h]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1", "x"], "value": 5}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| c.drives() && matches!(c.kind, ConstraintKind::Parallel { .. })), "{:?}", sk.constraints);
+}
+
+/// A half-axis dimension that is suppressed holds nothing, so the next one is still free to
+/// pick that half-axis.
+#[test]
+fn a_suppressed_half_axis_does_not_steer_the_next_ellipse_dimension() {
+    let mut s = new_sketch();
+    let e = run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 8}));
+    let e = e["curves"][0].as_str().unwrap().to_string();
+    let first = run(&mut s, "sketch.dimension", json!({"entities": [e], "text_at": [3, 16], "half_axes": true}));
+    assert_eq!(first["axis"], json!("major"), "{first}");
+    let id = sketch(&s).constraints.iter().find(|c| c.kind.is_dimension()).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [id]}));
+    let again = run(&mut s, "sketch.dimension", json!({"entities": [e], "text_at": [3, 16], "half_axes": true}));
+    assert_eq!(again["axis"], json!("major"), "{again}");
+}
+
+/// A trim that ends a line on a point its cutter crosses holds that point on the cutter. A
+/// suppressed PointOnCurve there holds nothing, so the trim holds the point as if it were not
+/// there: the cut end drives on the cutter afterwards (#26053).
+#[test]
+fn a_trim_holds_its_cut_point_past_a_suppressed_point_on_curve() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -10], [10, 10]], "ids": ["l2"], "connect": false}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l2"}));
+    let sk = sketch(&s);
+    let (m, l2) = (sk.resolve_point("m").unwrap(), sk.curve_index("l2").unwrap());
+    let on_cutter = |c: &solidcraft_sketch::Constraint| c.kind == ConstraintKind::PointOnCurve { p: m, c: l2 };
+    let id = sk.constraints.iter().find(|c| on_cutter(c)).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+    run(&mut s, "sketch.trim", json!({"curve": "l1", "at": [15, 0]}));
+    // The trim renumbers curves: look the cutter and the point up again.
+    let sk = sketch(&s);
+    let (m, l2) = (sk.resolve_point("m").unwrap(), sk.curve_index("l2").unwrap());
+    let held = sk.constraints.iter().any(|c| c.drives() && c.kind == ConstraintKind::PointOnCurve { p: m, c: l2 });
+    assert!(held, "{:?} {:?}", sk.curves.iter().map(|c| &c.id).collect::<Vec<_>>(), sk.constraints);
+}
+
+/// Unlinking a curve from an Equal group leaves a suppressed Equal alone and does not put a
+/// driving one back in its place.
+#[test]
+fn unlinking_a_curve_group_ignores_a_suppressed_equal() {
+    let mut s = new_sketch();
+    for x in [0, 30, 60] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": 5}));
+    }
+    run(&mut s, "sketch.constraint.equal", json!({"a": "c1", "b": "c2"}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": "c2", "b": "c3"}));
+    let sk = sketch(&s);
+    let (c2, c3) = (sk.curve_index("c2").unwrap(), sk.curve_index("c3").unwrap());
+    let tail = sk
+        .constraints
+        .iter()
+        .find(|c| matches!(c.kind, ConstraintKind::Equal { a, b } if (a, b) == (c2, c3) || (a, b) == (c3, c2)))
+        .unwrap()
+        .id
+        .clone();
+    run(&mut s, "sketch.suppress", json!({"constraints": [tail]}));
+    let r = run(&mut s, "sketch.unlink_curve_group", json!({"curve": "c2", "kind": "equal"}));
+    assert_eq!(ids(&r["added"]), Vec::<String>::new(), "{r}");
+    assert!(!ids(&r["removed"]).contains(&tail), "{r}");
+    assert!(suppressed(&s, &tail));
+}
+
+/// The id of the first constraint matching `kind`, suppressed.
+fn suppress_first(s: &mut Session, kind: impl Fn(&ConstraintKind) -> bool) -> String {
+    let id = sketch(s).constraints.iter().find(|c| kind(&c.kind)).map(|c| c.id.clone()).unwrap();
+    run(s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+    id
+}
+
+/// Extending a line whose end a suppressed Coincident ties to a bare point: the Coincident holds
+/// nothing (#26053), so, as with it deleted, the end is free and moves out to the stop at x = 20
+/// (the vertical line), taking no new point. A held end would be left at (10, 0) and the line
+/// given a new end point instead.
+#[test]
+fn extend_moves_an_end_a_suppressed_coincident_ties_to_a_bare_point() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, -10], [20, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l1.end"}));
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    let points = sketch(&s).points.len();
+    run(&mut s, "sketch.extend", json!({"curve": "l1", "at": [9, 0]}));
+    let sk = sketch(&s);
+    assert_eq!(sk.points.len(), points, "the end itself moved: {:?}", sk.points);
+    assert_eq!(sk.curves.len(), 2);
+    assert!(at(&s, "l1.end").dist(Vec2::new(20.0, 0.0)) < 1e-6, "{:?}", at(&s, "l1.end"));
+    assert!(at(&s, "m").dist(Vec2::new(10.0, 0.0)) < 1e-9, "the bare point stays");
+}
+
+/// Coincident merges two line ends into one point unless one is fixed. A suppressed Fix fixes
+/// nothing (#26053), so the ends merge as with the Fix deleted.
+#[test]
+fn a_suppressed_fix_does_not_keep_two_ends_apart() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 0], [10, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    let sk = sketch(&s);
+    assert_ne!(sk.resolve_point("l1.end"), sk.resolve_point("l2.start"), "two points to start with");
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Fix { .. }));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    let sk = sketch(&s);
+    assert_eq!(sk.resolve_point("l1.end"), sk.resolve_point("l2.start"), "{:?}", sk.constraints);
+}
+
+/// Horizontal on a vertical line turns it about its middle when both ends are free, about a
+/// fixed end otherwise. A suppressed Fix leaves the end free (#26053): the line (10, 10) to
+/// (10, 40) turns about its middle (10, 25), so both ends end at y = 25.
+#[test]
+fn a_line_turns_about_its_middle_past_a_suppressed_fix() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [10, 40]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.start"}));
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Fix { .. }));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    let (a, b) = (at(&s, "l1.start"), at(&s, "l1.end"));
+    assert!(((a + b) * 0.5).dist(Vec2::new(10.0, 25.0)) < 1e-6, "{a:?} {b:?}");
+    assert!((a.y - 25.0).abs() < 1e-6 && (b.y - 25.0).abs() < 1e-6, "{a:?} {b:?}");
+}
+
+/// Fixing a point whose Fix is suppressed fixes it: the suppressed Fix holds nothing (#26053),
+/// so the command adds one, which brings the suppressed twin back to drive.
+#[test]
+fn fixing_a_point_with_a_suppressed_fix_fixes_it() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    let fix = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Fix { .. }));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end", "fixed": true}));
+    assert!(!suppressed(&s, &fix), "{:?}", sketch(&s).constraints);
+    let p = sketch(&s).resolve_point("l1.end").unwrap();
+    assert!(sketch(&s).point_locked(p));
+}
+
+/// Equal over a list of curves adds what is not there; a suppressed Equal is not there (#26053),
+/// so saying it again makes it drive.
+#[test]
+fn equal_over_curves_brings_back_a_suppressed_equal() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.equal", json!({"curves": ["l1", "l2"]}));
+    let equal = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Equal { .. }));
+    run(&mut s, "sketch.constraint.equal", json!({"curves": ["l1", "l2"]}));
+    assert!(!suppressed(&s, &equal), "{:?}", sketch(&s).constraints);
+    assert!((side_length(&s, "l1") - side_length(&s, "l2")).abs() < 1e-6);
+}
+
+/// Midpoint replaces a PointOnCurve of the same point and line, which it subsumes. A suppressed
+/// PointOnCurve is as if deleted (#26053): nothing to replace, so it is kept (still suppressed)
+/// and can be restored.
+#[test]
+fn a_midpoint_keeps_a_suppressed_point_on_curve_it_does_not_replace() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [4, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "l1"}));
+    let on = suppress_first(&mut s, |k| matches!(k, ConstraintKind::PointOnCurve { .. }));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "m", "b": "l1"}));
+    let sk = sketch(&s);
+    assert!(sk.constraints.iter().any(|c| c.id == on && c.suppressed), "kept and still suppressed: {:?}", sk.constraints);
+    assert!(at(&s, "m").dist(Vec2::new(5.0, 0.0)) < 1e-6, "{:?}", at(&s, "m"));
+}
+
+/// The same, through a suppressed Coincident: it joins nothing (#26053), so the point `n` on the
+/// line is not "the same point" as `m`, and `n`'s PointOnCurve is not replaced by the Midpoint
+/// of `m`. (`n` is fixed so the Coincident stays a constraint instead of merging them.)
+#[test]
+fn a_suppressed_coincident_does_not_make_a_point_on_curve_redundant() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [2, 0], "id": "n"}));
+    run(&mut s, "sketch.point", json!({"point": [4, 0], "id": "m"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "n"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "n", "b": "l1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "m", "b": "n"}));
+    let on = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::PointOnCurve { .. })).map(|c| c.id.clone()).unwrap();
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    run(&mut s, "sketch.constraint.midpoint", json!({"a": "m", "b": "l1"}));
+    assert!(sketch(&s).constraints.iter().any(|c| c.id == on), "n's PointOnCurve stays: {:?}", sketch(&s).constraints);
+}
+
+/// Making two points coincident again when a suppressed Coincident already joins them brings
+/// that one back (#26053): the suppressed twin is not "already there", so the command is not a
+/// no-op and the Coincident drives again.
+#[test]
+fn coincident_brings_back_a_suppressed_coincident_between_the_same_points() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 3], [10, 10]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    let id = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    assert!(suppressed(&s, &id));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    assert!(!suppressed(&s, &id), "{:?}", sketch(&s).constraints);
+    assert!(at(&s, "l2.start").dist(at(&s, "l1.end")) < 1e-6, "{:?} {:?}", at(&s, "l2.start"), at(&s, "l1.end"));
+}
+
+/// Two line ends joined by a Coincident merge into one point (#26053), and a pair said twice is
+/// said once by the driving constraint: with `l1.end` on the fixed point by a suppressed
+/// Coincident and `l2.end` by a driving one, the merged corner stays held on the point and the
+/// suppressed twin does not stand for it.
+#[test]
+fn a_merge_keeps_the_driving_coincident_over_a_suppressed_twin() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 5], [30, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.point", json!({"point": [15, 2], "id": "cpt"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "cpt"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "cpt"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l2.end", "b": "cpt"}));
+    let first = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Coincident { .. })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [first], "suppressed": true}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.end"}));
+    let sk = sketch(&s);
+    let corner = sk.resolve_point("l1.end").unwrap();
+    assert_eq!(sk.resolve_point("l2.end"), Some(corner), "the ends are one point");
+    let cpt = sk.resolve_point("cpt").unwrap();
+    let ties: Vec<_> = sk
+        .constraints
+        .iter()
+        .filter(|c| matches!(c.kind, ConstraintKind::Coincident { p, q } if (p == corner && q == cpt) || (p == cpt && q == corner)))
+        .collect();
+    assert!(ties.iter().any(|c| !c.suppressed), "the corner is still held on the point: {:?}", sk.constraints);
+    assert!(at(&s, "l1.end").dist(at(&s, "cpt")) < 1e-6, "{:?}", at(&s, "l1.end"));
+}
+
+/// A suppressed distance between two points is as if deleted, so it does not stop their
+/// Coincident merging them (#26053); once they are one point it would name that point twice, so
+/// it goes, as a deleted one would.
+#[test]
+fn a_suppressed_distance_does_not_stop_two_points_merging() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 5], [30, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1.end", "l2.start"], "value": 8}));
+    let id = suppress_first(&mut s, |k| k.is_dimension() && matches!(k.indices().0.len(), 2) && matches!(k, ConstraintKind::Distance { .. }));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "l1.end", "b": "l2.start"}));
+    let sk = sketch(&s);
+    assert_eq!(sk.resolve_point("l1.end"), sk.resolve_point("l2.start"), "one point: {:?}", sk.constraints);
+    assert!(sk.constraints.iter().all(|c| c.id != id), "the suppressed distance went with the merge");
+    assert!(
+        sk.constraints.iter().all(|c| {
+            let (ps, _) = c.kind.indices();
+            ps.len() < 2 || ps[0] != ps[1]
+        }),
+        "{:?}",
+        sk.constraints
+    );
+}
+
+/// Direction conflicts and the conflict message leave a suppressed constraint out (#26053): a
+/// Horizontal suppressed on l1 is not named when l1 is made perpendicular to a horizontal l2.
+#[test]
+fn a_suppressed_direction_is_not_named_in_a_conflict() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 5], [10, 5]], "ids": ["l2"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l1", "mode": "horizontal"}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "l2", "mode": "horizontal"}));
+    let h1 = sketch(&s).constraints.iter().find(|c| matches!(c.kind, ConstraintKind::Horizontal { l: 0 })).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [h1.clone()], "suppressed": true}));
+    let e = s.execute("sketch.constraint.perpendicular", &json!({"a": "l1", "b": "l2"})).unwrap_err().to_string();
+    assert!(!e.contains(&h1), "{e}");
+}
+
+/// A group's corner is reached through a Coincident that drives, not one that is suppressed
+/// (#26053): a corner of two free lines tied to a group's corner by a suppressed Coincident is
+/// not the group's, so rounding it is not refused.
+#[test]
+fn a_fillet_is_not_refused_for_a_group_a_suppressed_coincident_would_reach() {
+    let mut s = new_sketch();
+    plate_group(&mut s, "fixed");
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [70, 0], [70, 10]], "ids": ["fa", "fb"], "connect": true, "infer": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "fa.end", "b": "l1.start"}));
+    suppress_first(&mut s, |k| matches!(k, ConstraintKind::Coincident { .. }));
+    let r = s.execute("sketch.fillet", &json!({"point": "fa.end", "radius": 2}));
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// AutoConstrain does not add or bring back a relation a suppressed constraint on the same
+/// entities already says (#26053): suppressing it means "not this". A nearly horizontal line whose
+/// Horizontal is suppressed stays so, with no new Horizontal and none in `added`.
+#[test]
+fn auto_constrain_leaves_a_suppressed_relation_suppressed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0.05]], "ids": ["tilt"], "connect": false, "infer": false}));
+    run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": "tilt", "mode": "horizontal"}));
+    let id = suppress_first(&mut s, |k| matches!(k, ConstraintKind::Horizontal { .. }));
+    let r = run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    let sk = sketch(&s);
+    let all: Vec<_> = sk.constraints.iter().filter(|k| matches!(k.kind, ConstraintKind::Horizontal { .. })).collect();
+    assert_eq!(all.len(), 1, "{:?}", sk.constraints);
+    assert!(all[0].id == id && all[0].suppressed, "still suppressed: {all:?}");
+    assert!(!r["added"].as_array().is_some_and(|a| a.iter().any(|x| x == id.as_str())), "{r}");
 }

@@ -606,6 +606,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let cloud_snap = app.preferences.sketch_snap_to_point_clouds;
     let mut cloud_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
+    let mut constraint_action = None;
     let mut toggle_selected_only = false;
     // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
     let picks_inside = app.preferences.sketch_picks_inside_only;
@@ -826,6 +827,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::dim_view::set_palette_orientation_rect(orientation_row.map(|(_, area)| area));
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
+        constraint_action = crate::sketch_constraint_list::section(ui, app);
         crate::ui_kit::section(ui, "more", more, false, |ui| {
             // Keep the normal palette height and canvas click area unchanged.
             toggle_selected_only =
@@ -934,6 +936,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if toggle_selected_only {
         app.ui.constraint_glyphs_selected_only = !selected_only;
+    }
+    if let Some(action) = constraint_action {
+        crate::sketch_constraint_list::apply(app, action);
     }
     if let Some(choice) = chosen_open_view {
         app.ui.sketch_open_view = choice;

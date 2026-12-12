@@ -1398,6 +1398,25 @@ fn the_drag_step_ignores_geometry_beyond_a_fixed_point() {
     assert_eq!(drag_steps(&s, "lt.end", [110.0, 102.0], [110.0, 105.0]), 6);
 }
 
+/// A suppressed dimension holds no size, so it does not shrink a drag's steps (#26053). A 20 mm
+/// line with a 0.01 mm line joined to its start: dimensioned, the short line splits a 1 mm drag
+/// of the long one's end into 1 / (0.01 x 0.125) = 800 steps, capped at 64. Its dimension
+/// suppressed, the only size left is the 20 mm one, an eighth of which (2.5 mm) takes the 1 mm in
+/// one step.
+#[test]
+fn the_drag_step_ignores_a_suppressed_dimension() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[100, 100], [120, 100]], "ids": ["la"]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["la"], "value": 20}));
+    run(&mut s, "sketch.line", json!({"points": [[100, 100], [100.01, 100]], "ids": ["lb"]}));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["lb"], "value": 0.01}));
+    let param = r["param"].as_str().unwrap().to_string();
+    assert_eq!(drag_steps(&s, "la.end", [120.0, 100.0], [120.0, 101.0]), 64);
+    let id = sketch(&s).constraints.iter().find(|c| c.param.as_deref() == Some(param.as_str())).map(|c| c.id.clone()).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [id], "suppressed": true}));
+    assert_eq!(drag_steps(&s, "la.end", [120.0, 100.0], [120.0, 101.0]), 1);
+}
+
 /// The step counts every size the constraints hold, offsets along an axis too (the solver holds
 /// their size on either side), except a length between two points the drag holds: a dimensioned
 /// line slid by its middle keeps its length whatever the step.
@@ -3295,6 +3314,21 @@ fn failed_save_keeps_temporary_sketch_cancel_and_undo_redo() {
 #[test]
 fn failed_save_keeps_temporary_sketch_finish_as_one_undo() {
     failed_save_keeps_temporary_sketch_history(true);
+}
+
+/// The constraints a snap made to hold its own point do not include a suppressed one (#26053):
+/// a suppressed hold is as if deleted.
+#[test]
+fn a_suppressed_hold_is_not_listed_among_a_snap_s_holds() {
+    use solidcraft_sketch::{ConstraintKind, Sketch};
+    let mut sk = Sketch::new();
+    let line = sk.add_line(super::Vec2::new(0.0, 0.0), super::Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let p = sk.add_point(super::Vec2::new(5.0, 0.0), None).unwrap();
+    let hold = sk.add_constraint(ConstraintKind::PointOnCurve { p, c: line }, None).unwrap();
+    let corner = super::Corner { at: super::Vec2::new(5.0, 0.0), exprs: Default::default(), snap: Some(p) };
+    assert_eq!(super::snap_holds(&sk, &corner), vec![hold.clone()]);
+    sk.constraints.iter_mut().find(|c| c.id == hold).unwrap().suppressed = true;
+    assert!(super::snap_holds(&sk, &corner).is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

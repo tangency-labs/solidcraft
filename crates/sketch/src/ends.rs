@@ -110,9 +110,10 @@ fn seg_box(s: &Seg2) -> Aabb2 {
 /// that are not construction, projected or text). Positions are the sketch's current ones.
 pub fn loose_ends(sk: &Sketch) -> EndReport {
     let n = sk.points.len();
-    // Coincident constraints join points into one place.
+    // Coincident constraints join points into one place. A suppressed one is as if deleted
+    // (#26053): it joins nothing and holds no end, so the end it held shows as loose.
     let mut group: Vec<usize> = (0..n).collect();
-    for c in &sk.constraints {
+    for c in sk.driving_constraints() {
         if let ConstraintKind::Coincident { p, q } = c.kind {
             union(&mut group, p, q);
         }
@@ -149,7 +150,7 @@ pub fn loose_ends(sk: &Sketch) -> EndReport {
     // Points held on a curve but not where it is drawn, with that curve: looked at once all the
     // others are known.
     let mut past: Vec<(usize, usize)> = Vec::new();
-    for c in &sk.constraints {
+    for c in sk.driving_constraints() {
         // Held only where the point is on the curve as drawn. The solver keeps a point on a
         // line's or an arc's whole line or circle, so an end can sit just past the other curve's
         // end: its constraint holds, but no profile closes there (T-2362). An end just past it

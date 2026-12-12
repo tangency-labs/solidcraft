@@ -327,6 +327,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.spline3d",
     "sketch.spline3d.control_point",
     "sketch.spun_profile",
+    "sketch.suppress",
     "sketch.text",
     "sketch.transform",
     "sketch.trim",

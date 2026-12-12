@@ -367,6 +367,31 @@ fn an_edit_continuation_cannot_reach_is_solved_in_steps() {
     }
 }
 
+/// The edit above with a suppressed distance that does not hold (999 mm between layout points 0
+/// and 5, which are about 85 mm apart): suppressed, it is as if deleted (#26053), so the layout
+/// is still solved for the old values and the edit is made in steps to the same result.
+#[test]
+fn a_suppressed_constraint_does_not_stop_an_edit_in_steps() {
+    let new = [54.0, 59.0, 72.0, 31.0, 78.0, 76.0, 33.0, 61.0, 82.0];
+    let mut rng = Lcg(1);
+    let (mut sk, mut old) = linkage(&mut rng, 1.0, 1.0, false);
+    set_distances(&mut sk, &new);
+    let id = sk.add_constraint(ConstraintKind::Distance { p: 1, q: 6, value: 999.0 }, None).unwrap();
+    if let Some(c) = sk.constraints.iter_mut().find(|c| c.id == id) {
+        c.suppressed = true;
+    }
+    old.insert(id, 999.0);
+    let before = turns(&sk);
+    let mut edit = sk.clone();
+    let report = switch::without_differential(|| solve_after_value_edit(&mut edit, &old));
+    assert!(report.keeps_orientation(), "{report:?}");
+    assert_eq!(turns(&edit), before);
+    for (&(a, b), d) in PAIRS.iter().zip(new) {
+        let measured = edit.points[a + 1].pos.dist(edit.points[b + 1].pos);
+        assert!((measured - d).abs() < 1e-6, "{a}-{b}: {measured} for {d}");
+    }
+}
+
 /// The edit above, solved with each repeated LM run taken from the first (the step tries
 /// start from the same layout, so their first sub-steps repeat runs made before): the same
 /// geometry bit for bit and the same report as solved with every run made again.

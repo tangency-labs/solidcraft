@@ -1,0 +1,16 @@
+[
+  {"note": "Constraints list (#26053): a dimensioned rectangle lists its constraints, suppressing the dimension from its row greys the row and frees the rectangle by one degree of freedom."},
+  {"call": "engine.execute", "params": {"command": "sketch.create", "params": {"plane": "XY"}}},
+  {"call": "engine.execute", "params": {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [40, 20]}}},
+  {"call": "engine.execute", "params": {"command": "sketch.dimension", "params": {"entities": ["l1"], "value": 40}}},
+  {"frames": 3},
+  {"click": {"handle": "dialog:section:Constraints"}},
+  {"frames": 3},
+  {"expect": {"dof": 1, "shown_handles": ["sketch_constraint_list:row:k6", "sketch_constraint_list:suppress:k6"], "hidden_handles": ["sketch_constraint_list:greyed:k6"]}},
+  {"click": {"handle": "sketch_constraint_list:suppress:k6"}},
+  {"frames": 3},
+  {"expect": {"dof": 2, "shown_handles": ["sketch_constraint_list:greyed:k6"]}},
+  {"click": {"handle": "sketch_constraint_list:suppress:k6"}},
+  {"frames": 3},
+  {"expect": {"dof": 1, "hidden_handles": ["sketch_constraint_list:greyed:k6"]}}
+]

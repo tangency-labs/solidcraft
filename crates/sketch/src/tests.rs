@@ -3285,6 +3285,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
         param: None,
         driven: false,
         driven_param: None,
+        suppressed: false,
         text: None,
         tolerance: None,
         role: Default::default(),
@@ -3449,6 +3450,7 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
         param: None,
         driven: false,
         driven_param: None,
+        suppressed: false,
         text: None,
         tolerance: None,
         role: Default::default(),
@@ -5595,6 +5597,127 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
     }
 }
 
+/// Sketches for the suppression tests: each has dimensions, geometric constraints and, in some,
+/// a redundant, an unneeded or a conflicting constraint. Unsolved, as drawn.
+fn suppression_fixtures() -> Vec<(&'static str, Sketch)> {
+    use ConstraintKind::*;
+    let mut out = Vec::new();
+
+    let mut rectangle = Sketch::new();
+    let l = rect(&mut rectangle, [v(0.3, -0.2), v(38.0, 1.0), v(41.0, 29.0), v(-1.0, 31.0)]);
+    rectangle.add_constraint(Horizontal { l: l[0] }, None).unwrap();
+    rectangle.add_constraint(Horizontal { l: l[2] }, None).unwrap();
+    rectangle.add_constraint(Vertical { l: l[1] }, None).unwrap();
+    rectangle.add_constraint(Vertical { l: l[3] }, None).unwrap();
+    let CurveKind::Line { a, .. } = rectangle.curves[l[0]].kind else { panic!() };
+    rectangle.add_constraint(Coincident { p: a, q: 0 }, None).unwrap();
+    rectangle.add_constraint(Length { l: l[0], value: 40.0 }, Some("d1".into())).unwrap();
+    rectangle.add_constraint(Length { l: l[1], value: 30.0 }, Some("d2".into())).unwrap();
+    out.push(("rectangle", rectangle));
+
+    let mut slot = Sketch::new();
+    let start = slot.add_point(v(0.0, 0.0), None).unwrap();
+    let a = slot.add_line(v(0.0, 0.0), v(400.0, 0.0), Some(start), None, None).unwrap();
+    let b = slot.add_line(v(0.0, 10.0), v(400.0, 10.5), None, None, None).unwrap();
+    let c = slot.add_circle(v(100.0, 5.0), 4.8, None, None).unwrap();
+    let d = slot.add_circle(v(300.0, 5.3), 4.5, None, None).unwrap();
+    slot.add_constraint(Fix { p: start }, None).unwrap();
+    slot.add_constraint(Parallel { a, b }, None).unwrap();
+    for circle in [c, d] {
+        for line in [a, b] {
+            slot.add_constraint(Tangent { a: circle, b: line }, None).unwrap();
+        }
+    }
+    slot.add_constraint(Equal { a: c, b: d }, None).unwrap();
+    slot.add_constraint(Radius { c, value: 5.0 }, Some("r".into())).unwrap();
+    out.push(("slot with tangents and a redundant equal", slot));
+
+    let mut profile = Sketch::new();
+    group_profile(&mut profile);
+    out.push(("rectangle with a hole", profile));
+
+    let mut loose = Sketch::new();
+    let l = loose.add_line(v(0.0, 0.0), v(10.0, 1.0), None, None, None).unwrap();
+    loose.add_constraint(Horizontal { l }, None).unwrap();
+    loose.add_constraint(Length { l, value: 12.0 }, None).unwrap();
+    out.push(("under-constrained line", loose));
+
+    let mut conflict = Sketch::new();
+    let l = conflict.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    conflict.add_constraint(Horizontal { l }, None).unwrap();
+    conflict.add_constraint(Vertical { l }, None).unwrap();
+    conflict.add_constraint(Length { l, value: 10.0 }, None).unwrap();
+    out.push(("conflicting line", conflict));
+
+    out
+}
+
+/// What a solve of a sketch says, for comparing two solves: everything but the work it took.
+fn outcome(sk: &Sketch, r: &SolveReport) -> (SolveStatus, usize, Vec<String>, Vec<String>, Vec<bool>, Vec<bool>, Vec<Vec2>) {
+    (
+        r.status,
+        r.dof,
+        r.failing.clone(),
+        r.redundant.clone(),
+        r.point_determined.clone(),
+        r.curve_determined.clone(),
+        sk.points.iter().map(|p| p.pos).collect(),
+    )
+}
+
+/// Constraint `index` of `sk` suppressed solves exactly as `sk` without it does.
+fn assert_suppressed_equals_deleted(what: &str, sk: &Sketch, index: usize) {
+    let id = sk.constraints[index].id.clone();
+    let mut suppressed = sk.clone();
+    suppressed.constraints[index].suppressed = true;
+    let mut deleted = sk.clone();
+    deleted.constraints.remove(index);
+    let (rs, rd) = (solve(&mut suppressed), solve(&mut deleted));
+    assert_eq!(outcome(&suppressed, &rs), outcome(&deleted, &rd), "{what}: suppressing {id} is not deleting it");
+    assert!(!rs.failing.contains(&id) && !rs.redundant.contains(&id) && !rs.folded.contains(&id), "{what}: {id} in {rs:?}");
+    let kept: Vec<&str> = suppressed.constraints.iter().map(|c| c.id.as_str()).collect();
+    let original: Vec<&str> = sk.constraints.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(kept, original, "{what}: the solve changed the constraint list");
+    assert!(suppressed.constraints[index].suppressed, "{what}: {id} lost its flag");
+}
+
+#[test]
+fn a_suppressed_constraint_solves_as_if_deleted() {
+    let (_, sk) = suppression_fixtures().into_iter().next().unwrap();
+    let before = solve(&mut sk.clone());
+    assert!(before.ok() && before.dof == 0, "{before:?}");
+    // d2, the last constraint: suppressed, the rectangle can grow taller, one freedom more.
+    let last = sk.constraints.len() - 1;
+    assert_suppressed_equals_deleted("rectangle", &sk, last);
+    let mut open = sk.clone();
+    open.constraints[last].suppressed = true;
+    let report = solve(&mut open);
+    assert!(report.ok(), "{report:?}");
+    assert_eq!(report.dof, 1, "{report:?}");
+    // With nothing suppressed the flag changes nothing: same report as a sketch that never had it.
+    assert!(sk.constraints.iter().all(|c| !c.suppressed && c.drives()));
+}
+
+/// The guard against a reader that forgot the flag: every constraint of every fixture, suppressed
+/// or deleted, gives the same solve.
+#[test]
+fn suppressing_equals_deleting_for_every_constraint() {
+    for (what, sk) in suppression_fixtures() {
+        assert!(!sk.constraints.is_empty(), "{what}");
+        for index in 0..sk.constraints.len() {
+            assert_suppressed_equals_deleted(what, &sk, index);
+        }
+        // Solved first, then suppressed: the geometry stays where it was solved.
+        let mut solved = sk.clone();
+        let first = solve(&mut solved);
+        if first.ok() {
+            for index in 0..solved.constraints.len() {
+                assert_suppressed_equals_deleted(what, &solved, index);
+            }
+        }
+    }
+}
+
 /// Curvature continuity (G2) between two cubic control point splines that share an end solves,
 /// for a tightly and a gently curved pair, and for one that starts tangent already. The pair
 /// turns through a fuselage outline 51 mm long; its second spline is free. The constraint asked
@@ -5635,6 +5758,217 @@ fn curvature_continuity_between_two_control_splines_solves_at_any_size() {
     }
 }
 
+#[test]
+fn a_suppressed_dimension_keeps_its_value_and_frees_its_geometry() {
+    let (_, mut sk) = suppression_fixtures().into_iter().next().unwrap();
+    assert!(solve(&mut sk).ok());
+    let d1 = sk.constraints.iter().position(|c| c.param.as_deref() == Some("d1")).unwrap();
+    let right = sk.points.iter().map(|p| p.pos).collect::<Vec<_>>();
+    sk.constraints[d1].suppressed = true;
+    let report = solve(&mut sk);
+    assert!(report.ok() && report.dof == 1, "{report:?}");
+    assert_eq!(sk.points.iter().map(|p| p.pos).collect::<Vec<_>>(), right, "freeing a dimension moves nothing");
+    assert_eq!(sk.constraints[d1].kind.value(), Some(40.0));
+    assert_eq!(sk.constraints[d1].param.as_deref(), Some("d1"));
+    // The stored value can change while suppressed; it moves nothing until it drives again.
+    sk.constraints[d1].kind.set_value(55.0);
+    assert!(solve(&mut sk).ok());
+    assert_eq!(sk.points.iter().map(|p| p.pos).collect::<Vec<_>>(), right);
+    sk.constraints[d1].suppressed = false;
+    let report = solve(&mut sk);
+    assert!(report.ok() && report.dof == 0, "{report:?}");
+    let CurveKind::Line { a, b } = sk.curves[0].kind else { panic!() };
+    assert!((sk.points[a].pos.dist(sk.points[b].pos) - 55.0).abs() < 1e-7);
+}
+
+#[test]
+fn a_suppressed_fix_frees_its_point() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let p = sk.add_point(v(3.0, 4.0), None).unwrap();
+    let fix = sk.add_constraint(Fix { p }, None).unwrap();
+    assert!(sk.point_locked(p) && sk.fixed_points()[p]);
+    assert_eq!(solve(&mut sk).dof, 0);
+    let index = sk.constraints.iter().position(|c| c.id == fix).unwrap();
+    sk.constraints[index].suppressed = true;
+    assert!(!sk.point_locked(p), "a suppressed Fix holds nothing");
+    assert!(!sk.fixed_points()[p]);
+    assert!(!sk.locked_points()[p]);
+    let report = solve(&mut sk);
+    assert_eq!(report.dof, 2, "{report:?}");
+    assert!(!report.point_determined[p]);
+    assert_eq!(sk.points[p].pos, v(3.0, 4.0));
+}
+
+/// The cursor move a drag falls back on reads a suppressed constraint as deleted (#26053): a line
+/// drawn at a slant with a suppressed Horizontal is free, so its end goes where the cursor is.
+/// With the Horizontal read, the line starts 3 mm off level (residual 3, far over the accepted
+/// one) and the move refused to start.
+#[test]
+fn a_cursor_move_ignores_a_suppressed_constraint() {
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(10.0, 3.0), None, None, None).unwrap();
+    let h = sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+    let i = sk.constraints.iter().position(|c| c.id == h).unwrap();
+    sk.constraints[i].suppressed = true;
+    let CurveKind::Line { b, .. } = sk.curves[l].kind else { panic!() };
+    // Nothing drives the end, so the move reaches the cursor (2, 2) mm away, within one step.
+    let target = v(12.0, 5.0);
+    assert!(move_point_towards(&mut sk, b, target, 100.0, None, |_, _| true), "the move is refused");
+    assert!(sk.points[b].pos.dist(target) < 1e-6, "{:?}", sk.points[b].pos);
+    assert!(sk.constraints[i].suppressed);
+}
+
+/// The sense of two parallel lines counts as turned only while the Parallel drives (#26053): the
+/// second line reversed end for end turns the sense the Parallel holds, which a suppressed
+/// Parallel holds no longer.
+#[test]
+fn a_suppressed_parallel_has_no_sense_to_flip() {
+    let mut stored = Sketch::new();
+    let l = stored.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let m = stored.add_line(v(0.0, 5.0), v(10.0, 5.0), None, None, None).unwrap();
+    let id = stored.add_constraint(ConstraintKind::Parallel { a: l, b: m }, None).unwrap();
+    let CurveKind::Line { a, b } = stored.curves[m].kind else { panic!() };
+    let mut turned = stored.clone();
+    turned.points[a].pos = v(10.0, 5.0);
+    turned.points[b].pos = v(0.0, 5.0);
+    assert_eq!(flips_from_stored(&turned, &stored), vec![id.clone()], "a driving Parallel's sense turned");
+    let i = stored.constraints.iter().position(|c| c.id == id).unwrap();
+    stored.constraints[i].suppressed = true;
+    turned.constraints[i].suppressed = true;
+    assert!(flips_from_stored(&turned, &stored).is_empty(), "{:?}", flips_from_stored(&turned, &stored));
+}
+
+/// A first dimension scales a free drawing about its middle; a suppressed Coincident to the origin
+/// does not tie it there, and a suppressed length is no size that stops the scaling (#26053). The
+/// line runs 10 to 20 mm along x: its middle is x = 15, so doubled about it the ends go to
+/// 15 - 10 = 5 and 15 + 10 = 25 (about the origin they would go to 20 and 40).
+#[test]
+fn a_first_dimension_ignores_suppressed_constraints() {
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let CurveKind::Line { a, b } = sk.curves[l].kind else { panic!() };
+    sk.add_constraint(ConstraintKind::Coincident { p: a, q: 0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Length { l, value: 7.0 }, None).unwrap();
+    for c in &mut sk.constraints {
+        c.suppressed = true;
+    }
+    let first = ConstraintKind::Length { l, value: 20.0 };
+    let scaled = sk.scaled_for_first_dimension(2.0, &first, false).expect("a suppressed length is no size");
+    assert!(scaled.points[a].pos.dist(v(5.0, 0.0)) < 1e-12, "{:?}", scaled.points[a].pos);
+    assert!(scaled.points[b].pos.dist(v(25.0, 0.0)) < 1e-12, "{:?}", scaled.points[b].pos);
+}
+
+/// A double-click chain follows coincident ends only while the Coincident drives (#26053).
+#[test]
+fn a_chain_does_not_follow_a_suppressed_coincident() {
+    let mut sk = Sketch::new();
+    let l0 = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let l1 = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let (CurveKind::Line { b: end, .. }, CurveKind::Line { a: start, .. }) = (sk.curves[l0].kind.clone(), sk.curves[l1].kind.clone()) else {
+        panic!()
+    };
+    sk.add_constraint(ConstraintKind::Coincident { p: end, q: start }, None).unwrap();
+    assert_eq!(sk.chain(l0), vec![l0, l1]);
+    sk.constraints[0].suppressed = true;
+    assert_eq!(sk.chain(l0), vec![l0]);
+}
+
+#[test]
+fn a_suppressed_conflicting_constraint_is_not_failing() {
+    let (_, sk) = suppression_fixtures().into_iter().last().unwrap();
+    assert_eq!(solve(&mut sk.clone()).status, SolveStatus::Failed);
+    let vertical = sk.constraints.iter().position(|c| matches!(c.kind, ConstraintKind::Vertical { .. })).unwrap();
+    let mut sk = sk;
+    sk.constraints[vertical].suppressed = true;
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    assert!(report.failing.is_empty() && report.redundant.is_empty(), "{report:?}");
+    assert_eq!(report.dof, 2, "four coordinates less the horizontal and the length: {report:?}");
+}
+
+/// A solve drops the relations of a pattern that lost a curve. The suppressed constraints, which
+/// the solve sets aside, come back in the order they had among the ones that stayed.
+#[test]
+fn suppressed_constraints_keep_their_order_after_a_pattern_prune() {
+    use ConstraintKind::*;
+    let mut sk = Sketch::new();
+    let a = sk.add_point(v(1.0, 0.0), None).unwrap();
+    let b = sk.add_point(v(5.0, 2.0), None).unwrap();
+    let line = sk.add_line_pts(a, b, None).unwrap();
+    let mk = |id: &str, kind: ConstraintKind, suppressed: bool| Constraint {
+        id: id.into(),
+        kind,
+        param: None,
+        driven: false,
+        driven_param: None,
+        suppressed,
+        text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
+    };
+    sk.constraints.extend([
+        mk("s0", Horizontal { l: line }, true),
+        mk("g1", Fix { p: 0 }, false),
+        mk("s1", Length { l: line, value: 3.0 }, true),
+        mk("pat", Fix { p: 0 }, false),
+        mk("s2", Fix { p: b }, true),
+        mk("s3", Fix { p: a }, true),
+        mk("g2", Length { l: line, value: 4.0 }, false),
+    ]);
+    sk.patterns.push(SketchPattern {
+        id: "p1".into(),
+        entities: vec!["gone".into()],
+        kind: SketchPatternKind::Rectangular {
+            dir: v(1.0, 0.0),
+            dir2: None,
+            direction: None,
+            direction2: None,
+            count: 2,
+            spacing: 1.0,
+            count2: 1,
+            spacing2: 1.0,
+            alignment: PatternAlignment::Right,
+            alignment2: PatternAlignment::Right,
+            reversed: false,
+            reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
+        },
+        count_expression: None,
+        instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec!["pat".into()] }],
+        expressions: Default::default(),
+    });
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    let ids: Vec<&str> = sk.constraints.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["s0", "g1", "s1", "s2", "s3", "g2"], "the pattern's relation is gone, the rest keep their places");
+    assert!(sk.constraints.iter().filter(|c| c.id.starts_with('s')).all(|c| c.suppressed));
+}
+
+#[test]
+fn a_constraint_without_suppressed_loads_driving_and_saves_unchanged() {
+    // A design written before the flag existed: no field, and none appears when it is saved.
+    let old = r#"{"id":"k1","type":"length","l":0,"value":40.0,"param":"d1"}"#;
+    let c: Constraint = serde_json::from_str(old).unwrap();
+    assert!(!c.suppressed && c.drives());
+    assert_eq!(serde_json::to_string(&c).unwrap(), old);
+    for (what, sk) in suppression_fixtures() {
+        let saved = serde_json::to_string(&sk).unwrap();
+        assert!(!saved.contains("suppressed"), "{what}");
+        let back: Sketch = serde_json::from_str(&saved).unwrap();
+        assert_eq!(serde_json::to_string(&back).unwrap(), saved, "{what}");
+    }
+    // Set, it is written, and read back.
+    let mut set = c.clone();
+    set.suppressed = true;
+    assert!(!set.drives());
+    let json = serde_json::to_string(&set).unwrap();
+    assert!(json.contains(r#""suppressed":true"#), "{json}");
+    assert_eq!(serde_json::from_str::<Constraint>(&json).unwrap(), set);
+}
+
 /// Curvature continuity between two control point splines whose end legs at the joint have no
 /// length: neither has a tangent there, so there is no direction to measure the curvature across,
 /// and the constraint still asks for both components of the curvature difference. The second
@@ -5649,6 +5983,230 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     let b = sk.add_curve(spline(&ids[3..]), None).unwrap();
     let r = kind_residual(&sk, &ConstraintKind::Smooth { a, b });
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
+}
+
+/// A virtual sharp corner is a point on no curve held on two or more lines. With one of its
+/// two holds suppressed it is held on one line only, as with that hold deleted, so it is none
+/// (#26053). The lines (0, 0)-(10, 0) and (20, 5)-(20, 20) extended meet at (20, 0).
+#[test]
+fn a_virtual_corner_needs_two_driving_holds() {
+    let mut sk = Sketch::new();
+    let a = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let b = sk.add_line(v(20.0, 5.0), v(20.0, 20.0), None, None, None).unwrap();
+    let p = sk.add_point(v(20.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: a }, None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: b }, None).unwrap();
+    assert_eq!(sk.virtual_corners().iter().map(|(q, _)| *q).collect::<Vec<_>>(), vec![p]);
+    let last = sk.constraints.len() - 1;
+    sk.constraints[last].suppressed = true;
+    assert!(sk.virtual_corners().is_empty());
+}
+
+/// Removing a curve ties a point held at its end to what else ends there, and keeps points tied
+/// through a point that goes tied to each other. A suppressed hold or tie is as if deleted
+/// (#26053): it makes no new driving Coincident when the curve goes.
+#[test]
+fn removing_a_curve_makes_no_tie_from_a_suppressed_constraint() {
+    // The removal renumbers points: they are named by id.
+    let joins = |sk: &Sketch, p: &str, q: &str| {
+        let (Some(p), Some(q)) = (sk.point_index(p), sk.point_index(q)) else { return false };
+        sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x, y) == (p, q) || (x, y) == (q, p)))
+    };
+    // A point held at the end (10, 0) of the line that goes, where another line also ends.
+    let mut sk = Sketch::new();
+    let gone = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let (_, end) = sk.curves[gone].kind.ends().unwrap();
+    let up = sk.add_point(v(10.0, 10.0), None).unwrap();
+    sk.add_line_pts(end, up, None).unwrap();
+    let p = sk.add_point(v(10.0, 0.0), None).unwrap();
+    sk.add_constraint(ConstraintKind::PointOnCurve { p, c: gone }, None).unwrap();
+    let (p, end) = (sk.points[p].id.clone(), sk.points[end].id.clone());
+    let mut kept = sk.clone();
+    kept.remove_curves(&[gone]);
+    assert!(joins(&kept, &p, &end), "driving, the hold becomes a tie: {:?}", kept.constraints);
+    sk.constraints[0].suppressed = true;
+    sk.remove_curves(&[gone]);
+    assert!(!joins(&sk, &p, &end), "{:?}", sk.constraints);
+
+    // Two line ends each tied to the end (10, 0) of the line that goes, one tie suppressed.
+    let mut sk = Sketch::new();
+    let gone = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let (_, end) = sk.curves[gone].kind.ends().unwrap();
+    let first = sk.add_line(v(10.0, 0.0), v(10.0, 10.0), None, None, None).unwrap();
+    let second = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let (q1, q2) = (sk.curves[first].kind.ends().unwrap().0, sk.curves[second].kind.ends().unwrap().0);
+    sk.add_constraint(ConstraintKind::Coincident { p: end, q: q1 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: end, q: q2 }, None).unwrap();
+    let (q1, q2) = (sk.points[q1].id.clone(), sk.points[q2].id.clone());
+    let mut kept = sk.clone();
+    kept.remove_curves(&[gone]);
+    assert!(joins(&kept, &q1, &q2), "driving, the two stay tied: {:?}", kept.constraints);
+    sk.constraints[1].suppressed = true;
+    sk.remove_curves(&[gone]);
+    assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { .. }) && c.drives()), "{:?}", sk.constraints);
+}
+
+/// A suppressed Pierce holds nothing (#26053): it is as if deleted, so its point is not placed
+/// where the other sketch's curve crosses the plane. The XZ line crosses XY at (5, 0), but the
+/// free point stays at (20, 20), where a sketch without the constraint leaves it.
+#[test]
+fn a_suppressed_pierce_does_not_place_its_point() {
+    let mut sk = Sketch::new();
+    let p = sk.add_point(v(20.0, 20.0), None).unwrap();
+    let world = vec![Vec3::new(5.0, 0.0, -5.0), Vec3::new(5.0, 0.0, 5.0)];
+    sk.add_constraint(ConstraintKind::Pierce { p, sketch: 7, curve: "l1".into(), plane: Plane::XY, world }, None).unwrap();
+    // Driving, the pierce places the point at the crossing (5, 0).
+    let mut driving = sk.clone();
+    assert!(solve(&mut driving).ok());
+    assert!(driving.points[p].pos.dist(v(5.0, 0.0)) < 1e-6, "{:?}", driving.points[p].pos);
+    sk.constraints[0].suppressed = true;
+    let report = solve(&mut sk);
+    assert!(report.ok(), "{report:?}");
+    assert!(sk.points[p].pos.dist(v(20.0, 20.0)) < 1e-9, "{:?}", sk.points[p].pos);
+}
+
+/// A suppressed arc sweep does not stop the solve keeping a fillet the arc it was: the arc is not
+/// "swept" (#26053). The corner of `a_fillet_follows_its_corner_when_the_corner_mirrors` pinned
+/// below the horizontal line (the vertical line then ends at (40, -20), the corner at (40, 10)
+/// is mirrored): with the sweep suppressed the arc is still the quarter arc round (35, 5), 90
+/// degrees, as it is without the constraint, and not the arc round the other way.
+#[test]
+fn a_suppressed_arc_sweep_leaves_the_fillet_to_follow_its_mirrored_corner() {
+    let (mut sk, l1, arc, l2, _, far2) = filleted_corner();
+    sk.add_constraint(ConstraintKind::ArcSweep { c: arc, value: FRAC_PI_2 }, None).unwrap();
+    let last = sk.constraints.len() - 1;
+    sk.constraints[last].suppressed = true;
+    let q = sk.add_point(v(40.0, -20.0), None).unwrap();
+    sk.points[q].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: far2, q }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    assert!((sweep_deg(&sk, arc) - 90.0).abs() < 1e-6, "sweep {}", sweep_deg(&sk, arc));
+    assert!(lines_leave_the_arc(&sk, arc, [l1, l2]));
+    assert!(sk.center(arc).unwrap().dist(v(35.0, 5.0)) < 1e-6, "{:?}", sk.center(arc));
+}
+
+/// A suppressed Tangent is not there (#26053): dragging a line next to a circle still offers the
+/// tangent snap. The circle (centre (0, 0), radius 5) and the line y = 8 dragged by (0, -3) to
+/// y = 5: the distance from the centre to the line is 5, the radius, so the gap is |5 - 5| = 0
+/// and the touch point is (0, 5).
+#[test]
+fn a_suppressed_tangent_does_not_hide_the_tangent_drag_snap() {
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(v(0.0, 0.0), 5.0, None, None).unwrap();
+    let line = sk.add_line(v(-10.0, 8.0), v(10.0, 8.0), None, None, None).unwrap();
+    sk.add_constraint(ConstraintKind::Tangent { a: line, b: circle }, None).unwrap();
+    let (line_id, circle_id) = (sk.curves[line].id.clone(), sk.curves[circle].id.clone());
+    let snap = |sk: &Sketch| find_tangent_drag(sk, &line_id, v(0.0, 5.0), v(0.0, -3.0), &[], 0.5, 1.0);
+    assert!(snap(&sk).is_none(), "a driving tangent is already there");
+    sk.constraints[0].suppressed = true;
+    let hit = snap(&sk).expect("a suppressed tangent offers the snap");
+    assert_eq!(hit.target, circle_id);
+    assert!(hit.at.dist(v(0.0, 5.0)) < 1e-9 && hit.gap.abs() < 1e-9, "{hit:?}");
+}
+
+/// A constraint that holds a spline end (#10783) holds it only while it drives (#26053): with a
+/// Coincident on the start suppressed, the start can be removed and the spline extended.
+#[test]
+fn a_suppressed_constraint_does_not_keep_a_spline_end() {
+    let mut sk = Sketch::new();
+    let (pts, s) = wave_spline(&mut sk, false);
+    let tied = sk.add_point(sk.point(pts[0]).unwrap(), None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: pts[0], q: tied }, None).unwrap();
+    assert!(sk.remove_spline_point(s, pts[0]).is_err(), "driving, it holds the start");
+    assert!(sk.clone().extend_spline(s, v(-10.0, 0.0), true).is_err(), "and the start cannot be extended past");
+    sk.constraints[0].suppressed = true;
+    assert!(sk.clone().extend_spline(s, v(-10.0, 0.0), true).is_ok(), "suppressed, the start is free to extend");
+    assert_eq!(sk.remove_spline_point(s, pts[0]), Ok(true), "and to remove");
+}
+
+/// Saying again what a suppressed constraint says brings that one back (#26053), whichever way
+/// the constraint is added: the suppressed twin is not "already there". Where a driving twin
+/// stands beside a suppressed one, the driving one is the one that is already there.
+#[test]
+fn adding_what_a_suppressed_constraint_says_brings_it_back() {
+    let mut sk = Sketch::new();
+    let l = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let k = sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+    sk.constraints[0].suppressed = true;
+    assert_eq!(sk.same_constraint(&ConstraintKind::Horizontal { l }), Some(k.as_str()), "a suppressed twin is found when it is the only one");
+    assert!(!sk.same_driving_constraint(&ConstraintKind::Horizontal { l }));
+    let again = sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
+    assert_eq!(again, k);
+    assert_eq!(sk.constraints.len(), 1, "no second copy");
+    assert!(!sk.constraints[0].suppressed, "it drives again");
+    // Both twins there (a file or a merge can leave them): the driving one is found first.
+    let extra = Constraint {
+        id: "kx".into(),
+        kind: ConstraintKind::Horizontal { l },
+        param: None,
+        driven: false,
+        driven_param: None,
+        suppressed: true,
+        text: None,
+        tolerance: None,
+        role: Default::default(),
+        count: None,
+    };
+    sk.constraints.insert(0, extra);
+    assert_eq!(sk.same_constraint(&ConstraintKind::Horizontal { l }), Some(k.as_str()));
+}
+
+/// Points held together only through a point about to go stay together (#26053): when a
+/// suppressed Coincident of the two stands (it is as if deleted), the tie is made by bringing it
+/// back, not left suppressed so that the points come apart.
+#[test]
+fn a_tie_kept_through_a_removed_point_brings_back_a_suppressed_twin() {
+    let mut sk = Sketch::new();
+    let la = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let lb = sk.add_line(v(10.0, 0.0), v(10.0, 10.0), None, None, None).unwrap();
+    let lc = sk.add_line(v(10.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+    let (&CurveKind::Line { b: p, .. }, &CurveKind::Line { a: r, .. }, &CurveKind::Line { a: q, .. }) =
+        (&sk.curves[la].kind, &sk.curves[lb].kind, &sk.curves[lc].kind)
+    else {
+        panic!()
+    };
+    sk.add_constraint(ConstraintKind::Coincident { p, q }, None).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: r, q }, None).unwrap();
+    let pr = sk.add_constraint(ConstraintKind::Coincident { p, q: r }, None).unwrap();
+    sk.constraints.iter_mut().find(|c| c.id == pr).unwrap().suppressed = true;
+    sk.remove_curves(&[lc]);
+    let (&CurveKind::Line { b: p, .. }, &CurveKind::Line { a: r, .. }) = (&sk.curves[la].kind, &sk.curves[lb].kind) else { panic!() };
+    let held =
+        sk.driving_constraints().any(|c| matches!(c.kind, ConstraintKind::Coincident { p: x, q: y } if (x == p && y == r) || (x == r && y == p)));
+    assert!(held, "the corner stays tied: {:?}", sk.constraints);
+}
+
+/// A suppressed Coincident does not link two curve ends for a Smooth (#26053): with it deleted
+/// they are not linked, and the ends are 5 mm apart.
+#[test]
+fn a_suppressed_coincident_does_not_link_ends_for_a_smooth() {
+    let mut sk = Sketch::new();
+    let a = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let b = sk.add_line(v(15.0, 0.0), v(25.0, 0.0), None, None, None).unwrap();
+    let (&CurveKind::Line { b: pa, .. }, &CurveKind::Line { a: pb, .. }) = (&sk.curves[a].kind, &sk.curves[b].kind) else { panic!() };
+    sk.add_constraint(ConstraintKind::Coincident { p: pa, q: pb }, None).unwrap();
+    assert_eq!(sk.smooth_ends(a, b), Some((pa, pb)));
+    sk.constraints[0].suppressed = true;
+    assert_eq!(sk.smooth_ends(a, b), None);
+}
+
+/// A suppressed ArcSweep does not decide whether a drag keeps a fillet (#26053): `fillets_kept`
+/// answers as with no sweep. The filleted corner with its far end moved to (40, -20), as the
+/// mirrored-corner test does.
+#[test]
+fn a_suppressed_arc_sweep_does_not_change_whether_a_move_keeps_the_fillet() {
+    let (plain, _, arc, _, _, far2) = filleted_corner();
+    let mut swept = plain.clone();
+    swept.add_constraint(ConstraintKind::ArcSweep { c: arc, value: FRAC_PI_2 }, None).unwrap();
+    let last = swept.constraints.len() - 1;
+    swept.constraints[last].suppressed = true;
+    let moved = |sk: &Sketch| {
+        let mut after = sk.clone();
+        after.points[far2].pos = v(40.0, -20.0);
+        after
+    };
+    assert_eq!(fillets_kept(&swept, &moved(&swept)), fillets_kept(&plain, &moved(&plain)));
 }
 
 #[test]
@@ -5677,6 +6235,7 @@ fn a_dimension_keeps_its_tolerance_role_and_count_and_an_older_one_reads_with_no
         param: Some("d1".into()),
         driven: false,
         driven_param: None,
+        suppressed: false,
         text: None,
         tolerance: Some(DimensionTolerance::PlusMinus { plus: 0.05, minus: 0.05 }),
         role: DimensionRole::Normal,
@@ -5813,6 +6372,7 @@ mod chain_adjacency {
             tolerance: None,
             role: DimensionRole::Normal,
             count: None,
+            suppressed: false,
         });
     }
 

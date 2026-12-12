@@ -521,7 +521,7 @@ fn param_exprs(doc: &solidcraft_doc::Document) -> HashMap<&str, &str> {
 /// direct dimension. A construction offset is the expression match that does hold its reference.
 fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) -> Option<Vec<usize>> {
     let mut offset = None;
-    for c in sketch.constraints.iter().filter(|c| !c.driven) {
+    for c in sketch.driving_constraints().filter(|c| !c.driven) {
         let Some(param) = c.param.as_deref() else { continue };
         if param == name {
             let points = dimension_held_points(sketch, &c.kind);

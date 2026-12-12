@@ -13605,7 +13605,8 @@ fn point_at_midpoint(app: &SolveApp, hit: Hit) -> Hit {
     let held = st.sketch(*sketch).and_then(|ss| {
         let sk = &ss.sketch;
         let line = sk.curve_index(id)?;
-        sk.constraints.iter().filter(|c| !c.driven).find_map(|c| match c.kind {
+        // A suppressed Midpoint is as if deleted (#26053): it holds no point there.
+        sk.constraints.iter().filter(|c| !c.driven && c.drives()).find_map(|c| match c.kind {
             solidcraft_engine::sketch::ConstraintKind::Midpoint { p, l } if l == line => sk.points.get(p).map(|q| (q.id.clone(), q.pos)),
             _ => None,
         })

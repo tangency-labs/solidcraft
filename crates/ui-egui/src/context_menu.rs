@@ -2529,6 +2529,22 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         .filter(|id| ss.sketch.constraints.iter().any(|c| &c.id == id && c.kind.value().is_some()))
         .collect();
     let mut v = Vec::new();
+    // Suppress or Unsuppress the selected constraints: all suppressed offers Unsuppress.
+    let picked_constraints: Vec<&solidcraft_engine::sketch::Constraint> = app
+        .session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::SketchConstraint { id } => ss.sketch.constraints.iter().find(|c| &c.id == id),
+            _ => None,
+        })
+        .collect();
+    if !picked_constraints.is_empty() {
+        let off = picked_constraints.iter().all(|c| c.suppressed);
+        let label = if off { tr!(app, "ui.sketch_unsuppress_item") } else { tr!(app, "ui.sketch_suppress_item") };
+        let ids: Vec<&str> = picked_constraints.iter().map(|c| c.id.as_str()).collect();
+        v.push(cmd(app, "sketch.suppress", label).with(json!({ "constraints": ids, "suppressed": !off })));
+    }
     if curves.is_empty() && points.is_empty() {
         if dims.len() == 1 {
             v.push(cmd(app, "sketch.toggle_driven", "Toggle Driven Dimension").with(json!({ "constraint": dims[0] })));
@@ -4119,6 +4135,60 @@ mod tests {
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_driven"), "a horizontal constraint is not a dimension");
         h.app.session.selection = vec![Sel::SketchCurve { id: l, sketch: None }];
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.toggle_driven"));
+    }
+
+    /// A selected sketch constraint, a dimension or a plain one, offers Suppress; once suppressed
+    /// it offers Unsuppress; running either goes through `sketch.suppress` with no dialog.
+    #[test]
+    fn a_selected_constraint_offers_suppress() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let l = h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"connect":false,"infer":false})).unwrap()["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dparam = h.app.run("sketch.dimension", json!({"entities":[l],"value":10})).unwrap()["param"].as_str().unwrap().to_owned();
+        let dim = h.app.run("sketch.glyphs", json!({})).unwrap()["glyphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["param"].as_str() == Some(dparam.as_str()))
+            .and_then(|x| x["id"].as_str())
+            .expect("the dimension glyph carries its constraint id")
+            .to_owned();
+        let horiz = h.app.run("sketch.constrainer", json!({"entities":[l]})).unwrap()["constraint"].as_str().unwrap().to_owned();
+        let suppressed = |h: &crate::scenario::Harness, id: &str| {
+            crate::open_meshing::session_world(&h.app.session).sketch(sid).unwrap().sketch.constraints.iter().any(|c| c.id == id && c.suppressed)
+        };
+
+        // A plain constraint offers Suppress, aimed at it.
+        h.app.session.selection = vec![Sel::SketchConstraint { id: horiz.clone() }];
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|i| i.id == "sketch.suppress").expect("a selected constraint must offer Suppress");
+        assert!(item.enabled);
+        assert_eq!(item.label, solidcraft_ui_text::tr_label("Suppress"));
+        assert_eq!(item.params, Some(json!({"constraints": [horiz], "suppressed": true})));
+
+        // So does a dimension; running it suppresses it.
+        h.app.session.selection = vec![Sel::SketchConstraint { id: dim.clone() }];
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|i| i.id == "sketch.suppress").expect("a selected dimension must offer Suppress");
+        run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        assert!(suppressed(&h, &dim), "the dimension is suppressed now");
+
+        // Now it offers Unsuppress, which undoes it.
+        let menu = items(&h.app, &Target::Viewport);
+        let item = menu.iter().find(|i| i.id == "sketch.suppress").expect("a suppressed constraint offers Unsuppress");
+        assert_eq!(item.label, solidcraft_ui_text::tr_label("Unsuppress"));
+        assert_eq!(item.params, Some(json!({"constraints": [dim], "suppressed": false})));
+        run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        assert!(!suppressed(&h, &dim), "and unsuppressed again");
+
+        // A plain curve is no constraint: no item.
+        h.app.session.selection = vec![Sel::SketchCurve { id: l, sketch: None }];
+        assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "sketch.suppress"));
     }
 
     /// #17189: Toggle Driven Dimension started from a shortcut or the command search (no params)

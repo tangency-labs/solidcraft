@@ -3548,6 +3548,48 @@ fn a_dimension_keeps_a_midpoint_pick_whose_line_stands_after_undo() {
     crate::dim_view::cancel();
 }
 
+/// A point a suppressed Midpoint ties to a line's middle is picked as it is with the Midpoint
+/// deleted (#26053): the Dimension tool takes the point for the line's middle only while the
+/// Midpoint drives.
+#[test]
+fn a_point_on_a_suppressed_midpoint_is_picked_as_with_it_deleted() {
+    let picks = |how: &str| {
+        let mut h = line([20., 0.]);
+        h.app.run("sketch.point", json!({"point":[10,0],"id":"m"})).unwrap();
+        h.app.run("sketch.constraint.midpoint", json!({"a":"m","b":"l1"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let mids: Vec<String> = h
+            .app
+            .session
+            .doc
+            .sketch(sid)
+            .unwrap()
+            .constraints
+            .iter()
+            .filter(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Midpoint { .. }))
+            .map(|c| c.id.clone())
+            .collect();
+        match how {
+            "suppressed" => {
+                h.app.run("sketch.suppress", json!({"constraints":mids,"suppressed":true})).unwrap();
+            }
+            "deleted" => {
+                h.app.run("sketch.delete", json!({"entities":mids})).unwrap();
+            }
+            _ => {}
+        }
+        h.settle();
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"world":[10,0,0]}})).unwrap();
+        let out = h.app.tool.as_ref().map(|t| (t.picks.clone(), t.point_picks.clone()));
+        crate::dim_view::cancel();
+        out
+    };
+    let deleted = picks("deleted");
+    assert_ne!(picks("driving"), deleted, "a driving Midpoint makes the pick the line's middle");
+    assert_eq!(picks("suppressed"), deleted);
+}
+
 /// After the Undo button took the Dimension tool's only pick away, Esc ends the tool, as it does
 /// with a pick that stands.
 #[test]

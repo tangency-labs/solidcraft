@@ -469,6 +469,9 @@ pub struct Glyph {
     pub failing: bool,
     /// Whether the others imply it (it removes no freedom) though it holds: shown dimmed.
     pub redundant: bool,
+    /// Whether it is suppressed: kept, but set aside from the solve. Left out when it is not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
 }
 
 /// What `sketch.glyphs` returns.
@@ -487,6 +490,105 @@ pub struct GlyphsResult {
     pub fully_constrained: bool,
     /// The ids of the constraints that fail.
     pub conflicts: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Suppress constraints (keep them, set them aside from the solve) or unsuppress them. All or
+/// nothing, one solve and one undo step. Without `suppressed`, the constraints are suppressed
+/// unless every one already is, then they are unsuppressed. Constraints a group holds, a
+/// pattern or an offset owns, and driven dimensions cannot be suppressed; a constraint that
+/// would conflict with, or is already determined by, the others cannot be unsuppressed.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = suppress_required)]
+pub struct SuppressParams {
+    // Optional in the type and required in the schema, as `a` above.
+    /// The constraint ids, one or a list.
+    #[serde(default)]
+    pub constraints: Option<NameList>,
+    /// `true` to suppress, `false` to unsuppress (default: toggle as described above).
+    #[serde(default)]
+    pub suppressed: Option<bool>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+fn suppress_required(schema: &mut Schema) {
+    require_keys(schema, &["constraints"]);
+}
+
+/// What `sketch.suppress` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SuppressResult {
+    /// The constraints changed, each once, in the order given.
+    pub constraints: Vec<String>,
+    /// Whether they are now suppressed.
+    pub suppressed: bool,
+    /// The sketch's solve: `{solved, dof}`.
+    pub sketch: Value,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// List the sketch's constraints, suppressed ones too: id, kind, what each is on, its value and
+/// status. With `curves` or `points`, only the constraints that name one of them (a curve's end
+/// points count for the curve). Changes nothing.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConstraintListParams {
+    /// Curve ids: keep the constraints on them.
+    #[serde(default)]
+    pub curves: Option<NameList>,
+    /// Point ids such as `l1.start`: keep the constraints on them.
+    #[serde(default)]
+    pub points: Option<NameList>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+/// One constraint of `sketch.constraint_list`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConstraintRow {
+    /// The constraint's id.
+    pub id: String,
+    /// Its kind, such as `Horizontal` or `LinearDimension`.
+    pub kind: String,
+    /// Whether it is a dimension.
+    pub dimension: bool,
+    /// A dimension's value (mm, or degrees for an angle); left out for another constraint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// `mm` or `deg` for a dimension; left out for another constraint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// The parameter a driving dimension takes its value from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    /// Whether it is a driven (reference) dimension.
+    pub driven: bool,
+    /// Whether it is suppressed.
+    pub suppressed: bool,
+    /// `suppressed`, `held` (a group holds it), `failing`, `redundant`, `driven` or `ok`.
+    pub status: String,
+    /// The ids of the curves it names.
+    pub curves: Vec<String>,
+    /// The ids of the points it names.
+    pub points: Vec<String>,
+}
+
+/// What `sketch.constraint_list` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConstraintListResult {
+    /// The constraints, in the sketch's order.
+    pub constraints: Vec<ConstraintRow>,
+    /// The degrees of freedom left.
+    pub dof: usize,
+    /// Whether the sketch solved.
+    pub solved: bool,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

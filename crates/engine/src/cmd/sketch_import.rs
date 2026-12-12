@@ -2444,6 +2444,7 @@ EOF
                 param: None,
                 driven: false,
                 driven_param: None,
+                suppressed: false,
                 text: None,
                 tolerance: None,
                 role: Default::default(),
