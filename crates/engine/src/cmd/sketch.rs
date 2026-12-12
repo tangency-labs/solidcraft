@@ -2985,6 +2985,12 @@ pub(super) fn drawn_value(doc: &solidcraft_doc::Document, e: &str, kind: Kind, p
     }
 }
 
+/// The unit of the parameter that holds a typed radius or offset: the design's, when the
+/// expression names a parameter, so that a rebuild reads `1 - w` as the command did; else mm.
+pub(super) fn drawn_unit(doc: &solidcraft_doc::Document, e: &str) -> String {
+    if solidcraft_doc::expr::references(e).is_empty() { "mm".into() } else { solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string() }
+}
+
 /// A length `key` typed as an expression over the design's parameters: what it comes to, and
 /// the expression when it names a parameter (then a dimension driven by them). A bare number
 /// reads in the design's unit, and an expression naming no parameter is just the number.
