@@ -2882,3 +2882,31 @@ fn a_point_redefined_where_three_planes_meet_keeps_what_is_built_on_it() {
         assert!((p - origin).cross(dir).len() / dir.len() < 1e-3, "the axis through it follows: {origin:?} {dir:?}");
     }
 }
+
+/// #9015: a plane's offset or origin like `1 - w` reads the bare 1 in the design's unit, as a
+/// box's corner or an extrude's distance does. In an inch design with `w` at 0.2 in, `1 - w` is
+/// 0.8 in (20.32 mm), where it was 1 mm less 5.08 mm (-4.08 mm).
+#[test]
+fn a_planes_offset_or_origin_beside_a_parameter_is_in_the_designs_unit() {
+    let inch = || {
+        let mut s = crate::session();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        s
+    };
+    let mut s = inch();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "1 - w", "name": "Shelf"}));
+    let z = plane(&s, "Shelf").origin.z;
+    assert!((z - 20.32).abs() < 1e-9, "the offset plane is at z {z}");
+    // A sketch on XY offset by `1 - w`, and one on an explicit plane whose origin is at that height.
+    for plane in [json!({"plane": "XY", "offset": "1 - w"}), json!({"plane": {"origin": [0, 0, "1 - w"], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})] {
+        let mut s = inch();
+        run(&mut s, "sketch.create", plane.clone());
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 1}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let low = m["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(f64::NAN);
+        assert!((low - 20.32).abs() < 1e-6, "{plane}: the sketch's block starts at z {low}");
+    }
+}
