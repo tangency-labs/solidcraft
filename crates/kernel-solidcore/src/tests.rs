@@ -1897,6 +1897,27 @@ fn coplanar_curved_booleans() {
     }
 }
 
+/// #29944: a cylinder r 20 m, 30 m tall, its top rim chamfered 3 m across by 4 m down, shelled
+/// from below 5999.99 thick, just short of the wall that closes the chamfer's inner cone (6000).
+/// That cone is left a band 0.0083 mm wide 14 m from the axis. Read back from its record, its
+/// cone was worked out of that band again, tilted 3e-9 rad, and the body's check refused a gap of
+/// 4.2e-5 at its edge. The cavity is the cylinder shrunk by t less the ring the chamfer grown by t
+/// leaves (Pappus); the solid is 127223843759914799987/18000000 π = 22204749606533.555 mm³.
+#[test]
+fn shell_just_short_of_closing_a_rim_chamfer_builds() {
+    let c = cylinder(Vec3::ZERO, Vec3::Z, 20000.0, 30000.0).unwrap();
+    let rim = Vec3::new(12000.0, 16000.0, 30000.0);
+    let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
+    let t = 5999.99;
+    let s = shell(&b, &[Vec3::ZERO], t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
+    let (a, h) = (3000.0 - t / 2.0, 4000.0 - 2.0 * t / 3.0);
+    let ring = 2.0 * PI * (17000.0 - t / 2.0 + 2.0 * (20000.0 - t)) / 3.0 * (a * h / 2.0);
+    let cavity = PI * (20000.0 - t) * (20000.0 - t) * (30000.0 - t) - ring;
+    let want = 11772e9 * PI - cavity;
+    let v = measure(&s).unwrap().volume;
+    assert!(rel(v, want) < 1e-12, "{v} vs {want}");
+}
+
 #[test]
 fn shell_non_convex() {
     // An L-shaped block opened at the top of its tall part.

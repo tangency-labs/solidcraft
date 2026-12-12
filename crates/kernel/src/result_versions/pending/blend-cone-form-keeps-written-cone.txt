@@ -1,0 +1,1 @@
+blend: a cone face SMLib's test finds in its NURBS form but the form does not prove is read as the cone it was written as, where the form proves that one (#29944)
