@@ -158,10 +158,12 @@ impl OffscreenUi {
 
         // Both lists of every pass must be drained: this egui's `TexturesDelta` asserts on drop
         // that nothing in it was left unapplied. Every texture is set before anything is drawn, and
-        // freed after.
+        // freed after. The parts' passes ran inside the app's and ended first, so their changes are
+        // the older ones: they go first, or a font atlas the app's pass rebuilt after them would
+        // get their stale glyphs written over it.
         {
             let mut renderer = self.renderer.write();
-            for delta in std::iter::once(&mut output.textures_delta).chain(parts.iter_mut().map(|(_, part)| &mut part.textures_delta)) {
+            for delta in parts.iter_mut().map(|(_, part)| &mut part.textures_delta).chain(std::iter::once(&mut output.textures_delta)) {
                 for (id, deltas) in delta.set.drain() {
                     for delta in deltas {
                         renderer.update_texture(&guest.device, &guest.queue, id, &delta);
