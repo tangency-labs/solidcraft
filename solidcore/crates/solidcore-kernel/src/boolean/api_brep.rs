@@ -1261,10 +1261,10 @@ fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> R
     if faces.is_empty() {
         return Ok(());
     }
+    // A seam the repair can't move leaves the result as it was; only a cancel stops the boolean.
     match crate::heal::periodic_seams::move_seams_of(k, b, &faces) {
-        Ok(_) => Ok(()),
         Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(()),
+        Ok(_) | Err(_) => Ok(()),
     }
 }
 
