@@ -1306,8 +1306,33 @@ pub(crate) fn model_ref(v: &Value) -> bool {
         || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
 }
 
+/// What takes a point picked in the world into the frame sketch `id` reads the model in (its
+/// component's, placed as the world shows it), as `frames` takes `sketch.project`'s picks there
+/// (`K::Here`). A model vertex or edge snapped to while drawing, or given as a constraint's or a
+/// dimension's operand, is picked in the world too, and those commands are not in its table.
+/// `None` when nothing is placed.
+fn world_to_sketch(s: &Session, id: u64) -> Option<solidcraft_doc::Mat> {
+    if !crate::frames::placed(s) {
+        return None;
+    }
+    let comp = s.doc.feature(id)?.component;
+    let frame = if comp == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(comp) };
+    solidcraft_doc::mat_inverse(&frame)
+}
+
 /// Link a model reference and return its included wire, projected curve, or projected point.
 fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value, cmd: &str, kind: LinkKind) -> Result<String> {
+    // The edge or vertex is picked in the world: into the sketch's frame first ([`world_to_sketch`]).
+    let mut framed = v.clone();
+    if let (Some(m), Some(o)) = (world_to_sketch(s, id), framed.as_object_mut()) {
+        for key in ["edge", "vertex"] {
+            if let Some(p) = v.get(key).and_then(vec3) {
+                let q = solidcraft_doc::apply_point(&m, p);
+                o.insert(key.into(), json!([q.x, q.y, q.z]));
+            }
+        }
+    }
+    let v = &framed;
     // An edge of another component's copy follows that copy, as Project does.
     let (src, placement) = pick(s, doc, id, sk, v, cmd, false)?;
     let what = src.describe();
@@ -1571,6 +1596,8 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
     }
     let mut out = p.clone();
     let mut doc: Option<(Document, Sketch)> = None;
+    let into_sketch = target.and_then(|id| world_to_sketch(s, id));
+    let in_sketch_frame = |p: Vec3| into_sketch.as_ref().map_or(p, |m| solidcraft_doc::apply_point(m, p));
     let fix = |v: &mut Value, s: &Session, doc: &mut Option<(Document, Sketch)>| -> Result<()> {
         // These spellings denote automatic projection/snap operations, not an
         // authored 2D point. Reject even malformed values with an `at` fallback.
@@ -1591,6 +1618,7 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
                 _ => None,
             }
         });
+        let (vertex, edge) = (vertex.map(in_sketch_frame), edge.map(in_sketch_frame));
         let mid = v.as_str().and_then(|x| x.strip_prefix("mid:")).map(str::to_string);
         // "on:<curve>:x,y": a point on a curve of the sketch near x,y.
         let on = v.as_str().and_then(|x| x.strip_prefix("on:")).and_then(|t| {
