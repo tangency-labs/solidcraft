@@ -6247,10 +6247,18 @@ fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
     let world = h.app.session.world_state().unwrap();
     let face = world.body("Cylinder").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.999)).unwrap();
     let point = Vec3::new(0.0, 0.0, 10.0);
-    d.pick(&h.app.session, Sel::Face { body: "Cylinder".into(), index: face.index, point });
+    let face_hit = Hit::Face { body: "Cylinder".into(), index: face.index, point };
+    // The invisible origin is hit first; the face behind it must win the same
+    // candidate search used by the viewport.
+    let picked = [origin, face_hit].iter().find_map(|hit| d.candidate(&h.app.session, hit)).unwrap();
+    assert_eq!(picked, Sel::Face { body: "Cylinder".into(), index: face.index, point });
+    d.pick(&h.app.session, picked);
     d.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
     let commands = apply_commands(&h.app, &d).unwrap();
     assert_eq!(commands[0].1["sections"], json!([{"face":[0,0,10],"body":"Cylinder"},{"sketch":sketch,"profiles":[0]}]));
+    // Visible explicit points remain candidates, even at the hidden origin's position.
+    let explicit = Hit::SketchPoint { sketch, id: "p1".into(), at: cad_values::Vec2::ZERO };
+    assert_eq!(d.candidate(&h.app.session, &explicit), Some(Sel::SketchPoint { id: format!("{sketch}:p1") }));
     // A deliberately selected point still serialises as an apex.
     let mut apex = Dialog::for_command(&h.app, "solid.loft").unwrap();
     apex.pick(&h.app.session, Sel::SketchPoint { id: format!("{sketch}:origin") });
