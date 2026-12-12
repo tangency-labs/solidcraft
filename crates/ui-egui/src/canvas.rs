@@ -2621,6 +2621,9 @@ fn weld_extent_arrows(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
 
 /// How near (px) the pointer lights up and picks a length of a weld's intermittent row (6d).
 const SECTION_REACH: f32 = 8.0;
+/// How near (px) a run of the row a click still counts as on the weld: its arrows and the
+/// checkboxes above its lengths.
+const RUN_REACH: f32 = 28.0;
 
 /// A length of the Weld panel's intermittent row on screen (6d): (other side, number), its ends,
 /// its own start and length where set, and whether it is left out.
@@ -2712,6 +2715,21 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
             painter.rect_filled(rect, 4.0, t.panel);
             painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
         }
+    }
+    // a click in the view off the weld (on no other length, nor along its runs, where the
+    // arrows and checkboxes stand): back to the whole row.
+    // shortcut: "off" is by screen distance to the runs, not by what the click hits; upgrade
+    // if a drag arrow's value box ever stands farther out
+    let clicked = ui.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
+    if let Some(c) = clicked.filter(|c| ui.ctx().layer_id_at(*c) == Some(ui.layer_id()) && ui.clip_rect().contains(*c))
+        && (p.section_picked.is_some() || p.skipping)
+        && under.is_none()
+        && !p.section_runs.iter().any(|(run, _)| {
+            let [a, b] = run.map(|q| proj.to_screen(Vec3::new(q[0], q[1], q[2])));
+            a.zip(b).is_none_or(|(a, b)| to_segment(c, a, b) <= RUN_REACH)
+        })
+    {
+        (p.section_picked, p.skipping) = (None, false);
     }
     if p.skipping {
         for &(key, a, b, skip) in &lines {

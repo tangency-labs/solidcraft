@@ -1,7 +1,7 @@
 //! Compositions of kit controls using the weld board's spacing, expressed in theme metrics.
 use super::*;
 use crate::dialogs::tool_body::{FieldsSink, ToolBody};
-use crate::tool_form::{Content, Control, Field, Report};
+use crate::tool_form::{Content, Control, Field, Numeric, Report};
 use crate::ui_kit::{self as kit, BackingTooltipExt as _, Button, Container};
 use crate::weld_figures::SizeFigure;
 use egui::{Sense, vec2};
@@ -549,8 +549,131 @@ fn length(host: &mut impl ToolBody, state: &mut WeldPanelState) {
             if state.staggered_shown() {
                 render(sink, [Field::toggle("staggered", "Staggered (other side in the gaps)", &mut state.staggered)]);
             }
+            section_rows(sink, state);
+        } else {
+            (state.section_picked, state.skipping) = (None, false);
         }
     });
+}
+
+/// A weld's end shapes as saved, in the order of the panel's choices.
+const END_SHAPES: [&str; 3] = ["square", "tapered", "rounded"];
+
+/// A length of the row set on its own by more than its skip (6d).
+fn section_edited(e: &solidcraft_engine::doc::weld::WeldSection) -> bool {
+    e.start.is_some() || e.length.is_some() || e.ends.is_some() || e.last_end.is_some()
+}
+
+/// Numbers of lengths of the row by side, "2, 3, 1 (other side)".
+fn section_numbers<'a>(sections: impl Iterator<Item = &'a solidcraft_engine::doc::weld::WeldSection>) -> String {
+    let mut keys: Vec<(bool, u32)> = sections.map(|e| (e.other_side, e.number)).collect();
+    keys.sort_unstable();
+    keys.iter().map(|(other, n)| if *other { format!("{n} (other side)") } else { n.to_string() }).collect::<Vec<_>>().join(", ")
+}
+
+/// The intermittent row's lengths set on their own (6d; English for now): the length picked in
+/// the view gets a box with its number of N, ‹ › to the one before and after, its start, length
+/// and end shapes (none set: the weld's), and Back to the row; the edited ones are listed with
+/// Reset all sections; the Instances to skip field puts a checkbox on each length in the view.
+fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
+    if let Some((side, number)) = state.section_picked
+        && let Some(span) = state.section_span(side, number)
+    {
+        let row = state.section_runs.iter().flat_map(|(_, row)| row.iter());
+        let numbers: Vec<u32> = row.filter(|s| s.other_side == side).map(|s| s.number).collect();
+        let before = numbers.iter().copied().filter(|n| *n < number).max();
+        let after = numbers.iter().copied().filter(|n| *n > number).min();
+        let title = format!("Section {number} of {}", span.of);
+        let edit = state.sections.iter().find(|e| e.number == number && e.other_side == side).cloned().unwrap_or_default();
+        let shape = |own: &Option<String>, weld: usize| own.as_deref().and_then(|e| END_SHAPES.iter().position(|s| *s == e)).unwrap_or(weld);
+        let (mut ends, mut last_end) = (shape(&edit.ends, state.ends), shape(&edit.last_end, state.last_end));
+        let shown = (ends, last_end);
+        let shapes = [tr!("ui.weld.square"), tr!("ui.weld.tapered"), tr!("ui.weld.rounded")];
+        let ([low, high], (mut start, mut length)) = (span.room, (span.start, span.length));
+        let (mut previous, mut next, mut back) = (false, false, false);
+        render(
+            sink,
+            [
+                Field::content("section_title", Content::Heading(&title)),
+                Field::control(
+                    "section_step",
+                    Control::Actions {
+                        buttons: vec![
+                            ("weld:section previous", "‹", before.is_some(), &mut previous),
+                            ("weld:section next", "›", after.is_some(), &mut next),
+                        ],
+                    },
+                ),
+                Field::numeric("section_start", Numeric::Number("Start", &mut start, low..=(high - span.length).max(low), 0.5, " mm")),
+                Field::numeric("section_length", Numeric::Number("Length", &mut length, 0.1..=(high - span.start).max(0.1), 0.5, " mm")),
+                Field::choice("section_ends", "Start end", &mut ends, &shapes),
+                Field::choice("section_last_end", "Last end", &mut last_end, &shapes),
+                Field::action("section_back", "Back to the row", true, &mut back),
+                Field::hint("section_hint", "Esc or a click off the weld: back to the whole row."),
+            ],
+        );
+        let (weld_ends, weld_last) = (state.ends, state.last_end);
+        let own = |chosen: usize, weld: usize| END_SHAPES.get(chosen).filter(|_| chosen != weld).map(|s| (*s).to_owned());
+        if (start - span.start).abs() > 1e-9 {
+            state.section_mut(side, number).start = Some(start);
+        }
+        if (length - span.length).abs() > 1e-9 {
+            state.section_mut(side, number).length = Some(length);
+        }
+        if ends != shown.0 {
+            state.section_mut(side, number).ends = own(ends, weld_ends);
+        }
+        if last_end != shown.1 {
+            state.section_mut(side, number).last_end = own(last_end, weld_last);
+        }
+        state.section_picked = match (previous, next, back) {
+            (_, _, true) => None,
+            (true, ..) => before.map(|n| (side, n)),
+            (_, true, _) => after.map(|n| (side, n)),
+            _ => state.section_picked,
+        };
+    }
+    // skips alone are cleared by their own field
+    let edited = section_numbers(state.sections.iter().filter(|e| section_edited(e)));
+    if !edited.is_empty() {
+        let text = format!("Edited: section {edited}");
+        let mut reset = false;
+        render(sink, [Field::labeled_action("section_reset", &text, "Reset all sections", true, &mut reset)]);
+        if reset {
+            state.sections.clear();
+        }
+    }
+    let skipped = section_numbers(state.sections.iter().filter(|e| e.skip));
+    let text = match (skipped.is_empty(), state.skipping) {
+        (false, _) => skipped.as_str(),
+        (true, true) => "Tick them in the view",
+        (true, false) => "None",
+    };
+    let (mut pick, mut clear) = (false, false);
+    render(
+        sink,
+        [Field::control(
+            "section_skip",
+            Control::Pick {
+                label: "Instances to skip",
+                text,
+                active: state.skipping,
+                filled: !skipped.is_empty(),
+                tip: "Click, then tick in the view the lengths to leave out",
+                clear_tip: "Skip none",
+                handles: ["weld:section skip", "weld:section skip clear"],
+                pick: &mut pick,
+                clear: &mut clear,
+            },
+        )],
+    );
+    if pick {
+        state.skipping = !state.skipping;
+    }
+    if clear {
+        state.sections.iter_mut().for_each(|e| e.skip = false);
+        state.sections.retain(section_edited);
+    }
 }
 
 /// What a weld problem says is listed only when there is one.
