@@ -38,8 +38,9 @@
 //! each point counted by its winding number: for a closed body whose faces meet, the body's
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
-//! except a round of one radius between NURBS faces ([`definition_enclosable`]), which is
-//! integrated on its definition, read by the rows of its arc ([`rows_partials`]), so its
+//! except a round of one radius between NURBS faces ([`definition_enclosable`]) whose map
+//! takes its net onto its leader's knots ([`on_the_leader`]), which is integrated on its
+//! definition, read by the rows of its arc ([`rows_partials`]), so its
 //! enclosure holds the defined body whatever its net's control points (its knots at the
 //! round's stations, the station invariant the rows' held pieces take).
 //! The enclosure refines the cell of widest enclosure, one bisection at a time,
@@ -87,7 +88,9 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, nurbs_partials_within_span_centred, partials_hull, NurbsCurve,
 };
-use crate::blend::fillet_section::definition_box::rows::{leader_cuts, rows_partials, RowFace};
+use crate::blend::fillet_section::definition_box::rows::{
+    leader_cuts, on_the_leader, rows_partials, RowFace,
+};
 use crate::blend::fillet_section::definition_box::{definition_enclosable, gn_def_face_of};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_S, V3, VZ};
@@ -3336,7 +3339,8 @@ pub struct Work<'a> {
     /// The faces' surfaces and trim levels.
     pub faces: Vec<FaceGeo>,
     /// By face, the definition it is read by where its net stands for one the enclosure
-    /// encloses (a round of one radius between NURBS faces, [`definition_enclosable`]): the
+    /// encloses (a round of one radius between NURBS faces, [`definition_enclosable`], whose
+    /// map takes its net onto its leader's knots, [`on_the_leader`]): the
     /// cells, strips and gaps then take their partials from it, not from the net.
     defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,
     /// Owned pcurves and closing/run segments, indexed by [`Piece::curve`] and [`StripGeo::sides`].
@@ -3731,16 +3735,18 @@ impl<'a> Work<'a> {
             loops.push(w.gather_face(k, &mut *b, f)?);
         }
         let b: &'a Brep = b;
-        w.defs = w
-            .faces
-            .iter()
-            .map(|fg| match face2::surface(b, fg.id)? {
-                Some(s) if definition_enclosable(s) => Ok(Some(core::cell::RefCell::new(
-                    RowFace::new(gn_def_face_of(k, s)?),
-                ))),
-                _ => Ok(None),
-            })
-            .collect::<Result<_>>()?;
+        w.defs =
+            w.faces
+                .iter()
+                .map(|fg| match face2::surface(b, fg.id)? {
+                    Some(s) if definition_enclosable(s) => {
+                        let d = gn_def_face_of(k, s)?;
+                        Ok(on_the_leader(&d, &fg.cn)
+                            .then(|| core::cell::RefCell::new(RowFace::new(d))))
+                    }
+                    _ => Ok(None),
+                })
+                .collect::<Result<_>>()?;
         for (face, lps) in loops.into_iter().enumerate() {
             w.add_loops(face, lps, &mut sides, &mut open_length, &mut zcap)?;
         }
@@ -3832,10 +3838,15 @@ impl<'a> Work<'a> {
                 })
             }
         };
-        let cuts = if definition_enclosable(surface) {
-            leader_cuts(&gn_def_face_of(k, surface)?)
+        // (only on a round read by its rows, [`on_the_leader`])
+        let def = if definition_enclosable(surface) {
+            Some(gn_def_face_of(k, surface)?)
         } else {
-            (false, Vec::new())
+            None
+        };
+        let cuts = match def {
+            Some(d) if on_the_leader(&d, &cn) => leader_cuts(&d),
+            _ => (false, Vec::new()),
         };
         // the loops in the order and direction the integrator walks them
         // (`create_oriented_trim_boundary`): the upward use's loops, each edge use's

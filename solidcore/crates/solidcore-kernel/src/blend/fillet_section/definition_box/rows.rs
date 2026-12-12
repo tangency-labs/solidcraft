@@ -451,6 +451,27 @@ pub fn leader_cuts(d: &GnDefFace<'_>) -> (bool, Vec<f64>) {
     (d.swapped, cuts)
 }
 
+/// Whether the round `d` over its net `net` is read by its rows: the net's domain along s,
+/// as [`st_of`] maps it, lies on the leader's knots. A map that takes an end of the net past
+/// the leader's ends, even by a rounding (as a reparameterized round's or an offset's map
+/// may), leaves a box there that no leaf holds and that the direct enclosure refuses (a box
+/// past the leader's knots); such a round is read on its net.
+#[must_use]
+pub fn on_the_leader(d: &GnDefFace<'_>, net: &Nurbs) -> bool {
+    let (knots, p, n) = if d.swapped {
+        (&net.v, net.q, net.nv)
+    } else {
+        (&net.u, net.p, net.nu)
+    };
+    let l = &d.leader;
+    let (Some(&lo), Some(&hi), Some(&first), Some(&last)) =
+        (knots.get(p), knots.get(n), l.u.get(l.p), l.u.get(l.n))
+    else {
+        return false;
+    };
+    st_of(d, lo, hi, lo, hi).is_ok_and(|(s, _)| s.lo >= first && s.hi <= last)
+}
+
 impl Proved {
     /// The partials over `s x t` (`s` inside the leaf) to total order `lk` in `(u, v)`
     /// (`s = a + b[0] p`, `t = a + b[1] q`, `(u, v) = (q, p)` where `swapped`); `None` where
