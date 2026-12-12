@@ -846,6 +846,22 @@ fn tapped_thread_depth_rejects_invalid_or_excessive_values_atomically() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A modelled thread deeper than its wall is refused as a cosmetic one is, not cut along the wall
+/// there is with no word (#30844).
+#[test]
+fn tapped_thread_depth_past_the_wall_is_refused_for_a_modelled_thread_too() {
+    for modeled in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":40,"width":40,"height":5}));
+        let before = s.doc.to_json();
+        let hole = json!({"position":[20,20,5],"thread":"M8","thread_depth":20,"modeled":modeled});
+        let error = s.execute("solid.hole", &hole).unwrap_err().to_string();
+        assert!(error.contains("thread depth 20 mm exceeds the cylindrical wall's useful length of 5 mm"), "modeled {modeled}: {error}");
+        assert_eq!(s.doc.to_json(), before, "modeled {modeled}");
+        run(&mut s, "solid.hole", json!({"position":[20,20,5],"thread":"M8","thread_depth":4,"modeled":modeled}));
+    }
+}
+
 /// Keep the original 48-station reproduction of the shell error even though new fine
 /// threads now use more stations. The same cut polygons must rebuild as a closed solid.
 #[test]

@@ -27735,6 +27735,13 @@ fn hole_threads(
         // The modelled thread of a hole of a design saved before modelled threads set their face to
         // the thread's size is cut from the drill, as it was made.
         let face_as_drawn = matches!(src.kind, FeatureKind::Hole { face_as_drawn: true, .. });
+        let too_deep = |depth: f64, available: f64| {
+            DocError::Invalid(format!(
+                "thread depth {} mm exceeds the cylindrical wall's useful length of {} mm; reduce the thread depth or use full thread depth",
+                show_mm(depth),
+                show_mm(available)
+            ))
+        };
         let ask = thread::ThreadAsk {
             designation: Some(d),
             class: thread_class.as_deref(),
@@ -27746,7 +27753,13 @@ fn hole_threads(
         if *modeled {
             // Cut from the entry, as deep as `thread_depth` or along the whole wall:
             // at a blind hole's bottom the groove stops clear of it, or fades out
-            // before it with a runout. Every piece is found before any is cut.
+            // before it with a runout. Every piece is found before any is cut. A depth past the
+            // wall is refused, as for a cosmetic thread (#30844).
+            if let (Some(depth), Some((_, end, _))) = (thread_depth, walls.last())
+                && depth > end - first + 1e-9
+            {
+                return Err(too_deep(depth, end - first));
+            }
             let mut on = Vec::new();
             for (lo, hi, wall) in &walls {
                 let extent = match stop {
@@ -27773,11 +27786,7 @@ fn hole_threads(
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
             if depth > available + 1e-9 {
-                return Err(DocError::Invalid(format!(
-                    "thread depth {} mm exceeds the cylindrical wall's useful length of {} mm; reduce the thread depth or use full thread depth",
-                    show_mm(depth),
-                    show_mm(available)
-                )));
+                return Err(too_deep(depth, available));
             }
             // Stop `depth` past the first wall's start in the drilling direction,
             // independently of the wall probe's position and the cylinder surface's
