@@ -55,6 +55,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::nurbs::knots::Side;
+use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 
@@ -630,9 +631,11 @@ pub fn tangent_end_rib(
     )
 }
 
-/// A point certified on a continued seam selects the touch construction directly.
-/// Its point on the fillet is the rail's point on its own support, within the
-/// seam's tolerance of the end face.
+/// [`tangent_end_rib`] at a tangent end on a continued seam: where the rib of the
+/// surfaces as they are is not built, any failure but a cancellation or an unported
+/// step takes the rib of the standoff. The rail's point is on its own support and
+/// proved within the seam's tolerance of the end face, so the touch is the model's.
+/// That rib's trims are proved on both surfaces as they are, within the tolerances.
 #[allow(clippy::too_many_arguments)] // the same inputs as tangent_end_rib
 pub(super) fn tangent_end_rib_at_seam(
     k: &Kernel,
@@ -648,7 +651,27 @@ pub(super) fn tangent_end_rib_at_seam(
     continued_seam: bool,
 ) -> Result<TangentEndRib> {
     if continued_seam {
-        let standoff = standoff_at(k, end, order, tangent_end, standoff_tol)?;
+        // The rib of the surfaces as they are comes first, as at every tangent end.
+        // Where it is not built, the end is the rib of the standoff.
+        let plain = rib_of(
+            k,
+            fillet,
+            end,
+            order,
+            tangent_end,
+            other_end,
+            stop,
+            reverse,
+            approx_tol,
+            None,
+            &core::cell::Cell::new(false),
+        );
+        if !matches!(&plain, Err(e) if !e.is_unported_or_cancelled()) {
+            return plain;
+        }
+        let Some(standoff) = standoff_at(k, end, order, tangent_end, standoff_tol)? else {
+            return plain;
+        };
         let rib = rib_of(
             k,
             fillet,
@@ -659,12 +682,11 @@ pub(super) fn tangent_end_rib_at_seam(
             stop,
             reverse,
             approx_tol,
-            standoff,
+            Some(standoff),
             &core::cell::Cell::new(false),
         )?;
-        // The implicit rib enclosure does not take every analytic parameterization.
-        // Prove the finished trim on each surface in its own chart.
-        use crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+        // A rib on a cone or cylinder claims no bound (`TangentEndRib::bound`).
+        // Prove the finished trim on each surface as it is, in its own chart.
         let edge = Curve::from(rib.curve_3d.clone());
         let interval = edge.natural_interval();
         for (face, uv, tol) in [
