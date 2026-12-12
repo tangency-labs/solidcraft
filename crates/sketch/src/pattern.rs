@@ -198,6 +198,11 @@ impl SketchPatternKind {
         }
     }
 
+    /// Whether a rectangular pattern has a copy along its second direction, or its first.
+    pub(crate) fn steps(&self, second: bool) -> bool {
+        matches!(self, Self::Rectangular { count, count2, .. } if (if second { *count2 } else { *count }) > 1)
+    }
+
     /// The rows' length expressions with the name of the input each one is: `extent`,
     /// `spacing_list`, and `extent2`, `spacing_list2` for the second direction.
     pub fn row_inputs(&self) -> impl Iterator<Item = (&str, &String)> {
@@ -945,7 +950,7 @@ impl Sketch {
             .iter()
             .enumerate()
             .filter_map(|(index, pattern)| {
-                let which = [false, true].map(|second| driven.contains(&(pattern.id.as_str(), second)));
+                let which = [false, true].map(|second| driven.contains(&(pattern.id.as_str(), second)) && pattern.kind.steps(second));
                 if !which.contains(&true) {
                     return None;
                 }
@@ -1038,12 +1043,13 @@ impl Sketch {
     }
 
     /// Set each pattern's spacings from their driving dimensions, and refuse a driven one the
-    /// solve can't find.
+    /// solve can't find. A driven spacing with no copy along it, a count a parameter took to 1,
+    /// waits for one.
     pub fn refresh_pattern_spacings(&mut self) -> Result<(), SketchError> {
         for (index, second, value, driven) in self.spacing_dimensions() {
             if driven {
-                let which = [!second, second];
-                if self.driven_pattern(index, which).is_none() {
+                let steps = self.patterns.get(index).is_some_and(|p| p.kind.steps(second));
+                if steps && self.driven_pattern(index, [!second, second]).is_none() {
                     return Err(SketchError::Invalid("only a rectangular pattern set by count and spacing can have a driven spacing".into()));
                 }
                 continue;

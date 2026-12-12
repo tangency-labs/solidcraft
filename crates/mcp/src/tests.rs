@@ -99,6 +99,31 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert!(solidcraft_engine_app::session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
 }
 
+/// A headless server's own design, named in `document` by its file's path, is found whichever way
+/// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
+/// letter case, as the desktop app finds an open tab by path.
+#[test]
+fn headless_document_by_path_matches_any_spelling_of_its_own_file() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-own-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Plate.sc");
+    let mut h = Headless::new(solidcraft_engine_app::session());
+    h.call("engine.execute", json!({"command": "file.save", "params": {"path": path}})).unwrap();
+    let text = path.to_string_lossy().into_owned();
+    let mut spellings = vec![text.clone(), dir.join(".").join("Plate.sc").to_string_lossy().into_owned()];
+    if cfg!(windows) {
+        spellings.extend([text.replace('\\', "/"), text.to_lowercase()]);
+    }
+    for spelled in spellings {
+        let got = h.call("engine.execute", json!({"command": "doc.info", "document": spelled}));
+        assert!(got.is_ok(), "{spelled}: {got:?}");
+    }
+    let other = dir.join("Other.sc").to_string_lossy().into_owned();
+    assert!(h.call("engine.execute", json!({"command": "doc.info", "document": other})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn auto_backend_keeps_headless_layout_work_even_without_document_features() {
     use crate::Backend;
@@ -2402,6 +2427,49 @@ fn batch_delta_per_step_and_step_mode() {
     let mut plain = server();
     let r = tool(&mut plain, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}));
     assert!(r.get("delta").is_none(), "off unless asked: {r}");
+}
+
+/// `--step-log`: one JSON line per step that got a delta, and one for a step refused while a delta
+/// was asked for, so a failure and the step that fixed it are both there. An `execute` with
+/// `expect` logs its expectation; a read gets no delta and no line, and a call that asks no delta
+/// logs nothing.
+#[test]
+fn step_log_writes_each_checked_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps.jsonl");
+    let log = crate::StepLog::open(&path).unwrap();
+    let mut s = server().with_step_log(Some(log));
+    tool(
+        &mut s,
+        "execute",
+        json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}, "delta": true, "expect": {"bodies": 1}}),
+    );
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0]}}));
+    raw_tool(
+        &mut s,
+        "batch",
+        json!({"rollback": false, "delta": true, "commands": [
+            {"command": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5, "depth": 10}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "solid.fillet", "params": {"edges": [[400, 400, 400]], "radius": 1}},
+        ]}),
+    );
+    let rows: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!((rows[0]["tool"].as_str(), rows[0]["command"].as_str()), (Some("execute"), Some("solid.box")), "{}", rows[0]);
+    assert_eq!(rows[0]["params"]["length"], 40, "{}", rows[0]);
+    assert_eq!(rows[0]["delta"]["bodies"]["added"][0]["name"], "Body1", "{}", rows[0]);
+    assert_eq!(rows[0]["expect"], json!({"bodies": 1}), "{}", rows[0]);
+    assert_eq!(rows[0]["expectation"]["ok"], true, "{}", rows[0]);
+    assert_eq!(
+        (rows[1]["tool"].as_str(), rows[1]["index"].as_u64(), rows[1]["command"].as_str()),
+        (Some("batch"), Some(0), Some("solid.hole")),
+        "{}",
+        rows[1]
+    );
+    assert_eq!(rows[1]["delta"]["bodies"]["changed"][0]["faces_change"], 1, "{}", rows[1]);
+    assert_eq!((rows[2]["index"].as_u64(), rows[2]["command"].as_str()), (Some(2), Some("solid.fillet")), "{}", rows[2]);
+    assert!(rows[2]["error"].is_string() && rows[2].get("delta").is_none(), "{}", rows[2]);
 }
 
 #[test]
@@ -5923,6 +5991,14 @@ fn compact_output_follows_the_apps_preference() {
     assert!(inspect_design_is_compact(&mut s));
     let mut s = Server::new(app(vec![not_running])).with_options(crate::Options { compact: true, ..Default::default() });
     assert!(inspect_design_is_compact(&mut s));
+}
+
+/// #30774: `--compact` holds for a call made before anything is listed.
+#[test]
+fn command_line_options_hold_before_the_first_listing() {
+    let compact = crate::Options { compact: true, ..Default::default() };
+    let mut s = server().with_options(compact);
+    assert!(s.listed_options().compact);
 }
 
 /// #3704: a fake desktop app that records the app-management methods it is asked.

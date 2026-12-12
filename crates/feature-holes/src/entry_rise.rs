@@ -1361,6 +1361,9 @@ mod tests {
         fn classifier(&mut self) -> Box<dyn probe::PointMaterial + '_> {
             Box::new(NoClassifier)
         }
+        fn wall_scan(&mut self, _q: &solidcraft_kernel::api::WallQuery) -> Option<solidcraft_kernel::api::WallScan> {
+            None
+        }
     }
 
     #[test]

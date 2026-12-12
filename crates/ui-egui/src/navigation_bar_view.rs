@@ -303,6 +303,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     if !measured.rect.is_positive() {
         return;
     }
+    crate::canvas::note_nav_bar(ui.ctx(), measured.rect);
     let dragging = ui.ctx().dragged_id().is_some() || ui.ctx().drag_stopped_id().is_some();
     let active = (!dragging && ui.rect_contains_pointer(crate::viewport::axis_rect(app, rect)))
         || app.viewport.axis_drag.is_some()
