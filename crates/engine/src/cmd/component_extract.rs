@@ -1110,7 +1110,7 @@ impl Before {
 /// design's mesh bodies, which the Mesh Import feature beside them holds. A component with fewer
 /// bodies is no copy of it.
 fn linked_bodies<'a>(s: &Session, state: &'a ModelState, linked: u64, link: &DesignLink) -> Vec<&'a ModelBody> {
-    let meshes = link_mesh_feature(s, linked, link.feature).map(|(id, _)| id);
+    let meshes = link_mesh_feature(s, linked, link).map(|(id, _)| id);
     state.bodies.iter().filter(|b| b.feature == link.feature || Some(b.feature) == meshes).collect()
 }
 
@@ -1687,7 +1687,7 @@ fn bring_history(
     };
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     let old_state = s.model.state();
-    let mesh = link_mesh_feature(s, comp, link.feature).map(|(f, _)| f);
+    let mesh = link_mesh_feature(s, comp, link).map(|(f, _)| f);
     let linked = |b: &ModelBody| b.feature == link.feature || Some(b.feature) == mesh;
     let old_bodies: Vec<&ModelBody> = old_state.bodies.iter().filter(|b| linked(b)).collect();
     if s.doc.feature(link.feature).is_some_and(|f| f.made_component.is_some()) {

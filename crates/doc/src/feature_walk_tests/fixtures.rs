@@ -47,6 +47,18 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                     "chamfer":{"corner":"fp.corner","top":"fp.top","bottom":"fp.bottom","hole_top":"fp.hole_top","hole_bottom":"fp.hole_bottom"}},"slot":"fp.slot"},
                 "direction":"inward"}),
         ),
+        (
+            "frame_end_plate_mating",
+            json!({"type":"frame_end_plate","mark":"EP-2",
+                "variant":{"profile":{"source":"library","profile":{"kind":"rect_tube","width":40,"height":40,"wall":3}},"tilt":0.0,"axis":"y"},
+                "ends":[{"plane":plane("ep2"),"member":{"feature":7,"line":"l1"},"number":1}],
+                "plate":{"x0":"ep2.x0","x1":"ep2.x1","y0":"ep2.y0","y1":"ep2.y1","thickness":"ep2.thickness",
+                    "chamfer":{"corner":"ep2.corner","top":"ep2.top","bottom":"ep2.bottom","hole_top":"ep2.hole_top","hole_bottom":"ep2.hole_bottom"}},
+                "holes":[{"x":"ep2.hole1.x","y":"ep2.hole1.y"}],
+                "bolt":"ep2.bolt","slot":"ep2.slot",
+                "mating":{"hole":"mt.hole","slot":"mt.slot","hole_top":"mt.hole_top","hole_bottom":"mt.hole_bottom"},
+                "direction":"outward"}),
+        ),
         ("frame_member_turn", json!({"type":"frame_member_turn","member":{"feature":7,"line":"l1"},"angle":"turn.angle"})),
         (
             "form",

@@ -49,6 +49,10 @@ pub const RESERVED: &[&str] = &[
     "Ctrl+Right",
     "Ctrl+Up",
     "Ctrl+Down",
+    "Alt+Left",
+    "Alt+Right",
+    "Alt+Shift+Left",
+    "Alt+Shift+Right",
     "Ctrl+8",
     // Keyboard zoom (`navigation::view_key`, #717).
     "PageUp",
@@ -651,6 +655,10 @@ pub fn press(app: &mut SolveApp, key: &str, repeat: bool) {
     if keeps_old_show_hide(app, key) {
         app.start("ui.toggle_visibility");
     } else if let Some(id) = command_for(app, key) {
+        // Undo while a spline is being placed takes its last point back, on any of its keys.
+        if id == "edit.undo" && crate::tools::undo_spline_point(app) {
+            return;
+        }
         if matches!(id, crate::brush_3d::COMMAND | crate::brush_3d::ERASE) {
             if !repeat {
                 app.start(id);
@@ -2120,6 +2128,22 @@ mod tests {
         h.step(&json!({"key": "N", "cmd": true, "shift": true})).unwrap();
         h.frames(2);
         assert_eq!(h.app.docs.count(), 2, "an unbound Ctrl+Shift+N still makes a new design");
+    }
+
+    /// Undo on a key other than Z or Y takes back the spline's last point too, not the whole spline.
+    #[test]
+    fn undo_on_any_bound_key_takes_back_the_last_spline_point() {
+        let mut h = box_harness();
+        bind(&mut h.app, "edit.undo", "Ctrl+Shift+Comma", true).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.frames(3);
+        h.app.start("sketch.spline.fit_point");
+        if let Some(t) = h.app.tool.as_mut() {
+            t.pts = vec![Default::default(), Default::default()];
+        }
+        h.step(&json!({"key": "Comma", "cmd": true, "shift": true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
     }
 
     /// A key press, the text the layout typed with it, and its release, in one frame's order as

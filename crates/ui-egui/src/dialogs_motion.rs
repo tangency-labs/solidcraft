@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::doc::joints::{JointKind, PlacedPose};
 use solidcraft_engine::doc::{Document, Mat, Model, ModelState};
 use solidcraft_engine::{AutomaticExplode, Session};
-use solidcraft_panel_layout::form::CardDelete;
+use solidcraft_ui_intent::form::CardDelete;
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::ToolBody;
@@ -1178,7 +1178,7 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         }
         let mut sc = app.session.scratch();
         // Cut as the viewport is (a copy leaves the section out).
-        sc.section = app.session.section.clone();
+        sc.set_section_state(app.session.section_state());
         let made = sc.execute("motion.study", &params).and_then(|r| {
             sc.execute(
                 "motion.export_animation",
@@ -1311,7 +1311,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                 && host.expanded("contact_collisions", "Collisions", true)
             {
                 let hits = c.get("collisions").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-                use solidcraft_panel_layout::form::{ResultGroup, ResultRow, ResultSeverity};
+                use solidcraft_ui_intent::form::{ResultGroup, ResultRow, ResultSeverity};
                 let body = if let Some(e) = c.get("error").and_then(Value::as_str) {
                     Field::error_status("error", solidcraft_ui_text::tr_label(e))
                 } else if hits.is_empty() {
@@ -1340,6 +1340,30 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                     )
                 };
                 host.show([body]);
+                // Bodies the check left out are named, so "none" never stands for a pair it never
+                // looked at (#29845).
+                let unchecked: Vec<String> = c
+                    .get("unchecked")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|u| {
+                        let text = |k: &str| u[k].as_str().unwrap_or_default().to_owned();
+                        let (occurrence, body) = (text("occurrence"), text("body"));
+                        match u["code"].as_str().unwrap_or_default() {
+                            "mesh" => tr!("ui.contact_unchecked_mesh", occurrence = &occurrence, body = &body),
+                            "placement" => tr!("ui.contact_unchecked_placement", occurrence = &occurrence, body = &body),
+                            "tessellation" => tr!("ui.contact_unchecked_tessellation", occurrence = &occurrence, body = &body),
+                            "partly" => tr!("ui.contact_unchecked_partly", occurrence = &occurrence, body = &body),
+                            "not_in_component" => tr!("ui.contact_unchecked_not_in_component", body = &body),
+                            _ => tr!("ui.contact_unchecked_other", occurrence = &occurrence, body = &body),
+                        }
+                    })
+                    .collect();
+                if !unchecked.is_empty() {
+                    let text = unchecked.join("\n");
+                    host.show([Field::warning("contact_unchecked", &text)]);
+                }
             }
         }
         Mo::MotionStudy { .. } => enter = motion_study_rows(app, host, k, inputs),
@@ -1424,7 +1448,7 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
         }
     }
     // Playback: to start, step back, play/stop, step on, to end; loop and speed.
-    use solidcraft_panel_layout::form::Transport;
+    use solidcraft_ui_intent::form::Transport;
     let mut action = None;
     let speeds = SPEEDS.map(|(_, label)| label);
     host.show([Field::section(
@@ -2586,6 +2610,72 @@ mod tests {
         }
         assert_eq!(delays, [4, 4, 5, 4, 4], "24 frames a second");
         assert!(h.app.session.doc.assembly.studies.is_empty(), "exporting saves no study");
+    }
+
+    /// Export Animation takes the viewport's section planes, its slices and its hatch setting
+    /// (#30192): with `hatch: false` the cut faces stay plain in every frame, and a slice stays a
+    /// slab of two cuts.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_animation_takes_the_viewport_sections_slices_and_hatch_setting() {
+        use std::sync::{Arc, Mutex};
+        // Drawn as the CLI draws (the headless device); each scene's cut count and plain cut faces
+        // are kept, from this test's thread only (the renderer is the process's).
+        let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let me = std::thread::current().id();
+        let mine: Arc<solidcraft_engine::capture::Renderer> = Arc::new({
+            let seen = Arc::clone(&seen);
+            move |scene, cam, w, h| {
+                if std::thread::current().id() == me {
+                    seen.lock().unwrap().push((scene.clip.len(), scene.plain_cap));
+                }
+                let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
+                Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+            }
+        });
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        h.app.run("inspect.section", json!({"plane": "XZ", "at": 10, "hatch": false, "slice": 2})).unwrap();
+        h.app.start("motion.study");
+        h.frames(3);
+        let Some(Kind::Motion(Mo::MotionStudy { steps, tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("no Motion Study dialog");
+        };
+        *steps = "2".into();
+        *tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: h.app.session.doc.assembly.joints[0].id,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (2, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
+        let dir = h.dir.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("cut.gif").to_string_lossy().into_owned())))));
+        h.frames(2);
+        // Other tests install their renderers for the whole process without a lock
+        // (`test_picture_renderer`), so one may replace this one during the export; then the
+        // export runs again. A frame this renderer saw is still the export's own scene.
+        let mut drawn = Vec::new();
+        for _ in 0..5 {
+            solidcraft_engine::capture::install(Arc::clone(&mine));
+            h.step(&json!({"widget": "Export Animation…"})).unwrap();
+            h.frames(3);
+            assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
+            drawn = std::mem::take(&mut *seen.lock().unwrap());
+            if !drawn.is_empty() && solidcraft_engine::capture::installed().is_some_and(|r| Arc::ptr_eq(&r, &mine)) {
+                break;
+            }
+        }
+        assert!(!drawn.is_empty(), "no frame drawn");
+        assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
     }
 
     #[test]
