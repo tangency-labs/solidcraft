@@ -1758,6 +1758,71 @@ fn export_animation_streams_gif_in_two_passes_above_palette_budget() {
     assert!(has_blue, "expected blue in global palette under tight budget");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The section's `hatch` reaches every frame (#30192): with it off the cut faces are drawn plain
+/// (`plain_cap`), as the viewport and a picture draw them, in each format, with the GIF palette in
+/// one pass or two, for a study, an exploded view and a camera-only orbit, and for a slice; with it
+/// on they are hatched. A section keeps the export off the GPU sequence path (its cuts are not
+/// moved by the motion slots), so every frame is drawn from its own scene.
+#[test]
+fn export_animation_draws_cuts_plain_when_the_section_hatch_is_off() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("section_hatch");
+    // Each scene drawn: its cut count and whether its cut faces are plain.
+    let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec: Box<crate::capture::Renderer> = Box::new({
+        let seen = Arc::clone(&seen);
+        move |scene, cam, w, h| {
+            seen.lock().unwrap().push((scene.clip.len(), scene.plain_cap));
+            cpu(scene, cam, w, h)
+        }
+    });
+    let begins = Arc::new(AtomicUsize::new(0));
+    let seq: Box<crate::capture::SequenceRenderer> = Box::new({
+        let begins = Arc::clone(&begins);
+        move |_scene, _w, _h| {
+            begins.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    });
+    for hatch in [false, true] {
+        for slice in [None, Some(2.0)] {
+            let mut section = json!({"plane": "XZ", "at": 5, "hatch": hatch});
+            if let Some(t) = slice {
+                section["slice"] = json!(t);
+            }
+            run(&mut s, "inspect.section", section);
+            let cuts = if slice.is_some() { 2 } else { 1 };
+            let exports = [
+                ("png", json!({"study": "Push", "path": dir.join("frames").to_string_lossy()})),
+                ("gif", json!({"study": "Push", "path": dir.join("push.gif").to_string_lossy()})),
+                ("apng", json!({"study": "Push", "path": dir.join("push.apng").to_string_lossy()})),
+                ("explode", json!({"view": "Apart", "back": true, "path": dir.join("apart.gif").to_string_lossy()})),
+                (
+                    "orbit",
+                    json!({"camera_keys": [{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": 1.0}], "path": dir.join("orbit.gif").to_string_lossy()}),
+                ),
+            ];
+            for (what, mut p) in exports {
+                p.as_object_mut().unwrap().extend(json!({"samples": 3, "width": 16, "height": 16}).as_object().unwrap().clone());
+                // The second budget holds one frame of three, so a GIF takes two passes.
+                for budget in [u64::MAX, 16 * 16] {
+                    let at = format!("{what}, budget {budget}, hatch {hatch}, slice {slice:?}");
+                    super::animation::export_with_budget(&s, &p, Some(&*rec), Some(&*seq), budget).unwrap();
+                    let drawn = std::mem::take(&mut *seen.lock().unwrap());
+                    assert!(!drawn.is_empty(), "{at}: nothing drawn");
+                    assert!(drawn.iter().all(|&(c, plain)| c == cuts && plain == !hatch), "{at}: (cuts, plain) per frame {drawn:?}");
+                    assert_eq!(begins.swap(0, Ordering::Relaxed), 0, "{at}: a section draws frame by frame");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
 #[test]
 fn export_animation_camera_keys_orbit_easing_and_grid_sequence_guard() {
     use std::sync::{Arc, Mutex};

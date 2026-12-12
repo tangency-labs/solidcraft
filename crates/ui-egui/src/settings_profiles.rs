@@ -134,6 +134,7 @@ const PROFILE_KEYS: &[&str] = &[
     "sketch_recent_snap",
     "sketch_snap_to_visible_grid",
     "sketch_state_icons",
+    "sketch_state_marks",
     "sketch_tab_always",
     "sketch_tracking_guides",
     "sketch_tracking_points",
@@ -267,7 +268,10 @@ fn set_name(doc: &mut Value, name: &str) {
 pub fn capture(app: &SolveApp, name: &str) -> Value {
     let all = serde_json::to_value(&app.preferences).unwrap_or_default();
     let preferences: Map<String, Value> = keys().filter_map(|key| Some((key.to_string(), all.get(key)?.clone()))).collect();
-    let themes: Vec<Value> = app.preferences.custom_themes.iter().filter(|t| t.id == app.preferences.theme).map(theme_document).collect();
+    // The imported themes in use: the picked one, or Day and Night while following the system.
+    let p = &app.preferences;
+    let used = |id: &str| id == p.theme || (p.theme == "system" && (id == p.theme_day || id == p.theme_night));
+    let themes: Vec<Value> = p.custom_themes.iter().filter(|t| used(&t.id)).map(theme_document).collect();
     let mut doc = json!({
         "format": FORMAT,
         "name": name,
@@ -422,8 +426,10 @@ fn apply(app: &mut SolveApp, doc: &Value) -> Vec<String> {
     // theme and its option maps together: applying `theme` first and then replacing the
     // saved maps would otherwise discard the old card's selected contrast.
     let mut preferences = doc.get("preferences").and_then(Value::as_object).cloned().unwrap_or_default();
-    if let Some(id) = preferences.get("theme").and_then(Value::as_str).and_then(|id| theme_ids.get(id)).cloned() {
-        preferences.insert("theme".into(), json!(id));
+    for key in ["theme", "theme_day", "theme_night"] {
+        if let Some(id) = preferences.get(key).and_then(Value::as_str).and_then(|id| theme_ids.get(id)).cloned() {
+            preferences.insert(key.into(), json!(id));
+        }
     }
     if let Some(options) = preferences.get("theme_options").and_then(Value::as_object) {
         let remapped: Map<String, Value> = options.iter().map(|(id, values)| (theme_ids.get(id).unwrap_or(id).clone(), values.clone())).collect();

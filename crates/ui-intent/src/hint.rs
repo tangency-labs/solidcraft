@@ -44,6 +44,9 @@ pub enum Corner {
     TopTrailing,
     BottomLeading,
     BottomTrailing,
+    TopCentre,
+    BottomCentre,
+    Centre,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

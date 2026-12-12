@@ -1441,6 +1441,17 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
+    local_operation_for_thread(k, b, faces, surfaces, notifications, false)
+}
+
+pub(crate) fn local_operation_for_thread(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    rounded_seam_joined: bool,
+) -> Result<()> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
@@ -1474,7 +1485,17 @@ pub fn local_operation(
     let attributes = notifications.attributes.clone();
     let done = catch_unwind(AssertUnwindSafe(|| {
         b.with_rollback_untouched(
-            |b| local_operation_on(k, b, faces, surfaces, &mut *notifications, false),
+            |b| {
+                local_operation_on(
+                    k,
+                    b,
+                    faces,
+                    surfaces,
+                    &mut *notifications,
+                    false,
+                    rounded_seam_joined,
+                )
+            },
             |r| matches!(r, Ok(Some(()))),
         )
     }));
@@ -1508,7 +1529,17 @@ pub fn local_operation(
     };
     let retry = catch_unwind(AssertUnwindSafe(|| {
         b.with_rollback_untouched(
-            |b| local_operation_on(k, b, faces, retry_surfaces, &mut *notifications, true),
+            |b| {
+                local_operation_on(
+                    k,
+                    b,
+                    faces,
+                    retry_surfaces,
+                    &mut *notifications,
+                    true,
+                    rounded_seam_joined,
+                )
+            },
             |r| matches!(r, Ok(Some(()))),
         )
     }));
@@ -1546,6 +1577,7 @@ fn local_operation_on(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
     clear_cones: bool,
+    rounded_seam_joined: bool,
 ) -> Result<Option<()>> {
     // (not upstream) the input's standing, measured once before anything changes: the
     // final gate (`refuse_unsound`) holds the operation to what it adds
@@ -1722,15 +1754,16 @@ fn local_operation_on(
                 .kept_sweep()
                 .is_some_and(|definition| definition.normal_offset_source().is_some())
     }) {
-        let reach =
-            crate::offset::screw_reach::thread_extension_reach(k, b, &all_faces, &new_list)?
-                .ok_or_else(|| {
-                    SolidError::invalid_input(
-                        OP,
-                        "the screw offset's adjacent supports do not have a certified reach",
-                    )
-                })?;
-        executive.set_thread_reach(reach);
+        let reach = crate::offset::screw_reach::thread_extension_reach(
+            k, b, &all_faces, &new_list, &moved,
+        )?
+        .ok_or_else(|| {
+            SolidError::invalid_input(
+                OP,
+                "the screw offset's adjacent supports do not have a certified reach",
+            )
+        })?;
+        executive.set_thread_reach(reach, rounded_seam_joined);
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.set_eliminated_bands(&bands);
@@ -3179,6 +3212,8 @@ enum SeamEnd {
 struct UvLine {
     points: Vec<crate::geom::vector2d::Point2>,
     ends: [crate::geom::vector2d::Point2; 2],
+    // A clamped linear spline with two Euclidean controls spans exactly their segment.
+    exact_segment: bool,
 }
 
 /// The rounding a UV coordinate is compared with a domain end to, at the parameter scale
@@ -3236,9 +3271,16 @@ fn uv_line(k: &Kernel, curve: &crate::curve::curve::Curve) -> Result<Option<UvLi
     let interval = curve.natural_interval();
     let a = curve.evaluate_point(k, interval.min())?;
     let b = curve.evaluate_point(k, interval.max())?;
+    let exact_segment = matches!(curve.kind(), CurveKind::BSpline(_))
+        && nurb.degree() == 1
+        && matches!(nurb.knots(), [x, y, z, w]
+            if x == y && z == w && x < z && *x == interval.min() && *z == interval.max())
+        && nurb.cpts().len() == 2
+        && nurb.cpts().iter().all(|c| c.w == NOW || c.w == 1.0);
     Ok(Some(UvLine {
         points,
         ends: [Point2::new(a.x, a.y), Point2::new(b.x, b.y)],
+        exact_segment,
     }))
 }
 
@@ -3439,6 +3481,102 @@ fn cone_seam_gap(
     Ok(Some(Bounded { value, bound }))
 }
 
+/// Bounds the physical gap over all of those intervals on the replacement surface.
+/// Each linear trim is exactly on one clamped boundary, with an image between its two
+/// controls. For a parameter beyond the opposite trim, project it onto that interval.
+/// This moves it by at most the largest difference between their lower or upper ends.
+/// The opposite boundary travels at most its speed bound times that difference, in
+/// addition to the gap between the boundaries at the same parameter.
+fn unequal_seam_extents_within(
+    k: &Kernel,
+    surface: &Surface,
+    in_u: bool,
+    domain: &crate::geom::extent2d::Extent2d,
+    lines: &[UvLine],
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::curve::curve::Curve;
+    use crate::geom::extent1d::Extent1d;
+    use crate::nurbs::b_spline_curve::BSplineCurve;
+    use crate::nurbs::srf_basic::Direction;
+    use crate::nurbs::srf_tool::p1::extract_iso_crv;
+
+    // Only the actual tensor surface can provide the speeds of its own clamped isos.
+    if surface.net_is_fitted()
+        || !matches!(
+            surface.kind_with_nurb(k)?,
+            SurfaceKind::BSpline(_) | SurfaceKind::Torus(_) | SurfaceKind::SurfOfRevolution(_)
+        )
+    {
+        return Ok(false);
+    }
+    let low = coordinate(domain.min, in_u);
+    let high = coordinate(domain.max, in_u);
+    let across_lo = coordinate(domain.min, !in_u);
+    let across_hi = coordinate(domain.max, !in_u);
+    let (mut min_lo, mut max_lo) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_hi, mut max_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut at_low, mut at_high) = (false, false);
+    for line in lines {
+        let [a, b] = line.points.as_slice() else {
+            return Ok(false);
+        };
+        let end = coordinate(*a, in_u);
+        if !line.exact_segment || (end != low && end != high) || coordinate(*b, in_u) != end {
+            return Ok(false);
+        }
+        let (a, b) = (coordinate(*a, !in_u), coordinate(*b, !in_u));
+        at_low |= end == low;
+        at_high |= end == high;
+        if !(a.is_finite() && b.is_finite()) {
+            return Ok(false);
+        }
+        let (lo, hi) = (a.min(b), a.max(b));
+        if !(across_lo <= lo && lo < hi && hi <= across_hi) {
+            return Ok(false);
+        }
+        min_lo = min_lo.min(lo);
+        max_lo = max_lo.max(lo);
+        min_hi = min_hi.min(hi);
+        max_hi = max_hi.max(hi);
+    }
+    if !(at_low && at_high && max_lo < min_hi) {
+        return Ok(false);
+    }
+    let Some(gap) = seam_gap(k, surface, in_u, domain)? else {
+        return Ok(false);
+    };
+    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+        return Ok(false);
+    };
+    let Some(net) = form.gw_nurb() else {
+        return Ok(false);
+    };
+    // seam_gap proved both ends are clamped. Extracting either end copies its boundary
+    // controls and knots verbatim; preserve them when wrapping the curve.
+    let direction = if in_u { Direction::V } else { Direction::U };
+    let interval = Extent1d::from_min_max(min_lo, max_hi);
+    let delta = (Ivl::from(max_lo) - Ivl::from(min_lo))
+        .hi
+        .max((Ivl::from(max_hi) - Ivl::from(min_hi)).hi);
+    let mut speed = 0.0_f64;
+    for end in [low, high] {
+        let iso = extract_iso_crv(net, end, direction)?;
+        let boundary = Curve::from(BSplineCurve::from_nurb(iso, 3, true));
+        let Some(bound) = boundary.speed_bound(&interval) else {
+            return Ok(false);
+        };
+        if !bound.is_finite() {
+            return Ok(false);
+        }
+        speed = speed.max(bound);
+    }
+    Ok(
+        (Ivl::from(gap.value) + Ivl::from(gap.bound) + Ivl::from(speed) * Ivl::from(delta)).hi
+            <= tolerance,
+    )
+}
+
 /// Whether `surface` keeps every seam `face` meets itself across (none for a face that
 /// does not, [`meets_itself`]). The face's UV loops are copied onto the surface it takes,
 /// so a seam's edge uses keep their UV lines, which on its own surface are the two ends
@@ -3450,7 +3588,9 @@ fn cone_seam_gap(
 ///    ([`seam_end`]), and both ends are taken: the lines are the new surface's own seam
 ///    (a radius-0.5 cylinder's arc-length u of period π puts u = 2π off its domain, a
 ///    swapped cylinder puts the lines across its seam);
-/// 2. the lines cover one interval across the seam ([`line_extent`]);
+/// 2. the lines cover one interval across the seam ([`line_extent`]), or the uncovered
+///    parameter tails of exact linear trims fit the edge's remaining physical tolerance
+///    on the actual tensor surface ([`unequal_seam_extents_within`]);
 /// 3. the surface's two boundary isos there are within the edge's tolerance, by a
 ///    certified bound ([`seam_gap`], or [`offset_seam_within`] for an offset of a bare
 ///    B-spline net; no certificate refuses).
@@ -3544,7 +3684,8 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
                 .iter()
                 .all(|&(a, c)| (a - lo).abs() <= r && (c - hi).abs() <= r)
             {
-                return Ok(false);
+                kept = unequal_seam_extents_within(k, surface, in_u, &domain, &lines, tolerance)?;
+                break;
             }
             let closed_within = match surface.kind_with_nurb(k)? {
                 SurfaceKind::OffsetSurface(offset) => {
@@ -6039,6 +6180,115 @@ mod tests {
         v.push(v1);
         let n = crate::nurbs::srf_basic::Surface::new(net, 1, 1, u, v).unwrap();
         Surface::from(BSplineSurface::from_nurb(n, false))
+    }
+
+    /// A saved seam can have independently rounded trim ends. Exercise the same
+    /// face/edge-use gate as a replacement, with both trim orientations kept.
+    #[test]
+    fn a_reopened_linear_seam_keeps_its_physical_coverage() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::edgeuse::{get_or_create_uv_trim_curve, p1 as eu};
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let domain = face_ops::surface(&b, face)
+            .unwrap()
+            .unwrap()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        let support = tube(&domain, 0.0, 1.0);
+        let mut owners = BTreeMap::new();
+        for edge in face4::edges(&b, face, None, false, None).unwrap() {
+            let uses: Vec<_> = crate::topology::edge::edgeuses(&b, edge, None, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&u| eu::face(&b, u).unwrap() == Some(face))
+                .collect();
+            if uses.len() <= 2 {
+                continue;
+            }
+            for u in uses {
+                get_or_create_uv_trim_curve(&k, &mut b, u, false, false, true).unwrap();
+                let (curve, owner) = eu::uv_trim_curve(&b, u).unwrap();
+                let line = uv_line(&k, curve.unwrap()).unwrap().unwrap();
+                let side = seam_end(&line, true, domain.min.x, domain.max.x).unwrap();
+                owners.insert(owner.unwrap(), (side, line.ends[0].y <= line.ends[1].y));
+            }
+        }
+        assert_eq!(owners.len(), 2);
+        for (missing, expected) in [(0.0, true), (2e-15, true), (0.25, false)] {
+            for (&u, &(side, forward)) in &owners {
+                let (x, stop) = match side {
+                    SeamEnd::Low => (domain.min.x, domain.max.y),
+                    SeamEnd::High => (domain.max.x, domain.max.y - missing),
+                };
+                let (a, b_end) = if forward {
+                    (domain.min.y, stop)
+                } else {
+                    (stop, domain.min.y)
+                };
+                let points = vec![CPoint::new(x, a, 0.0, NOW), CPoint::new(x, b_end, 0.0, NOW)];
+                let curve = Nurb::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+                let uv = Curve::from(BSplineCurve::from_nurb(curve, 2, true));
+                eu::set_uv_trim_curve(
+                    &mut b,
+                    u,
+                    eu::UvTrimCurveArg::New(Box::new(uv)),
+                    0.0,
+                    true,
+                    None,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                keeps_seams(&k, &mut b, face, &support).unwrap(),
+                expected,
+                "missing {missing}"
+            );
+        }
+    }
+
+    /// A closed two-unit tube has unit speed along its seam on the chosen v domain.
+    /// Two separately stored linear trims need not end at the same parameter: check the
+    /// part missing from the shorter trim as well as the gap between the two boundaries.
+    #[test]
+    fn unequal_linear_seam_trims_spend_the_edge_tolerance_on_missing_coverage() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as Nurb;
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 2.0);
+        let tolerance = 0.00008;
+        let trim = |u, a, b| {
+            let points = vec![CPoint::new(u, a, 0.0, NOW), CPoint::new(u, b, 0.0, NOW)];
+            let curve = Nurb::new(points, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            uv_line(&k, &Curve::from(BSplineCurve::from_nurb(curve, 2, true)))
+                .unwrap()
+                .unwrap()
+        };
+        let within = |start, stop, opening| {
+            let trims = [trim(0.0, 0.0, 2.0), trim(1.0, stop, start)];
+            unequal_seam_extents_within(
+                &k,
+                &tube(&domain, opening, 1.0),
+                true,
+                &domain,
+                &trims,
+                tolerance,
+            )
+            .unwrap()
+        };
+        assert!(within(5.55e-16, 2.0 - 1.11e-15, 0.0));
+        assert!(within(0.75 * tolerance, 2.0, 0.0));
+        // At equality the outward bound has no rounding allowance.
+        assert!(!within(tolerance, 2.0, 0.0));
+        assert!(!within(1.25 * tolerance, 2.0, 0.0));
+        assert!(!within(0.0, 2.0 - 1.25 * tolerance, 0.0));
+        assert!(!within(0.5 * tolerance, 2.0, 0.75 * tolerance));
+        assert!(!within(-1e-15, 2.0, 0.0));
     }
 
     /// A cylinder side given a closed tube net over its own domain keeps its seam: the

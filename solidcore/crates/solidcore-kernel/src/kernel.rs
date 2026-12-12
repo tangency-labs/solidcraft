@@ -1973,6 +1973,16 @@ impl CancelToken {
             .map(|p| p.made.load(Ordering::Relaxed))
     }
 
+    /// Whether a skipped geometric query could conceal a pending stop or
+    /// change a counted work budget, including either component of a token.
+    pub(crate) fn requires_work_polls(&self) -> bool {
+        std::iter::successors(Some(self), |token| token.also.as_deref()).any(|token| {
+            token.flag.load(Ordering::Relaxed)
+                || token.polls.is_some()
+                || token.proof_observer.is_some()
+        })
+    }
+
     /// Not upstream: a token that is cancelled when `self` or `other` is. Cancelling it
     /// cancels `self` and not `other`.
     #[must_use]
