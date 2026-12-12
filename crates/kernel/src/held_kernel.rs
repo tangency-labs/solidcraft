@@ -37,6 +37,12 @@ pub fn built_in(name: &str) -> bool {
     }
 }
 
+/// Whether `name` is one the router handles itself ([`BUILT_IN`]), whether or not this build has
+/// it: a kernel registered from outside the tree may not take it.
+pub fn reserved(name: &str) -> bool {
+    BUILT_IN.contains(&name.trim())
+}
+
 /// Of the kernels a binary is built with (`compiled`), the one `name` asks for; `None` for no
 /// name, a kernel the router handles itself ([`BUILT_IN`]), or one this binary does not have.
 pub fn choose(name: Option<&str>, compiled: &[Arc<dyn HeldKernel>]) -> Option<Arc<dyn HeldKernel>> {
