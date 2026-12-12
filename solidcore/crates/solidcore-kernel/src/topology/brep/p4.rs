@@ -2205,6 +2205,8 @@ fn stitch_faces_configured<'a, C: StitchCallback>(
     stitch.making_manifold_solid = !allow_spine_edges;
     stitch.remove_laminar_slivers = true;
     stitch.per_entity_candidate_split = per_entity_candidate_split;
+    // The caller bounds the gaps to close; entity uncertainty must not widen that bound.
+    stitch.strict_tolerance = true;
 
     let mut lists = None;
     if let Some(faces) = faces {
