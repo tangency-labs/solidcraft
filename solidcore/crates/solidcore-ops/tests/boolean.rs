@@ -8101,6 +8101,138 @@ fn issue_19680s_second_hole_is_cut_beside_the_first_holes_thin_wall() {
     }
 }
 
+/// The prism of `profile` 1 high along z, at B-rep tolerance `brep_tol` and its edges and
+/// vertices at `tol`.
+fn prism_at_tolerances(profile: &[Curve], brep_tol: f64, tol: f64) -> Body {
+    let body = extrude(
+        profile,
+        [0.0, 0.0, 1.0],
+        1.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let (mut record, _) = body.to_record().unwrap();
+    record.tolerance = brep_tol;
+    for edge in &mut record.edges {
+        edge.tolerance = tol;
+    }
+    for vertex in &mut record.vertices {
+        vertex.tolerance = tol;
+    }
+    let (body, _) = Body::from_record(&record, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    body
+}
+
+/// solidcore#3670: two prisms stacked on the plane z = 1, both of the same outline except
+/// over its top, which is a circular arc of radius 0.8 on the lower one and an elliptic arc
+/// through the same ends on the upper one, `gap` inside the circle at the top. Both are at
+/// B-rep tolerance 2e-5 with edges and vertices at `tol`, as fillets carry them. Their union
+/// left a two-edge lens on z = 1 between the arcs, which `SmFace` test 33 calls coincident
+/// because the arcs lie within the sum of the two edges' tolerances; the lens collapse proved
+/// them together only within the larger one and kept the lens, and the check refused the
+/// union ("Face has Coincident Edges"). The union is one valid solid of the two prisms'
+/// volumes added, with no face left on z = 1. Arcs farther apart than the sum (the last
+/// case, 2e-4 against 8e-5) keep their lens: one face on z = 1, which the check accepts.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own construction and closed form
+fn prisms_on_a_plane_whose_arcs_lie_within_their_tolerances_sum_unite() {
+    all_fixes();
+    let r = 0.8;
+    let c = r / 2.0_f64.sqrt();
+    let sides = |z: f64| {
+        vec![
+            Curve::Line {
+                start: [-c, c, z],
+                end: [-c, -1.0, z],
+            },
+            Curve::Line {
+                start: [-c, -1.0, z],
+                end: [c, -1.0, z],
+            },
+            Curve::Line {
+                start: [c, -1.0, z],
+                end: [c, c, z],
+            },
+        ]
+    };
+    // (edge tolerance, gap, faces left on z = 1)
+    for (tol, gap, lenses) in [
+        (4e-5, 5e-5, 0),
+        (8e-5, 6e-5, 0),
+        (8e-5, 8e-5, 0),
+        (4e-5, 2e-4, 1),
+    ] {
+        // the ellipse x^2/a^2 + y^2/b^2 = 1 through (±c, c), its top b = r - gap
+        let b = r - gap;
+        let a = c / (1.0 - c * c / (b * b)).sqrt();
+        let t0 = det::atan2(c / b, c / a);
+        let mut lower = vec![Curve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: PI / 4.0,
+            end: 3.0 * PI / 4.0,
+        }];
+        lower.extend(sides(0.0));
+        // the unit circle's arc from t0 to pi - t0 as a rational quadratic, scaled by (a, b)
+        let w = det::sin(t0);
+        let mut upper = vec![Curve::Nurbs {
+            degree: 2,
+            points: vec![[c, c, 1.0, 1.0], [0.0, b / w, 1.0, w], [-c, c, 1.0, 1.0]],
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        }];
+        upper.extend(sides(1.0));
+        let square = 2.0 * c * (c + 1.0);
+        let circle_cap = r * r / 2.0 * (PI / 2.0 - 1.0);
+        let span = PI - 2.0 * t0;
+        let ellipse_cap = a * b / 2.0 * (span - det::sin(span));
+        let want = 2.0 * square + circle_cap + ellipse_cap;
+
+        let joined = boolean(
+            prism_at_tolerances(&lower, 2e-5, tol),
+            prism_at_tolerances(&upper, 2e-5, tol),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "tol {tol}, gap {gap}: {}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1, "tol {tol}, gap {gap}");
+        let v = joined.volume(1e-11).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "tol {tol}, gap {gap}: volume {v}, closed form {want}"
+        );
+        // the upper prism covers the lower one's top but for the lens, which goes unless
+        // its arcs lie farther apart than the sum of their tolerances
+        let (record, _) = joined.to_record().unwrap();
+        let on_z1 = |p: [f64; 3]| (p[2] - 1.0).abs() <= 1e-12;
+        let at_z1 = record
+            .faces
+            .iter()
+            .filter(|face| match &face.surface {
+                Surface::Plane {
+                    origin,
+                    u_axis,
+                    v_axis,
+                } => on_z1(*origin) && u_axis[2].abs() <= 1e-12 && v_axis[2].abs() <= 1e-12,
+                Surface::PlaneThrough {
+                    origin,
+                    u_point,
+                    v_point,
+                } => on_z1(*origin) && on_z1(*u_point) && on_z1(*v_point),
+                _ => false,
+            })
+            .count();
+        assert_eq!(at_z1, lenses, "tol {tol}, gap {gap}: faces on z = 1");
+    }
+}
+
 /// #22596: countersinks cut one by one into a plate far from the origin. Each boolean there
 /// moves both operands to the origin and back, and each move bounds every trim of the plate
 /// again (`cover_moved_trims`): the rims of every earlier countersink's cone were bisected
@@ -9741,6 +9873,194 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Track A1 / SolidCraft #4547 exact-contact regression: unioning 19-section wavy B-spline
+/// lofted slabs and trimmed annular wavy collars meeting on an algebraically identical freeform
+/// B-spline face (`0.0 mm` exact contact, opposite normals, `Delta == 0`) must match the
+/// `+0.3 mm` overlap baseline in validity and volume without hanging.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn exact_contact_coincident_wavy_bspline_loft_vs_overlap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    all_fixes();
+
+    let z_bot = |x: f64, y: f64| -> f64 {
+        48.0 + 3.0 * det::sin(x / 20.0) + 2.5 * det::cos(y / 18.0) + 1.2 * det::sin((x + y) / 25.0)
+    };
+
+    let make_spline = |x: f64, z_fn: &dyn Fn(f64, f64) -> f64, reverse: bool| -> Curve {
+        let mut pts: Vec<[f64; 4]> = (0..7)
+            .map(|j| {
+                let y = -45.0 + 15.0 * f64::from(j);
+                [x, y, z_fn(x, y), 1.0]
+            })
+            .collect();
+        if reverse {
+            pts.reverse();
+        }
+        Curve::Nurbs {
+            degree: 3,
+            points: pts,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0],
+        }
+    };
+
+    let build_loft = |z_lo: &dyn Fn(f64, f64) -> f64, z_hi: &dyn Fn(f64, f64) -> f64| -> Body {
+        let sections: Vec<Vec<Curve>> = (0..19)
+            .map(|k| {
+                let x = -45.0 + 90.0 * f64::from(k) / 18.0;
+                vec![
+                    make_spline(x, z_lo, false),
+                    Curve::Line {
+                        start: [x, 45.0, z_lo(x, 45.0)],
+                        end: [x, 45.0, z_hi(x, 45.0)],
+                    },
+                    make_spline(x, z_hi, true),
+                    Curve::Line {
+                        start: [x, -45.0, z_hi(x, -45.0)],
+                        end: [x, -45.0, z_lo(x, -45.0)],
+                    },
+                ]
+            })
+            .collect();
+        solidcore_ops::sweep::loft(&sections, 3, true).unwrap()
+    };
+
+    let circle = |r: f64, up: bool| Curve::Arc {
+        center: [0.0; 3],
+        axis: if up {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, -1.0]
+        },
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: if up { 0.0 } else { -TAU },
+        end: if up { TAU } else { 0.0 },
+    };
+
+    let make_collar = |r_out: f64, r_in: f64, height: f64| -> Body {
+        extrude(
+            &[circle(r_out, true), circle(r_in, false)],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+
+    let run_checked = |label: &str, f: Box<dyn FnOnce() -> Result<Option<Body>, Error>>| -> f64 {
+        let token = solidcore_ops::cancel::CancelToken::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let t_bg = token.clone();
+        let d_bg = Arc::clone(&done);
+        let watchdog = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !d_bg.load(Ordering::Relaxed) {
+                if start.elapsed() >= Duration::from_secs(25) {
+                    t_bg.cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let res = solidcore_ops::cancel::within(&token, f);
+        done.store(true, Ordering::Relaxed);
+        let _ = watchdog.join();
+
+        let body = res
+            .unwrap_or_else(|e| panic!("exact wavy loft [{label}] failed: {e:?}"))
+            .unwrap_or_else(|| panic!("exact wavy loft [{label}] returned empty body"));
+        assert_eq!(
+            body.solid_count().unwrap(),
+            1,
+            "exact wavy loft [{label}] solid count"
+        );
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(
+            check.is_valid(),
+            "exact wavy loft [{label}] invalid body: {}",
+            check.text
+        );
+        volume(&body)
+    };
+
+    let z_mid = |x: f64, y: f64| z_bot(x, y) + 2.0;
+    let z_mid_overlap = |x: f64, y: f64| z_bot(x, y) + 2.3;
+    let z_hi = |x: f64, y: f64| z_bot(x, y) + 4.0;
+
+    // 1. Untrimmed exact-contact wavy slabs (`Delta == 0`) vs `+0.3 mm` overlap baseline.
+    let lower_ov = build_loft(&z_bot, &z_mid_overlap);
+    let upper_ov = build_loft(&z_mid, &z_hi);
+    let slab_ref_vol = run_checked(
+        "overlap_0_3mm/slab_join",
+        Box::new(move || boolean(lower_ov, upper_ov, BooleanOp::Union)),
+    );
+
+    let lower = build_loft(&z_bot, &z_mid);
+    let upper = build_loft(&z_mid, &z_hi);
+    let want_slab_vol = volume(&lower) + volume(&upper);
+    let slab_exact_vol = run_checked(
+        "exact_contact_0mm/slab_join",
+        Box::new(move || boolean(lower, upper, BooleanOp::Union)),
+    );
+    assert!(
+        (slab_exact_vol - want_slab_vol).abs() <= 1e-5 * want_slab_vol
+            && (slab_exact_vol - slab_ref_vol).abs() <= 1e-4 * slab_ref_vol,
+        "slab volume {slab_exact_vol} vs exact sum {want_slab_vol} / overlap ref {slab_ref_vol}"
+    );
+
+    // 2. Trimmed annular wavy collars meeting on the exact wavy B-spline face (`Delta == 0`)
+    //    vs `+0.3 mm` overlap baseline.
+    let ring_lo_ov = boolean(
+        build_loft(&z_bot, &z_mid_overlap),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let ring_hi_ov = boolean(
+        build_loft(&z_mid, &z_hi),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let annular_ref_vol = run_checked(
+        "overlap_0_3mm/annular_join",
+        Box::new(move || boolean(ring_lo_ov, ring_hi_ov, BooleanOp::Union)),
+    );
+
+    let ring_lo = boolean(
+        build_loft(&z_bot, &z_mid),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let ring_hi = boolean(
+        build_loft(&z_mid, &z_hi),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let want_annular_vol = volume(&ring_lo) + volume(&ring_hi);
+    let annular_exact_vol = run_checked(
+        "exact_contact_0mm/annular_join",
+        Box::new(move || boolean(ring_lo, ring_hi, BooleanOp::Union)),
+    );
+    assert!(
+        (annular_exact_vol - want_annular_vol).abs() <= 1e-5 * want_annular_vol
+            && (annular_exact_vol - annular_ref_vol).abs() <= 1e-4 * annular_ref_vol,
+        "annular volume {annular_exact_vol} vs exact sum {want_annular_vol} / overlap ref {annular_ref_vol}"
+    );
 }
 
 /// tangency-labs/solidcraft#27975: a blind cylinder cut whose flat end face lands at
@@ -11513,4 +11833,95 @@ fn prism_cut_across_twisted_ruled_face_builds_valid_solid() {
         chk_both.text
     );
     assert!(result_both.is_manifold_solid().unwrap());
+}
+
+/// #30924: Cylinder A (r = 5, h = 20, Z, base (0, 0, -10)) cut by Torus B (centre (5, 0, 0),
+/// major 7.5, minor 2.5), whose outer equator touches A's wall internally at (-5, 0, 0). The
+/// intersection forms a figure-eight of two closed loops meeting tangentially at (-5, 0, 0);
+/// `boolean_post_process` previously classified that pinch vertex as topological and half-joined
+/// the two closed edges before `squeeze_edge` refused with `ClosedEdge`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form numerical oracle in test
+fn cylinder_cut_by_internally_tangent_torus_satisfies_volume_identities() {
+    use solidcore_ops::{make_cylinder, make_torus};
+    use std::f64::consts::FRAC_PI_2;
+
+    // Exact analytic volumes:
+    //   V(A) = pi * 5^2 * 20
+    //   V(B) = 2 * pi^2 * 7.5 * 2.5^2
+    // Exact 1D smooth integral for V(A cap B) in polar coordinates (rho, psi) about (5, 0):
+    //   x^2 + y^2 <= 25 <=> cos(psi) <= -rho / 10, arc angle = 2 * arccos(rho / 10),
+    //   torus height = 2 * sqrt(2.5^2 - (rho - 7.5)^2), rho = 7.5 + 2.5 * sin(theta).
+    let v_a = PI * 25.0 * 20.0;
+    let v_b = 2.0 * PI * PI * 7.5 * 6.25;
+    let n = 20_000usize;
+    let dtheta = PI / n as f64;
+    let v_inter_exact: f64 = (0..n)
+        .map(|i| {
+            let theta = -FRAC_PI_2 + (i as f64 + 0.5) * dtheta;
+            let rho = 7.5 + 2.5 * theta.sin();
+            let c = 2.5 * theta.cos();
+            4.0 * c * c * (rho / 10.0).acos() * rho * dtheta
+        })
+        .sum();
+    let v_cut_exact = v_a - v_inter_exact;
+    let v_union_exact = v_a + v_b - v_inter_exact;
+
+    for fixes_on in [false, true] {
+        if fixes_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        let make_a = || make_cylinder([0.0, 0.0, -10.0], 5.0, 20.0).unwrap();
+        let make_b = || make_torus([5.0, 0.0, 0.0], 7.5, 2.5).unwrap();
+
+        let cut = boolean(make_a(), make_b(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let inter = boolean(make_a(), make_b(), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let uni = boolean(make_a(), make_b(), BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+
+        for (label, body) in [("cut", &cut), ("intersect", &inter), ("union", &uni)] {
+            assert!(
+                body.is_manifold_solid().unwrap(),
+                "fixes={fixes_on} {label}: not a manifold solid"
+            );
+            let chk = body.check(CheckLevel::All).unwrap();
+            assert!(
+                chk.is_valid(),
+                "fixes={fixes_on} {label}: CheckLevel::All failed:\n{}",
+                chk.text
+            );
+        }
+
+        let v_cut = cut.volume(1e-6).unwrap();
+        let v_inter = inter.volume(1e-6).unwrap();
+        let v_uni = uni.volume(1e-6).unwrap();
+
+        assert!(
+            (v_cut - v_cut_exact).abs() < 1e-3,
+            "fixes={fixes_on}: V(A-B)={v_cut:.6} vs exact {v_cut_exact:.6}"
+        );
+        assert!(
+            (v_inter - v_inter_exact).abs() < 1e-3,
+            "fixes={fixes_on}: V(A∩B)={v_inter:.6} vs exact {v_inter_exact:.6}"
+        );
+        assert!(
+            (v_uni - v_union_exact).abs() < 1e-3,
+            "fixes={fixes_on}: V(A∪B)={v_uni:.6} vs exact {v_union_exact:.6}"
+        );
+        assert!(
+            ((v_cut + v_inter) - v_a).abs() < 1e-3,
+            "fixes={fixes_on}: V(A-B)+V(A∩B) != V(A)"
+        );
+        assert!(
+            ((v_uni + v_inter) - (v_a + v_b)).abs() < 1e-3,
+            "fixes={fixes_on}: V(A∪B)+V(A∩B) != V(A)+V(B)"
+        );
+    }
 }

@@ -416,7 +416,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::SurfaceSweep { .. } => "surface_sweep",
         FeatureKind::SurfaceLoft { .. } => "surface_loft",
         FeatureKind::SurfaceOffset { .. } => "surface_offset",
-        FeatureKind::SurfaceMidsurface { .. } => "surface_offset",
+        FeatureKind::SurfaceMidsurface { .. } => "surface_midsurface",
         FeatureKind::SurfaceRuled { .. } => "surface_ruled",
         FeatureKind::SurfaceUntrim { .. } => "surface_untrim",
         FeatureKind::SurfaceBlend { .. } => "surface_blend",
@@ -1860,9 +1860,10 @@ impl history_bar::Contents for BarSteps<'_> {
 }
 
 /// Select what the features `ids` made, so the browser shows it: each one's bodies, or the
-/// feature itself when it made none. While the browser's rows start closed
-/// (Preferences › Layout), the first body is also found there, as Find in Browser on a body
-/// does: the rows down to it open.
+/// feature itself when it made none. The first body is also found there, as Find in Browser on a
+/// body does: the rows down to it open, whether the browser's rows start closed or open
+/// (Preferences › Layout), since that setting only decides how rows are first drawn (#25420,
+/// #30594).
 pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
     // A construction plane, axis or point is found in its Construction folder (#15355).
     if let [id] = ids
@@ -1890,9 +1891,7 @@ pub(crate) fn find_in_browser(app: &mut SolveApp, ids: &[u64]) {
         return;
     }
     let _ = app.run("select.set", json!({ "items": items }));
-    if !crate::browser::rows_start_open(app)
-        && let Some(first) = bodies.first()
-    {
+    if let Some(first) = bodies.first() {
         crate::browser::reveal_body(app, first);
     }
 }
