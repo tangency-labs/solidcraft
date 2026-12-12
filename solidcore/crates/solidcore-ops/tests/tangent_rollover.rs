@@ -4881,7 +4881,8 @@ fn a_round_wider_than_a_step_rolls_on_its_rim_however_the_cylinders_turn() {
                 (volume - 3535.251934799158).abs() < 1e-9,
                 "{case}: volume {volume}"
             );
-            let form = (b.counts().unwrap(), kinds(&b));
+            // the faces, not the edges: a seam turned away from the other adds an edge
+            let form = (b.counts().unwrap()[0], kinds(&b));
             match &upright {
                 None => upright = Some(form),
                 Some(upright) => assert_eq!(&form, upright, "{case}"),
