@@ -4242,9 +4242,10 @@ fn classify_point_counted(
 /// the point is hidden whatever an occluder's edge leaves undecided further along (a back edge
 /// whose ray leaves the body exactly through a front edge). It is used only where the visibility
 /// rays left the point uncertain, and says no wherever anything is unsure: a body that is not
-/// closed, a face within a bound of its surface or an unsupported free-form one, or, in each of
-/// three directions tried, a crossing that grazes, lies near a face's boundary or cannot be
-/// placed in or out of its face. The first direction with none of those answers.
+/// closed, a face within a bound of its surface or one that is not a plane, quadric or torus
+/// (whose crossings are all found in closed form), or, in each of three directions tried, a
+/// crossing that grazes, lies near a face's boundary or cannot be placed in or out of its face.
+/// The first direction with none of those answers.
 fn runs_inside_its_body(
     ctx: &Ctx,
     placement: usize,
@@ -4258,12 +4259,15 @@ fn runs_inside_its_body(
     let Some(def) = ctx.defs.get(q.body) else {
         return false;
     };
-    if !def.closed
-        || def
-            .faces
-            .iter()
-            .any(|f| f.bound > 0. || (f.freeform && !ctx.freeform))
-    {
+    // Parity needs every crossing: only a plane, quadric or torus is crossed in closed form,
+    // with all its roots. A spline face's grid solve may find one of two crossings in a cell,
+    // and one missed flips the answer, so a body with one is left uncertain.
+    let exact = |f: &FaceData| match f.analytic {
+        Analytic::Other => false,
+        Analytic::Plane => matches!(f.surface, S3::Plane { .. }),
+        _ => true,
+    };
+    if !def.closed || def.faces.iter().any(|f| f.bound > 0. || !exact(f)) {
         return false;
     }
     // A short way along the ray: far past the hits the visibility rays leave out as the point's
