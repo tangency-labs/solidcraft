@@ -3477,9 +3477,9 @@ impl Perpendicular {
         cuts.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
         cuts.push(b);
         cuts.dedup();
-        // A piece that reaches half a turn about the axis (a closed spline of two pieces, each
-        // half way round: a cylinder's end as some exporters write it) has no arc of its own:
-        // halved, exactly, until each part has.
+        // A piece that reaches half a turn about the axis, or comes within the tolerance of it (a
+        // closed spline of two pieces, each half way round: a cylinder's end as some exporters
+        // write it), has no arc of its own: halved, exactly, until each part has.
         let mut todo: Vec<(f64, f64, u32)> = cuts.windows(2).rev().filter_map(|w| if let &[s, t] = w { Some((s, t, 0)) } else { None }).collect();
         let mut out = Vec::new();
         while let Some((s, t, halvings)) = todo.pop() {
@@ -3518,7 +3518,10 @@ impl Perpendicular {
     /// rounding (each angle's `atan2` and coordinates, `γ` of the operations at the points'
     /// distance over their radius) and `tol` at the smallest radius the points' hull reaches (the
     /// least radius times the cosine of half the arc, as their convex hull lies within the wedge).
-    /// `None` when a point is not finite or on the axis, or they reach half a turn.
+    /// `None` when a point is not finite or on the axis, or they reach half a turn, or their hull
+    /// comes within `tol` of the axis: there `tol` is every angle, so the points have no arc (a
+    /// piece going half way round whose end angle is a rounding short of it would get its arc
+    /// widened to the whole turn).
     pub(crate) fn span(&self, points: &[Vec3], tol: f64) -> Option<([f64; 2], f64)> {
         let first = *points.first()?;
         let a0 = self.angle(first);
@@ -3543,7 +3546,7 @@ impl Perpendicular {
         }
         let r = least * det::cos(0.5 * (hi - lo));
         let pad = gamma(16) * (PI + far) + if tol > 0.0 { tol / r } else { 0.0 };
-        (pad.is_finite() && r > 0.0).then_some(([a0 + lo, a0 + hi], pad))
+        (pad.is_finite() && r > tol.max(0.0)).then_some(([a0 + lo, a0 + hi], pad))
     }
 
     /// A vertex loop's point as a blocked arc: its angle, widened as [`Self::span`] widens one.
