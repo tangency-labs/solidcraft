@@ -1557,16 +1557,31 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
     if accepted::perspective_fov(p) { p.perspective_fov } else { PERSPECTIVE_FOV }
 }
 
-/// The nested viewport grid ladder from Graphics preferences, with hostile values clamped.
-pub fn grid_ladder(p: &Prefs) -> solidcraft_viewport::grid::GridLadder {
-    let base = if accepted::grid_unit(p) { p.grid_unit } else { 1.0 };
+/// Length unit for the viewport grid anchor at level `0` (one unit of that measure).
+pub fn grid_length_unit(p: &Prefs, doc_units: &str) -> &'static str {
+    let pick = |units: &str| {
+        let (_, name) = unit_scale(units);
+        UNITS.iter().copied().find(|u| *u == name).unwrap_or("mm")
+    };
+    if p.grid_match_design_unit { pick(doc_units) } else { pick(&p.grid_units) }
+}
+
+/// Level-`0` grid spacing in millimetres from Design grid preferences and the open design's units.
+pub fn grid_base_unit_mm(p: &Prefs, doc_units: &str) -> f64 {
+    let (per_mm, _) = unit_scale(grid_length_unit(p, doc_units));
+    if per_mm > 0.0 { 1.0 / per_mm } else { 1.0 }
+}
+
+/// The nested viewport grid ladder from Design preferences, with hostile values clamped.
+pub fn grid_ladder(p: &Prefs, doc_units: &str) -> solidcraft_viewport::grid::GridLadder {
+    let base = grid_base_unit_mm(p, doc_units);
     let radix = if accepted::grid_subdivisions(p) { p.grid_subdivisions } else { 10 };
     solidcraft_viewport::grid::GridLadder::sanitized(base, radix)
 }
 
-/// Draw and snap the viewport grid with the user's Graphics settings.
-pub fn grid_draw_context(p: &Prefs, viewport_height_px: f64) -> solidcraft_engine::view::GridDrawContext {
-    solidcraft_engine::view::GridDrawContext { ladder: grid_ladder(p), viewport_height_px }
+/// Draw and snap the viewport grid with the user's Design grid settings.
+pub fn grid_draw_context(p: &Prefs, doc_units: &str, viewport_height_px: f64) -> solidcraft_engine::view::GridDrawContext {
+    solidcraft_engine::view::GridDrawContext { ladder: grid_ladder(p, doc_units), viewport_height_px }
 }
 
 /// The factor a sketch dimension's text is scaled by: the preference, or 1 when a saved value is
@@ -4923,6 +4938,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         }
         usable
     });
+    if !UNITS.contains(&p.grid_units.as_str()) {
+        p.grid_units = Prefs::default().grid_units;
+    }
     p
 }
 
@@ -5270,6 +5288,9 @@ fn prepare_preferences(
         .map_err(|e| format!("plugin_max_fuel / plugin_max_memory_mib / plugin_max_host_calls / plugin_max_deadline_ms: {e}"))?;
     if !UNITS.contains(&new.default_units.as_str()) {
         return Err(format!("units must be one of {}", UNITS.join(", ")));
+    }
+    if p.get("grid_units").is_some() && !UNITS.contains(&new.grid_units.as_str()) {
+        return Err(format!("`grid_units` must be one of {}", UNITS.join(", ")));
     }
     if !WINDOW_SYSTEMS.contains(&new.window_system.as_str()) {
         return Err(format!("`window_system` must be one of {}", WINDOW_SYSTEMS.join(", ")));

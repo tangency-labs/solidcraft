@@ -79,6 +79,12 @@ macro_rules! design_preferences {
             /// Drag empty viewport space to select logical Form elements. False keeps click-only selection.
             forms_region_selection: bool = true, PAGE_DESIGN => check_tr("prefs.forms_region_selection");
             forms_surface_partition:bool = true, PAGE_DESIGN => check_tr("prefs.forms_surface_partition");
+            /// Viewport grid level `0` tracks the open design's length unit ([`grid_units`] when off).
+            grid_match_design_unit: bool = true, PAGE_DESIGN;
+            /// How many minor grid steps between major lines (default 10); at least 2.
+            grid_subdivisions: u32 = 10, PAGE_DESIGN, accept(2..=1000);
+            /// Viewport grid level `0` spacing unit when [`grid_match_design_unit`] is off: one of [`UNITS`].
+            grid_units: String = "mm".into(), PAGE_DESIGN;
             /// GLB export writes each component occurrence as a named node holding its part's bodies, so a
             /// viewer can move each part on its own (#5296). Off: every body under the root in world
             /// coordinates, named as the model names it, as SolidCraft 0.40 wrote it.
