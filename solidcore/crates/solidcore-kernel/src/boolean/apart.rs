@@ -161,7 +161,7 @@ fn solid_shell_faces(k: &Kernel, b: &Brep) -> Result<Option<Vec<Vec<FaceId>>>> {
     let mut shells = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (id, region) in b.regions().iter() {
-        if Some(id) == infinite {
+        if Some(id) == infinite || region.is_void() != 0 {
             continue;
         }
         let Some(ids) = probe(region.get_shells(None, |_, _| Ok(false)))? else {

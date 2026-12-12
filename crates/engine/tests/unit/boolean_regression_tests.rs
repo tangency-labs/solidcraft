@@ -5185,3 +5185,95 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
         "volume conservation failed: join={v_joined} intersect={v_int} wall={v_wall} tongue={v_tongue}"
     );
 }
+
+/// Mirroring an open 5-face box across its open boundary plane with `combine: true` closes the
+/// shell into a watertight 10x10x10 solid instead of failing with `portable B-rep: shell count`
+/// (#31037).
+#[test]
+fn mirror_combine_open_surface_closes_shell_31037() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    assert!(s.model.state().body("OpenBox").unwrap().is_surface());
+
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface(), "mirrored combined shell should be a closed solid");
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    assert_eq!(mb.body.shell_count(), 1);
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+    let bb = mb.body.exact_bounds().unwrap();
+    assert!((bb.min.x + 5.0).abs() < 1e-4 && (bb.max.x - 5.0).abs() < 1e-4, "bbox={bb:?}");
+    assert!((bb.min.y + 5.0).abs() < 1e-4 && (bb.max.y - 5.0).abs() < 1e-4, "bbox={bb:?}");
+    assert!((bb.min.z + 5.0).abs() < 1e-4 && (bb.max.z - 5.0).abs() < 1e-4, "bbox={bb:?}");
+}
+
+/// Mirroring a reversed open 5-face box across its open boundary plane with `combine: true`
+/// orients the closed shell outward with positive volume (#31037).
+#[test]
+fn mirror_combine_reversed_open_surface_closes_outward() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("surface.reverse_normal", &json!({"body": "OpenBox"})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+}
+
+/// Mirroring an open 5-face box whose open boundary is past the mirror plane (`x = -1`, mirrored
+/// across `YZ`) with `combine: true` closes into a 10x10x10 solid (#31037).
+#[test]
+fn mirror_combine_crossing_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [-1, -5, -5], "length": 6, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[-1, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["OpenBox"], "plane": "YZ", "combine": true})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+    assert!((m.area - 600.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Mirroring an open 4-face tube across its boundary plane with `combine: true` stays an open
+/// surface body (#31037).
+#[test]
+fn mirror_combine_open_tube_stays_open() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "Tube", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "Tube", "faces": [[0, 0, 0], [5, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.mirror", &json!({"bodies": ["Tube"], "plane": "YZ", "combine": true})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("Tube").unwrap();
+    assert!(mb.is_surface(), "open tube should remain a surface body");
+    assert_eq!(mb.body.face_count(), 4);
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.area - 400.0).abs() < 1e-4, "area={}", m.area);
+}
+
+/// Circular pattern of an open 5-face box (`join: true`, 2 copies over 360 deg around Z) closes
+/// the shell into a valid 10x10x10 solid (#31037).
+#[test]
+fn circular_pattern_join_open_surface_closes_shell() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"body_name": "OpenBox", "corner": [0, -5, -5], "length": 5, "width": 10, "height": 10})).unwrap();
+    s.execute("face.delete", &json!({"body": "OpenBox", "faces": [[0, 0, 0]], "heal": false})).unwrap();
+    s.execute("solid.pattern.circular", &json!({"bodies": ["OpenBox"], "axis": "Z", "count": 2, "angle": "360 deg", "join": true})).unwrap();
+    let state = s.model.state();
+    let mb = state.body("OpenBox").unwrap();
+    assert!(!mb.is_surface());
+    assert!(mb.body.validity().is_empty(), "{:?}", mb.body.validity());
+    let m = solidcraft_kernel::measure(&mb.body).unwrap();
+    assert!((m.volume - 1000.0).abs() < 1e-4, "volume={}", m.volume);
+}

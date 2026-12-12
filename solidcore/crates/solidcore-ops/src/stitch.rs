@@ -35,6 +35,7 @@
 
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
+use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::query::brep::BrepQuery;
 use solidcore::topology::brep::p1 as bl;
 use solidcore::topology::brep::p1::SetRegionVoidType;
@@ -219,18 +220,19 @@ pub fn open_edges(body: &Body) -> Result<Vec<usize>> {
     })
 }
 
-/// A body with no lamina edge that is a manifold solid but has no material region (a closed
-/// shell that came in already glued, such as a union of sheets) gets its void flags set by
-/// nesting from the infinite region, as a stitch that closes the shell itself would: the space
-/// the shell encloses becomes material. A body with a material region is left as it is.
-fn fill_closed_shell(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+/// A body with no lamina edge that is closed (a manifold solid or touching solids) but has no
+/// material region (such as a closed shell formed by a union of open sheets) gets its void flags
+/// set by nesting from the infinite region, as a stitch that closes the shell itself would: the
+/// enclosed space becomes material. Returns `true` when regions were updated, `false` if the
+/// body is open or already has a material region.
+pub(crate) fn fill_closed_shell(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<bool> {
     b.refresh_cached_topology();
-    if !is_manifold_solid(b)? {
-        return Ok(());
+    if !is_manifold_solid(b)? && !brep_is_closed_touching_solids(b)? {
+        return Ok(false);
     }
     for r in bl::regions(b, None)? {
         if region_material(b, r)? {
-            return Ok(());
+            return Ok(false);
         }
     }
     let old = b.editing_enabled();
@@ -238,7 +240,8 @@ fn fill_closed_shell(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
     let query = BrepQuery::of_brep(b);
     let r = find_and_set_infinite_region(k, b, &query, None, SetRegionVoidType::NestedSolid, None);
     b.set_editing_enabled(old);
-    r
+    r?;
+    Ok(true)
 }
 
 /// Whether `tolerance` is one a stitch takes: finite and positive.

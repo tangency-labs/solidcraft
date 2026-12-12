@@ -1,0 +1,1 @@
+boolean: a union of open sheets that closes a manifold shell marks the enclosed region material (#31037)
