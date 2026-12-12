@@ -1787,6 +1787,13 @@ fn taper_angle_steps_by_one_degree() {
     assert_eq!(taper(&h), "1°");
     h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
     assert_eq!(taper(&h), "0°");
+
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"key":"Backspace"})).unwrap();
+    assert_eq!(taper(&h), "");
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
+    assert_eq!(taper(&h), "1°");
 }
 
 /// Taper Angle 2 (#22419) shows with Two Sides only. Empty, it shows the first side's taper
