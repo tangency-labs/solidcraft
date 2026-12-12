@@ -814,6 +814,59 @@ fn a_stake_weld_builds_from_its_record() {
     same_moved(&build(false), &build(true), "stake");
 }
 
+/// pg2 task 9: tacks where no straight joint is found: round a tube standing on a plate (spread
+/// round the ring) and along a rod lying on a plate.
+#[test]
+fn tacks_go_round_a_tube_and_along_a_rod_lying_on_a_plate() {
+    let plate = block([-40.0, -40.0, -8.0], [40.0, 40.0, 0.0]);
+    let tacks = |name: &str, part: &Body, side: ([f64; 3], [f64; 3]), on_plate: [f64; 3]| {
+        let line = vec![pick_by_ray(name, part, side.0, side.1), face("plate", face_at(&plate, UP, on_plate), on_plate)];
+        let s = saved("tack", &[("l", 6.0), ("n", 4.0)], vec![("line", line)], |s| s.tack_mode = "count".into());
+        build_weld(&s, &[(name, part), ("plate", &plate)]).map(|w| w.bodies).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+    let outer = solidcraft_kernel::cylinder([0.0; 3].into(), UP.into(), 20.0, 40.0).unwrap();
+    let bore = solidcraft_kernel::cylinder([0.0, 0.0, -1.0].into(), UP.into(), 16.0, 42.0).unwrap();
+    let tube = solidcraft_kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+    let round = tacks("tube", &tube, ([100.0, 0.0, 20.0], [-1.0, 0.0, 0.0]), [30.0, 0.0, 0.0]);
+    assert_eq!(round.len(), 4, "four tacks round the tube");
+    // spread round it: on both sides of the tube in x and in y
+    let middles: Vec<[f64; 2]> =
+        round.iter().map(|b| b.exact_bounds().unwrap()).map(|bb| [(bb.min.x + bb.max.x) / 2.0, (bb.min.y + bb.max.y) / 2.0]).collect();
+    assert!(middles.iter().any(|m| m[0] > 5.0) && middles.iter().any(|m| m[0] < -5.0), "{middles:?}");
+    let rod = solidcraft_kernel::cylinder([-30.0, 0.0, 10.0].into(), [1.0, 0.0, 0.0].into(), 10.0, 60.0).unwrap();
+    let along = tacks("rod", &rod, ([0.0, 100.0, 5.0], [0.0, -1.0, 0.0]), [0.0, 15.0, 0.0]);
+    assert!(!along.is_empty(), "tacks along the rod");
+    for b in &along {
+        let bb = b.exact_bounds().unwrap();
+        assert!(bb.min.x > -30.0 - 1e-6 && bb.max.x < 30.0 + 1e-6 && bb.min.z > -1e-6, "{bb:?}");
+    }
+}
+
+/// pg2 task 6: a seam on a skin over a web is read as a stake weld, and reaches the depth s into
+/// the web when it is set (the skin's thickness, 1 here, when not: Q145).
+#[test]
+fn a_stake_weld_is_read_and_reaches_its_depth_into_the_web() {
+    let (skin, web) = (sheet(0.0, 1.0), block([-0.6, -15.0, -10.0], [0.6, 15.0, 0.0]));
+    let parts = [("skin", &skin), ("web", &web)];
+    let (start, end) = ([0.0, -10.0, 1.0], [0.0, 10.0, 1.0]);
+    let top = face_at(&skin, UP, start);
+    let lowest = |depth: Option<f64>| {
+        let mut size = vec![("w", 2.4)];
+        size.extend(depth.map(|d| ("s", d)));
+        let bottom = [0.0, 0.0, -10.0];
+        let area = vec![face("web", face_at(&web, UP, bottom), bottom)];
+        let line = vec![face("skin", top, start), face("skin", top, end)];
+        let s = saved("seam", &size, vec![("line", line), ("area", area)], |s| s.process = Some("52".into()));
+        assert!(super::seam_is_stake(&s, &parts));
+        built(&s, &parts).iter().map(|b| b.exact_bounds().unwrap().min.z).fold(f64::INFINITY, f64::min)
+    };
+    assert!((lowest(None) + 1.0).abs() < 1e-3, "{}", lowest(None));
+    assert!((lowest(Some(4.0)) + 4.0).abs() < 1e-3, "{}", lowest(Some(4.0)));
+    // lapped sheets are no stake
+    let lapped = saved("seam", &[("w", 2.4)], vec![("line", vec![face("skin", top, start)])], |_| ());
+    assert!(!super::seam_is_stake(&lapped, &[("skin", &skin), ("under", &sheet(-1.0, 1.0))]));
+}
+
 #[test]
 fn a_plug_weld_builds_from_its_record() {
     let build = |there: bool| {
@@ -2103,6 +2156,44 @@ fn a_groove_between_two_tubes_is_read_round_their_axis() {
     assert_eq!(alone.len(), 1);
     let v = alone[0].volume_at(1e-9).unwrap();
     assert!((v - volume).abs() < 1e-6 * volume, "one bevel: {v} against {volume}");
+}
+
+/// A T joint's groove (pg2-7): a stem 8 thick standing on a plate, its foot bevelled 3 x 45° on
+/// one face (a single bevel) or on both (a K), its root face on the plate. Read as a bevel or a
+/// K, not a V; the K welded from both faces; a single bevel's back run in the corner behind the
+/// stem's root, on its uncut face (ISO 9692-1:2003 Table 2 No. 2.10), not under the plates.
+#[test]
+fn a_t_joint_groove_reads_bevel_or_k_and_its_back_run_lies_behind_the_stem() {
+    let base = block([-30.0, -20.0, 0.0], [30.0, 20.0, 8.0]);
+    let square = block([-4.0, -20.0, 8.0], [4.0, 20.0, 40.0]);
+    let single = solidcraft_kernel::chamfer(&square, &[[4.0, 0.0, 8.0].into()], 3.0).unwrap();
+    let k = solidcraft_kernel::chamfer(&square, &[[4.0, 0.0, 8.0].into(), [-4.0, 0.0, 8.0].into()], 3.0).unwrap();
+    let butt = |stem: &Body, edit: &dyn Fn(&mut WeldSettings)| {
+        // the bevel on the stem's +x face, clicked alone
+        let bevel = stem.face_hits_by_ray([10.0, 0.0, 9.0], [-1.0, 0.0, 0.0]).unwrap()[0];
+        let picks = [("stem", bevel.face, false, bevel.point)];
+        let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("stem", bevel.face, bevel.point)])], |s| {
+            s.face = "flat".into();
+            edit(s);
+        });
+        let parts = [("stem", stem), ("base", &base)];
+        (super::groove_shape_for(&parts, &picks), build_weld(&s, &parts).map(|w| w.bodies))
+    };
+    let (read, built) = butt(&single, &|_| ());
+    assert_eq!(read, Some("bevel"));
+    assert_eq!(built.as_ref().map(Vec::len), Ok(1), "{built:?}");
+    let (read, both) = butt(&k, &|s| s.both_sides = true);
+    assert_eq!(read, Some("k"));
+    let both = both.unwrap_or_else(|e| panic!("K from both faces: {e}"));
+    assert_eq!(both.len(), 2, "a bead on each face of the K");
+    let xs: Vec<f64> = both.iter().map(|b| b.exact_bounds().unwrap()).map(|bb| (bb.min.x + bb.max.x) / 2.0).collect();
+    assert!(xs.iter().any(|&x| x > 0.0) && xs.iter().any(|&x| x < 0.0), "one each side: {xs:?}");
+    // a backing run behind the single bevel: a second body, in the corner at x -4 on the plate
+    let (_, backed) = butt(&single, &|s| s.root = "backing_run".into());
+    let backed = backed.unwrap_or_else(|e| panic!("backing run: {e}"));
+    assert_eq!(backed.len(), 2, "the groove's bead and the back run");
+    let back = backed.iter().map(|b| b.exact_bounds().unwrap()).find(|bb| bb.max.x < -3.9).expect("a bead behind the stem");
+    assert!(back.min.x < -4.5 && back.min.z > 8.0 - 1e-6 && back.max.z > 8.5, "{back:?}");
 }
 
 /// The playground's pipes (42.4 x 4, a gap of 2), built as there: a cylinder, its bore cut out,

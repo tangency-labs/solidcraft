@@ -1152,6 +1152,36 @@ fn weld_fillet_all_around_is_offered_and_keeps_its_side_with_no_ends() {
     assert!(!has(&shown(&mut state), "all_around"));
 }
 
+/// pg2 task 8: a point of a sketch picked for spots offers all the sketch's points; a fillet, or
+/// no sketch point picked, does not.
+#[test]
+fn weld_spots_on_a_sketch_point_offer_all_its_points() {
+    use crate::dialogs::tool_body::{Picks, ToolBody};
+    use crate::tool_form::Field;
+
+    #[derive(Default)]
+    struct Host(Vec<String>);
+    impl ToolBody for Host {
+        fn picks(&mut self, _: Picks<'_>) {}
+        fn fields(&mut self, fields: Vec<Field<'_>>) {
+            self.0.extend(fields.iter().map(|field| field.id.to_string()));
+        }
+    }
+
+    crate::i18n::install();
+    let offered = |weld_type: WeldType, sketch_points: bool| {
+        let mut state = WeldPanelState::default();
+        state.pick_type(weld_type);
+        state.sketch_points = sketch_points;
+        let mut host = Host::default();
+        let _event = show_body(&mut host, &mut state);
+        host.0.iter().any(|id| id == "all_sketch_points")
+    };
+    assert!(offered(WeldType::Spot, true));
+    assert!(!offered(WeldType::Spot, false));
+    assert!(!offered(WeldType::Fillet, true));
+}
+
 /// 6a: the Length section shows the path's length its preview told, with or without From/To, and
 /// nothing before a preview has told one.
 #[test]

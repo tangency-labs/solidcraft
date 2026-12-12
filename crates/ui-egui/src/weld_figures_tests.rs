@@ -210,6 +210,17 @@ fn tack_sketch_dimensions_its_mode() {
     }
 }
 
+/// pg2 task 6: a seam read as a stake weld (a skin over a web) has its own sketch, with the depth
+/// into the web.
+#[test]
+fn a_stake_weld_has_its_own_sketch_and_its_depth() {
+    let seam = panel(WeldType::Seam);
+    let mut stake = panel(WeldType::Seam);
+    stake.stake = true;
+    assert_eq!(stake.size_letters(), ["w", "s"]);
+    assert_ne!(check(&seam), check(&stake), "a stake is drawn across the skin and the web");
+}
+
 #[test]
 fn plug_and_stud_sketches_follow_what_has_a_box() {
     assert!(from_panel(&panel(WeldType::Plug)).shown.is_empty(), "a plug's size comes from its hole");

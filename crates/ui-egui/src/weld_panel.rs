@@ -284,6 +284,11 @@ pub struct WeldPanelState {
     /// A fillet's run is closed round its joint, as read from the parts (a ring round a stud, a
     /// rod or a tube): all around by itself, so no ends and no other side are offered.
     pub closed_run: bool,
+    /// A seam weld is a stake weld, as read from the parts (its pick on a skin with a web
+    /// standing under it): its own size sketch and its depth into the web.
+    pub stake: bool,
+    /// A point of a sketch is among the picks: "All points of this sketch" is offered.
+    pub sketch_points: bool,
     pub process: String,
     pub process_search: String,
     pub spot_look: usize,
@@ -377,6 +382,8 @@ impl Default for WeldPanelState {
             field_weld: false,
             all_around: false,
             closed_run: false,
+            stake: false,
+            sketch_points: false,
             process: "135".into(),
             process_search: String::new(),
             spot_look: 0,
@@ -581,7 +588,13 @@ impl WeldPanelState {
                     letters.push("h");
                 }
             }
-            WeldType::Seam => letters.push("w"),
+            WeldType::Seam => {
+                letters.push("w");
+                // a stake weld's depth into the web
+                if self.stake {
+                    letters.push("s");
+                }
+            }
         }
         letters
     }
@@ -691,6 +704,8 @@ pub enum WeldPanelEvent {
     WeldStretch(usize, usize),
     /// The fillet's size measured up to the last pick.
     SizeUpTo,
+    /// Every lone point of the sketch a point was picked from, as places of their own.
+    AllSketchPoints,
     /// A weld of the "Welds made" list (its id) opened in the panel to be edited.
     EditMade(u64),
 }

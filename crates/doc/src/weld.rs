@@ -37,7 +37,8 @@ pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
         "fillet" => &["a", "z", "z1", "z2", "h", "s"],
         "butt" => &["h", "s"],
         "edge" => &["w", "h", "c"],
-        "seam" => &["w", "l"],
+        // (s: a stake weld's depth into the web)
+        "seam" => &["w", "l", "s"],
         "plug" => &["h", "e"],
         "spot" | "stud" => &["d", "e"],
         "surfacing" => &["t", "w", "n"],

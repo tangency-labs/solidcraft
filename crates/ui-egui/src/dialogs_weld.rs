@@ -43,6 +43,8 @@ pub struct WeldDialog {
     /// Size up to's box is armed: how many picks there were when it was clicked. The pick after
     /// them is what the weld reaches.
     size_from: Option<usize>,
+    /// The sketch the last sketch point picked belongs to: the panel offers all its points.
+    point_sketch: Option<u64>,
     /// The edited weld's saved `start` picks (where its From/To and intermittent lengths start,
     /// T345): sent back with the picks, never shown as one.
     start: Option<Value>,
@@ -67,6 +69,8 @@ struct Built {
     groove: Option<&'static str>,
     /// For a fillet, whether its run is closed round the joint (a ring round a stud or a tube).
     closed: bool,
+    /// For a seam weld, whether it is a stake weld (into a web standing under the skin).
+    stake: bool,
     /// What it was built from: the weld and the model.
     from: (solidcraft_engine::doc::weld::WeldSettings, Arc<ModelState>),
 }
@@ -339,6 +343,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                     off_thread(move || Built {
                         groove: solidcraft_engine::weld_beads::weld_groove_shape(&settings, &world),
                         closed: solidcraft_engine::weld_beads::weld_runs_closed(&settings, &world),
+                        stake: solidcraft_engine::weld_beads::weld_is_stake(&settings, &world),
                         // (the start its From/To or intermittent lengths chose afresh is saved in
                         // the settings kept with the preview, for OK to place)
                         beads: solidcraft_engine::weld_beads::build_weld_preview_saving(&mut settings, &world),
@@ -368,6 +373,7 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
             });
             show_preview(state, built.beads);
             read_closed(state, built.closed || loop_closed);
+            state.panel.stake = built.stake;
             // the figure shows the groove the plates are cut to: set when the plates read as
             // another groove than before, so a groove named by hand after that is kept
             if built.groove != state.read_groove {
@@ -376,6 +382,9 @@ fn follow_picks(app: &mut SolveApp, d: &mut Dialog) -> bool {
                 state.read_groove = built.groove;
                 if !saved && let Some(groove) = built.groove.and_then(|g| solidcraft_engine::doc::weld::GROOVES.iter().position(|x| *x == g)) {
                     state.panel.groove = groove;
+                    // an X or a K is cut from both faces to be welded from both (ISO 9692-1:2003
+                    // Table 2 No. 2.5, 2.9): both sides, as read, until set by hand
+                    state.panel.both_sides = matches!(built.groove, Some("x" | "k"));
                 }
             }
         }
@@ -1018,6 +1027,27 @@ fn size_up_to(app: &mut SolveApp, d: &mut Dialog) {
     chips(d, false);
 }
 
+/// "All points of this sketch" (pg2 task 8): every lone point of the sketch a point was picked
+/// from, where its sketch puts it now, added as a place of its own (each a chip that can be
+/// taken out again); the ones picked already are kept once.
+fn all_sketch_points(app: &SolveApp, d: &mut Dialog) {
+    let Kind::Weld(state) = &d.kind else { return };
+    let Some(sketch) = state.point_sketch else { return };
+    let points: Vec<_> = crate::viewport::standalone_sketch_points(app).into_iter().filter(|(s, _)| *s == sketch).map(|(_, p)| p).collect();
+    let Some(input) = d.inputs.first_mut() else { return };
+    for point in points {
+        let same = |q: &cad_values::Vec3| {
+            let d = *q - point;
+            d.x * d.x + d.y * d.y + d.z * d.z <= 1e-18
+        };
+        let picked = input.items.iter().any(|sel| matches!(sel, Sel::Vertex { point: q, .. } if same(q)));
+        if !picked {
+            input.items.push(Sel::Vertex { body: String::new(), point });
+        }
+    }
+    chips(d, true);
+}
+
 /// Handle the same events for the live host and headless lifecycle tests.
 pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -> bool {
     match event {
@@ -1057,6 +1087,7 @@ pub(crate) fn event(app: &mut SolveApp, d: &mut Dialog, event: WeldPanelEvent) -
         WeldPanelEvent::Pick(_) | WeldPanelEvent::PickAgain(_) => app.set_status(tr!(app, "ui.weld.pick_in_view").to_string(), false),
         WeldPanelEvent::PicksChanged => chips(d, true),
         WeldPanelEvent::SizeUpTo => arm_size_up_to(app, d),
+        WeldPanelEvent::AllSketchPoints => all_sketch_points(app, d),
         WeldPanelEvent::EditMade(id) => edit_made(app, d, id),
         _ => {}
     }
@@ -1075,15 +1106,27 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
             _ => true,
         });
         // a sketch point picked is a fixed point where its sketch puts it now
+        let mut sketch_picked = None;
         for sel in &mut input.items {
             let Sel::SketchPoint { id } = sel else { continue };
             let at = id.split_once(':').and_then(|(sketch, point)| {
                 let sketch = sketch.parse::<u64>().ok()?;
+                sketch_picked = Some(sketch);
                 crate::primitive_placement::world_point(&app.session, &Sel::ExternalSketchPoint { sketch, id: point.to_string() })
             });
             if let Some(point) = at {
                 *sel = Sel::Vertex { body: String::new(), point };
             }
+        }
+        let none_left = input.items.is_empty();
+        // (pg2 task 8) all points of that sketch are offered until the picks are cleared
+        if let Kind::Weld(state) = &mut d.kind {
+            if none_left {
+                state.point_sketch = None;
+            } else if sketch_picked.is_some() {
+                state.point_sketch = sketch_picked;
+            }
+            state.panel.sketch_points = state.point_sketch.is_some();
         }
     }
     // Size up to's box armed: only a fillet has it; a pick made since is what the weld reaches

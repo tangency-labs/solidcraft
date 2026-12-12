@@ -286,6 +286,15 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
             }
         }
         state.pick_hovered = hovered;
+        // a point of a sketch picked for welds at points: all its points at once (pg2 task 8)
+        let at_points = matches!(state.weld_type, WeldType::Spot | WeldType::Stud) || state.where_kind() == WhereKind::Point;
+        if state.sketch_points && at_points {
+            let mut clicked = false;
+            render(sink, [Field::action("all_sketch_points", "All points of this sketch", true, &mut clicked)]);
+            if clicked {
+                *event = WeldPanelEvent::AllSketchPoints;
+            }
+        }
         // the side is a choice only where the bead can be built on either: a fillet's corner on
         // the other side of the standing part, a groove weld from the plates' other face
         if sided(state) {

@@ -2883,6 +2883,15 @@ fn butt_from(s: &WeldSettings, parts: &[(&str, &Body)], other_side: bool, throug
     if through {
         return build(Some(face));
     }
+    // a T joint cut from one face: the back run in the corner behind the stem's root (ISO
+    // 2553:2019 3.13, ISO 9692-1:2003 Table 2 No. 2.10), not under the plates
+    if let Some(height) = root_bead
+        && let Some(back) = t_back_run(parts, [a, b], groove.iter().find_map(|p| p.at), height)
+    {
+        let mut built = build(None)?;
+        built.bodies.push(back);
+        return Ok(built);
+    }
     let Some(height) = root_bead else { return build(None) };
     let full = build(Some(Contour::Convex { height }));
     let Err(refused) = full else { return full };
@@ -3652,7 +3661,9 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
         let [one, other] = sheets[..] else { return None };
         let (skin, web) = if picked_sheet == 0 { (one, other) } else { (other, one) };
         let site = stake_site(skin, first.index, web, start, &path, w, StakeTolerances::DEFAULT).ok()?;
-        let weld = StakeWeld { start: site.start, path: site.path, normal: site.normal, skin: site.skin, depth: site.skin, width: w, shape };
+        // the depth into the web as set (s), else the skin's thickness (Q145)
+        let depth = s.size.get("s").copied().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(site.skin);
+        let weld = StakeWeld { start: site.start, path: site.path, normal: site.normal, skin: site.skin, depth, width: w, shape };
         Some(match stake_weld(&weld, skin, web) {
             Ok(stake) => {
                 let notices = site.notices.into_iter().map(WeldNotice::Stake).chain(stake.notices.into_iter().map(WeldNotice::Seam)).collect();
@@ -3927,7 +3938,6 @@ fn joints_between<'a>(
 
 fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let _span = solidcraft_profile::span("weld", "tack");
-    let (pair, joints, _) = joints_between(s, parts, None, "a tack weld needs an edge or a face at the joint of the two parts")?;
     let length = size(s, "l")?;
     let placement = match s.tack_mode.as_str() {
         "count" => {
@@ -3938,6 +3948,13 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         "points" => TackPlacement::Points { length, points: fixed(s, "point") },
         _ => TackPlacement::Pitch { length, pitch: size(s, "e")? },
     };
+    let found = joints_between(s, parts, None, "a tack weld needs an edge or a face at the joint of the two parts");
+    // tacks anywhere (pg2 task 9): no straight joint found between the parts (a tube or a bar
+    // standing on a plate, a bar lying on one, a curved edge): the joint as a fillet reads it
+    let (pair, joints, _) = match found {
+        Ok(found) => found,
+        Err(e) => return tacks_on_curves(s, parts, &placement).unwrap_or(Err(e)),
+    };
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
     for joint in &joints {
         let t = tack_weld(&TackJoint::found(pair, joint)?, &placement)?;
@@ -3945,6 +3962,92 @@ fn tack(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         built.notices.extend(t.notices.into_iter().map(WeldNotice::Tack));
     }
     Ok(built)
+}
+
+/// Tacks along the joints a fillet reads from the picks ([`fillet_joints`]) where no straight
+/// joint is found: round a ring (a tube or a bar standing on a plate) a whole circle; along a
+/// bar lying on a plate pieces of the fillet beside it, laid out as the tacks; else along the
+/// curved edge picked, as its lines and arcs. `None` where the picks name none of these.
+fn tacks_on_curves(s: &WeldSettings, parts: &[(&str, &Body)], placement: &TackPlacement) -> Option<Result<BuiltWeld>> {
+    use solidcraft_kernel::profiles::ProfileCurve as Curve;
+    let line = picked(s, "line", parts).ok()?;
+    let (picks, _) = fillet_joints(&line, parts);
+    let edge_picked = line.iter().find(|p| p.edge);
+    let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    for pick in &picks {
+        let (pair, on) = joint_faces(pick, parts)?;
+        let path = if let Some(ring) = ring_joint(pair, on, parts) {
+            vec![Curve::Arc { center: ring.centre, axis: ring.n, reference: ring.y, radius: ring.radius, start: 0.0, end: std::f64::consts::TAU }]
+        } else if let Some(run) = bar_contact(pair, on, parts) {
+            // a bar lying on a plate: the faces touch at no angle, so a tack's dome cannot be
+            // laid in their corner; the fillet beside the bar (its legs a tack's radius), cut to
+            // the tacks' lengths
+            let r = tack_length(placement) / crate::weld_tack::LENGTH_OVER_RADIUS;
+            let bead = quick_fillet(pick, parts, FilletSize::Legs([r, r]), FilletFace::Flat)?;
+            let long = dot(vsub(run[1], run[0]), vsub(run[1], run[0])).sqrt();
+            let (spans, told) = crate::weld_tack::tack_spans(long, placement).ok()?;
+            let fractions: Vec<[f64; 2]> = spans.iter().map(|[a, b]| [a / long, b / long]).collect();
+            match cut_to_spans(vec![bead], run, &fractions) {
+                Ok(pieces) => built.bodies.extend(pieces),
+                Err(e) => return Some(Err(e)),
+            }
+            built.notices.extend(told.into_iter().map(WeldNotice::Tack));
+            continue;
+        } else {
+            let p = edge_picked?;
+            let edge = parts[p.part].1.edge_exact(p.index)?;
+            solidcraft_kernel::profiles::curve_pieces(edge.parameters(), edge.interval).ok()?
+        };
+        let joint = TackJoint { path, faces: [(parts[on[0].0].1, on[0].1), (parts[on[1].0].1, on[1].1)] };
+        match tack_weld(&joint, placement) {
+            Ok(t) => {
+                built.bodies.extend(t.bodies);
+                built.notices.extend(t.notices.into_iter().map(WeldNotice::Tack));
+            }
+            Err(e) => return Some(Err(e.into())),
+        }
+    }
+    (!built.bodies.is_empty()).then_some(Ok(built))
+}
+
+/// Where a round bar lying on a flat face touches it (the joint named by `pair`, its two faces
+/// `on`, a plane and a cylinder whose axis lies along it): the line under its axis, on the
+/// plate, from one end of the bar to the other. `None` for any other joint.
+fn bar_contact(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<[[f64; 3]; 2]> {
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, origin, axis) = match (surface(0)?, surface(1)?) {
+        (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, .. }) => (0, origin, axis),
+        (FaceSurface::Cylinder { origin, axis, .. }, FaceSurface::Plane { .. }) => (1, origin, axis),
+        _ => return None,
+    };
+    let n = on[flat].2;
+    let (o, a) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
+    if dot(a, n).abs() >= 1e-6 {
+        return None;
+    }
+    // the bar's length along its axis, from its cylinder face's edges
+    let bar = parts[on[1 - flat].0].1;
+    let face = on[1 - flat].1 as u32;
+    let along: Vec<f64> = bar
+        .edge_faces_and_points()
+        .iter()
+        .filter(|(fs, _)| fs.contains(&face))
+        .flat_map(|(_, pts)| pts.iter().map(|v| dot(vsub([v.x, v.y, v.z], o), a)))
+        .collect();
+    let (lo, hi) = (along.iter().copied().fold(f64::INFINITY, f64::min), along.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    if hi - lo <= 0.1 {
+        return None;
+    }
+    // under the axis, on the plate's face
+    let under = vsub(o, vscale(n, dot(vsub(o, pair[flat]), n)));
+    Some([vadd(under, vscale(a, lo)), vadd(under, vscale(a, hi))])
+}
+
+/// The length of each tack `placement` lays.
+fn tack_length(placement: &TackPlacement) -> f64 {
+    match *placement {
+        TackPlacement::Pitch { length, .. } | TackPlacement::Count { length, .. } | TackPlacement::Points { length, .. } => length,
+    }
 }
 
 /// How many layers a surfacing weld is built in (n; one where none is given, twenty at most).
@@ -4309,6 +4412,17 @@ fn looks_across(parts: &[(&str, &Body)], part: usize, face: usize, at: [f64; 3])
     looks && !two_largest(body).contains(&face)
 }
 
+/// Whether a seam weld's first pick lies on a skin with a web standing under it ([`web_under`]):
+/// a stake weld into the web's edge ([`crate::weld_stake`]), whose Weld panel shows its own size
+/// sketch and the depth into the web. False for any other weld.
+pub fn seam_is_stake(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    if s.weld_type != "seam" {
+        return false;
+    }
+    let Ok(line) = picked(s, "line", parts) else { return false };
+    line.first().is_some_and(|p| !p.edge && p.at.is_some_and(|at| web_under(parts, p.part, p.index, at).is_some()))
+}
+
 /// How far beside a part standing under a sheet a click on the sheet may be for a seam to be
 /// laid over that part (mm).
 const WEB_REACH: f64 = 5.0;
@@ -4651,8 +4765,17 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
             .min_by(|x, y| x.0.total_cmp(&y.0))
             .map(|(_, o)| o)
     })?;
-    let (ra, rb) = (read_plate(parts[a].1, parts[b].1)?, read_plate(parts[b].1, parts[a].1)?);
-    let up = arrow_up(&ra, &rb, Some(first.3))?;
+    // a T joint: the through part shows no groove faces (its face is one of its large sides), so
+    // the stem's preparation alone, against a square plate (ISO 9692-1:2003 Table 1 No. 1.9.1,
+    // 1.11; Table 2 No. 2.9, 2.10)
+    let reads: Vec<(PlateRead, &Body)> =
+        [(a, b), (b, a)].into_iter().filter_map(|(p, q)| read_plate(parts[p].1, parts[q].1).map(|r| (r, parts[p].1))).collect();
+    let (lead, second) = match &reads[..] {
+        [x, y] => (x, y),
+        [x] => (x, x),
+        _ => return None,
+    };
+    let up = arrow_up(&lead.0, &second.0, Some(first.3))?;
     // one plate: whether it opens up, down, has a curved groove face, and how high its root is
     // against its whole groove
     let shown = |read: &PlateRead, body: &Body| {
@@ -4670,7 +4793,8 @@ pub fn groove_shape_for(parts: &[(&str, &Body)], picks: &[(&str, usize, bool, [f
         let high_root = cut && !root.is_empty() && level_span(read, &root, up) > level_span(read, &all, up) / 3.0;
         (!top.is_empty(), !bottom.is_empty(), curved, high_root)
     };
-    let (pa, pb) = (shown(&ra, parts[a].1), shown(&rb, parts[b].1));
+    let pa = shown(&lead.0, lead.1);
+    let pb = if reads.len() > 1 { shown(&second.0, second.1) } else { (false, false, false, false) };
     let prepared = |p: (bool, bool, bool, bool)| p.0 || p.1;
     let double = |p: (bool, bool, bool, bool)| p.0 && p.1;
     let both = prepared(pa) && prepared(pb);
@@ -4726,7 +4850,13 @@ fn plate_sides(read: &PlateRead, up: Up) -> [Option<GrooveSide>; 2] {
 /// the side nearer the pick `near`, else the upper one. `None` for a joint with one groove face
 /// a plate (a square gap, a plain V), which the picks say on their own.
 fn groove_sides(a: &Body, b: &Body, near: Option<[f64; 3]>) -> Option<[[Option<GrooveSide>; 2]; 2]> {
-    let (ra, rb) = (read_plate(a, b)?, read_plate(b, a)?);
+    let (ra, rb) = match (read_plate(a, b), read_plate(b, a)) {
+        (Some(ra), Some(rb)) => (ra, rb),
+        // a T joint: the through part shows no groove faces
+        (Some(stem), None) => return t_sides(&stem, b, near),
+        (None, Some(stem)) => return t_sides(&stem, a, near).map(|[on_stem, on_through]| [on_through, on_stem]),
+        (None, None) => return None,
+    };
     // (one curved face a plate counts between flat plates only: a tube's one bevel is the
     // picks' own, turned about its axis)
     let flat = |body: &Body| two_largest(body).into_iter().all(|f| body.planar_face(f).is_some());
@@ -4749,6 +4879,72 @@ fn groove_sides(a: &Body, b: &Body, near: Option<[f64; 3]>) -> Option<[[Option<G
         sides[1][1] = None;
     }
     Some(sides)
+}
+
+/// A T joint's back run: where plates `pair` are a stem cut from one face only standing on a
+/// through part, a fillet with legs `height` in the corner between the stem's uncut face and the
+/// through part, along the stem's root. `None` for any other joint, or where it does not build.
+fn t_back_run(parts: &[(&str, &Body)], pair: [usize; 2], near: Option<[f64; 3]>, height: f64) -> Option<Body> {
+    let [a, b] = pair;
+    let (stem, through, stem_part) = match (read_plate(parts[a].1, parts[b].1), read_plate(parts[b].1, parts[a].1)) {
+        (Some(read), None) => (read, b, a),
+        (None, Some(read)) => (read, a, b),
+        _ => return None,
+    };
+    let up = arrow_up(&stem, &stem, near)?;
+    let [top, _, bottom] = plate_levels(&stem, up);
+    if top.is_empty() == bottom.is_empty() {
+        return None;
+    }
+    // the root side: the face the stem is not cut from
+    let back = if top.is_empty() { 1.0 } else { -1.0 };
+    // (one of the stem's two large sides: the uncut one shares no edge with the bevel, so it is
+    // not among the faces read beside the groove)
+    let body = parts[stem_part].1;
+    let (n, m) = two_largest(body).into_iter().find_map(|f| {
+        let n = body.face_plane_normal(f).ok().flatten()?.value;
+        let o = body.planar_face(f)?.origin;
+        let m = [o.x, o.y, o.z];
+        (back * up.facing(n, m) > 0.5).then_some((n, m))
+    })?;
+    let root = stem_root(&stem)?;
+    let (_, g) = parts[through].1.nearest_face(root.into())?;
+    let up_base = parts[through].1.face_normal_at(g, root.into()).ok().flatten()?;
+    let up_base = [up_base.x, up_base.y, up_base.z];
+    // the corner's line on the stem's uncut face, at the through part's face
+    let corner = vsub(root, vscale(n, dot(vsub(root, m), n)));
+    let pick = FilletPick::Faces([vadd(corner, vscale(up_base, OFF_JOINT)), vadd(corner, vscale(n, OFF_JOINT))]);
+    quick_fillet(&pick, parts, FilletSize::Legs([height; 2]), FilletFace::Flat)
+}
+
+/// The middle of a T joint's stem's root, where its groove faces come nearest the through part:
+/// not one of its ends, which lie on the stem's end faces, where a corner's faces are not told
+/// apart. `None` where the stem shows no groove face.
+fn stem_root(stem: &PlateRead) -> Option<[f64; 3]> {
+    let nearest = stem.gap.iter().flat_map(|(_, pts)| pts.iter().map(|(_, d)| *d)).fold(f64::INFINITY, f64::min);
+    let at_root: Vec<[f64; 3]> = stem.gap.iter().flat_map(|(_, pts)| pts.iter()).filter(|(_, d)| *d <= nearest + 0.05).map(|(p, _)| *p).collect();
+    if at_root.is_empty() {
+        return None;
+    }
+    let k = at_root.len() as f64;
+    Some(at_root.iter().fold([0.0; 3], |s, p| [s[0] + p[0] / k, s[1] + p[1] / k, s[2] + p[2] / k]))
+}
+
+/// The sides of a T joint's groove ([`groove_sides`]) where the stem `stem` is cut from both of
+/// its faces (a K, a double J): the stem's arrow side and other side, and on each the through
+/// part's face the stem stands on as both its outer face and its groove face (as [`plate`] reads
+/// a T's through part). `None` for a stem cut from one face only, which the picks say on their own.
+fn t_sides(stem: &PlateRead, through: &Body, near: Option<[f64; 3]>) -> Option<[[Option<GrooveSide>; 2]; 2]> {
+    let up = arrow_up(stem, stem, near)?;
+    let [top, _, bottom] = plate_levels(stem, up);
+    let sides = plate_sides(stem, up);
+    if top.is_empty() || bottom.is_empty() || sides.iter().any(Option::is_none) {
+        return None;
+    }
+    // the through part's face under the stem's root
+    let (_, face) = through.nearest_face(stem_root(stem)?.into())?;
+    let under = Some((face, vec![face]));
+    Some([sides, [under.clone(), under]])
 }
 
 /// Whether the part at flush joint `j` stands face to face with the other (edge joint: it is

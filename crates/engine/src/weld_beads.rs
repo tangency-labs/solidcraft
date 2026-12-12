@@ -257,6 +257,14 @@ pub fn weld_runs_closed(settings: &WeldSettings, world: &ModelState) -> bool {
     solidcraft_doc::weld_build::fillet_runs_closed(settings, &parts)
 }
 
+/// Whether a seam weld of `settings` is a stake weld on the model `world`: its pick on a skin
+/// with a web standing under it ([`solidcraft_doc::weld_build::seam_is_stake`]). False for
+/// another weld type. For a thread of its own, like the preview.
+pub fn weld_is_stake(settings: &WeldSettings, world: &ModelState) -> bool {
+    let parts: Vec<(&str, &Body)> = world.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+    solidcraft_doc::weld_build::seam_is_stake(settings, &parts)
+}
+
 /// `beads` as the view's bodies of the weld named `name`: weld blue, "W1 fillet 1".
 fn named(name: &str, kind: &str, beads: Vec<Body>) -> Vec<ModelBody> {
     beads.into_iter().enumerate().map(|(k, bead)| ModelBody::new(format!("{name} {kind} {}", k + 1), bead.with_color(Some(WELD_BLUE)), 0)).collect()
