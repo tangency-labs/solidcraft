@@ -26,7 +26,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 202.65,
+        "number": -101.1,
         "text": "refused",
         "unit": "refused"
       },
@@ -368,7 +368,7 @@
     "recorded": {
       "number": "taken",
       "reads": {
-        "number": 252.4,
+        "number": -1.6,
         "text": "refused",
         "unit": "refused"
       },

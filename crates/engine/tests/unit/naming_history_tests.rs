@@ -2359,6 +2359,30 @@ fn a_round_lists_every_edge_an_upstream_edit_removed() {
     assert_eq!(error(&s, "Round"), None);
 }
 
+/// A rounded clearance barely enters the walls of a pocket. Its small spherical caps
+/// are new cut faces, even when their entire display mesh lies near a pocket plane.
+#[test]
+fn rounded_combine_corner_patches_keep_their_own_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":20,"body_name":"Part"}));
+    run(&mut s, "solid.box", json!({"corner":[10,10,5],"length":20,"width":20,"height":20,"operation":"cut","targets":["Part"],"name":"Pocket"}));
+    run(&mut s, "solid.box", json!({"corner":[11.999,11.999,6.999],"length":16.002,"width":16.002,"height":10,"body_name":"Tool"}));
+    let before = run(&mut s, "model.faces", json!({"body":"Part"}));
+    let floor =
+        before["faces"].as_array().unwrap().iter().find(|f| f["centroid"][2].as_f64().is_some_and(|z| (z - 5.0).abs() < 1e-8)).unwrap()["name"]
+            .clone();
+    run(&mut s, "solid.combine", json!({"target":"Part","tools":["Tool"],"operation":"cut","offset":2,"offset_edges":"round","name":"Clearance"}));
+    let prefix = format!("F{}:", id(&s, "Clearance"));
+    let after = run(&mut s, "model.faces", json!({"body":"Part"}));
+    let faces = after["faces"].as_array().unwrap();
+    let patches: Vec<_> = faces.iter().filter(|f| f["surface_type"] == "sphere").collect();
+    assert!(!patches.is_empty(), "the clearance leaves corner patches");
+    for patch in patches {
+        assert!(patch["name"].as_str().unwrap().starts_with(&prefix), "{patch}");
+    }
+    assert!(faces.iter().any(|f| f["name"] == floor), "the unsplit pocket floor keeps {floor}: {after}");
+}
+
 fn symmetric_thicken_skin_copy() -> Session {
     let mut s = Session::default();
     for (command, params) in [
