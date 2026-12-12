@@ -274,6 +274,21 @@ pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
         if !checkable {
             return Ok(false);
         }
+        // The residual is homogeneous of degree 2 in the patch's `(X W, W)`: where the weights
+        // are tiny, every product of two coordinates underflows, and each coefficient reads
+        // zero within the underflow allowance however far the patch lies off the conic
+        // (weights 1e-170 turn a point with F = 1 into coefficients of 1e-340, #30695 review).
+        // A net whose least weight squared, times the double's epsilon, is not a normal double
+        // is not certified. The Bézier patches' weights are convex combinations of the net's,
+        // so none is smaller, and a product of two of them stays 2^52 above the least normal.
+        let least = nurb
+            .rows()
+            .flatten()
+            .map(weight_of)
+            .fold(f64::INFINITY, f64::min);
+        if !(least * least * f64::EPSILON).is_normal() {
+            return Ok(false);
+        }
         // A bound on the work (#30695 review): a conic section swept along a line is of
         // degrees (2, 1) and one turned about an axis (2, 2); up to two degree elevations
         // each way are taken, and a higher degree is not certified here. A clamped
@@ -5524,6 +5539,48 @@ mod tests {
             ],
             offsets: [0.5, 0.0, 0.5],
             weight: d,
+        };
+        assert!(!lies_on_conic(&net, &section).unwrap());
+    }
+
+    /// #30695 review: a net whose weights are so small that their products underflow is not
+    /// certified. The degree-(1, 1) strip from (1, 0, z) at weight d = 1e-170 to (0, 0, z) at
+    /// weight 1, against the sweep of the forms (1 - x - y, x, y) and weight 1/2, whose
+    /// equation x^2 - (1 - x - y) y is 1 at (1, 0): that end is off the conic, but every
+    /// nonzero coefficient of the homogeneous residual is d^2, which rounds to zero, and the
+    /// underflow allowance alone would accept it (the reviewer's exact-arithmetic case).
+    #[test]
+    fn a_net_whose_weights_underflow_when_multiplied_is_refused() {
+        let d = 1e-170;
+        let points = [
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 1.0),
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 0.0, 1.0),
+        ];
+        let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &points,
+            form: BSplineSurfaceForm::Unspecified,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 1.0],
+            v_knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[d, d, 1.0, 1.0]),
+            uv_domain: None,
+        })
+        .unwrap();
+        let section = ConicSection::Sweep {
+            origin: Vec3::ZERO,
+            forms: [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            offsets: [1.0, 0.0, 0.0],
+            weight: 0.5,
         };
         assert!(!lies_on_conic(&net, &section).unwrap());
     }
