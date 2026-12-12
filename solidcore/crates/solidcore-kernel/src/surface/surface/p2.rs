@@ -754,6 +754,19 @@ impl Clone for Surface {
 }
 
 impl Surface {
+    /// Copies an extension for a standalone intersection. A screw support's identical net
+    /// keeps its geometry memos between edges. The copied surface owns its own trim cache.
+    #[must_use]
+    pub fn copy_for_extension_intersection(&self) -> Self {
+        let mut copy = self.clone();
+        if self.is_unowned_normal_offset_screw()
+            && matches!(self.kind(), SurfaceKind::BSpline(net) if net.copies_as_is_for_queries())
+        {
+            copy.continuity_memo = self.continuity_memo.share();
+        }
+        copy
+    }
+
     /// A temporary evaluation copy: retain the owner and exact NURBS data rather
     /// than invoking the upstream copy constructor's knot fix-up.
     pub fn clone_for_evaluation(&self) -> Result<Self> {
@@ -1472,6 +1485,17 @@ impl Surface {
             (Some(KeptDefinition::Sweep(sweep)), SurfaceKind::BSpline(_)) => Some(sweep),
             _ => None,
         }
+    }
+
+    /// A live offset screw with no owner or pending face trim context.
+    pub(super) fn is_unowned_normal_offset_screw(&self) -> bool {
+        self.owner().is_none()
+            && self.cache_slot.with(|slot| {
+                slot.cleared_for.is_empty() && matches!(slot.trim, TrimCacheSlot::Empty)
+            })
+            && self
+                .kept_sweep()
+                .is_some_and(|sweep| !sweep.is_label() && sweep.normal_offset_source().is_some())
     }
 
     /// Whether the stored net is a fitted approximation of a definition rather than the
@@ -8662,7 +8686,7 @@ impl Surface {
             match surface.kind() {
                 SurfaceKind::BSpline(s) => {
                     d.tag(1);
-                    s.content(d)?;
+                    s.write_evaluation_content(d)?;
                 }
                 SurfaceKind::Plane(s) => {
                     d.tag(2);

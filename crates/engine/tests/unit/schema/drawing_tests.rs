@@ -19,6 +19,7 @@ fn schemas_and_the_key_check_agree() {
         "standard_views",
         "tangent_edges",
         "template",
+        "text_height",
         "units",
     ];
     assert_keys(input_schema_for::<DrawingCreateParams>(), &create);
@@ -32,6 +33,7 @@ fn schemas_and_the_key_check_agree() {
         "projection",
         "revision_numbering",
         "tangent_edges",
+        "text_height",
         "units",
         "updates",
         "view_letters_reuse",

@@ -808,6 +808,12 @@ impl<'a> Table<'a> {
         }
     }
 
+    /// How much wider the columns are than the table's visible part: 0 when they all fit. A host
+    /// that can grow (a resizable panel) can grow by this much to show every column.
+    pub fn overflow(&self) -> f32 {
+        (self.width() - self.view_width).max(0.0)
+    }
+
     /// A selectable row with independently interactive cells and actions.
     pub fn row(&mut self, ui: &mut Ui, key: &str, selected: bool, add: impl FnOnce(&mut TableRow<'_>)) -> Response {
         self.row_visible(ui, key, selected, true, add)
@@ -1065,8 +1071,9 @@ pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     add(ui);
 }
 
-/// Table heading text. Tokens: font_small, form_dim.
-fn header_label(ui: &mut Ui, label: &str) {
+/// Table heading text, for a custom heading that keeps the column's label beside its own
+/// controls. Tokens: font_small, form_dim.
+pub fn header_label(ui: &mut Ui, label: &str) {
     let t = Tokens::get();
     ui.add(
         egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr_label(label)).font(crate::type_face::semibold(t.font_small)).color(t.form_dim))

@@ -2797,6 +2797,32 @@ fn cancel_removes_a_new_sketch_with_its_dimensions_and_undo_brings_it_back() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #30199: after a cancelled sketch the design's id counter is behind the ids the session
+/// gave out, and the next Create Sketch raises it. Cancel still takes that sketch back.
+#[test]
+fn cancel_works_again_on_a_sketch_created_after_a_cancelled_one() {
+    // The id counter moves on past cancelled ids (#28014): the rest of the design comes back.
+    let without_counter = |s: &Session| {
+        let mut doc = (*s.doc).clone();
+        doc.next_id = 0;
+        doc.to_json()
+    };
+    for drawn in [false, true] {
+        let mut s = Session::default();
+        for round in 0..3 {
+            let before = without_counter(&s);
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            if drawn {
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 5]]}));
+            }
+            let r = run(&mut s, "sketch.cancel", json!({}));
+            assert_eq!(r["removed"], true, "round {round}");
+            assert_eq!(s.active_sketch, None);
+            assert_eq!(without_counter(&s), before, "round {round}");
+        }
+    }
+}
+
 #[test]
 fn cancel_puts_an_edited_sketch_back_as_it_was_opened() {
     let mut s = Session::default();

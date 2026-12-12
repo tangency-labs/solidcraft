@@ -12,7 +12,7 @@ const BLOCK_3DM: &[u8] = include_bytes!("fixtures/block.3dm");
 fn cube_written(codec: cadmpeg_registry::Format, target: &str) -> Vec<u8> {
     use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
     let ir = cadmpeg_ir::examples::unit_cube().unwrap();
-    let plan = cadmpeg_registry::build_encoder(codec).plan(EncodeInput::new(&ir, None), TargetRequest::Explicit(target)).unwrap();
+    let plan = cadmpeg_registry::build_encoder(codec).plan(EncodeInput::new(&ir, None).with_target(TargetRequest::Explicit(target))).unwrap();
     let mut out = Vec::new();
     plan.write_to(&mut out).unwrap();
     out
@@ -83,7 +83,7 @@ fn the_api_names_no_cadmpeg_type_outside_staged() {
 /// writes it, and a record CADIR cannot hold is refused with solidcore's words whole.
 #[test]
 fn the_staged_writer_is_solidcore_cadirs() {
-    use cadmpeg_ir::document::Model;
+    use cadmpeg_ir::document::Topology as Model;
     use solidcraft_kernel::api::Vec3;
     let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let record = solidcraft_kernel::brep_record(&block).unwrap();
@@ -227,12 +227,12 @@ fn hostile_files_never_panic() {
 fn a_body_not_read_is_refused_with_why() {
     let mut ir = cadmpeg_ir::examples::unit_cube().unwrap();
     let mirror = cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap();
-    for b in &mut ir.model.bodies {
+    for b in &mut ir.geometry.bodies {
         b.transform = Some(mirror);
     }
     let (records, _, refused) = records::traced_records(&ir, "cube", "test", false, false);
     assert!(records.bodies.is_empty(), "{:?}", records.warnings);
-    assert_eq!(refused.len(), ir.model.bodies.len(), "{refused:?}");
+    assert_eq!(refused.len(), ir.geometry.bodies.len(), "{refused:?}");
     for r in &refused {
         assert!(!r.as_mesh && r.reason.contains("placement"), "{r:?}");
         assert!(records.warnings.iter().any(|w| w == &format!("{}: not imported: {}", r.body, r.reason)), "{:?}", records.warnings);
@@ -262,11 +262,12 @@ const PLATE_FCSTD: &[u8] = include_bytes!("../../io/src/native_cad/fixtures/plat
 /// import, or why there is none, and the writer's losses.
 fn by_step_text(ir: &cadmpeg_ir::document::CadIr) -> (Result<solidcraft_kernel::StepImport, String>, Vec<String>) {
     use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
-    let plan =
-        match cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step).plan(EncodeInput::new(ir, None), TargetRequest::Explicit("ap214")) {
-            Ok(plan) => plan,
-            Err(e) => return (Err(e.to_string()), Vec::new()),
-        };
+    let plan = match cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
+        .plan(EncodeInput::new(ir, None).with_target(TargetRequest::Explicit("ap214")))
+    {
+        Ok(plan) => plan,
+        Err(e) => return (Err(e.to_string()), Vec::new()),
+    };
     let losses: Vec<String> = plan.report().losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
     let mut out = Vec::new();
     if let Err(e) = plan.write_to(&mut out) {
@@ -437,21 +438,24 @@ fn kernel_cases_read_into_records_build_their_expected_bodies() {
     }
 }
 
-/// What the STEP route did with what the records now leave out, each with the reason. A body placed
-/// by a mirror: cadmpeg's STEP writer could not write the placement, so the body came in unplaced
-/// (a loss noted, the geometry in the wrong place). An elliptical cone: the writer wrote a circular
-/// cone, its ratio dropped, so the body came in as if the cone were round.
+/// What the STEP route does with what the records leave out, each with the reason. A body placed
+/// by a mirror: cadmpeg 0.7.1's STEP writer writes the reflected placement, so that route places
+/// it, while the records leave it out. An elliptical cone: the writer writes a circular cone, its
+/// ratio dropped, so the body comes in as if the cone were round.
 #[test]
 fn what_the_records_leave_out_the_step_route_imported_wrongly() {
     // The 10 × 20 × 30 mm block, mirrored in x and moved 100 mm along it: it belongs at x 90..100.
     let mut ir = neutral(BLOCK_FCSTD, "block.FCStd");
-    let unplaced = built(&by_step_text(&ir).0.unwrap());
-    for b in &mut ir.model.bodies {
+    for b in &mut ir.geometry.bodies {
         b.transform = Some(cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 100.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap());
     }
-    let (old, losses) = by_step_text(&ir);
-    assert!(same_bodies(&built(&old.unwrap()), &unplaced), "the STEP route imported the mirrored block where it was before the move");
-    assert!(!losses.is_empty(), "with a loss noted");
+    let (old, _) = by_step_text(&ir);
+    let old = built(&old.unwrap());
+    let [(true, 6, volume, bbox)] = old.as_slice() else { panic!("one whole block: {old:?}") };
+    assert!((volume - 6000.0).abs() < 1e-6, "{old:?}");
+    for (got, want) in bbox.iter().zip([90.0, 0.0, 0.0, 100.0, 20.0, 30.0]) {
+        assert!((got - want).abs() < 1e-6, "the STEP route places the mirrored block: {old:?}");
+    }
     let (new, warnings) = by_records(&ir);
     assert!(new.is_ok_and(|imp| imp.bodies.is_empty()), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.contains("not imported: its placement:")), "{warnings:?}");
@@ -486,8 +490,9 @@ fn a_mirrored_component_is_left_out_with_why() {
     let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
     let mut ir = neutral(&bytes, "cylinder_twice.step");
     let mirror = cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap();
-    let leaf = ir.model.occurrences.iter_mut().find(|o| !matches!(o.parent, cadmpeg_ir::products::OccurrenceParent::Root {})).unwrap();
-    leaf.transform = mirror;
+    // The assembly is the file's root: its two placements of the part are its occurrences.
+    let leaf = ir.model.occurrences.first_mut().unwrap();
+    leaf.transform = Some(mirror);
     let records = records::traced_records(&ir, "mirrored", "test", true, false).0;
     assert_eq!(records.bodies.len(), 1, "{:?}", records.warnings);
     assert!(records.warnings.iter().any(|w| w.contains("mirrors")), "{:?}", records.warnings);
@@ -495,17 +500,36 @@ fn a_mirrored_component_is_left_out_with_why() {
 
 /// A part whose every placement is left out (each mirrored, or the assembly that holds them)
 /// does not come in at all, rather than where its file defines it, which the warning would deny.
+/// The file's assembly is its root, placed nowhere, so the assembly is placed in another (as a
+/// subassembly is) to mirror it.
 #[test]
 fn a_part_whose_every_placement_is_left_out_does_not_come_in() {
-    use cadmpeg_ir::products::{Occurrence, OccurrenceParent};
+    use cadmpeg_ir::products::{ExternalDocument, Occurrence, ProductDefinition};
     let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
     let mirror = cadmpeg_ir::transform::Transform::affine([[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]).unwrap();
-    let leaves = |o: &Occurrence| !matches!(o.parent, OccurrenceParent::Root {});
-    let root = |o: &Occurrence| matches!(o.parent, OccurrenceParent::Root {});
-    for (which, refused) in [("every placement", &leaves as &dyn Fn(&Occurrence) -> bool), ("the assembly", &root)] {
+    // The assembly placed, mirrored, in a new root: what was the root is stored in it.
+    let nested = |ir: &mut cadmpeg_ir::document::CadIr| {
+        let old = ir.model.product_definitions.iter_mut().find(|d| d.is_root()).unwrap();
+        old.storage = cadmpeg_ir::products::Storage::Embedded;
+        let placed =
+            Occurrence::new(cadmpeg_ir::ids::OccurrenceId::try_from("test:top:occurrence#0".to_string()).unwrap(), old.id.clone(), Some(mirror));
+        let mut top = ProductDefinition::root(
+            cadmpeg_ir::ids::ProductDefinitionId::try_from("test:top:product#0".to_string()).unwrap(),
+            ExternalDocument::default(),
+        );
+        top.occurrences.push(placed.id.clone());
+        ir.model.occurrences.push(placed);
+        ir.model.product_definitions.push(top);
+    };
+    let leaves = |o: &Occurrence| o.id.as_str() != "test:top:occurrence#0";
+    for (which, mirrored) in [("every placement", true), ("the assembly", false)] {
         let mut ir = neutral(&bytes, "cylinder_twice.step");
-        for o in ir.model.occurrences.iter_mut().filter(|o| refused(o)) {
-            o.transform = mirror;
+        if mirrored {
+            for o in ir.model.occurrences.iter_mut().filter(|o| leaves(o)) {
+                o.transform = Some(mirror);
+            }
+        } else {
+            nested(&mut ir);
         }
         let (imp, warnings) = by_records(&ir);
         let imp = imp.unwrap();
@@ -519,15 +543,21 @@ fn a_part_whose_every_placement_is_left_out_does_not_come_in() {
 fn occurrences_in_a_cycle_end_with_a_warning() {
     let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
     let mut ir = neutral(&bytes, "cylinder_twice.step");
-    let ids: Vec<_> = ir.model.occurrences.iter().map(|o| o.id.clone()).collect();
-    // Each occurrence's parent the next: a cycle with no root, and one with the root kept.
-    for (k, o) in ir.model.occurrences.iter_mut().enumerate() {
-        o.parent = cadmpeg_ir::products::OccurrenceParent::Occurrence { occurrence: ids[(k + 1) % ids.len()].clone() };
+    let placed: Vec<_> = ir.model.occurrences.iter().map(|o| (o.id.clone(), o.prototype.clone())).collect();
+    // Each occurrence's part places the next: a cycle with no root, and one with the root kept.
+    for d in &mut ir.model.product_definitions {
+        d.occurrences.clear();
+    }
+    for (k, (_, part)) in placed.iter().enumerate() {
+        let next = placed[(k + 1) % placed.len()].0.clone();
+        if let Some(d) = ir.model.product_definitions.iter_mut().find(|d| d.id == *part) {
+            d.occurrences.push(next);
+        }
     }
     let records = records::traced_records(&ir, "cycle", "test", true, false).0;
     assert!(solidcraft_kernel::records_import(&records).is_ok());
-    if let Some(first) = ir.model.occurrences.first_mut() {
-        first.parent = cadmpeg_ir::products::OccurrenceParent::Root {};
+    if let Some(root) = ir.model.product_definitions.iter_mut().find(|d| d.is_root()) {
+        root.occurrences.push(placed[0].0.clone());
     }
     let records = records::traced_records(&ir, "cycle", "test", true, false).0;
     assert!(solidcraft_kernel::records_import(&records).is_ok(), "{:?}", records.warnings);
@@ -602,7 +632,7 @@ fn a_part_whose_body_was_not_imported_is_said_not_checked() {
     let mut ir = neutral(text.as_bytes(), "washer.step");
     assert!(!ir.model.declared_measures.is_empty());
     // Every region refused: a coedge missing from each.
-    ir.model.coedges.clear();
+    ir.geometry.coedges.clear();
     let (records, origins, _) = records::traced_records(&ir, "washer", "", true, false);
     assert!(records.bodies.is_empty(), "{:?}", records.warnings);
     let imp = solidcraft_kernel::records_import(&records).unwrap();
@@ -623,9 +653,13 @@ fn a_part_with_one_body_imported_and_one_not_is_said_not_checked() {
     let mut ir = neutral(text.as_bytes(), "washer.step");
     assert!(!ir.model.declared_measures.is_empty());
     // A second body of the part, on a region the model does not have: refused.
-    let mut refused = ir.model.bodies[0].clone();
+    let mut refused = ir.geometry.bodies[0].clone();
     refused.id = cadmpeg_ir::ids::BodyId::try_from("test:refused:body#0".to_string()).unwrap();
-    refused.regions = vec![cadmpeg_ir::ids::RegionId::try_from("test:refused:region#0".to_string()).unwrap()];
+    ir.geometry.regions.push(cadmpeg_ir::topology::Region::new(
+        cadmpeg_ir::ids::RegionId::try_from("test:refused:region#0".to_string()).unwrap(),
+        refused.id.clone(),
+        vec![cadmpeg_ir::ids::ShellId::try_from("test:refused:shell#0".to_string()).unwrap()],
+    ));
     let model = &mut ir.model;
     for stated in &mut model.declared_measures {
         match &mut stated.target {
@@ -635,10 +669,10 @@ fn a_part_with_one_body_imported_and_one_not_is_said_not_checked() {
                 }
             }
             DeclaredTarget::Bodies { bodies } => bodies.push(refused.id.clone()),
-            DeclaredTarget::Unresolved {} => {}
+            DeclaredTarget::State(_) | DeclaredTarget::Unresolved => {}
         }
     }
-    model.bodies.push(refused);
+    ir.geometry.bodies.push(refused);
     let (records, origins, _) = records::traced_records(&ir, "washer", "", true, false);
     assert!(!records.bodies.is_empty(), "the washer itself comes in: {:?}", records.warnings);
     let imp = solidcraft_kernel::records_import(&records).unwrap();
@@ -704,9 +738,9 @@ fn mesh_placed_twice() -> cadmpeg_ir::document::CadIr {
     let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance/cylinder_twice.step")).unwrap();
     let mut ir = neutral(&bytes, "cylinder_twice.step");
     let mut t = neutral(TETRAHEDRON_PART.as_bytes(), "tetrahedron.step").model.tessellations[0].clone();
-    let body = ir.model.bodies.iter_mut().find(|b| !b.regions.is_empty()).unwrap();
-    body.regions.clear();
-    t.body = Some(body.id.clone());
+    let body = ir.geometry.regions.first().unwrap().body.clone();
+    ir.geometry.regions.retain(|r| r.body != body);
+    t.of = cadmpeg_ir::tessellation::Meshed::Body { body, faces: Vec::new() };
     ir.model.tessellations.push(t);
     ir
 }
@@ -731,7 +765,7 @@ fn triangles_on_a_hidden_layer_come_in_hidden() {
         let mut ir = mesh_placed_twice();
         if on_layer {
             let t = ir.model.tessellations.last().unwrap().id.to_string();
-            let layer = serde_json::json!({"id": "test:hidden:layer#0", "name": "Hidden parts", "visible": false, "items": [{"kind": "tessellation", "tessellation": t}]});
+            let layer = serde_json::json!({"id": "test:hidden:layer#0", "name": "Hidden parts", "visible": false, "items": [{"entity": {"kind": "tessellation", "tessellation": t}}]});
             ir.model.presentation_layers.push(serde_json::from_value(layer).unwrap());
         }
         let (records, _, _) = records::traced_records(&ir, "twice", "", true, false);

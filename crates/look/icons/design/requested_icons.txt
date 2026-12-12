@@ -215,6 +215,7 @@ iso_curve	false
 isolate	false
 jog	false
 joint	false
+joint_folder	false
 joint_origin	false
 kofi	false
 library	false
@@ -314,6 +315,7 @@ rect_edge_center	false
 rect_rounded	false
 redo	false
 refold	false
+refresh	false
 rename	false
 render_image	false
 render_pick_up	false
@@ -398,10 +400,12 @@ surface	false
 surface_blend	false
 surface_boundary	false
 surface_extend	false
+surface_extend_law	false
 surface_extrude	false
 surface_fair	false
 surface_fillet	false
 surface_loft	false
+surface_midsurface	false
 surface_morph	false
 surface_offset	false
 surface_patch	false

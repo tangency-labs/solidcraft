@@ -305,6 +305,47 @@ fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #30170: a subassembly whose only part was already read for another one still gets its file,
+/// with that part linked in it.
+#[test]
+fn split_to_files_writes_a_subassembly_that_shares_all_its_parts() {
+    let dir = temp_dir("split-shared-part");
+    let p = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let q = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let part = |name: &str, body| ExportProduct {
+        name: name.into(),
+        bodies: vec![ExportBody { name: name.into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = vec![
+        ExportProduct {
+            name: "TOP".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "A-1".into()), (4, at(0.0, 40.0, 0.0), "S1-1".into())],
+        },
+        ExportProduct {
+            name: "A".into(),
+            bodies: Vec::new(),
+            children: vec![(2, at(0.0, 0.0, 0.0), "P-1".into()), (3, at(20.0, 0.0, 0.0), "Q-1".into())],
+        },
+        part("P", &p),
+        part("Q", &q),
+        ExportProduct { name: "S1".into(), bodies: Vec::new(), children: vec![(2, at(0.0, 0.0, 0.0), "P-2".into())] },
+    ];
+    let path = dir.join("shared.step");
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    assert_eq!(r["split_files"].as_array().map(Vec::len), Some(5), "{r}");
+    let mut sub = Session::default();
+    run(&mut sub, "doc.open", json!({"path": out.join("S1.sc").to_string_lossy()}));
+    assert_eq!(sub.world_state().unwrap().bodies.len(), 1, "S1 links P");
+    assert_eq!(s.world_state().unwrap().bodies.len(), 3, "P twice and Q");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #30206: Open CASCADE's name for a part it has no name for is not taken as the body's name:
 /// with no named product it is the file's name, flattened or not.
 #[test]

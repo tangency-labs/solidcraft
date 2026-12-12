@@ -87,6 +87,8 @@ fn measured() -> (Drawing, [u64; 3]) {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
     }
     d.validate().unwrap();
@@ -107,6 +109,58 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
+}
+
+/// A dimension saves its text height only when it sets one of its own; otherwise it follows the
+/// drawing's, an older dimension having no key reads the same, and anything but a height in 1 to
+/// 50 mm is refused.
+#[test]
+fn a_dimensions_text_height_is_saved_only_when_it_sets_one() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    let v = file(&d);
+    assert!(v["dimensions"][0].get("text_height").is_none(), "unset keeps the drawing's");
+    let mut taller = d.clone();
+    Arc::make_mut(&mut taller.dimensions[0]).text_height = Some(7.0);
+    let mut v = file(&taller);
+    dim(&mut v, &id)["text_height"] = json!(7.0);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimensions[0].text_height, Some(7.0));
+    for hostile in [json!(0.5), json!(50.5)] {
+        let why = refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone());
+        assert_ne!(why, "read", "{hostile}");
+        assert!(why.contains("1 to 50"), "{why}");
+    }
+    for hostile in [json!("7"), json!([7.0])] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
+}
+
+/// A dimension saves its length format only when it sets one of its own (#27833), as the drawing
+/// writes its own; otherwise it follows the drawing's, an older dimension having no key reads the
+/// same, and a fraction no drawing rounds to, or anything but a format, is refused.
+#[test]
+fn a_dimensions_length_format_is_saved_only_when_it_sets_one() {
+    use crate::drawing::length_format::LengthFormat;
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    assert!(dim(&mut file(&d), &id).get("length_format").is_none(), "unset follows the drawing's");
+    for (format, saved) in [
+        (LengthFormat::Decimal, json!("decimal")),
+        (LengthFormat::FractionalInch { denominator: 64 }, json!({"fractional_inch": {"denominator": 64}})),
+    ] {
+        let mut own = d.clone();
+        let at = own.dimension_index(added[0]).unwrap();
+        Arc::make_mut(&mut own.dimensions[at]).length_format = Some(format);
+        let mut v = file(&own);
+        assert_eq!(dim(&mut v, &id)["length_format"], saved);
+        let read = Drawing::from_json(&v.to_string()).unwrap();
+        assert_eq!(read.dimension(added[0]).map(|d| d.length_format), Some(Some(format)));
+    }
+    let why = refused(&d, |v| dim(v, &id)["length_format"] = json!({"fractional_inch": {"denominator": 12}}));
+    assert!(why.contains("1/2, 1/4"), "{why}");
+    for hostile in [json!("thirds"), json!(16), json!({"fractional_inch": {}}), json!({"fractional_inch": {"denominator": 300}})] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["length_format"] = hostile.clone()), "read", "{hostile}");
+    }
 }
 
 #[test]
@@ -219,6 +273,20 @@ fn the_dimensions_rules_are_kept_on_reading() {
     };
     let meet = rule(&linear_id, "a corner is where 2 to 16 named edges meet");
     assert_eq!([edges(0), edges(1), edges(2), edges(16), edges(17)], [meet.clone(), meet.clone(), "read".into(), "read".into(), meet]);
+    // One named edge with `end_of_first` alone: the end of it no other edge reaches (#30320).
+    let alone = |n: usize, centre: bool| {
+        refused(&d, |v| {
+            let b = &mut dim(v, &linear_id)["kind"]["linear"]["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F1:e{i}")).collect::<Vec<_>>());
+            b["end_of_first"] = json!("alone");
+            if centre {
+                b["centre"] = json!(true);
+            }
+        })
+    };
+    let one = rule(&linear_id, "the end no other edge reaches is of a corner of one named edge");
+    let of_two = rule(&linear_id, "the end of the first edge is of a corner of two edges");
+    assert_eq!([alone(0, false), alone(1, false), alone(2, false), alone(1, true)], [one.clone(), "read".into(), one, of_two]);
     // A centre is of one named circle or arc, and saves as `centre`.
     let centred = |n: usize| {
         let mut v = file(&d);
@@ -329,6 +397,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -370,6 +440,8 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -425,6 +497,8 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -485,6 +559,8 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -536,6 +612,8 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
+            length_format: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -678,6 +756,8 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1323,6 +1403,8 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
+        length_format: None,
     })]);
     d.validate().unwrap();
     let dim_id = ids::encode(id);
@@ -1350,4 +1432,18 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["extra"] = json!(1)).starts_with("damaged drawing:"),
         "unknown field beside intersection"
     );
+}
+
+/// Where one edge ends alone (#30320): a cone with its apex 20 above its base of radius 10,
+/// revolved about z as a design's cone is. Its apex is the end of the seam alone; every other
+/// end has another edge, and the base circle is closed.
+#[test]
+fn a_cones_apex_is_the_end_of_its_seam_alone() {
+    let cone = cone_solid(10.0, 0.0, 20.0);
+    let alone: Vec<(usize, Vec<Vec3>)> = (0..cone.edge_count())
+        .map(|e| (e, lone_vertices(&cone, &[e]).into_iter().filter_map(|v| cone.vertex_point(v)).collect::<Vec<_>>()))
+        .filter(|(_, ends)| !ends.is_empty())
+        .collect();
+    assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
+    assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
