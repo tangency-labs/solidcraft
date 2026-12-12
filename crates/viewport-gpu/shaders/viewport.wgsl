@@ -732,8 +732,19 @@ fn ao_turn(pos: vec2<f32>) -> f32 {
     return (f32(v) + 0.5) / 16.0;
 }
 
-/// The lit pass's occlusion: the blurred term where this point falls in the map, whatever the
-/// window's viewport offset and supersampling.
+/// One bilateral tap of the half-resolution AO map, weighted by bilinear footprint and depth agreement.
+fn ao_tap(coord: vec2<i32>, bilinear: f32, frag_d: f32, depth_scale: f32, flip: bool) -> vec2<f32> {
+    let raw_d = bitcast<f32>(textureLoad(ao_depth, coord, 0).x);
+    let d = select(raw_d, 1.0 - raw_d, flip);
+    if (d >= 1.0) { return vec2<f32>(0.0, 0.0); }
+    let delta = abs(d - frag_d) / depth_scale;
+    let w = bilinear / (1.0 + delta * delta);
+    let ao = textureLoad(ao_map, coord, 0).x;
+    return vec2<f32>(ao * w, w);
+}
+
+/// The lit pass's occlusion: bilateral depth-aware 2 × 2 upsample of the blurred half-resolution
+/// term where this point falls in the map, whatever the window's viewport offset and supersampling.
 fn occlusion(i: TOut) -> f32 {
     let size = vec2<i32>(textureDimensions(ao_map));
     // The maps are 1 × 1 stand-ins until a frame draws into them (the product preview draws no
@@ -741,8 +752,34 @@ fn occlusion(i: TOut) -> f32 {
     if (u.ao.x <= 0.0 || length(i.n) < 0.5 || size.x < 2 || size.y < 2) { return 1.0; }
     let q = u.vp * vec4<f32>(i.wp, 1.0);
     if (q.w <= 0.0) { return 1.0; }
-    let uv = vec2<f32>(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5);
-    return textureLoad(ao_map, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1)), 0).x;
+    let uv = clamp(vec2<f32>(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let flip = reversed();
+    let frag_d = select(q.z / q.w, 1.0 - q.z / q.w, flip);
+    let back_len = dot(u.back.xyz, u.back.xyz);
+    let back_dir = select(vec3<f32>(0.0, 0.0, 1.0), u.back.xyz * inverseSqrt(back_len), back_len > 1e-12);
+    let near = u.vp * vec4<f32>(i.wp + back_dir * u.ao.x, 1.0);
+    var span = 1e-4;
+    if (near.w > 1e-6) {
+        let near_d = select(near.z / near.w, 1.0 - near.z / near.w, flip);
+        span = max(frag_d - near_d, 1e-6);
+    }
+    let depth_scale = max(span * 0.25, 1e-5);
+    let p = uv * vec2<f32>(size) - vec2<f32>(0.5);
+    let p0 = vec2<i32>(floor(p));
+    let f = clamp(p - vec2<f32>(p0), vec2<f32>(0.0), vec2<f32>(1.0));
+    let last = size - vec2<i32>(1);
+    let c00 = clamp(p0, vec2<i32>(0), last);
+    let c10 = clamp(p0 + vec2<i32>(1, 0), vec2<i32>(0), last);
+    let c01 = clamp(p0 + vec2<i32>(0, 1), vec2<i32>(0), last);
+    let c11 = clamp(p0 + vec2<i32>(1, 1), vec2<i32>(0), last);
+    let acc = ao_tap(c00, (1.0 - f.x) * (1.0 - f.y), frag_d, depth_scale, flip)
+        + ao_tap(c10, f.x * (1.0 - f.y), frag_d, depth_scale, flip)
+        + ao_tap(c01, (1.0 - f.x) * f.y, frag_d, depth_scale, flip)
+        + ao_tap(c11, f.x * f.y, frag_d, depth_scale, flip);
+    if (acc.y <= 1e-6) {
+        return 1.0;
+    }
+    return acc.x / acc.y;
 }
 
 // Cosine-weighted hemisphere samples, the pattern turned by a different angle at each pixel.
