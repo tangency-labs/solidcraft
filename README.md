@@ -5,10 +5,9 @@
 <h1 align="center">SolidCraft</h1>
 
 <p align="center">
-  <strong>An open-source parametric 3D CAD application built in pure Rust.</strong><br />
-  Sketch, constrain, and build solids with a parametric feature timeline. Change a dimension
-  and watch your model rebuild. Run it on your desktop, in your browser, or let AI agents
-  model through the built-in MCP server.
+  <strong>Open-source parametric 3D CAD, built in Rust.</strong><br />
+  Sketch, constrain and build parts on a feature timeline, then change a dimension and watch it
+  all rebuild. On Windows, macOS, Linux and in your browser.
 </p>
 
 <div align="center">
@@ -47,249 +46,69 @@
   <a href="https://trendshift.io/repositories/296178?utm_source=trendshift-badge&utm_medium=badge&utm_campaign=badge-trendshift-296178" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/296178/daily?language=Rust" alt="tangency-labs%2Fsolidcraft | Trendshift (Rust)" width="250" height="55"/></a>
 </p>
 
-![SolidCraft: model a Raspberry Pi 4 case from an empty design: a sketch dimensioned with parameters, extrude, fillets and shell, a rim rounded in one pick, standoffs patterned on the board's mounting holes, port cut-outs, vent slots, "Pi 4" engraved in a font, a PETG material with its mass in Properties, and a height change in Parameters](docs/screenshots/demo.gif)
+![SolidCraft modelling a Raspberry Pi 4 case from an empty design: a dimensioned sketch, extrude, fillet and shell, patterned standoffs, port cut-outs, vent slots, engraved text, a material with its mass, and a height change in Parameters that rebuilds everything](docs/screenshots/demo.gif)
 
-*A Raspberry Pi 4 case from an empty design: a sketch dimensioned with the board's parameters, extrude, fillet, shell, the rim rounded in one pick, an M2.5 standoff patterned on the 58 × 49 mm hole rectangle, port cut-outs, vent slots, "Pi 4" engraved in DejaVu Sans Bold and a PETG material defined in the design, with its mass in Properties, then height 24 → 32 mm in Parameters and it all rebuilds. 6× playback with the idle pauses cut. [Full video](https://github.com/tangency-labs/solidcraft/raw/refs/heads/main/docs/screenshots/demo.mp4), recorded with the [demo script](examples/demo/record_ui.sh).*
+*A Raspberry Pi 4 case from an empty design, then one height change in Parameters and it all
+rebuilds. Sped up 6×. [Full video](https://github.com/tangency-labs/solidcraft/raw/refs/heads/main/docs/screenshots/demo.mp4).*
 
 ## Download
 
 - **Windows:** the [installer][windows-msi].
 - **macOS:** the disk image for [Apple silicon][macos-dmg] or [Intel][macos-intel-dmg] Macs.
-- **Linux:** the [AppImage][linux-appimage], or a [Snap package][linux-snap]
-  ([installation instructions][snap-install], including ARM64).
+- **Linux:** the [AppImage][linux-appimage], a [Snap package][snap-install], or on Debian and Ubuntu
+  the [apt repository](https://docs.solidcraft.io/guide/getting-started.html#linux-apt-repository),
+  which keeps SolidCraft updated with the rest of your system.
 - **Web:** [try it in your browser][web-app], no install.
 
-ARM64 and 32-bit builds, portable zip, .deb, .rpm, Flatpak and the other packages are on the
-[downloads page](docs/downloads.md). The macOS app is signed with a Developer ID and notarized by
-Apple. The Windows files are unsigned for now ([code signing and privacy](https://docs.solidcraft.io/code-signing-policy.html)),
-so SmartScreen may warn: choose **More info**, then **Run anyway**. On SolidCraft 0.11 to 0.14, download once by hand; see
-[updating](https://docs.solidcraft.io/guide/updates.html#updating-from-011-to-014).
-On Windows with SolidCraft 0.53 or earlier, also download the MSI or the portable ZIP once by hand: from
-0.58.0 the standalone x64 EXE is no longer published, so the in-app update can't finish. 0.54 and later
-update in the app as usual.
+ARM64, 32-bit, portable, .deb, .rpm, Flatpak and Arch packages are on the
+[downloads page](docs/downloads.md), along with notes on Windows SmartScreen and updating from
+older versions.
 
-## What works
+## Features
 
-Early but usable for simple parts: 75 of 76 public reference parts match their analytic or
-FreeCAD-computed volume, area, centre of mass and bounding box ([oracle](docs/oracle.md)); the
-other is a tracked bug.
+- **Part modelling:** sketches with lines, arcs, splines, slots, text and more, held by our own
+  constraint solver; extrude, revolve, sweep, loft, fillet, chamfer, shell, draft, holes,
+  threads, ribs, patterns, mirror, split and combine on an editable timeline; parameters with
+  unit-aware expressions, and configurations for families of parts.
+- **Surfaces:** lofts, sweeps, boundary surfaces, patches, blends, fillets, offsets, trim,
+  extend, stitch and thicken, plus freeform Forms you push and pull into smooth shapes.
+- **Sheet metal:** flanges, path flanges, hems, tabs, beads, perforations and press-in hardware,
+  with fold, unfold and refold, bend tables and flat patterns out to DXF.
+- **Plastic parts:** bosses, lips, snap fits and rests, driven by plastic rules.
+- **Weldments:** frame members from a profile library, trim and extend at corners, gussets, end
+  caps, mounting plates, tube copes with DXF templates, and welds with weld symbols.
+- **Assemblies:** nested components and joints, gears, rack and pinion, cams and screws; motion
+  studies, contact, interference checks, exploded views, mass properties and a bill of materials.
+- **Drawings:** sheets with base, projected, section, detail, auxiliary and flat pattern views,
+  dimensions, hole callouts, balloons, tables, revisions and title blocks, exported as PDF,
+  SVG, PNG or DXF, or printed.
+- **Import and export:** STEP, IGES, 3MF, STL, OBJ, glTF and OpenUSD in and out; FreeCAD and
+  Rhino files in, with FreeCAD features kept editable; DXF and SVG into sketches; URDF, MJCF and SDF
+  robot formats out; meshes converted to solids.
+- **3D printing:** Send to Slicer hands your bodies to a slicer on your computer in one click,
+  and 3MF export can keep a multi-body component together as one object.
+- **Rendering:** a Render workspace for product images with materials, studio lights and HDR
+  environments.
+- **AI agents:** a built-in [MCP server](docs/mcp.md) lets agents model, measure and look at
+  parts, and Agent chat works on the open design with the agent or model you choose.
+- **Plugins:** add commands, importers, themes and view backgrounds; they run sandboxed in
+  WebAssembly. See the [plugin guide](docs/plugin-runtime.md).
+- **Scripting:** every action is a command, so you can script it from the
+  [command line](docs/scripts.md) or [Python](python/README.md).
+- **Platforms:** Windows, macOS, Linux and the web, with 3D mouse support on the desktop.
 
-- **Sketches and constraints:** lines, arcs, splines, text and more, solved by our own constraint solver, with parameter-driven dimensions.
-- **Features:** extrude, revolve, sweep, loft, fillet, chamfer, shell, draft, holes, threads, patterns, mirror, split and combine on an editable parametric timeline.
-- **Parameters and configurations** with unit-aware expressions.
-- **Assemblies** with joints, motion studies, contact sets, interference and mass properties.
-- **Sheet metal** with flanges, hems, fold/unfold and flat patterns. Choose how two edge flanges
-  meet at a corner: **Butt**, **Partial overlap** or **Full overlap**.
-- **Plastic enclosure features.**
-- **Files:** STEP, IGES, 3MF, STL, OBJ and glTF in and out where supported, URDF export, `.sc` designs (`.solidcraft` files from earlier releases still open).
-- **Desktop app, browser app, headless CLI and MCP server**, all running the same commands.
-
-The full list is in [docs/capabilities.md](docs/capabilities.md) and [docs/features.md](docs/features.md);
-status and plans are in [ROADMAP.md](ROADMAP.md). See also [what people built](docs/showcase.md),
-[3D mouse support](docs/3d-mouse.md) and the [architecture](docs/architecture.md).
+The complete list is in [docs/features.md](docs/features.md), and the user guide is at
+[docs.solidcraft.io](https://docs.solidcraft.io/).
 
 ## Build from source
 
-```sh
-cargo run --release -p solidcraft -- --sample      # desktop app with a sample part
-cargo run --release -p solidcraft-cli -- commands  # the command registry
-cargo run --release -p solidcraft-cli -- run examples/bracket.json --out bracket.step
-cargo xtask ci                                     # fmt, clippy, tests, icons, assets, layers, wasm
-```
-
-More commands, the Windows cross-build and the browser build are in [docs/building.md](docs/building.md).
-
-## AI agents (MCP)
-
-`solidcraft-cli mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server. Headless it
-runs its own design session, or with `--connect` it drives the running app so you can watch.
-Claude Code: `claude mcp add solidcraft -- solidcraft-cli mcp`. If a terminal doesn't find
-`solidcraft-cli` (older Windows installers don't put it on `PATH`), give its full path (by default
-`"C:\\Program Files\\SolidCraft\\solidcraft-cli.exe"`). Tools, access rules and an example session:
-[docs/mcp.md](docs/mcp.md).
-
-Agents and scripts that run Python can use the typed client on PyPI instead: `pip install solidcraft`
-([python/README.md](python/README.md), [docs/python-api.md](docs/python-api.md)).
-
-## Scripts
-
-A script is a JSON list of the same commands the UI runs, executed with `solidcraft-cli run`.
-Format and example: [docs/scripts.md](docs/scripts.md). Pages can also be driven through the
-[browser command API](docs/browser-api.md).
-
-## Plugins (experimental desktop runtime)
-
-Plugins add separately distributed behaviour without compiling that behaviour into SolidCraft.
-The initial runtime loads **WebAssembly components**, explicitly requested by the user. Merely
-installing a folder, enabling it in Preferences, or opening a design never executes plugin code.
-The interface is experimental: WIT package `craft:plugin@0.2.0`, capability `commands@0.2` (plugins built for 0.1 still run). While
-it is 0.x a minor version may break the one before it; the host refuses a plugin that needs a
-capability it does not have, in plain words. Review a plugin again after an update. The desktop app and headless CLI use the same commands. Browser
-execution, automatic downloads and updates, custom panels, and plugin-defined parametric feature
-types are future work.
-
-### Install and inspect
-
-A package is a folder named after its id, containing `plugin.json` and a `.wasm` component.
-Preferences > Plugins lists packages under the per-user data folder: `%LOCALAPPDATA%/SolidCraft/plugins`
-on Windows, `~/Library/Application Support/SolidCraft/plugins` on macOS, and
-`${XDG_DATA_HOME:-~/.local/share}/solidcraft/plugins` on Linux. **Show in folder** opens this location.
-You can also inspect and explicitly run a package in another folder. Nothing is downloaded by the host.
-
-A minimal manifest looks like this. Plugin packages and examples are maintained outside this
-repository, as specified in [the plugin RFC](docs/rfcs/0002-plugins.md).
-
-```json
-{
-  "id": "example-box",
-  "name": "Example box",
-  "version": "0.1.0",
-  "description": "Create an ordinary editable box from dimensions.",
-  "capabilities": ["commands@0.1"],
-  "runtime": {
-    "module": "plugin.wasm",
-    "entries": ["make"],
-    "commands": ["solid.box"],
-    "limits": {"fuel": 10000000, "memory_mib": 64, "deadline_ms": 5000}
-  }
-}
-```
-
-Run `plugin.inspect` with `{"path":"/path/to/example-box"}` through the CLI's JSON scripts, MCP
-`execute`, or the desktop control channel's `engine.execute`. It reads the manifest and component
-without executing them, returning the declared commands, limits and an `approval` SHA-256 hash.
-Review the author, code and declared rights before using that hash. Inspection does not approve a
-package. Existing metadata-only packages remain listable but cannot run until they declare a runtime.
-
-### Run explicitly
-
-After reviewing the inspected package, execute:
-
-```json
-{
-  "command": "plugin.run",
-  "params": {
-    "path": "/path/to/example-box",
-    "approval": "<exact approval hash returned by plugin.inspect>",
-    "entry": "make",
-    "params": {"length": 20, "width": 10, "height": 3}
-  }
-}
-```
-
-For example, save that command in a JSON array and use `solidcraft-cli run commands.json`.
-For the running desktop app, send it as the `command` and `params` of a standalone
-`engine.execute` request (see [control protocol](docs/control-protocol.md)). The native host runs
-it on a worker and keeps the window responsive. Stop or a design change discards the pending
-result; the host does not automatically rerun external code. Desktop batches and scripts must send
-`plugin.run` separately. Headless CLI scripts may include it as a normal command.
-
-The hash binds **both the exact manifest bytes and the component bytes**, so an updated package
-requires a fresh inspection and permission review. It is a content identity, not a signature or an
-author's reputation. Agent chat asks before executing external plugin code. MCP and the control
-channel keep their existing file scopes: allow the package folder explicitly where needed. Naming
-a package never grants access to another folder.
-
-### User resource ceilings
-
-The invocation defaults remain **10,000,000 fuel, 64 MiB of guest memory and 5000 ms**.
-The default host ceilings remain **100,000,000,000 fuel and 128 MiB**. A package can declare
-larger fuel, memory, command host-call or guest compute time budgets, but execution is refused until you explicitly raise the host
-ceilings and approve that exact package content. `plugin.inspect` is inert and reports the
-requested limits, current `host_limits`, `within_host_limits` and any `limits_error` even when
-a request is too large.
-
-In the native GUI, open **Preferences > Plugins**, enter **Max plugin fuel**,
-**Max plugin memory (MiB)**, **Max plugin host calls** and **Max plugin guest time (ms)**,
-then choose **Apply** or **OK**. Enter also accepts the values;
-**Cancel** reverts changes since the last Apply and **Restore defaults** resets this page.
-The settings persist in your user preferences and do not travel with saved designs.
-
-For standalone CLI or headless MCP sessions, create a UTF-8 JSON file, for example
-`plugin-limits.json` containing:
-
-```json
-{"max_fuel": 200000000000, "max_memory_mib": 512, "max_host_calls": 2000, "max_deadline_ms": 120000}
-```
-
-Pass it explicitly when starting the process:
-
-```text
-solidcraft-cli --plugin-limits plugin-limits.json run inspect-plugin.json --results
-solidcraft-cli --plugin-limits plugin-limits.json mcp --headless --allow-path /path/to/plugins
-```
-
-Missing fields use the original host ceilings. Connected desktop sessions use the GUI's
-preferences; CLI settings cannot override them. Positive integer fuel, host-call and guest
-deadline millisecond values up to `u64::MAX`
-are accepted without rounding. Guest memory is limited to 4096 MiB by the current Wasm32 ABI;
-that technical boundary requires a different runtime ABI to change. These settings do not change
-a package's declared budget, executes it, adds permissions, or retries a failed invocation.
-Review its manifest and component, obtain the content approval hash, and explicitly invoke it.
-A changed manifest budget requires a fresh approval hash. Keep the selected ceilings within your
-machine's available resources; they are limits on guest execution, not total SolidCraft memory
-or native CAD work. The guest compute deadline pauses during native host work. Its command
-ceiling defaults to 30 seconds, and the command host-call ceiling defaults to 256;
-larger approved requests need these ceilings raised. Existing requests still default to
-256 calls and 5 seconds of guest compute.
-
-Standalone CLI runs and headless MCP use the plugins installed for the desktop app; approvals
-given there last for the run. Add `--keep-plugin-approvals` to keep them between runs, shared
-with the desktop app, so a plugin is installed and approved once, and `--plugins-dir DIR` to use
-a separate set of plugins and approvals, for example in CI. List kept approvals with
-`solidcraft-cli --keep-plugin-approvals exec plugin.grants` and take one back with
-`solidcraft-cli --keep-plugin-approvals exec plugin.revoke '{"id":"PLUGIN_ID"}'`
-([Headless use](docs/plugins.md#headless-use)).
-
-### Permissions, results and saved designs
-
-A plugin can call any command in the MCP catalog whose exact id its manifest lists. Commands that
-reach past the open design are grouped: `file` (saving, exporting, importing, inserting from files,
-libraries), `doc` (opening or switching designs), `app` (settings, window, diagnostics) and `plugin`
-(inspecting or running plugins). Each group is refused unless the manifest requests it in
-`runtime.permissions.command_groups` and the user grants it; this version has no grant UI yet.
-Filesystem calls require matching manifest permissions and approved folder grants. Native commands
-in the `file` and `doc` groups also stay within any caller file scope; a plugin grant cannot widen it.
-Plugin scopes exclude hidden children, including when the caller explicitly approves a folder.
-The clock requires its manifest permission; otherwise it returns a fixed epoch. No WASI, socket or
-process API is linked.
-
-A design container reserves `plugins/<plugin-id>/` for a plugin's own data. Valid, readable files
-are kept and saved back untouched when the plugin is missing. The limit is 1024 files per design,
-across all plugins; see the [plugin data rules](docs/plugins.md#plugin-data-in-a-design).
-Unsupported names are ignored. Excess files and unreadable supported data produce named warnings
-while the design still opens. Autosave and Save As to a different file keep edits, readable data
-and omission warnings. Only writes that would replace the unread source are refused; recovery
-and partial copies retain that source protection. Plugins access their own design data through
-the `storage@0.1` capability.
-Inspection commands can disclose model data, so review them as permissions too. In particular, the optional
-`model.mesh` permission exposes the requested body's evaluated vertices and triangles in its owning
-component's coordinates (millimetres), with explicit transfer limits. It performs no conversion.
-
-Edits run against an isolated copy of the design. Only a successful call is adopted, as **one Undo
-step**. A trap, exhausted fuel, memory limit, invalid result or refused host call discards the
-transaction, preserving the previous design and undo/redo history. The host validates produced
-native features before accepting them. A plugin that catches a refused host call cannot commit an
-earlier partial edit. CPU-heavy guest loops are bounded by fuel and a deadline; the guide explains
-the separate cost of compiling a component and executing a granted native command.
-
-The result is ordinary native features: they save, undo, redo and rebuild without the plugin.
-Removing the package disables future invocations; it does not remove the features already created.
-Changing the plugin's own parameters means another invocation in this first version; there is no
-plugin-owned timeline evaluation hook yet. Turn an installed plugin off in Preferences > Plugins
-to refuse subsequent desktop calls. Disabling it or changing resource ceilings during a pending
-call prevents adoption. CLI
-processes have their own session policy and do not read the desktop app's preferences.
-
-See the [runtime and author guide](docs/plugin-runtime.md) for the complete manifest, supported
-command boundary, limits, build options, tests and current restrictions.
-For step-by-step package checks and expected results, see the [English test guide](docs/plugin-test-guide.md). The existing
-[parametric plugin design](docs/plugins.md) remains a separate future phase.
+Install Rust, then run `cargo run --release -p solidcraft`. The CLI, the browser build and the
+tests are covered in [docs/building.md](docs/building.md).
 
 ## Contributing
 
-Help is welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers how to build and test, the code map,
-the clean-room and licence rules, and where help is wanted most. Open work is in
+Help is welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers building, testing, the clean-room
+rules and where help is wanted most. Open work is in
 [GitHub issues](https://github.com/tangency-labs/solidcraft/issues); chat is on
 [Discord](https://discord.gg/FtU4NQNVDH).
 
@@ -336,7 +155,6 @@ Tinkercad are trademarks of their respective owners, named only to describe comp
 [macos-dmg]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-macos-aarch64.dmg
 [macos-intel-dmg]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-macos-x86_64.dmg
 [linux-appimage]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-linux-x86_64.AppImage
-[linux-snap]: https://github.com/tangency-labs/solidcraft/releases/latest/download/solidcraft-linux-x86_64.snap
 [snap-install]: https://docs.solidcraft.io/guide/getting-started.html#linux-snap
 [web-app]: https://solidcraft.io/app
 
