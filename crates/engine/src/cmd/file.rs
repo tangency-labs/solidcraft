@@ -1297,8 +1297,19 @@ fn add_mesh(
         }
         (g.feature, Some(g.plan), g.looks, None)
     } else {
-        let (feature, prepared) = solidcraft_io::mesh_import_feature_in_prepared(&bytes, path, unit.map_or(1.0, |(_, mm)| mm)).map_err(err)?;
-        (feature, None, Vec::new(), prepared)
+        // A 3MF file's repeated objects are components placed several times (#15423), when
+        // occurrences can hold the placements; else every build item is a body in place.
+        let mm = unit.map_or(1.0, |(_, mm)| mm);
+        let (feature, plan, prepared) = solidcraft_io::mesh_import_feature_placed(&bytes, path, mm).map_err(err)?;
+        if plan.places.is_empty() {
+            (feature, None, Vec::new(), prepared)
+        } else if import::mesh_plan_fits(&plan) {
+            (feature, Some(plan), Vec::new(), None)
+        } else {
+            drop((feature, prepared));
+            let (feature, prepared) = solidcraft_io::mesh_import_feature_in_prepared(&bytes, path, mm).map_err(err)?;
+            (feature, None, Vec::new(), prepared)
+        }
     };
     drop(bytes);
     if let Some(angle) = crease_angle

@@ -313,6 +313,7 @@ pub use threemf::model_xml_parts;
 pub use threemf::model_xml_parts_as;
 pub use threemf::model_xml_with;
 pub use threemf::read_3mf;
+pub use threemf::read_3mf_placed;
 pub use threemf::weld;
 pub use threemf::write_3mf;
 pub use threemf::write_3mf_parts;
@@ -1015,6 +1016,27 @@ pub fn mesh_import_feature_in_prepared(
     file: &str,
     mm_per_unit: f64,
 ) -> Result<(MeshFeature, Option<solidcraft_doc::PreparedMeshImport>)> {
+    mesh_feature(bytes, file, mm_per_unit, false).map(|(feature, _, prepared)| (feature, prepared))
+}
+
+/// [`mesh_import_feature_in_prepared`] with a plan: the objects a 3MF file's build places several
+/// times are read once, as the bodies of components the plan places ([`read_3mf_placed`]). The
+/// plan is empty for a file with no such objects and for every other format (a glTF file's plan
+/// is [`read_gltf`]'s). The prepared bodies are in their components' frames, as the meshes are.
+pub fn mesh_import_feature_placed(
+    bytes: &[u8],
+    file: &str,
+    mm_per_unit: f64,
+) -> Result<(MeshFeature, MeshPlan, Option<solidcraft_doc::PreparedMeshImport>)> {
+    mesh_feature(bytes, file, mm_per_unit, true)
+}
+
+fn mesh_feature(
+    bytes: &[u8],
+    file: &str,
+    mm_per_unit: f64,
+    placed: bool,
+) -> Result<(MeshFeature, MeshPlan, Option<solidcraft_doc::PreparedMeshImport>)> {
     let _span = solidcraft_profile::span("import", "mesh_import_feature");
     if !mm_per_unit.is_finite() || mm_per_unit <= 0.0 {
         return Err(IoError::Invalid("the unit must be a positive number of millimetres".into()));
@@ -1031,14 +1053,15 @@ pub fn mesh_import_feature_in_prepared(
         let mut no_files = |name: &str| Err(format!("`{name}` can't be read here"));
         let mut g = read_gltf(bytes, file, &mut no_files)?;
         g.flatten();
-        return Ok((g.feature, None));
+        return Ok((g.feature, MeshPlan::default(), None));
     }
     if is_usd_path(file) {
         own_units("OpenUSD")?;
         let (mut g, _) = read_usd(bytes, file)?;
         g.flatten();
-        return Ok((g.feature, None));
+        return Ok((g.feature, MeshPlan::default(), None));
     }
+    let mut plan = MeshPlan::default();
     // A mesh file is read up to the limit for STEP and import files, which Preferences raise
     // (#17446, #14548).
     limits::check(limits::Kind::Step, bytes.len() as u64).map_err(IoError::Invalid)?;
@@ -1060,7 +1083,13 @@ pub fn mesh_import_feature_in_prepared(
         (vec![MeshObject { name: stem.clone(), positions, triangles, ..Default::default() }], Vec::new())
     } else {
         own_units("3MF")?;
-        read_3mf(bytes)?
+        if placed {
+            let (objects, places, warnings) = read_3mf_placed(bytes)?;
+            plan = places;
+            (objects, warnings)
+        } else {
+            read_3mf(bytes)?
+        }
     };
     if mm_per_unit != 1.0 {
         let limit = solidcraft_doc::point_cloud::MAX_COORD;
@@ -1102,7 +1131,7 @@ pub fn mesh_import_feature_in_prepared(
         kind: solidcraft_doc::FeatureKind::MeshImport { file: file_name, meshes },
         warnings,
     };
-    Ok((feature, Some(prepared)))
+    Ok((feature, plan, Some(prepared)))
 }
 
 /// Export formats.
