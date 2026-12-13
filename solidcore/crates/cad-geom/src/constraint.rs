@@ -279,6 +279,15 @@ pub fn point_on_circle<T: Num>(p: V<T>, a: V<T>, b: V<T>, c: V<T>) -> [T; 2] {
     [h, (d - n.scale(h)).len() - (a - center).len()]
 }
 
+/// Signed distance of `m` from the perpendicular bisector plane of `s` and `e`:
+/// `(m - (s + e) / 2) · unit(e - s)`. Zero holds a 3-point arc's through-point centered
+/// between its ends, removing its slide along the circle without changing the circle.
+pub fn arc_midpoint<T: Num>(s: V<T>, m: V<T>, e: V<T>) -> T {
+    let chord = e - s;
+    let mid = (s + e).scale(T::num(0.5));
+    (m - mid).dot(unit(chord))
+}
+
 /// Signed point-to-plane distance for a unit `normal`.
 pub fn plane_distance<T: Num>(p: V<T>, origin: V<T>, normal: V<T>) -> T {
     (p - origin).dot(normal)
@@ -338,17 +347,19 @@ pub enum NoCorner {
 /// says where a slight turn is reported as one straight line.
 const NO_CORNER: f64 = 1e-6;
 
-/// The arc of radius `radius` that rounds the corner at `corner` between the segments running to
-/// `far_a` and `far_b`, tangent to both: its end on the first segment, its middle point and its
-/// end on the second, and the length each segment loses. With θ the angle between the segments
-/// at the corner, each loses `radius` / tan(θ/2), and the centre is `radius` / sin(θ/2) from the
-/// corner along the bisector. The arc lies in the plane of the two segments.
-pub fn corner_round(
+struct CornerRound {
+    arc: [[f64; 3]; 3],
+    setback: f64,
+    leg_a: f64,
+    leg_b: f64,
+}
+
+fn corner_round_with_legs(
     corner: V<f64>,
     far_a: V<f64>,
     far_b: V<f64>,
     radius: f64,
-) -> Result<([[f64; 3]; 3], f64), NoCorner> {
+) -> Result<CornerRound, NoCorner> {
     let (a, b) = (far_a - corner, far_b - corner);
     let (la, lb) = (a.len(), b.len());
     // A segment shorter than 1e-12 has no direction, the floor `unit` divides by.
@@ -378,10 +389,56 @@ pub fn corner_round(
         (corner + v.scale(setback)).xyz(),
     ];
     if setback.is_finite() && arc.iter().flatten().all(|x| x.is_finite()) {
-        Ok((arc, setback))
+        Ok(CornerRound {
+            arc,
+            setback,
+            leg_a: la,
+            leg_b: lb,
+        })
     } else {
         Err(NoCorner::OutOfRange)
     }
+}
+
+/// The arc of radius `radius` that rounds the corner at `corner` between the segments running to
+/// `far_a` and `far_b`, tangent to both: its end on the first segment, its middle point and its
+/// end on the second, and the length each segment loses. With θ the angle between the segments
+/// at the corner, each loses `radius` / tan(θ/2), and the centre is `radius` / sin(θ/2) from the
+/// corner along the bisector. The arc lies in the plane of the two segments.
+pub fn corner_round(
+    corner: V<f64>,
+    far_a: V<f64>,
+    far_b: V<f64>,
+    radius: f64,
+) -> Result<([[f64; 3]; 3], f64), NoCorner> {
+    let CornerRound { arc, setback, .. } = corner_round_with_legs(corner, far_a, far_b, radius)?;
+    Ok((arc, setback))
+}
+
+/// [`corner_round`], returning [`NoCorner::OutOfRange`] when either leg `[corner, far_a]` or
+/// `[corner, far_b]` is too short to trim back by the fillet's setback.
+pub fn corner_round_fit(
+    corner: V<f64>,
+    far_a: V<f64>,
+    far_b: V<f64>,
+    radius: f64,
+) -> Result<([[f64; 3]; 3], f64), NoCorner> {
+    let CornerRound {
+        arc,
+        setback,
+        leg_a,
+        leg_b,
+    } = corner_round_with_legs(corner, far_a, far_b, radius)?;
+    if setback >= leg_a || setback >= leg_b {
+        return Err(NoCorner::OutOfRange);
+    }
+    Ok((arc, setback))
+}
+
+/// Whether two 3D points lie strictly farther apart than `min_dist`, and finite.
+pub fn distinct_points(a: V<f64>, b: V<f64>, min_dist: f64) -> bool {
+    let d = (a - b).len();
+    d.is_finite() && d > min_dist
 }
 
 /// Three points spaced a third of a turn apart on an orthonormal circle frame.
@@ -472,6 +529,23 @@ pub mod values {
         Ok((arc.map(|[x, y, z]| Vec3::new(x, y, z)), setback))
     }
 
+    /// [`corner_round`], returning [`NoCorner::OutOfRange`] when either leg is no longer than the
+    /// required setback.
+    pub fn corner_round_fit(
+        corner: Vec3,
+        far_a: Vec3,
+        far_b: Vec3,
+        radius: f64,
+    ) -> Result<([Vec3; 3], f64), NoCorner> {
+        let (arc, setback) = super::corner_round_fit(of(corner), of(far_a), of(far_b), radius)?;
+        Ok((arc.map(|[x, y, z]| Vec3::new(x, y, z)), setback))
+    }
+
+    /// Whether `a` and `b` are finite and strictly farther apart than `min_dist`.
+    pub fn distinct_points(a: Vec3, b: Vec3, min_dist: f64) -> bool {
+        super::distinct_points(of(a), of(b), min_dist)
+    }
+
     /// The three solver operands of a 2D arc's circle through its sketch frame.
     pub fn arc_circle_points(c: [f64; 2], start: [f64; 2], plane: &Plane) -> [Vec3; 3] {
         super::frame_arc_circle_points(
@@ -499,5 +573,92 @@ pub mod values {
             [point.x, point.y],
         );
         Vec3::new(x, y, z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arc_midpoint_vanishes_on_chord_bisector_and_gives_signed_offset() {
+        let s = V::<f64>::of([0.0, 0.0, 0.0]);
+        let e = V::<f64>::of([6.0, 8.0, 0.0]);
+        let m_mid = V::<f64>::of([3.0 - 4.0, 4.0 + 3.0, 2.5]);
+        assert!(arc_midpoint(s, m_mid, e).abs() < 1e-12);
+
+        let dir = unit(e - s);
+        let m_plus = m_mid + dir.scale(1.75);
+        assert!((arc_midpoint(s, m_plus, e) - 1.75).abs() < 1e-12);
+        let m_minus = m_mid - dir.scale(2.25);
+        assert!((arc_midpoint(s, m_minus, e) + 2.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn arc_midpoint_dual_derivatives_match_central_differences() {
+        let pts = [[1.2, -0.7, 3.4], [2.8, 1.9, -0.5], [5.1, 2.3, 4.6]];
+        let v_dual = |k: usize| {
+            let p = pts[k];
+            V {
+                x: Dual::var(p[0], 3 * k),
+                y: Dual::var(p[1], 3 * k + 1),
+                z: Dual::var(p[2], 3 * k + 2),
+            }
+        };
+        let dual = arc_midpoint(v_dual(0), v_dual(1), v_dual(2));
+        let plain = arc_midpoint(
+            V::<f64>::of(pts[0]),
+            V::<f64>::of(pts[1]),
+            V::<f64>::of(pts[2]),
+        );
+        assert!((dual.v - plain).abs() < 1e-12);
+
+        let h = 1e-7;
+        for k in 0..3 {
+            for axis in 0..3 {
+                let mut plus = pts;
+                let mut minus = pts;
+                plus[k][axis] += h;
+                minus[k][axis] -= h;
+                let fd = (arc_midpoint(
+                    V::<f64>::of(plus[0]),
+                    V::<f64>::of(plus[1]),
+                    V::<f64>::of(plus[2]),
+                ) - arc_midpoint(
+                    V::<f64>::of(minus[0]),
+                    V::<f64>::of(minus[1]),
+                    V::<f64>::of(minus[2]),
+                )) / (2.0 * h);
+                assert!(
+                    (dual.d[3 * k + axis] - fd).abs() < 1e-8,
+                    "k={k} axis={axis}: {} vs {fd}",
+                    dual.d[3 * k + axis]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn corner_round_fit_and_distinct_points_enforce_leg_and_distance_bounds() {
+        let corner = V::<f64>::of([0.0, 0.0, 0.0]);
+        let far_a = V::<f64>::of([10.0, 0.0, 0.0]);
+        let far_b = V::<f64>::of([0.0, 10.0, 0.0]);
+        let (arc, setback) = corner_round_fit(corner, far_a, far_b, 3.0).expect("fits");
+        assert!((setback - 3.0).abs() < 1e-12);
+        assert!((arc[0][0] - 3.0).abs() < 1e-12 && (arc[2][1] - 3.0).abs() < 1e-12);
+
+        // Setback equal to or larger than a leg is rejected as OutOfRange.
+        assert_eq!(
+            corner_round_fit(corner, far_a, far_b, 10.0),
+            Err(NoCorner::OutOfRange)
+        );
+        assert_eq!(
+            corner_round_fit(corner, far_a, far_b, 12.0),
+            Err(NoCorner::OutOfRange)
+        );
+
+        assert!(distinct_points(corner, V::of([0.0, 0.0, 1e-5]), 1e-6));
+        assert!(!distinct_points(corner, V::of([0.0, 0.0, 1e-7]), 1e-6));
+        assert!(!distinct_points(corner, V::of([f64::NAN, 0.0, 0.0]), 1e-6));
     }
 }
