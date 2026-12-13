@@ -28,6 +28,8 @@ fn a_hole_a_ten_thousandth_wide_revolved_far_from_the_origin_passes_the_check() 
         (far, along, 0.0003),
         (Vec3::new(-200_000.0, 100_000.0, 7.0), down, 0.0001),
         (Vec3::new(-200_000.0, 100_000.0, 7.0), along, 0.000_15),
+        // the issue's same part one step along
+        (far, down, 0.001),
         // a hole wide enough to have been built before
         (far, down, 0.01),
     ];
@@ -57,5 +59,5 @@ fn a_hole_a_ten_thousandth_wide_revolved_far_from_the_origin_passes_the_check() 
             }
         }
     }
-    assert!(bad.is_empty(), "{} of 18:\n{}", bad.len(), bad.join("\n"));
+    assert!(bad.is_empty(), "{} of {}:\n{}", bad.len(), 2 * rows.len(), bad.join("\n"));
 }
