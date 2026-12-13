@@ -51,6 +51,9 @@ const TRIG_INTERVALS: usize = 256;
 /// The half width, in radians, below which [`trig_roots`] gives an interval up as undecided.
 const TRIG_WIDTH: f64 = 1.0e-10;
 
+/// The operation a cancellation found while the roots are isolated is reported in.
+const OP_ROOTS: &str = "blend::fillet_executive::session::support_plan::trig_roots";
+
 /// Whether the face beyond a smooth edge lies on the surface of the face rolled off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransferKind {
@@ -221,13 +224,17 @@ type Roots = Option<Vec<Point3>>;
 
 /// The points of `locus` on the plane or cylinder `on`, or `None` where they cannot be
 /// certified (the locus lies in it, or touches it).
-fn locus_roots(locus: &Locus, on: &BlendQuadric, tol: f64) -> Roots {
-    match (locus, on.kind) {
+///
+/// # Errors
+///
+/// A cancellation ([`trig_roots`]).
+fn locus_roots(k: &Kernel, locus: &Locus, on: &BlendQuadric, tol: f64) -> Result<Roots> {
+    Ok(match (locus, on.kind) {
         (Locus::Line { origin, dir }, QuadricKind::Plane) => {
             let slope = on.dir.dot(*dir);
             let gap = on.dir.dot(on.point - *origin);
             if slope.abs() <= DIR_TOL {
-                return (gap.abs() > tol).then(Vec::new);
+                return Ok((gap.abs() > tol).then(Vec::new));
             }
             Some(vec![*origin + *dir * (gap / slope)])
         }
@@ -237,11 +244,11 @@ fn locus_roots(locus: &Locus, on: &BlendQuadric, tol: f64) -> Roots {
             let (qa, qb) = (wd.dot(wd), 2.0 * w0.dot(wd));
             let qc = w0.dot(w0) - on.radius * on.radius;
             if qa <= DIR_TOL * DIR_TOL {
-                return ((w0.length() - on.radius).abs() > tol).then(Vec::new);
+                return Ok(((w0.length() - on.radius).abs() > tol).then(Vec::new));
             }
             let disc = qb * qb - 4.0 * qa * qc;
             if disc < 0.0 {
-                return Some(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             let root = disc.sqrt();
             // the stable pair: the larger root first, the other from the product
@@ -257,11 +264,11 @@ fn locus_roots(locus: &Locus, on: &BlendQuadric, tol: f64) -> Roots {
             let d = on.dir.dot(on.point - *origin);
             let r2 = ca * ca + cb * cb;
             if r2.sqrt() <= tol * DIR_TOL {
-                return (d.abs() > tol).then(Vec::new);
+                return Ok((d.abs() > tol).then(Vec::new));
             }
             let q = r2 - d * d;
             if q < 0.0 {
-                return Some(Vec::new());
+                return Ok(Some(Vec::new()));
             }
             let s = q.sqrt();
             let at = |cos: f64, sin: f64| *origin + *a * cos + *b * sin;
@@ -282,16 +289,15 @@ fn locus_roots(locus: &Locus, on: &BlendQuadric, tol: f64) -> Roots {
                 0.5 * (pa.dot(pa) - pb.dot(pb)),
                 pa.dot(pb),
             ];
-            let angles = trig_roots(h)?;
-            Some(
+            trig_roots(k, h)?.map(|angles| {
                 angles
                     .into_iter()
                     .map(|t| *origin + *a * det::cos(t) + *b * det::sin(t))
-                    .collect(),
-            )
+                    .collect()
+            })
         }
         _ => None,
-    }
+    })
 }
 
 /// `h0 + h1 cos t + h2 sin t + h3 cos 2t + h4 sin 2t` and its derivative at `t`.
@@ -310,14 +316,21 @@ fn trig_eval(h: [f64; 5], t: f64) -> (f64, f64) {
 /// interval holds no root where the value at its middle exceeds the bound of the derivative
 /// times its half width, and exactly one where the derivative keeps its sign (its value at
 /// the middle exceeds the bound of the second derivative times the half width) and the values
-/// at its ends differ in sign. A root that is not simple is not certified.
-fn trig_roots(h: [f64; 5]) -> Option<Vec<f64>> {
+/// at its ends differ in sign. A root that is not simple is not certified. Each interval
+/// taken up and each step of a bisection polls the kernel's cancellation: the bound on the
+/// intervals held at once does not bound how many are looked at.
+///
+/// # Errors
+///
+/// A cancellation.
+fn trig_roots(k: &Kernel, h: [f64; 5]) -> Result<Option<Vec<f64>>> {
     let [_, h1, h2, h3, h4] = h;
     let first = h1.abs() + h2.abs() + 2.0 * (h3.abs() + h4.abs());
     let second = h1.abs() + h2.abs() + 4.0 * (h3.abs() + h4.abs());
     let mut roots = Vec::new();
     let mut stack = vec![(-std::f64::consts::PI, std::f64::consts::PI)];
     while let Some((lo, hi)) = stack.pop() {
+        k.check_cancelled(OP_ROOTS)?;
         let (mid, half) = (0.5 * (lo + hi), 0.5 * (hi - lo));
         let (value, slope) = trig_eval(h, mid);
         if value.abs() > first * half {
@@ -326,7 +339,7 @@ fn trig_roots(h: [f64; 5]) -> Option<Vec<f64>> {
         if slope.abs() > second * half {
             let (at_lo, at_hi) = (trig_eval(h, lo).0, trig_eval(h, hi).0);
             if at_lo == 0.0 || at_hi == 0.0 {
-                return None;
+                return Ok(None);
             }
             if (at_lo < 0.0) == (at_hi < 0.0) {
                 continue;
@@ -334,6 +347,7 @@ fn trig_roots(h: [f64; 5]) -> Option<Vec<f64>> {
             // monotone with a sign change: bisection to the last bit that moves
             let (mut a, mut b) = (lo, hi);
             for _ in 0..200 {
+                k.check_cancelled(OP_ROOTS)?;
                 let m = 0.5 * (a + b);
                 if m <= a || m >= b {
                     break;
@@ -348,12 +362,12 @@ fn trig_roots(h: [f64; 5]) -> Option<Vec<f64>> {
             continue;
         }
         if half < TRIG_WIDTH || stack.len() + 2 > TRIG_INTERVALS {
-            return None;
+            return Ok(None);
         }
         stack.push((lo, mid));
         stack.push((mid, hi));
     }
-    Some(roots)
+    Ok(Some(roots))
 }
 
 /// The face's plane or cylinder with its surface's normal.
@@ -659,7 +673,7 @@ impl Reader<'_, '_> {
             let Some(locus) = edge_locus(self.k, b, e, rolling, self.tol)? else {
                 return Ok(None);
             };
-            let Some(centres) = locus_roots(&locus, on, self.tol) else {
+            let Some(centres) = locus_roots(self.k, &locus, on, self.tol)? else {
                 return Ok(None);
             };
             let edge_tol = edge::tolerance(b, e)?.max(CURVE_TOL);
@@ -1109,7 +1123,7 @@ fn walk_from(
                 dir: tangent,
                 ..BlendQuadric::default()
             };
-            if let Some(centres) = locus_roots(&spine.locus, &plane, tol) {
+            if let Some(centres) = locus_roots(reader.k, &spine.locus, &plane, tol)? {
                 for centre in centres {
                     if let Some(advance) = behind.advance(start, centre) {
                         if advance > 0.0 && advance < far_advance {
@@ -1803,6 +1817,41 @@ mod tests {
             assert!(on_edge.distance(Point3::new(9.0, c.centre.y, 30.0)) < 1e-12);
             assert!((c.advance - (c.centre.y - 10.0)).abs() < 1e-12, "{c:?}");
         }
+    }
+
+    /// The root isolation polls the kernel's cancellation: cancelled from its `n`-th poll on,
+    /// it stops with the cancellation for every `n` up to the polls a whole search makes, and
+    /// never returns fewer roots.
+    #[test]
+    fn the_root_isolation_stops_on_a_cancellation() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        // 0.1 + cos t + 0.5 sin t + 0.3 cos 2t + 0.2 sin 2t
+        let h = [0.1, 1.0, 0.5, 0.3, 0.2];
+        let roots = trig_roots(&k, h).unwrap().unwrap();
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        for &t in &roots {
+            assert!(trig_eval(h, t).0.abs() < 1e-14, "{t}");
+        }
+        let (mut stopped, mut finished) = (0, false);
+        for n in 1..100_000_u64 {
+            k.cancel = Some(CancelToken::after_polls(n));
+            match trig_roots(&k, h) {
+                Err(e) => {
+                    assert!(matches!(e, SolidError::Cancelled { .. }), "{n}: {e:?}");
+                    stopped += 1;
+                }
+                Ok(found) => {
+                    // every poll of the search came before the token's `n`-th
+                    assert_eq!(found.as_deref(), Some(roots.as_slice()), "{n}");
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        // a search of this polynomial looks at tens of intervals and bisects twice
+        assert!(finished && stopped > 100, "{stopped} searches stopped");
     }
 
     /// The end face square to the strip: `r_e = 1 / (5/13 + sqrt 2)`, `r1 = 1 / (5/13 + 1 /
