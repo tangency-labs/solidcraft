@@ -22,7 +22,9 @@ pub enum Family {
     Boolean,
     /// Fillets and chamfers.
     Blend,
-    /// Shells, thickening, face offsets and moves, drafts.
+    /// Shells, thickening, face offsets and moves, drafts; and surface extensions (Surface
+    /// Extend, and the sheet ends Midsurface carries with it), which move a face's edges out
+    /// along its surface ([`crate::extend_surface`]).
     Offset,
     /// Splits.
     Split,
@@ -194,8 +196,14 @@ thread_local! {
 /// Marks `op`'s family used on this thread ([`crate::which`] calls it for every operation it routes).
 pub(crate) fn mark(op: OpKind) {
     if let Some(family) = Family::of(op) {
-        USED.with(|u| u.set(u.get() | family.bit()));
+        mark_family(family);
     }
+}
+
+/// Marks `family` used on this thread, for an operation numbered with it that the router does
+/// not route by an [`OpKind`] ([`crate::extend_surface`]).
+pub(crate) fn mark_family(family: Family) {
+    USED.with(|u| u.set(u.get() | family.bit()));
 }
 
 /// The families used on this thread since the last call, and starts over.
@@ -267,6 +275,19 @@ mod tests {
         assert_eq!(used.families().collect::<Vec<_>>(), vec![Family::Boolean, Family::Blend]);
         assert_eq!(tag(used), vec![("boolean", version(Family::Boolean)), ("blend", version(Family::Blend))]);
         assert!(take_used().is_empty());
+    }
+
+    /// A surface extension is numbered with the offset family: a change to what it makes adds an
+    /// `offset-` file to `result_versions/pending/`.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_surface_extension_marks_the_offset_family() {
+        use solidcraft_kernel_api::record::Vec3;
+        let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let _ = take_used();
+        let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
+        let _ = crate::extend_surface(&sheet, &[], &opts);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
 
     #[test]
