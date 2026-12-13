@@ -91,3 +91,35 @@ fn a_thinned_model_another_build_saved_is_never_kept_as_this_builds() {
     scripted.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(volumes(&scripted), volumes(&s), "this build's model, not the other build's");
 }
+
+/// A design opened as another build's saved model and rebuilt on another kernel (Preferences'
+/// Kernel) is built anew there, and its rebuild beside the window starts again on that kernel:
+/// the one that ran on the kernel before never brings its model or the saved one back over it.
+#[test]
+fn a_rebuild_on_another_kernel_starts_the_rebuild_beside_the_window_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 30})).unwrap();
+    let mut other = Session::default();
+    other.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 20, "height": 40})).unwrap();
+    let mut differs = s.model.saved(&s.doc).unwrap();
+    differs.bodies = other.model.saved(&other.doc).unwrap().bodies;
+    let path = with_stale_model(dir.path(), "other.sc", &s.doc, &differs);
+
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "that build's model is rebuilt beside the window");
+    assert_eq!(volumes(&opened), volumes(&other), "shown as that build saved it");
+    let before = opened.recheck.clone().unwrap();
+
+    opened.rebuild_on_kernel();
+    assert_eq!(volumes(&opened), volumes(&s), "built anew");
+    let again = opened.recheck.clone().expect("the rebuild beside the window starts again");
+    assert!(!std::sync::Arc::ptr_eq(&before, &again), "not the one that ran on the kernel before");
+    let features = opened.doc.features.len();
+    opened.settle_recheck(true);
+    assert!(!opened.rechecking());
+    assert_eq!(volumes(&opened), volumes(&s), "the rebuild built anew is kept");
+    assert_eq!(opened.doc.features.len(), features, "no saved body is brought back over it");
+    crate::wait_for_kept_designs();
+}
