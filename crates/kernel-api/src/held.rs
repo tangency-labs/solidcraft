@@ -562,6 +562,17 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     fn prove(&self, _faces: Option<&[u64]>) -> Option<Result<Vec<(u64, Certainty)>, BackendError>> {
         None
     }
+
+    /// For each of `edges` (its [`HeldTopology`] ids, in order), whether its two faces meet
+    /// within `angle` radians (in `(0, π/2)`) all along it, exactly: `Some(true)` a smooth join
+    /// (a fillet's boundary, a plane tangent to a cylinder), `Some(false)` a crease somewhere along
+    /// it (or a cusp, or an edge with other than two uses), `None` one the kernel leaves
+    /// undecided, which is then not taken as smooth. A fillet or chamfer asks it of the edges
+    /// picked, to refuse rounding a join with nothing to round. `None`: the router reads the
+    /// record's.
+    fn edges_within(&self, _edges: &[u64], _angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        None
+    }
 }
 
 /// A kernel whose bodies the router holds in their own form ([`HeldBody`]), object-safe, so the
@@ -865,6 +876,15 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     /// working tolerance when not positive): one body, a solid when the faces close up, held by
     /// this kernel, with its history over `bodies`. `None`: the router runs solidcore's.
     fn stitch(&self, _bodies: &[&dyn HeldBody], _tol: f64) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `bodies` (two or more, all this kernel's, each apart from the others: no two meet or
+    /// touch) as one body of several pieces, nothing merged or cut: every face is a face of one
+    /// of them, as it was. Held by this kernel, with its history over `bodies` (each face from
+    /// the face of the piece it is). A pattern of separate copies or a grid of cells is joined
+    /// this way. `None`: the router runs solidcore's.
+    fn join_pieces(&self, _bodies: &[&dyn HeldBody]) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 

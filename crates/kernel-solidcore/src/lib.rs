@@ -178,6 +178,7 @@ pub mod ops;
 #[cfg(test)]
 mod outline_tests;
 mod par;
+mod pull_side;
 #[cfg(test)]
 mod split_cone_tests;
 #[cfg(test)]
