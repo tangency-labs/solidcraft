@@ -1176,3 +1176,21 @@ fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
         }
     }
 }
+
+/// A plate stood on its edge by a turn of 90 degrees has an up of about 6e-17 on one face and
+/// -6e-17 on the other. Recognize chose the start face by which was more up, so the same plate,
+/// turned by -90 or by 270 degrees, was read from its upper face or from its lower: its reference
+/// surface at y = 2 or at y = 0. Equal to rounding, they are alike: the face most along y is the start.
+#[test]
+fn a_plate_turned_up_on_its_edge_has_the_same_reference_surface_however_it_was_turned() {
+    let surface = |angle: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [1, 0, 0], "angle": angle}));
+        let c = recognize(&s, "Plate", TEST, &[], &[]).unwrap_or_else(|e| panic!("{angle}: {e}"));
+        let place = c.places.first().copied().unwrap_or_else(|| panic!("{angle}: no panel"));
+        (place.shift.y, place.z.y)
+    };
+    let (up, down) = (surface("-90 deg"), surface("270 deg"));
+    assert!((up.0 - down.0).abs() < 1e-9 && (up.1 - down.1).abs() < 1e-9, "-90 deg: {up:?}, 270 deg: {down:?}");
+}

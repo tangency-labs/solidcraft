@@ -1690,7 +1690,12 @@ fn read_surfaces(
                 if (ax - ay).abs() > 1e-9 * ax.max(ay) {
                     ax.total_cmp(&ay)
                 } else {
-                    facing(x).partial_cmp(&facing(y)).unwrap_or(std::cmp::Ordering::Equal)
+                    // Each in turn, a number as far from the other as rounding allows: a plate
+                    // stood on its edge by a turn of 90 degrees has an up of about 6e-17 on one side
+                    // and -6e-17 on the other, which is not a side facing more up.
+                    let (a, b) = (facing(x), facing(y));
+                    let alike = |u: &f64, v: &f64, i: usize| (u - v).abs() <= if i < 3 { 1e-9 } else { tol };
+                    a.iter().zip(&b).enumerate().find(|(i, (u, v))| !alike(u, v, *i)).map_or(std::cmp::Ordering::Equal, |(_, (u, v))| u.total_cmp(v))
                 }
             };
             (0..count).filter_map(|f| thin(f).map(|d| (f, d))).max_by(|x, y| larger(x.0, y.0))
