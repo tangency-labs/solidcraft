@@ -956,7 +956,7 @@ corner where the far rail runs over such a rim, the end is built as a corner of 
 Where a continued curved end face cuts the strip into more than two pieces, the one piece
 holding the end's section is kept. A chamfer a hair narrower than the floor, leaving a sliver
 below the tolerance, stays refused. Test: `blend_room.rs`
-`a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall` (#24779).
+`a_concave_chamfer_as_wide_as_its_floor_ends_flush_with_the_outer_wall`.
 Other concave hanging-cliff overflows, rounds among them, remain refused. Convex overflow still moves the sharp edge.
 
 ### 3.5 Refusals name the size that fits
