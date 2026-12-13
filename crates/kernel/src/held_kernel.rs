@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use solidcraft_kernel_api::HeldKernel;
 pub use solidcraft_kernel_api::asked::{Counts, Fallback, bypassed, counts, fallback, fallbacks, register, route, with, with_fallback};
+/// What a composition root hears of each operation asked of a registered kernel, by feature.
+pub use solidcraft_kernel_api::asked::{FeatureScope, OpEvent, OpSink, Outcome, feature_scope, set_op_sink};
 use solidcraft_kernel_api::route::Route;
 
 /// The environment variable that names the kernel a run asks first, as for the loopback and

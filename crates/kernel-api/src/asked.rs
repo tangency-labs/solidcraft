@@ -10,7 +10,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::HeldKernel;
 use crate::route::Route;
@@ -216,14 +216,77 @@ static COUNTS: Mutex<BTreeMap<(String, String), Counts>> = Mutex::new(BTreeMap::
 
 /// Counts one ask of `kernel` for operation `op` and its outcome.
 pub fn counted(op: &str, kernel: &str, outcome: Outcome) {
-    let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
-    match outcome {
-        Outcome::Made => c.made += 1,
-        Outcome::Declined => c.declined += 1,
-        Outcome::Failed => c.failed += 1,
-        Outcome::NotHeld => c.not_held += 1,
-        Outcome::Imported => c.imported += 1,
+    {
+        let mut all = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let c = all.entry((op.to_owned(), kernel.to_owned())).or_default();
+        match outcome {
+            Outcome::Made => c.made += 1,
+            Outcome::Declined => c.declined += 1,
+            Outcome::Failed => c.failed += 1,
+            Outcome::NotHeld => c.not_held += 1,
+            Outcome::Imported => c.imported += 1,
+        }
+    }
+    if let Some(sink) = OP_SINK.get() {
+        FEATURE.with(|f| sink(&OpEvent { feature: f.borrow().as_deref(), op, kernel, outcome }));
+    }
+}
+
+/// One operation the route asked of a registered kernel and what came of it, as the op sink
+/// receives it ([`set_op_sink`]), the moment it is counted ([`counted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpEvent<'a> {
+    /// The feature being built on this thread when it was asked ([`feature_scope`]), if any. Work
+    /// a feature hands to other threads is reported without one.
+    pub feature: Option<&'a str>,
+    /// The operation, as the counts name it (`fillet`, `boolean`, `join pieces`).
+    pub op: &'a str,
+    /// The kernel asked, by name.
+    pub kernel: &'a str,
+    /// What it did: made it, or solidcore ran it and why ([`Outcome`]).
+    pub outcome: Outcome,
+}
+
+/// Where each operation asked of a registered kernel is reported ([`set_op_sink`]).
+pub type OpSink = Box<dyn Fn(&OpEvent<'_>) + Send + Sync>;
+
+static OP_SINK: OnceLock<OpSink> = OnceLock::new();
+
+thread_local! {
+    static FEATURE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Reports every operation asked of a registered kernel to `sink` from now on, with the feature
+/// it was asked for: for a composition root that keeps a log of which kernel made what (writing
+/// it is the sink's business; nothing in the tree writes one). Set once per program: a second
+/// sink is refused.
+///
+/// # Errors
+/// A sink was set already.
+pub fn set_op_sink(sink: OpSink) -> Result<(), String> {
+    OP_SINK.set(sink).map_err(|_| "an operation sink is set already".to_owned())
+}
+
+/// The feature named `name` is being built on this thread until the returned guard drops: the
+/// operations asked meanwhile are reported with it ([`OpEvent::feature`]). Nothing is kept when no
+/// op sink is set ([`set_op_sink`]), so a build without one pays nothing for it.
+pub fn feature_scope(name: &str) -> FeatureScope {
+    if OP_SINK.get().is_none() {
+        return FeatureScope(None);
+    }
+    FeatureScope(Some(FEATURE.with(|f| f.borrow_mut().replace(name.to_owned()))))
+}
+
+/// The feature reported before a [`feature_scope`], back when the scope ends, even when the
+/// feature's build panics.
+#[must_use = "the feature is reported only while the scope lives"]
+pub struct FeatureScope(Option<Option<String>>);
+
+impl Drop for FeatureScope {
+    fn drop(&mut self) {
+        if let Some(before) = self.0.take() {
+            FEATURE.with(|f| *f.borrow_mut() = before);
+        }
     }
 }
 
@@ -390,5 +453,47 @@ mod tests {
         assert_eq!(fallback(), Fallback::Solidcore);
         with_fallback(Fallback::Refuse, || assert_eq!(fallback(), Fallback::Refuse));
         assert_eq!(fallback(), Fallback::Solidcore, "the thread's policy comes back");
+    }
+
+    /// Once an op sink is set, each counted operation reaches it with the feature whose scope
+    /// is open on its thread (none outside one, the earlier one back when a scope ends); a
+    /// second sink is refused.
+    #[test]
+    fn an_op_sink_hears_each_operation_with_its_feature() {
+        let heard: Arc<Mutex<Vec<(Option<String>, Outcome)>>> = Arc::default();
+        let into = heard.clone();
+        let sink: OpSink = Box::new(move |e: &OpEvent<'_>| {
+            if e.op.starts_with("asked::tests sink") {
+                into.lock().unwrap().push((e.feature.map(str::to_owned), e.outcome));
+            }
+        });
+        // Another test may have set it in this process: then this one's checks still hold.
+        if set_op_sink(sink).is_err() {
+            return;
+        }
+        assert!(set_op_sink(Box::new(|_: &OpEvent<'_>| {})).is_err(), "one sink per program");
+        counted("asked::tests sink a", "probe", Outcome::Made);
+        {
+            let _outer = feature_scope("Fillet1");
+            counted("asked::tests sink b", "probe", Outcome::Declined);
+            {
+                let _inner = feature_scope("Shell2");
+                counted("asked::tests sink c", "probe", Outcome::NotHeld);
+            }
+            counted("asked::tests sink d", "probe", Outcome::Failed);
+        }
+        counted("asked::tests sink e", "probe", Outcome::Made);
+        let feature = |f: &str| Some(f.to_owned());
+        let got = heard.lock().unwrap().clone();
+        assert_eq!(
+            got,
+            [
+                (None, Outcome::Made),
+                (feature("Fillet1"), Outcome::Declined),
+                (feature("Shell2"), Outcome::NotHeld),
+                (feature("Fillet1"), Outcome::Failed),
+                (None, Outcome::Made)
+            ]
+        );
     }
 }
