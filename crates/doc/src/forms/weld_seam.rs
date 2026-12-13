@@ -59,7 +59,7 @@ impl RefinedWeldSeam {
         }
         let a_ends = fitted_ends(document, first, &a, tolerances[0])?;
         let b_ends = fitted_ends(document, second, &b, tolerances[1])?;
-        use crate::kernel::form_curves::{RimPhase, reversed_rim_phase};
+        use crate::kernel::form_maths::{RimPhase, reversed_rim_phase};
         let phase = match reversed_rim_phase(&a_ends, &b_ends, super::weld_native::SEW_TOLERANCE) {
             RimPhase::Unique(phase) => phase,
             RimPhase::Missing => return Err(invalid("the two refined Form rims are not aligned")),
