@@ -69,6 +69,7 @@ pub mod history;
 pub mod hlr;
 pub mod import;
 pub mod import_records;
+pub mod kernel_case;
 pub mod lines;
 pub mod look;
 pub mod measure;
@@ -82,6 +83,7 @@ pub mod points;
 pub mod probe;
 pub mod profiles;
 pub mod projection;
+pub mod pull_side;
 pub mod query;
 pub mod refusals;
 pub mod regions;
@@ -105,18 +107,20 @@ pub use developables::{DevelopRefused, Developables, FlatEdge};
 pub use dxf::Dxf;
 pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
-pub use exchange::{Exchange, StepRefused};
+pub use exchange::{Exchange, RecordMarks, StepCrossing, StepRefused, ids_from_marks, set_step_crossing, step_crossing};
 pub use foot_blend::FootBlends;
 pub use held::{Certainty, Rigor};
 pub use held::{
-    EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh,
-    HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, StoredBody, Validity,
+    ChainAngles, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop,
+    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, RunOnColumn,
+    StoredBody, Validity,
 };
 pub use import::{
     FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind,
     LeftOut, StepImport, StepMetadata, StepNode,
 };
 pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
