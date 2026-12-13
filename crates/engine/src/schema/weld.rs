@@ -70,6 +70,24 @@ mod tests {
         let spans = s.doc.welds.last().unwrap().settings.spans.as_ref().unwrap();
         assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (2, 10., 40.));
     }
+    /// A fillet weld's face set on each half (#24180 W23): `face2` and size `h2` are saved.
+    #[test]
+    fn weld_create_saves_a_face_on_each_half_of_a_fillet() {
+        let mut s = Session::default();
+        let p = json!({"weld_type":"fillet","different_halves":true,"face":"convex","face2":"flat","size":{"z":6,"h":1,"h2":0.5},"size_by_leg":true});
+        s.execute("weld.create", &p).unwrap();
+        let saved = &s.doc.welds.last().unwrap().settings;
+        assert_eq!((saved.different_halves, saved.face2.as_deref(), saved.size.get("h2")), (true, Some("flat"), Some(&0.5)));
+        for invalid in [
+            json!({"weld_type":"fillet","different_halves":true,"face2":"unknown"}),
+            json!({"weld_type":"butt","face2":"flat"}),
+            json!({"weld_type":"butt","size":{"h":1,"h2":1}}),
+        ] {
+            let before = s.doc.clone();
+            assert!(matches!(s.execute("weld.create", &invalid), Err(crate::EngineError::BadParams { .. })), "{invalid}");
+            assert_eq!(s.doc, before);
+        }
+    }
     #[test]
     fn weld_schemas_match_keys_and_replies() {
         crate::schema::tests::assert_strict_keeps_todays_errors(&[
@@ -88,6 +106,7 @@ mod tests {
                 "different_halves",
                 "ends",
                 "face",
+                "face2",
                 "field_weld",
                 "filler",
                 "groove",
@@ -378,12 +397,16 @@ pub struct WeldCreateParams {
     /// backing strip, with a backing root). Default: empty.
     #[serde(default)]
     pub picks: Option<BTreeMap<String, Vec<WeldPickParams>>>,
-    /// Type-specific positive sizes: a,z,z1,z2,h,s,d,w,t,l,e (length expressions), n (unitless positive integer).
+    /// Type-specific positive sizes: a,z,z1,z2,h,h2,s,d,w,t,l,e (length expressions), n (unitless positive integer).
+    /// h2: a fillet's second half's face height, with different_halves.
     #[serde(default)]
     pub size: Option<BTreeMap<String, LengthExpr>>,
     /// Face: flat, convex or concave. Default: flat for butt/plug, convex otherwise.
     #[serde(default)]
     pub face: Option<String>,
+    /// A fillet's second half's face, with different_halves: flat, convex or concave. Default: face.
+    #[serde(default)]
+    pub face2: Option<String>,
     /// size by leg. Default: false.
     #[serde(default)]
     pub size_by_leg: Option<bool>,
@@ -415,7 +438,7 @@ pub struct WeldCreateParams {
     /// merge crossing. Default: true.
     #[serde(default)]
     pub merge_crossing: Option<bool>,
-    /// different halves. Default: false.
+    /// Each half of a fillet's face set on its own (face2, size h2). Default: false.
     #[serde(default)]
     pub different_halves: Option<bool>,
     /// field weld. Default: false.
