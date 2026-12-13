@@ -1775,4 +1775,93 @@ mod tests {
         }
         assert!(!b.editing_enabled());
     }
+
+    /// (solidcraft#29698) A hole across a surface's crease: the crease splits the face in
+    /// two, and each half has half the hole in its outline. The splitter read the hole's
+    /// curves, which its loop runs against, from the wrong end, and upstream refused the
+    /// iso segment from the outline to the hole, so no face was made. On a roof
+    /// `z = 0.4 min(u, 1 - u)` over the unit square, each half is
+    /// `(0.45 * 0.9 - 0.2 * 0.4) * sqrt(1 + 0.4^2)`.
+    #[test]
+    fn a_hole_across_a_crease_leaves_half_of_it_in_each_face() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+
+        let net = (0..3)
+            .map(|i| {
+                (0..2)
+                    .map(|j| {
+                        let z = if i == 1 { 0.2 } else { 0.0 };
+                        CPoint::new(0.5 * f64::from(i), f64::from(j), z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let nl = NlSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let roof = Surface::from(BSplineSurface::from_nurb(nl, false));
+        let uv_line = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(Line::from_points(
+                Point3::new(a[0], a[1], 0.0),
+                Point3::new(b[0], b[1], 0.0),
+                2,
+            ))
+        };
+        let rect = |u0: f64, v0: f64, u1: f64, v1: f64| {
+            vec![
+                uv_line([u0, v0], [u1, v0]),
+                uv_line([u1, v0], [u1, v1]),
+                uv_line([u1, v1], [u0, v1]),
+                uv_line([u0, v1], [u0, v0]),
+            ]
+        };
+        let mut uv_curves = rect(0.05, 0.05, 0.95, 0.95);
+        // the hole: the square's curves in reverse order, each run against
+        uv_curves.extend(rect(0.3, 0.3, 0.7, 0.7).into_iter().rev());
+        let mut orientations = vec![OrientType::Same; 4];
+        orientations.extend([OrientType::Opposite; 4]);
+        let input = FaceCurvesInput {
+            loops: vec![4, 4],
+            curves_3d: None,
+            uv_curves: Some(uv_curves),
+            orientations,
+            loop_points: Vec::new(),
+        };
+        let ((faces, areas, failures), _) = with_brep(|k, b, fenv| {
+            let made = make_faces_with_curves(
+                k,
+                b,
+                None,
+                input,
+                roof,
+                &unit_box(),
+                OrientType::Same,
+                fenv,
+            )
+            .unwrap();
+            let areas: Vec<f64> = made
+                .faces
+                .iter()
+                .map(|&f| crate::mass::integrator::properties::face_area(k, b, f, 1e-10).unwrap())
+                .collect();
+            let check = crate::topology::brep::validation::soundness(k, b)
+                .unwrap()
+                .check;
+            let failures: Vec<String> = check.failures().map(|f| f.name.to_string()).collect();
+            (made.faces.len(), areas, failures)
+        });
+        assert_eq!(faces, 2, "{areas:?}");
+        assert!(failures.is_empty(), "{failures:?}");
+        let half = (0.45 * 0.9 - 0.2 * 0.4) * 1.16_f64.sqrt();
+        for area in areas {
+            assert!((area - half).abs() < 1e-9 * half, "{area} against {half}");
+        }
+    }
 }
