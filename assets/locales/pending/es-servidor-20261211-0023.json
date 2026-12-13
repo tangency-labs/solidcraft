@@ -1,0 +1,26 @@
+{
+  "es": {
+    "cmd.form.prototype.make_symmetric": "Hacer simétrica la forma",
+    "forms.symmetry.current": "Actual",
+    "forms.symmetry.detach_match": "Separa «Igualar borde» antes de usar esta herramienta.",
+    "forms.symmetry.face_picked": "Cara {face} de {body}",
+    "forms.symmetry.face_required": "Selecciona una cara plana en la vista.",
+    "forms.symmetry.help": "Los puntos se emparejan según la disposición de la jaula. El lado conservado se refleja sobre el otro, los puntos emparejados consigo mismos se mueven al plano y la simetría permanece activa en las ediciones posteriores. El lado positivo es aquel hacia el que apunta la normal del plano: +X, +Y o +Z para los planos propios del Form.",
+    "forms.symmetry.keep": "Conservar",
+    "forms.symmetry.keep_average": "Promedio de ambos",
+    "forms.symmetry.keep_negative": "Lado negativo",
+    "forms.symmetry.keep_positive": "Lado positivo",
+    "forms.symmetry.make_symmetric": "Hacer simétrico",
+    "forms.symmetry.make_symmetric_button": "Hacer simétrico…",
+    "forms.symmetry.mirror_plane": "Plano de simetría",
+    "forms.symmetry.named_plane": "Plano con nombre",
+    "forms.symmetry.other_plane": "Otro plano",
+    "forms.symmetry.pick_face": "Seleccionar cara",
+    "forms.symmetry.picked_face": "Cara plana",
+    "forms.symmetry.picking_face": "Dejar de seleccionar",
+    "forms.symmetry.unrefined_required": "Esta herramienta funciona con un Form sin refinar; úsala antes de refinar.",
+    "ui.drawing_parts_list.number": "Escribe un número de milímetros.",
+    "ui.drawing_parts_list.place": "Haz clic en la hoja para colocar la lista de piezas. Cerca de una esquina del marco, se ajusta a esa esquina.",
+    "ui.drawing_parts_list.renumber": "Todavía no se puede renumerar desde un dibujo."
+  }
+}
