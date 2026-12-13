@@ -558,6 +558,7 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let refused = match heal_selection(body, faces) {
         Ok(healed) => return Ok(healed),
         Err(e @ KernelError::Internal(_)) => return Err(e),
+        Err(e) if stopped() => return Err(e),
         Err(e) => e,
     };
     // Only a refusal asks the heals below, so no selection healed above changes. A refusal
@@ -1351,7 +1352,7 @@ fn heal_by_flat_cap(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let tol = body.size().max(1e-9) * 1e-6;
     let Some(s) = slab(&curves, &points, &beside_points, &extent, tol) else { return Ok(None) };
     let sides: Vec<crate::HalfSpace> = s.sides.iter().map(|(n, d)| crate::HalfSpace { n: Vec3::from(*n), d: *d }).collect();
-    let Ok((tool, side_of)) = crate::polyhedron::convex_polyhedron_sides(&sides) else { return Ok(None) };
+    let Ok((tool, side_of)) = crate::polyhedron::convex_polyhedron_sides(&sides) else { return none() };
     let result = match crate::boolean(body, &tool, crate::BoolOp::Cut) {
         Ok(Some(result)) => result,
         Err(e) if stopped() => return Err(e),
