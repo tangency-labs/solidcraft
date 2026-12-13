@@ -26,6 +26,7 @@ use crate::geom::vector2d::Vec2;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Vec3, PI};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::UNIT;
 use crate::query::tangent_edge::face_use_normal;
 use crate::topology::edgeuse::p1 as eu1;
@@ -271,9 +272,9 @@ pub enum PastCorner {
 /// straight`) is left at once: the continuation crosses out of its tangent plane, as a strip's
 /// side leaves a strip standing at an angle beside it. Otherwise `h`'s corner at `v` is read
 /// from its two edges there, `a` and `c`: in the frame of `a`'s one-sided leaving direction
-/// `t` and the direction `w = n x t` into `h` (turned to agree with the sense of `a`'s edge use
-/// binormal on `h`, which only fixes the side: a binormal evaluated at a C0 knot may read the
-/// span beyond), the corner spans the angles from 0 to `c`'s angle `C` in `(0, 2 pi)`, and `q`
+/// `t` and the direction `w = n x t` into `h` (on the side of `a` the face lies on: `a`'s edge
+/// use's tangent from inside the edge, turned about `n` the way the edge use's binormal on `h`
+/// turns its own; a tangent evaluated at a C0 knot may read the span beyond), the corner spans the angles from 0 to `c`'s angle `C` in `(0, 2 pi)`, and `q`
 /// at angle `Q` lies inside it when `straight < Q < C - straight`, along an edge of it within
 /// `straight` of 0 or of `C`, else outside. The directions are taken at `v` only: this says
 /// where the continuation starts out, not whether a curved face comes back across it further
@@ -370,7 +371,7 @@ fn corner_of(k: &Kernel, b: &mut Brep, h: FaceId, v: VertexId) -> Result<Option<
     let [a, c] = *edges.as_slice() else {
         return Ok(None);
     };
-    let Some((t, _)) = end_at(b, a, v)? else {
+    let Some((t, at_start)) = end_at(b, a, v)? else {
         return Ok(None);
     };
     let mut on_face = None;
@@ -386,15 +387,29 @@ fn corner_of(k: &Kernel, b: &mut Brep, h: FaceId, v: VertexId) -> Result<Option<
     let (Some(along), Some(other)) = (leaving(k, b, a, v)?, leaving(k, b, c, v)?) else {
         return Ok(None);
     };
+    // The side of `a` the face lies on: the binormal is the edge use's tangent turned about the
+    // face use normal, one way or the other as the face use goes; which way is read from the
+    // evaluation's own three directions. The tangent there is taken from one side of `t`, and at
+    // a knot where `a`'s curve kinks (a trimmed edge ending on it) that is the span past the
+    // edge: so the turn is applied to the edge use's tangent from inside the edge (`along`, the
+    // way the use runs), never compared with the evaluator's.
     let options = BinormalOptions::default();
     let eval = evaluate_binormal(k, b, eu, t, false, &options)?;
     let Ok(normal) = eval.face_normal.unitize() else {
         return Ok(None);
     };
-    let Ok(mut into) = normal.cross(along).unitize() else {
+    let turned = eval.face_normal.cross(eval.tangent).dot(eval.binormal);
+    if !turned.is_finite() || turned.abs() <= 0.0 {
+        return Ok(None);
+    }
+    // The use runs away from `v` where the edge starts there and the use goes with the edge, or
+    // the edge ends there and the use goes against it.
+    let away = at_start == (eu1::orientation(b, eu)? != OrientType::Opposite);
+    let use_tangent = if away { along } else { along * -1.0 };
+    let Ok(mut into) = normal.cross(use_tangent).unitize() else {
         return Ok(None);
     };
-    if into.dot(eval.binormal) < 0.0 {
+    if turned < 0.0 {
         into *= -1.0;
     }
     let mut turn = det::atan2(other.dot(into), other.dot(along));

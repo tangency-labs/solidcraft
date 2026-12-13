@@ -961,4 +961,125 @@ mod tests {
             Some(Error::Argument)
         );
     }
+
+    /// A closed side (a cylinder's rim, its one vertex at both ends) has no corner to run past:
+    /// at its own vertex it runs along; at another vertex (the other rim's) it is refused, as an
+    /// open side's foreign vertex is.
+    #[test]
+    fn a_closed_side_runs_along_at_its_own_vertex_only() {
+        let half = 0.5f64.to_radians();
+        let sheet = extrude(
+            &[Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: 0.0,
+                end: 2.0 * std::f64::consts::PI,
+            }],
+            [0.0, 0.0, 1.0],
+            20.0,
+            0.0,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap();
+        let (record, order) = sheet.to_record().unwrap();
+        let rim = edge_at(&sheet, &order, [0.0, 10.0, 0.0]);
+        let top = edge_at(&sheet, &order, [0.0, 10.0, 20.0]);
+        let [own, also] = record.edges[rim].vertices;
+        assert_eq!(own, also, "the rim is closed");
+        let foreign = record.edges[top].vertices[0] as usize;
+        assert_ne!(foreign, own as usize);
+        let face = record.edges[rim].uses[0].face as usize;
+        assert_eq!(
+            past_corner_ordered(&sheet, &order, rim, face, own as usize, half).unwrap(),
+            PastCorner::Along
+        );
+        match past_corner_ordered(&sheet, &order, rim, face, foreign, half) {
+            Err(Error::Refused { reason, .. }) => {
+                assert_eq!(reason, "a vertex that is not an end of the edge");
+            }
+            other => panic!("refused: {other:?}"),
+        }
+    }
+
+    /// A face round the corner whose edge ends there at a sharp kink of its own curve, the curve
+    /// running on past the edge: the prism on the triangle A (0, 0, 0), B (20, 0, 0), C (B + 10
+    /// along 135 degrees), its side A-B-C one degree-1 spline with its knot at B, the bottom
+    /// cap's two edges A-B and B-C each on that whole spline (over its parameters 0…1 and 1…2,
+    /// as a trimmed edge is). The cap's corner at B is 45 degrees; each of its two edges at B
+    /// continued past B (as a side of the wall standing on it) runs out of that corner. Read with
+    /// the curve's tangent from the span past B (135 degrees from the edge's own), the cap's
+    /// corner would turn over and take either continuation in. Both ways round the spline, so
+    /// the edge ending at B is read first once.
+    #[test]
+    fn a_corner_at_a_kink_of_its_edges_curve_is_read_inside_the_edge() {
+        let half = 0.5f64.to_radians();
+        let (s, c) = (det::sin(135f64.to_radians()), det::cos(135f64.to_radians()));
+        let (a, b, k) = (
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.0 + 10.0 * c, 10.0 * s, 0.0],
+        );
+        for reversed in [false, true] {
+            let (first, last) = if reversed { (k, a) } else { (a, k) };
+            let spline = Curve::Nurbs {
+                degree: 1,
+                points: [first, b, last].map(|p| [p[0], p[1], p[2], 1.0]).to_vec(),
+                knots: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+            };
+            let line = Curve::Line {
+                start: last,
+                end: first,
+            };
+            let prism = extrude(
+                &[spline, line],
+                [0.0, 0.0, 1.0],
+                10.0,
+                0.0,
+                DraftCorner::Curvature,
+                true,
+            )
+            .unwrap();
+            // The extrusion makes each span its own curve: the cap's two edges at B are put back
+            // on the whole spline, over the parameters they had.
+            let (mut record, _) = prism.to_record().unwrap();
+            let whole = solidcore_record::brep::Curve::Spline {
+                knots: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+                points: vec![first, b, last],
+            };
+            let mut moved = 0;
+            for e in &mut record.edges {
+                if let solidcore_record::brep::Curve::Spline { points, .. } = &e.curve {
+                    if points.iter().all(|p| p[2] == 0.0) {
+                        e.curve = whole.clone();
+                        moved += 1;
+                    }
+                }
+            }
+            assert_eq!(moved, 2);
+            let (cut, order) = Body::from_record(&record, true).unwrap();
+            let v = vertex_at(&record, b);
+            let mid = |p: [f64; 3], q: [f64; 3]| [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 0.0];
+            let cap_edge = edge_at(&cut, &order, mid(a, k));
+            let cap: Vec<u32> = record.edges[cap_edge].uses.iter().map(|u| u.face).collect();
+            for side in [
+                edge_at(&cut, &order, mid(a, b)),
+                edge_at(&cut, &order, mid(b, k)),
+            ] {
+                let wall = record.edges[side]
+                    .uses
+                    .iter()
+                    .map(|u| u.face)
+                    .find(|f| !cap.contains(f))
+                    .unwrap() as usize;
+                assert_eq!(
+                    past_corner_ordered(&cut, &order, side, wall, v, half).unwrap(),
+                    PastCorner::Leaves,
+                    "reversed {reversed}, side {side}"
+                );
+            }
+        }
+    }
 }

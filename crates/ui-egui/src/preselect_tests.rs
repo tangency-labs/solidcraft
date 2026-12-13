@@ -3848,11 +3848,16 @@ fn choose_in(h: &mut crate::scenario::Harness, row: &str, option: &str) {
 /// The open Extend window's own values: (distance, to object, type index, angle).
 fn extend_values(h: &crate::scenario::Harness) -> (String, bool, usize, String) {
     match &h.app.dialog {
-        Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { distance, to_object, mode, angle }), .. }) => {
+        Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { distance, to_object, mode, angle, .. }), .. }) => {
             (distance.clone(), *to_object, *mode, angle.clone())
         }
         other => panic!("the Extend window is open: {:?}", other.as_ref().map(|d| &d.kind)),
     }
+}
+
+/// Whether the open Extend window extends two faces at each other (Extent Type: Each Other).
+fn extend_each_other(h: &crate::scenario::Harness) -> bool {
+    matches!(&h.app.dialog, Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { each_other: true, .. }), .. }))
 }
 
 /// Sets the open Extend window's distance and angle, as typing them in their boxes does.
@@ -3978,10 +3983,10 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
     assert_eq!(crate::timeline::icon_of(&h.app.session.doc.features.last().unwrap().kind), "surface_extend");
 }
 
-/// Two faces extended at each other (#31078) keep that limit through their Extend window: the
-/// window has no input for it, so it shows Distance and sends `up_to: "each_other"` as stored,
-/// and OK on the unchanged window rebuilds the same feature (before, Distance's drop of a kept
-/// target sent `up_to: null` and asked for an extension by the stored distance). The issue's
+/// Two faces extended at each other (#31078) show that limit in their Extend window: Extent
+/// Type Each Other, no Distance field, `up_to: "each_other"` sent with no distance, and OK on the
+/// unchanged window rebuilds the same feature. Choosing Distance shows its field and clears the
+/// stored limit (`up_to: null`), so the distance typed is the one built. The issue's
 /// sheet: the 20 × 20 square with strips off x = 20 (30°, 5 long) and y = 20 (15°, 8 long),
 /// 660, each strip grown to meet the other: 660 + 25 sin 30° / (2 tan 15°) + 64 sin 15° /
 /// (2 tan 30°).
@@ -4012,10 +4017,21 @@ fn extend_dialog_keeps_two_faces_at_each_other() {
     let name = h.app.session.doc.features.last().unwrap().name.clone();
     h.step(&json!({"call":"ui.editFeature","params":{"feature": name}})).unwrap();
     h.frames(4);
-    assert!(!extend_values(&h).1, "each other shows as Distance");
-    // An edit sends the feature's new params.
+    assert!(extend_each_other(&h) && !extend_values(&h).1, "the extent shows as Each Other");
+    assert!(h.widget("Distance").is_none(), "Each Other has no distance to type");
+    // An edit sends the feature's new params: each other, no distance.
     let (_, sent) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     assert_eq!(sent["params"]["up_to"], "each_other", "{sent}");
+    assert!(sent["params"].get("distance").is_none(), "{sent}");
+    // Distance shows its field and drops the stored mutual limit from the feature.
+    choose_in(&mut h, "Extent Type", "Distance");
+    assert!(!extend_each_other(&h) && !extend_values(&h).1);
+    assert!(h.widget("Distance").is_some(), "Distance shows its field");
+    let (_, sent) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert!(sent["params"]["up_to"].is_null() && sent["params"]["distance"].is_string(), "{sent}");
+    // Back to Each Other: OK leaves the feature as it was.
+    choose_in(&mut h, "Extent Type", "ui.extend_each_other");
+    assert!(extend_each_other(&h));
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
     assert_eq!(last_extend(&h)["up_to"], "each_other");
