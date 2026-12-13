@@ -22,7 +22,9 @@ pub enum Family {
     Boolean,
     /// Fillets and chamfers.
     Blend,
-    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals.
+    /// Shells, thickening, face offsets and moves, drafts, Delete Face's heals; and surface
+    /// extensions (Surface Extend, and the sheet ends Midsurface carries with it), which move a
+    /// face's edges out along its surface ([`crate::extend_surface`]).
     Offset,
     /// Splits.
     Split,
@@ -289,17 +291,17 @@ mod tests {
         assert_eq!(tag(take_used()), vec![("sketch", version(Family::Sketch))]);
     }
 
-    /// A surface extension is numbered with the make family, as Extrude ([`crate::extend_surface`]):
-    /// a change to what it makes adds a `make-` file to `result_versions/pending/`.
+    /// A surface extension is numbered with the offset family: a change to what it makes adds an
+    /// `offset-` file to `result_versions/pending/`.
     #[cfg(feature = "solidcore")]
     #[test]
-    fn a_surface_extension_marks_the_make_family() {
+    fn a_surface_extension_marks_the_offset_family() {
         use solidcraft_kernel_api::record::Vec3;
         let sheet = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let _ = take_used();
         let opts = crate::ExtendOptions { mode: crate::ExtendMode::Natural, limit: crate::ExtendLimit::Distance(1.0), neighbours: false, angle: 0.0 };
         let _ = crate::extend_surface(&sheet, &[], &opts);
-        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Make]);
+        assert_eq!(take_used().families().collect::<Vec<_>>(), vec![Family::Offset]);
     }
 
     #[test]
