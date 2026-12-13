@@ -4504,7 +4504,7 @@ impl<'a> Work<'a> {
     ///
     /// # Errors
     ///
-    /// A defect of the definition's enclosure, or the kernel's cancel.
+    /// A defect of the definition's enclosure, or a caller's stop (cancel or fuel).
     #[allow(clippy::too_many_arguments)]
     fn definition_partials(
         &self,
@@ -4522,7 +4522,7 @@ impl<'a> Work<'a> {
             .map_err(|_| defect("a definition read while it is read"))?;
         match rows_partials(self.k, &mut d, &fg.cn, (ku, kv), u, v, lk, smooth) {
             Ok(p) => Ok(p),
-            Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => Err(e),
+            Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
             Err(_) => Ok(None),
         }
     }

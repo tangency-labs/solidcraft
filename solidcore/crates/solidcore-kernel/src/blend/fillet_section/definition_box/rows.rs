@@ -755,12 +755,12 @@ fn build_leaves(k: &Kernel, d: &mut GnDefFace<'_>, net: &Nurbs, kk: usize) -> Re
     Ok(out)
 }
 
-/// `r`'s value, `None` where it failed to prove (a narrower box may); a defect and the
-/// kernel's cancel as they come.
+/// `r`'s value, `None` where it failed to prove (a narrower box may); a defect and a
+/// caller's stop (cancel or fuel) as they come.
 fn proving<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(x) => Ok(Some(x)),
-        Err(e) if e.is_defect() || matches!(e, SolidError::Cancelled { .. }) => Err(e),
+        Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
     }
 }
