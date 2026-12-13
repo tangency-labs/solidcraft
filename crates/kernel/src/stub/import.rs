@@ -1,0 +1,293 @@
+//! The stub build's check of an import's parts. The stub reads no file and checks no part, so an
+//! import's report carries no run ([`ImportChecks::default`]): nothing to check, nothing found,
+//! nothing healed. The tests' runs (an ended run with what it found, a run its caller ends) are
+//! kept as a kernel keeps them, so a window's handling of a run reads the same in this build.
+//! Reading a STEP file or an import kept as records is refused: only a kernel makes its bodies.
+// The refused reads answer without reading their arguments.
+#![allow(unused_variables)]
+
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use solidcraft_kernel_api::import::{ImportCheckProgress, ImportCheckRun, ImportIssue};
+use solidcraft_kernel_api::import_records::{ImportRecords, RecordsDigest, SharedRecords};
+
+use crate::{Body, KernelError, Result, StepImport};
+
+use super::NO_KERNEL;
+
+/// The bodies of an import whose parts were healed, over the stub's body.
+pub type ImportHeals = solidcraft_kernel_api::import::ImportHeals<Body>;
+/// One body of an import replaced by its part healed, over the stub's body.
+pub type HealedBody = solidcraft_kernel_api::import::HealedBody<Body>;
+
+/// What a run found once it ended.
+#[derive(Clone)]
+struct Ended {
+    issues: Arc<Vec<ImportIssue>>,
+    heals: Option<Arc<ImportHeals>>,
+}
+
+/// A run: ended, or waiting for its caller to end it.
+#[derive(Default)]
+struct Run {
+    ended: Mutex<Option<Ended>>,
+    done: Condvar,
+}
+
+impl Run {
+    fn ended(&self) -> Option<Ended> {
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// The check of an import's parts in the stub build: none runs for an import (the default), and
+/// a test's run ends when its test says so. Copies share the one run.
+#[derive(Clone, Default)]
+pub struct ImportChecks(Option<Arc<Run>>);
+
+impl std::fmt::Debug for ImportChecks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.issues() {
+            None => f.write_str("ImportChecks(running)"),
+            Some(issues) => write!(f, "ImportChecks({} issues)", issues.len()),
+        }
+    }
+}
+
+/// Two reports' checks are the same when they are one run (or neither has any).
+impl PartialEq for ImportChecks {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl ImportCheckRun for ImportChecks {
+    fn issues(&self) -> Option<Arc<Vec<ImportIssue>>> {
+        ImportChecks::issues(self)
+    }
+
+    fn wait(&self) -> Option<Arc<Vec<ImportIssue>>> {
+        ImportChecks::wait(self)
+    }
+
+    fn is_running(&self) -> bool {
+        ImportChecks::is_running(self)
+    }
+}
+
+impl ImportChecks {
+    /// Checks that have ended, finding `issues` and healing `bodies`: for callers' tests.
+    #[doc(hidden)]
+    pub fn ended_for_tests(issues: Vec<ImportIssue>, bodies: Vec<HealedBody>) -> ImportChecks {
+        let heals = (!bodies.is_empty()).then(|| Arc::new(ImportHeals::new(bodies, Body::face_count)));
+        let run = Run { ended: Mutex::new(Some(Ended { issues: Arc::new(issues), heals })), done: Condvar::new() };
+        ImportChecks(Some(Arc::new(run)))
+    }
+
+    /// Checks still running until the returned function ends them, finding `issues`: for
+    /// callers' tests of what happens while an import's check runs.
+    #[doc(hidden)]
+    pub fn running_for_tests() -> (ImportChecks, impl FnOnce(Vec<ImportIssue>) + Send) {
+        let run = Arc::new(Run::default());
+        let end = run.clone();
+        (ImportChecks(Some(run)), move |issues: Vec<ImportIssue>| {
+            *end.ended.lock().unwrap_or_else(PoisonError::into_inner) = Some(Ended { issues: Arc::new(issues), heals: None });
+            end.done.notify_all();
+        })
+    }
+
+    /// A guard that keeps runs from ending: the stub starts none, so it holds nothing.
+    #[doc(hidden)]
+    pub fn hold_open_for_tests() -> impl Drop {
+        struct Held;
+        impl Drop for Held {
+            fn drop(&mut self) {}
+        }
+        Held
+    }
+
+    /// The checks ended stopped by a token: the stub's never are.
+    pub fn stopped(&self) -> bool {
+        false
+    }
+
+    /// No part was checked: an import's report in the stub build.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// The checks are still running.
+    pub fn is_running(&self) -> bool {
+        self.issues().is_none()
+    }
+
+    /// The run's number: the stub's runs have none.
+    pub fn run_id(&self) -> Option<u64> {
+        None
+    }
+
+    /// How far the checks are: the stub's runs check no part.
+    pub fn progress(&self) -> Option<ImportCheckProgress> {
+        None
+    }
+
+    /// Ask the run to stop: the stub's runs check nothing to stop.
+    pub fn cancel(&self) {}
+
+    /// The run was asked to stop: never in the stub build.
+    pub fn cancelling(&self) -> bool {
+        false
+    }
+
+    /// Call `wake` once when the checks end: at once if a run has ended; a report with no run
+    /// wakes nothing.
+    pub fn on_end(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if self.0.as_ref().is_some_and(|run| run.ended().is_some()) {
+            wake();
+        }
+    }
+
+    /// What the checks found, `None` while they run (nothing when there is no run).
+    pub fn issues(&self) -> Option<Arc<Vec<ImportIssue>>> {
+        match &self.0 {
+            None => Some(Arc::default()),
+            Some(run) => run.ended().map(|e| e.issues),
+        }
+    }
+
+    /// The bodies the checks healed, once they have ended.
+    pub fn heals(&self) -> Option<Arc<ImportHeals>> {
+        self.0.as_ref().and_then(|run| run.ended()).and_then(|e| e.heals)
+    }
+
+    /// [`Self::heals`], waiting for the checks to end.
+    pub fn wait_heals(&self) -> Option<Arc<ImportHeals>> {
+        self.0.as_ref().and_then(|run| Self::wait_on(run).heals)
+    }
+
+    /// [`Self::issues`], waiting for the checks to end.
+    pub fn wait(&self) -> Option<Arc<Vec<ImportIssue>>> {
+        match &self.0 {
+            None => Some(Arc::default()),
+            Some(run) => Some(Self::wait_on(run).issues),
+        }
+    }
+
+    fn wait_on(run: &Run) -> Ended {
+        let mut g = run.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(e) = g.as_ref() {
+                return e.clone();
+            }
+            g = run.done.wait(g).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The stub's refusal of a STEP read.
+fn unread<T>(what: &str) -> Result<T> {
+    Err(KernelError::Failed(format!("{what}: {NO_KERNEL}")))
+}
+
+/// A STEP file's bodies, product tree and warnings: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import(text: &str) -> Result<StepImport> {
+    unread("STEP import")
+}
+
+/// [`step_import`] without the check of its parts: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
+    unread("STEP import")
+}
+
+/// [`step_import`], shared: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_shared(text: &str) -> Result<Arc<StepImport>> {
+    unread("STEP import")
+}
+
+/// [`step_import_shared`] of one body (`body_index`) or all: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Result<Arc<StepImport>> {
+    unread("STEP import")
+}
+
+/// [`step_import_shared`] on `workers` threads: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<Arc<StepImport>> {
+    unread("STEP import")
+}
+
+/// One body packaged directly as an import record, over the stub's body.
+pub type NativeRecordBody<'a> = solidcraft_kernel_api::import_records::NativeRecordBody<'a, Body>;
+
+/// The records' digest: refused. A kernel computes it from the records' serialised form.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_digest(records: &ImportRecords) -> Result<&RecordsDigest> {
+    unread("import records digest")
+}
+
+/// The records' serialised form: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_text(records: &ImportRecords) -> Result<String> {
+    unread("import records")
+}
+
+/// The bodies an import kept as records makes: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import(records: &ImportRecords) -> Result<StepImport> {
+    unread("records import")
+}
+
+/// [`records_import`], shared: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import_shared(records: &ImportRecords) -> Result<Arc<StepImport>> {
+    unread("records import")
+}
+
+/// [`records_import_shared`] on `workers` threads: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_import_shared_with_workers(records: &ImportRecords, workers: usize) -> Result<Arc<StepImport>> {
+    unread("records import")
+}
+
+/// Records and their import made from evaluated bodies: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> Result<(SharedRecords, Arc<StepImport>)> {
+    unread("records import")
+}
+
+/// `records` with `notes` added to their warnings, and their import: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String>) -> Result<(ImportRecords, Arc<StepImport>)> {
+    unread("records import")
+}
