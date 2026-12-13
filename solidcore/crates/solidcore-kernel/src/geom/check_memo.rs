@@ -221,17 +221,6 @@ impl Stars {
             .chain(self.vertices.values().copied())
             .flat_map(move |d| (0..=self.level).map(move |l| at_level(d, l)))
     }
-
-    /// The keys of [`Self::all`] for the faces' gap-sensitive keys alone, where a face has one
-    /// apart from its geometry key (a face whose trims are not all present is checked by the
-    /// key that includes its gaps for both: [`Stars::of`]).
-    fn gap_keys(&self) -> impl Iterator<Item = ContentId> + '_ {
-        self.faces
-            .values()
-            .filter(|d| d.geometry != d.tolerances)
-            .map(|d| d.tolerances)
-            .flat_map(move |d| (0..=self.level).map(move |l| at_level(d, l)))
-    }
 }
 
 /// What every digest of one check is taken under: the scope and the kernel's inputs
@@ -284,35 +273,18 @@ pub(crate) fn begin(k: &Kernel, mut stars: Stars) {
 }
 
 /// Ends the check begun by [`begin`]. When the body was found valid with no report at all
-/// (`passed`), its digests as the check left it are kept as clean: those of `after`, or, when
-/// the check wrote nothing to it (`after` is `None`), those it began with, which are the same.
-///
-/// A check that wrote to the body also keeps the gap-sensitive face keys it began with
-/// ([`face_tolerances_clean`]): the next operation's body usually shares those, since the gaps
-/// its kept entities cached are the ones the operation cached, not the ones the check filled
-/// in. It does not keep the other keys it began with (a face's geometry key, an edge's, a
-/// vertex's). A face whose trims are present is checked on the body itself, and building and
-/// reading its trims through the face's surface cache can raise the tolerances of its edges
-/// and vertices; an edge's and a vertex's keys hold the gaps cached on their uses. A later
-/// check that met a neighbourhood as this one began would skip those tests and leave its body
-/// without what this check wrote, so its body, and every operation after it, would depend on
-/// whether, and when, another check had met that neighbourhood first: the same design gave
-/// other last bits from one run to the next (t4812, with the feature checks running beside
-/// the evaluation and two builds of one design side by side).
+/// (`passed`), its digests as the check began on it and those of `after` (its digests as the
+/// check left it, `None` when the check wrote nothing to it, so they are the same) are kept as
+/// clean: each describes everything the skipped tests read, and the check passed
+/// both. The first is the one the next operation's body usually shares: the gaps its kept
+/// entities cached are the ones the operation cached, not the ones a check filled in.
 pub(crate) fn end(k: &Kernel, passed: bool, after: Option<&Stars>) {
     let mut memo = k.check_memo.borrow_mut();
     let before = memo.current.take();
     if passed {
-        let mut ids: Vec<ContentId> = Vec::new();
-        match (after, &before) {
-            (None, Some(before)) => ids.extend(before.all()),
-            (Some(after), before) => {
-                ids.extend(after.all());
-                if let Some(before) = before {
-                    ids.extend(before.gap_keys());
-                }
-            }
-            (None, None) => {}
+        let mut ids: Vec<ContentId> = after.into_iter().flat_map(Stars::all).collect();
+        if let Some(before) = &before {
+            ids.extend(before.all());
         }
         let mut clean = lock(&memo.clean);
         if clean.len() + ids.len() > MOST_CLEAN {
