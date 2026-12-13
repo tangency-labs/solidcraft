@@ -3180,6 +3180,23 @@ fn nearest_distances_in_one_pass_are_each_points_nearest_face() {
     assert!((batch[0] - 3.0).abs() < 1e-9 && (batch[1] - 5.0).abs() < 1e-9 && (batch[2] - 7.0).abs() < 1e-9, "{batch:?}");
 }
 
+/// #24180 W6: asked at a growing reach, the nearest face and its distance are those of one ask
+/// at the full reach (every face measured): near the drilled block, a few reaches out, far off
+/// and inside it.
+#[test]
+fn nearest_face_at_a_growing_reach_is_the_nearest_of_every_face() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+    let hole = cylinder(Vec3::new(20.0, 15.0, -5.0), Vec3::Z, 5.0, 30.0).unwrap();
+    let drilled = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+    let full = drilled.size().max(1.0) * 100.0;
+    for p in [Vec3::new(20.0, 15.0, 10.5), Vec3::new(20.0, -25.0, 5.0), Vec3::new(500.0, 15.0, 5.0), Vec3::new(20.0, 15.0, 5.0)] {
+        let all = drilled.faces_within(p, full).unwrap().into_iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        let (d, f) = drilled.nearest_face(p).unwrap();
+        assert!(f == all.0 && (d - all.1).abs() < 1e-9, "{p:?}: face {f} at {d}, every face measured: face {} at {}", all.0, all.1);
+        assert!((drilled.nearest_distances(&[p])[0] - all.1).abs() < 1e-9, "{p:?}: in one pass");
+    }
+}
+
 /// #19629: a body lets go of its kernel forms, which are several times its record once it was
 /// measured, and the record gives each again on its next use with the same answers. Clones
 /// share the forms, so letting go through one lets go for all. A 40 x 30 x 10 block less a

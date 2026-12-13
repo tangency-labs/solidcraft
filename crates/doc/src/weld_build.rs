@@ -2916,13 +2916,21 @@ fn plate(body: &Body, groove: &[Picked], part: usize, outer: Vec<usize>, other: 
     // a T joint's through part: the other plate stands on the one face picked (a millimetre off
     // the face where they touch is on the other plate, not beside it as a butted plate's top),
     // so that face is its outer face and its only groove face, as [`groove_weld`] reads it
+    // (each point a millimetre off the face measured in one kernel pass: a call a point was most
+    // of a square butt's build)
     if let [f] = faces[..]
         && two_largest(body).contains(&f)
         && other
-            .edge_faces_and_points()
+            .nearest_distances(
+                &other
+                    .edge_faces_and_points()
+                    .iter()
+                    .flat_map(|(_, pts)| pts.iter())
+                    .filter_map(|v| on_face(body, f, [v.x, v.y, v.z], TOUCH).map(|(w, n)| Vec3::from([w[0] + n[0], w[1] + n[1], w[2] + n[2]])))
+                    .collect::<Vec<_>>(),
+            )
             .iter()
-            .flat_map(|(_, pts)| pts.iter())
-            .any(|v| on_face(body, f, [v.x, v.y, v.z], TOUCH).is_some_and(|(w, n)| distance(other, [w[0] + n[0], w[1] + n[1], w[2] + n[2]]) < 0.5))
+            .any(|&d| d < 0.5)
     {
         return Ok((vec![f], vec![f]));
     }
@@ -3069,8 +3077,12 @@ fn box_beyond(body: &Body, p: [f64; 3], reach: f64) -> bool {
 
 /// The mean distance of `points` from `body`; infinite for none.
 fn mean_distance(body: &Body, points: impl Iterator<Item = [f64; 3]>) -> f64 {
-    let (sum, n) = points.fold((0.0, 0usize), |(s, n), p| (s + distance(body, p), n + 1));
-    if n == 0 { f64::INFINITY } else { sum / n as f64 }
+    // [`distance`] of each, in one kernel pass (a call a point was most of a butt plate's read)
+    let points: Vec<Vec3> = points.map(Vec3::from).collect();
+    if points.is_empty() {
+        return f64::INFINITY;
+    }
+    body.nearest_distances(&points).iter().sum::<f64>() / points.len() as f64
 }
 
 /// What a spot's or a seam's process makes of it (ISO 4063).
