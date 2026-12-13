@@ -455,8 +455,9 @@ const CLEARANCE: f64 = 1e-3;
 /// moves stay clear of those with none: 1 when they do over the whole move. Each point is tried a
 /// little farther ([`CLEARANCE`]) than it goes, so the two neither pass nor touch. Two triangles
 /// that pass through each other before the move (a poor scan, or a body of shells pushed into each
-/// other) are not the relief's doing: crossings among those triangles, and any more between the
-/// same two shells, count for nothing, and every other one does.
+/// other) are not the relief's doing: a crossing between the same two triangles counts for nothing,
+/// nor does any between the same two shells, which are in each other wherever the relief puts them.
+/// Every other one counts, also where both triangles crossed some other one before.
 ///
 /// # Errors
 /// When the watch over this thread's work asks it to stop.
@@ -485,27 +486,25 @@ fn passes(from: &[Vec3], to: &[Vec3], triangles: &[[u32; 3]], resolution: f64) -
         return Ok(1.0);
     }
     go_on()?;
-    // What crosses before the move: triangles of each kind, and pairs of shells.
+    // What crosses before the move: pairs of triangles, and pairs of shells.
     let shells = fold::shells(from.len(), triangles);
     let shell = |of: &[[u32; 3]], i: u32| of.get(i as usize).and_then(|t| shells.get(t[0] as usize)).copied();
-    let before = RefCell::new((HashSet::new(), HashSet::new(), HashSet::new()));
+    let before = RefCell::new((HashSet::new(), HashSet::new()));
     at.positions = from.to_vec();
     at.crosses_except(&rest, tol, |_, i, j| {
-        let (moving, resting, between) = &mut *before.borrow_mut();
-        moving.insert(i);
-        resting.insert(j);
+        let (pairs, between) = &mut *before.borrow_mut();
+        pairs.insert((i, j));
         let (a, b) = (shell(&moved, i), shell(&still, j));
         if a != b {
             between.insert((a, b));
         }
         true
     });
-    let (moving, resting, between) = before.into_inner();
+    let (pairs, between) = before.into_inner();
     let mut crosses = |share: f64| -> Result<bool, ReliefError> {
         go_on()?;
         at.positions = moved_by(share);
-        let known =
-            |_: Vec3, i: u32, j: u32| (moving.contains(&i) && resting.contains(&j)) || between.contains(&(shell(&moved, i), shell(&still, j)));
+        let known = |_: Vec3, i: u32, j: u32| pairs.contains(&(i, j)) || between.contains(&(shell(&moved, i), shell(&still, j)));
         Ok(at.crosses_except(&rest, tol, known))
     };
     if !crosses(1.0)? {

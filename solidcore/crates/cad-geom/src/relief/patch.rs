@@ -121,6 +121,9 @@ struct Around {
     /// Where each point's list starts in `on`, and where the last ends.
     starts: Vec<usize>,
     on: Vec<usize>,
+    /// How many triangles were looked at for sides ([`Around::across`]).
+    #[cfg(test)]
+    looked_at: std::cell::Cell<usize>,
 }
 
 impl Around {
@@ -159,7 +162,12 @@ impl Around {
                 *n += 1;
             }
         }
-        Around { starts, on }
+        Around {
+            starts,
+            on,
+            #[cfg(test)]
+            looked_at: std::cell::Cell::default(),
+        }
     }
 
     fn at(&self, p: u32) -> &[usize] {
@@ -186,6 +194,8 @@ impl Around {
         } else {
             (b, a)
         };
+        #[cfg(test)]
+        self.looked_at.set(self.looked_at.get() + self.at(at).len());
         self.at(at)
             .iter()
             .copied()
@@ -713,21 +723,16 @@ mod tests {
             assert!((got - want).abs() < 1e-9, "{got}, not {want}");
         }
     }
-    /// A fin of `n` triangles on one side (a poor mesh) is crossed there once: all are reached, each
-    /// asked for once rather than once from every other.
+    /// A fin of `n` triangles on one side (a poor mesh) is crossed there once. All are reached, and
+    /// 3 n are looked at on the way: the n on the shared side once, and the one on each of the 2 n
+    /// others. Crossed again from every triangle, the shared side alone would take n².
     #[test]
     fn a_side_with_many_triangles_on_it_is_crossed_once() {
         let n = 2000u32;
         let fin: Vec<[u32; 3]> = (0..n).map(|k| [0, 1, 2 + k]).collect();
         let around = Around::new(n as usize + 2, &fin, |_| true);
-        let mut asked = 0;
-        let taken = patch(&fin, &around, 0, |_| {
-            asked += 1;
-            false
-        });
-        assert_eq!(taken.iter().filter(|t| **t).count(), 1);
-        assert_eq!(asked, n - 1);
         assert!(patch(&fin, &around, 0, |_| true).iter().all(|t| *t));
+        assert_eq!(around.looked_at.get(), 3 * n as usize);
     }
 
     /// Looked for along a slanting line, a corner's top is never mistaken for its side: the line

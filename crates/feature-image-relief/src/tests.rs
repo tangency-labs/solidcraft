@@ -1124,6 +1124,29 @@ fn shells_that_pass_through_each_other_hide_no_other_crossing() {
     assert!(raised.positions.iter().any(|p| (p.z - 2.5).abs() < 1e-9));
 }
 
+/// Two triangles that each crossed another before the move, and meet only during it, are a new
+/// crossing. One shell: A (its apex stays, its far side goes up 8 mm) crosses the blade B at x = 1
+/// before the move, and C crosses the blade D at x = 2. A then runs into D: its height at x = 2 is
+/// half its far side's, and D starts at 3 mm, so three quarters of the move fit.
+#[test]
+fn a_crossing_is_new_between_triangles_that_each_crossed_another() {
+    let mut points = vec![v(0.0, 0.0, 0.0), v(4.0, 0.5, 0.0), v(4.0, -0.5, 0.0)];
+    points.extend([v(1.0, -1.0, -1.0), v(1.0, 1.0, -1.0), v(1.0, 0.0, 1.0)]);
+    points.extend([v(1.5, 0.2, 4.0), v(2.5, 0.1, 4.0), v(2.5, 0.3, 4.0)]);
+    points.extend([v(2.0, -1.0, 3.0), v(2.0, 1.0, 3.0), v(2.0, 0.0, 5.0), v(0.0, -10.0, 0.0)]);
+    let mut to = points.clone();
+    for (i, up) in [(1, 8.0), (2, 8.0), (7, 0.01), (8, 0.01)] {
+        to[i].z += up;
+    }
+    // The four, and three that join them into one shell and cross none of them.
+    let one_shell = [[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11], [0, 3, 12], [3, 9, 12], [6, 9, 12]];
+    let fits = passes(&points, &to, &one_shell, 0.5).unwrap();
+    assert!((fits - 0.75).abs() < 2e-3, "{fits}");
+    // Without D, what crossed before the move is all that does.
+    let without = one_shell.map(|t| if t == [9, 10, 11] { [3, 4, 5] } else { t });
+    assert_eq!(passes(&points, &to, &without, 0.5).unwrap(), 1.0);
+}
+
 /// White tiles all over a side of a mesh box raise it however little: 0.01 mm, less than a twentieth
 /// of the resolution, where the box has no point inside the side to raise. Black ones raise nothing.
 #[test]
