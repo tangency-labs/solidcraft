@@ -128,6 +128,36 @@ impl ConfigTable {
     }
 }
 
+impl ConfigTable {
+    /// Append a joint suppression column for each copied joint, with the cells of the column of the
+    /// joint it was copied from (`joints` maps old joint ids to the copies'). The copies get their ids
+    /// only once the assembly is copied, so these columns come after [`ConfigTable::clone_targets`].
+    pub fn clone_joint_columns(&mut self, joints: &BTreeMap<u64, u64>) -> Result<()> {
+        if self.rows.iter().any(|row| row.cells.len() != self.columns.len()) {
+            return Err(DocError::Invalid("cannot clone an incomplete configuration table".into()));
+        }
+        let mut next = self.clone();
+        for (index, column) in self.columns.iter().enumerate() {
+            let Column::SuppressJoint(id) = column else { continue };
+            let Some(&copy) = joints.get(id) else { continue };
+            let mapped = Column::SuppressJoint(copy);
+            if next.columns.contains(&mapped) {
+                continue;
+            }
+            if next.columns.len() >= super::MAX_COLUMNS {
+                return Err(DocError::Invalid("configuration copy exceeds column limit".into()));
+            }
+            next.columns.push(mapped);
+            for (source, destination) in self.rows.iter().zip(&mut next.rows) {
+                let value = source.cells.get(index).cloned().unwrap_or_default();
+                std::sync::Arc::make_mut(destination).cells.push(value);
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
