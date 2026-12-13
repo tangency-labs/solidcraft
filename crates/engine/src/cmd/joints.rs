@@ -956,8 +956,9 @@ struct PickedPlacement {
 /// origin names its occurrence alone, or a face by its name with no `body`.
 fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> Result<Option<PickedPlacement>> {
     let body = v.get("body").filter(|b| !b.is_null()).and_then(Value::as_str);
-    // `null` is left out, as for the other optional keys.
-    match (v.get("path").filter(|p| !p.is_null()), v.get("occurrence").filter(|o| !o.is_null()), body, world) {
+    // A `null` path is left out, as for the other optional keys. A `null` occurrence is not: it
+    // is refused as an occurrence that is neither an id nor a name, as it always was.
+    match (v.get("path").filter(|p| !p.is_null()), v.get("occurrence"), body, world) {
         (Some(path), occurrence, body, _) => {
             let last = path.as_array().and_then(|ids| ids.last()).cloned();
             let id = occurrence_id(s, occurrence.or(last.as_ref()), cmd)?;
