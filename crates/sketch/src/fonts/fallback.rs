@@ -281,6 +281,45 @@ pub const LAO: Candidates = &[
     ("Phetsarath OT", &["/usr/share/fonts/truetype/phetsarath/Phetsarath_OT.ttf", "/usr/share/fonts/opentype/phetsarath/Phetsarath_OT.otf"]),
 ];
 
+/// Devanagari: Noto Sans Devanagari when installed, then system Devanagari faces (Nirmala UI on
+/// Windows, Kohinoor Devanagari / Devanagari Sangam MN on macOS). The interface uses a candidate
+/// only if it draws Devanagari.
+pub const DEVANAGARI: Candidates = &[
+    // Windows
+    ("Nirmala UI", &["C:\\Windows\\Fonts\\Nirmala.ttc", "C:\\Windows\\Fonts\\Nirmala.ttf"]),
+    ("Mangal", &["C:\\Windows\\Fonts\\mangal.ttf"]),
+    (
+        "Noto Sans Devanagari",
+        &[
+            "C:\\Windows\\Fonts\\NotoSansDevanagari-Regular.ttf",
+            "C:\\Windows\\Fonts\\NotoSansDevanagari[wdth,wght].ttf",
+            "C:\\Windows\\Fonts\\NotoSansDevanagari[wght].ttf",
+        ],
+    ),
+    // macOS
+    ("Kohinoor Devanagari", &["/System/Library/Fonts/Kohinoor.ttc"]),
+    ("Devanagari Sangam MN", &["/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc", "/System/Library/Fonts/Devanagari Sangam MN.ttc"]),
+    ("Devanagari MT", &["/System/Library/Fonts/Supplemental/DevanagariMT.ttc"]),
+    ("Noto Sans Devanagari", &["/Library/Fonts/NotoSansDevanagari-Regular.ttf"]),
+    // Linux
+    (
+        "Noto Sans Devanagari",
+        &[
+            "/usr/share/fonts/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/google-noto/NotoSansDevanagari-Regular.ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansDevanagari[wght].ttf",
+            "/usr/share/fonts/google-noto-vf/NotoSansDevanagari[wdth,wght].ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansDevanagari-Regular.ttf",
+        ],
+    ),
+    (
+        "Lohit Devanagari",
+        &["/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf", "/usr/share/fonts/lohit-devanagari/Lohit-Devanagari.ttf"],
+    ),
+    ("FreeSans", &["/usr/share/fonts/truetype/freefont/FreeSans.ttf"]),
+];
+
 /// Largest character map read: a full CJK font's is about a megabyte.
 const MAX_CMAP: u32 = 8 << 20;
 /// Answers kept; past it the table starts again.
