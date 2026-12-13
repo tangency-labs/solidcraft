@@ -1099,36 +1099,48 @@ fn fnv(text: &str) -> u64 {
 /// The kernel forms 48 turned plates keep after a call, and what such forms weigh: once the call
 /// is over every form is let go, then made again on this thread, and the resident memory that
 /// takes is read (indicative: the allocator does not hand freed memory back, so the release
-/// itself shows nothing). Run with `-- --ignored --nocapture`.
+/// itself shows nothing). The times: `cold_ms` a first call on a scene of its own, kept to the
+/// end; `ms` the measured call, on a second scene; `release_ms` letting go after it of the forms
+/// the call kept; `remake_ms` making them all again. Run with `-- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn turned_bodies_kernel_forms_bench() {
+    let elapsed_ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut first = turned_plates(8, 6);
+    let t = std::time::Instant::now();
+    now(&mut first, &json!({}));
+    let cold_ms = elapsed_ms(t);
     let mut s = turned_plates(8, 6);
     let bodies = s.world_state().unwrap().bodies.len();
     let held_before = holding_forms(&s).len();
     let rss_before = rss_kib();
     let t = std::time::Instant::now();
     let r = now(&mut s, &json!({}));
-    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let ms = elapsed_ms(t);
     let held_after = holding_forms(&s).len();
     let rss_after = rss_kib();
     let world = s.world_state().unwrap();
+    let t = std::time::Instant::now();
     for b in &world.bodies {
         b.body.release_kernel_form();
     }
+    let release_ms = elapsed_ms(t);
     let rss_released = rss_kib();
+    let t = std::time::Instant::now();
     for b in &world.bodies {
         assert!(b.body.smlib_refusal().is_none(), "{}", b.name);
     }
+    let remake_ms = elapsed_ms(t);
     let forms_kib = rss_kib().saturating_sub(rss_released);
     println!(
-        "INTERFERENCE_KERNEL_FORMS bodies={bodies} held_before={held_before} held_after={held_after} overlaps={} intersected={} answer_fnv={:016x} forms_kib={forms_kib} kept_kib={} rss_growth_kib={} ms={ms:.1}",
+        "INTERFERENCE_KERNEL_FORMS bodies={bodies} held_before={held_before} held_after={held_after} overlaps={} intersected={} answer_fnv={:016x} forms_kib={forms_kib} kept_kib={} rss_growth_kib={} cold_ms={cold_ms:.1} ms={ms:.1} release_ms={release_ms:.2} remake_ms={remake_ms:.1}",
         r["count"],
         r["pairs_intersected"],
         fnv(&answer(&r)),
         forms_kib * held_after as u64 / bodies.max(1) as u64,
         rss_after.saturating_sub(rss_before),
     );
+    drop(first);
 }
 
 // `inspect.interference` keeps the pairs it answered ([`super::PairCache`], #28209): a call after
