@@ -3326,7 +3326,8 @@ pub(crate) fn close_clean_tab(
     {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
-    if dirty(app, at) {
+    let discard = request.discard.unwrap_or(false);
+    if !discard && dirty(app, at) {
         return Err(dirty_close_error(slot.session.read_only));
     }
     let closed = slot.session.document_id.clone();
@@ -3338,7 +3339,7 @@ pub(crate) fn close_clean_tab(
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
-    close(app, at, false);
+    close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
@@ -3400,7 +3401,8 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.docs.count() == 1 && active_is_blank(app) {
         return Err("no open design to close".into());
     }
-    if dirty(app, app.docs.active) {
+    let discard = request.discard.unwrap_or(false);
+    if !discard && dirty(app, app.docs.active) {
         return Err(dirty_close_error(app.session.read_only));
     }
     // Agents act for the user and may close any tab, including one whose assistant is busy: the
@@ -3410,7 +3412,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
         app.docs.busy_close_confirmed = Some(tab);
     }
     let closed = app.session.document_id.clone();
-    close_with_next(app, app.docs.active, false, next_override);
+    close_with_next(app, app.docs.active, false, discard, next_override);
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
@@ -3436,9 +3438,9 @@ fn close_guard_error(app: &SolveApp, id: &str) -> String {
 
 fn dirty_close_error(read_only: bool) -> String {
     if read_only {
-        "the design was opened read-only and has unsaved changes; save it to another file with file.save_as before document.close".into()
+        "the design was opened read-only and has unsaved changes; keep them with file.save_as, or pass discard: true to drop them".into()
     } else {
-        "the design has unsaved changes; save it before document.close".into()
+        "the design has unsaved changes; save it before document.close, or pass discard: true to drop them".into()
     }
 }
 
@@ -3465,10 +3467,12 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
 /// Close tab `i`: asks first when an assistant is busy on it or when it has unsaved changes
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
-    close_with_next(app, i, force, None);
+    close_with_next(app, i, force, force, None);
 }
 
-fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Option<usize>) {
+/// [`close`], showing tab `next_override` next when given. `discard` drops unsaved changes
+/// without asking; only `force` also passes a busy assistant or another close's question.
+fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, next_override: Option<usize>) {
     if app.docs.group.is_some() || app.file_picker_busy() || (!force && (app.docs.closing.is_some() || app.docs.closing_busy.is_some())) {
         return;
     }
@@ -3482,7 +3486,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
         return;
     }
     app.docs.closing_busy = None;
-    if !force && dirty(app, i) {
+    if !discard && dirty(app, i) {
         app.docs.closing = Some(i);
         return;
     }
@@ -3956,26 +3960,35 @@ pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
 pub(crate) struct WindowTitle {
     initialized: bool,
     design: Option<(String, String, bool)>,
+    /// The kernel the title names: the one the router asks first, when it is not solidcore.
+    kernel: Option<String>,
 }
 
 impl WindowTitle {
-    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str) -> Option<String> {
-        let unchanged = match (&self.design, name) {
-            (None, None) => true,
-            (Some((old_name, old_language, old_dirty)), Some(name)) => old_name == name && old_language == language && *old_dirty == dirty,
-            _ => false,
-        };
+    fn update(&mut self, name: Option<&str>, dirty: bool, language: &str, kernel: Option<&str>) -> Option<String> {
+        let unchanged = self.kernel.as_deref() == kernel
+            && match (&self.design, name) {
+                (None, None) => true,
+                (Some((old_name, old_language, old_dirty)), Some(name)) => old_name == name && old_language == language && *old_dirty == dirty,
+                _ => false,
+            };
         if self.initialized && unchanged {
             return None;
         }
         self.initialized = true;
         self.design = name.map(|name| (name.to_owned(), language.to_owned(), dirty));
+        self.kernel = kernel.map(str::to_owned);
+        // The kernel the designs are built on, when it is not solidcore (Preferences' Kernel).
+        let app = match kernel {
+            Some(kernel) => format!("SolidCraft ({kernel})"),
+            None => "SolidCraft".into(),
+        };
         Some(match name {
             Some(name) => {
                 let name = solidcraft_ui_text::Locale::for_language(language).given_name(name);
-                format!("{name}{} — SolidCraft", if dirty { " *" } else { "" })
+                format!("{name}{} — {app}", if dirty { " *" } else { "" })
             }
-            None => "SolidCraft".into(),
+            None => app,
         })
     }
 }
@@ -3999,7 +4012,8 @@ pub(crate) fn sync_window_title(app: &mut SolveApp, ctx: &egui::Context) {
         format!("{} · {window}", locale.given_name(&app.session.doc.name))
     });
     let name = child_title.as_deref().or_else(|| (!no_design).then_some(app.session.doc.name.as_str()));
-    if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language) {
+    let kernel = solidcraft_engine::kernel::held_kernel::first();
+    if let Some(title) = app.window_title.update(name, app.session.is_dirty(), &app.preferences.language, kernel.as_deref()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 }
@@ -5895,11 +5909,16 @@ mod tests {
     #[test]
     fn window_title_formats_dirty_state_and_suppresses_unchanged_titles() {
         let mut title = WindowTitle::default();
-        assert_eq!(title.update(Some("Plate"), false, "en").as_deref(), Some("Plate — SolidCraft"));
-        assert!(title.update(Some("Plate"), false, "en").is_none());
-        assert_eq!(title.update(Some("Plate"), true, "en").as_deref(), Some("Plate * — SolidCraft"));
-        assert_eq!(title.update(None, true, "en").as_deref(), Some("SolidCraft"));
-        assert!(title.update(None, false, "fr").is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
+        assert!(title.update(Some("Plate"), false, "en", None).is_none());
+        assert_eq!(title.update(Some("Plate"), true, "en", None).as_deref(), Some("Plate * — SolidCraft"));
+        assert_eq!(title.update(None, true, "en", None).as_deref(), Some("SolidCraft"));
+        assert!(title.update(None, false, "fr", None).is_none());
+        // The kernel the designs are built on, when it is not solidcore, and back.
+        assert_eq!(title.update(Some("Plate"), false, "en", Some("other")).as_deref(), Some("Plate — SolidCraft (other)"));
+        assert!(title.update(Some("Plate"), false, "en", Some("other")).is_none());
+        assert_eq!(title.update(Some("Plate"), false, "en", None).as_deref(), Some("Plate — SolidCraft"));
+        assert_eq!(title.update(None, false, "en", Some("other")).as_deref(), Some("SolidCraft (other)"));
     }
 
     #[test]
@@ -9794,6 +9813,56 @@ mod tests {
         assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
         assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
         assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
+    }
+
+    /// `document.close` with `discard: true` closes a design with unsaved changes, behind the shown
+    /// one or shown, without a save prompt. It lifts that refusal only: a mismatched
+    /// `document_id`, an open save prompt and an Assistant call waiting on the tab still keep it
+    /// open with its changes, and the default still refuses.
+    #[test]
+    fn document_close_discard_drops_unsaved_changes_and_keeps_the_other_guards() {
+        let mut a = app();
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let id_a = a.session.document_id.clone();
+        let mut b = solidcraft_engine_app::session();
+        b.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let id_b = b.document_id.clone();
+        open_tab_behind(&mut a, b).unwrap();
+        let tab_b = a.docs.slot(1).expect("background slot").tab;
+        assert!(dirty(&a, 0) && dirty(&a, 1));
+
+        for p in [json!({"document_id": id_b}), json!({"document_id": id_b, "discard": false})] {
+            let err = close_clean_tab(&mut a, tab_b, &p, None).unwrap_err();
+            assert!(err.contains("unsaved") && err.contains("discard: true"), "{p}: {err}");
+        }
+        let err = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_a, "discard": true}), None).unwrap_err();
+        assert!(err.contains("nothing was closed"), "{err}");
+        a.docs.closing = Some(0);
+        assert!(close_clean_tab(&mut a, tab_b, &json!({"discard": true}), None).is_err(), "a save prompt is open");
+        assert!(close_clean(&mut a, &json!({"discard": true})).is_err(), "a save prompt is open");
+        a.docs.closing = None;
+        let (mut waiting, _reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+        waiting.chat_turn = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.push_back(waiting);
+        let err = close_clean_tab(&mut a, tab_b, &json!({"discard": true}), None).unwrap_err();
+        assert!(err.contains("`solid.box`"), "{err}");
+        a.docs.slot_for_tab_mut(tab_b).unwrap().jobs.chat_jobs.held.clear();
+        assert_eq!(a.docs.count(), 2);
+        assert!(dirty(&a, 0) && dirty(&a, 1), "nothing was thrown away");
+
+        let closed = close_clean_tab(&mut a, tab_b, &json!({"document_id": id_b, "discard": true}), None).unwrap();
+        assert_eq!(closed["closed_document_id"], id_b, "{closed}");
+        assert_eq!(closed["document_id"], id_a, "{closed}");
+        assert_eq!(a.docs.count(), 1);
+        assert!(a.docs.closing.is_none() && a.docs.closing_busy.is_none(), "no question was asked");
+        assert!(dirty(&a, 0), "the shown design keeps its changes");
+
+        // The shown design, the last one: a blank design takes its place.
+        let err = close_clean(&mut a, &json!({"document_id": id_a})).unwrap_err();
+        assert!(err.contains("unsaved"), "{err}");
+        let closed = close_clean(&mut a, &json!({"document_id": id_a, "discard": true})).unwrap();
+        assert_eq!(closed["closed_document_id"], id_a, "{closed}");
+        assert!(active_is_blank(&a) && a.docs.closing.is_none());
     }
 
     #[test]

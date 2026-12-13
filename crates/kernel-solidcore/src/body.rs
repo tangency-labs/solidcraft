@@ -13,7 +13,7 @@ use crate::{Contact, EdgeCurveKind, EdgeOnFace, KernelError, OpenStretch, Result
 pub use solidcore_ops::section_nearest::SectionNearest;
 
 #[path = "planar_regularize.rs"]
-mod planar_regularize;
+pub(crate) mod planar_regularize;
 #[path = "planar_sources.rs"]
 mod planar_sources;
 #[path = "shell_groups.rs"]
@@ -1364,6 +1364,74 @@ impl Body {
         }
     }
 
+    /// For each of `edges` (canonical indices), whether its faces meet within `angle` all along
+    /// it, as the kernel holding this body answers ([`solidcraft_kernel_api::HeldBody::edges_within`]);
+    /// `None` when no other kernel holds it, its kernel gives no topology or no answer (an error
+    /// or a panic is logged), or an edge is past the body's edges: the record answers then.
+    pub(crate) fn held_edges_within(&self, edges: &[usize], angle: f64) -> Option<Vec<Option<bool>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let ids: Vec<u64> = edges.iter().map(|&e| numbering.edge_id(e)).collect::<Option<_>>()?;
+        match crate::guard("edges within an angle", || cell.body.edges_within(&ids, angle).transpose().map_err(KernelError::from)) {
+            Ok(Some(given)) if given.len() == edges.len() => Some(given),
+            Ok(Some(given)) => {
+                log::warn!(
+                    "the body {} holds answers {} of {} edges within an angle; its record answers",
+                    cell.body.backend(),
+                    given.len(),
+                    edges.len()
+                );
+                None
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!("the body {} holds gives no edges within an angle ({e}); its record answers", cell.body.backend());
+                None
+            }
+        }
+    }
+
+    /// The tangent chain of `seeds` (canonical edge indices, each once) as the kernel holding
+    /// this body walks it ([`solidcraft_kernel_api::HeldBody::edge_chain`]), in canonical
+    /// indices, seeds first; `passed_over` the edges a pick passed over. `None` when no other
+    /// kernel holds it, its kernel gives no topology or no answer (an error or a panic is
+    /// logged), an edge is past the body's edges, or the answer is not the seeds then other
+    /// edges of the body, each once: the record answers then.
+    pub(crate) fn held_tangent_chain(
+        &self,
+        seeds: &[usize],
+        passed_over: &[usize],
+        angles: solidcraft_kernel_api::ChainAngles,
+    ) -> Option<Vec<usize>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let ids = |edges: &[usize]| edges.iter().map(|&e| numbering.edge_id(e)).collect::<Option<Vec<u64>>>();
+        let (seed_ids, passed_ids) = (ids(seeds)?, ids(passed_over)?);
+        let given =
+            match crate::guard("tangent chain", || cell.body.edge_chain(&seed_ids, &passed_ids, angles).transpose().map_err(KernelError::from)) {
+                Ok(given) => given?,
+                Err(e) => {
+                    log::warn!("the body {} holds gives no tangent chain ({e}); its record answers", cell.body.backend());
+                    return None;
+                }
+            };
+        let chain: Option<Vec<usize>> = given.iter().map(|id| numbering.edges.get(id).map(|&e| e as usize)).collect();
+        let fits = |chain: &[usize]| {
+            let mut seen = std::collections::BTreeSet::new();
+            chain.starts_with(seeds) && chain.iter().all(|&e| seen.insert(e))
+        };
+        match chain {
+            Some(chain) if fits(&chain) => Some(chain),
+            _ => {
+                log::warn!(
+                    "the body {} holds gives a tangent chain that is not its seeds then other edges of it; its record answers",
+                    cell.body.backend()
+                );
+                None
+            }
+        }
+    }
+
     /// The kernel's answer `ask` about canonical item `index` whose id `id_of` finds in the held
     /// body's numbering, when another kernel holds the body: `Ok(Some(_))` its answer, `Ok(None)`
     /// no answer (no other kernel holds it, its kernel gives no topology or no answer, or the
@@ -1784,6 +1852,20 @@ impl Body {
     /// SMLib's refusal of the record, or of the check, in its words.
     pub fn is_manifold_solid(&self) -> Result<bool> {
         self.smlib()?.is_manifold_solid().map_err(|error| KernelError::Failed(error.to_string()))
+    }
+
+    /// Whether the body's kernel reads it as it will for measuring and every step after: SMLib's
+    /// form of it for a body solidcore holds ([`Body::smlib`], kept on the body), and nothing to
+    /// read for a body another kernel holds, which that kernel measures and works on itself (no
+    /// record of it is made). A shell's walls are checked this way before the body is kept.
+    ///
+    /// # Errors
+    /// SMLib's refusal of the record, in its words.
+    pub fn reads_back(&self) -> Result<()> {
+        if self.held_body().is_some() && self.own().is_none() {
+            return Ok(());
+        }
+        self.smlib().map(|_| ())
     }
 
     /// The body in SMLib, built from its record the first time it is asked for. The record is

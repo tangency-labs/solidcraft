@@ -81,6 +81,7 @@ pub use design::read_design_provenance_summary_file;
 pub use design::read_design_thumbnail;
 pub use design::read_design_thumbnail_file;
 pub use design::read_design_with_model;
+pub use design::read_design_with_stale_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
