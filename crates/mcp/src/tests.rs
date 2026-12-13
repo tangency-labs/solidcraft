@@ -1218,6 +1218,37 @@ fn save_selects_container_or_json_and_reopens_by_contents() {
 }
 
 #[test]
+fn save_cache_false_omits_model_cache_and_schema_lists_cache() {
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let save_tool = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "save").expect("save tool listed");
+    assert_eq!(save_tool["inputSchema"]["properties"]["cache"]["type"], "boolean", "{save_tool}");
+    assert!(save_tool["description"].as_str().unwrap().contains("file.save"), "{save_tool}");
+
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 20, "height": 30}}));
+    let dir = tempfile::tempdir().unwrap();
+    let with_cache = dir.path().join("with_cache.sc");
+    let no_cache = dir.path().join("no_cache.sc");
+    let batch_no_cache = dir.path().join("batch_no_cache.sc");
+
+    tool(&mut s, "save", json!({"path": with_cache.to_string_lossy()}));
+    tool(&mut s, "save", json!({"path": no_cache.to_string_lossy(), "cache": false}));
+    tool(&mut s, "batch", json!({"commands": [{"command": "save", "params": {"path": batch_no_cache.to_string_lossy(), "cache": false}}]}));
+
+    let has_cache = |p: &std::path::Path| {
+        let bytes = std::fs::read(p).unwrap();
+        solidcraft_engine::io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache()
+    };
+    assert!(has_cache(&with_cache), "default save writes model cache");
+    assert!(!has_cache(&no_cache), "save with cache: false omits model cache");
+    assert!(!has_cache(&batch_no_cache), "batch save with cache: false omits model cache");
+
+    tool(&mut s, "new_design", json!({}));
+    tool(&mut s, "open", json!({"path": no_cache.to_string_lossy()}));
+    assert!(rel(volume(&mut s), 6000.0) < 1e-9);
+}
+
+#[test]
 fn parameters_drive_the_design() {
     let mut s = server();
     tool(&mut s, "set_parameter", json!({"name": "len", "value": "40 mm"}));
