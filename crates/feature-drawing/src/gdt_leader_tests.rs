@@ -18,6 +18,37 @@ fn a_datum_triangle_sits_on_its_line_and_points_at_its_box() {
     let corners: Vec<Vec2> = region.outer.segs.iter().map(|s| s.start()).collect();
     assert_eq!(corners, vec![Vec2::new(2.5, 0.0), Vec2::new(0.0, 2.5), Vec2::new(-2.5, 0.0)]);
     assert!(region.outer.signed_area() > 0.0, "anticlockwise");
-    assert!(datum_triangle(Vec2::new(0.0, 0.0), Vec2::new(0.0, 4.0), 2.5, 0.25).is_none(), "too close to its box");
     assert!(datum_triangle(Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0), f64::NAN, 0.25).is_none());
+    assert!(datum_triangle(Vec2::new(0.0, 0.0), Vec2::new(0.0, 0.0), 2.5, 0.25).is_none(), "the box on the line itself");
+}
+
+/// #31808: a box close to its line keeps the triangle that shows what it names. The leader is what
+/// is left between the apex and the box, and none when the triangle reaches the box; nearer than
+/// the triangle's height, the triangle is as high as the room there is.
+#[test]
+fn a_datum_triangle_close_to_its_box_is_kept() {
+    let corners = |items: &[Item]| -> Vec<Vec2> {
+        let Some(Item::Fill { region }) = items.first() else { panic!("a filled triangle first") };
+        assert!(region.outer.signed_area() > 0.0, "anticlockwise");
+        region.outer.segs.iter().map(|s| s.start()).collect()
+    };
+    let leader = |items: &[Item]| -> Option<(Vec2, Vec2)> {
+        items.iter().find_map(|item| match item {
+            Item::Stroke { path, .. } => path.first().map(|s| (s.start(), s.end())),
+            _ => None,
+        })
+    };
+    let full = vec![Vec2::new(2.5, 0.0), Vec2::new(0.0, 2.5), Vec2::new(-2.5, 0.0)];
+    // 4 mm away, within twice the triangle: the whole triangle and the 1.5 mm of leader left.
+    let near = datum_triangle(Vec2::new(0.0, 0.0), Vec2::new(0.0, 4.0), 2.5, 0.25).unwrap();
+    assert_eq!(corners(&near), full);
+    assert_eq!(leader(&near), Some((Vec2::new(0.0, 2.5), Vec2::new(0.0, 4.0))));
+    // The triangle's height away: the triangle touches the box and there is no leader.
+    let touching = datum_triangle(Vec2::new(0.0, 0.0), Vec2::new(0.0, 2.5), 2.5, 0.25).unwrap();
+    assert_eq!(corners(&touching), full);
+    assert_eq!(leader(&touching), None);
+    // Nearer still: the same base, the apex at the box.
+    let low = datum_triangle(Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 2.5, 0.25).unwrap();
+    assert_eq!(corners(&low), vec![Vec2::new(2.5, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-2.5, 0.0)]);
+    assert_eq!(leader(&low), None);
 }

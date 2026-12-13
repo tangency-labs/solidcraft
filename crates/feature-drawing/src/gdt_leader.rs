@@ -24,18 +24,26 @@ pub fn foot_on_line(a: Vec2, b: Vec2, middle: Vec2, toward: Vec2, keep: f64) -> 
 
 /// A datum feature's filled triangle on the line it marks at `at`, its base across the leader coming
 /// from `from` and its apex `size_mm` towards it, and the leader's line from the apex to `from`, that
-/// `width_mm` wide: none when `from` is no further than twice the triangle from `at`, or a size isn't
-/// a finite positive number.
+/// `width_mm` wide. A box close to its line keeps the triangle, which is what shows the feature it
+/// names (#31808): the leader is whatever is left between the apex and `from`, and is left out when
+/// nothing is; nearer than `size_mm`, the triangle keeps its base and is as high as the room there
+/// is, so it ends at the box. None when `from` is at `at`, or a size isn't a finite positive number.
 pub fn datum_triangle(at: Vec2, from: Vec2, size_mm: f64, width_mm: f64) -> Option<Vec<Item>> {
     let along = (from - at).normalized()?;
-    if !(size_mm.is_finite() && size_mm > 0.0 && width_mm.is_finite() && width_mm > 0.0) || at.dist(from) <= 2.0 * size_mm {
+    if !(size_mm.is_finite() && size_mm > 0.0 && width_mm.is_finite() && width_mm > 0.0) {
         return None;
     }
+    let room = at.dist(from);
+    let height = size_mm.min(room);
     let across = along.perp() * size_mm;
-    let apex = at + along * size_mm;
+    let apex = at + along * height;
     // Anticlockwise, as every filled region on paper is.
     let triangle = Item::Fill { region: Region2 { outer: Loop2::polygon(&[at - across, apex, at + across]), holes: Vec::new() } };
-    Some(vec![triangle, Item::Stroke { path: vec![Seg2::Line { a: apex, b: from }], closed: false, width_mm, pattern: None }])
+    let mut items = vec![triangle];
+    if room - height > 1e-9 {
+        items.push(Item::Stroke { path: vec![Seg2::Line { a: apex, b: from }], closed: false, width_mm, pattern: None });
+    }
+    Some(items)
 }
 
 #[cfg(test)]
