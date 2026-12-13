@@ -61,8 +61,8 @@ fn declared_open(ex: &Exchange, item: u64) -> bool {
 
 /// Deepest assembly nesting followed.
 pub const MAX_ASSEMBLY_DEPTH: usize = 32;
-/// Most body instances in one import.
-pub const MAX_BODIES: usize = 10_000;
+/// Most body instances in one import (kernel-api's, which bounds records as they are read).
+pub use solidcraft_kernel_api::import_records::MAX_BODIES;
 /// Most product occurrences and mapped representations visited (a shared sub-assembly used
 /// twice at every level would otherwise grow exponentially).
 pub const MAX_VISITS: usize = 100_000;
@@ -160,16 +160,23 @@ fn context_units(ex: &Exchange, ctx: Option<u64>, cache: &mut HashMap<u64, Units
 
 /// Items and context of a representation entity.
 fn representation(e: &Entity) -> Option<(Vec<u64>, Option<u64>)> {
-    let p = if e.is_complex() {
-        e.record("REPRESENTATION")
-            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))?
-    } else if e.name().ends_with("REPRESENTATION") {
-        e.params()
-    } else {
-        return None;
-    };
+    let p = representation_params(e)?;
     let items = p.get(1)?.as_list()?.iter().filter_map(Param::as_ref_id).collect();
     Some((items, p.get(2).and_then(Param::as_ref_id)))
+}
+
+/// The attributes (name, items, context) of a representation entity: its own, or in a complex
+/// instance those of its `REPRESENTATION` record, which holds them whatever its subtypes are;
+/// `None` for anything else.
+fn representation_params(e: &Entity) -> Option<&[Param]> {
+    if e.is_complex() {
+        e.record("REPRESENTATION")
+            .or_else(|| e.records.iter().find(|r| r.name.ends_with("REPRESENTATION") && r.params.len() >= 3).map(|r| r.params.as_slice()))
+    } else if e.name().ends_with("REPRESENTATION") {
+        Some(e.params())
+    } else {
+        None
+    }
 }
 
 /// A placement: a column-major 4×4 matrix (columns 0–2 the images of x, y and z, column 3 the
@@ -1481,13 +1488,33 @@ impl Reader {
     }
 
     /// The name (else the id) the file gives the product of definition `pd`; `None` when it
-    /// gives neither.
+    /// gives neither. A bare number (the `'0'` Onshape gives every product) gives way to the
+    /// name of the product's shape representation, where the file names it: Onshape writes each
+    /// part's and sub-assembly's own name there. Any other name, a placeholder such as
+    /// `(unnamed)` included, is the product's as the file gives it.
     fn given_product_name(&self, pd: u64) -> Option<String> {
         let pdf = self.ex.get(self.ex.get(pd)?.params().get(2)?.as_ref_id()?)?;
         let prod = self.ex.get(pdf.params().get(2)?.as_ref_id()?)?;
         let p = prod.params();
-        let n = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-        Some(n.trim().to_string()).filter(|n| !n.is_empty())
+        let given = p
+            .get(1)
+            .and_then(Param::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| p.first().and_then(Param::as_str))
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        match given {
+            Some(n) if bare_number(n) => self.shape_name(pd).or_else(|| Some(n.to_string())),
+            given => given.map(str::to_string),
+        }
+    }
+
+    /// The name of the first of `pd`'s shape representations that has a usable one.
+    fn shape_name(&self, pd: u64) -> Option<String> {
+        self.pd_reps.get(&pd)?.iter().find_map(|rep| {
+            let name = representation_params(self.ex.get(*rep)?)?.first()?.as_str()?.trim();
+            usable_identifier(name).then(|| name.to_string())
+        })
     }
 
     /// The text of the first descriptive item in representation `rep` (`None`: no text item).
@@ -1734,11 +1761,13 @@ impl Reader {
                 // item_1 normally goes with rep_1 and item_2 with rep_2, but some writers
                 // cross them (rep_1 the component, item_1 the assembly's placement). Where an
                 // item is listed says whose it is: swap only when the lists say so plainly
-                // (both items listed in the assembly is the usual order).
+                // (both items listed in the assembly is the usual order). An item listed on
+                // both sides says nothing: HOOPS Exchange (Onshape's exports) lists one
+                // identity placement in every representation, the component's origin and the
+                // assembly's own, so only the other item tells the order.
                 let (side1, side2) = (self.rep_closure(&[r1]), self.rep_closure(&[r2]));
                 let lists = |side: &[u64], item: u64| side.iter().any(|r| self.reps.get(r).is_some_and(|rep| rep.0.contains(&item)));
-                let (i1_in_1, i1_in_2, i2_in_1, i2_in_2) = (lists(&side1, i1), lists(&side2, i1), lists(&side1, i2), lists(&side2, i2));
-                if (i1_in_2 && !i1_in_1 && !i2_in_2) || (i2_in_1 && !i2_in_2 && !i1_in_1) {
+                if items_crossed([lists(&side1, i1), lists(&side2, i1)], [lists(&side1, i2), lists(&side2, i2)]) {
                     std::mem::swap(&mut i1, &mut i2);
                 }
                 let m1 = self.placement_matrix(i1, u1)?;
@@ -1846,6 +1875,28 @@ fn normalize_property_name(name: &str) -> String {
         "drawing_number" | "drawing no" | "drawing number" | "numer rysunku" => "drawing_number".into(),
         _ => n.to_string(),
     }
+}
+
+/// Whether an `ITEM_DEFINED_TRANSFORMATION` lists its items the other way round from its
+/// relationship's representations. Each item says whether `rep_1`'s side and `rep_2`'s side list
+/// it. Only an item listed on one side alone says whose it is: it is crossed when `item_1` is
+/// listed in `rep_2` alone, or `item_2` in `rep_1` alone, and the other item does not say the
+/// opposite.
+fn items_crossed(item_1: [bool; 2], item_2: [bool; 2]) -> bool {
+    let only = |[in_1, in_2]: [bool; 2]| match (in_1, in_2) {
+        (true, false) => Some(1),
+        (false, true) => Some(2),
+        _ => None,
+    };
+    let (side_1, side_2) = (only(item_1), only(item_2));
+    (side_1 == Some(2) && side_2 != Some(2)) || (side_2 == Some(1) && side_1 != Some(1))
+}
+
+/// A number and nothing else: digits, with only `.`, `-`, `_` and spaces between them (`0`,
+/// `12-34`).
+fn bare_number(n: &str) -> bool {
+    let n = n.trim();
+    n.chars().any(|c| c.is_ascii_digit()) && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | ' '))
 }
 
 /// A name that says nothing about its product: empty, a placeholder an exporter gives, or a bare
@@ -2099,6 +2150,8 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
     let stored = store::find(pinned.as_ref(), body_index, heal);
+    // The pinned copy is for the keys alone: let go of it before the file is read.
+    drop(pinned);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2106,7 +2159,7 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, stored)?.finish_shared()
+    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2224,7 +2277,7 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     {
         return settled(imp);
     }
-    LiveReading::with_selection_mode(text, workers, workers <= 1, None, stored)?.finish()
+    LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, stored)?.finish()
 }
 
 /// [`step_import`] without SMLib's check of the parts, so without the heal of those it fails:
@@ -2233,7 +2286,7 @@ fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
 pub fn step_import_unchecked(text: &str) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     let workers = parallel::workers();
-    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)?;
+    let mut reading = LiveReading::with_selection_mode(text, workers, workers <= 1, None, None, None)?;
     reading.rd.check_parts = false;
     reading.finish()
 }
@@ -2261,7 +2314,9 @@ struct LiveReading {
     source_single_root: bool,
     /// The one body occurrence this reading converts, when a selection was asked for.
     body_index: Option<usize>,
-    key: ImportKey,
+    /// The key [`Self::finish_shared`] remembers the import under; none for a read that is not
+    /// cached ([`step_import`]).
+    key: Option<ImportKey>,
     small: bool,
     /// One solid per step (no worker threads to share a batch between).
     single: bool,
@@ -2279,7 +2334,7 @@ impl StepReading {
 
     #[cfg(test)]
     fn with_workers(text: &str, workers: usize) -> Result<LiveReading> {
-        LiveReading::with_selection_mode(text, workers, workers <= 1, None, None)
+        LiveReading::with_selection_mode(text, workers, workers <= 1, None, Some(text_key(pinned_text(text).as_ref(), None)), None)
     }
 
     /// As [`Self::new`], converting only the body occurrence `body_index` names when one is given
@@ -2294,6 +2349,8 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
         let stored = store::find(pinned.as_ref(), body_index, heal);
+        // The pinned copy is for the keys alone: let go of it before the file is read.
+        drop(pinned);
         if let Some((store, stored_key)) = &stored
             && let Some(imp) = store::load(store.as_ref(), stored_key)
         {
@@ -2302,7 +2359,9 @@ impl StepReading {
             return Ok(StepReading { state: ReadingState::Cached(imp) });
         }
         let workers = parallel::workers();
-        Ok(StepReading { state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, stored)?)) })
+        Ok(StepReading {
+            state: ReadingState::Live(Box::new(LiveReading::with_selection_mode(text, workers, workers <= 1, body_index, Some(key), stored)?)),
+        })
     }
 
     /// Convert the next solid (or batch of solids); false once all are converted (or the
@@ -2353,10 +2412,10 @@ impl LiveReading {
         workers: usize,
         single: bool,
         body_index: Option<usize>,
+        key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
-        let key = text_key(pinned_text(text).as_ref(), body_index);
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
         let parsed = solidcraft_profile::scope("import", "step.parse", || p21::parse(text));
@@ -2623,7 +2682,9 @@ impl LiveReading {
     fn finish_shared(mut self) -> Result<Arc<StepImport>> {
         let (key, small, heal, stored) = (self.key, self.small, self.heal, self.stored.take());
         let imp = Arc::new(self.finish_checking(None)?);
-        remember(key, heal, &imp, small);
+        if let Some(key) = key {
+            remember(key, heal, &imp, small);
+        }
         if let Some((store, stored_key)) = stored {
             store::keep_when_checked(store, stored_key, &imp);
         }

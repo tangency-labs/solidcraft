@@ -209,6 +209,15 @@ impl JsonSchema for JointList {
     }
 }
 
+/// One occurrence a delete removed (or would remove).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DeletedOccurrence {
+    /// The occurrence, by id.
+    pub occurrence: u64,
+    /// Its name (`Bracket:2`).
+    pub name: String,
+}
+
 /// What `selection.delete` returns. With `dry_run` it says what would happen.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SelectionDeleteResult {
@@ -219,6 +228,10 @@ pub struct SelectionDeleteResult {
     /// These sketches are also included by name in `deleted`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub emptied_ink_sketches: Vec<u64>,
+    /// The occurrences that went (or would go): the ones asked for, alone while their component
+    /// has others, and those a deleted component took with it. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_occurrences: Vec<DeletedOccurrence>,
     /// The ids of the joints that went (or would go): the ones asked for, and those on an
     /// occurrence deleted.
     pub deleted_joints: Vec<u64>,
@@ -250,6 +263,13 @@ pub struct SelectionDeleteResult {
     /// A drawing's delete: the ids of the manual centre lines that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub centre_lines: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the pitch circles that went, with their views or on their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centre_circles: Option<Vec<String>>,
+    /// A drawing's delete: the ids of the revision tags that went. A tag sits on its sheet, so only
+    /// those asked for go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
     /// A drawing's delete: the ids of the placed symbols that went, with their views or on their own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placed_symbols: Option<Vec<String>>,

@@ -156,13 +156,6 @@ pub fn extrude_sheet_tapered(
     solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper)
 }
 
-/// [`solidcraft_kernel_solidcore::extend_surface`], marking the Extrude operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
-    let _ = which(OpKind::Extrude);
-    solidcraft_kernel_solidcore::extend_surface(body, at, opts)
-}
-
 /// [`solidcraft_kernel_solidcore::sweep_helix_mesh`], marking the Sweep operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
@@ -233,17 +226,27 @@ pub fn faceted_boolean(a: &Body, b: &Mesh, op: BoolOp, tol: f64) -> Result<Optio
     solidcraft_kernel_solidcore::faceted_boolean(a, b, op, tol)
 }
 
-/// [`solidcraft_kernel_solidcore::half_space`], marking the Boolean operation's family used.
+/// [`solidcraft_kernel_solidcore::half_space`], marking the Boolean operation's family used. For
+/// a body another kernel holds, the intersection with the box is the router's boolean
+/// ([`crate::boolean`]), which that kernel makes; the box is solidcore's.
 #[allow(clippy::too_many_arguments)]
 pub fn half_space(body: &Body, plane: &Plane, positive: bool) -> Result<(Option<Body>, Body)> {
     let _ = which(OpKind::Boolean);
+    if body.held_body().is_some() {
+        return solidcraft_kernel_solidcore::half_space_with(body, plane, positive, |body, tool| crate::boolean(body, tool, BoolOp::Intersect));
+    }
     solidcraft_kernel_solidcore::half_space(body, plane, positive)
 }
 
 /// [`solidcraft_kernel_solidcore::behind_planes`], marking the Boolean operation's family used.
+/// For a body another kernel holds, the intersection with the region is the router's boolean
+/// ([`crate::boolean`]), which that kernel makes; the region is solidcore's.
 #[allow(clippy::too_many_arguments)]
 pub fn behind_planes(body: &Body, planes: &[Plane]) -> Result<(Option<Body>, Option<Body>)> {
     let _ = which(OpKind::Boolean);
+    if body.held_body().is_some() {
+        return solidcraft_kernel_solidcore::behind_planes_with(body, planes, |body, region| crate::boolean(body, region, BoolOp::Intersect));
+    }
     solidcraft_kernel_solidcore::behind_planes(body, planes)
 }
 
