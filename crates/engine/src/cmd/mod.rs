@@ -351,6 +351,8 @@ pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
 #[cfg(test)]
+mod save_refresh_tests;
+#[cfg(test)]
 mod script_tests;
 mod sheet;
 pub(crate) use sheet::DxfCurves;
