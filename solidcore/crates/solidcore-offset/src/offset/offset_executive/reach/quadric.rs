@@ -158,9 +158,7 @@ pub(super) fn on_nappe(q: &Implicit, x: I3) -> bool {
 /// Two cones with equal absolute slopes also have the same quadratic part. Express
 /// the second slope `s` along the first axis, set `w = o₂ − o₁`, `z = a·w`,
 /// `R = r₂ − s z`. Subtracting their polynomials cancels the quadratic terms:
-/// The plane is `n = w − a z + a (s R − t r₁)`,
-/// `h = (r₁² + w·w − z² − R²)/2`. The constant is evaluated as
-/// `|w − a z|² + (1 − a·a) z²` to avoid cancellation along the axis.
+/// `n = w − a z + a (s R − t r₁)`, `h = (r₁² + w·w − z² − R²)/2`.
 /// Every meeting is on this plane and the first cone. The latter can include points
 /// on the second cone's other nappe; retaining them only enlarges the reach bound.
 /// In particular this bounds tangent generators of opposite-slope drafted rounds,
@@ -256,15 +254,7 @@ impl Radical {
                 Some(Self {
                     origin: oa,
                     normal: w.sub(axis.scale(z)).add(axis.scale(tb * r - ta * ra)),
-                    height: (ra * ra
-                        + pw.dot(pw)
-                        + Di {
-                            v: norm_defect(aa)?,
-                            d: Ivl::from(0.0),
-                        } * z
-                            * z
-                        - r * r)
-                        * Di::constant(0.5),
+                    height: (ra * ra + w.dot(w) - z * z - r * r) * Di::constant(0.5),
                     on: *a,
                     crossing: false,
                 })
