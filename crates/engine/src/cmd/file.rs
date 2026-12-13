@@ -6438,11 +6438,9 @@ mod tests {
         let at = |n: &str| dir.join(n).to_string_lossy().to_string();
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
-        for (cmd, path) in [
-            ("file.export", at("one/two/part.step")),
-            ("file.export_stl", at("three/four/part.stl")),
-            ("file.export_obj", at("five/six/part.obj")),
-        ] {
+        for (cmd, path) in
+            [("file.export", at("one/two/part.step")), ("file.export_stl", at("three/four/part.stl")), ("file.export_obj", at("five/six/part.obj"))]
+        {
             let folder = std::path::Path::new(&path).parent().unwrap();
             assert!(!folder.exists(), "{cmd}: the folder is not there yet");
             let reply = s.execute(cmd, &json!({"path": path})).unwrap();
