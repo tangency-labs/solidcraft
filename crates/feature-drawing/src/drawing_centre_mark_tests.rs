@@ -55,6 +55,28 @@ fn a_centre_line_extends_both_ends_of_projected_points() {
 }
 
 #[test]
+fn a_pitch_circle_splits_round_its_first_hole_and_crosses_every_hole() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let centre = Vec2::new(50.0, 40.0);
+    // Four 3 mm holes on a 20 mm circle, the first straight up from the centre.
+    let holes = [(Vec2::new(50.0, 60.0), 3.0), (Vec2::new(70.0, 40.0), 3.0), (Vec2::new(50.0, 20.0), 3.0), (Vec2::new(30.0, 40.0), 3.0)];
+    let (halves, lines) = pitch_circle(centre, 20.0, &holes, 2.0).unwrap();
+    let [Seg2::Arc { start: first, sweep: a, .. }, Seg2::Arc { start: second, sweep: b, .. }] = halves else { panic!("two arcs") };
+    assert!((first - 0.0).abs() < EPS && (second - PI).abs() < EPS, "a quarter turn either side of the hole at {FRAC_PI_2}");
+    assert_eq!((a, b), (PI, PI));
+    assert_eq!(lines.len(), 4);
+    // Each line runs along its radius, through its hole, 3 + 2 mm past the centre on both sides.
+    assert_eq!(lines[0], Seg2::Line { a: Vec2::new(50.0, 55.0), b: Vec2::new(50.0, 65.0) });
+    assert_eq!(lines[1], Seg2::Line { a: Vec2::new(65.0, 40.0), b: Vec2::new(75.0, 40.0) });
+    assert!(pitch_circle(centre, 20.0, &[], 2.0).is_err(), "no holes");
+    assert!(pitch_circle(centre, 20.0, &[(centre, 3.0)], 2.0).is_err(), "a hole on the centre has no radius");
+    assert!(pitch_circle(centre, 0.0, &holes, 2.0).is_err());
+    assert!(pitch_circle(centre, 20.0, &[(holes[0].0, 0.0)], 2.0).is_err());
+    assert!(pitch_circle(centre, 20.0, &[(holes[0].0, 3.0)], -1.0).is_err());
+    assert!(pitch_circle(Vec2::new(MAX_COORDINATE_MM, 0.0), 20.0, &holes, 2.0).is_err());
+}
+
+#[test]
 fn dimension_gaps_merge_and_keep_distances_for_dash_phase() {
     use super::{GapObstacles, gaps};
     let obstacle = GapObstacles {

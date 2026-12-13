@@ -734,6 +734,11 @@ pub struct Resolved {
     /// each silhouette measured (a cylinder's two, from its faces' one end along its axis to the
     /// other). Empty unless measured.
     pub points: Vec<Vec3>,
+    /// Optional 3D segments `[start, end]` in the design's frame for a linear dimension's two
+    /// endpoints when an endpoint is the centre of a circular or arc edge seen edge-on in the view:
+    /// extension lines then start a gap past the rim instead of from the centre inside the part.
+    /// `[None, None]` for all other dimensions.
+    pub reach: [Option<[Vec3; 2]>; 2],
 }
 
 /// One of a chain's members as the model has it now.
@@ -1689,6 +1694,7 @@ struct Found {
     measured: Measured,
     members: Vec<Measured>,
     points: Vec<Vec3>,
+    reach: [Option<[Vec3; 2]>; 2],
     exact: bool,
     /// What its number is, where the kind alone doesn't say: a sphere's SØ or SR.
     label: Option<LabelKind>,
@@ -1697,7 +1703,7 @@ struct Found {
 impl Found {
     /// One measurement, no chain, whose kind says what its number is.
     fn new(measured: Measured, points: Vec<Vec3>, exact: bool) -> Found {
-        Found { measured, members: Vec::new(), points, exact, label: None }
+        Found { measured, members: Vec::new(), points, reach: [None, None], exact, label: None }
     }
 }
 
@@ -1807,7 +1813,7 @@ impl<'a> Lookup<'a> {
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
         let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
-        let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
+        let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
         Resolved {
             status,
@@ -1819,6 +1825,7 @@ impl<'a> Lookup<'a> {
             members: members.into_iter().map(|m| Member { measured: m, text: length(m) }).collect(),
             exact,
             points,
+            reach,
             measured,
         }
     }
@@ -1828,8 +1835,9 @@ impl<'a> Lookup<'a> {
         let unmeasurable = |e: Invalid| Status::Unmeasurable(e.0.to_string());
         match &d.kind {
             DimensionKind::Linear { a, b, direction, reading } => {
-                let a = self.point(a, Some(basis))?;
-                let b = self.point(b, Some(basis))?;
+                let (a_ref, b_ref) = (a, b);
+                let a = self.point(a_ref, Some(basis))?;
+                let b = self.point(b_ref, Some(basis))?;
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
                         "a true length needs 3D points: an intersection of skew lines only meets in this view's projection".into(),
@@ -1839,7 +1847,8 @@ impl<'a> Lookup<'a> {
                 if !a.in_3d || !b.in_3d {
                     measured.foreshortened = true;
                 }
-                Ok(Found::new(measured, vec![a.at, b.at], a.exact && b.exact))
+                let reach = [self.edge_on_reach(a_ref, basis), self.edge_on_reach(b_ref, basis)];
+                Ok(Found { reach, ..Found::new(measured, vec![a.at, b.at], a.exact && b.exact) })
             }
             DimensionKind::Length { edge, direction, reading } => {
                 let found = self.edges(edge)?;
@@ -2022,6 +2031,12 @@ impl<'a> Lookup<'a> {
         Ok((radius, points, found.exact))
     }
 
+    /// How near two points on the body `edge` is on must be to be one ([`surface_tolerance`]).
+    pub(super) fn tolerance(&self, edge: &ModelEdge) -> std::result::Result<f64, Status> {
+        let (i, _) = self.body(&edge.body, edge.origin_feature, &edge.path)?;
+        self.state.bodies.get(i).map(surface_tolerance).ok_or_else(|| Status::lost("its body no longer exists"))
+    }
+
     /// The circle or arc that `piece` of `found` is, as the view through `basis` sees it face on:
     /// its radius, and its centre and its start, middle and end in the design's frame. Read exactly
     /// from the body, in the view's plane through the edge, so the points are the edge's: the arc
@@ -2136,6 +2151,20 @@ impl<'a> Lookup<'a> {
         }
         let end = |t: f64| apply_point(&found.frame, circle.center + along * t);
         Some([end(lo), end(hi)])
+    }
+
+    /// The edge-on projected segment `[start, end]` in the design's frame when `point` is the
+    /// centre of a circular or arc edge seen edge-on in `basis`, so linear extension lines can
+    /// start a gap past the rim instead of from the centre inside the part.
+    fn edge_on_reach(&mut self, point: &ModelPoint, basis: &Plane) -> Option<[Vec3; 2]> {
+        let ModelPoint::Body(bp) = point else { return None };
+        if !bp.centre {
+            return None;
+        }
+        let name = bp.edges.first()?;
+        let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+        let found = self.edges(&edge).ok()?;
+        self.edge_on(&found, basis)
     }
 
     /// The point `point` names, in the design's frame: a body corner/centre, or the virtual sharp

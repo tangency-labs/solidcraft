@@ -3296,7 +3296,17 @@ impl SurfaceSheet {
     /// panel's material, each bend's zone, each loose piece), the panel's index for a panel's.
     #[allow(clippy::type_complexity)]
     pub(crate) fn pieces_in_space(&self) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<usize>, solidcraft_geom::Aabb3)>)> {
-        let (panels, boxes) = self.piece_boxes_in_space()?;
+        self.pieces_in_space_of(&self.develop().ok()?)
+    }
+
+    /// [`Self::pieces_in_space`] of the sheet laid out as `dev`, the sheet's own [`Self::develop`], for a
+    /// caller that reads the development too and need not work it out twice.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn pieces_in_space_of(
+        &self,
+        dev: &Development,
+    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<usize>, solidcraft_geom::Aabb3)>)> {
+        let (panels, boxes) = self.piece_boxes_in_space_of(dev)?;
         let own = |piece: Option<crate::sheet_surface::Piece>| match piece {
             Some(crate::sheet_surface::Piece::Panel(i)) => Some(i),
             _ => None,
@@ -3310,10 +3320,18 @@ impl SurfaceSheet {
     pub(crate) fn piece_boxes_in_space(
         &self,
     ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3, PieceMetal)>)> {
-        let dev = self.develop().ok()?;
-        let frames = crate::sheet_surface_cuts::frames(self, &dev).ok()?;
-        let fold = if self.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok()?) };
-        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).ok()?.geometry;
+        self.piece_boxes_in_space_of(&self.develop().ok()?)
+    }
+
+    /// [`Self::piece_boxes_in_space`] of the sheet laid out as `dev` (see [`Self::pieces_in_space_of`]).
+    #[allow(clippy::type_complexity)]
+    fn piece_boxes_in_space_of(
+        &self,
+        dev: &Development,
+    ) -> Option<(Vec<(usize, Rigid3, Region2)>, Vec<(Option<crate::sheet_surface::Piece>, solidcraft_geom::Aabb3, PieceMetal)>)> {
+        let frames = crate::sheet_surface_cuts::frames(self, dev).ok()?;
+        let fold = if self.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&self.sheet, dev, &self.places).ok()?) };
+        let pieces = crate::sheet_surface::pieces(dev, &[], &[], &mut crate::sheet::FlatWork::new()).ok()?.geometry;
         let t = self.thickness;
         let mut panels = Vec::new();
         let mut boxes = Vec::new();
