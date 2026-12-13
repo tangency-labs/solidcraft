@@ -780,3 +780,66 @@ fn corpus_geometry_reads_and_round_trips() {
     }
     assert_eq!(failed, 0);
 }
+
+#[test]
+fn zero_support_endpoint_controls_are_removed_exactly() {
+    // A bilinear unit square. The off-plane row has zero-width basis support;
+    // split equal knots describe exactly the same expanded vector.
+    for (net, mults, knots) in [
+        ("(#9,#9),(#10,#11),(#12,#13)", "3,2", "0.,1."),
+        ("(#10,#11),(#12,#13),(#9,#9)", "2,3", "0.,1."),
+        ("(#9,#9),(#10,#11),(#12,#13)", "1,2,2", "0.,0.,1."),
+    ] {
+        let data = format!(
+            "#9=CARTESIAN_POINT('',(99.,99.,99.));
+#10=CARTESIAN_POINT('',(0.,0.,0.));#11=CARTESIAN_POINT('',(0.,1.,0.));
+#12=CARTESIAN_POINT('',(1.,0.,0.));#13=CARTESIAN_POINT('',(1.,1.,0.));
+#20=B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({net}),.UNSPECIFIED.,.F.,.F.,.F.,({mults}),(2,2),({knots}),(0.,1.),.UNSPECIFIED.);"
+        );
+        let s = surface(&data, 20, MM);
+        let Surface::BSpline(b) = &*s else { panic!("spline") };
+        assert_eq!(b.u_knots, vec![0.0, 1.0]);
+        assert_eq!(b.u_multiplicities, vec![2, 2]);
+        assert_eq!(b.points.len(), 2);
+        for (u, v) in [(0., 0.), (0.25, 0.5), (0.5, 0.75), (1., 1.)] {
+            // Tensor product of (1-u,u) and (1-v,v): S=(u,v,0).
+            assert_eq!(s.point(u, v), Some([u, v, 0.]));
+        }
+    }
+    // Quadratic rational curve: unit weights on the active Bezier controls,
+    // arbitrary weight on the unused control. B(t)=(2t,t^2,0).
+    let c = curve(
+        "#9=CARTESIAN_POINT('',(99.,99.,99.));
+#10=CARTESIAN_POINT('',(0.,0.,0.));#11=CARTESIAN_POINT('',(1.,0.,0.));#12=CARTESIAN_POINT('',(2.,1.,0.));
+#20=(BOUNDED_CURVE() B_SPLINE_CURVE(2,(#9,#10,#11,#12),.UNSPECIFIED.,.F.,.F.)
+B_SPLINE_CURVE_WITH_KNOTS((4,3),(0.,1.),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM()
+RATIONAL_B_SPLINE_CURVE((7.,1.,1.,1.)) REPRESENTATION_ITEM(''));
+",
+        20,
+        MM,
+    );
+    let Curve::BSpline(b) = &*c else { panic!("spline") };
+    assert_eq!(b.multiplicities, vec![3, 3]);
+    assert_eq!(b.weights, Some(vec![1., 1., 1.]));
+    for t in [0., 0.25, 0.5, 0.75, 1.] {
+        assert_eq!(c.point(t), Some([2. * t, t * t, 0.]));
+    }
+}
+
+#[test]
+fn zero_support_normalization_keeps_invalid_knots_refused() {
+    for (mults, knots, reason) in [
+        ("0,4", "0.,1.", "bad knot multiplicity"),
+        ("2,2", "1.,0.", "must not decrease"),
+        ("3,2", "0.,1.", "do not match"),
+        ("1,3,1", "0.,0.5,1.", "interior exceeds"),
+    ] {
+        let ex = file(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));
+#2=CARTESIAN_POINT('',(1.,0.,0.));
+#3=B_SPLINE_CURVE_WITH_KNOTS('',1,(#1,#2),.UNSPECIFIED.,.F.,.F.,({mults}),({knots}),.UNSPECIFIED.);"
+        ));
+        let error = Reader::new(&ex, MM).curve(3).unwrap_err();
+        assert!(error.contains(reason), "{error}");
+    }
+}

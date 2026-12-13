@@ -4,6 +4,8 @@
 //! differently is kept as it was saved, the model the user saw when saving: a Remove feature takes
 //! the rebuilt body away and a base feature brings the saved B-rep back, as Remove History does,
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
+//! A body a link's Import feature made is shown as rebuilt instead: it is the linked file's, and a
+//! saved copy in front of it would stop its component following the file through Update Links.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
 //! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts
@@ -290,7 +292,7 @@ fn on_surface(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize
             guesses.push(between(*p, *q, 0.5));
         }
     }
-    let Ok(surface) = solidcraft_kernel::query::FaceSurface::of(body.record(), face) else { return Vec::new() };
+    let Ok(surface) = solidcraft_kernel::query::FaceSurface::of_body(body, face) else { return Vec::new() };
     let [[u0, u1], [v0, v1]] = surface.domain();
     let mid = [0.5 * (u0 + u1), 0.5 * (v0 + v1)];
     guesses.iter().filter_map(|g| surface.closest_point(*g, mid).ok()).map(|on| on.point).collect()
@@ -456,6 +458,42 @@ fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelB
         .collect()
 }
 
+/// What came out differently in the press-in hardware the sheets of a design's saved model keep
+/// (`saved`), against the rebuild (`rebuilt`): a stud's or standoff's length (#30852). Its body is
+/// the same shape, so nothing is kept as saved: the hardware is shown as rebuilt. The sheets of
+/// the bodies in `skip` (kept as saved) are left out. One line for each sheet and feature.
+fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, skip: &[&str]) -> Vec<String> {
+    let length = |l: Option<f64>| l.map_or_else(|| "none".to_string(), |l| format!("{l:.3} mm"));
+    let mut said = Vec::new();
+    for sheet in saved.surface_sheets.iter().filter(|sheet| !skip.contains(&sheet.body.as_str())) {
+        let Some(now) = rebuilt.surface_sheets.iter().find(|s| s.body == sheet.body) else { continue };
+        for (i, mark) in sheet.hardware.iter().enumerate() {
+            // The same mark rebuilt: its feature's mark in the same order (the hardware list keeps the
+            // order the feature made them in).
+            let nth = sheet.hardware.iter().take(i).filter(|h| h.feature == mark.feature).count();
+            let Some(again) = now.hardware.iter().filter(|h| h.feature == mark.feature).nth(nth) else { continue };
+            let differs = match (mark.length, again.length) {
+                (Some(a), Some(b)) => (a - b).abs() > 1e-9 * a.abs().max(b.abs()).max(1.0),
+                (a, b) => a.is_some() != b.is_some(),
+            };
+            if !differs {
+                continue;
+            }
+            let feature = doc.feature(mark.feature).map_or_else(|| format!("F{}", mark.feature), |f| f.name.clone());
+            let line = format!(
+                "{}'s press-in hardware ({feature}) came out differently when this version of SolidCraft rebuilt the design (length {} saved, {} rebuilt): it is shown as rebuilt",
+                sheet.body,
+                length(mark.length),
+                length(again.length)
+            );
+            if !said.contains(&line) {
+                said.push(line);
+            }
+        }
+    }
+    said
+}
+
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
 /// evaluate again.
 fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
@@ -465,6 +503,13 @@ fn evaluates_an_import_again(doc: &Document, kept: &SavedModel) -> bool {
     doc.features.iter().zip(records).any(|(f, r)| matches!(f.kind, FeatureKind::Import { .. }) && r.get("state").is_none())
 }
 
+/// The name of the linked component whose link's Import feature made `body` (it builds every body
+/// of the linked file, those of its own components too), if a link made it.
+fn linked_component(doc: &Document, body: &ModelBody) -> Option<String> {
+    let (comp, _) = doc.links.iter().find(|(_, link)| link.feature == body.feature)?;
+    Some(doc.components.iter().find(|c| c.id == *comp).map_or_else(|| format!("C{comp}"), |c| c.name.clone()))
+}
+
 /// Keep the saved model `saved` of the design `s` just opened and rebuilt, where a body of the
 /// rebuild differs from it (see the module notes). Returns what the open says about it: nothing
 /// when every body matches.
@@ -472,25 +517,41 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let rebuilt = s.model.state();
     let changes = differing(&saved_state, &rebuilt);
+    // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
+    let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
+    let hardware = hardware_differing(&saved_state, &rebuilt, &s.doc, &differing_bodies);
     if changes.is_empty() {
-        return Vec::new();
+        return hardware;
     }
     let clean = !s.document_differs();
     let before = Snapshot::of(s, LABEL);
-    let mut warnings = Vec::new();
+    let mut warnings = hardware;
     let not_kept = |name: &str, why: &str, how: &str| {
         format!(
             "{name} came out differently when this version of SolidCraft rebuilt the design ({why}), and its saved shape could not be kept ({how}): it is shown as rebuilt"
         )
     };
-    // Each body as saved, frozen once.
+    // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
+    // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
+        let linked = linked_component(&before.doc, body).or_else(|| rebuilt.body(&body.name).and_then(|b| linked_component(&before.doc, b)));
+        if let Some(component) = linked {
+            warnings.push(format!(
+                "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
+                 not kept as saved, so the linked component {component} still follows its file",
+                body.name
+            ));
+            continue;
+        }
         match freeze(s, body) {
             Ok(frozen) => candidates.push((body, why, still_built, frozen)),
             Err(e) => warnings.push(not_kept(&body.name, &why, &e.to_string())),
         }
+    }
+    if candidates.is_empty() {
+        return warnings;
     }
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
@@ -681,6 +742,9 @@ struct Rebuilt {
     /// that rebuilt first would have opened.
     realigned: Option<Arc<Document>>,
     differs: Vec<(String, u64, String)>,
+    /// What came out differently in the sheets' press-in hardware, when no body is kept as saved
+    /// ([`hardware_differing`]; [`keep_saved_model`] says it otherwise).
+    hardware: Vec<String>,
     kept: Option<(Document, solidcraft_doc::Model, Vec<String>)>,
 }
 
@@ -736,7 +800,8 @@ impl Recheck {
                     let said = solidcraft_doc::progress::watch(watched.clone(), || keep_saved_model(&mut on, saved));
                     ((*on.doc).clone(), on.model, said)
                 });
-                Rebuilt { model, realigned, differs, kept }
+                let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
+                Rebuilt { model, realigned, differs, hardware, kept }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             if let Ok(mut done) = slot.0.lock() {
@@ -884,7 +949,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: mut rebuilt, realigned, differs, kept } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: rebuilt, realigned, differs, hardware, kept } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -909,7 +974,7 @@ impl Session {
         // that build's bodies back as this build's model. They are evaluated again instead.
         self.forget_step_evaluations();
         let clean = !self.document_differs();
-        if let Some((mut doc, mut model, said)) = kept {
+        if let Some((mut doc, model, said)) = kept {
             // Named after the file a save gave it meanwhile, as the design is now.
             doc.name.clone_from(&self.doc.name);
             // The bodies that differ, kept as saved on the rebuild's thread: one undo step that
@@ -920,10 +985,7 @@ impl Session {
                 self.set_doc(doc);
                 self.commit_design_token();
             }
-            model.set_validation(self.validation());
-            model.evaluate_shared(&self.doc);
-            self.model = model;
-            self.refresh();
+            self.take_model(model);
             if self.read_only && clean {
                 self.saved = self.doc.clone();
                 self.forget_dirty_answer();
@@ -936,10 +998,7 @@ impl Session {
         }
         // The rebuild's results become the model's (on the design as it is now: every result is
         // reused).
-        rebuilt.set_validation(self.validation());
-        rebuilt.evaluate_shared(&self.doc);
-        self.model = rebuilt;
-        self.refresh();
+        self.take_model(rebuilt);
         if self.read_only && clean {
             self.saved = self.doc.clone();
             self.forget_dirty_answer();
@@ -950,7 +1009,20 @@ impl Session {
                 let feature = self.doc.feature(feature).map_or_else(|| format!("F{feature}"), |f| f.name.clone());
                 format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
             })
+            .chain(hardware)
             .collect()
+    }
+
+    /// Make `model`, a rebuild's, the design's model, evaluated for the design as it is now by
+    /// the refresh alone, waiting for the checks of any feature it builds as the rebuild did. An
+    /// evaluation of its own before the refresh made two passes over the timeline on the
+    /// window's thread when the rebuild kept no placement-only proof (a construction axis, say).
+    fn take_model(&mut self, mut model: solidcraft_doc::Model) {
+        model.set_validation(self.validation());
+        self.model = model;
+        let background = std::mem::replace(&mut self.background_checks, false);
+        self.refresh();
+        self.background_checks = background;
     }
 }
 
