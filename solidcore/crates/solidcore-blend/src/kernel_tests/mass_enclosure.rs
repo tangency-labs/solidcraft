@@ -181,9 +181,9 @@ fn a_rounds_enclosure_holds_the_volume_its_definition_bounds_whatever_its_net() 
             })
             .expect("the round, a definition the enclosure reads")
     };
-    let (k0, mut built) = super::blend_fillet_section_definition_box::wr698_rooted_pipe();
+    let (k0, mut built) = super::blend_fillet_section_definition_box::wr698_rounded();
     let as_built = enclose_volume(&k0, &mut built, WIDTH).unwrap();
-    let (k1, mut moved) = super::blend_fillet_section_definition_box::wr698_rooted_pipe();
+    let (k1, mut moved) = super::blend_fillet_section_definition_box::wr698_rounded();
     let f = round(&moved);
     let surface = moved.face_mut(f).unwrap().surface.as_mut().unwrap();
     let SurfaceKind::ProceduralBlend(d) = surface.kind_mut() else {
