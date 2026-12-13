@@ -835,6 +835,92 @@ fn check(case: &Case) -> Result<(), String> {
 }
 
 #[test]
+fn shaped_holes_share_extents_and_reopen() {
+    for (kind, area) in [("slot", 6.0 * 4.0 + PI * 4.0), ("rectangle", 10.0 * 4.0)] {
+        for (extent, depth) in [(json!({"depth": 6}), 6.0), (json!({}), 20.0), (json!({"to": [5, 5, 8]}), 12.0)] {
+            let mut session = crate::session();
+            for (command, params) in block() {
+                run(&mut session, command, params).unwrap();
+            }
+            let mut hole = json!({
+                "position": [20, 15, 20],
+                "type": kind,
+                "length": "10 mm",
+                "width": "4 mm",
+                "angle": "37 deg",
+            });
+            hole.as_object_mut().unwrap().extend(extent.as_object().unwrap().clone());
+            run(&mut session, "solid.hole", hole).unwrap();
+            let saved = session.doc.to_json();
+            let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
+            for (label, session) in [("built", &mut session), ("reopened", &mut reopened)] {
+                let (volume, _) = measure(session).unwrap();
+                assert!((24_000.0 - volume - area * depth).abs() < 0.01, "{kind} {label}: {volume}");
+                let center = Vec3::new(20.0, 15.0, 20.0 - depth / 2.0);
+                let (sin, cos) = 37.0_f64.to_radians().sin_cos();
+                let along = Vec3::new(cos, sin, 0.0);
+                let across = Vec3::new(-sin, cos, 0.0);
+                assert!(!solid_at(session, center + along * 4.5), "{kind} {label}: open along the rotated length");
+                assert!(solid_at(session, center + across * 2.5), "{kind} {label}: solid beyond the width");
+                assert_eq!(
+                    solid_at(session, center + along * 4.6 + across * 1.6),
+                    kind == "slot",
+                    "{kind} {label}: rounded slot end or square rectangle corner"
+                );
+                if depth < 20.0 {
+                    assert!(solid_at(session, Vec3::new(20.0, 15.0, 19.0 - depth)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_circular_pattern_rotates_rectangular_holes() {
+    let mut session = crate::session();
+    for (command, params) in block() {
+        run(&mut session, command, params).unwrap();
+    }
+    run(
+        &mut session,
+        "solid.hole",
+        json!({
+            "name": "Pattern seed", "position": [30, 15, 20], "type": "rectangle", "length": 8, "width": 3,
+        }),
+    )
+    .unwrap();
+    run(
+        &mut session,
+        "solid.pattern.circular",
+        json!({
+            "features": ["Pattern seed"], "axis": {"origin": [20, 15, 0], "dir": [0, 0, 1]}, "count": 4,
+        }),
+    )
+    .unwrap();
+    let (volume, _) = measure(&mut session).unwrap();
+    assert!((volume - (24_000.0 - 4.0 * 8.0 * 3.0 * 20.0)).abs() < 0.01);
+    assert!(!solid_at(&mut session, Vec3::new(20.0, 28.0, 10.0)), "rectangle length turns with the pattern");
+    assert!(solid_at(&mut session, Vec3::new(23.0, 25.0, 10.0)), "rectangle width turns with the pattern");
+}
+
+#[test]
+fn shaped_hole_validation_does_not_change_the_design() {
+    let mut session = crate::session();
+    for (command, params) in block() {
+        run(&mut session, command, params).unwrap();
+    }
+    let saved = session.doc.to_json();
+    let valid = json!({"type": "slot", "position": [20, 15, 20], "length": 10, "width": 4});
+    for (key, value) in [("width", json!(0)), ("length", json!(3)), ("angle", json!("10 mm")), ("thread", json!("M6"))] {
+        let mut invalid = valid.clone();
+        invalid[key] = value;
+        assert!(run(&mut session, "solid.hole", invalid).is_err(), "{key}");
+        assert_eq!(session.doc.to_json(), saved);
+    }
+    run(&mut session, "solid.hole", valid).unwrap();
+}
+
+#[test]
 fn hole_matrix() {
     let known: Vec<&str> = KNOWN_FAILURES.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     let mut failing = Vec::new();

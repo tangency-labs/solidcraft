@@ -144,6 +144,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("pattern_path", pattern(json!({"type": "path", "path_sketch": 1, "path": ["l1"], "count": "path.count", "spacing": "path.spacing"}))),
         ("mirror", json!({"type": "mirror", "features": [7], "plane": plane("mirror")})),
         ("hole_simple", hole(json!({"type": "simple"}))),
+        ("hole_slot", hole(json!({"type": "slot", "length": "hole.length", "width": "hole.width", "angle": "hole.angle"}))),
+        ("hole_rectangle", hole(json!({"type": "rectangle", "length": "hole.length", "width": "hole.width", "angle": "hole.angle"}))),
         ("hole_drilled", hole(json!({"type": "drilled", "tip_angle": "hole.tip_angle"}))),
         ("hole_counterbore", hole(json!({"type": "counterbore", "cb_diameter": "hole.cb_diameter", "cb_depth": "hole.cb_depth"}))),
         (
@@ -462,7 +464,9 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
         }
         "combine" => json!({"target": "B", "tools": ["B"]}),
         "pattern_rectangular" | "pattern_circular" | "pattern_path" | "mirror" => json!({"bodies": ["B"]}),
-        "hole_simple" | "hole_drilled" | "hole_counterbore" | "hole_countersink" => json!({"points": {"sketch": 3, "ids": ["p"]}}),
+        "hole_simple" | "hole_slot" | "hole_rectangle" | "hole_drilled" | "hole_counterbore" | "hole_countersink" => {
+            json!({"points": {"sketch": 3, "ids": ["p"]}})
+        }
         "loft" => json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"],
             "rails": [{"sketch": 6, "curves": ["l1"]}], "centerline": {"sketch": 7, "curves": ["l2"]}}),
         "split" | "surface_trim" => json!({"tool": tool}),
@@ -505,7 +509,7 @@ pub(super) fn with_points(name: &str, mut v: Value) -> Value {
         "revolve" => json!({"to": p(3.0), "axis": line}),
         "surface_revolve" => json!({"axis": line}),
         "hole_simple" => json!({"points": null, "to": p(4.0)}),
-        "hole_drilled" | "hole_counterbore" | "hole_countersink" => json!({"to": p(4.0)}),
+        "hole_slot" | "hole_rectangle" | "hole_drilled" | "hole_counterbore" | "hole_countersink" => json!({"to": p(4.0)}),
         "cylinder_references" => {
             json!({"references": [{"edge": p(11.0), "distance": "cyl.reference1"}, {"edge": p(12.0), "distance": "cyl.reference2"}]})
         }

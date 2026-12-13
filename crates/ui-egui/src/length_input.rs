@@ -331,6 +331,8 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
                 &mut opts.bridge,
                 &mut opts.far_diameter,
                 &mut opts.far_depth,
+                &mut opts.profile_length,
+                &mut opts.profile_width,
             ]
         }
         D::Primitive { fields, .. } => fields.iter_mut().filter(|(key, _)| *key != "revolutions").map(|(_, value)| value).collect(),

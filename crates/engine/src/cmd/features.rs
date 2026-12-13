@@ -366,7 +366,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
             "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); ",
-            "type?: simple|drilled|counterbore|countersink; ",
+            "type?: simple|drilled|counterbore|countersink|slot|rectangle; ",
+            "length, width, angle? (slot or rectangle: overall length and width, in-plane rotation default 0 deg; a slot needs length at least width); ",
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
             "cs_diameter?, cs_angle?, head_clearance?: length (countersink: cylindrical access pocket above the cone, from where the hole starts; e.g. 1 mm); ",
@@ -6925,6 +6926,42 @@ fn hole(s: &mut Session, p: &Value) -> Result<Value> {
 /// A hole: `solid.hole`'s, or the mounting hole of press-in hardware (`sheet.hardware`, #17752),
 /// which names its `hardware` and has no thread of its own.
 pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware: Option<solidcraft_doc::Hardware>) -> Result<Value> {
+    let profile_type = str_(p, "type").filter(|kind| matches!(*kind, "slot" | "rectangle"));
+    let profile = profile_type
+        .map(|kind| {
+            for field in
+                ["thread", "clearance", "head", "tip_angle", "cb_diameter", "cb_depth", "cs_diameter", "cs_angle", "bridge", "head_clearance", "far"]
+            {
+                if p.get(field).is_some_and(|v| !v.is_null()) {
+                    return Err(bad(cmd, format!("`{field}` is only available for round holes")));
+                }
+            }
+            let length = req_expr(cmd, p, "length")?;
+            let width = req_expr(cmd, p, "width")?;
+            let angle = match p.get("angle") {
+                None | Some(Value::Null) => Expr::new("0 deg"),
+                Some(_) => req_expr(cmd, p, "angle")?,
+            };
+            let positive_length = |key, value: &Expr| {
+                let mm = s.doc.eval(value, Kind::Length).map_err(|e| bad(cmd, format!("`{key}`: {e}")))?;
+                if !mm.is_finite() || mm <= 0.0 {
+                    return Err(bad(cmd, format!("`{key}` must be finite and positive")));
+                }
+                Ok(mm)
+            };
+            let l = positive_length("length", &length)?;
+            let w = positive_length("width", &width)?;
+            check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
+            if kind == "slot" && l < w {
+                return Err(bad(cmd, "slot length must be at least its width"));
+            }
+            Ok(if kind == "slot" {
+                solidcraft_doc::HoleKind::Slot { length, width, angle }
+            } else {
+                solidcraft_doc::HoleKind::Rectangle { length, width, angle }
+            })
+        })
+        .transpose()?;
     // At sketch points: the holes go perpendicular to the sketch and follow its points.
     let points = match (p.get("sketch"), p.get("points"), p.get("position")) {
         (Some(_), Some(_), _) | (Some(_), None, None) => {
@@ -7184,6 +7221,8 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     let auto_thread_diameter =
         expr(p, "diameter").is_none() && str_(p, "clearance").is_none() && thread.as_deref().is_some_and(|t| solidcraft_doc::read_thread(t).is_err());
     let diameter = match (expr(p, "diameter"), &tapped, str_(p, "clearance")) {
+        // The feature's diameter field is used only for round holes.
+        _ if profile.is_some() => Expr::new("1 mm"),
         (Some(d), _, _) => d,
         (None, _, Some(c)) => {
             let fit = str_(p, "fit").unwrap_or("normal").to_ascii_lowercase();
@@ -7256,6 +7295,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         check_hole_tip_angle(s, t, cmd)?;
     }
     let kind = match str_(p, "type").unwrap_or(head_type.unwrap_or("simple")) {
+        "slot" | "rectangle" => profile.ok_or_else(|| bad(cmd, "missing hole profile"))?,
         "simple" => match tip_angle {
             Some(t) if depth.is_some() => solidcraft_doc::HoleKind::Drilled { tip_angle: t },
             _ => solidcraft_doc::HoleKind::Simple,

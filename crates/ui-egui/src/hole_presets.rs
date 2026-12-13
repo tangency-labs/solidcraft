@@ -20,6 +20,14 @@ enum Style {
     Drilled,
     Counterbore,
     Countersink,
+    Slot,
+    Rectangle,
+}
+
+impl Style {
+    fn is_profile(self) -> bool {
+        matches!(self, Self::Slot | Self::Rectangle)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -78,6 +86,13 @@ struct Clearance {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Profile {
+    length: String,
+    width: String,
+    angle: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Preset {
     name: String,
     style: Style,
@@ -98,6 +113,8 @@ struct Preset {
     /// Older presets have none: a simple or tapped hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     clearance: Option<Clearance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    profile: Option<Profile>,
 }
 
 fn valid_text(text: &str, max: usize) -> bool {
@@ -121,7 +138,18 @@ impl Preset {
         if expressions.into_iter().any(|text| !valid_text(text, MAX_EXPRESSION)) {
             return Err("hole_presets.invalid_parameters");
         }
-        let mut required = if self.tapped || self.clearance.is_some() { Vec::new() } else { vec![&self.diameter] };
+        let mut required = if self.tapped || self.clearance.is_some() || self.style.is_profile() { Vec::new() } else { vec![&self.diameter] };
+        match &self.profile {
+            Some(profile) if self.style.is_profile() && !self.tapped && self.clearance.is_none() && !self.angled_bottom => {
+                let fields = [&profile.length, &profile.width, &profile.angle];
+                if fields.iter().any(|text| !valid_text(text, MAX_EXPRESSION)) {
+                    return Err("hole_presets.invalid_parameters");
+                }
+                required.extend(fields);
+            }
+            None if !self.style.is_profile() => {}
+            _ => return Err("hole_presets.invalid_parameters"),
+        }
         if let Some(clearance) = &self.clearance
             && (self.tapped
                 || !crate::dialogs_hole::CLEARANCE_FITS.iter().any(|f| f.1 == clearance.fit)
@@ -138,7 +166,7 @@ impl Preset {
             Style::Drilled if self.extent != Extent::All => required.push(&self.tip_angle),
             Style::Counterbore => required.extend([&self.cb_diameter, &self.cb_depth]),
             Style::Countersink => required.extend([&self.cs_diameter, &self.cs_angle]),
-            Style::Simple | Style::Drilled => {}
+            Style::Simple | Style::Drilled | Style::Slot | Style::Rectangle => {}
         }
         if self.angled_bottom && self.extent != Extent::All && self.style != Style::Drilled {
             required.push(&self.tip_angle);
@@ -178,7 +206,10 @@ impl Preset {
         let Kind::Hole { diameter, depth, kind, cb_diameter, cb_depth, cs_diameter, cs_angle, opts } = &d.kind else {
             return Err("hole_presets.invalid_parameters");
         };
-        if opts.tapped && crate::dialogs_thread::hole_thread_error(opts).is_some() {
+        let profile = crate::dialogs_hole::is_profile(*kind);
+        let tapped = !profile && opts.tapped;
+        let clearance = !profile && opts.clearance;
+        if tapped && crate::dialogs_thread::hole_thread_error(opts).is_some() {
             return Err("hole_presets.invalid_parameters");
         }
         let (values, _) = doc.param_values();
@@ -214,9 +245,11 @@ impl Preset {
                 0 => Style::Simple,
                 1 => Style::Counterbore,
                 2 => Style::Countersink,
+                crate::dialogs_hole::SLOT => Style::Slot,
+                crate::dialogs_hole::RECTANGLE => Style::Rectangle,
                 _ => return Err("hole_presets.invalid_parameters"),
             },
-            angled_bottom: opts.angled,
+            angled_bottom: !profile && opts.angled,
             extent: if d.inputs.iter().any(|input| input.label == "To Object") {
                 Extent::ToObject
             } else if opts.all {
@@ -224,16 +257,16 @@ impl Preset {
             } else {
                 Extent::Distance
             },
-            diameter: portable_length(diameter, !opts.tapped && !opts.clearance)?,
+            diameter: portable_length(diameter, !profile && !tapped && !clearance)?,
             depth: portable_length(depth, !opts.all && !d.inputs.iter().any(|input| input.label == "To Object"))?,
             cb_diameter: portable_length(cb_diameter, *kind == 1)?,
             cb_depth: portable_length(cb_depth, *kind == 1)?,
             cs_diameter: portable_length(cs_diameter, *kind == 2)?,
             cs_angle: cs_angle.clone(),
             tip_angle: opts.tip_angle.clone(),
-            tapped: opts.tapped,
+            tapped,
             thread: opts.thread.clone(),
-            thread_options: if opts.tapped {
+            thread_options: if tapped {
                 ThreadOptions {
                     handedness: if opts.hand == solidcraft_engine::doc::thread_forms::ThreadHand::Left { "left".into() } else { "right".into() },
                     full_length: opts.thread_full_depth,
@@ -251,12 +284,21 @@ impl Preset {
             } else {
                 ThreadOptions::default()
             },
-            clearance: if opts.clearance {
+            clearance: if clearance {
                 Some(Clearance {
                     size: opts.clearance_size.trim().into(),
                     fit: crate::dialogs_hole::CLEARANCE_FITS.get(opts.clearance_fit).map_or("", |f| f.1).into(),
                     diameter: opts.clearance_diameter.as_deref().filter(|d| !d.trim().is_empty()).map(|d| portable_length(d, true)).transpose()?,
                     head: crate::dialogs_hole::SCREW_HEADS.get(opts.head).and_then(|h| h.1).filter(|_| *kind == 1).map(Into::into),
+                })
+            } else {
+                None
+            },
+            profile: if profile {
+                Some(Profile {
+                    length: portable_length(&opts.profile_length, true)?,
+                    width: portable_length(&opts.profile_width, true)?,
+                    angle: opts.profile_angle.clone(),
                 })
             } else {
                 None
@@ -296,9 +338,14 @@ impl Preset {
             Style::Counterbore => length(&self.cb_diameter) && length(&self.cb_depth),
             Style::Countersink => length(&self.cs_diameter) && angle(&self.cs_angle),
             Style::Simple | Style::Drilled => true,
+            Style::Slot | Style::Rectangle => self.profile.as_ref().is_some_and(|profile| {
+                let dimension = |text: &str| doc.eval(text, expr::Kind::Length).ok().filter(|v| v.is_finite() && *v > 0.0);
+                let (Some(length), Some(width)) = (dimension(&profile.length), dimension(&profile.width)) else { return false };
+                doc.eval(&profile.angle, expr::Kind::Angle).is_ok_and(f64::is_finite) && (self.style != Style::Slot || length >= width)
+            }),
         };
         if !style_valid
-            || (!self.tapped && self.clearance.is_none() && !length(&self.diameter))
+            || (!self.style.is_profile() && !self.tapped && self.clearance.is_none() && !length(&self.diameter))
             || self.clearance.as_ref().and_then(|c| c.diameter.as_deref()).is_some_and(|text| !length(text))
             || (self.extent == Extent::Distance && !length(&self.depth))
             || (self.extent != Extent::All && (self.angled_bottom || self.style == Style::Drilled) && !angle(&self.tip_angle))
@@ -333,7 +380,14 @@ impl Preset {
             Style::Simple | Style::Drilled => 0,
             Style::Counterbore => 1,
             Style::Countersink => 2,
+            Style::Slot => crate::dialogs_hole::SLOT,
+            Style::Rectangle => crate::dialogs_hole::RECTANGLE,
         };
+        if let Some(profile) = &self.profile {
+            opts.profile_length.clone_from(&profile.length);
+            opts.profile_width.clone_from(&profile.width);
+            opts.profile_angle.clone_from(&profile.angle);
+        }
         cb_diameter.clone_from(&self.cb_diameter);
         cb_depth.clone_from(&self.cb_depth);
         cs_diameter.clone_from(&self.cs_diameter);

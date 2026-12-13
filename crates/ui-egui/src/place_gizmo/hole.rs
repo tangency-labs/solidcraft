@@ -12,13 +12,15 @@
 //! With Create Hole › Several holes on one face (#12480), each hole on a face has its own marker:
 //! a drag moves that hole only (onto a face with other holes too) and a click takes that one out.
 
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
-use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, len, vec3_of};
+use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick, len, rect, vec3_of};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
+use crate::dialogs_hole::{RECTANGLE, SLOT};
 use crate::viewport::Hit;
 
 pub(super) static SPEC: Spec = Spec {
@@ -104,6 +106,36 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
 /// tapped hole's tap drill).
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
     let Kind::Hole { diameter, kind, cb_diameter, cs_diameter, opts, .. } = &d.kind else { return Vec::new() };
+    if matches!(*kind, SLOT | RECTANGLE) {
+        let doc = &app.session.doc;
+        let half_size =
+            |e: &str| crate::length_input::eval(doc, e, ValueKind::Length).ok().filter(|size| size.is_finite() && *size > 0.0).map(|size| size / 2.0);
+        let (Some(hl), Some(hw), Ok(angle)) =
+            (half_size(&opts.profile_length), half_size(&opts.profile_width), doc.eval(&opts.profile_angle, ValueKind::Angle))
+        else {
+            return Vec::new();
+        };
+        let Some(plane) = Plane::from_normal(base, n) else { return Vec::new() };
+        if !angle.is_finite() || (*kind == SLOT && hl < hw) {
+            return Vec::new();
+        }
+        let (sin, cos) = angle.sin_cos();
+        let x = plane.x * cos + plane.y * sin;
+        if *kind == RECTANGLE {
+            return rect(base, n, x, hl, hw);
+        }
+        let y = n.cross(x);
+        let offset = x * (hl - hw);
+        return [(-offset, std::f64::consts::PI), (offset, 0.0)]
+            .into_iter()
+            .flat_map(|(center, start)| {
+                (0..=16).map(move |i| {
+                    let a = start + (i as f64 / 16.0 - 0.5) * std::f64::consts::PI;
+                    base + center + (x * a.cos() + y * a.sin()) * hw
+                })
+            })
+            .collect();
+    }
     let mouth = match kind {
         1 => len(app, cb_diameter),
         2 => len(app, cs_diameter),

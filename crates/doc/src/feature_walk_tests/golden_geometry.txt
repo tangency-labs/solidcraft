@@ -79,6 +79,12 @@ mirror
 hole_simple
   moves: direction[0], direction[2], position[0], position[1], position[2], to[0], to[1], to[2]
   face points: [0, 0, 0], [4, 4.5, 4.25]
+hole_slot
+  moves: direction[0], direction[2], position[0], position[1], position[2], to[0], to[1], to[2]
+  face points: [4, 4.5, 4.25]
+hole_rectangle
+  moves: direction[0], direction[2], position[0], position[1], position[2], to[0], to[1], to[2]
+  face points: [4, 4.5, 4.25]
 hole_drilled
   moves: direction[0], direction[2], position[0], position[1], position[2], to[0], to[1], to[2]
   face points: [4, 4.5, 4.25]

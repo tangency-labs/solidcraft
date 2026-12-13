@@ -1333,7 +1333,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             pattern_join_option(host, d);
             pattern_skip_group(app, d, host);
         }
-        Kind::Hole { kind, opts, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } => {
+        Kind::Hole { kind, opts, depth, cb_diameter, cb_depth, cs_diameter, cs_angle, .. } => {
             let doc = &app.session.doc;
             let eval = |e: &str, k| doc.eval(e, k).ok();
             use crate::dialogs_hole::Choice;
@@ -1350,30 +1350,47 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let mut flip = d.extra.get("flip").and_then(Value::as_bool).unwrap_or(false);
             use crate::tool_form::Accessory::HoleChoices;
             let extent_help = app.tr(crate::msg!("help.solid.hole"));
-            let mut fields = vec![
-                Field::accessory(
+            render(
+                host,
+                [Field::accessory(
                     "hole_ext",
                     HoleChoices { label: "Extents", selected: &mut extent, options: &["Distance", "To Object", "All"], preview: &extent_preview },
                 )
                 .with_help(extent_help)
-                .reveals(&[TO_OBJECT]),
-            ];
+                .reveals(&[TO_OBJECT])],
+            );
             if opts.multiple {
-                fields.extend([Field::toggle("all_points", "All Sketch Points", &mut all_points), Field::toggle("flip", "Flip", &mut flip)]);
+                render(host, [Field::toggle("all_points", "All Sketch Points", &mut all_points), Field::toggle("flip", "Flip", &mut flip)]);
             }
-            fields.extend([
-                Field::accessory("hole_kind", HoleChoices { label: "Hole Type", selected: kind, options: &HOLE_LABELS, preview: &kind_preview }),
-                Field::accessory(
-                    "hole_tap",
-                    HoleChoices {
-                        label: "Hole Tap Type",
-                        selected: &mut tap,
-                        options: &["Simple", "ui.hole_clearance", "Tapped"],
-                        preview: &tap_preview,
-                    },
-                ),
-            ]);
-            render(host, fields);
+            render(
+                host,
+                [Field::accessory("hole_kind", HoleChoices { label: "Hole Type", selected: kind, options: &HOLE_LABELS, preview: &kind_preview })],
+            );
+            let profile = crate::dialogs_hole::is_profile(*kind);
+            if profile {
+                enter |= render(
+                    host,
+                    [
+                        Field::expr("hole_profile_length", "ui.length", &mut opts.profile_length, ""),
+                        Field::expr("hole_profile_width", "ui.width", &mut opts.profile_width, ""),
+                        Field::expr("hole_profile_angle", "ui.angle", &mut opts.profile_angle, ""),
+                    ],
+                );
+            }
+            if !profile {
+                render(
+                    host,
+                    [Field::accessory(
+                        "hole_tap",
+                        HoleChoices {
+                            label: "Hole Tap Type",
+                            selected: &mut tap,
+                            options: &["Simple", "ui.hole_clearance", "Tapped"],
+                            preview: &tap_preview,
+                        },
+                    )],
+                );
+            }
             opts.all = extent == 2;
             d.mode_drafts.object(&mut d.inputs, &mut d.active, TO_OBJECT, extent == 1);
             opts.clearance = tap == 1;
@@ -1385,63 +1402,69 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     }
                 }
             }
-            // A clearance hole for a bolt: its size and fit set the diameter (ISO 273).
-            if opts.clearance {
-                enter |= crate::dialogs_hole::clearance_rows(host, opts);
-                // A counterbore for a cap screw, a countersink for a countersunk one: the screw's
-                // head sets the recess (#12321, #17728).
-                match *kind {
-                    1 => crate::dialogs_hole::head_row(host, opts, 1, cb_diameter, cb_depth),
-                    2 => crate::dialogs_hole::head_row(host, opts, 2, cs_diameter, cs_angle),
-                    _ => {}
+            if profile {
+                if !opts.all && !to_object_on(&d.inputs) {
+                    enter |= render(host, [Field::expr("hole_profile_depth", "Depth", depth, "")]);
                 }
-            }
-            if opts.tapped {
-                enter |= crate::dialogs_thread::hole_rows(host, &app.session.doc, opts);
-                crate::dialogs_thread::hole_hand_row(host, &mut opts.hand);
-                render(
-                    host,
-                    [
-                        Field::toggle("thread_full_depth", "Full thread depth", &mut opts.thread_full_depth),
-                        Field::toggle("modeled", "Modeled", &mut opts.modeled),
-                    ],
-                );
-                // A modelled thread's inner end, towards the bottom, as the thread dialog's.
-                if opts.modeled {
-                    enter |= crate::dialogs_thread::end_rows(host, &mut opts.ease_out);
+            } else {
+                // A clearance hole for a bolt: its size and fit set the diameter (ISO 273).
+                if opts.clearance {
+                    enter |= crate::dialogs_hole::clearance_rows(host, opts);
+                    // A counterbore for a cap screw, a countersink for a countersunk one: the screw's
+                    // head sets the recess (#12321, #17728).
+                    match *kind {
+                        1 => crate::dialogs_hole::head_row(host, opts, 1, cb_diameter, cb_depth),
+                        2 => crate::dialogs_hole::head_row(host, opts, 2, cs_diameter, cs_angle),
+                        _ => {}
+                    }
                 }
-                crate::dialogs_thread::hole_data_section(host, &app.session.doc, opts);
+                if opts.tapped {
+                    enter |= crate::dialogs_thread::hole_rows(host, &app.session.doc, opts);
+                    crate::dialogs_thread::hole_hand_row(host, &mut opts.hand);
+                    render(
+                        host,
+                        [
+                            Field::toggle("thread_full_depth", "Full thread depth", &mut opts.thread_full_depth),
+                            Field::toggle("modeled", "Modeled", &mut opts.modeled),
+                        ],
+                    );
+                    // A modelled thread's inner end, towards the bottom, as the thread dialog's.
+                    if opts.modeled {
+                        enter |= crate::dialogs_thread::end_rows(host, &mut opts.ease_out);
+                    }
+                    crate::dialogs_thread::hole_data_section(host, &app.session.doc, opts);
+                }
+                // Through all, the tip lies past the part.
+                if !opts.all {
+                    let mut tip = usize::from(opts.angled);
+                    let tip_preview = |i| preview(Choice::Angled(i == 1));
+                    render(
+                        host,
+                        [Field::accessory(
+                            "hole_tip",
+                            HoleChoices { label: "Drill Point", selected: &mut tip, options: &["Flat", "Angle"], preview: &tip_preview },
+                        )],
+                    );
+                    opts.angled = tip == 1;
+                }
+                // Counterbore only: the thickness of the layers a 3D printer bridges across its
+                // floor; empty for none.
+                if *kind == 1 {
+                    enter |= render(host, [Field::expr("bridge", "Bridge", &mut opts.bridge, solidcraft_ui_text::tr_label("None"))]);
+                }
+                // Countersink only: cylindrical access pocket above the cone; empty for none.
+                if *kind == 2 {
+                    enter |= render(host, [Field::expr("head_clearance", "Head clearance", &mut opts.head_clearance, tr!("None"))]);
+                }
+                // The section through the hole, each size beside its dimension (#2171).
+                let to_object = to_object_on(&d.inputs);
+                // A seat on the far side, where a hole that comes out of the part comes out (#17908);
+                // its sizes stand in the section below, at the bottom of the hole.
+                if crate::dialogs_hole::far_side_offered(opts, to_object) {
+                    render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
+                }
+                enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
             }
-            // Through all, the tip lies past the part.
-            if !opts.all {
-                let mut tip = usize::from(opts.angled);
-                let tip_preview = |i| preview(Choice::Angled(i == 1));
-                render(
-                    host,
-                    [Field::accessory(
-                        "hole_tip",
-                        HoleChoices { label: "Drill Point", selected: &mut tip, options: &["Flat", "Angle"], preview: &tip_preview },
-                    )],
-                );
-                opts.angled = tip == 1;
-            }
-            // Counterbore only: the thickness of the layers a 3D printer bridges across its
-            // floor; empty for none.
-            if *kind == 1 {
-                enter |= render(host, [Field::expr("bridge", "Bridge", &mut opts.bridge, solidcraft_ui_text::tr_label("None"))]);
-            }
-            // Countersink only: cylindrical access pocket above the cone; empty for none.
-            if *kind == 2 {
-                enter |= render(host, [Field::expr("head_clearance", "Head clearance", &mut opts.head_clearance, tr!("None"))]);
-            }
-            // The section through the hole, each size beside its dimension (#2171).
-            let to_object = to_object_on(&d.inputs);
-            // A seat on the far side, where a hole that comes out of the part comes out (#17908);
-            // its sizes stand in the section below, at the bottom of the hole.
-            if crate::dialogs_hole::far_side_offered(opts, to_object) {
-                render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
-            }
-            enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
         }
         _ => enter |= additional_rows(app, d, host),
     }

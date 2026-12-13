@@ -113,6 +113,30 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
         .and_then(Value::as_array)
         .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
         .unwrap_or_default();
+    const PROFILE_FIELDS: &[&str] = &["length", "width", "angle"];
+    const ROUND_FIELDS: &[&str] = &[
+        "diameter",
+        "tip_angle",
+        "cb_diameter",
+        "cb_depth",
+        "cs_diameter",
+        "cs_angle",
+        "bridge",
+        "head_clearance",
+        "far",
+        "clearance",
+        "fit",
+        "head",
+        "thread",
+        "thread_class",
+        "thread_depth",
+        "hand",
+        "modeled",
+        "ease_out",
+    ];
+    let is_profile = |ty: Option<&Value>| matches!(ty.and_then(Value::as_str), Some("slot" | "rectangle"));
+    let type_changed = opened.get("type") != edited.get("type");
+    let target_profile = is_profile(edited.get("type"));
     let mut out = Vec::new();
     for id in ids {
         let one = crate::dialogs::for_feature(app, id, None).ok_or("a hole in the folder can't be edited")?;
@@ -127,7 +151,24 @@ pub(crate) fn commands(app: &SolveApp, d: &Dialog, edited: Vec<(String, Value)>)
             };
             params.insert("position".into(), place);
         }
+        // A change to or from a non-round type must replace the whole profile on every hole,
+        // including fields that happened to be the same in the first hole's dialog.
+        let existing_profile = is_profile(params.get("type"));
+        let result_profile = if type_changed { target_profile } else { existing_profile };
+        if type_changed && (target_profile || existing_profile || is_profile(opened.get("type"))) {
+            for &key in PROFILE_FIELDS.iter().chain(ROUND_FIELDS) {
+                if let Some(value) = edited.get(key) {
+                    params.insert(key.into(), value.clone());
+                } else {
+                    params.remove(key);
+                }
+            }
+        }
+        let incompatible = if result_profile { ROUND_FIELDS } else { PROFILE_FIELDS };
         for (key, value) in &changed {
+            if incompatible.contains(&key.as_str()) {
+                continue;
+            }
             match value {
                 Some(value) => {
                     params.insert((*key).clone(), (*value).clone());

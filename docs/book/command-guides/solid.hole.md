@@ -1,4 +1,4 @@
-Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tapped hole. You set the location, size, depth and drill point, the same things a print calls out.
+Cut a round hole, rounded-end slot or rectangular opening in a solid body. Set its location, dimensions and depth.
 
 #### Before you start
 
@@ -16,7 +16,8 @@ Put a hole in a solid body: a simple hole, a counterbore, a countersink or a tap
 | Reference 1 and Distance 1 | An edge of the face, and how far the hole center is from it. | The left edge, 0.75 in. |
 | Reference 2 and Distance 2 | A second edge, and how far the hole center is from it. | The front edge, 0.75 in. |
 | Extents | How the depth is set. Distance drills to the Depth you type, measured from the face the hole enters (a counterbore's depth is measured from the same face). | Use Distance for a blind hole. |
-| Hole Type | Simple is a straight hole. Counterbore and Countersink add a bore or a cone at the top. | Counterbore for a socket head cap screw. Countersink for a flat head screw: 82° for inch screws, 90° for metric. |
+| Hole Type | Choose Simple, Counterbore, Countersink, Slot or Rectangle. | Counterbore for a socket head cap screw. Slot for a rounded-end opening. |
+| Length, Width and Angle (Slot or Rectangle) | The overall dimensions and rotation about the cut axis. A slot’s length includes both rounded ends and must be at least its width. | On a top face, 0° aligns the length with the X axis. 90° aligns it with the Y axis. |
 | Hole Tap Type | Simple is a plain drilled hole with a Diameter you type. Clearance sizes the hole for a metric bolt to pass through. Tapped drills the tap drill size and shows the thread settings, which come from the app's thread catalogue. | Clearance for a bolt hole. Tapped for any tapped hole. |
 | Size (Clearance) | The bolt size, M1.6 to M64, from the ISO 273 clearance hole table. There are no inch sizes yet: for an inch bolt, use Simple and type the drill. | M6 for an M6 cap screw. |
 | Fit (Clearance) | Close, Normal or Loose: how much room the bolt gets in the hole. | Normal for most bolt holes. Close when the bolts also locate the part. Loose when the hole positions may not line up exactly. |

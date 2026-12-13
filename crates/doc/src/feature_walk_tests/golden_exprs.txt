@@ -249,6 +249,20 @@ hole_simple
     Diameter = hole.diameter (Length)
     Depth = hole.depth (Length)
   expressions: hole.diameter, hole.depth, 0, 0, 1
+hole_slot
+  inputs:
+    Depth = hole.depth (Length)
+    Length = hole.length (Length)
+    Width = hole.width (Length)
+    Angle = hole.angle (Angle)
+  expressions: hole.depth, hole.length, hole.width, hole.angle, 0, 0, 1
+hole_rectangle
+  inputs:
+    Depth = hole.depth (Length)
+    Length = hole.length (Length)
+    Width = hole.width (Length)
+    Angle = hole.angle (Angle)
+  expressions: hole.depth, hole.length, hole.width, hole.angle, 0, 0, 1
 hole_drilled
   inputs:
     Diameter = hole.diameter (Length)

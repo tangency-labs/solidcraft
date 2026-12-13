@@ -1778,7 +1778,7 @@ pub enum FeatureKind {
         /// Positions picked on faces keep the frame of the picked body.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         position_in_component: bool,
-        #[walk(length = "Diameter")]
+        #[walk(length = "Diameter", when = !matches!(hole, HoleKind::Slot { .. } | HoleKind::Rectangle { .. }))]
         diameter: Expr,
         /// Depth to the shoulder; `None` = through all.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5045,6 +5045,23 @@ pub enum HoleKind {
     /// Plain hole; blind holes get a drill point when `tip_angle` is set.
     #[default]
     Simple,
+    /// A straight slot with semicircular ends. Length includes both ends.
+    Slot {
+        #[walk(length = "Length")]
+        length: Expr,
+        #[walk(length = "Width")]
+        width: Expr,
+        #[walk(angle = "Angle")]
+        angle: Expr,
+    },
+    Rectangle {
+        #[walk(length = "Length")]
+        length: Expr,
+        #[walk(length = "Width")]
+        width: Expr,
+        #[walk(angle = "Angle")]
+        angle: Expr,
+    },
     Drilled {
         #[walk(angle = "Tip angle")]
         tip_angle: Expr,

@@ -6286,6 +6286,7 @@ fn hole_reads(vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> O
         crate::HoleKind::Counterbore { cb_diameter, .. } => half(diameter)?.max(half(cb_diameter)?),
         crate::HoleKind::Countersink { cs_diameter, .. } => half(diameter)?.max(half(cs_diameter)?),
         crate::HoleKind::Simple | crate::HoleKind::Drilled { .. } => half(diameter)?,
+        crate::HoleKind::Slot { .. } | crate::HoleKind::Rectangle { .. } => HoleProfile::resolve(vals, hole).ok()??.radius(),
     };
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
@@ -17926,7 +17927,10 @@ fn hole_feature_tools(
     // which would cut the material over it.
     let kept_inside = !hole_from_inside(doc, f) || report.problem.is_some();
     let starts_inside = report.problem.as_deref() == Some(START_INSIDE);
-    let shallow = val(vals, &diameter, Kind::Length)? / 2.0 * 1e-6;
+    let shallow = match HoleProfile::resolve(vals, hole)? {
+        Some(profile) => profile.radius(),
+        None => val(vals, &diameter, Kind::Length)? / 2.0,
+    } * 1e-6;
     let mesh_scope = hole_mesh_scope(st, hole_drill_scope(f));
     let bodies = if *from_position { hole_targets(st, f) } else { Vec::new() };
     let targets: Vec<String> = if depth.is_none() { bodies.iter().map(|b| b.name.clone()).collect() } else { Vec::new() };
@@ -17951,7 +17955,7 @@ fn hole_feature_tools(
         let hole = &hole_kind_shifted(vals, hole, shift)?;
         let prefix = spot.point.map(hole_point_role);
         let free = from_position.then_some(targets.as_slice());
-        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside)?;
+        let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside, None)?;
         // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
         // face: judged on the hole itself (its radius), never on the size of the bodies about it.
         if depth.is_some() && reach.bottom.abs() <= shallow {
@@ -18077,10 +18081,13 @@ fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState)
         return None;
     }
     let width = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|w| w.is_finite() && *w > 0.0);
-    let mut wide = width(diameter)?;
+    let mut wide = match HoleProfile::resolve(vals, hole).ok()? {
+        Some(profile) => 2.0 * profile.radius(),
+        None => width(diameter)?,
+    };
     match hole {
         HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => wide = wide.max(width(w)?),
-        HoleKind::Simple | HoleKind::Drilled { .. } => {}
+        HoleKind::Simple | HoleKind::Drilled { .. } | HoleKind::Slot { .. } | HoleKind::Rectangle { .. } => {}
     }
     if let Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }) = far {
         wide = wide.max(width(w)?);
@@ -18119,18 +18126,15 @@ const RUN_ON_CLEAR: f64 = 0.2;
 /// lies wholly below the face (the part being drilled, as a rule) costs nothing more. Best
 /// effort: where the kernel cannot answer for a body (or for the column), that body keeps the
 /// run-on in its way as before, so a hole that drilled before never fails over a neighbour.
-fn hole_run_on(st: &ModelState, plane: &Plane, reach: f64, top: f64) -> (f64, Vec<(Body, f64)>) {
-    hole_run_on_clearing(st, plane, reach, top, 0.0)
-}
-
-/// [`hole_run_on`] when the entry face itself already rises `rise` above `plane` within `reach`:
+/// When the entry face itself rises `rise` above `plane` within the column:
 /// overhanging material at least `rise + RUN_ON_CLEAR` above `plane` shortens `top` to
 /// `rise + (lowest - rise) / 2.0` (preserving clearance over the entire entry rise), and nearer
 /// overhanging material is returned to be cut out of the tools. When `piece` touches the entry
 /// point `o` inside `b`, only disconnected overhanging lumps of `b` inside the column are kept.
-fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, rise: f64) -> (f64, Vec<(Body, f64)>) {
-    let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, reach, 0.0), holes: vec![] };
-    let Some(column) = kernel::extrude(plane, &[disc], 0.0, top).ok().and_then(|mut c| c.pop()) else { return (top, Vec::new()) };
+fn hole_run_on_clearing(st: &ModelState, plane: &Plane, region: Region2, reach: f64, top: f64, rise: f64) -> (f64, Vec<(Body, f64)>) {
+    let Some(column) = kernel::extrude(plane, std::slice::from_ref(&region), 0.0, top).ok().and_then(|mut c| c.pop()) else {
+        return (top, Vec::new());
+    };
     let column_box = more::exact_box(&column);
     let (o, n, x) = (plane.origin, plane.normal(), plane.x);
     // Into the hole's frame: x and y across the axis, z the height above the face.
@@ -18220,7 +18224,7 @@ fn hole_run_on_clearing(st: &ModelState, plane: &Plane, reach: f64, top: f64, ri
                     }
                     let upper_lo = rise + slack;
                     if top > upper_lo {
-                        let upper_disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, reach, 0.0), holes: vec![] };
+                        let upper_disc = region.clone();
                         if let Some(upper_col) = kernel::extrude(plane, &[upper_disc], upper_lo, top).ok().and_then(|mut c| c.pop())
                             && let Ok(Some(upper_piece)) = kernel::boolean(&lump, &upper_col, BoolOp::Intersect)
                         {
@@ -18283,6 +18287,83 @@ fn along_an_axis(n: Vec3) -> bool {
     [n.x, n.y, n.z].iter().filter(|c| **c != 0.0).count() == 1
 }
 
+#[derive(Clone, Copy, Debug)]
+struct HoleProfile {
+    length: f64,
+    width: f64,
+    angle: f64,
+    slot: bool,
+}
+
+impl HoleProfile {
+    fn resolve(vals: &BTreeMap<String, Value>, hole: &HoleKind) -> Result<Option<Self>> {
+        let (length, width, angle, slot) = match hole {
+            HoleKind::Slot { length, width, angle } => (length, width, angle, true),
+            HoleKind::Rectangle { length, width, angle } => (length, width, angle, false),
+            _ => return Ok(None),
+        };
+        let length = val(vals, length, Kind::Length)?;
+        let width = val(vals, width, Kind::Length)?;
+        let angle = val(vals, angle, Kind::Angle)?;
+        if !(length.is_finite() && width.is_finite() && length > 2e-6 && width > 2e-6) {
+            return Err(DocError::Invalid("hole length and width must be positive".into()));
+        }
+        if slot && length < width {
+            return Err(DocError::Invalid("slot length must be at least its width".into()));
+        }
+        if !angle.is_finite() {
+            return Err(DocError::Invalid("hole angle must be finite".into()));
+        }
+        Ok(Some(Self { length, width, angle, slot }))
+    }
+
+    fn radius(self) -> f64 {
+        if self.slot { self.length / 2.0 } else { (self.length / 2.0).hypot(self.width / 2.0) }
+    }
+
+    fn axis(self, plane: &Plane) -> Vec3 {
+        let (sin, cos) = self.angle.sin_cos();
+        plane.x * cos + plane.y * sin
+    }
+
+    fn plane(self, plane: Plane, axis: Option<Vec3>) -> Result<Plane> {
+        let x = axis.unwrap_or_else(|| self.axis(&plane));
+        let n = plane.normal();
+        let y = n.cross(x);
+        Plane::new(plane.origin, y.cross(n), y).ok_or_else(|| DocError::Invalid("hole profile direction".into()))
+    }
+
+    fn region(self) -> Region2 {
+        use kernel::api::{Loop2, Seg2};
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let half_length = self.length / 2.0;
+        let radius = self.width / 2.0;
+        let outer = if self.slot {
+            let straight = half_length - radius;
+            if straight <= 1e-9 {
+                Loop2::circle(Vec2::ZERO, radius)
+            } else {
+                Loop2 {
+                    segs: vec![
+                        Seg2::Line { a: Vec2::new(-straight, -radius), b: Vec2::new(straight, -radius) },
+                        Seg2::Arc { center: Vec2::new(straight, 0.0), radius, start: -FRAC_PI_2, sweep: PI },
+                        Seg2::Line { a: Vec2::new(straight, radius), b: Vec2::new(-straight, radius) },
+                        Seg2::Arc { center: Vec2::new(-straight, 0.0), radius, start: FRAC_PI_2, sweep: PI },
+                    ],
+                }
+            }
+        } else {
+            Loop2::polygon(&[
+                Vec2::new(-half_length, -radius),
+                Vec2::new(half_length, -radius),
+                Vec2::new(half_length, radius),
+                Vec2::new(-half_length, radius),
+            ])
+        };
+        Region2 { outer, holes: Vec::new() }
+    }
+}
+
 /// What a hole's tools at one spot take from the model there, not from the hole's numbers: the
 /// reach `size` ([`hole_axis_size`]), how far the tools run on above the face (`top`) and the
 /// material nearer than that (`above`, cut out of them, each with the height of its lowest point),
@@ -18298,6 +18379,7 @@ struct HoleReach {
     exits: bool,
     bottom: f64,
     bore_end: f64,
+    profile: Option<(HoleProfile, Plane)>,
     /// Where a far-side seat goes (#17908), when the hole has one.
     far: Option<FarReach>,
 }
@@ -18355,8 +18437,13 @@ fn hole_reach(
     mesh_scope: &[String],
     from_position: Option<&[String]>,
     starts_inside: bool,
+    profile_axis: Option<Vec3>,
 ) -> Result<HoleReach> {
-    let r = val(vals, diameter, Kind::Length)? / 2.0;
+    let profile = HoleProfile::resolve(vals, hole)?;
+    let r = match profile {
+        Some(profile) => profile.radius(),
+        None => val(vals, diameter, Kind::Length)? / 2.0,
+    };
     if !(r > 1e-6) {
         return Err(DocError::Invalid("hole diameter must be positive".into()));
     }
@@ -18378,19 +18465,24 @@ fn hole_reach(
         HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => {
             val(vals, w, Kind::Length).map_or(r, |d| (d / 2.0).max(r))
         }
-        HoleKind::Simple | HoleKind::Drilled { .. } => r,
+        HoleKind::Simple | HoleKind::Drilled { .. } | HoleKind::Slot { .. } | HoleKind::Rectangle { .. } => r,
     };
     let wide = if wide.is_finite() { wide } else { r };
     // The entry face may slant or curve across the axis: it then rises above the entry point within
     // the tools' reach, and the tools must start clear of all of it, or a wedge or lip of it is
     // left over the mouth (#20045, #10696). A free start's tools begin at the start itself, with no
     // run-on above it.
+    let profile = profile.map(|profile| Ok::<_, DocError>((profile, profile.plane(plane, profile_axis)?))).transpose()?;
+    let (column_plane, column) = match profile {
+        Some((profile, plane)) => (plane, profile.region()),
+        None => (plane, Region2 { outer: Loop2::circle(Vec2::ZERO, wide), holes: vec![] }),
+    };
     let (column_top, rise, top, above) = if from_position.is_some() || starts_inside {
         (0.0, 0.0, 0.0, Vec::new())
     } else {
         let rise = if inside { 0.0 } else { entry_face_rise(st, position, &plane, wide) };
         let column_top = top + rise;
-        let (top, above) = hole_run_on_clearing(st, &plane, wide, column_top, rise);
+        let (top, above) = hole_run_on_clearing(st, &column_plane, column, wide, column_top, rise);
         (column_top, rise, top, above)
     };
     let bottom = match (depth, from_position) {
@@ -18419,10 +18511,16 @@ fn hole_reach(
     // beyond: a floor ending on that face, which is rarely square to the axis to the last 1e-5 rad,
     // crossed it and the cut left half of it across the exit (#17873).
     let bore_end = match (exits && from_position.is_none()).then(|| Plane::from_normal(at(bottom), dir)).flatten() {
-        Some(exit) => match hole_run_on(st, &exit, r, (size * 0.01).max(0.1)) {
-            (run, near) if near.is_empty() => bottom - run,
-            _ => bottom,
-        },
+        Some(exit) => {
+            let (exit, column) = match profile {
+                Some((profile, plane)) => (Plane { origin: exit.origin, ..plane.flipped(false) }, profile.region()),
+                None => (exit, Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: vec![] }),
+            };
+            match hole_run_on_clearing(st, &exit, column, r, (size * 0.01).max(0.1), 0.0) {
+                (run, near) if near.is_empty() => bottom - run,
+                _ => bottom,
+            }
+        }
         None => bottom,
     };
     let exit = match far {
@@ -18455,12 +18553,13 @@ fn hole_reach(
             // As at the entry: clear of a slanted or curved exit face, and never into what lies beyond it.
             let far_rise = entry_face_rise(st, &exit_at, &exit_plane, wide);
             let column = (size * 0.01).max(0.1) + far_rise;
-            let (top, above) = hole_run_on_clearing(st, &exit_plane, wide, column, far_rise);
+            let disc = Region2 { outer: Loop2::circle_from(Vec2::ZERO, wide, 0.0), holes: vec![] };
+            let (top, above) = hole_run_on_clearing(st, &exit_plane, disc, wide, column, far_rise);
             Some(FarReach { exit, top, rise: far_rise, above })
         }
         _ => None,
     };
-    Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, exits, bottom, bore_end, far })
+    Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, exits, bottom, bore_end, far, profile })
 }
 
 /// A hole's far-side seat (#17908) as [`hole_reach`] takes it: the seat, and the bodies the hole
@@ -18619,8 +18718,8 @@ fn hole_tools_reaching(
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     #[cfg(test)]
     cost_tests::count(|c| c.hole_tools += 1);
-    let HoleReach { size, top, rise, ref above, full_run_on, exits, bottom, bore_end, far: ref far_reach } = *reach;
-    let r = val(vals, diameter, Kind::Length)? / 2.0;
+    let HoleReach { size, top, rise, ref above, full_run_on, exits, bottom, bore_end, far: ref far_reach, profile } = *reach;
+    let r = if profile.is_some() { 0.0 } else { val(vals, diameter, Kind::Length)? / 2.0 };
     let plane = Plane::from_normal(*position, -dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
     // Each tool's circle seam at its own angle, so seams don't line up between tools.
     let seam = std::cell::Cell::new(0.0);
@@ -18658,6 +18757,11 @@ fn hole_tools_reaching(
     };
     let mut tools = Vec::new();
     match hole {
+        HoleKind::Slot { .. } | HoleKind::Rectangle { .. } => {
+            let (profile, plane) = profile.ok_or_else(|| DocError::Invalid("missing hole profile".into()))?;
+            let tool = kernel::extrude(&plane, &[profile.region()], bore_end, top)?.pop().ok_or_else(|| DocError::Invalid("hole tool".into()))?;
+            tools.push((crate::lineage::part_tool(tool, "bore"), None));
+        }
         HoleKind::Simple => tools.extend(bore(None)?),
         HoleKind::Drilled { tip_angle } => tools.extend(bore(Some(tip_angle))?),
         HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } => {
@@ -18755,7 +18859,7 @@ fn hole_tools_reaching(
                 let hc = head_clearance.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
                 hc + cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
             }
-            HoleKind::Simple | HoleKind::Drilled { .. } => 0.0,
+            HoleKind::Simple | HoleKind::Drilled { .. } | HoleKind::Slot { .. } | HoleKind::Rectangle { .. } => 0.0,
         };
         let far_depth = match seat {
             crate::HoleSeat::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
@@ -26692,12 +26796,16 @@ fn replay_planned(
                 let aimed: &[String] = if transferred_mirror_hole(doc, st, f, src).is_some() { targets } else { aimed };
                 crate::body_transfer::carried_between(doc, src.id, f.id, aimed)
             };
+            let source_dir = dir;
             let (spots, dir, carried_to) = if crate::is_identity(&carry) {
                 (spots, dir, None)
             } else {
                 let moved = spots.into_iter().map(|spot| HoleSpot { at: crate::apply_point(&carry, spot.at), ..spot }).collect();
                 (moved, crate::apply_vector(&carry, dir), Some(carry))
             };
+            let profile_axis = HoleProfile::resolve(vals, hole)?
+                .and_then(|profile| Plane::from_normal(Vec3::ZERO, -source_dir).map(|plane| profile.axis(&plane)))
+                .map(|axis| crate::apply_vector(&carry, axis));
             let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.map(hole_point_role)).collect();
             let shown = if inputs.named_from.is_some() { targets_as_shown(st, src, targets)? } else { from };
             let st: &ModelState = &shown;
@@ -26802,7 +26910,8 @@ fn replay_planned(
                     let shifted = hole_kind_shifted(vals, hole, shift)?;
                     let hole = &shifted;
                     reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
-                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false)?;
+                    let axis = profile_axis.map(|axis| crate::apply_vector(m, axis));
+                    let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false, axis)?;
                     let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                         Some(b) => {
                             let to_here = translation(at - b.at);

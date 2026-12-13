@@ -535,6 +535,9 @@ fn measure(
     let shift = crate::eval::hole_measure_shifts(doc, vals, before, f, &holes, dir)?.get(index).copied().unwrap_or(0.0);
     let hole = &crate::eval::hole_kind_shifted(vals, hole, shift)?;
     let (form, head_clearance) = match hole {
+        HoleKind::Slot { .. } | HoleKind::Rectangle { .. } => {
+            return Err(DocError::Invalid("hole callouts require a round hole".into()));
+        }
         HoleKind::Simple => (Form::Simple, 0.0),
         HoleKind::Drilled { tip_angle } => (Form::Drilled { tip_angle: angle(tip_angle, "tip angle")? }, 0.0),
         HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle: _, bridge: _ } => {

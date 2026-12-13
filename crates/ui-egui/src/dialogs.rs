@@ -242,8 +242,8 @@ const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
 /// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
 /// circles (a frame the bodies follow, #6257).
 const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
-const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
-const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
+const HOLE_TYPES: [&str; 5] = ["simple", "counterbore", "countersink", "slot", "rectangle"];
+const HOLE_LABELS: [&str; 5] = ["Simple", "Counterbore", "Countersink", "ui.slot", "ui.rectangle"];
 
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
@@ -803,6 +803,9 @@ pub struct HoleOpts {
     /// Drill point: an angled tip instead of a flat bottom.
     pub angled: bool,
     pub tip_angle: String,
+    pub profile_length: String,
+    pub profile_width: String,
+    pub profile_angle: String,
     /// Tap type: tapped (a cosmetic thread) instead of simple.
     pub tapped: bool,
     /// The tapped thread's designation, as the thread service reads it (the command's `thread`).
@@ -877,6 +880,9 @@ impl Default for HoleOpts {
             all: false,
             angled: true,
             tip_angle: "118 deg".into(),
+            profile_length: "10 mm".into(),
+            profile_width: "5 mm".into(),
+            profile_angle: "0 deg".into(),
             tapped: false,
             thread: "M5".into(),
             thread_series: solidcraft_engine::doc::thread_forms::default_series(),
@@ -2472,12 +2478,16 @@ impl Dialog {
             Kind::VertexChamfer { distance, .. } => ("Distance", ValueKind::Length, distance),
             Kind::Draft { angle } => ("Angle", ValueKind::Angle, angle),
             Kind::Dogbone(c) => ("Diameter", ValueKind::Length, &mut c.diameter),
-            Kind::Hole { diameter, opts, .. } => {
-                // A thread or a bolt size sets the diameter: nothing to type on the canvas.
-                if opts.tapped || opts.clearance {
-                    return None;
+            Kind::Hole { kind, diameter, opts, .. } => {
+                if crate::dialogs_hole::is_profile(*kind) {
+                    ("ui.length", ValueKind::Length, &mut opts.profile_length)
+                } else {
+                    // A thread or a bolt size sets the diameter: nothing to type on the canvas.
+                    if opts.tapped || opts.clearance {
+                        return None;
+                    }
+                    ("Diameter", ValueKind::Length, diameter)
                 }
-                ("Diameter", ValueKind::Length, diameter)
             }
             // A move's main value follows its type: a distance for the ones that translate
             // (along the axis dragged or tabbed to last, X at first; #4776), the angle for
@@ -8836,7 +8846,14 @@ fn hole_defaults(s: &Session) -> Kind {
         cs_diameter: length_default(s, "10"),
         cs_angle: "90 deg".into(),
         // The far seat's sizes in the design's units, as the near seat's (#17908).
-        opts: HoleOpts { head: 1, far_diameter: length_default(s, "10"), far_depth: length_default(s, "3"), ..HoleOpts::default() },
+        opts: HoleOpts {
+            head: 1,
+            far_diameter: length_default(s, "10"),
+            far_depth: length_default(s, "3"),
+            profile_length: length_default(s, "10"),
+            profile_width: length_default(s, "5"),
+            ..HoleOpts::default()
+        },
     }
 }
 
@@ -11187,6 +11204,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if !folder {
                 need(0, if opts.multiple { "sketch points" } else { "a face position" })?;
             }
+            let profile = crate::dialogs_hole::is_profile(*kind);
             let ty = match *kind {
                 0 if opts.angled => "drilled",
                 k => HOLE_TYPES.get(k).copied().unwrap_or("simple"),
@@ -11259,7 +11277,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             let mut out = Vec::new();
             for place in places {
                 let mut params = place;
-                if opts.clearance {
+                if profile {
+                    params["length"] = json!(opts.profile_length);
+                    params["width"] = json!(opts.profile_width);
+                    params["angle"] = json!(opts.profile_angle);
+                } else if opts.clearance {
                     // A clearance hole: the bolt size and fit, and the diameter only when it is
                     // not the table's.
                     let (_, fit) = crate::dialogs_hole::CLEARANCE_FITS.get(opts.clearance_fit).copied().ok_or("select a clearance fit")?;
@@ -11287,7 +11309,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     params["depth"] = json!(depth);
                 }
                 // The seat where the hole comes out (#17908), for a hole that comes out or already has one.
-                if crate::dialogs_hole::far_side_offered(opts, to_object_on(&d.inputs)) {
+                if !profile && crate::dialogs_hole::far_side_offered(opts, to_object_on(&d.inputs)) {
                     match opts.far {
                         1 => {
                             params["far"] = json!({"type": "counterbore", "cb_diameter": opts.far_diameter.trim(), "cb_depth": opts.far_depth.trim()})
@@ -11298,10 +11320,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                         _ => {}
                     }
                 }
-                if ty == "drilled" || (opts.angled && !opts.all) {
+                if !profile && (ty == "drilled" || (opts.angled && !opts.all)) {
                     params["tip_angle"] = json!(opts.tip_angle);
                 }
-                if opts.tapped {
+                if !profile && opts.tapped {
                     // A row of a custom size or of the Custom series that makes no designation.
                     if let Some(error) = crate::dialogs_thread::hole_thread_error(opts) {
                         return Err(error.to_string());
@@ -13769,6 +13791,12 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     HoleKind::Drilled { tip_angle } => {
                         opts.tip_angle = tip_angle.to_string();
                     }
+                    HoleKind::Slot { length, width, angle } | HoleKind::Rectangle { length, width, angle } => {
+                        *kind = if matches!(hole, HoleKind::Slot { .. }) { crate::dialogs_hole::SLOT } else { crate::dialogs_hole::RECTANGLE };
+                        opts.profile_length = length.to_string();
+                        opts.profile_width = width.to_string();
+                        opts.profile_angle = angle.to_string();
+                    }
                     HoleKind::Simple => {}
                 }
             }
@@ -15921,6 +15949,50 @@ mod refused_ok_tests {
 
     /// #17908: the Far Side row shows for a hole that comes out of the part, sends its seat, and
     /// an edited hole opens with the seat it has.
+    #[test]
+    fn hole_profile_choices_send_dimensions_and_keep_the_depth_modes() {
+        let mut h = hole_dialog();
+        h.frames(2);
+        for (shape, width, angle) in [("slot", "5 mm", "24 deg"), ("rectangle", "6 mm", "-12 deg")] {
+            steps(&mut h, &[json!({"click": {"handle": "dialog:Hole Type"}}), json!({"click": {"handle": format!("dialog:Hole Type:ui.{shape}")}})]);
+            let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected Hole") };
+            opts.profile_length = "11 mm".into();
+            opts.profile_width = width.into();
+            opts.profile_angle = angle.into();
+            opts.all = false;
+            h.frames(2);
+            for field in ["ui.length", "ui.width", "ui.angle", "Depth"] {
+                assert!(crate::scenario::rect_of(&format!("dialog:widget:{field}")).is_some(), "{field}");
+            }
+            for field in ["Hole Tap Type", "Drill Point", "Diameter"] {
+                assert!(crate::scenario::rect_of(&format!("dialog:widget:{field}")).is_none(), "{field}");
+            }
+            let payload = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+            let blind = payload(&h);
+            assert_eq!(blind["type"], shape);
+            assert_eq!(blind["length"], "11 mm");
+            assert_eq!(blind["width"], width);
+            assert_eq!(blind["angle"], angle);
+            assert_eq!(blind["depth"], "10 mm");
+            for key in ["diameter", "tip_angle", "clearance", "thread"] {
+                assert!(blind.get(key).is_none());
+            }
+            if let Kind::Hole { opts, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+                opts.all = true;
+            }
+            h.frames(2);
+            assert!(crate::scenario::rect_of("dialog:widget:Depth").is_none());
+            assert!(payload(&h).get("depth").is_none());
+            let d = h.app.dialog.as_mut().unwrap();
+            with_to_object(d, &h.app.session, Some(Vec3::new(25.0, 15.0, 11.0)));
+            h.frames(2);
+            let to = payload(&h);
+            assert_eq!(to["to"], json!([25.0, 15.0, 11.0]));
+            assert!(to.get("depth").is_none());
+            preset_to_object(h.app.dialog.as_mut().unwrap(), false);
+        }
+    }
+
     #[test]
     fn far_side_seat_row_sends_its_seat_and_edits_keep_it() {
         let mut h = hole_dialog();

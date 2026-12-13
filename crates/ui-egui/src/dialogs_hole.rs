@@ -16,6 +16,13 @@ use solidcraft_engine::doc::expr::Kind as ValueKind;
 pub(crate) use solidcraft_ui_intent::form::HoleDimension as Dim;
 use solidcraft_ui_intent::form::HoleSection as Section;
 
+pub(crate) const SLOT: usize = 3;
+pub(crate) const RECTANGLE: usize = 4;
+
+pub(crate) fn is_profile(kind: usize) -> bool {
+    matches!(kind, SLOT | RECTANGLE)
+}
+
 /// The clearance fits, as the Hole dialog lists them: (label id, the command's `fit`).
 pub(crate) const CLEARANCE_FITS: [(&str, &str); 3] = [("ui.fit_close", "close"), ("ui.fit_normal", "normal"), ("ui.fit_loose", "loose")];
 /// The normal fit's index in [`CLEARANCE_FITS`], the default.
@@ -300,7 +307,7 @@ pub(crate) fn preview_section(
         }
         Choice::Angled(on) => opts.angled = on,
     }
-    section(doc, &k, to_object, eval)
+    if is_profile(*kind) { None } else { section(doc, &k, to_object, eval) }
 }
 
 /// What the form's hole looks like, for its picture.

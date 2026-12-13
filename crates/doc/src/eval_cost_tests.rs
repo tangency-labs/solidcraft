@@ -12,6 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
+use kernel::api::Region2;
 use solidcraft_kernel as kernel;
 use solidcraft_sketch::Sketch;
 
@@ -5986,12 +5987,14 @@ fn a_hole_whose_run_on_column_cannot_be_built_keeps_its_run_on() {
     let mut state = ModelState::default();
     state.bodies.push(ModelBody::new("Over".into(), kernel::box_solid(Vec3::new(-5.0, -5.0, 0.5), Vec3::new(5.0, 5.0, 2.0)).unwrap(), 0));
     for reach in [0.0, f64::NAN] {
-        let (top, near) = super::hole_run_on(&state, &Plane::XY, reach, 1.0);
+        let disc = Region2 { outer: kernel::api::Loop2::circle(Vec2::ZERO, reach), holes: vec![] };
+        let (top, near) = super::hole_run_on_clearing(&state, &Plane::XY, disc, reach, 1.0, 0.0);
         assert_eq!(top, 1.0, "reach {reach}");
         assert!(near.is_empty(), "reach {reach}");
     }
     // With a column, the body 0.5 over the face halves the run-on to its gap.
-    let (top, near) = super::hole_run_on(&state, &Plane::XY, 3.0, 1.0);
+    let disc = Region2 { outer: kernel::api::Loop2::circle(Vec2::ZERO, 3.0), holes: vec![] };
+    let (top, near) = super::hole_run_on_clearing(&state, &Plane::XY, disc, 3.0, 1.0, 0.0);
     assert!((top - 0.25).abs() < 1e-6, "top {top}");
     assert!(near.is_empty());
 }
@@ -6059,7 +6062,7 @@ fn a_shortened_run_on_checks_its_first_piece() {
     }
     let vals = Default::default();
     let depth = Some("2".into());
-    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false).unwrap();
+    let reach = super::hole_reach(&vals, &state, &Vec3::ZERO, -Vec3::Z, "3", &depth, &HoleKind::Simple, None, false, &[], None, false, None).unwrap();
     assert!((reach.top - 0.125).abs() < 1e-6);
     assert_eq!(reach.above.len(), 1);
     let work = counted(|| {
@@ -12795,12 +12798,30 @@ fn a_hole_along_an_axis_reads_the_part_beside_it_without_moving_it() {
     state.bodies.push(ModelBody::new("Part".into(), part, 0));
     // Into the plate's top at the origin, square to it: the wall beside it is not in the way.
     let square = Plane::from_normal(Vec3::ZERO, Vec3::Z).unwrap();
-    let (run_on, work) = measure(|| super::hole_run_on(&state, &square, 1.5, 0.5));
+    let (run_on, work) = measure(|| {
+        super::hole_run_on_clearing(
+            &state,
+            &square,
+            super::Region2 { outer: super::Loop2::circle_from(Vec2::ZERO, 1.5, 0.0), holes: vec![] },
+            1.5,
+            0.5,
+            0.0,
+        )
+    });
     assert_eq!((run_on.0, run_on.1.len()), (0.5, 0), "the run-on is kept whole");
     assert_eq!(work.run_on_frames, 0, "{work:?}");
     // Slanted, the part's box says nothing tight about the axis: it is measured in the frame.
     let slanted = Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, 0.3, 1.0)).unwrap();
-    let (_, work) = measure(|| super::hole_run_on(&state, &slanted, 1.5, 0.5));
+    let (_, work) = measure(|| {
+        super::hole_run_on_clearing(
+            &state,
+            &slanted,
+            super::Region2 { outer: super::Loop2::circle_from(Vec2::ZERO, 1.5, 0.0), holes: vec![] },
+            1.5,
+            0.5,
+            0.0,
+        )
+    });
     assert_eq!(work.run_on_frames, 1, "{work:?}");
 }
 

@@ -72,6 +72,12 @@ mirror
 hole_simple
   sketches: [3]
   remap_refs: points.sketch
+hole_slot
+  sketches: [3]
+  remap_refs: points.sketch
+hole_rectangle
+  sketches: [3]
+  remap_refs: points.sketch
 hole_drilled
   sketches: [3]
   remap_refs: points.sketch
