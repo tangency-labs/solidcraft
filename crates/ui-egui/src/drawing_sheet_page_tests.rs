@@ -4911,6 +4911,228 @@ fn edit_view_lists_the_bodies_and_a_tick_chooses_what_it_draws() {
     assert_eq!(hidden_bodies(&h, view), Some(Vec::new()), "and leaves nothing out");
 }
 
+/// The key of the Browser's first sheet. Every handle of a view row starts with it (#30220).
+fn browser_sheet_key(h: &Harness) -> String {
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    format!("drawing:browser:sheet:{sheet}")
+}
+
+/// The key of view `view`'s row in the Browser (#30220).
+fn view_key(h: &Harness, view: u64) -> String {
+    format!("{}:view:{}", browser_sheet_key(h), solidcraft_engine::doc::ids::encode(view))
+}
+
+fn has_handle(name: &str) -> bool {
+    solidcraft_ui_registry::handle_at(name).is_some()
+}
+
+/// Clicks a Browser handle, then waits until the sheet has drawn.
+fn click_handle(h: &mut Harness, name: &str) {
+    h.step(&json!({"click": {"handle": name}})).unwrap();
+    settle(h);
+}
+
+/// Opens a view's Bodies row (#30220). `view_row_folded` says that the view row starts folded, as a
+/// view without nested views does, so its own arrow is clicked first.
+fn open_bodies(h: &mut Harness, view: u64, view_row_folded: bool) {
+    let key = view_key(h, view);
+    if view_row_folded {
+        click_handle(h, &format!("fold:{key}"));
+    }
+    click_handle(h, &format!("fold:{key}:bodies"));
+}
+
+/// Each body the view's design places, with whether the view draws it now (#30220).
+fn drawn(h: &mut Harness, view: u64) -> Vec<(String, bool)> {
+    let params = json!({"view": solidcraft_engine::doc::ids::encode(view)});
+    let inspected = h.app.session.execute("drawing.view.inspect", &params).unwrap();
+    inspected["bodies"].as_array().unwrap().iter().map(|body| (body["body"].as_str().unwrap().to_owned(), body["drawn"].as_bool().unwrap())).collect()
+}
+
+/// The fixture of `carcass_and_door_sheet`, plus a component "Handle" with one body "Knob" placed
+/// as an occurrence of its own. A view of the design is on the A3 sheet (#30220). Returns the
+/// harness, the view and the component's occurrence id.
+fn cabinet_sheet() -> (Harness, u64, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Carcass"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [200, 0, 0], "body_name": "Door", "operation": "new"})).unwrap();
+    let part = h.app.run("component.create", json!({"name": "Handle"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [300, 0, 0], "body_name": "Knob", "operation": "new"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    (h, view, part)
+}
+
+/// An eye under a view hides its body in that view only, in one undo step each (#30220). The
+/// Bodies row starts folded. The design's own visibility does not change. An eye click that would
+/// leave the view with nothing to draw is refused, with the reason in the status bar.
+#[test]
+fn browser_eye_under_a_view_hides_a_body_in_that_view_only() {
+    let (mut h, view) = carcass_and_door_sheet();
+    let door = solidcraft_engine::doc::drawing_view::HiddenBody { path: Vec::new(), body: "Door".into() };
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 240], "view": "top"})).unwrap();
+    let second = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    h.app.ui.show_browser = true;
+    settle(&mut h);
+
+    let key = view_key(&h, view);
+    let door_eye = format!("eye:{key}:bodies:b::Door");
+    let carcass_eye = format!("eye:{key}:bodies:b::Carcass");
+    assert!(!has_handle(&door_eye), "the Bodies row starts folded");
+    assert!(has_handle(&format!("fold:{key}")), "the view row has a fold arrow");
+    open_bodies(&mut h, view, true);
+    assert!(has_handle(&door_eye) && has_handle(&carcass_eye), "the open Bodies row has an eye for each body");
+
+    let undo = h.app.session.undo.len();
+    click_handle(&mut h, &door_eye);
+    assert_eq!(hidden_bodies(&h, view), Some(vec![door.clone()]));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    assert_eq!(hidden_bodies(&h, second), None, "the other view is unchanged");
+    assert!(!h.app.session.visibility.hidden_bodies.iter().any(|b| b == "Door"), "the design still shows the door");
+
+    click_handle(&mut h, &door_eye);
+    assert_eq!(hidden_bodies(&h, view), Some(Vec::new()), "a second click draws the door again");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(hidden_bodies(&h, view), Some(vec![door.clone()]), "undo leaves the door out again");
+
+    // With the door out, the carcass is the last body the view draws: the engine refuses to leave it out.
+    h.app.status = None;
+    let undo = h.app.session.undo.len();
+    click_handle(&mut h, &carcass_eye);
+    assert_eq!(hidden_bodies(&h, view), Some(vec![door]), "the refused click changes nothing");
+    assert_eq!(h.app.session.undo.len(), undo, "and adds no undo step");
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(status.contains("no bodies to draw"), "{status}");
+}
+
+/// A body left out of a view on its own stays out, and stays left out on its own, when an eye on
+/// another body is clicked, also when it is the only body of its component (#30849). The
+/// component's eye shows it, and a second click leaves the component out whole (#30220).
+#[test]
+fn browser_eye_keeps_a_body_left_out_on_its_own_and_hides_a_component_whole() {
+    let (mut h, view, part) = cabinet_sheet();
+    let knob = solidcraft_engine::doc::drawing_view::HiddenBody { path: vec![part], body: "Knob".into() };
+    crate::drawing_workspace::hide_body_in_view(&mut h.app, view, knob).unwrap();
+    settle(&mut h);
+    h.app.ui.show_browser = true;
+    settle(&mut h);
+    open_bodies(&mut h, view, true);
+
+    let key = view_key(&h, view);
+    click_handle(&mut h, &format!("eye:{key}:bodies:b::Door"));
+    let mut shown = drawn(&mut h, view);
+    shown.sort();
+    assert_eq!(
+        shown,
+        vec![("Carcass".to_owned(), true), ("Door".to_owned(), false), ("Knob".to_owned(), false)],
+        "the Knob stays out when the door's eye is clicked"
+    );
+    let saved = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap();
+    assert!(saved.hide.value.as_deref().unwrap_or_default().is_empty(), "no component is left out whole");
+    let mut own: Vec<String> = saved.hide_bodies.value.as_deref().unwrap_or_default().iter().map(|b| b.body.clone()).collect();
+    own.sort();
+    assert_eq!(own, ["Door", "Knob"], "the door and the knob, each on its own");
+
+    let component_eye = format!("eye:{key}:bodies:c:{part}");
+    click_handle(&mut h, &component_eye);
+    assert!(drawn(&mut h, view).contains(&("Knob".to_owned(), true)), "a click on the closed component eye shows its Knob");
+
+    click_handle(&mut h, &component_eye);
+    assert!(drawn(&mut h, view).contains(&("Knob".to_owned(), false)), "a second click leaves the component out");
+    let hide = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().hide.value.map(|p| p.to_vec());
+    assert_eq!(hide, Some(vec![vec![part]]), "the view leaves out the component as a whole");
+}
+
+/// A projected view takes its parent's eyes until one of its own eyes is clicked. Then the list
+/// that the eye changes is its own, and the parent keeps its lists, in one undo step (#30220).
+#[test]
+fn browser_eye_in_a_projected_view_makes_the_list_it_changes_its_own() {
+    let (mut h, view) = carcass_and_door_sheet();
+    let encode = solidcraft_engine::doc::ids::encode;
+    let door = solidcraft_engine::doc::drawing_view::HiddenBody { path: Vec::new(), body: "Door".into() };
+    h.app.run("drawing.view.edit", json!({"view": encode(view), "set": {"hide_bodies": [{"body": "Door"}]}})).unwrap();
+    let made = h.app.run("drawing.view.projected", json!({"parent": encode(view), "side": "above"})).unwrap();
+    let top = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    h.app.ui.show_browser = true;
+    settle(&mut h);
+    assert_eq!(hidden_bodies(&h, top), Some(vec![door.clone()]), "the projected view takes its parent's list");
+    assert!(has_handle(&format!("fold:{}:bodies", view_key(&h, view))), "the base view has a nested view, so its row starts open");
+
+    open_bodies(&mut h, top, true);
+    let undo = h.app.session.undo.len();
+    let door_eye = format!("eye:{}:bodies:b::Door", view_key(&h, top));
+    click_handle(&mut h, &door_eye);
+    assert_eq!(hidden_bodies(&h, top), Some(Vec::new()), "the projected view's own list hides nothing");
+    assert_eq!(hidden_bodies(&h, view), Some(vec![door]), "the parent view keeps its list");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    let own = h.app.session.drawing("drawing.inspect").unwrap().view(top).unwrap().settings.hide_bodies.is_some();
+    assert!(own, "the projected view saves its own list");
+}
+
+/// A drag over several body eyes under a view is one undo step, as a drag over the design's eyes
+/// is (#30220). The component's eye is not in the drag, so the Knob stays drawn.
+#[test]
+fn a_drag_over_the_eyes_under_a_view_is_one_undo_step() {
+    let (mut h, view, _) = cabinet_sheet();
+    h.app.ui.show_browser = true;
+    settle(&mut h);
+    open_bodies(&mut h, view, true);
+
+    let key = view_key(&h, view);
+    let undo = h.app.session.undo.len();
+    let carcass_eye = format!("eye:{key}:bodies:b::Carcass");
+    let door_eye = format!("eye:{key}:bodies:b::Door");
+    h.step(&json!({"drag": [{"handle": carcass_eye}, {"handle": door_eye}], "steps": 40})).unwrap();
+    settle(&mut h);
+    let mut left_out: Vec<String> = hidden_bodies(&h, view).unwrap_or_default().into_iter().map(|b| b.body).collect();
+    left_out.sort();
+    assert_eq!(left_out, ["Carcass", "Door"], "the drag leaves out both eyes it passed");
+    assert!(drawn(&mut h, view).contains(&("Knob".to_owned(), true)), "the Knob is still drawn");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the drag is one undo step");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(hidden_bodies(&h, view), None, "one undo takes the whole drag back");
+}
+
+/// A flat pattern view has no Bodies row and no fold arrow, unless it has nested views (#30220). A
+/// base view on the same sheet still has its fold arrow.
+#[test]
+fn a_flat_pattern_view_has_no_bodies_row() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    h.app.run("sheet.manage_rules", rule).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+    h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [100, 150], "view": "front"})).unwrap();
+    let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let made = h.app.run("drawing.view.flat", json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [300, 150]})).unwrap();
+    let flat = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    h.app.ui.show_browser = true;
+    settle(&mut h);
+
+    let base_key = view_key(&h, base);
+    let flat_key = view_key(&h, flat);
+    assert!(crate::scenario::rect_of(&flat_key).is_some(), "the flat pattern view has a row");
+    assert!(has_handle(&format!("fold:{base_key}")), "the base view row has a fold arrow");
+    assert!(!has_handle(&format!("fold:{flat_key}")), "the flat pattern view row has no fold arrow");
+    assert!(!has_handle(&format!("fold:{flat_key}:bodies")), "and no Bodies row");
+}
+
 /// The plate sheet with a grid of synthetic inspection notes.
 fn annotated_plate_sheet() -> (Harness, u64) {
     let (mut h, _) = plate_sheet();

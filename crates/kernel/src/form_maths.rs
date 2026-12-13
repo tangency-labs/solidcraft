@@ -2,9 +2,12 @@
 //! and components along them ([`segment_direction`], [`component_along`]), the roundoff check of a
 //! continued subdivision control ([`continued_control_within_roundoff`]), a preview's vertex
 //! normals ([`vertex_normals`]), the point transforms ([`numeric`], [`translate`], [`rotate`],
-//! [`scale`]), the rigid or affine map that fits moved controls ([`fit_between`], [`mapped_axes`],
-//! [`vector`]) and the editor's gesture maths ([`view_plane_basis`], [`SnapFrame`],
-//! [`ring_angle`], [`pixel_distance`], [`pixel_component`]).
+//! [`scale`]) and their readouts ([`scale_factors`], [`uniform_factors`],
+//! [`translation_measure`]), soft selection ([`weights`]), the rigid or affine map that fits moved
+//! controls ([`fit_between`], [`mapped_axes`], [`vector`], [`is_rigid_placement`]), the editor's
+//! gesture maths ([`view_plane_basis`], [`SnapFrame`], [`ring_angle`], [`pixel_distance`],
+//! [`pixel_component`], [`pixel_segment_distance`]) and a quad cap's certified support
+//! ([`quad_cap_support`]).
 //!
 //! The router asks the kernel that runs the call ([`crate::which`]). solidcore's Forms maths is the
 //! one implementation: the solidcore build asks it through its adapter. The stub build has no
@@ -14,6 +17,7 @@
 // The stub build answers without reading the arguments.
 #![cfg_attr(not(feature = "solidcore"), allow(unused_variables))]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use solidcraft_kernel_api::OpKind;
@@ -252,6 +256,175 @@ pub fn pixel_component(vector: [f32; 2], direction: [f32; 2]) -> f32 {
     }
 }
 
+/// One exact source curve on its share of a directed quad rim side ([`quad_cap_support`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CapPiece<'a> {
+    /// Its increasing share of the side, on `[0, 1]`.
+    pub range: [f64; 2],
+    /// Its polynomial degree.
+    pub degree: usize,
+    /// Its own clamped knots, on `[0, 1]`.
+    pub knots: &'a [f64],
+    /// Its positive homogeneous controls `[w·x, w·y, w·z, w]`.
+    pub controls: &'a [[f64; 4]],
+}
+
+/// A quad cap's tensor ([`quad_cap_support`]): its degrees, clamped knots and positive
+/// homogeneous controls, control `(i, j)` at `j·count_u + i`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapTensor {
+    /// The degrees along u and v.
+    pub degree: [usize; 2],
+    /// The clamped knots along u and v.
+    pub knots: [Vec<f64>; 2],
+    /// The positive homogeneous controls.
+    pub controls: Vec<[f64; 4]>,
+}
+
+/// A certified quad cap support ([`quad_cap_support`]). The planar variant carries its tensor only
+/// as a reference for the four exact boundary curves: the cap is a trimmed plane.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CapSupport<T = CapTensor> {
+    /// A regular tensor chart, including certified boundary poles.
+    Tensor(T),
+    /// A simple planar rim whose interior uses the native plane chart.
+    PlanarRim(T),
+}
+
+/// The certified support of a G0 tensor cap over four explicit, ordered rim sides (bottom, right,
+/// top, left), each one or more exact pieces: the kernel normalises the directed sides, embeds
+/// them exactly, blends and certifies the cap. Nothing is sampled or refitted.
+///
+/// # Errors
+/// A side missing or with too many pieces ("quad cap needs four complete bounded sides"), or the
+/// kernel's refusal of the rim; the stub build has no kernel and refuses every cap.
+pub fn quad_cap_support(sides: [&[CapPiece<'_>]; 4]) -> Result<CapSupport, FormRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            use services::form_fill::quad_cap::{self as cap, CapSupport as Support, MAX_PIECES, Piece};
+            // Bound the data-only view allocation before building the borrowed piece rows.
+            if sides.iter().any(|side| side.is_empty() || side.len() > MAX_PIECES) || sides.iter().map(|side| side.len()).sum::<usize>() > MAX_PIECES
+            {
+                return Err(FormRefused("quad cap needs four complete bounded sides".into()));
+            }
+            let rows = sides.map(|side| {
+                side.iter().map(|p| Piece { range: p.range, degree: p.degree, knots: p.knots, controls: p.controls }).collect::<Vec<_>>()
+            });
+            let [bottom, right, top, left] = &rows;
+            let tensor = |t: services::form_fill::Tensor| CapTensor { degree: t.degree, knots: t.knots, controls: t.controls };
+            match cap::support([bottom, right, top, left]).map_err(|e| FormRefused(e.to_string()))? {
+                Support::Tensor(t) => Ok(CapSupport::Tensor(tensor(t))),
+                Support::PlanarRim(t) => Ok(CapSupport::PlanarRim(tensor(t))),
+            }
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(FormRefused(format!("quad cap: {NO_KERNEL}"))),
+    }
+}
+
+/// The scale factors along `basis` for a drag of `delta` from a handle `length` away: the same
+/// factors for the transform and its readout.
+pub fn scale_factors(delta: Vec3, length: f64, basis: [Vec3; 3]) -> [f64; 3] {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::scale_factors(delta, length, basis),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::scale_factors", [f64::NAN; 3]),
+    }
+}
+
+/// The uniform scale factors for a drag of `delta` from a handle `length` away in the view plane
+/// of `right` and `up`: the same factors for the transform and its readout.
+pub fn uniform_factors(delta: Vec3, length: f64, right: Vec3, up: Vec3) -> [f64; 3] {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::uniform_factors(delta, length, right, up),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::uniform_factors", [f64::NAN; 3]),
+    }
+}
+
+/// The length of a Form translation `delta` and its components along `basis`.
+pub fn translation_measure(delta: Vec3, basis: [Vec3; 3]) -> (f64, [f64; 3]) {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::translation_measure(delta, basis),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::translation_measure", (f64::NAN, [f64::NAN; 3])),
+    }
+}
+
+/// The most points one soft selection query ([`weights`]) takes: the kernel's.
+#[cfg(feature = "solidcore")]
+pub const MAX_WEIGHT_POINTS: usize = services::form_transform::MAX_WEIGHT_POINTS;
+/// The stub build answers no soft selection query, so it takes no points.
+#[cfg(not(feature = "solidcore"))]
+pub const MAX_WEIGHT_POINTS: usize = 0;
+
+/// A soft selection query ([`weights`]) that was not answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeightError {
+    /// The radius is not usable, or the falloff choice does not exist.
+    InvalidRadius,
+    /// The topology or its coordinates are invalid.
+    InvalidSource,
+    /// The source exceeds the point or face-vertex budget.
+    Limit,
+    /// Refused, in the kernel's words; always in the stub build.
+    Refused(FormRefused),
+}
+
+/// The soft selection weight of each point of `points` near the `seeds`, by distance along the
+/// logical edges of `faces` within `radius`, with falloff `kind`: only `editable` points move and
+/// `locked` points keep a zero weight.
+///
+/// # Errors
+/// [`WeightError`]: a radius, falloff or source the kernel does not take, a source over its
+/// budget; [`WeightError::Refused`] in the stub build.
+pub fn weights(
+    points: &[Vec3],
+    faces: &[Vec<usize>],
+    seeds: &BTreeSet<usize>,
+    editable: &BTreeSet<usize>,
+    locked: &BTreeSet<usize>,
+    radius: f64,
+    kind: usize,
+) -> Result<BTreeMap<usize, f64>, WeightError> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::form_transform::weights(points, faces, seeds, editable, locked, radius, kind).map_err(|e| match e {
+            services::form_transform::WeightError::InvalidRadius => WeightError::InvalidRadius,
+            services::form_transform::WeightError::InvalidSource => WeightError::InvalidSource,
+            services::form_transform::WeightError::Limit => WeightError::Limit,
+        }),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(WeightError::Refused(FormRefused(format!("Form soft selection: {NO_KERNEL}")))),
+    }
+}
+
+/// Whether the column-major affine placement `matrix` (columns 0 to 2 the images of x, y and z,
+/// column 3 the translation) is a rigid motion, which keeps a record's topology: no scale, shear
+/// or reflection, every entry finite.
+pub fn is_rigid_placement(matrix: &[[f64; 4]; 4]) -> bool {
+    match which(OpKind::Affine) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::Rigid::of_matrix(matrix).is_some(),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::is_rigid_placement", false),
+    }
+}
+
+/// The distance in pixels from the screen point `p` to the screen segment from `a` to `b`.
+pub fn pixel_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => services::forms_view_queries::pixel_segment_distance(p, a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("form_maths::pixel_segment_distance", f32::NAN),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +461,21 @@ mod tests {
         assert!((ring_angle(axes[1], axes[0], axes[1]) - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
         assert_eq!(pixel_distance([0.0, 0.0], [3.0, 4.0]), 5.0);
         assert_eq!(pixel_component([3.0, 4.0], [0.0, 1.0]), 4.0);
+        assert_eq!(scale_factors(Vec3::ZERO, 1.0, axes), [1.0; 3]);
+        assert_eq!(uniform_factors(Vec3::ZERO, 1.0, axes[0], axes[1]), [1.0; 3]);
+        assert_eq!(translation_measure(Vec3::new(3.0, 4.0, 0.0), axes), (5.0, [3.0, 4.0, 0.0]));
+        const { assert!(MAX_WEIGHT_POINTS > 0) };
+        let faces = vec![vec![0, 1, 2]];
+        let all: BTreeSet<usize> = (0..3).collect();
+        let seed = BTreeSet::from([0]);
+        let weighted = weights(&points, &faces, &seed, &all, &BTreeSet::new(), 10.0, 0);
+        assert!(weighted.as_ref().is_ok_and(|w| w.get(&0) == Some(&1.0)), "{weighted:?}");
+        assert_eq!(weights(&points, &faces, &seed, &all, &BTreeSet::new(), f64::NAN, 0), Err(WeightError::InvalidRadius));
+        let mut placement = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+        assert!(is_rigid_placement(&placement));
+        placement[0][0] = 2.0;
+        assert!(!is_rigid_placement(&placement));
+        assert_eq!(pixel_segment_distance([0.0, 3.0], [-1.0, 0.0], [1.0, 0.0]), 3.0);
     }
 
     /// The stub build has no kernel to ask, so it refuses or answers nothing a caller takes.
@@ -309,5 +497,17 @@ mod tests {
         assert!(SnapFrame::axis(x).is_none() && SnapFrame::plane([x, x]).is_none());
         assert!(ring_angle(x, x, x).is_nan());
         assert!(pixel_distance([0.0; 2], [1.0; 2]).is_nan() && pixel_component([0.0; 2], [1.0; 2]).is_nan());
+        let side = [CapPiece { range: [0.0, 1.0], degree: 1, knots: &[0.0, 0.0, 1.0, 1.0], controls: &[[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]] }];
+        let refused = quad_cap_support([&side; 4]).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(refused.contains(NO_KERNEL), "{refused}");
+        assert!(scale_factors(x, 1.0, [x; 3]).iter().all(|f| f.is_nan()));
+        assert!(uniform_factors(x, 1.0, x, x).iter().all(|f| f.is_nan()));
+        assert!(translation_measure(x, [x; 3]).0.is_nan());
+        assert_eq!(MAX_WEIGHT_POINTS, 0);
+        let none = BTreeSet::new();
+        let refused = weights(&[x], &[], &none, &none, &none, 1.0, 0);
+        assert!(matches!(&refused, Err(WeightError::Refused(FormRefused(why))) if why.contains(NO_KERNEL)), "{refused:?}");
+        assert!(!is_rigid_placement(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+        assert!(pixel_segment_distance([0.0; 2], [1.0; 2], [2.0; 2]).is_nan());
     }
 }

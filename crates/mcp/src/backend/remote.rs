@@ -59,10 +59,16 @@ pub struct Remote {
     /// Whether the connected app checks a request's `param_check` itself (#9184), asked once per
     /// connection (the connection's serial number beside it); `None` until asked.
     app_checks: Option<(u64, bool)>,
-    /// Whether this connection advertises `plugin.tools`; never probe the command itself.
-    plugin_tools: Option<(u64, bool)>,
+    /// Optional features this bridge checks before sending a request that needs them.
+    optional_capabilities: Option<(u64, OptionalCapabilities)>,
     /// The level the app said it checked the last reply at (`param_check` beside `ok`).
     echoed: Option<ParamCheck>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct OptionalCapabilities {
+    plugin_tools: bool,
+    body_labels: bool,
 }
 
 /// Whether `method` with `params` is a lightweight metadata/status read-only query that may run on
@@ -120,7 +126,7 @@ impl Remote {
             cancel_target_owner: None,
             param_check: ParamCheck::Off,
             app_checks: None,
-            plugin_tools: None,
+            optional_capabilities: None,
             echoed: None,
         }
     }
@@ -188,6 +194,10 @@ impl Remote {
 
     fn call_once_raw(&mut self, method: &str, params: Value, retry_busy: bool) -> Result<Value, CallError> {
         self.echoed = None;
+        let body_labels = method == "ui.render" && params.get("labels").and_then(Value::as_str) == Some("bodies");
+        if body_labels && !self.optional_capabilities()?.body_labels {
+            return Err(CallError::Refused(super::BODY_LABELS_NOT_ADVERTISED.into()));
+        }
         let read_timeout = (method == "assistant.wait").then(|| {
             let wait_ms = params.get("timeout_ms").and_then(Value::as_u64).unwrap_or(DEFAULT_ASSISTANT_WAIT_MS).min(MAX_ASSISTANT_WAIT_MS);
             Duration::from_millis(wait_ms.saturating_add(ASSISTANT_WAIT_MARGIN_MS))
@@ -210,7 +220,11 @@ impl Remote {
             read_only,
             params: Self::scoped(params),
         };
-        let reply = self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?;
+        let reply = if body_labels {
+            self.conn.exchange_on_current(request, retry_busy)?
+        } else {
+            self.conn.exchange_with_timeout(request, retry_busy, read_timeout)?
+        };
         // Every connection the app serves is taken (#10967): it ran nothing and closed this one.
         if reply.get("error").and_then(Value::as_str) == Some(solidcraft_control::auth::TOO_MANY_CONNECTIONS) {
             self.conn.disconnect();
@@ -355,24 +369,47 @@ impl Remote {
         }
         Ok(reply)
     }
+    fn optional_capabilities(&mut self) -> Result<OptionalCapabilities, CallError> {
+        if let Some((serial, capabilities)) = self.optional_capabilities
+            && self.conn.is_connected()
+            && serial == self.conn.serial()
+        {
+            return Ok(capabilities);
+        }
+        self.read_optional_capabilities()
+    }
+
+    fn read_optional_capabilities(&mut self) -> Result<OptionalCapabilities, CallError> {
+        let reply = self.conn.ask("control.capabilities", Self::scoped(json!({})))?;
+        let capabilities = match self.conn.outcome(&reply) {
+            Ok(c) => OptionalCapabilities {
+                plugin_tools: c["plugin_tools"] == true,
+                body_labels: c["screenshot_labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label == "bodies")),
+            },
+            Err(CallError::Refused(e)) if e.starts_with("unknown method") => OptionalCapabilities::default(),
+            Err(e) => return Err(e),
+        };
+        self.optional_capabilities = self.conn.is_connected().then(|| (self.conn.serial(), capabilities));
+        Ok(capabilities)
+    }
+
+    fn check_body_labels(&mut self) -> Result<bool, CallError> {
+        // Refresh even a cached answer. The app might have quit since the last shot, and
+        // this status read is safe to repeat after an idle connection closed.
+        let capabilities = match self.read_optional_capabilities() {
+            Err(CallError::Lost(_)) if !self.conn.is_connected() => self.read_optional_capabilities()?,
+            reply => reply?,
+        };
+        Ok(capabilities.body_labels)
+    }
 }
 
 impl Backend for Remote {
     fn supports_plugin_tools(&mut self) -> bool {
-        if let Some((serial, supported)) = self.plugin_tools
-            && self.conn.is_connected()
-            && serial == self.conn.serial()
-        {
-            return supported;
-        }
-        let reply = self.conn.ask("control.capabilities", Self::scoped(json!({}))).ok();
-        let supported = match reply.as_ref().map(outcome) {
-            Some(Ok(c)) => Some(c["plugin_tools"] == true),
-            Some(Err(e)) if e.starts_with("unknown method") => Some(false),
-            _ => None,
-        };
-        self.plugin_tools = if self.conn.is_connected() { supported.map(|s| (self.conn.serial(), s)) } else { None };
-        supported.unwrap_or(false)
+        self.optional_capabilities().is_ok_and(|c| c.plugin_tools)
+    }
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        self.check_body_labels().map_err(Into::into)
     }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         match method {
@@ -675,6 +712,22 @@ impl Backend for Auto {
             (Some(r), _) => r.supports_plugin_tools(),
             (None, Some(h)) => h.supports_plugin_tools(),
             (None, None) => false,
+        }
+    }
+    fn supports_body_labels(&mut self) -> Result<bool, String> {
+        if self.remote.is_none() {
+            self.look_for_app();
+        }
+        match (&mut self.remote, &mut self.headless) {
+            (Some(r), _) => match r.check_body_labels() {
+                Err(CallError::NotRunning(e)) if self.follow_app() => match &mut self.remote {
+                    Some(r) => r.supports_body_labels(),
+                    None => Err(e),
+                },
+                result => result.map_err(Into::into),
+            },
+            (None, Some(h)) => h.supports_body_labels(),
+            (None, None) => Err("no session".into()),
         }
     }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
