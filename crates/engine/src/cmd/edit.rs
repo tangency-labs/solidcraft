@@ -660,18 +660,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    let validation = s.validation();
-    s.model = solidcraft_doc::Model::new();
-    // and nothing taken from the rows built before (`config.activate`)
-    s.row_models.clear();
-    if let Ok(mut cache) = s.clearance_cache.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = s.interference_cache.lock() {
-        cache.clear();
-    }
-    s.set_validation(validation);
-    s.refresh();
+    s.rebuild_from_nothing();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
@@ -2164,9 +2153,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *face_as_drawn = false;
     }
-    // A tapped hole's half-turn flank faces stay through an edit.
-    if let (FeatureKind::Hole { half_turn_flanks: was, .. }, FeatureKind::Hole { half_turn_flanks, .. }) = (&f.kind, &mut nf.kind) {
+    // A tapped hole's half-turn flank faces stay through an edit, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: was, drilled_then_sized: drilled, .. },
+        FeatureKind::Hole { half_turn_flanks, drilled_then_sized, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
         *half_turn_flanks = *was;
+        *drilled_then_sized = *drilled;
     }
     // A Thread of an older design that takes its series from its designation's words
     // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
@@ -4146,6 +4141,36 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
 }
 
 /// Rebuild a feature in its original timeline slot and authoring context before accepting the edit.
+/// A feature that makes one body and is redefined with a new `body_name` renames that body as
+/// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
+/// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
+fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) {
+    let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
+        return;
+    };
+    let Some(f) = s.doc.feature(id) else {
+        return;
+    };
+    if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
+        return;
+    }
+    let made: Vec<String> = s
+        .model
+        .result(id)
+        .filter(|r| r.error.is_none() && !r.skipped)
+        .map(|r| r.state.bodies.iter().filter(|b| b.feature == id && !b.kept_removed).map(|b| b.name.clone()).collect())
+        .unwrap_or_default();
+    if let [body] = made.as_slice()
+        && body != name
+    {
+        // A refused rename may have changed some names already: the document goes back as it was.
+        let before = s.doc.clone();
+        if super::browser::rename_one(s, cmd, body, name, false).is_err() {
+            s.doc = before;
+        }
+    }
+}
+
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -4200,6 +4225,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+    rename_the_one_body_first(s, cmd, id, &params);
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
@@ -4465,6 +4491,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("stays_surface").or_insert_with(|| json!(stays));
+    }
+    // The Extend window has no box for growing the target (#31077): an edit that names none keeps
+    // it while the extension still goes up to a whole body (a face, a plane or a distance can't
+    // take it).
+    if let FeatureKind::SurfaceExtend { extend_target: true, .. } = &old.kind
+        && cid == "surface.extend"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("up_to").is_some_and(|u| u.get("body").is_some() && u.get("point").is_none_or(Value::is_null))
+    {
+        parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
     // The Surface Offset window has no box for the tolerance: an edit that names none keeps it.
     if let FeatureKind::SurfaceOffset { tolerance: Some(tolerance), .. } = &old.kind
@@ -4778,6 +4814,33 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     trial.refresh();
     // The model the edited feature drills into: where a hole's entry is found again below.
     let model_before = trial.model.state();
+    // An Edge Flange's window sends back the points its edges were picked at. A change before
+    // the flange may have moved those edges (a sketch dimension): the rebuild finds them by their
+    // names, and so does an edit that sends the same points (#31498). A point the edit moved is
+    // the edit's own pick, and so is every point of an edit that names another body.
+    if let FeatureKind::SheetFlange { edges: stored, body, .. } = &old.kind
+        && cid == "sheet.flange"
+        && let named = params.get("body").and_then(Value::as_str).map(str::to_owned)
+        && named.as_deref().is_none_or(|named| body.as_ref().is_none_or(|b| b.0 == named))
+        && let Some(sent) = params.get_mut("edges").and_then(Value::as_array_mut)
+    {
+        let within = named.as_deref().or(body.as_ref().map(|b| b.0.as_str()));
+        let bodies: Vec<&solidcraft_doc::ModelBody> = model_before.bodies.iter().filter(|b| within.is_none_or(|n| n == b.name)).collect();
+        for ((item, e), name) in sent.iter_mut().zip(stored).zip(&old.edge_names) {
+            // A bare point, [x, y, z] or {x, y, z}, or an edge's {point, …}: an object with any
+            // of an edge's keys is an edge, as `sheet::flange_edge` reads it, and one without its
+            // `point` is left for the constructor to refuse.
+            let edge = item.as_object().is_some_and(|o| ["point", "angle", "height", "segments"].iter().any(|k| o.contains_key(*k)));
+            let point = if edge { item.get_mut("point") } else { Some(&mut *item) };
+            let Some(point) = point.filter(|p| crate::params::vec3(p).is_some_and(|p| p.dist(e.point.0) < 1e-9)) else { continue };
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(now) = bodies.iter().find_map(|b| solidcraft_doc::naming::find_edge(b, name, e.point.0).ok()) {
+                *point = json!([now.x, now.y, now.z]);
+            }
+        }
+    }
     // The edited feature keeps its name. Its temporary replacement needs a fresh one while
     // the original remains in the trial as a placeholder (including construction planes).
     if let Some(parameters) = params.as_object_mut() {
@@ -4834,9 +4897,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }
-    // A tapped hole's half-turn flank faces stay through a redefine.
-    if let (FeatureKind::Hole { half_turn_flanks: before, .. }, FeatureKind::Hole { half_turn_flanks: after, .. }) = (&old.kind, &mut new.kind) {
+    // A tapped hole's half-turn flank faces stay through a redefine, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: before, drilled_then_sized: drilled_before, .. },
+        FeatureKind::Hole { half_turn_flanks: after, drilled_then_sized: drilled_after, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
         *after = *before;
+        *drilled_after = *drilled_before;
     }
     // The older design's drill the edit keeps (above), with its mark.
     if let Some((drill, size, follows)) = saved_drill
