@@ -1751,7 +1751,7 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| reading_label_in(LabelKind::Length, m.value, units, d.decimals, format, number);
+        let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
