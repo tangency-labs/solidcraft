@@ -2118,13 +2118,38 @@ fn left(
     let holder = |p: Vec2| (0..left.len()).min_by(|&i, &j| gap(&left[i], p).total_cmp(&gap(&left[j], p)));
     let held: BTreeSet<usize> = holders.iter().filter_map(|p| holder(*p)).collect();
     let keep = match held.len() {
-        0 => (0..left.len()).max_by(|&i, &j| left[i].area().total_cmp(&left[j].area())).unwrap_or(0),
+        0 => largest(&left, tol),
         1 => held.first().copied().unwrap_or(0),
         _ => return Ok(Left::Apart),
     };
     let kept = left.swap_remove(keep);
     let origin = origins.swap_remove(keep);
     Ok(Left::Kept(kept, origin, left))
+}
+
+/// The index of the largest of `pieces`. Of pieces as large to rounding (the halves a cut parts a
+/// panel into down its middle), the one with the lowest left edge, then the lowest bottom edge,
+/// then the first: what the cut leaves must not turn on the order the pieces come in, or on the
+/// rounding of where the panel lies.
+fn largest(pieces: &[Region2], tol: f64) -> usize {
+    let key = |i: usize| {
+        let at = pieces.get(i).map_or(Vec2::new(0.0, 0.0), |r| loop_box(&r.outer).min);
+        (pieces.get(i).map_or(0.0, Region2::area), at)
+    };
+    let apart = |a: f64, b: f64| (a - b).abs() > tol;
+    (0..pieces.len())
+        .reduce(|best, i| {
+            let ((area_b, at_b), (area_i, at_i)) = (key(best), key(i));
+            let bigger = if (area_i - area_b).abs() > 1e-9 * area_i.max(area_b) {
+                area_i > area_b
+            } else if apart(at_i.x, at_b.x) {
+                at_i.x < at_b.x
+            } else {
+                apart(at_i.y, at_b.y) && at_i.y < at_b.y
+            };
+            if bigger { i } else { best }
+        })
+        .unwrap_or(0)
 }
 
 /// What is left of panel `p` of `sk` without `through` (in the panel's chart): the piece that
@@ -2796,7 +2821,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{holds, loop_box_in, ray_crossings, reaches, seg_box};
+    use super::{Left, holds, left, loop_box_in, ray_crossings, reaches, seg_box};
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;
@@ -3006,6 +3031,34 @@ mod tests {
                     let p = Vec2::new(x, y);
                     assert_eq!(ray_crossings(&s, end, p), ref_arc_crossings(&s, end, p), "arc={s:?} p={p:?}");
                 }
+            }
+        }
+    }
+
+    /// Which half of a lone 20 by 10 panel a slot across its middle leaves, as the left edge of
+    /// the kept piece from the panel's own: the panel at `dx`, its outline starting at corner `turn`.
+    fn kept_half(dx: f64, turn: usize) -> f64 {
+        let corners = [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)];
+        let pts: Vec<(f64, f64)> = (0..4).map(|k| (corners[(k + turn) % 4].0 + dx, corners[(k + turn) % 4].1)).collect();
+        let panel = polygon(&pts);
+        let slot = polygon(&[(9.9 + dx, -1.0), (10.1 + dx, -1.0), (10.1 + dx, 11.0), (9.9 + dx, 11.0)]);
+        let origins = crate::sheet_surface::RegionOrigins::unknown(&panel);
+        match left(&panel, origins, &[slot], &[], 1e-7) {
+            Ok(Left::Kept(kept, _, _)) => loop_box_in(&kept.outer, |p| Vec3::new(p.x, p.y, 0.0)).min.x - dx,
+            _ => panic!("the cut left no piece"),
+        }
+    }
+
+    /// A slot across the middle of a lone panel leaves two equal halves, and the panel keeps one.
+    /// Which it keeps used to follow where the panel lay (on main, the right half with the panel
+    /// at x = 0, 0.1 and 1234.567, the left at 1/3 and 7.7): the kept half is now the left one,
+    /// wherever the panel is and whichever corner its outline begins at.
+    #[test]
+    fn of_two_equal_halves_a_lone_panel_keeps_the_left_one_wherever_it_lies() {
+        for dx in [0.0, 0.1, 1.0 / 3.0, 7.7, 1234.567] {
+            for turn in 0..4 {
+                let edge = kept_half(dx, turn);
+                assert!(edge.abs() < 1e-6, "panel at {dx}, outline from corner {turn}: kept the half from {edge}");
             }
         }
     }
