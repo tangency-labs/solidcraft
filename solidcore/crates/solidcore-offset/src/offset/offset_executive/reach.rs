@@ -6464,6 +6464,38 @@ mod tests {
         assert!(quadric::Radical::of(&bore, &cone).is_none());
     }
 
+    /// Subtract the cone polynomials with dyadic inputs. Deliberately use a
+    /// non-unit axis to distinguish v.v - (a.v)² from |v - a(a.v)|²:
+    /// for a=(1/2,1/2,1/2), w=(2,0,0), r₁=3, r₂=4 and t=-s=1/4,
+    /// Q_b(v)-Q_a(v) = -19x/16 + 45y/16 + 45z/16 - 97/16.
+    #[test]
+    fn opposite_slope_radical_plane_matches_cone_polynomial() {
+        let axis = Vec3::new(0.5, 0.5, 0.5);
+        let a = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis,
+            radius: 3.0,
+            tan_angle: 0.25,
+        };
+        let b = Implicit::Cone {
+            origin: Vec3::new(2.0, 0.0, 0.0),
+            axis,
+            radius: 4.0,
+            tan_angle: -0.25,
+        };
+        let radical = quadric::Radical::of(&a, &b).unwrap();
+        let (normal, height) = radical.over(Dv::constant(Vec3::ZERO));
+        for (actual, expected) in [
+            (normal.x.v, 19.0 / 32.0),
+            (normal.y.v, -45.0 / 32.0),
+            (normal.z.v, -45.0 / 32.0),
+            (height.v, -97.0 / 32.0),
+        ] {
+            assert!(actual.lo <= expected && expected <= actual.hi, "{actual:?}");
+            assert!(actual.hi - actual.lo < 1e-12, "{actual:?}");
+        }
+    }
+
     /// The R5 rounds of a 10 mm S-bend draft to opposite slopes. At height
     /// z their radii are 5 + t*z and 5 - t*z, so they remain externally
     /// tangent at (5 + t*z, 0, z). The singular quadric system must instead
