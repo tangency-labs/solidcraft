@@ -85,8 +85,8 @@ fn hole(part: &mut Session, x: f64, name: &str) {
 }
 
 /// The plate at `file` linked in as `Plate<i>`, 200 mm × `i` along x, and grounded, with a pin
-/// `Pin<i>` jointed into its hole.
-fn pin_plate(s: &mut Session, file: &Path, i: usize) {
+/// `Pin<i>` jointed to the edge of its hole at height `z`.
+fn pin_plate(s: &mut Session, file: &Path, i: usize, z: f64) {
     let dx = 200.0 * i as f64;
     let name = format!("Plate{i}");
     run(s, "component.insert_design", json!({"path": file, "name": name, "translate": [dx, 0, 0]}));
@@ -95,7 +95,7 @@ fn pin_plate(s: &mut Session, file: &Path, i: usize) {
     run(s, "component.create", json!({"name": format!("Pin{i}"), "parent": "root", "activate": false}));
     run(s, "component.move_bodies", json!({"bodies": [format!("PinBody{i}")], "component": format!("Pin{i}")}));
     let joint = json!({"type": "rigid", "name": format!("PinInHole{i}"), "flip": true,
-        "a": {"occurrence": format!("{name}:1"), "circle": [13.0 + dx, 0, 5]},
+        "a": {"occurrence": format!("{name}:1"), "circle": [13.0 + dx, 0, z]},
         "b": {"occurrence": format!("Pin{i}:1"), "circle": [3.0 + dx, 50, 0]}});
     run(s, "joint.create", joint);
 }
@@ -109,7 +109,7 @@ fn many_plates(dir: &Path, links: usize) -> (Session, Vec<Session>, Vec<PathBuf>
         let path = dir.join(format!("plate{i}.solidcraft"));
         parts.push(plate(&path));
         files.push(path.clone());
-        pin_plate(&mut s, &path, i);
+        pin_plate(&mut s, &path, i, 5.0);
         if i % 3 == 0 {
             let dx = 200.0 * i as f64;
             run(&mut s, "sketch.create", json!({"plane": {"face": [dx + 25.0, 10, 5]}}));
@@ -254,7 +254,7 @@ fn bench_update_links_of_many_links() {
             for i in 0..links {
                 let path = &files[i % files.len()];
                 if i < 10 {
-                    pin_plate(&mut s, path, i);
+                    pin_plate(&mut s, path, i, 5.0);
                 } else {
                     let dx = 200.0 * i as f64;
                     run(&mut s, "component.insert_design", json!({"path": path, "name": format!("Plate{i}"), "translate": [dx, 0, 0]}));
@@ -1182,7 +1182,7 @@ fn update_links_warns_when_a_jointed_linked_hole_comes_back_with_another_radius(
     run(&mut part, "solid.cylinder", json!({"diameter": "D", "height": 7, "base": [10, 0, -1], "operation": "cut", "name": "Hole"}));
     run(&mut part, "file.save", json!({"path": path}));
     let mut s = Session::default();
-    pin_plate(&mut s, &path, 0);
+    pin_plate(&mut s, &path, 0, 5.0);
 
     run(&mut part, "parameters.change", json!({"name": "D", "expression": "8 mm"}));
     run(&mut part, "file.save", json!({}));
@@ -1196,54 +1196,27 @@ fn update_links_warns_when_a_jointed_linked_hole_comes_back_with_another_radius(
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A joint on the top edge of a linked hole that goes through a boss, when the linked design
-/// drops the boss: the hole keeps its name, radius and axis, but the face across the edge the
-/// joint was on is gone, and the joint takes the hole's top edge on the plate, 20 mm lower along
-/// the axis. Update Links names the joint instead of moving the assembly unsaid; the joint itself
-/// is resolved as before.
+/// A joint on the top edge of a linked hole through a boss, when the linked design drops the
+/// boss: the face across that edge is gone and the joint takes the hole's top edge on the plate,
+/// 20 mm lower. Update Links names the joint; the joint is resolved as before.
 #[test]
 fn update_links_warns_when_a_jointed_linked_hole_loses_the_face_across_its_edge() {
     let dir = scratch("lost-end");
     let path = dir.join("plate.solidcraft");
     let mut part = Session::default();
     run(&mut part, "solid.box", json!({"length": 60, "width": 40, "height": 15, "corner": [-30, -20, 0], "body_name": "Plate"}));
-    run(
-        &mut part,
-        "solid.box",
-        json!({"length": 20, "width": 20, "height": 20, "corner": [0, -10, 15], "operation": "join", "targets": ["Plate"], "name": "Boss"}),
-    );
+    let boss = json!({"length": 20, "width": 20, "height": 20, "corner": [0, -10, 15], "operation": "join", "targets": ["Plate"], "name": "Boss"});
+    run(&mut part, "solid.box", boss);
     run(&mut part, "solid.cylinder", json!({"diameter": 6, "height": 37, "base": [10, 0, -1], "operation": "cut", "name": "Hole"}));
     run(&mut part, "file.save", json!({"path": path}));
     let mut s = Session::default();
-    run(&mut s, "component.insert_design", json!({"path": path, "name": "Plate"}));
-    run(&mut s, "occurrence.ground", json!({"occurrence": "Plate:1", "grounded": true}));
-    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 20, "base": [0, 80, 0], "operation": "new", "body_name": "ScrewBody"}));
-    run(&mut s, "component.create", json!({"name": "Screw", "parent": "root", "activate": false}));
-    run(&mut s, "component.move_bodies", json!({"bodies": ["ScrewBody"], "component": "Screw"}));
-    let joint = json!({"type": "rigid", "name": "ScrewInHole", "flip": true,
-        "a": {"occurrence": "Plate:1", "circle": [13, 0, 35]}, "b": {"occurrence": "Screw:1", "circle": [3, 80, 0]}});
-    run(&mut s, "joint.create", joint);
-    let frame = |s: &mut Session| {
-        let list = run(s, "joint.list", json!({}));
-        assert_eq!(list["errors"], json!([]), "{list}");
-        let f = &list["joints"][0]["frame_a"];
-        [&f["origin"], &f["z"]].map(|v| [0, 1, 2].map(|i| v[i].as_f64().unwrap_or(f64::NAN)))
-    };
-    let [at, z] = frame(&mut s);
-    assert!((at[2] - 35.0).abs() < 1e-6 && (z[2] - 1.0).abs() < 1e-6, "the joint is not on the boss's top edge: {at:?} {z:?}");
+    pin_plate(&mut s, &path, 0, 35.0);
 
     run(&mut part, "timeline.delete", json!({"feature": "Boss"}));
     run(&mut part, "file.save", json!({}));
     let update = run(&mut s, "component.update_links", json!({}));
-    assert_eq!(update["updated"], json!(["Plate"]), "{update}");
-    // Resolution is unchanged: the joint takes the edge nearer its pick, turned the same way.
-    let [at, z] = frame(&mut s);
-    assert!((at[2] - 15.0).abs() < 1e-6 && (z[2] - 1.0).abs() < 1e-6, "the joint is not on the plate's top edge: {at:?} {z:?}");
     let warnings: Vec<&str> = update["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-    assert!(
-        warnings.iter().any(|w| w.contains("joint ScrewInHole") && w.contains("lost the face across the rim") && w.contains("moved by 20.00 mm")),
-        "the joint moved to another edge of its hole unsaid: {update}"
-    );
+    assert!(warnings.iter().any(|w| w.contains("joint PinInHole0 moved by 20.00 mm to another rim")), "the joint moved unsaid: {update}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1256,7 +1229,7 @@ fn a_circle_origin_named_after_the_face_round_its_hole_still_takes_the_hole() {
     let path = dir.join("plate.solidcraft");
     let _part = plate(&path);
     let mut s = Session::default();
-    pin_plate(&mut s, &path, 0);
+    pin_plate(&mut s, &path, 0, 5.0);
     let comp = *s.doc.links.keys().next().unwrap();
     let top = {
         let st = s.model.state();

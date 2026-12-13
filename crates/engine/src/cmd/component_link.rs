@@ -6265,7 +6265,10 @@ fn tie_numbered_joint_warnings(s: &Session, cname: &str, sides: &[TieNumberedJoi
             // removed, say): the joint moved to the rim nearer its pick, the same hole's other
             // edge or one at another height, unsaid.
             if entry.before_end_kept == Some(true) && dist > 1e-3 && solidcraft_doc::joints::named_end_kept(&s.doc, &st, side) == Some(false) {
-                changes.push("lost the face across the rim the joint was on (the joint takes the rim nearer its pick)".to_string());
+                out.push(format!(
+                    "joint {} moved by {dist:.2} mm to another rim of linked face `{}` of {cname}: the face across the rim it was on is gone; pick its edge again",
+                    entry.joint_name, entry.face_name
+                ));
             }
             if deg > 1.0 {
                 changes.push(format!("tilted by {deg:.1}°"));
