@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det;
 use cad_geom::vec_geom::Vec3Geom;
 
 fn near(a: Vec3, b: [f64; 3]) {
@@ -43,7 +44,7 @@ fn an_ellipse_closes_on_itself_and_lies_on_the_ellipse_in_its_box() {
     assert_eq!(points.len(), ELLIPSE_POINTS + 1);
     assert_eq!(points.first(), points.last());
     // ((x - 10) / 10)² + ((y - 5) / 5)² = 1 for every point.
-    assert!(points.iter().all(|p| (((p.x - 10.0) / 10.0).powi(2) + ((p.y - 5.0) / 5.0).powi(2) - 1.0).abs() < 1e-9));
+    assert!(points.iter().all(|p| (det::powi((p.x - 10.0) / 10.0, 2) + det::powi((p.y - 5.0) / 5.0, 2) - 1.0).abs() < 1e-9));
     near(points[0], [20.0, 5.0, 0.0]);
     near(points[ELLIPSE_POINTS / 4], [10.0, 10.0, 0.0]);
 }
@@ -81,9 +82,9 @@ fn shift_makes_a_square_or_a_circle_from_the_larger_side() {
 fn shift_turns_a_line_to_the_nearest_15_degree_step_and_keeps_its_length() {
     let plane = ShapePlane::default();
     // 20° from the x axis, 10 mm long: turned to 15°.
-    let (sin, cos) = 20f64.to_radians().sin_cos();
+    let (sin, cos) = det::sin_cos(20f64.to_radians());
     let to = constrained(Shape::Arrow, [0.0; 3], [10.0 * cos, 10.0 * sin, 0.0], plane).unwrap();
-    let (sin, cos) = 15f64.to_radians().sin_cos();
+    let (sin, cos) = det::sin_cos(15f64.to_radians());
     near(Vec3::from(to), [10.0 * cos, 10.0 * sin, 0.0]);
     // Nearly straight down turns straight down, 8.0006 mm long as before.
     near(Vec3::from(constrained(Shape::Line, [2.0, 2.0, 0.0], [2.1, -6.0, 0.0], plane).unwrap()), [2.0, -6.000_624_975_587_844, 0.0]);
