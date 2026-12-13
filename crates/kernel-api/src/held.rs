@@ -494,6 +494,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// [`HeldBody::point_class`] of each of `points` (two or more), in order, in one call, so the
+    /// kernel can make what it searches the body with once for all of them. The first point it
+    /// cannot classify fails them all. `None`: the router asks the record.
+    fn point_classes(&self, _points: &[[f64; 3]]) -> Option<Result<Vec<crate::body_values::PointClass>, BackendError>> {
+        None
+    }
+
     /// The point of face `face` (its [`HeldTopology`] id) nearest `point`, when `point` lies on
     /// that face itself within `tolerance` (mm), on its exact surface and trim; `Ok(None)` when it
     /// does not. What snapping a hole's start onto the face it lies on asks. `None`: the router
