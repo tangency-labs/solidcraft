@@ -4448,6 +4448,13 @@ fn corner(
             if !tori.is_empty() && (planes.len() != 1 || quadrics.len() != 1) {
                 return Err(refuse());
             }
+            // three surfaces that all stay meet at the vertex as it stands: they add nothing,
+            // as a corner of faces that all stay (#29698: a square pad's two kept sides, whose
+            // edge runs within tolerance of a kept cylinder and parallel to its axis, meet the
+            // cylinder along the whole edge, and their line with it has no certified plan)
+            if !(is_moved(at.own) || is_moved(Some(*fc)) || is_moved(Some(*fd))) {
+                continue;
+            }
             let reach = match (planes.as_slice(), quadrics.as_slice(), nets.as_slice()) {
                 (&[x, y, z], [], []) => corner_of(x, y, z, at.tangent_sine)
                     .map(|meeting| corner_distance(p, meeting, [x, y, z])),
