@@ -110,6 +110,7 @@ const AHEAD_AREAS: &[&str] = &[
     "model",
     "occurrence",
     "parameters",
+    "parts",
     "plastic",
     "sheet",
     "sketch",
@@ -157,8 +158,12 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.holes",
     "inspect.interference",
     "inspect.socket_reach",
+    // Rebuilds the design once per value, 200 at most.
+    "inspect.parameter_sweep",
     "inspect.parameter_variants",
     "inspect.sweep_clearance",
+    // Every face against every other, on each body.
+    "inspect.machinability",
     // The collisions of a motion study: the study plays on a copy, and the check of a slow pair
     // took the window thread minutes, so the window stopped answering and the app was closed
     // as not responding (#15333).
@@ -318,7 +323,8 @@ pub(crate) fn copy_read_for(session: &solidcraft_engine::Session, req: &ControlR
 
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
-    if matches!(id, "model.edges" | "model.faces") {
+    // Where the parts show now: these read the bodies in place.
+    if matches!(id, "model.edges" | "model.faces" | "inspect.machinability") {
         copy.pending_poses.clone_from(&session.pending_poses);
         copy.drag_preview.clone_from(&session.drag_preview);
     }
@@ -466,11 +472,18 @@ enum Work {
 struct PluginRunError {
     text: String,
     refusal: Option<Value>,
+    /// The worker refused the run because the design moved on (`expected`, `actual`): the reply
+    /// says `stale_revision`, and the plugin's last failure stays as it was (#30451).
+    stale: Option<(solidcraft_engine::plugin::DesignToken, solidcraft_engine::plugin::DesignToken)>,
 }
 
 fn plugin_run_error(error: solidcraft_engine::EngineError) -> PluginRunError {
     let refusal = plugin_error_value(&error);
-    PluginRunError { text: error.to_string(), refusal }
+    let stale = match error.host_error() {
+        Some(solidcraft_engine::plugin::HostError::StaleRevision { expected, actual }) => Some((expected.clone(), actual.clone())),
+        _ => None,
+    };
+    PluginRunError { text: error.to_string(), refusal, stale }
 }
 
 fn plugin_error_value(error: &solidcraft_engine::EngineError) -> Option<Value> {
@@ -1059,13 +1072,16 @@ fn leaves_the_design(command: &str, params: &Value) -> bool {
         || id.starts_with("select.")
 }
 
-/// Whether a batch step measures the bodies (`inspect.measure`, an inspection that measures):
-/// it runs ahead on the copy too. A body keeps its measure (`ModelBody::measure`, shared by the
-/// copy and the design the window then finds), so the step's run on the window
-/// finds every body measured and measures none: a cold measure of a large body took seconds on
-/// the window (#29189). The copy's own answer is not used.
+/// Whether a batch step measures the bodies (`inspect.measure`, an inspection that measures) or
+/// pairs of them (`inspect.clearance`, `inspect.interference`): it runs ahead on the copy too. A
+/// body keeps its measure (`ModelBody::measure`, shared by the copy and the design the window
+/// then finds), and a pair what it came to (the session's pair caches, which the copy shares,
+/// keyed by the bodies' geometry where they stand), so the step's run on the window finds every
+/// body and pair measured and measures none: a cold measure of a large body took seconds on the
+/// window (#29189), and the clearance checks of an agent's batch that drove the joints of an
+/// assembly of about a thousand bodies held it for minutes. The copy's own answer is not used.
 fn measures_bodies(command: &str) -> bool {
-    matches!(spec_id(command), Some("inspect.measure" | "document.inspect"))
+    matches!(spec_id(command), Some("inspect.measure" | "document.inspect" | "inspect.clearance" | "inspect.interference"))
 }
 
 /// The steps of a batch (or a script) computed ahead, each with its place among the batch's
@@ -1593,6 +1609,7 @@ impl SolveApp {
                     .and_then(|r| {
                         r.map_err(|error| {
                             plugin_refusal = error.refusal;
+                            stale_revision = error.stale;
                             error.text
                         })
                     })
@@ -1669,6 +1686,7 @@ impl SolveApp {
             if let Some(level) = level {
                 reply["param_check"] = json!(level.name());
             }
+            crate::plugin_run_failures::note(&mut self.session, &job.req.params, &reply);
             let _ = job.req.reply.send(reply);
             ctx.request_repaint();
             return;
@@ -1879,6 +1897,7 @@ impl SolveApp {
                             .and_then(|r| {
                                 r.map_err(|error| {
                                     plugin_refusal = error.refusal;
+                                    stale_revision = error.stale;
                                     error.text
                                 })
                             })
@@ -1937,6 +1956,7 @@ impl SolveApp {
                     if let Some(level) = level {
                         reply["param_check"] = json!(level.name());
                     }
+                    crate::plugin_run_failures::note(&mut slot.session, &job.req.params, &reply);
                     let _ = job.req.reply.send(reply);
                     continue;
                 }
@@ -2603,6 +2623,28 @@ mod tests {
         assert!(next.iter().all(|n| n.as_str().is_some_and(|n| !n.is_empty())), "{next:?}");
     }
 
+    /// A part that a drag or a previewed motion shows elsewhere is read there, on a copy too.
+    #[test]
+    fn a_part_moved_on_screen_only_is_read_where_it_shows() {
+        let mut s = solidcraft_engine_app::session();
+        for (id, p) in [
+            ("component.create", json!({"name": "Part"})),
+            ("solid.box", json!({"length": 10, "width": 10, "height": 10})),
+            ("component.activate", json!({"component": "root"})),
+        ] {
+            s.execute(id, &p).unwrap();
+        }
+        let placed = |s: &solidcraft_engine::Session| format!("{:?}", s.world_state().unwrap().bodies[0].mesh_bounds());
+        let at = placed(&s);
+        let (id, mut pose) = s.doc.occurrences.first().map(|o| (o.id, o.transform)).unwrap();
+        pose[3][0] += 50.0;
+        s.drag_preview = Some(solidcraft_engine::DragPreview { design: s.doc.clone(), moves: [(id, pose)].into() });
+        assert_ne!(placed(&s), at);
+        for read in ["model.edges", "model.faces", "inspect.machinability"] {
+            assert_eq!(placed(&copy_session_for_read(&s, read)), placed(&s), "{read}");
+        }
+    }
+
     #[test]
     fn model_edges_and_model_faces_are_read_on_a_copy() {
         let mut h = crate::scenario::Harness::new();
@@ -3243,6 +3285,76 @@ mod tests {
         assert_eq!(history, twin.app.session.undo.len(), "the same history");
     }
 
+    /// An agent exploring a mechanism sends a checkpoint, drives a joint and checks the clearance
+    /// at each pose. The checks were passed over by the evaluation ahead and measured every pair
+    /// on the window thread, which froze for minutes on a large assembly. They now run ahead with
+    /// the drives: the window's run of the batch measures no pair, each comes from the pair cache
+    /// the copy filled. The reply (but for how many pairs were reused), the design and its history
+    /// are those of the batch run at once on the window thread.
+    #[test]
+    fn a_batchs_clearance_checks_are_measured_beside_the_window() {
+        let step = |command: &str, params: Value| json!({"command": command, "params": params});
+        let batch = |arm: u64, follower: u64| {
+            let clearance = step("inspect.clearance", json!({"clearance": 50}));
+            let interference = step("inspect.interference", json!({}));
+            json!({"commands": [
+                step("edit.checkpoint", json!({})),
+                step("joint.motion_link", json!({"a": arm, "b": follower, "ratio": 0.5})),
+                step("joint.drive", json!({"joint": arm, "value": 30})),
+                clearance.clone(),
+                step("joint.drive", json!({"joint": arm, "value": 60})),
+                clearance,
+                interference,
+            ]})
+        };
+        let (mut h, arm, follower) = crate::control::tests::joint_drive_design();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = batch(arm, follower);
+        let ids: Vec<String> = ahead_commands("engine.batch", &request).into_iter().map(|(c, _)| c).collect();
+        assert_eq!(
+            ids,
+            ["joint.motion_link", "joint.drive", "inspect.clearance", "joint.drive", "inspect.clearance", "inspect.interference"],
+            "the checks are computed ahead with the drives"
+        );
+        let base = h.app.session.doc.clone();
+        let (left, reply) = offload(&mut h, &request);
+        assert!(left.is_none(), "the batch leaves the window thread");
+        worker_done(&mut h.app);
+        assert!(Arc::ptr_eq(&base, &h.app.session.doc), "nothing applied while it computes");
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once its evaluation is in");
+        assert_eq!(beside["result"]["completed"], 7, "{beside}");
+        for k in [3, 5] {
+            let check = &beside["result"]["results"][k];
+            let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+            assert!(tested > 0, "step {k} checks pairs: {check}");
+            assert_eq!(check["pairs_reused"].as_u64(), Some(tested), "step {k}: the window measured no pair: {check}");
+        }
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+
+        let (mut twin, twin_arm, twin_follower) = crate::control::tests::joint_drive_design();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        assert!(*base == *twin.app.session.doc, "the design the batch was sent for");
+        let (req, at_once) = offload(&mut twin, &batch(twin_arm, twin_follower));
+        twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+        let here = at_once.try_recv().expect("answered at once");
+        let unreused = |v: &Value| {
+            let mut v = untimed(v);
+            for k in [3, 5] {
+                if let Some(check) = v["result"]["results"][k].as_object_mut() {
+                    check.remove("pairs_reused");
+                }
+            }
+            v
+        };
+        assert_eq!(unreused(&beside), unreused(&here));
+        assert!(*doc == *twin.app.session.doc, "the same design");
+        assert_eq!(history, twin.app.session.undo.len(), "the same history");
+    }
+
     /// #25448 and #29189, measured (run with `--include-ignored`; prints one `MEASURE` line): how
     /// long the window thread is held by an agent's batch that measures a plate with 150 holes,
     /// cuts 20 more and measures again, and the time until its reply. Three ways:
@@ -3314,5 +3426,16 @@ mod tests {
              cuts and measures ahead (#29189): arrival {:.1} ms, run {:.1} ms, reply {:.0} ms",
             cuts.0, cuts.1, cuts.2, all.0, all.1, all.2
         );
+    }
+
+    /// A stale-design refusal from the plugin worker keeps its class, so the foreground and the
+    /// background tab paths both answer `stale_revision` and keep the last failure (#30451).
+    #[test]
+    fn a_worker_stale_refusal_keeps_its_class() {
+        let token = solidcraft_engine::Session::default().design_token();
+        let stale = solidcraft_engine::plugin::HostError::StaleRevision { expected: token.clone(), actual: token.clone() };
+        let error = plugin_run_error(stale.into());
+        assert_eq!(error.stale, Some((token.clone(), token)));
+        assert!(plugin_run_error(solidcraft_engine::EngineError::Other("trap".into())).stale.is_none());
     }
 }

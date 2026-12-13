@@ -410,6 +410,11 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(GpuScene::default());
     }
 }
+/// Whether the Form's source curves are being prepared on their worker. Until they are, the
+/// panel's header shows "Updating preview…", and the rows below it move up when that line goes.
+pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
+    curves::busy(app)
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     selection::drain_region(app);
     repair_entry_tick(app);
@@ -1491,6 +1496,7 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn create_capped_form(app: &mut SolveApp) -> usize {
@@ -1981,7 +1987,7 @@ mod tests {
                     }
                     transform_feedback::Value::Rotate { angle, .. } => {
                         let p = original - drag.anchor;
-                        let (sin, cos) = angle.sin_cos();
+                        let (sin, cos) = angle.det_sin_cos();
                         drag.anchor + Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z)
                     }
                     transform_feedback::Value::Move(_) => panic!("scale and rotation fixtures must not report a move request"),

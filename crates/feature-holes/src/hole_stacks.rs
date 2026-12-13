@@ -30,6 +30,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
 use cad_values::Vec3;
@@ -596,7 +597,7 @@ fn wall(face: usize, f: &Face, frame: &Frame, radius: f64, raw_edges: &[Edge], e
     }
     let angle = |p: Vec3| {
         let d = p - point;
-        d.dot(y).atan2(d.dot(x))
+        d.dot(y).det_atan2(d.dot(x))
     };
     // Every side's angle, a side split into collinear pieces counted once: a partial wall has
     // exactly two sides, and any other count is not one this reads.
@@ -782,7 +783,7 @@ fn through_cones(walls: &mut [Wall], cones: &[Cone]) {
             let (lo, hi) = (m0.min(m1), m0.max(m1));
             let radius_at = |t: f64| {
                 let s = (w.point + w.axis * t - c.point).dot(c.axis);
-                c.radius_at_origin + s * c.half_angle.tan()
+                c.radius_at_origin + s * c.half_angle.det_tan()
             };
             let rim = NEAR.max(w.radius * 2e-3);
             // A countersink or chamfer opens out: the cone's far end is no narrower than its

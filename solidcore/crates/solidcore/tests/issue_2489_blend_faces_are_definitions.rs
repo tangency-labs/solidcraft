@@ -37,9 +37,11 @@ use solidcore::geom::object::ObjectRef;
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::math::Point3;
 use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
-use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
+use solidcore::primitive::api_primitives::{
+    create_box, create_cone, create_cylinder, create_sphere,
+};
 use solidcore::query::api_queries::edge_closest_point;
-use solidcore::surface::procedural_blend::chamfer::ChamferDefinition;
+use solidcore::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
 use solidcore::surface::procedural_blend::exact::ExactClass;
 use solidcore::surface::procedural_blend::BlendRef;
@@ -376,8 +378,34 @@ fn cases() -> Vec<Case> {
         out.push(case);
     }
 
+    // #15243: a two-distance (conic) fillet of a narrowing cone's base rim is built by its
+    // exact class, which holds no conic's weight yet, so its face is bare: the ledger's
+    // `exact-round` entry, until #30689 stores its definition.
+    let mut k = kernel();
+    let mut b = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 5.0, 15.0).unwrap();
+    let rim = pick(&k, &b, [0.0, 10.0, 0.0]);
+    {
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_conics_along(&k, &[rim], &[ChamferSize::Distances([2.0, 1.0])], &[])
+            .unwrap();
+        s.do_fillet(&mut k).unwrap();
+    }
+    stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
+    let case = checked(CONIC_RIM_CASE, &b, &self::made(&k));
+    assert!(
+        case.bare
+            .iter()
+            .any(|f| f.kind == BlendFaceKind::ExactRound),
+        "the conic face is a bare exact round: {:?}",
+        case.bare
+    );
+    out.push(case);
+
     out
 }
+
+/// The case whose conic face the `exact-round` ledger entry stands for (#30689).
+const CONIC_RIM_CASE: &str = "cone rim, two-distance conic fillet 2 and 1";
 
 /// The ledger: each kind not a definition yet, with its issue (the first `#n` of its
 /// file), by the kind's name (the file's stem, `/` written `-`).
@@ -409,6 +437,27 @@ fn ledger_name(kind: BlendFaceKind) -> String {
     kind.name().replace('/', "-")
 }
 
+/// The `exact-round` ledger entry is for the conic faces of a two-distance fillet only
+/// (#30689): every other exact round stores its definition, so a bare exact round in any
+/// other case fails here, though the ledger lists the kind (review of #29618). Run by the
+/// ledger test on the cases it builds, so they are built once and kept in no shared state.
+fn only_the_conic_rim_has_a_bare_exact_round(cases: &[Case]) {
+    let others: Vec<String> = cases
+        .iter()
+        .filter(|case| case.name != CONIC_RIM_CASE)
+        .flat_map(|case| {
+            case.bare
+                .iter()
+                .filter(|f| f.kind == BlendFaceKind::ExactRound)
+                .map(move |f| format!("{}: face {} ({})", case.name, f.face.index(), f.surface))
+        })
+        .collect();
+    assert!(
+        others.is_empty(),
+        "bare exact rounds outside the conic rim case: {others:#?}"
+    );
+}
+
 /// The check over every case against the ledger: no bare face of an unlisted kind, and no
 /// listed kind that no case makes bare.
 #[test]
@@ -416,7 +465,9 @@ fn every_bare_blend_face_is_of_a_kind_the_ledger_lists() {
     let ledger = ledger();
     let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unlisted = Vec::new();
-    for case in cases() {
+    let all = cases();
+    only_the_conic_rim_has_a_bare_exact_round(&all);
+    for case in &all {
         for bare in &case.bare {
             let name = ledger_name(bare.kind);
             let what = format!(

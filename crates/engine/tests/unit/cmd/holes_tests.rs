@@ -2,6 +2,7 @@
 //! hand from each fixture's geometry: a 60 x 40 x 10 plate from the origin, holes entered on its
 //! top face (z = 10) and drilled down (axis [0, 0, -1]).
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -68,6 +69,31 @@ fn a_through_hole_and_a_blind_tapped_hole_are_reported_with_their_specifications
     assert!(s.execute("inspect.holes", &json!({"body": "Nope"})).is_err());
 }
 
+/// A tapped hole's thread is reported as the hole is cut: a thread given as a text parameter by
+/// the size the parameter comes to now (not its name), and a left-hand designation as left-hand.
+#[test]
+fn a_tapped_holes_thread_is_reported_as_it_is_cut() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "bolt", "expression": "M6", "unit": "text"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "bolt", "depth": 8, "name": "Sized"}));
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6-LH", "depth": 8, "name": "Left"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let left = at(&r, 15.0, 20.0);
+    assert_eq!(left["thread"]["hand"], "left", "{left}");
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M6", "{sized}");
+    // Two specifications: the right-hand M6 and the left-hand one.
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(2), "{r}");
+    // The parameter changed, the hole follows it, and so does what is reported.
+    run(&mut s, "parameters.change", json!({"name": "bolt", "expression": "M8"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let sized = at(&r, 45.0, 20.0);
+    assert_eq!(sized["thread"]["designation"], "M8", "{sized}");
+    assert!(close(&sized["diameter"], 6.8), "the M8 tap drill: {sized}");
+    assert!(r["groups"].as_array().is_some_and(|g| g.iter().any(|g| g["thread"] == "M8")), "{r}");
+}
+
 /// #27480: an extruded ring's inward cylinder exchanges the axial and angular
 /// NURBS directions. Its bore and a cut plate bore have the same physical depth.
 #[test]
@@ -108,6 +134,41 @@ fn a_mirrored_hole_is_reported_where_it_ends_up() {
     assert_eq!(xs.len(), 2, "{r}");
     assert!((xs[0] + 15.0).abs() < 1e-3 && (xs[1] - 15.0).abs() < 1e-3, "{xs:?}: {r}");
     assert!(holes(&r).iter().all(|h| close(&h["diameter"], 6.0) && h["through"] == true), "{r}");
+}
+
+/// A body mirror turns a tapped hole's thread the other way: the copy of a right-hand M6 is a
+/// left-hand hole and the copy of an M6-LH a right-hand one, as `model.threads` records them,
+/// though the copies' faces still trace to the Hole features.
+#[test]
+fn a_mirrored_tapped_hole_is_reported_with_the_hand_its_copy_turns() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6", "depth": 8, "name": "Right"}));
+    run(&mut s, "solid.hole", json!({"position": [45, 20, 10], "thread": "M6-LH", "depth": 8, "name": "Left"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ"}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 4, "{r}");
+    for (x, hand) in [(15.0, "right"), (-15.0, "left"), (45.0, "left"), (-45.0, "right")] {
+        let h = at(&r, x, 20.0);
+        assert_eq!(h["thread"]["hand"], hand, "x {x}: {h}");
+    }
+    assert_eq!(at(&r, -15.0, 20.0)["source_feature"]["name"], "Right", "{r}");
+    // Each hand of each designation is a specification of its own.
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(4), "{r}");
+
+    // The hand is the one of the hole's own thread, not of a longer thread on a wider step of
+    // the same axis: an M6-LH tapped 2 mm from below into the floor of an M10 tapped 4 mm deep.
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M10", "depth": 4, "name": "Wide"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 20, 0], "direction": [0, 0, 1], "thread": "M6-LH", "depth": 6, "thread_depth": 2, "name": "Narrow"}),
+    );
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let h = holes(&r).into_iter().find(|h| h["source_feature"]["name"] == "Narrow").unwrap_or_else(|| panic!("no Narrow hole: {r}"));
+    assert_eq!((&h["thread"]["designation"], &h["thread"]["hand"]), (&json!("M6-LH"), &json!("left")), "{h}");
 }
 
 #[test]
@@ -193,6 +254,45 @@ fn a_counterbore_and_a_countersink_are_reported_with_their_dimensions() {
     assert!(sunk.get("counterbore").is_none(), "{sunk}");
 }
 
+/// A countersink with head clearance: the pocket over it reads as a counterbore as wide as the
+/// countersink's rim, and the countersink is found at the pocket's floor, not lost.
+#[test]
+fn a_countersink_under_its_head_clearance_is_reported() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [45, 20, 10], "diameter": 5, "depth": 8, "type": "countersink", "cs_diameter": 10, "head_clearance": 1, "name": "Sunk"}),
+    );
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&r).len(), 1, "{r}");
+    let sunk = at(&r, 45.0, 20.0);
+    assert!(close(&sunk["diameter"], 5.0) && close(&sunk["depth"], 8.0), "{sunk}");
+    assert!(close(&sunk["countersink"]["diameter"], 10.0) && close(&sunk["countersink"]["angle_deg"], 90.0), "{sunk}");
+    assert!(close(&sunk["counterbore"]["diameter"], 10.0) && close(&sunk["counterbore"]["depth"], 1.0), "{sunk}");
+    // A plain counterbore's flat floor has no countersink.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 20, 10], "diameter": 5, "depth": 8, "type": "counterbore", "cb_diameter": 10, "cb_depth": 1, "name": "Bored"}),
+    );
+    let bored = at(&run(&mut s, "inspect.holes", json!({})), 15.0, 20.0);
+    assert!(bored.get("countersink").is_none(), "{bored}");
+    // A stepped pocket: a 10 mm, 1 mm deep counterbore over an 8 mm countersink's 2 mm head
+    // clearance. The countersink's surface carried on would reach the wider step's floor too, at
+    // 10 mm; it is reported where it starts, 8 mm across.
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 20, 10], "diameter": 5, "depth": 8, "type": "countersink", "cs_diameter": 8, "head_clearance": 2, "name": "Stepped"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 1, "base": [30, 20, 9], "operation": "cut", "targets": ["Plate"]}));
+    let stepped = at(&run(&mut s, "inspect.holes", json!({})), 30.0, 20.0);
+    assert!(close(&stepped["countersink"]["diameter"], 8.0) && close(&stepped["countersink"]["angle_deg"], 90.0), "{stepped}");
+    assert!(close(&stepped["counterbore"]["diameter"], 10.0) && close(&stepped["counterbore"]["depth"], 1.0), "{stepped}");
+}
+
 #[test]
 fn a_hole_cut_with_a_cylinder_is_a_hole_too_and_a_body_with_none_reports_none() {
     let mut s = crate::session();
@@ -264,7 +364,7 @@ fn tip_angle_180_builds_flat_bottom_and_out_of_range_tip_angles_are_refused() {
     let mut s = crate::session();
     plate(&mut s);
     let plate_vol = 60.0 * 40.0 * 10.0;
-    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.powi(2) * 5.0;
+    let flat_hole_vol = std::f64::consts::PI * 2.5_f64.det_powi(2) * 5.0;
 
     // 180° is accepted on `solid.hole` and cuts a flat-bottomed cylinder (no extra drill cone).
     run(

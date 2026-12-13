@@ -624,7 +624,20 @@ declare_class!(
 
         #[method(mouseMoved:)]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.mouse_motion(event);
+            // SolidCraft: a mouse-moved event this process posted has no motion of the device
+            // behind it, and its place cannot be trusted. AppKit posts one when menu tracking
+            // ends (a press in the top strip of a full-screen window ends the hidden menu
+            // bar's), and gives it the press's place in the window as a place on the screen:
+            // off by the window's origin, so on any screen but the main one the pointer jumped
+            // away between the press and its release, and the click was lost. Such an event
+            // reports where the pointer is.
+            let window_point = moved_point(
+                unsafe { event.locationInWindow() },
+                posted_by(event),
+                std::process::id(),
+                || unsafe { self.window().mouseLocationOutsideOfEventStream() },
+            );
+            self.mouse_motion_at(event, window_point);
         }
 
         #[method(mouseDragged:)]
@@ -1059,7 +1072,11 @@ impl WinitView {
     }
 
     fn mouse_motion(&self, event: &NSEvent) {
-        let window_point = unsafe { event.locationInWindow() };
+        self.mouse_motion_at(event, unsafe { event.locationInWindow() });
+    }
+
+    /// SolidCraft: `mouse_motion` with the pointer's place in the window given.
+    fn mouse_motion_at(&self, event: &NSEvent, window_point: NSPoint) {
         let view_point = self.convertPoint_fromView(window_point, None);
         let frame = self.frame();
 
@@ -1084,6 +1101,48 @@ impl WinitView {
             position: view_point.to_physical(self.scale_factor()),
         });
     }
+}
+
+/// SolidCraft: the pointer's place in the window for a mouse-moved event: the event's own, or
+/// where the pointer is (`pointer`) when this process posted the event itself (`posted_by` is
+/// the posting process, 0 for the device).
+fn moved_point(
+    event_point: NSPoint,
+    posted_by: i64,
+    this_process: u32,
+    pointer: impl FnOnce() -> NSPoint,
+) -> NSPoint {
+    if posted_by > 0 && posted_by == i64::from(this_process) {
+        pointer()
+    } else {
+        event_point
+    }
+}
+
+/// SolidCraft: the process that posted `event`: 0 for an event of the device, and for one that
+/// has no Core Graphics event to ask.
+fn posted_by(event: &NSEvent) -> i64 {
+    /// `CGEventRef`'s pointee, for the message's type check.
+    #[repr(C)]
+    struct CGEvent {
+        _private: [u8; 0],
+    }
+    unsafe impl objc2::RefEncode for CGEvent {
+        const ENCODING_REF: objc2::Encoding =
+            objc2::Encoding::Pointer(&objc2::Encoding::Struct("__CGEvent", &[]));
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventGetIntegerValueField(event: *const CGEvent, field: u32) -> i64;
+    }
+    /// `kCGEventSourceUnixProcessID`.
+    const SOURCE_UNIX_PROCESS_ID: u32 = 41;
+
+    let cg_event: *const CGEvent = unsafe { objc2::msg_send![event, CGEvent] };
+    if cg_event.is_null() {
+        return 0;
+    }
+    unsafe { CGEventGetIntegerValueField(cg_event, SOURCE_UNIX_PROCESS_ID) }
 }
 
 /// Get the mouse button from the NSEvent.
@@ -1138,5 +1197,32 @@ fn replace_event(event: &NSEvent, option_as_alt: OptionAsAlt) -> Retained<NSEven
         }
     } else {
         event.copy()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_foundation::NSPoint;
+
+    use super::moved_point;
+
+    /// SolidCraft: full screen on a second screen (window origin -215, 982), a press on a design
+    /// tab at (359, 1063) in the window. AppKit ends the menu bar's tracking and posts a
+    /// mouse-moved event from this process with that place read as a place on the screen:
+    /// (574, 81) in the window, far from the press, so the click was lost. The pointer's own
+    /// place is reported; an event of the device or of another process keeps its place.
+    #[test]
+    fn a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is() {
+        let (press, posted) = (NSPoint::new(359.0, 1063.0), NSPoint::new(574.0, 81.0));
+        let pointer = || press;
+        let this_process = 4242;
+
+        assert_eq!(moved_point(posted, 4242, this_process, pointer), press);
+
+        let device = NSPoint::new(360.0, 1062.0);
+        assert_eq!(moved_point(device, 0, this_process, pointer), device);
+        assert_eq!(moved_point(device, 777, this_process, pointer), device);
+        // No Core Graphics event to ask (0), in a process whose id reads 0: still the event's.
+        assert_eq!(moved_point(device, 0, 0, pointer), device);
     }
 }

@@ -1,6 +1,7 @@
 //! Standalone Shot editor and transient frame composition. Commands own every edit.
 use super::{RenderSelection, Stage, inspector};
 use crate::{SolveApp, ui_kit};
+use cad_geom::det::DetMath;
 use egui::{Rect, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::render_settings::{RenderJob, RenderSettings, RenderSetup, largest_accepted_size};
@@ -588,7 +589,7 @@ pub(crate) fn overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: Rect) {
     );
     let lens = if app.cam.fov > 0.0 {
         // Full-frame equivalent using the vertical 24 mm sensor dimension.
-        let mm = 12.0 / (app.cam.fov / 2.0).tan();
+        let mm = 12.0 / (app.cam.fov / 2.0).det_tan();
         tr!("render.frame_lens", fov = &format!("{:.0}", app.cam.fov.to_degrees()), mm = &format!("{mm:.0}"))
     } else {
         tr!(app, "render.stage_orthographic").to_string()

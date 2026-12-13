@@ -42,6 +42,43 @@ fn drag(s: &mut Session, occurrence: u64, by: [f64; 3]) {
     run(s, "occurrence.drag", json!({"occurrence": occurrence, "at": [0, 0, 0], "point": by}));
 }
 
+/// Each Capture Position marker: how many inputs it has, and their names.
+fn marker_names(s: &solidcraft_doc::Document) -> Vec<(usize, Vec<String>)> {
+    s.features
+        .iter()
+        .filter(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. }))
+        .map(|f| (f.kind.inputs().len(), f.param_names.clone()))
+        .collect()
+}
+
+/// A drag of another part that the marker of earlier drags takes names its move's inputs, as a
+/// new marker does, so the design opens again as it was saved; a part dragged again keeps the
+/// names its move had.
+#[test]
+fn a_marker_names_every_move_it_takes() {
+    let (mut s, free) = two_parts();
+    let other = run(&mut s, "component.create", json!({"name": "Other"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "assemble.begin", json!({}));
+    drag(&mut s, free, [0.0, 10.0, 0.0]);
+    let first = marker_names(&s.doc);
+    assert_eq!(first.len(), 1, "one marker: {first:?}");
+    drag(&mut s, other, [0.0, 0.0, 5.0]);
+    drag(&mut s, free, [5.0, 0.0, 0.0]);
+    let names = marker_names(&s.doc);
+    assert_eq!(names.len(), 1, "still one marker: {names:?}");
+    let (inputs, names) = &names[0];
+    assert_eq!(names.len(), *inputs, "every input of the marker is named: {names:?}");
+    assert!(names.iter().all(|n| !n.is_empty()));
+    assert_eq!(names[..first[0].1.len()], first[0].1[..], "the part dragged again keeps its names");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(marker_names(&reopened), marker_names(&s.doc), "the design opens as it was saved");
+    run(&mut s, "assemble.finish", json!({}));
+    assert_eq!(origin(&s, free), [5.0, 10.0, 0.0]);
+    assert_eq!(origin(&s, other), [0.0, 0.0, 5.0]);
+}
+
 /// Every mode has one row, and each row's Begin, Finish and Cancel are registered commands.
 #[test]
 fn every_mode_has_one_row_naming_registered_commands() {

@@ -2,6 +2,7 @@
 //! across the whole view, a boundary along its whole line, never trimmed, filleted or in a
 //! profile.
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -53,7 +54,7 @@ fn a_short_horizontal_reference_holds_through_dimension_edits_drag_and_reopen() 
         let axis = solved.sketch.points[end].pos.normalized().unwrap();
         let arm = solved.sketch.points[arm_end].pos.normalized().unwrap();
         assert!(axis.dist(Vec2::X) < 1e-6, "the horizontal reference rotated: {axis:?}");
-        assert!((arm.y.atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
+        assert!((arm.y.det_atan2(arm.x) - degrees.to_radians()).abs() < 1e-6, "the free line has the wrong angle: {arm:?}");
     };
     let out = run(&mut s, "sketch.dimension", json!({"entities": ["axis", "arm"], "type": "angle", "value": "30 deg"}));
     check(&s, 30.0);
@@ -478,6 +479,28 @@ fn the_line_type_switches_on_and_off_and_stays_out_of_profiles() {
     // Only lines.
     run(&mut s, "sketch.circle.center", json!({"center": [60, 0], "radius": 5, "id": "c"}));
     assert!(s.execute("sketch.infinite", &json!({"curves": ["c"]})).is_err());
+}
+
+#[test]
+fn the_line_type_reply_counts_only_the_lines_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [10, 10]], "ids": ["b"]}));
+    for cmd in ["sketch.centerline", "sketch.infinite"] {
+        let on = |sk: &Sketch, id: &str| if cmd == "sketch.centerline" { curve(sk, id).centerline } else { curve(sk, id).infinite };
+        let first = run(&mut s, cmd, json!({"curves": ["a"], "value": true}));
+        assert_eq!(first["changed"], 1, "{cmd}: {first}");
+        // `a` already is one: only `b` changes.
+        let second = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(second["changed"], 1, "{cmd}: {second}");
+        let again = run(&mut s, cmd, json!({"curves": ["a", "b"], "value": true}));
+        assert_eq!(again["changed"], 0, "{cmd}: nothing to change: {again}");
+        // A line listed twice switches once, and is counted once.
+        let twice = run(&mut s, cmd, json!({"curves": ["a", "a"]}));
+        let sk = sketch(&s);
+        assert!(!on(&sk, "a") && on(&sk, "b"), "{cmd}: `a` listed twice switches off once");
+        assert_eq!(twice["changed"], 1, "{cmd}: {twice}");
+    }
 }
 
 #[test]

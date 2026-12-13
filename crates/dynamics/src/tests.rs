@@ -2,6 +2,7 @@
 //! conservation, slider-crank kinematics, joint reactions, Jacobians against finite
 //! differences, and hostile input.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use solidcraft_kernel_api::Vec3;
@@ -25,7 +26,7 @@ fn ok<T>(r: Result<T>) -> T {
 /// A body hanging `len` mm under a hinge at the origin turning about Y, at angle `theta` from
 /// straight down (towards +X) and turning at `omega`.
 fn pendulum(len: f64, theta: f64, omega: f64, inertia: f64) -> Model {
-    let dir = Vec3::new(theta.sin(), 0.0, -theta.cos());
+    let dir = Vec3::new(theta.det_sin(), 0.0, -theta.det_cos());
     // Turning about +Y takes −Z towards −X; the hinge's own Y axis is the world's.
     let rot = Quat::from_axis_angle(Vec3::Y, -theta);
     let mut body = Body::at_rest(1.0, Vec3::new(inertia, inertia, inertia), dir * len);
@@ -222,8 +223,8 @@ fn constraint_drift_stays_bounded_over_long_runs() {
 fn slider_crank_follows_its_closed_form() {
     let (r, l) = (50.0, 150.0);
     let theta0 = PI / 3.0;
-    let pin = Vec3::new(r * theta0.cos(), 0.0, -r * theta0.sin());
-    let s0 = r * theta0.cos() + (l * l - (r * theta0.sin()).powi(2)).sqrt();
+    let pin = Vec3::new(r * theta0.det_cos(), 0.0, -r * theta0.det_sin());
+    let s0 = r * theta0.det_cos() + (l * l - (r * theta0.det_sin()).det_powi(2)).sqrt();
     let slide = Vec3::new(s0, 0.0, 0.0);
     let u = (slide - pin) * (1.0 / l);
     let mut crank = Body::at_rest(1.0, Vec3::new(100.0, 2000.0, 2000.0), pin * 0.5);
@@ -231,7 +232,7 @@ fn slider_crank_follows_its_closed_form() {
     crank.angular_velocity = Vec3::Y * TAU;
     crank.velocity = (Vec3::Y * TAU).cross(pin * 0.5);
     let mut rod = Body::at_rest(0.5, Vec3::new(50.0, 1000.0, 1000.0), (pin + slide) * 0.5);
-    rod.orientation = Quat::from_axis_angle(Vec3::Y, (-u.z).atan2(u.x));
+    rod.orientation = Quat::from_axis_angle(Vec3::Y, (-u.z).det_atan2(u.x));
     let slider = Body::at_rest(0.3, Vec3::new(50.0, 50.0, 50.0), slide);
     let hinge = |a: Option<usize>, pa: Vec3, b: usize, pb: Vec3| Joint {
         kind: JointKind::Revolute,
@@ -258,7 +259,7 @@ fn slider_crank_follows_its_closed_form() {
     for s in &traj.samples {
         let theta = angle_of(s);
         let x = s.joints.get(3).and_then(|j| j.values.first()).copied().unwrap_or(f64::NAN);
-        let expect = r * theta.cos() + (l * l - (r * theta.sin()).powi(2)).sqrt();
+        let expect = r * theta.det_cos() + (l * l - (r * theta.det_sin()).det_powi(2)).sqrt();
         assert!((x - expect).abs() < 1e-6, "t={}: slider {x} vs {expect}", s.time);
         let step = (theta - last + PI).rem_euclid(TAU) - PI;
         turned += step;
@@ -300,7 +301,7 @@ fn spring_mass_oscillates_at_its_natural_frequency() {
     let traj = ok(simulate(&spring_mass(0.0), &Settings::rk4(1.0, 1e-4, 1e-3)));
     for s in &traj.samples {
         let x = s.bodies.first().map(|b| b.position.x).unwrap_or(f64::NAN);
-        let expect = 40.0 + 10.0 * (20.0 * s.time).cos();
+        let expect = 40.0 + 10.0 * (20.0 * s.time).det_cos();
         assert!((x - expect).abs() < 1e-6, "t={}: {x} vs {expect}", s.time);
         // The slide holds the body up against gravity.
         let f = s.joints.first().map(|j| j.force).unwrap_or_default();
@@ -319,7 +320,7 @@ fn spring_damper_decays_as_the_closed_form() {
     for s in &traj.samples {
         let t = s.time;
         let x = s.bodies.first().map(|b| b.position.x).unwrap_or(f64::NAN);
-        let expect = 40.0 + (-zeta * wn * t).exp() * 10.0 * ((wd * t).cos() + zeta * wn / wd * (wd * t).sin());
+        let expect = 40.0 + (-zeta * wn * t).det_exp() * 10.0 * ((wd * t).det_cos() + zeta * wn / wd * (wd * t).det_sin());
         assert!((x - expect).abs() < 1e-6, "t={t}: {x} vs {expect}");
     }
 }
@@ -480,7 +481,7 @@ fn scalar_joint_reports_count_turns_between_coarse_output_samples() {
                 assert!((joint.values[angle] - expected).abs() < 1e-6, "{kind:?} at {}: {:?} vs {expected}", sample.time, joint.values);
                 assert!((joint.rates[angle] - rate).abs() < 1e-9, "{kind:?}: {:?}", joint.rates);
                 let x = sample.bodies[0].orientation.rotate(Vec3::X);
-                assert!(x.dist(Vec3::new(expected.cos(), expected.sin(), 0.0)) < 1e-6, "{kind:?}: {x:?}");
+                assert!(x.dist(Vec3::new(expected.det_cos(), expected.det_sin(), 0.0)) < 1e-6, "{kind:?}: {x:?}");
             }
         }
     }
@@ -557,7 +558,7 @@ fn a_drive_follows_a_stop_and_reports_the_holding_effort() {
     for s in &traj.samples {
         let v = angle_of(s);
         assert!((-PI / 2.0 - 1e-6..=PI / 2.0 + 1e-6).contains(&v), "t={}: {v}", s.time);
-        let f = PI * (TAU * frequency * s.time).sin();
+        let f = PI * (TAU * frequency * s.time).det_sin();
         let clamped = f.clamp(-PI / 2.0, PI / 2.0);
         assert!((v - clamped).abs() < 1e-6, "t={}: {v} vs {clamped}", s.time);
         if f.abs() > PI / 2.0 {
@@ -947,7 +948,7 @@ fn torsion_spring_period() {
     model.forces.push(Force::JointSpring { at: Coord::new(0, 0), stiffness: k, damping: 0.0, rest: 0.0 });
     let traj = ok(simulate(&model, &Settings::rk4(1.0, 1e-4, 1e-3)));
     for s in &traj.samples {
-        let expect = 0.3 * (w * s.time).cos();
+        let expect = 0.3 * (w * s.time).det_cos();
         assert!((value(s, 0, 0) - expect).abs() < 1e-7, "t={}: {} vs {expect}", s.time, value(s, 0, 0));
     }
     let measured = mean_period(&upward_crossings(&traj, |s| value(s, 0, 0)));
@@ -1005,7 +1006,7 @@ fn rack_and_pinion_follow_the_pinion_radius() {
     let i_eff = 800.0 + 0.5 * 400.0;
     for s in &traj.samples {
         let t = s.time;
-        let theta = 2000.0 / i_eff * (t / TAU - (TAU * t).sin() / (TAU * TAU));
+        let theta = 2000.0 / i_eff * (t / TAU - (TAU * t).det_sin() / (TAU * TAU));
         assert!((value(s, 0, 0) - theta).abs() < 1e-8, "t={t}: pinion {} vs {theta}", value(s, 0, 0));
         assert!((value(s, 1, 0) - 20.0 * theta).abs() < 1e-7, "t={t}: rack {}", value(s, 1, 0));
         assert!((s.energy.kinetic - s.energy.input).abs() < 1e-8 * 2000.0, "t={t}: {:?}", s.energy);

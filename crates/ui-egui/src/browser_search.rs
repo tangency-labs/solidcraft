@@ -8,12 +8,12 @@
 //! same as the `browser.find` command's.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use egui::{Pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::browser_find::{self, Kind, MAX_PATTERN_CHARS, Pattern, Search};
-use solidcraft_engine::doc::{Document, FeatureKind, ModelState};
+use solidcraft_engine::doc::{Document, FeatureKind, ModelState, WorldNames};
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
@@ -94,10 +94,11 @@ pub(crate) struct Hits {
     kinds: BTreeSet<Kind>,
     pattern: Option<Pattern>,
     /// What it looked through, as the browser's model keeps them (`browser_model`): the document,
-    /// the evaluated bodies, and the sketch being edited (that hides bodies removed later). Held,
-    /// so a change makes new ones; showing or hiding something changes none of them.
-    doc: Arc<Document>,
-    state: Arc<ModelState>,
+    /// the evaluated bodies, and the sketch being edited (that hides bodies removed later). Held
+    /// weakly: a change makes new ones, and a closed design's are freed. Showing or hiding
+    /// something changes none of them.
+    doc: Weak<Document>,
+    state: Weak<ModelState>,
     sketch: Option<u64>,
     pub(crate) search: Search,
     /// The matching rows of each placement (the design itself at the empty path): their keys
@@ -131,8 +132,8 @@ impl Hits {
             text,
             kinds,
             pattern,
-            doc: app.session.doc.clone(),
-            state: app.session.model.state(),
+            doc: Arc::downgrade(&app.session.doc),
+            state: Arc::downgrade(&app.session.model.state()),
             sketch: app.session.active_sketch,
             search: Search::default(),
             rows: HashMap::new(),
@@ -175,7 +176,7 @@ impl Hits {
                 }
                 Kind::Group => {
                     if let Ok(id) = f.key.parse::<u64>()
-                        && let Some(group) = hits.doc.browser_group(id)
+                        && let Some(group) = app.session.doc.browser_group(id)
                     {
                         hits.holds.insert(f.path.clone());
                         if let Some(ids) = hits.groups.entry(f.path.clone()).or_default().get_mut(folder_index(&group.folder)) {
@@ -201,8 +202,8 @@ impl Hits {
         self.text == text
             && self.kinds == *kinds
             && self.sketch == app.session.active_sketch
-            && Arc::ptr_eq(&self.doc, &app.session.doc)
-            && Arc::ptr_eq(&self.state, &app.session.model.state())
+            && self.doc.ptr_eq(&Arc::downgrade(&app.session.doc))
+            && self.state.ptr_eq(&Arc::downgrade(&app.session.model.state()))
     }
 
     pub(crate) fn total(&self) -> usize {
@@ -268,13 +269,14 @@ impl Hits {
     /// Something Hide others can keep shown: a body, a placement (with its bodies), or a bodies
     /// group holding at least one body.
     fn shows_bodies(&self) -> bool {
+        let (Some(doc), Some(state)) = (self.doc.upgrade(), self.state.upgrade()) else { return false };
         self.search.found.iter().any(|f| {
             matches!(f.kind, Kind::Body | Kind::Component)
                 || (f.kind == Kind::Group
                     && f.key.parse::<u64>().ok().is_some_and(|id| {
-                        self.doc.browser_groups.iter().any(|g| {
-                            g.folder == "bodies" && self.doc.group_within(g.id, id) && g.item_keys().any(|name| self.state.body(name).is_some())
-                        })
+                        doc.browser_groups
+                            .iter()
+                            .any(|g| g.folder == "bodies" && doc.group_within(g.id, id) && g.item_keys().any(|name| state.body(name).is_some()))
                     }))
         })
     }
@@ -546,17 +548,27 @@ fn nothing_found(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
 }
 
-/// World body names in a `bodies` browser group (and any nested subgroups) at `path`.
-pub(crate) fn group_world_bodies(session: &Session, id: u64, path: &[u64]) -> Vec<String> {
-    let state = session.model.state();
+/// The design's names indexed for a placement (`WorldNames`, built from the session's current
+/// state) and that placement's path; `None` for the design itself.
+pub(crate) type Placed<'a> = Option<(&'a WorldNames<'a>, &'a [u64])>;
+
+/// World body names in a `bodies` browser group (and any nested subgroups) at `path`. `names` is
+/// one index of the design's names for every group a search found, built when a placement first
+/// needs it, not once per group.
+fn group_world_bodies<'a>(session: &'a Session, state: &'a ModelState, names: &mut Option<WorldNames<'a>>, id: u64, path: &[u64]) -> Vec<String> {
+    let names = (!path.is_empty()).then(|| &*names.get_or_insert_with(|| WorldNames::new(&session.doc, state)));
+    group_world_bodies_placed(session, state, id, names.map(|names| (names, path)))
+}
+
+/// The world body names in a `bodies` browser group (and any nested subgroups): at the placement
+/// `placed` gives, or in the design itself. `state` is the one `placed` was indexed from.
+pub(crate) fn group_world_bodies_placed(session: &Session, state: &ModelState, id: u64, placed: Placed<'_>) -> Vec<String> {
     let doc = &session.doc;
-    // In a placement, one index names every body (`WorldNames`), not a scan of the design each.
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(doc, &state));
     let mut out = Vec::new();
     for g in doc.browser_groups.iter().filter(|g| g.folder == "bodies" && doc.group_within(g.id, id)) {
         for name in g.item_keys() {
             if state.body(name).is_some() && !session.body_removed_later(name) {
-                let world = names.as_ref().map_or_else(|| name.to_string(), |names| names.name(name, g.component, path));
+                let world = placed.map_or_else(|| name.to_string(), |(names, path)| names.name(name, g.component, path));
                 out.push(world);
             }
         }
@@ -572,6 +584,8 @@ pub(crate) fn select_found(app: &mut SolveApp) {
     // A sketch or plane of a component is listed in every placement of it, as one item.
     let (mut bodies, mut features, mut planes) = (HashSet::new(), HashSet::new(), HashSet::new());
     let (mut joints, mut canvases) = (Vec::new(), Vec::new());
+    let state = app.session.model.state();
+    let mut names = None;
     for f in &hits.search.found {
         match &f.item {
             Some(Sel::Body { name }) => {
@@ -586,7 +600,7 @@ pub(crate) fn select_found(app: &mut SolveApp) {
             None if f.kind == Kind::Joint => joints.extend(f.key.parse::<u64>().ok()),
             None if f.kind == Kind::Group => {
                 if let Ok(id) = f.key.parse::<u64>() {
-                    for name in group_world_bodies(&app.session, id, &f.path) {
+                    for name in group_world_bodies(&app.session, &state, &mut names, id, &f.path) {
                         if bodies.insert(name.clone()) {
                             items.push(Sel::Body { name });
                         }
@@ -625,13 +639,15 @@ pub(crate) fn select_found(app: &mut SolveApp) {
 pub(crate) fn hide_others(app: &mut SolveApp) {
     let Some(hits) = app.tree.search.hits().filter(|h| h.search.complete()) else { return };
     let mut keep: Vec<String> = Vec::new();
+    let state = app.session.model.state();
+    let mut names = None;
     for f in &hits.search.found {
         match (&f.kind, &f.item) {
             (Kind::Body, Some(Sel::Body { name })) => keep.push(name.clone()),
             (Kind::Component, _) => keep.extend(app.session.occurrence_bodies(&f.path, true).unwrap_or_default()),
             (Kind::Group, _) => {
                 if let Ok(id) = f.key.parse::<u64>() {
-                    keep.extend(group_world_bodies(&app.session, id, &f.path));
+                    keep.extend(group_world_bodies(&app.session, &state, &mut names, id, &f.path));
                 }
             }
             _ => {}

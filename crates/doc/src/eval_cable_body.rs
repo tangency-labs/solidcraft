@@ -11,8 +11,8 @@
 //! the cable alike.
 
 use super::*;
-use crate::routes::{CableRoute, RouteAnchor};
-use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, ShapeAnchor, ShapeError, ShapeOptions, shape};
+use crate::routes::{AcceptedInstallation, CableRoute, RouteAnchor};
+use solidcraft_feature_route::shape::{Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, shape};
 use solidcraft_feature_route::{LaidError, RoundedOutcome, Unrounded, laid_arcs};
 
 fn invalid(why: impl Into<String>) -> DocError {
@@ -31,8 +31,11 @@ pub(super) fn tool(doc: &Document, f: &Feature, route: u64) -> Result<Traced> {
         .map(|d| d / 2.0)
         .ok_or_else(|| invalid(format!("cable route `{}` needs the cable's outside diameter for its body", route.name)))?;
     let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    // Where the user accepted an installation, the body follows it: a fold with two mirror
+    // shapes lays the side the user installed, wherever the design was moved from.
+    let accepted = route.accepted.as_ref().and_then(AcceptedInstallation::seed);
     let segs: Vec<kernel::PathSeg> = match &route.lengths {
-        Some(lengths) => solved(route, &placed, lengths)?,
+        Some(lengths) => solved(route, &placed, lengths, accepted.as_ref())?,
         None => laid(route, &placed)?,
     };
     let body = swept_cable_body(radius, &segs)?;
@@ -80,14 +83,24 @@ fn anchor_frame(doc: &Document, a: &RouteAnchor) -> Option<Mat> {
 
 /// The least-bending cable of `lengths` through the placed anchors, as tangent arcs through its
 /// solved centreline: each anchor and evenly spaced points of each span between.
-fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) -> Result<Vec<kernel::PathSeg>> {
+fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64], seed: Option<&Shape>) -> Result<Vec<kernel::PathSeg>> {
+    solved_shape(route, placed, lengths, seed)?
+        .arcs(SWEEP_ARC_TURN)
+        .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))
+}
+
+/// The route's cable solved where `placed` puts its anchors: what the Cable feature sweeps,
+/// what `route.accept` saves, and what a route check walks pose by pose. Seeded with the
+/// installation the user accepted where the route holds one, so the solve follows the cable
+/// the user installed; the errors name the route and its anchors.
+pub fn solved_shape(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64], seed: Option<&Shape>) -> Result<Shape> {
     let anchors: Vec<ShapeAnchor> = route
         .anchors
         .iter()
         .zip(placed)
         .map(|(a, &(point, direction))| ShapeAnchor { point, hold: if a.slides { Hold::Sliding } else { Hold::Tied }, direction })
         .collect();
-    let solved = shape(&anchors, lengths, None, ShapeOptions::default()).map_err(|e| match e {
+    shape(&anchors, lengths, seed, ShapeOptions::default()).map_err(|e| match e {
         ShapeError::Invalid(why) => invalid(format!("cable route `{}`: {why}", route.name)),
         ShapeError::TooShort { first, last, deficit_mm } => invalid(format!(
             "the cable of route `{}` is {deficit_mm:.1} mm too short to reach from anchor {} to anchor {} where the parts are now",
@@ -103,10 +116,19 @@ fn solved(route: &CableRoute, placed: &[(Vec3, Option<Vec3>)], lengths: &[f64]) 
             anchor + 1
         )),
         ShapeError::Unsettled { .. } => invalid(format!("the shape of the cable of route `{}` did not settle where the parts are now", route.name)),
+    })
+}
+
+/// The route's installation where the parts are placed now, for `route.accept` to save: the
+/// solved shape, and the anchors' world points and directions it was solved at. Needs the
+/// route's own lengths; solves cold (the acceptance is the first shape, not a follower).
+pub fn installation_now(doc: &Document, route: &CableRoute) -> Result<(Shape, Vec<(Vec3, Option<Vec3>)>)> {
+    let lengths = route.lengths.as_deref().ok_or_else(|| {
+        invalid(format!("cable route `{}` holds no lengths: there is no cable shape to accept — give it `lengths` or `cut_length`", route.name))
     })?;
-    solved
-        .arcs(SWEEP_ARC_TURN)
-        .ok_or_else(|| invalid(format!("the shape of the cable of route `{}` turns too sharply to sweep where the parts are now", route.name)))
+    let placed = route.anchors.iter().enumerate().map(|(i, a)| placed_anchor(doc, route, i, a)).collect::<Result<Vec<_>>>()?;
+    let solved = solved_shape(route, &placed, lengths, None)?;
+    Ok((solved, placed))
 }
 
 /// The cable along its placed anchors: straight between them, round at each corner it rounds.
