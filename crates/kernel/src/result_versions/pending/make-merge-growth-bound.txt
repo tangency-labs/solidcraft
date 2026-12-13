@@ -1,1 +1,0 @@
-make: a sweep's piecewise merge runs the bounded merge, so a swept or skinned body's stored tolerances come out smaller where the old growth was past the bound, and a gap past it is refused (#23891)

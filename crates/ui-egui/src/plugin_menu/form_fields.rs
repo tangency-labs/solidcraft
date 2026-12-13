@@ -41,9 +41,9 @@ fn show<'a>(host: &mut impl ToolBody, target: &'a str, field: &'a Field, row: Ro
     host.show([row.target(target).enabled(field.enabled)]);
 }
 
-pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool) {
+pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool, Option<String>) {
     if !field.visible {
-        return (false, false);
+        return (false, false, None);
     }
     if let Some((lo, hi)) = field.slider {
         let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
@@ -62,7 +62,7 @@ pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, fiel
             })
             .inner;
         if let Some(changed) = changed {
-            return (false, changed);
+            return (false, changed, None);
         }
     }
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
@@ -76,9 +76,9 @@ pub(super) fn describe_field(
     field: &Field,
     input: &mut Input,
     images: Vec<Option<String>>,
-) -> (bool, bool) {
+) -> (bool, bool, Option<String>) {
     if !field.visible {
-        return (false, false);
+        return (false, false, None);
     }
     let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
     let id = format!("plugin_field_{}", field.key);
@@ -93,9 +93,10 @@ pub(super) fn describe_field(
         {
             *input = parsed;
         }
-        return (false, changed);
+        return (false, changed, None);
     }
     let mut browse = false;
+    let mut highlighted = None;
     let edited = match (&field.kind, input) {
         (Kind::Number { min, max, step, unit, .. }, Input::Number(value)) => {
             let before = *value;
@@ -217,6 +218,7 @@ pub(super) fn describe_field(
                 Row::accessory(
                     &format!("plugin_font_{}", field.key),
                     Accessory::FilteredChoice {
+                        highlighted: &mut highlighted,
                         label: &label,
                         value: text,
                         placeholder: tr!(app, "ui.plugin_dialog_choose"),
@@ -275,7 +277,7 @@ pub(super) fn describe_field(
         }
         _ => false,
     };
-    (browse, edited)
+    (browse, edited, highlighted)
 }
 
 /// Retain an uncommitted drag while the entry preview continues to see the old input.
