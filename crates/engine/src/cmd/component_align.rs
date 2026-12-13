@@ -242,8 +242,10 @@ pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     // Placements inside a component placed more than once move in every placement of it: the
     // command still runs (as occurrence.move does), and says so for the dialog's warning.
     let shared: Vec<&Vec<u64>> = paths.iter().filter(|path| s.occurrence_shared(path)).collect();
-    // Moves nothing within the model's tolerances: a flush align leaves rounding in `d`.
-    let moves_nothing = crate::cmd::sketch::face::same_place(&world_move, &IDENTITY);
+    // Moves nothing: no turn and a translation within LINEAR_TOL, as a flush align leaves rounding
+    // in `d`. `ang` stays 0.0 unless the turn above is past its 1e-12 rad cutoff, and two normals
+    // that agree within rounding are about 1e-16 rad apart, so any turn Align makes is a real one.
+    let moves_nothing = ang == 0.0 && world_move[3][..3].iter().all(|v| v.abs() <= solidcraft_geom::LINEAR_TOL);
     if capture {
         // An align that moves nothing captures the user's own pending moves only: a shown exploded
         // view's placement stays the view's.

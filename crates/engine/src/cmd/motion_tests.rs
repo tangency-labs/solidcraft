@@ -1423,6 +1423,37 @@ fn a_captured_flush_align_with_a_rounding_residue_keeps_the_design() {
     assert!((min_x(&mut s, "B1") - 20.0).abs() < 1e-9, "B at x 20: {}", min_x(&mut s, "B1"));
 }
 
+/// With no view shown and nothing pending, aligns B from a plane at the origin facing +z onto
+/// one whose normal leans 5e-6 rad off -z: a real turn of 5e-6 rad, which is applied. The turn
+/// B gets, as the largest change in its rotation entries.
+fn a_small_turn_align(capture: bool) -> f64 {
+    let mut s = spread_pair();
+    run(&mut s, "explode.show", json!({"view": null}));
+    let b = occ(&s, "B");
+    assert!(!s.pending_moves.contains_key(&b), "premise: nothing pending for B");
+    let planes = json!({"from_plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}, "to_plane": {"origin": [0, 0, 0], "normal": [-0.000005, 0, -1]}});
+    run(&mut s, "occurrence.align", json!({"occurrence": b, "from_plane": planes["from_plane"], "to_plane": planes["to_plane"], "capture": capture}));
+    let placed = if capture { s.doc.occurrences.iter().find(|o| o.id == b).map(|o| o.transform) } else { s.pending_moves.get(&b).copied() };
+    placed.map_or(f64::NAN, |m| {
+        (0..3).flat_map(|r| (0..3).map(move |c| (r, c))).map(|(r, c)| (m[r][c] - crate::doc::IDENTITY[r][c]).abs()).fold(0.0, f64::max)
+    })
+}
+
+/// A real turn of 5e-6 rad (0.005 mm at 1000 mm from the axis) not captured is a pending move:
+/// it is below the tolerance a placement's axes are checked with, not rounding.
+#[test]
+fn a_small_real_turn_not_captured_is_applied() {
+    let turn = a_small_turn_align(false);
+    assert!((4e-6..6e-6).contains(&turn), "B is turned by 5e-6 rad: {turn}");
+}
+
+/// The same turn captured is written into the design.
+#[test]
+fn a_small_real_turn_captured_is_applied() {
+    let turn = a_small_turn_align(true);
+    assert!((4e-6..6e-6).contains(&turn), "B is turned by 5e-6 rad: {turn}");
+}
+
 /// With A active and shown apart, a sketch on a face of B (which the view leaves alone) with
 /// `activate_part` is made in B: A is not where the sketch is made, so it is not refused, and
 /// nothing is captured (#31065).
