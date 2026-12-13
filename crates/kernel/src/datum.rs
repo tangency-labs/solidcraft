@@ -358,3 +358,85 @@ pub fn point_along_edge(b: &Body, edge: usize, fraction: f64) -> Result<Line> {
         Which::Stub => Err(unbuilt("point_along_edge")),
     }
 }
+
+#[cfg(all(test, feature = "solidcore"))]
+mod tests {
+    use super::*;
+    use solidcraft_kernel_api::record::brep::Brep;
+    use solidcraft_kernel_api::{BackendError, BackendId, EdgeDatum, Exported, HeldBody};
+    use std::sync::Arc;
+
+    /// A kernel (no solidcore form behind it) that reads its edges as datums as solidcore does:
+    /// only "not straight" and "not a circle" say what an edge is not; any other refusal is an
+    /// error, so the record answers. It refuses edge `refuses` outright, as a kernel's refusal of
+    /// another kind (an edge with no length, say) reaches the router.
+    #[derive(Debug)]
+    struct Edges {
+        record: Brep,
+        refuses: usize,
+    }
+
+    impl HeldBody for Edges {
+        fn backend(&self) -> BackendId {
+            BackendId("edges")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Ok(Exported { record: self.record.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<std::result::Result<solidcraft_kernel_api::HeldTopology, BackendError>> {
+            Some(Ok(solidcraft_kernel_api::topology::of_record(&self.record)))
+        }
+        fn edge_datum(&self, edge: u64) -> Option<std::result::Result<EdgeDatum, BackendError>> {
+            let e = usize::try_from(edge).ok()?;
+            if e == self.refuses {
+                return Some(Err(BackendError::Invalid(DatumRefused::Refused(DatumRefusal::NoDirection).to_string())));
+            }
+            let refused = |e: DatumRefused| BackendError::Invalid(e.to_string());
+            let line = match Solidcore.edge_line(&self.record, e) {
+                Ok(line) => Some(line),
+                Err(DatumRefused::Refused(DatumRefusal::NotStraight { .. })) => None,
+                Err(e) => return Some(Err(refused(e))),
+            };
+            let circle = match Solidcore.edge_circle(&self.record, e) {
+                Ok(circle) => Some(circle),
+                Err(DatumRefused::Refused(DatumRefusal::NotCircular { .. })) => None,
+                Err(e) => return Some(Err(refused(e))),
+            };
+            Some(Ok(EdgeDatum { line, circle }))
+        }
+    }
+
+    /// A held body's edges read as datums through the router give the record path's results,
+    /// refusals included by kind ("not straight", "not a circle"); an edge its kernel refuses
+    /// otherwise is answered by the record, as the record path answers it. Only that edge makes
+    /// the record.
+    #[test]
+    fn a_held_bodys_edge_datums_are_the_record_paths_refusals_included() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let drilled = crate::boolean(&block, &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let record = drilled.record().clone();
+        let edges = record.edges.len();
+        let compare = |held: &Body, (mut lines, mut circles): (usize, usize)| {
+            for e in 0..edges {
+                let want_line = edge_line(&drilled, e);
+                let want_circle = edge_circle(&drilled, e);
+                lines += usize::from(want_line.is_ok());
+                circles += usize::from(want_circle.is_ok());
+                assert_eq!(format!("{:?}", edge_line(held, e)), format!("{want_line:?}"), "edge {e} line");
+                assert_eq!(format!("{:?}", edge_circle(held, e)), format!("{want_circle:?}"), "edge {e} circle");
+            }
+            (lines, circles)
+        };
+        let held = Body::held(Arc::new(Edges { record: record.clone(), refuses: edges }));
+        let (lines, circles) = compare(&held, (0, 0));
+        assert!(lines > 0 && circles > 0, "straight and round edges ({lines}, {circles})");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "the kernel answered every edge");
+        let refusing = Body::held(Arc::new(Edges { record, refuses: 0 }));
+        compare(&refusing, (0, 0));
+        assert!(refusing.held_record_reads().is_some_and(|(made, _)| made), "the refused edge read the record");
+    }
+}

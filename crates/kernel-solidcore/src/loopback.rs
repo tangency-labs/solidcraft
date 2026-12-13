@@ -1270,25 +1270,25 @@ impl HeldBody for Loopback {
     }
 
     fn edge_datum(&self, edge: u64) -> Option<Result<solidcraft_kernel_api::EdgeDatum, BackendError>> {
-        // solidcore's datum reading of its own record's edge (ids are its record's indices): a
-        // refusal by name (not straight, not a circle) is what the edge is not.
+        // solidcore's datum reading of its own record's edge (ids are its record's indices): only
+        // "not straight" and "not a circle" say what the edge is not. Any other refusal (an edge
+        // with no length, say) is an error, so the record answers with solidcore's own refusal.
+        use solidcraft_kernel_api::datum::DatumRefusal;
         use solidcraft_kernel_api::{DatumRefused, Datums as _};
         let edge = usize::try_from(edge).ok()?;
         let record = self.body.record();
-        fn read<T>(r: Result<T, DatumRefused>) -> Result<Option<T>, BackendError> {
-            match r {
-                Ok(v) => Ok(Some(v)),
-                Err(DatumRefused::Refused(_)) => Ok(None),
-                Err(e) => Err(BackendError::Invalid(e.to_string())),
-            }
-        }
-        let made = (|| {
-            Ok(solidcraft_kernel_api::EdgeDatum {
-                line: read(crate::backend::Solidcore.edge_line(record, edge))?,
-                circle: read(crate::backend::Solidcore.edge_circle(record, edge))?,
-            })
-        })();
-        Some(made)
+        let refused = |e: DatumRefused| BackendError::Invalid(e.to_string());
+        let line = match crate::backend::Solidcore.edge_line(record, edge) {
+            Ok(line) => Some(line),
+            Err(DatumRefused::Refused(DatumRefusal::NotStraight { .. })) => None,
+            Err(e) => return Some(Err(refused(e))),
+        };
+        let circle = match crate::backend::Solidcore.edge_circle(record, edge) {
+            Ok(circle) => Some(circle),
+            Err(DatumRefused::Refused(DatumRefusal::NotCircular { .. })) => None,
+            Err(e) => return Some(Err(refused(e))),
+        };
+        Some(Ok(solidcraft_kernel_api::EdgeDatum { line, circle }))
     }
 
     fn region_contacts(&self) -> Option<Result<Vec<solidcore_record::brep::part::RegionContact>, BackendError>> {
