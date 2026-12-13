@@ -2531,7 +2531,10 @@ fn unclosable_hint(kind: JointKind, want: &Mat, got: &Mat) -> Option<String> {
     let axial: f64 = (0..3).map(|n| (got[3][n] - want[3][n]) * want[2][n]).sum();
     let mut hints = Vec::new();
     if axial.abs() > CONFLICT_MM {
-        hints.push(format!("the origins are {:.4} mm apart along the pin axis, which no joint in the loop can take up (move an origin or change Offset)", axial.abs()));
+        hints.push(format!(
+            "the origins are {:.4} mm apart along the pin axis, which no joint in the loop can take up (move an origin or change Offset)",
+            axial.abs()
+        ));
     }
     let facing: f64 = (0..3).map(|n| want[2][n] * got[2][n]).sum();
     if facing < -1.0 + 1e-6 {
