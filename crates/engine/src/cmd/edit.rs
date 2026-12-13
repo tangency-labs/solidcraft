@@ -660,18 +660,7 @@ fn restore_checkpoint(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn compute_all(s: &mut Session, _p: &Value) -> Result<Value> {
-    let validation = s.validation();
-    s.model = solidcraft_doc::Model::new();
-    // and nothing taken from the rows built before (`config.activate`)
-    s.row_models.clear();
-    if let Ok(mut cache) = s.clearance_cache.lock() {
-        cache.clear();
-    }
-    if let Ok(mut cache) = s.interference_cache.lock() {
-        cache.clear();
-    }
-    s.set_validation(validation);
-    s.refresh();
+    s.rebuild_from_nothing();
     let errors = s.model.results.iter().filter(|r| r.error.is_some()).count();
     reply("timeline.compute_all", TimelineComputeAllResult { features: s.model.results.len(), errors, param_warnings: Vec::new() })
 }
@@ -2164,9 +2153,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *face_as_drawn = false;
     }
-    // A tapped hole's half-turn flank faces stay through an edit.
-    if let (FeatureKind::Hole { half_turn_flanks: was, .. }, FeatureKind::Hole { half_turn_flanks, .. }) = (&f.kind, &mut nf.kind) {
+    // A tapped hole's half-turn flank faces stay through an edit, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: was, drilled_then_sized: drilled, .. },
+        FeatureKind::Hole { half_turn_flanks, drilled_then_sized, .. },
+    ) = (&f.kind, &mut nf.kind)
+    {
         *half_turn_flanks = *was;
+        *drilled_then_sized = *drilled;
     }
     // A Thread of an older design that takes its series from its designation's words
     // (`series_from_designation`) does so until it is edited: an edit that changes it saves the
@@ -4834,9 +4829,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }
-    // A tapped hole's half-turn flank faces stay through a redefine.
-    if let (FeatureKind::Hole { half_turn_flanks: before, .. }, FeatureKind::Hole { half_turn_flanks: after, .. }) = (&old.kind, &mut new.kind) {
+    // A tapped hole's half-turn flank faces stay through a redefine, and so does an older one's drill
+    // before its wall is set to the thread's size.
+    if let (
+        FeatureKind::Hole { half_turn_flanks: before, drilled_then_sized: drilled_before, .. },
+        FeatureKind::Hole { half_turn_flanks: after, drilled_then_sized: drilled_after, .. },
+    ) = (&old.kind, &mut new.kind)
+    {
         *after = *before;
+        *drilled_after = *drilled_before;
     }
     // The older design's drill the edit keeps (above), with its mark.
     if let Some((drill, size, follows)) = saved_drill
