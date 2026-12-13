@@ -8542,6 +8542,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
             reads.drawn_targets(st, f);
         }
+        // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
+        // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
+        FeatureKind::Emboss { sketch, face: None, targets, .. } => {
+            frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            match st {
+                Some(st) => reads.targets(st, f, &crate::plain(targets)),
+                None => reads.all = true,
+            }
+        }
         FeatureKind::FramePlate { plane, .. } => {
             if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
                 if anchor.placement.is_some() {

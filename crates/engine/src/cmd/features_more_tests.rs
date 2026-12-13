@@ -1474,6 +1474,14 @@ fn an_emboss_with_no_face_from_the_top_level_meets_a_moved_parts_body_where_it_i
         assert_eq!(plate_holds(&s, &placed, probe), mode == "emboss", "{mode} where the profile is drawn");
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert!((body_volume(&reopened, "Plate") - before - change).abs() < 1e-6, "{mode} reopened");
+        // Moving the part afterwards, 5 mm along its own x, slides the plate under the drawn
+        // rectangle. The profile still meets it where the rectangle is drawn, so the probe there
+        // keeps its answer, rather than the old result moving away with the part.
+        let x = solidcraft_doc::apply_vector(&placed, Vec3::X);
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [5. * x.x, 5. * x.y, 5. * x.z], "space": "world"}));
+        let got = body_volume(&s, "Plate") - before;
+        assert!((got - change).abs() < 1e-6, "{mode} after the move: {got}");
+        assert_eq!(plate_holds(&s, &placed, probe), mode == "emboss", "{mode} where the profile is drawn, after the move");
     }
 }
 
