@@ -3543,6 +3543,21 @@ mod tests {
         }
     }
 
+    /// #31715: a hundred profiles wrap a cylinder, as a flat face takes them.
+    #[test]
+    fn a_hundred_profiles_wrap_a_cylinder() {
+        let shaft = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap();
+        let squares: Vec<Region2> = (0..100)
+            .map(|i| {
+                let (x, y) = (-10. + 2. * f64::from(i % 10), 2. + 1.6 * f64::from(i / 10));
+                let corners = [Vec2::new(x, y), Vec2::new(x + 1., y), Vec2::new(x + 1., y + 1.), Vec2::new(x, y + 1.)];
+                Region2 { outer: Loop2::polygon(&corners), holes: vec![] }
+            })
+            .collect();
+        let made = emboss_cylinder(&shaft, &plane(), &squares, 0.5).unwrap();
+        assert!(volume(&made) > volume(&shaft) + 40.);
+    }
+
     #[test]
     fn sleeve_depth_and_hostile_profiles_refuse_changes_atomically() {
         let outer = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 20.).unwrap();
