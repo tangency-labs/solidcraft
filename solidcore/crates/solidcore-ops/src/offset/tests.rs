@@ -13408,6 +13408,8 @@ fn a_cylinder_flat_drafts_past_the_lower_rim() {
         (14.7826, 44_114.283430),
         (14.7829, 44_114.355904),
         (14.79, 44_116.070_287),
+        (15.0, 44_166.059_856),
+        (18.0, 44_755.735_525),
         (20.0, 45_053.297_035),
     ] {
         for bore in [None, Some(-6.0)] {
@@ -13474,6 +13476,45 @@ fn a_cylinder_flat_drafts_past_the_lower_rim() {
         before,
         serde_json::to_vec(&breakout.to_record().unwrap().0).unwrap()
     );
+}
+
+/// Reference volumes use the same clipped-disk integral as the 41 mm sweep.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "angle conversion in an analytic test fixture"
+)]
+fn both_40_mm_cylinder_flats_draft_past_the_lower_rim() {
+    all_fixes();
+    for (flat_y, expected) in [(11.5, 43_378.508_967), (13.0, 44_083.693_718)] {
+        let cylinder = make_cylinder([0.0; 3], 20.0, 36.0).unwrap();
+        let cutter = make_box([-30.0, flat_y, -5.0], [60.0, 20.0, 50.0]).unwrap();
+        let b = crate::boolean::boolean(cylinder, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let flat = face(&b, &o, |bx| {
+            (bx.min().y - flat_y).abs() < 1e-8 && (bx.max().y - flat_y).abs() < 1e-8
+        });
+        let z = [0.0, 0.0, 1.0];
+        super::draft(
+            &b,
+            &o,
+            &[flat],
+            [0.0, 0.0, 36.0],
+            z,
+            z,
+            20.0_f64.to_radians(),
+        )
+        .unwrap_or_else(|e| panic!("flat at {flat_y} mm: {e}"));
+        assert!(b.is_manifold_solid().unwrap(), "flat at {flat_y} mm");
+        assert_eq!(b.solid_count().unwrap(), 1, "flat at {flat_y} mm");
+        let got = volume(&b);
+        assert!(
+            (got - expected).abs() < 1e-3,
+            "flat at {flat_y} mm: {got} vs {expected}"
+        );
+    }
 }
 
 #[test]
