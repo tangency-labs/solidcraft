@@ -990,6 +990,14 @@ impl HeldBody for Loopback {
         Some(self.body.prove(asked.as_deref()).map(|p| p.faces.into_iter().map(|(f, c)| (f as u64, c)).collect()).map_err(BackendError::from))
     }
 
+    fn edges_within(&self, edges: &[u64], angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        // solidcore's exact test on its own body; ids are its record's indices.
+        let Some(edges) = edges.iter().map(|&id| usize::try_from(id).ok()).collect::<Option<Vec<usize>>>() else {
+            return Some(Err(BackendError::Invalid("an edge id past the body's edges".into())));
+        };
+        Some(crate::blend::edges_within(&self.body, &edges, angle).map_err(BackendError::from))
+    }
+
     fn classify(&self, _point: [f64; 3]) -> Option<Result<ClassifiedPoint, BackendError>> {
         // solidcore's classification names no face for a point on the boundary, which a held
         // answer must: the record answers instead (counted).
@@ -1100,6 +1108,20 @@ mod tests {
         let given = held.held_body().and_then(|h| h.topology()).unwrap().unwrap();
         assert_eq!(crate::topology::canonical(&given).unwrap().0, crate::topology::record_topology(solid.record()));
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// Which edges of a held body join smoothly is the loopback's exact answer
+    /// ([`HeldBody::edges_within`]), the same as solidcore's on its own body: a rounded box's
+    /// round meets its faces smoothly, its other edges are creases.
+    #[test]
+    fn a_held_bodys_smooth_joins_are_its_kernels() {
+        let rounded = crate::fillet(&boxed(), &[Vec3::new(5.0, 0.0, 30.0)], 2.0).unwrap();
+        let held = hold(rounded.clone());
+        let edges: Vec<usize> = (0..rounded.edge_count()).collect();
+        let want = crate::blend::smooth_joins(&rounded, &edges).unwrap();
+        assert!(want.iter().any(|s| *s) && want.iter().any(|s| !*s), "{want:?}");
+        assert_eq!(held.held_edges_within(&edges, crate::smooth_edges::ANGLE).map(|g| g.len()), Some(edges.len()), "the loopback answers");
+        assert_eq!(crate::blend::smooth_joins(&held, &edges).unwrap(), want);
     }
 
     #[test]
