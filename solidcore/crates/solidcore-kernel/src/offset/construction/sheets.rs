@@ -49,8 +49,8 @@
 //! curvature on the displaced side.
 //!
 //! Deviations: not upstream. Bounds: at most [`MAX_ROUNDS`] refinement rounds and
-//! [`MAX_SPANS`] spans per direction and at most [`MAX_REGULARITY_PATCHES`] patches in all
-//! for the offset's net; at most [`MAX_REGULARITY_PATCHES`]
+//! [`MAX_SPANS`] spans per direction for the offset's net (a turned net's patches at most
+//! [`MAX_REGULARITY_PATCHES`] in all as well); at most [`MAX_REGULARITY_PATCHES`]
 //! subdivided patches for the regularity test (a loop over an explicit stack, no
 //! recursion; the kernel's cancel token is polled per round, per row of patches and per
 //! patch examined). A face is refused when a point with `Q < 0` is proved (it folds) or
@@ -3190,18 +3190,6 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
         k.check_cancelled(OP)?;
         let ku = offset_knots(&sub, &sub_mults, &smooth_u, p, &extra_u)?;
         let kv = offset_knots(&svb, &svb_mults, &smooth_v, q, &extra_v)?;
-        // (#28777 review) the patches the net holds, the product of its spans, within
-        // [`MAX_REGULARITY_PATCHES`] before any of them is built, as the turned net's
-        let (gub, _) = breakpoints(&ku, DEGREE)?;
-        let (gvb, _) = breakpoints(&kv, DEGREE)?;
-        if gub
-            .len()
-            .saturating_sub(1)
-            .saturating_mul(gvb.len().saturating_sub(1))
-            > MAX_REGULARITY_PATCHES
-        {
-            break;
-        }
         let gu = greville(&ku);
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
@@ -3229,6 +3217,8 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
             grid.push(row);
         }
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
+        let (gub, _) = breakpoints(&ku, DEGREE)?;
+        let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
         // the patches to judge, row by row, each row's cancel check where a loop judging them
         // makes it; a malformed net that stops the walk is met after the judgements of the
