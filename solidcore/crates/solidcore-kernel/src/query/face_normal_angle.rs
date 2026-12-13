@@ -1159,7 +1159,7 @@ mod tests {
                 );
                 let [out, inward] = sheet_intervals(&mut k, Surface::from(cylinder), d, 0.01);
                 let close = |got: [f64; 2], want: [f64; 2]| {
-                    (got[0] - want[0]).abs() < 1e-5 && (got[1] - want[1]).abs() < 1e-5
+                    (got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9
                 };
                 assert!(
                     close(out, want),
