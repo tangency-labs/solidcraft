@@ -281,10 +281,10 @@ accepted that day; once on main for a night, the line stays as the slowdown's re
 line for a case the change does not make slower or worse fails, as does one naming no case.
 
 **Result numbers.** A saved design keeps each feature's result, tagged with the number of every
-kernel family the feature called (make, boolean, blend, offset, split, exchange:
-`RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens it with those
-results up to the first feature whose fingerprint (its inputs) or tag numbers differ, and evaluates
-the rest. So the rig also compares each case's features, on pull requests and merge groups too, (`features` in `results.json`: name,
+kernel family the feature called (make, boolean, blend, offset, split, exchange, and sketch for a
+sketch's solve: `RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens
+it with those results up to the first feature whose fingerprint (its inputs) or tag numbers differ,
+and evaluates the rest. So the rig also compares each case's features, on pull requests and merge groups too, (`features` in `results.json`: name,
 fingerprint, tag and a digest of the bodies after the feature, read from what the commands already
 computed) with main's: up to the first feature whose fingerprint or numbers differ, a feature whose
 bodies changed fails, and no acceptance covers it. The message names the families the feature

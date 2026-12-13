@@ -73,6 +73,8 @@ pub use surfaces::{loft_sheet_end_frames, loft_shown};
 pub use swept_volume::swept_volume;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
+#[cfg(test)]
+mod closing_groups_tests;
 mod continuity;
 mod continuity_order;
 #[cfg(test)]
@@ -129,6 +131,8 @@ mod issue_13455_tests;
 mod issue_1510_tests;
 #[cfg(test)]
 mod issue_2005_tests;
+#[cfg(test)]
+mod issue_29948_tests;
 #[cfg(test)]
 mod issue_616_tests;
 #[cfg(test)]
@@ -319,6 +323,7 @@ pub use body::MeshSpec;
 pub use body::MeshTolerance;
 pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
+pub use body::PhysicalMaterial;
 pub use body::PlanStats;
 pub use body::PlanarFaces;
 pub use body::PointClass;
@@ -639,6 +644,7 @@ pub use splitface::{FieldKind, PieceSides, split_piece_sides};
 pub use splitface::{SplitTool, SweptCurve, curves3d_tool};
 pub use step::step_export;
 pub use step::step_export_with_face_ids;
+pub use step_in::FileMaterial;
 pub use step_in::HealedBody;
 pub use step_in::ImportCheckProgress;
 pub use step_in::ImportCheckStage;
@@ -851,8 +857,10 @@ pub use tspline::nurbs_region_sheet_with_planar_support;
 pub use tspline::nurbs_sheet;
 pub use tspline::tspline_sheet;
 pub use validation::CheckFailure;
+pub use validation::Checked;
 pub use validation::FailedTest;
 pub use validation::KeptCheck;
+pub use validation::NotChecked;
 pub use validation::Recorded;
 pub use validation::Validation;
 pub use validation::check_kept;

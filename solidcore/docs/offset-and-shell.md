@@ -295,6 +295,13 @@ closed sheet thickened inward; a body with room that no sample finds is refused.
 no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
 before the shell) keeps the old margin, `feature_wall_room`.
 
+For one planar face moved inward, if the grid finds no interior sample, the kernel classifies
+isoparameter lines across the certified trim box on a copy. A split can leave a small cap on
+a plane with a much larger UV domain. Line intervals can also reach the narrow arms of a cap.
+The first ball of the climb can also be halved down to the room test's resolution. A plate
+can be too thin for the usual ball across its thickness and still have room along its length.
+Every witness still has to pass the same clearance certificate.
+
 ## 5. The construction
 
 ![Two rows of five boxes. Row 1, the one construction: S1 face offsets (built), then S2 mitres, then S3 arrangement, then S4 cavity rule by winding numbers, then S5 extraction, each open. Row 2, today's executive: face offsets, then mitres by extension and intersection, then the merge, then implicit offsets replaced, then the shell's boolean difference or the thicken's merge and stitch.](offset-and-shell/stages.svg)
