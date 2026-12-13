@@ -3274,25 +3274,23 @@ fn on_pole<S: SurfaceEvaluate>(
         return Ok(false);
     }
 
-    let natural_domain = match *natural_domain {
-        Some(domain) => domain,
-        None => {
-            let domain = surface.natural_uv_domain_with_nurb(k)?;
-            *natural_domain = Some(domain);
-            domain
-        }
+    let natural_domain = if let Some(domain) = *natural_domain {
+        domain
+    } else {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        *natural_domain = Some(domain);
+        domain
     };
     let sides = natural_domain.point_boundaries(uv, EFF_ZERO);
     if sides == SS_NONE {
         return Ok(false);
     }
-    let pole_sides = match *pole_sides {
-        Some(sides) => sides,
-        None => {
-            let sides = surface.pole_sides(k)?;
-            *pole_sides = Some(sides);
-            sides
-        }
+    let pole_sides = if let Some(sides) = *pole_sides {
+        sides
+    } else {
+        let sides = surface.pole_sides(k)?;
+        *pole_sides = Some(sides);
+        sides
     };
     Ok((sides & pole_sides) != SS_NONE)
 }
