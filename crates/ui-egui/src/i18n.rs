@@ -413,14 +413,18 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         {
             return Some(tr!(locale, "diagnostic.save_cache_partial_many", count = count, feature = &locale.given_name(feature)).to_string());
         }
-        if let Some((head, tail)) = rest.split_once(LEFT_TAIL)
-            && let Some((refusals, count_features)) = head.rsplit_once("; ")
-            && !refusals.is_empty()
-            && let Some((count, features)) = count_features.split_once(' ')
-            && !count.is_empty()
-            && count.bytes().all(|c| c.is_ascii_digit())
-            && matches!(features, "feature" | "features")
-        {
+        // A feature name can itself contain LEFT_TAIL, so scan from the end for the
+        // occurrence that really follows a `; <count> feature(s)` clause.
+        let split = rest.rmatch_indices(LEFT_TAIL).find_map(|(i, _)| {
+            let head = &rest[..i];
+            let tail = &rest[i + LEFT_TAIL.len()..];
+            let (refusals, count_features) = head.rsplit_once("; ")?;
+            (!refusals.is_empty()).then_some(())?;
+            let (count, features) = count_features.split_once(' ')?;
+            (!count.is_empty() && count.bytes().all(|c| c.is_ascii_digit()) && matches!(features, "feature" | "features"))
+                .then_some((refusals, count, features, tail))
+        });
+        if let Some((refusals, count, features, tail)) = split {
             let plural = features == "features";
             // `partial_note` ends without a period; the engine appends one. A combined
             // warning then adds ` feature-error clause`. An unrecognized clause leaves
@@ -1267,7 +1271,8 @@ mod tests {
         let embedded = [
             "Model cache not saved: feature A) were left out of the cache; opening this design will re-evaluate only those features. has an error; opening this design will rebuild its model.",
             "Model cache saved partially: 2 features with errors (including A) were left out of the cache; opening this design will re-evaluate only those features.) were left out of the cache; opening this design will re-evaluate only those features.",
-            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again. 2 features with errors (including A) were left out of the cache; opening this design will re-evaluate only those features.) were left out of the cache; opening this design will re-evaluate only those features.",
+            "Model cache saved partially: body 'Boss {1}' in feature 'A left without a cached state, which opening this design will evaluate again' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again.",
+            "Model cache saved partially: body 'Boss {1}' in feature 'A left without a cached state, which opening this design will evaluate again' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again. feature Pocket {2} has an error and was left out of the cache; opening this design will re-evaluate only that feature.",
         ];
         for message in embedded {
             assert_eq!(Locale::for_language("en").diagnostic(message), message, "English stays unchanged");
