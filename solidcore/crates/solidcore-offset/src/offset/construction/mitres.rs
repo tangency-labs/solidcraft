@@ -578,6 +578,83 @@ fn contract_spine_faces(brep: &Brep, plan: &SheetPlan) -> Result<SpineContractio
     })
 }
 
+type SheetSpliceAdj = BTreeMap<(SheetId, MitreVertexId), Vec<(MitreVertexId, OrientedEdge)>>;
+
+fn add_sheet_splice(
+    adj: &mut SheetSpliceAdj,
+    sid: SheetId,
+    from: MitreVertexId,
+    to: MitreVertexId,
+    oe: OrientedEdge,
+) {
+    let entries = adj.entry((sid, from)).or_default();
+    if !entries.contains(&(to, oe)) {
+        entries.push((to, oe));
+    }
+}
+
+fn find_unique_splice_path(
+    k: &Kernel,
+    adj: &SheetSpliceAdj,
+    sid: SheetId,
+    start: MitreVertexId,
+    goal: MitreVertexId,
+) -> Result<Vec<OrientedEdge>> {
+    const MAX_SPLICE_PATH_LEN: usize = 64;
+    const MAX_SPLICE_SEARCH_STEPS: usize = 1024;
+
+    if start == goal {
+        return Ok(Vec::new());
+    }
+
+    let mut visited: BTreeSet<MitreVertexId> = BTreeSet::new();
+    visited.insert(start);
+    let mut stack: Vec<(MitreVertexId, usize)> = vec![(start, 0)];
+    let mut current: Vec<OrientedEdge> = Vec::new();
+    let mut found: Option<Vec<OrientedEdge>> = None;
+    let mut steps: usize = 0;
+
+    while let Some(&(u, ni)) = stack.last() {
+        k.check_cancelled(OP)?;
+        let neighbors = adj.get(&(sid, u)).map_or(&[][..], Vec::as_slice);
+        if let Some(&(w, oe)) = neighbors.get(ni) {
+            if let Some(top) = stack.last_mut() {
+                top.1 += 1;
+            }
+            steps = steps.saturating_add(1);
+            if steps > MAX_SPLICE_SEARCH_STEPS {
+                return Err(failed(OffsetFailure::Defect {
+                    why: "vertex-graph splice path search exceeded step budget",
+                }));
+            }
+            if w == goal {
+                if found.is_some() {
+                    return Err(failed(OffsetFailure::Defect {
+                        why: "ambiguous vertex-graph splice path in offset sheet loop",
+                    }));
+                }
+                let mut path = current.clone();
+                path.push(oe);
+                found = Some(path);
+            } else if !visited.contains(&w) && current.len() + 1 < MAX_SPLICE_PATH_LEN {
+                visited.insert(w);
+                current.push(oe);
+                stack.push((w, 0));
+            }
+        } else {
+            stack.pop();
+            visited.remove(&u);
+            current.pop();
+        }
+    }
+
+    found.ok_or_else(|| {
+        failed(OffsetFailure::Defect {
+            why: "missing vertex-graph splice path in offset sheet loop",
+        })
+    })
+}
+
 /// Builds the closed, oriented Stage S2 raw offset surface `Σ` for `brep` under `spec`, and
 /// certifies closedness (`∂Σ = 0` and geometric curve-on-surface incidence) via
 /// [`RawOffsetSurface::verify_closed`] before returning.
@@ -1085,12 +1162,25 @@ pub fn build_raw_offset_surface(
     }
 
     // 6. Solve every vertex corner (rank-1/rank-2, k = 3, and k >= 4 vertex mitre graphs).
+    let mut corner_shared_edges: BTreeMap<CornerKey, Vec<usize>> = BTreeMap::new();
+    for (idx, se) in shared_edges.iter().enumerate() {
+        corner_shared_edges
+            .entry(se.v_start_key)
+            .or_default()
+            .push(idx);
+        if se.v_end_key != se.v_start_key {
+            corner_shared_edges
+                .entry(se.v_end_key)
+                .or_default()
+                .push(idx);
+        }
+    }
+
     let mut out_vertices: Vec<MitreVertex> = Vec::new();
     let mut corner_vertex_ids: BTreeMap<CornerKey, Vec<MitreVertexId>> = BTreeMap::new();
     let mut corner_solutions: BTreeMap<CornerKey, vertices::VertexSolution> = BTreeMap::new();
     let mut extra_edges: Vec<MitreEdge> = Vec::new();
-    let mut sheet_vertex_splices: BTreeMap<(SheetId, MitreVertexId, MitreVertexId), OrientedEdge> =
-        BTreeMap::new();
+    let mut sheet_splice_adj: SheetSpliceAdj = BTreeMap::new();
 
     for (ckey, sids) in &vertex_sheets {
         k.check_cancelled(OP)?;
@@ -1106,10 +1196,12 @@ pub fn build_raw_offset_surface(
         let adj = vertex_adj_pairs.get(ckey).cloned().unwrap_or_default();
 
         let mut inc_curves: Vec<(SheetId, SheetId, &Curve, Extent1d)> = Vec::new();
-        for se in &shared_edges {
-            if se.v_start_key == *ckey || se.v_end_key == *ckey {
-                for (c, ivl) in &se.candidates {
-                    inc_curves.push((se.sheet_a, se.sheet_b, c, *ivl));
+        if let Some(edge_indices) = corner_shared_edges.get(ckey) {
+            for &idx in edge_indices {
+                if let Some(se) = shared_edges.get(idx) {
+                    for (c, ivl) in &se.candidates {
+                        inc_curves.push((se.sheet_a, se.sheet_b, c, *ivl));
+                    }
                 }
             }
         }
@@ -1147,34 +1239,18 @@ pub fn build_raw_offset_surface(
                     end: v1,
                     tolerance: ge.tolerance,
                 });
-                sheet_vertex_splices.insert(
-                    (ge.sheet_a, v0, v1),
-                    OrientedEdge {
-                        edge: eid,
-                        direction: EdgeDirection::Forward,
-                    },
-                );
-                sheet_vertex_splices.insert(
-                    (ge.sheet_a, v1, v0),
-                    OrientedEdge {
-                        edge: eid,
-                        direction: EdgeDirection::Reversed,
-                    },
-                );
-                sheet_vertex_splices.insert(
-                    (ge.sheet_b, v0, v1),
-                    OrientedEdge {
-                        edge: eid,
-                        direction: EdgeDirection::Forward,
-                    },
-                );
-                sheet_vertex_splices.insert(
-                    (ge.sheet_b, v1, v0),
-                    OrientedEdge {
-                        edge: eid,
-                        direction: EdgeDirection::Reversed,
-                    },
-                );
+                let fwd = OrientedEdge {
+                    edge: eid,
+                    direction: EdgeDirection::Forward,
+                };
+                let rev = OrientedEdge {
+                    edge: eid,
+                    direction: EdgeDirection::Reversed,
+                };
+                add_sheet_splice(&mut sheet_splice_adj, ge.sheet_a, v0, v1, fwd);
+                add_sheet_splice(&mut sheet_splice_adj, ge.sheet_a, v1, v0, rev);
+                add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v0, v1, fwd);
+                add_sheet_splice(&mut sheet_splice_adj, ge.sheet_b, v1, v0, rev);
             }
         }
 
@@ -1468,9 +1544,7 @@ pub fn build_raw_offset_surface(
         };
         for s in &plan.sheets {
             if s.id != sheet_a && s.id != sheet_b {
-                sheet_vertex_splices
-                    .entry((s.id, v_from, v_to))
-                    .or_insert(bridge);
+                add_sheet_splice(&mut sheet_splice_adj, s.id, v_from, v_to, bridge);
             }
         }
     }
@@ -1540,9 +1614,9 @@ pub fn build_raw_offset_surface(
                     EdgeDirection::Reversed => ne.end,
                 };
                 if curr_end != next_start {
-                    if let Some(&bridge) = sheet_vertex_splices.get(&(sid, curr_end, next_start)) {
-                        chained.push(bridge);
-                    }
+                    let bridge_path =
+                        find_unique_splice_path(k, &sheet_splice_adj, sid, curr_end, next_start)?;
+                    chained.extend(bridge_path);
                 }
             }
         }

@@ -2134,12 +2134,15 @@ pub fn expected_edge_midpoint(
     eu_b: EdgeuseId,
     d_b: f64,
 ) -> Result<Point3> {
-    let e_id = eu1::edge(brep, eu_a)?
+    let ea_id = eu1::edge(brep, eu_a)?
         .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
-    let mid_param = edge::interval(brep, e_id)?.evaluate(0.5);
+    let eb_id = eu1::edge(brep, eu_b)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_b }))?;
+    let mid_param_a = edge::interval(brep, ea_id)?.evaluate(0.5);
+    let mid_param_b = edge::interval(brep, eb_id)?.evaluate(0.5);
     let binorm_opts = eu3::BinormalOptions::default();
-    let ea = eu3::evaluate_binormal(k, brep, eu_a, mid_param, false, &binorm_opts)?;
-    let eb = eu3::evaluate_binormal(k, brep, eu_b, mid_param, false, &binorm_opts)?;
+    let ea = eu3::evaluate_binormal(k, brep, eu_a, mid_param_a, false, &binorm_opts)?;
+    let eb = eu3::evaluate_binormal(k, brep, eu_b, mid_param_b, false, &binorm_opts)?;
     let na = ea.face_normal.unitize()?;
     let nb = eb.face_normal.unitize()?;
     let pa = ea.point + na * d_a;

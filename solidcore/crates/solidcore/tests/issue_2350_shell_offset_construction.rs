@@ -3331,7 +3331,27 @@ fn s2c_parabolic_sheet_thicken_one_sided_symmetric_and_fold_refusal() {
             assert_eq!(step_count, 4);
         }
 
-        // Fold refusal at t = 11 toward centre of curvature (apex radius = 10, D5).
+        // Fold refusal at t = 11 toward centre of curvature (apex radius = 10, D5);
+        // the opposite displacement moves away from curvature and must close cleanly.
+        let sheet_face = solidcore::topology::brep::p1::faces(&sheet, None).unwrap()[0];
+        let sheet_fu = sheet.face(sheet_face).unwrap().faceuse.unwrap();
+        let fu_orient = sheet.faceuse(sheet_fu).unwrap().orientation;
+        let surf = sheet.face(sheet_face).unwrap().surface.as_ref().unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut n_apex = surf
+            .evaluate_normal(
+                &k,
+                dom.evaluate(0.5, 0.5),
+                solidcore::nurbs::knots::Side::Right,
+                solidcore::nurbs::knots::Side::Right,
+            )
+            .unwrap();
+        if fu_orient == solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType::Opposite {
+            n_apex = -n_apex;
+        }
+        // Centre of curvature of `parabola_sheet` lies in `-y`.
+        let toward_is_pos = n_apex.y < 0.0;
+
         let r_neg = build_raw_offset_surface(
             &k,
             &mut sheet,
@@ -3344,16 +3364,26 @@ fn s2c_parabolic_sheet_thicken_one_sided_symmetric_and_fold_refusal() {
             &OffsetSpec::Thicken { d1: 0.0, d2: 11.0 },
             &MitreOptions::default(),
         );
-        let fold_err = r_neg
-            .err()
-            .or_else(|| r_pos.err())
-            .expect("one direction must fold");
+        let (r_toward, r_away) = if toward_is_pos {
+            (r_pos, r_neg)
+        } else {
+            (r_neg, r_pos)
+        };
+        let fold_err = r_toward.expect_err("toward-curvature direction must fold at t=11");
         let Some(&Reason::Offset(OffsetFailure::Folds { largest, .. })) =
             fold_err.failure().map(|f| &f.reason)
         else {
             panic!("expected OffsetFailure::Folds naming 10, got {fold_err:?}");
         };
         assert!((largest - 10.0).abs() < 1e-2, "largest={largest}");
+
+        let raw_away = r_away.expect("away-from-curvature direction must never fold");
+        let away_rep = raw_away.verify_closed(&k).unwrap();
+        assert!(
+            away_rep.is_closed(),
+            "two_spans={two_spans} away-from-curvature defects: {:?}",
+            away_rep.defects
+        );
     }
 }
 
@@ -3785,7 +3815,7 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
     };
 
     // 1. Parallel line and plane in `intersect_curve_with_sheet` returns `Ok(None)` (never falls
-    //    back to projecting onto the curve).
+    //    back to projecting onto the curve), and hits strictly outside `ivl` return `Ok(None)`.
     let z10 = make_plane_sheet(
         0,
         Point3::new(0.0, 0.0, 10.0),
@@ -3811,7 +3841,86 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
         "parallel line and plane must return Ok(None)"
     );
 
-    // 2. Parallel-pencil 3 planes in `solve_vertex_mitre` returns `Err` (no orig_point fallback).
+    let x_seg = Curve::from(Line::from_points(
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+        3,
+    ));
+    let plane_x2 = make_plane_sheet(
+        90,
+        Point3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    assert!(
+        intersect_curve_with_sheet(
+            &k,
+            &x_seg,
+            x_seg.natural_interval(),
+            &plane_x2,
+            Point3::new(1.0, 0.0, 0.0),
+            tol,
+        )
+        .unwrap()
+        .is_none(),
+        "out-of-interval line-plane hit (x=2 for [0,1]) must return Ok(None)"
+    );
+    let plane_x1 = make_plane_sheet(
+        91,
+        Point3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let hit_end = intersect_curve_with_sheet(
+        &k,
+        &x_seg,
+        x_seg.natural_interval(),
+        &plane_x1,
+        Point3::new(1.0, 0.0, 0.0),
+        tol,
+    )
+    .unwrap()
+    .expect("endpoint hit (x=1 for [0,1]) must succeed");
+    assert!(hit_end.distance(Point3::new(1.0, 0.0, 0.0)) < 1e-9);
+
+    let plane_x_mid = make_plane_sheet(
+        92,
+        Point3::new(0.5, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let hit_mid = intersect_curve_with_sheet(
+        &k,
+        &x_seg,
+        x_seg.natural_interval(),
+        &plane_x_mid,
+        Point3::new(0.5, 0.0, 0.0),
+        tol,
+    )
+    .unwrap()
+    .expect("interior hit (x=0.5 for [0,1]) must succeed");
+    assert!(hit_mid.distance(Point3::new(0.5, 0.0, 0.0)) < 1e-9);
+
+    // 2. Empty incident sheets keeps `VertexNotGiven`, whereas a parallel-pencil of 3 supplied
+    //    planes returns `FacesApart` (not `VertexNotGiven`).
+    let empty_err = solve_vertex_mitre(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        &[],
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            empty_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::VertexNotGiven))
+        ),
+        "empty vertex input must return VertexNotGiven, got {empty_err:?}"
+    );
+
     let p_x = make_plane_sheet(
         1,
         Point3::new(1.0, 0.0, 0.0),
@@ -3830,18 +3939,22 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
         Vec3::new(-1.0, 1.0, 0.0),
         Vec3::new(0.0, 0.0, 1.0),
     );
+    let pencil_err = solve_vertex_mitre(
+        &k,
+        Point3::new(0.0, 0.0, 0.0),
+        &[&p_x, &p_y, &p_xy],
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
     assert!(
-        solve_vertex_mitre(
-            &k,
-            Point3::new(0.0, 0.0, 0.0),
-            &[&p_x, &p_y, &p_xy],
-            &BTreeSet::new(),
-            &[],
-            tol,
-            &MitreOptions::default(),
-        )
-        .is_err(),
-        "parallel pencil of 3 planes must refuse with Err"
+        matches!(
+            pencil_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::FacesApart { .. }))
+        ),
+        "parallel pencil of 3 supplied planes must refuse with FacesApart, got {pencil_err:?}"
     );
 
     // 3. `VertexSolution::vertex_for_pair` returns `None` for unknown sheet pairs.
@@ -3960,4 +4073,210 @@ fn s2c_vertices_strict_refusals_and_rank2_two_tangent_edge_split() {
         tol,
     )
     .unwrap());
+
+    // 5. High-valence corner budget: 40 concurring planes solve in O(k) via fast concurrence,
+    //    while 40 non-concurring planes exceed the bounded triple work budget with `NotCertified`.
+    let apex_pt = Point3::new(0.0, 0.0, 5.0);
+    let make_plane_with_normal = |id: usize, pt: Point3, n: Vec3| -> PreparedSheet {
+        let u = if n.z.abs() < 0.9 {
+            Vec3::new(-n.y, n.x, 0.0).unitize().unwrap()
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let v = n.cross(u).unitize().unwrap();
+        make_plane_sheet(id, pt, u, v)
+    };
+    let conc_sheets: Vec<PreparedSheet> = (0..40)
+        .map(|i| {
+            let th = 2.0 * std::f64::consts::PI * (i as f64) / 40.0;
+            let n = Vec3::new(det::cos(th), det::sin(th), 0.7)
+                .unitize()
+                .unwrap();
+            make_plane_with_normal(200 + i, apex_pt, n)
+        })
+        .collect();
+    let conc_refs: Vec<&PreparedSheet> = conc_sheets.iter().collect();
+    let conc_sol = solve_vertex_mitre(
+        &k,
+        apex_pt,
+        &conc_refs,
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(conc_sol.vertices.len(), 1);
+    assert!(conc_sol.vertices[0].point.distance(apex_pt) < 1e-9);
+
+    let non_conc_sheets: Vec<PreparedSheet> = (0..40)
+        .map(|i| {
+            let th = 2.0 * std::f64::consts::PI * (i as f64) / 40.0;
+            let n = Vec3::new(det::cos(th), det::sin(th), 0.7)
+                .unitize()
+                .unwrap();
+            let pt = apex_pt + Vec3::new(0.0, 0.0, (i as f64) * 0.05);
+            make_plane_with_normal(300 + i, pt, n)
+        })
+        .collect();
+    let non_conc_refs: Vec<&PreparedSheet> = non_conc_sheets.iter().collect();
+    let budget_err = solve_vertex_mitre(
+        &k,
+        apex_pt,
+        &non_conc_refs,
+        &BTreeSet::new(),
+        &[],
+        tol,
+        &MitreOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            budget_err.failure().map(|f| &f.reason),
+            Some(Reason::Offset(OffsetFailure::NotCertified { .. }))
+        ),
+        "non-concurring 40-plane arrangement must stop cleanly with NotCertified, got {budget_err:?}"
+    );
+}
+
+#[test]
+fn s2c_k5_pentagonal_pyramid_multi_edge_vertex_graph_splice() {
+    use solidcore::curve::curve::Curve;
+    use solidcore::curve::line::Line;
+    use solidcore::math::Point3;
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreKind, MitreOptions, OffsetSpec, SheetRole,
+    };
+    use solidcore::query::brep::BrepIdentity;
+    use solidcore::topology::brep::p1 as bp1;
+    use solidcore::topology::brep::p2::caller_cache_key;
+    use solidcore::topology::brep::p5::{stitch_and_orient_with_identity, StitchAndOrientOptions};
+    use solidcore::topology::brep::p8::create_planar_face_with_3d_curves;
+    use std::collections::BTreeMap;
+
+    let mut k = Kernel::default();
+    let mut brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    let region = brep.infinite_region();
+
+    let mut state = ArenaNotifyState::new(&brep);
+    let mut env = state.env(None);
+    let mut marks = Marks::default();
+    let this_face = |f: FaceId| notify_ref(EntityRef::Face(f));
+    let mut fenv = FaceBuildEnv {
+        env: &mut env,
+        marks: &mut marks,
+        this_face: &this_face,
+    };
+
+    let base_pts: Vec<Point3> = (0..5)
+        .map(|i| {
+            let th = 2.0 * std::f64::consts::PI * f64::from(i) / 5.0;
+            Point3::new(10.0 * det::cos(th), 10.0 * det::sin(th), 0.0)
+        })
+        .collect();
+    let apex = Point3::new(0.0, 0.0, 15.0);
+    let mut polygons: Vec<Vec<Point3>> = vec![base_pts.clone()];
+    for i in 0..5 {
+        polygons.push(vec![base_pts[i], base_pts[(i + 1) % 5], apex]);
+    }
+    for poly in &polygons {
+        let mut loop_curves = Vec::new();
+        for (a, b) in poly.iter().zip(poly.iter().cycle().skip(1)) {
+            loop_curves.push(Curve::from(
+                Line::create_line_segment(3, *a, *b, None).unwrap(),
+            ));
+        }
+        create_planar_face_with_3d_curves(&mut k, &mut brep, region, &loop_curves, 1e-5, &mut fenv)
+            .unwrap();
+    }
+
+    let keys = |object| caller_cache_key(env.key_of, object);
+    stitch_and_orient_with_identity(
+        &mut k,
+        &mut brep,
+        &StitchAndOrientOptions::default(),
+        Some(BrepIdentity {
+            keys: &keys,
+            ..BrepIdentity::default()
+        }),
+    )
+    .unwrap();
+    brep.refresh_cached_topology();
+
+    // Select side face A (the one whose outward normal has maximum +x) for a deeper inward
+    // offset (-2.5), keeping base and the other 4 sides B..E at -1.0. Because A slices across
+    // the 4-plane apex wedge, A's trimmed loop must splice 2 consecutive `VertexGraph` edges.
+    let mut max_nx_face = None;
+    let mut max_nx = f64::NEG_INFINITY;
+    let mut displacements = BTreeMap::new();
+    for f in bp1::faces(&brep, None).unwrap() {
+        let fu = brep.face(f).unwrap().faceuse.unwrap();
+        let orient = brep.faceuse(fu).unwrap().orientation;
+        let surf = brep.face(f).unwrap().surface.as_ref().unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut n = surf
+            .evaluate_normal(
+                &k,
+                dom.evaluate(0.5, 0.5),
+                solidcore::nurbs::knots::Side::Right,
+                solidcore::nurbs::knots::Side::Right,
+            )
+            .unwrap();
+        if orient == solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType::Opposite {
+            n = -n;
+        }
+        displacements.insert(f, -1.0);
+        if n.z > -0.5 && n.x > max_nx {
+            max_nx = n.x;
+            max_nx_face = Some(f);
+        }
+    }
+    let deeper_face = max_nx_face.expect("pentagonal pyramid must have side faces");
+    displacements.insert(deeper_face, -2.5);
+
+    let raw = build_raw_offset_surface(
+        &k,
+        &mut brep,
+        &OffsetSpec::PerFace { displacements },
+        &MitreOptions::default(),
+    )
+    .unwrap();
+    let report = raw.verify_closed(&k).unwrap();
+    assert!(
+        report.is_closed(),
+        "k=5 pentagonal pyramid defects: {:?}",
+        report.defects
+    );
+
+    let vg_edges: Vec<_> = raw
+        .edges
+        .iter()
+        .filter(|e| e.kind == MitreKind::VertexGraph)
+        .collect();
+    assert_eq!(
+        vg_edges.len(),
+        2,
+        "expected 2 minted VertexGraph edges on split k=5 apex"
+    );
+    assert_eq!(
+        raw.vertices.len(),
+        8,
+        "5 base corners + 3 split apex vertices"
+    );
+
+    let deeper_sheet = raw
+        .sheets
+        .iter()
+        .find(|s| matches!(s.role, SheetRole::OffsetFace { source, .. } if source == deeper_face))
+        .expect("deeper face sheet must exist");
+    let deeper_vg_count: usize = deeper_sheet
+        .loops
+        .iter()
+        .flat_map(|l| l.edges.iter())
+        .filter(|oe| raw.edges[oe.edge.0].kind == MitreKind::VertexGraph)
+        .count();
+    assert_eq!(
+        deeper_vg_count, 2,
+        "deeper face loop must splice both consecutive VertexGraph edges"
+    );
 }
