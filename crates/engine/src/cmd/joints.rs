@@ -988,6 +988,15 @@ fn picked_placement(s: &Session, v: &Value, world: Option<Vec3>, cmd: &str) -> R
     }
 }
 
+/// The placement an origin's `path` names (checked, ending at its `occurrence`), for a side that
+/// is not picked on a body (a plane, an axis or a sketch point). `None` with no `path`.
+fn given_path(s: &Session, v: &Value, cmd: &str) -> Result<Option<Vec<u64>>> {
+    let Some(path) = v.get("path").filter(|p| !p.is_null()) else { return Ok(None) };
+    let last = path.as_array().and_then(|ids| ids.last()).cloned();
+    let id = occurrence_id(s, v.get("occurrence").or(last.as_ref()), cmd)?;
+    super::component::occurrence_path(s, v, id, cmd).map(Some)
+}
+
 /// An origin's parameters with their world points and directions moved from the placement
 /// `path` to its last occurrence's first placement, where [`origin_param`] reads them (a part in
 /// a sub-assembly placed more than once is found there).
@@ -1219,7 +1228,7 @@ fn plane_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 /// occurrence. The path is `None` for the first placement, where an occurrence alone says it.
 fn datum_placement(s: &Session, v: &Value, occurrence: u64, key: Option<Vec<u64>>, cmd: &str) -> Result<(Option<Vec<u64>>, solidcraft_doc::Mat)> {
     let first = occurrence_path(s, occurrence);
-    let given = picked_placement(s, v, None, cmd)?;
+    let given = given_path(s, v, cmd)?;
     if given.as_ref().is_some_and(|path| path.last() != Some(&occurrence)) {
         return Err(bad(cmd, "path and occurrence disagree"));
     }
@@ -1311,7 +1320,7 @@ fn axis_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 /// A joint origin on a sketch point (`{sketch: id|name, point: "c1.center" | curve: "c1", occurrence?, path?, x?}`).
 /// Handles `path` for parts inside repeated sub-assemblies the same way [`read_origin_param`] does.
 fn sketch_origin_with_path(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
-    let Some(path) = picked_placement(s, v, None, cmd)? else {
+    let Some(path) = given_path(s, v, cmd)? else {
         return sketch_origin(s, v, cmd);
     };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
