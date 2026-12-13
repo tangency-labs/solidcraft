@@ -2521,9 +2521,9 @@ fn mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
 
 /// What stops a revolute joint that closes a loop from closing, when it is not the open gap
 /// itself (#31965): its two origins apart along the pin axis, which no joint in the loop can take
-/// up, and a half turn between its frames, which is Flip the other way round from the other
-/// joints'. `want` is the frame the other joints give, `got` the one the joint's own part has.
-fn unclosable_hint(kind: JointKind, want: &Mat, got: &Mat, turn: f64) -> Option<String> {
+/// up, and pin axes pointing opposite ways, which is Flip the other way round from the other
+/// joints' (a half turn about the pin itself is a joint angle, not a Flip). `want` is the frame the other joints give, `got` the one the joint's own part has.
+fn unclosable_hint(kind: JointKind, want: &Mat, got: &Mat) -> Option<String> {
     if kind != JointKind::Revolute {
         return None;
     }
@@ -2533,8 +2533,9 @@ fn unclosable_hint(kind: JointKind, want: &Mat, got: &Mat, turn: f64) -> Option<
     if axial.abs() > CONFLICT_MM {
         hints.push(format!("the origins are {:.4} mm apart along the pin axis, which no joint in the loop can take up (move an origin or change Offset)", axial.abs()));
     }
-    if (turn - std::f64::consts::PI).abs() < 1e-3 {
-        hints.push("a half turn apart means Flip is the other way round from the other joints'".to_string());
+    let facing: f64 = (0..3).map(|n| want[2][n] * got[2][n]).sum();
+    if facing < -1.0 + 1e-6 {
+        hints.push("the pin axes point opposite ways: Flip is the other way round from the other joints'".to_string());
     }
     (!hints.is_empty()).then(|| hints.join("; "))
 }
@@ -4316,7 +4317,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
             let held_by = found.both_held(j);
             let why = held_by.clone().unwrap_or_else(|| {
                 let off = format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees());
-                match unclosable_hint(j.kind, &want_frame, &got_frame, da) {
+                match unclosable_hint(j.kind, &want_frame, &got_frame) {
                     Some(hint) => format!("{off}; {hint}"),
                     None => off,
                 }
@@ -5455,16 +5456,18 @@ mod tests {
         let want = IDENTITY;
         let mut apart = IDENTITY;
         apart[3][2] = 1.0;
-        let hint = unclosable_hint(JointKind::Revolute, &want, &apart, 0.0).unwrap_or_default();
+        let hint = unclosable_hint(JointKind::Revolute, &want, &apart).unwrap_or_default();
         assert!(hint.contains("1.0000 mm apart along the pin axis"), "{hint}");
         assert!(!hint.contains("Flip"), "{hint}");
         let flipped = rot_x(std::f64::consts::PI);
-        let hint = unclosable_hint(JointKind::Revolute, &want, &flipped, std::f64::consts::PI).unwrap_or_default();
+        let hint = unclosable_hint(JointKind::Revolute, &want, &flipped).unwrap_or_default();
         assert!(hint.contains("Flip"), "{hint}");
         assert!(!hint.contains("pin axis"), "{hint}");
+        // A half turn about the pin is an angle, not a Flip.
+        assert!(unclosable_hint(JointKind::Revolute, &want, &rot_z(std::f64::consts::PI)).is_none());
         // Level and not flipped: only the open gap, nothing more to say; other kinds have no pin.
-        assert!(unclosable_hint(JointKind::Revolute, &want, &want, 0.0).is_none());
-        assert!(unclosable_hint(JointKind::Slider, &want, &apart, 0.0).is_none());
+        assert!(unclosable_hint(JointKind::Revolute, &want, &want).is_none());
+        assert!(unclosable_hint(JointKind::Slider, &want, &apart).is_none());
     }
 
     thread_local! {
