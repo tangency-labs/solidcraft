@@ -1735,6 +1735,19 @@ fn working_dir() -> std::path::PathBuf {
     d
 }
 
+/// How long news from an agent may wait for its frame. A streamed answer comes in many small
+/// chunks, tens a second for minutes: one frame per chunk repaints the window for each of them.
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_WAKE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Wakes the window for news from an agent: one frame within [`AGENT_WAKE`]. egui keeps the soonest
+/// repaint asked for, so every chunk that arrives before that frame shares it.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_wake(ctx: &egui::Context) -> Box<dyn Fn() + Send + Sync> {
+    let ctx = ctx.clone();
+    Box::new(move || ctx.request_repaint_after(AGENT_WAKE))
+}
+
 /// Start the agent: the chat's control endpoint for its MCP bridge if needed, the process.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn connect(app: &mut SolveApp, ctx: &egui::Context) {
@@ -1806,12 +1819,11 @@ pub(crate) fn connect_on(
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
-    let wake = ctx.clone();
     let cwd = working_dir();
     let plans = cwd.join(acp::PLANS_FOLDER);
     tidy_plans(&plans, std::time::SystemTime::now());
     chat.plans = Some(plans);
-    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: Box::new(move || wake.request_repaint()) };
+    let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: agent_wake(ctx) };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
         agents::Kind::Acp => acp_client::AcpBackend::start(&entry.argv, start).map(|b| Box::new(b) as Box<dyn ChatBackend>),
@@ -1982,8 +1994,7 @@ pub(crate) fn startup_probe_targets(entries: &[agents::Entry], primary_id: &str,
 #[cfg(not(target_arch = "wasm32"))]
 fn start_model_probe(entry: &agents::Entry, services: &crate::Services, ctx: &egui::Context) -> Option<Box<dyn ChatBackend>> {
     let key = if entry.kind.is_api() && entry.key { services.secrets.as_ref()?.get(&entry.id).ok()? } else { None };
-    let wake = ctx.clone();
-    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: Box::new(move || wake.request_repaint()) };
+    let start = backend::StartContext { cwd: working_dir(), bridge: None, tools: None, wake: agent_wake(ctx) };
     match entry.kind {
         agents::Kind::Acp if !entry.argv.is_empty() => {
             acp_client::AcpBackend::start(&entry.argv, start).ok().map(|b| Box::new(b) as Box<dyn ChatBackend>)
