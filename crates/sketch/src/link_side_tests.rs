@@ -686,7 +686,12 @@ fn a_circle_held_from_a_linked_circle_keeps_its_side_when_the_linked_circle_grow
             panic!("circles")
         };
         stored.add_constraint(ConstraintKind::Coincident { p: bc, q: rc }, None).unwrap();
-        stored.add_constraint(ConstraintKind::CircleCircleDistance { a: ring, b, value: 5.0, circles: crate::TwoCircles::Nested }, None).unwrap();
+        stored
+            .add_constraint(
+                ConstraintKind::CircleCircleDistance { a: ring, b, value: 5.0, circles: crate::TwoCircles::Nested, axis: crate::LinearAxis::Aligned },
+                None,
+            )
+            .unwrap();
         assert!(solve(&mut stored).ok());
         for r in [30.0, 25.0, 40.0, 20.0, 30.5, 10.5, 50.0] {
             let mut sk = stored.clone();

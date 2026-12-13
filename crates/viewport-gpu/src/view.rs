@@ -127,6 +127,8 @@ pub struct Material {
     /// direction, in the scene's frame. Brushed metal's grooves run around it (rings on a round
     /// face, circles on a flat face across it). `None`: the shader picks a world axis.
     pub turn: Option<[[f32; 3]; 2]>,
+    /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
+    pub sphere: bool,
 }
 
 /// Texel rows a palette row of materials takes in the material texture ([`Material::texels`]).
@@ -144,6 +146,7 @@ impl Material {
             pbr: true,
             two_sided: false,
             turn: None,
+            sphere: false,
         }
     }
 
@@ -154,7 +157,16 @@ impl Material {
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
             [self.metallic, self.roughness, self.ior, if self.two_sided { 1.0 } else { 0.0 }],
-            [at[0], at[1], at[2], if self.turn.is_some() { 1.0 } else { 0.0 }],
+            [
+                at[0],
+                at[1],
+                at[2],
+                match (self.turn.is_some(), self.sphere) {
+                    (false, _) => 0.0,
+                    (true, false) => 1.0,
+                    (true, true) => 2.0,
+                },
+            ],
             [along[0], along[1], along[2], 0.0],
         ]
     }
@@ -6880,8 +6892,10 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None };
-        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let held =
+            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let finish =
+            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -7560,6 +7574,27 @@ mod tests {
                 } else if name == "viewport" && matches!(ep.name.as_str(), "vs_tri" | "vs_tri_planned" | "vs_tri_inst" | "vs_tri_inst_flat") {
                     assert!(glsl_out.contains("invariant gl_Position"), "{name}::{} lost `invariant gl_Position`:\n{glsl_out}", ep.name);
                     saw_invariant_vertex += 1;
+                }
+                // Intel Ivy Bridge OpenGL 4.0 drivers (`ig7icd64.dll`) crash in `glLinkProgram`
+                // (null deref) when a `const vecN` is subscripted dynamically.
+                for line in glsl_out.lines() {
+                    let trimmed = line.trim_start();
+                    let Some(rest) = trimmed.strip_prefix("const ") else { continue };
+                    let mut parts = rest.split_whitespace();
+                    let Some(ty) = parts.next() else { continue };
+                    if !matches!(
+                        ty,
+                        "vec2" | "vec3" | "vec4" | "ivec2" | "ivec3" | "ivec4" | "uvec2" | "uvec3" | "uvec4" | "bvec2" | "bvec3" | "bvec4"
+                    ) {
+                        continue;
+                    }
+                    let Some(ident) = parts.next() else { continue };
+                    let subscript = format!("{ident}[");
+                    assert!(
+                        !glsl_out.contains(&subscript),
+                        "{name}::{} subscripts const vector `{ident}` (crashes Intel Ivy Bridge GL 4.0 linker):\n{glsl_out}",
+                        ep.name
+                    );
                 }
             }
         }
@@ -8403,7 +8438,8 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None };
+            let material =
+                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -8451,8 +8487,16 @@ mod glass_tests {
         let mut b = BlockBuilder::default();
         b.triangle([[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Pbr);
         let bytes = b.freeze();
-        let material =
-            |roughness: f32| Material { base: [0.5, 0.3, 0.2], metallic: 1.0, roughness, ior: 1.5, pbr: true, two_sided: false, turn: None };
+        let material = |roughness: f32| Material {
+            base: [0.5, 0.3, 0.2],
+            metallic: 1.0,
+            roughness,
+            ior: 1.5,
+            pbr: true,
+            two_sided: false,
+            turn: None,
+            sphere: false,
+        };
         let scene = |m: Material| GpuScene {
             palette: Arc::new(Palette::with_stable(vec![[180, 120, 70, 255]]).with_materials(vec![m])),
             blocks: vec![SceneBlock { key: 3, bytes: bytes.clone() }],

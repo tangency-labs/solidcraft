@@ -1093,6 +1093,55 @@ fn bench_fillet_edge_index_counts() {
     }
 }
 
+/// A 0.5 mm round with the tangent chain on, on the rim where a flat cut meets a revolved collar
+/// whose outside steps out through a concave arc, a 30° cone line and a convex arc. The cut's
+/// slanted flat runs all but parallel to the cone line, so the chain runs over all three faces;
+/// the round was refused with "Fillet Surface Computation Failure" (status 1001) (#28718). The
+/// chain rounds the picked edge and the edges tangent to it, so it takes off more than the picked
+/// edge alone, and the same cut on the far side of the axis, the mirror image across x = 0 with
+/// no revolve seam in it, takes off the same.
+#[test]
+fn a_collar_cut_all_but_parallel_to_its_cone_step_is_rounded_along_the_tangent_chain() {
+    let removed = |side: f64, tangent_chain: bool| {
+        let mut session = Session::default();
+        let s = &mut session;
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Collar"}));
+        run(s, "sketch.line", json!({"points": [[7, 0], [9.5, 0], [9.5, 5.0]], "closed": false}));
+        run(s, "sketch.arc.three_point", json!({"start": [9.5, 5.0], "end": [9.700962, 5.75], "through": [9.551111, 5.388229]}));
+        run(s, "sketch.line", json!({"points": [[9.700962, 5.75], [10.799038, 7.651924]], "closed": false}));
+        run(s, "sketch.arc.three_point", json!({"start": [10.799038, 7.651924], "end": [11, 8.401924], "through": [10.948889, 8.013695]}));
+        run(s, "sketch.line", json!({"points": [[11, 8.401924], [11, 30], [7, 30], [7, 0]], "closed": false}));
+        run(s, "sketch.finish", json!({}));
+        run(
+            s,
+            "solid.revolve",
+            json!({"sketch": "Collar", "axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Collar", "profiles": [{"point": [8, 20]}]}),
+        );
+        run(s, "sketch.create", json!({"plane": "XZ", "name": "Flat"}));
+        run(
+            s,
+            "sketch.line",
+            json!({"points": [[side * 9.0, -1], [side * 11.0, -1], [side * 11.0, 8.633975], [side * 9.334936, 5.75]], "closed": false}),
+        );
+        run(s, "sketch.arc.three_point", json!({"start": [side * 9.334936, 5.75], "end": [side * 9.0, 4.5], "through": [side * 9.085185, 5.147048]}));
+        run(s, "sketch.line", json!({"points": [[side * 9.0, 4.5], [side * 9.0, -1]], "closed": false}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Flat", "through_all": true, "direction": "symmetric", "operation": "cut", "targets": ["Collar"]}));
+        let before = valid_volume(s, "Collar");
+        let mut fillet = json!({"body": "Collar", "edges": [[side * 9.0, 3.041381, -2]], "radius": "0.5 mm"});
+        if !tangent_chain {
+            fillet["tangent_chain"] = Value::Bool(false);
+        }
+        run(s, "solid.fillet", fillet);
+        before - valid_volume(s, "Collar")
+    };
+    let chain = removed(1.0, true);
+    let picked = removed(1.0, false);
+    assert!(picked > 0.0 && chain > picked, "the chain took off {chain}, the picked edge alone {picked}");
+    let mirror = removed(-1.0, true);
+    assert!((chain - mirror).abs() < 1e-7, "{chain} vs the mirror image's {mirror}");
+}
+
 /// Refs #2296: the reported small and large corner arcs can be rounded together.
 /// This reproduces the known portion of the outline, not the missing original design.
 #[test]
@@ -1122,4 +1171,23 @@ fn mixed_radius_arc_loop_accepts_a_command_fillet() {
     assert!((actual - expected).abs() < 1e-5, "{actual} versus {expected}");
     let measured = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
     assert_eq!(measured["bodies"][0]["closed"], true);
+}
+
+/// Refs #7235: adding a boss must not prevent rounding the untouched cylinder rim.
+#[test]
+fn cylinder_rim_round_with_a_boss_on_its_top() {
+    let mut s = Session::default();
+    let radius = 39.22371731491036;
+    run(&mut s, "solid.cylinder", json!({"radius": radius, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-5, -5, 10], "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, radius, 10], [0, -radius, 10]], "radius": 2}));
+    // Revolve the removed corner section around Z. For t in [0,r], its
+    // height is r-sqrt(r*r-t*t), at distance R-r+t from the axis.
+    // Integral: 2*pi*((R-r)*r*r*(1-pi/4) + r*r*r/6).
+    let pi = std::f64::consts::PI;
+    let r = 2.0;
+    let removed = 2.0 * pi * ((radius - r) * r * r * (1.0 - pi / 4.0) + r * r * r / 6.0);
+    let expected = pi * radius * radius * 10.0 + 500.0 - removed;
+    let measured = volume(&mut s);
+    assert!((measured - expected).abs() < 1e-4, "{measured} != {expected}");
 }
