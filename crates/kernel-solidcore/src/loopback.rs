@@ -1024,7 +1024,7 @@ impl HeldBody for Loopback {
         };
         edges.sort_unstable();
         edges.dedup();
-        let merged = crate::body::merge_edges(&self.body, &edges);
+        let merged = crate::body::planar_regularize::merge_edges(&self.body, &edges);
         Some(
             merged
                 .map(|m| m.map(|(body, h)| LoopbackKernel::hold_made(body.with_checked_history(Some(h), &crate::record::counts(&[&self.body])))))
@@ -1302,7 +1302,7 @@ mod tests {
             })
             .collect();
         assert_eq!(seam.len(), 1, "the split line");
-        let (want, _) = crate::body::merge_edges(&split, &seam).unwrap().expect("solidcore joins them");
+        let (want, _) = crate::body::planar_regularize::merge_edges(&split, &seam).unwrap().expect("solidcore joins them");
         let held = hold(split);
         let made = held.held_body().unwrap().merge_faces(&[seam[0] as u64]).unwrap().unwrap().expect("the loopback joins them");
         let joined = Body::held(made);
