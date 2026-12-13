@@ -154,18 +154,14 @@ fn pick_exists(session: &Session, pick: &crate::Sel) -> bool {
                 return false;
             }
             crate::kernel::start();
-            b.body
-                .try_record()
-                .is_ok_and(|r| solidcraft_kernel::points::stored_face(r, *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists))
+            solidcraft_kernel::points::stored_face(&b.body, *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists)
         }),
         Sel::Edge { body, index, point } => state.body(body).is_some_and(|b| {
             if b.body.is_mesh() {
                 return false;
             }
             crate::kernel::start();
-            b.body
-                .try_record()
-                .is_ok_and(|r| solidcraft_kernel::points::stored_edge(r, *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists))
+            solidcraft_kernel::points::stored_edge(&b.body, *index, [point.x, point.y, point.z]).is_ok_and(|exists| exists)
         }),
         Sel::Profile { sketch, index } => state.sketch(*sketch).is_some_and(|s| s.profiles.get(*index).is_some()),
         Sel::ExternalSketchPoint { sketch, id } => state.sketch(*sketch).is_some_and(|s| s.sketch.point_index(id).is_some()),
