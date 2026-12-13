@@ -2564,6 +2564,52 @@ fn redefining_a_segmented_flange_keeps_a_named_height_on_its_stretch() {
     assert_eq!(f.param_names[relief_index], "Relief");
 }
 
+/// #31498: an Edge Flange on the two long edges of a 100 × 50 base flange, then the sketch's
+/// width parameter W changed to 80, which moves those edges from y = ±25 to ±40: the rebuild finds
+/// them by name. Its window sends the edges back at the points they were picked at, and the edit
+/// was refused ("no free edge of the sheet lies at (0.000, -25.000, 2.500)"). The edit finds the
+/// edges where they are now, whether a point comes as [x, y, z] or {x, y, z}: the flange is 25
+/// high, on the edges at y = ±40.
+#[test]
+fn redefining_an_edge_flange_after_its_edges_moved_finds_them_where_they_are() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    run(&mut s, "parameters.add", json!({"name":"L","expression":"100"}));
+    run(&mut s, "parameters.add", json!({"name":"W","expression":"50"}));
+    run(
+        &mut s,
+        "sketch.draw.dimensioned",
+        json!({"command":"sketch.rectangle.center","params":{"center":[0,0],"corner":[50,25]},"dimensions":{"width":"L","height":"W"}}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Base","body_name":"Panel"}));
+    let edges = json!([[0, -25, 2.5], [0, 25, 2.5]]);
+    run(&mut s, "sheet.flange", json!({"edges":edges,"height":20,"angle":"90 deg","position":"inside","body":"Panel","name":"Lips"}));
+    run(&mut s, "parameters.change", json!({"name":"W","expression":"80"}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":"Lips","command":"sheet.flange","params":{
+            "flip":false,"type":"edge","angle":"90 deg","edges":[{"x":0,"y":-25,"z":2.5},[0, 25, 2.5]],"height":"25 mm","position":"inside"}}),
+    );
+    let f = s.doc.find_feature("Lips").unwrap();
+    let solidcraft_doc::FeatureKind::SheetFlange { edges, height, .. } = &f.kind else { panic!("{:?}", f.kind) };
+    assert_eq!(height.as_str(), "25 mm");
+    let ys: Vec<f64> = edges.iter().map(|e| e.point.0.y).collect();
+    assert!(ys.len() == 2 && (ys[0] + 40.0).abs() < 1e-6 && (ys[1] - 40.0).abs() < 1e-6, "{ys:?}");
+    // The same as picking the edges where they are now.
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({"bodies":["Panel"]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let got = volume(&mut s);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":"Lips","command":"sheet.flange","params":{
+            "flip":false,"type":"edge","angle":"90 deg","edges":[[0, -40, 2.5], [0, 40, 2.5]],"height":"25 mm","position":"inside"}}),
+    );
+    let want = volume(&mut s);
+    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+}
+
 /// A name follows the material it was given to, not the order of the input list: deleting one of two
 /// named stretches keeps the survivor's own name, drops the deleted stretch's, and an expression that
 /// reads the survivor's name still reads its height. A deleted stretch's name never lands on a
@@ -3136,6 +3182,20 @@ fn select_all_takes_the_shown_bodies_or_the_open_sketchs_own_geometry() {
     assert_eq!(s.selection, ["Block", "Spare"].map(|name| Sel::Body { name: name.into() }));
     assert!(!s.selection_all_bodies, "below the cap Select All lists the bodies");
     assert_eq!(s.undo.len(), undo, "no undo step");
+
+    // A placed part an Isolate hid (its placement hidden, not its body) is not shown either: it
+    // stays out of the list, as it stays out of the whole-body scope.
+    run(&mut s, "component.create", json!({"name": "Stored"}));
+    run(&mut s, "solid.box", json!({"corner": [90, 0, 0], "length": 5, "width": 5, "height": 5}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    assert_eq!(run(&mut s, "select.all", json!({}))["selected"], 3);
+    run(&mut s, "select.set", json!({"items": [{"type": "body", "name": "Block"}]}));
+    run(&mut s, "browser.isolate", json!({}));
+    assert_eq!(run(&mut s, "select.all", json!({}))["selected"], 1);
+    assert_eq!(s.selection, [Sel::Body { name: "Block".into() }]);
+    select_every_shown_body(&mut s);
+    assert_eq!(s.selected_count().unwrap(), 1, "the scope agrees");
+    run(&mut s, "browser.unisolate", json!({}));
 
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.project", json!({"refs": [{"edge": [5, 0, 0], "body": "Block"}]}));
