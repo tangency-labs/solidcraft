@@ -264,10 +264,13 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => match edges {
-            [pick] => {
-                or_refused(e, || concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn)))
-                    .map(|b| (b, Vec::new()))
-            }
+            [pick] => or_refused(e, || {
+                crate::validation::validating(crate::Validation::EachStep, || {
+                    carried_on_round(body, *pick, radius, true, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+                })
+                .0
+            })
+            .map(|b| (b, Vec::new())),
             _ if loop_may_carry(&e) => {
                 or_refused(e, || concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn)))
                     .map(|b| (b, Vec::new()))
@@ -321,7 +324,7 @@ fn or_refused<T>(e: KernelError, instead: impl FnOnce() -> Result<Option<T>>) ->
 fn concave_overflow_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Each step checked as it is built: one whose result the check refuses fails that step, so
     // the caller never gets a body the feature's check refuses later.
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, blend)).0
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, false, blend)).0
 }
 
 /// A step of [`carried_on_round`] that failed, why, and the failed call of the solidcore wrapper
@@ -399,14 +402,15 @@ fn rolled_off_other_face(body: &Body, rec: &Faces, e: usize, c_face: usize, carr
 
 /// [`concave_overflow_round`]'s steps: where it applies, the kernel's recipe
 /// ([`solidcore_ops::carry_on`]) on this body's operations.
-fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+fn carried_on_round(body: &Body, pick: Vec3, reach: f64, constant_round: bool, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
     // Where it applies: one edge picked, a body the kernel holds, and a face to carry on.
     let Ok((picked, _)) = crate::blend_smlib::picked_edges(body, &[pick]) else { return Ok(None) };
     let [e] = picked.as_slice() else { return Ok(None) };
     let e = *e;
     let Some(form) = body.ops_body() else { return Ok(None) };
     let (ops, order) = &*form;
-    let Ok(found) = solidcore_ops::carried_faces_ordered(ops, order, e, reach) else { return Ok(None) };
+    let plan = if constant_round { solidcore_ops::blend::carried_round_faces_ordered } else { solidcore_ops::carried_faces_ordered };
+    let Ok(found) = plan(ops, order, e, reach) else { return Ok(None) };
     if found.is_empty() {
         return Ok(None);
     }
@@ -5104,6 +5108,31 @@ mod tests {
         let named = crate::named_fit(&too_large).unwrap_or_else(|| panic!("{too_large}"));
         assert!(named < 85.0, "{too_large}");
         crate::chamfer(&body, &pick, named).unwrap_or_else(|e| panic!("{named}: {e}"));
+    }
+
+    /// The step and the window each interrupt one of the two contact lines of the round.
+    #[test]
+    fn an_inside_round_runs_past_a_step_and_a_window_on_opposite_faces() {
+        let mut body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        for (low, high) in [
+            (Vec3::new(-2.0, -2.0, -2.0), Vec3::new(6.0, 6.0, 12.0)),
+            (Vec3::new(5.0, -2.0, -2.0), Vec3::new(12.0, 5.5, 4.0)),
+            (Vec3::new(1.0, 5.0, 5.0), Vec3::new(5.25, 12.0, 8.0)),
+        ] {
+            let tool = crate::box_solid(low, high).unwrap();
+            body = crate::boolean(&body, &tool, crate::BoolOp::Cut).unwrap().unwrap();
+        }
+        let pick = Vec3::new(6.0, 6.0, 5.0);
+        let (round, gone) = fillet_removing(&body, &[pick], 1.0, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        assert!(round.validity().is_empty());
+        let m = crate::measure(&round).unwrap();
+        assert_eq!(m.shells, 1);
+        // Each truncated tip loses the integral of 1 - sqrt(1 - x²) from 0 to d.
+        let tip = |d: f64| d - 0.5 * (d * (1.0 - d * d).sqrt() + d.det_asin());
+        let before = 640.0 - 4.0 * 5.5 * 4.0 - 4.25 * 4.0 * 3.0;
+        let want = before + 10.0 * (1.0 - std::f64::consts::FRAC_PI_4) - 4.0 * tip(0.5) - 3.0 * tip(0.25);
+        assert!((m.volume - want).abs() < 1e-6, "{} vs {want}", m.volume);
     }
 
     /// An L-bracket with 35 mm inside legs rounded at r = 36 (past both inside faces) must stay
