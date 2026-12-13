@@ -1240,19 +1240,25 @@ fn curve_pieces(
     if nurb.cpts().iter().any(|c| c.z == NOZ) {
         return Ok(None);
     }
-    let knots = nurb.knots();
-    if frame.is_some()
-        && knots
-            .first()
-            .zip(knots.last())
-            .is_some_and(|(first, last)| !(last - first).is_finite())
-    {
-        return Ok(None);
-    }
     // Translate the homogeneous source before the first knot insertion. Each
     // coordinate takes one rounding of the local value, even far from the origin.
     let mut local;
     let nurb = if let Some((k, about)) = frame {
+        // A ratio uses knots at most a degree apart. Adjacent spans can be
+        // finite even when the difference across the whole knot vector overflows.
+        let knots = nurb.knots();
+        let mut later = knots.iter().skip(nurb.degree().max(1));
+        let mut previous = f64::NEG_INFINITY;
+        for &knot in knots {
+            k.check_cancelled(LOCAL_OP)?;
+            if !knot.is_finite()
+                || knot < previous
+                || later.next().is_some_and(|last| !(last - knot).is_finite())
+            {
+                return Ok(None);
+            }
+            previous = knot;
+        }
         local = nurb.clone();
         for c in local.cpts_mut() {
             k.check_cancelled(LOCAL_OP)?;
