@@ -167,7 +167,7 @@ impl Scene {
         for (i, b) in st.bodies.iter().enumerate() {
             if !s.doc.parts.contains_key(&s.doc.model_body_component(b)) {
                 solids.push(i);
-                records.push(b.body.record());
+                records.push(b.body.try_record().map_err(|e| bad(cmd, e.to_string()))?);
             }
         }
         let o = solidcraft_feature_holes::hole_stacks_data::Options {

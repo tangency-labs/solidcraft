@@ -103,8 +103,13 @@ fn hole_stacks(s: &mut Session, p: &Value) -> Result<Value> {
         if take && b.body.is_mesh() {
             unchecked.push(Unchecked { body: b.name.clone(), reason: "mesh body: not checked".into() });
         } else if take {
-            records.push(b.body.record());
-            names.push(b.name.clone());
+            match b.body.try_record() {
+                Ok(record) => {
+                    records.push(record);
+                    names.push(b.name.clone());
+                }
+                Err(e) => unchecked.push(Unchecked { body: b.name.clone(), reason: e.to_string() }),
+            }
         }
     }
     if records.len() > MAX_BODIES {

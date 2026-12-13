@@ -3105,7 +3105,7 @@ fn select_parallel_edges(s: &mut Session, p: &Value) -> Result<Value> {
     if body.body.is_mesh() {
         return Err(bad(CMD, format!("`{name}` is a mesh body: parallel edges are found on solid bodies")));
     }
-    let rec = body.body.record();
+    let rec = body.body.try_record().map_err(|e| bad(CMD, e.to_string()))?;
     if rec.edges.len() > 100_000 {
         return Err(bad(CMD, "the body has more than 100,000 edges"));
     }

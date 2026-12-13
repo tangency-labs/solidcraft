@@ -91,7 +91,7 @@ fn same_solid(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Resul
 /// Whether two B-rep bodies hold equal records: a body built again from the same inputs, which
 /// costs a comparison rather than two integrations of its faces.
 fn same_record(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
-    !a.is_mesh() && !b.is_mesh() && a.record() == b.record()
+    !a.is_mesh() && !b.is_mesh() && matches!((a.try_record(), b.try_record()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// Whether two bodies are the same solid, each moved by its offset.

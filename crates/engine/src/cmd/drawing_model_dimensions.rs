@@ -552,7 +552,7 @@ fn round_size(s: &Session, state: &ModelState, f: &Feature, label: &str, round: 
     for body in state.bodies.iter().filter(|b| !b.body.is_mesh()) {
         let names = naming::face_names(body);
         let made = |face: usize| names.get(face).is_some_and(|name| made_by(name) == Some(f.id));
-        let record = body.body.record();
+        let Ok(record) = body.body.try_record() else { continue };
         let found = record.edges.iter().position(|e| {
             matches!(e.curve, Curve::Circle { radius: r, .. } if near(r)) && e.uses.iter().any(|u| usize::try_from(u.face).is_ok_and(made))
         });
