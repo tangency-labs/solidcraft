@@ -6360,8 +6360,7 @@ fn same_bodies_by_faces(old_faces: &[Vec<String>], new_faces: &[Vec<String>], ol
     loop {
         let paired_old: HashSet<usize> = pairs.iter().flatten().copied().collect();
         let unpaired_new: HashSet<&str> = new_names.iter().zip(&pairs).filter(|(_, p)| p.is_none()).map(|(n, _)| n.as_str()).collect();
-        let unpaired_old: HashSet<&str> =
-            old_source.iter().enumerate().filter(|(k, _)| !paired_old.contains(k)).map(|(_, n)| n.as_str()).collect();
+        let unpaired_old: HashSet<&str> = old_source.iter().enumerate().filter(|(k, _)| !paired_old.contains(k)).map(|(_, n)| n.as_str()).collect();
         let mut dropped = false;
         for (j, pair) in pairs.iter_mut().enumerate() {
             if let Some(k) = *pair
