@@ -1449,6 +1449,13 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[walk(length = |_i: usize, _n: usize| "Edge radius")]
         edge_radii: Vec<Expr>,
+        /// What a round bigger than a face beside its edge does at that face's far edge: keep
+        /// it (`keep_edges`, what a new fillet gets) or roll past it and swallow it
+        /// (`roll_past`). Always written, so every saved design states its own choice; a
+        /// fillet saved before the option has none and reads as `roll_past`
+        /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
+        #[serde(default = "FilletOverflow::missing")]
+        overflow: FilletOverflow,
     },
     Chamfer {
         edges: Vec<Position>,
@@ -1952,6 +1959,14 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Chamfer depth")]
         chamfer_depth: Option<Expr>,
+        /// A modelled thread's clearance (#4087), radial, millimetres: its whole profile moved that
+        /// far away from the material, so a printed bolt and nut fit; a hole's thread grows by it
+        /// and a shaft's shrinks by it, pitch and flanks unchanged. `None` (or 0): the thread's
+        /// own size, as every thread before it. Last of the walked inputs: input names are stored by
+        /// position, so a build without this field still names the chamfer inputs right.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Clearance")]
+        clearance: Option<Expr>,
         /// The buttress series: which way the steep flank of the screw's teeth faces.
         #[serde(default, skip_serializing_if = "crate::thread_forms::is_default")]
         steep_flank: crate::thread_forms::SteepFlank,
@@ -2109,6 +2124,9 @@ pub enum FeatureKind {
     Split {
         body: BodyName,
         plane: PlaneRef,
+        /// A point in the target body's own frame. The piece at the point keeps the body's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_name_at: Option<Position>,
         // The tool face is picked (and named), so the split follows it (#11674).
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2359,6 +2377,9 @@ pub enum FeatureKind {
         slot: Expr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         face: Option<crate::end_plate::FacePlate>,
+        /// Holes through the member face each end plate bolts to; never set with `face`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mating: Option<crate::end_plate::Mating>,
         #[serde(default)]
         direction: crate::end_cap::Direction,
     },
@@ -2580,6 +2601,15 @@ pub enum FeatureKind {
         /// Normals the same way instead of facing each other.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        /// With `flip`, a side that faces no way against a plane or a frame only moves, as before
+        /// #21331, instead of turning half round to face along it. Set on designs saved before then.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip_moves_only: bool,
+        /// Two round sides, one a side face (a pin's or a hole's wall): the bodies come onto the
+        /// target's axis and keep their place along it, turning the least way (`flip` turns them
+        /// over). Aligns saved before have none: the picked rims meet.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        coaxial: bool,
         /// A plane the bodies move with (an origin or construction plane): its origin and normal
         /// are the `from` point and normal, worked out again whenever the plane moves.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3980,8 +4010,10 @@ pub enum FeatureKind {
     /// body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
     /// keeps the connected region of `keep`; a plane or face keeps its side. With `keep_more`,
     /// it keeps the regions (pieces that hang together once cut) those points pick instead.
-    /// With `with`, a mutual trim: `body` and `with` (one face each) cut each other, `with`
-    /// keeping the side of its one `keep_with` point or the regions of several; `extend`
+    /// With `with`, a mutual trim: `body` and `with` (either or both of several faces) cut each
+    /// other, each by the other's surface extended where the other is one face or lies on one
+    /// surface, else by the other's whole sheet as it is; `with` keeps what its `keep_with`
+    /// points say, as `keep` does for `body`; `extend`
     /// extends one that stops short of the other to meet it, and `stitch` sews the two kept
     /// pieces into `body` (`with` is then gone).
     SurfaceTrim {
@@ -4256,6 +4288,43 @@ pub enum FilletTurn {
     Auto,
 }
 
+/// What a lone constant round bigger than a face beside its edge does at that face's far edge
+/// (#30466): keep it, or roll past it on the face continued and swallow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilletOverflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes through
+    /// the edge, so the edge and the face beyond it stay where they are. What a new fillet gets.
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed where it meets the
+    /// face beyond, swallowing the edge: how fillets were built before the option.
+    RollPast,
+}
+
+impl FilletOverflow {
+    /// What a new fillet gets.
+    pub const NEW: FilletOverflow = FilletOverflow::KeepEdges;
+
+    /// What a fillet saved without the field reads as: roll past, so designs saved before the
+    /// option rebuild as they were. Every save writes the field from 2026-12-10 on.
+    /// TODO(2027-01-10): a missing field becomes `KeepEdges` and this legacy default goes
+    /// (tangency-labs/solidcraft#30576).
+    pub const MISSING: FilletOverflow = FilletOverflow::RollPast;
+
+    /// [`Self::MISSING`], for serde.
+    pub fn missing() -> Self {
+        Self::MISSING
+    }
+
+    /// The kernel's overflow.
+    pub fn kernel(self) -> solidcraft_kernel::FilletOverflow {
+        match self {
+            FilletOverflow::KeepEdges => solidcraft_kernel::FilletOverflow::KeepEdges,
+            FilletOverflow::RollPast => solidcraft_kernel::FilletOverflow::RollPast,
+        }
+    }
+}
+
 /// Why per-edge radii are refused with a fillet's other options: the kernel rounds each picked
 /// edge at its own constant radius, exactly, rolling and mitred at the corners, and the radii
 /// follow the picks one for one.
@@ -4358,7 +4427,7 @@ pub enum FilletStyle {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
     },
-    /// G2 quintic blend of planar faces along a straight edge. `radius` sets the
+    /// G2 blend of planar faces along a straight edge. `radius` sets the
     /// equivalent circular setback, not a constant curvature radius.
     Curvature,
     /// `radius` at the end of each edge nearest `start`, `radius2` at the other; `mid` radii at
@@ -6102,6 +6171,18 @@ define_default_feature_kinds!(
     CapturePosition => ("CapturePosition", "feature_name.CapturePosition", Some("cmd.component_capture_position")),
 );
 
+/// The `participants` entry that stands for every body of one component, as the evaluator finds
+/// them each time the feature runs: `*component:<id>`. A cut or intersect sketched on a part's
+/// face from an assembly's top level takes part in that part's bodies, those added to it later
+/// included, and never in another part's (T-6296). See [`Feature::part_scope`].
+pub const PART_SCOPE: &str = "*component:";
+
+/// The `participants` of a feature that takes part in every body of `component`
+/// ([`PART_SCOPE`]).
+pub fn part_scope_participants(component: u64) -> Vec<String> {
+    vec![format!("{PART_SCOPE}{component}")]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Feature {
     pub id: u64,
@@ -6250,6 +6331,15 @@ fn set_request(requests: &mut Vec<String>, slot: usize, name: &str) {
 }
 
 impl Feature {
+    /// The component whose bodies the feature takes part in when its `participants` are a part
+    /// scope ([`PART_SCOPE`]); `None` otherwise.
+    pub fn part_scope(&self) -> Option<u64> {
+        match self.participants.as_slice() {
+            [one] => one.strip_prefix(PART_SCOPE)?.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// Record an explicit rename; an empty name clears the request.
     pub fn set_requested_body_name(&mut self, slot: usize, name: &str) {
         set_request(&mut self.requested_body_names, slot, name);
@@ -6282,11 +6372,12 @@ impl Feature {
     /// [`Self::body_name_slots`], given the slots this feature's evaluation left empty
     /// (`ModelState::pattern_left_out`): an Endplate Connector keeps slot `2·i` for end `i`'s
     /// plate and `2·i + 1` for its face plate, and a skipped end or a missing face plate leaves
-    /// its slots empty, so the later ends keep their names.
+    /// its slots empty, so the later ends keep their names. A Mirror of bodies keeps slot `i` for
+    /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
-            FeatureKind::FrameEndPlate { .. } => left_out.iter().map(|s| *s as u64).collect(),
+            FeatureKind::FrameEndPlate { .. } | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -6313,8 +6404,9 @@ impl Feature {
         let len = slots.last().map_or(0, |s| s + 1);
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
-        let len =
-            if matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. }) { len.max(self.body_names.len()) } else { len };
+        let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. })
+            || (matches!(self.kind, FeatureKind::Mirror { .. }) && !left_out.is_empty());
+        let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
             if let Some(stored) = self.body_names.get_mut(*slot) {
@@ -6861,6 +6953,12 @@ pub struct Document {
     /// Physical material per body (by body name); others use the default.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub materials: std::collections::BTreeMap<String, String>,
+    /// The physical material the file a body was imported from gave it (by body name; #25169), as
+    /// the import assigned it in [`Self::materials`]. While a body's material is still that one, a
+    /// colour from the same file shows over the material's look; a material assigned since then
+    /// shows its look, as on any body ([`Self::material_from_file`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub file_materials: std::collections::BTreeMap<String, String>,
     /// The flat face per body (by body name) that a slicer export lays on the print bed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub print_faces: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
@@ -7334,6 +7432,7 @@ impl Document {
             body_components: Default::default(),
             body_offsets: Default::default(),
             materials: Default::default(),
+            file_materials: Default::default(),
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
@@ -7408,6 +7507,9 @@ impl Document {
             }
             if let Some(m) = self.materials.remove(old) {
                 self.materials.insert(new.to_string(), m);
+            }
+            if let Some(m) = self.file_materials.remove(old) {
+                self.file_materials.insert(new.to_string(), m);
             }
             if let Some(shape) = self.collision_shapes.remove(old) {
                 self.collision_shapes.insert(new.to_string(), shape);
@@ -7755,14 +7857,16 @@ impl Document {
     }
 
     /// The colour a body is shown and exported in (sRGB as 0–1 fractions): its appearance,
-    /// else its component's, else its material's look, else the colour it was imported with.
+    /// else its component's, else its material's look, else the colour it has from its file
+    /// (#25169: `model_body_look` leaves out a material from the same file as that colour, so the
+    /// file colour shows over it).
     /// (Faces may have their own: `face_looks`.)
     pub fn body_color(&self, b: &crate::ModelBody) -> Option<[f32; 3]> {
         self.model_body_look(b).map(|l| l.rgb()).or_else(|| b.body.color()).or_else(|| b.imported.as_ref().and_then(|i| i.color))
     }
 
-    /// The model with each body carrying the colour, opacity and face colours it is shown with
-    /// (for export).
+    /// The model with each body carrying the colour, opacity and face colours it is shown with,
+    /// and its physical material when that is not the default (for export).
     pub fn painted(&self, state: &crate::ModelState) -> crate::ModelState {
         self.painted_with_faces(state, true)
     }
@@ -7800,6 +7904,19 @@ impl Document {
             let paint = solidcraft_kernel::Paint { opacity, faces, name, layer };
             if c != b.body.color() || b.body.paint() != Some(&paint) {
                 b.body = b.body.clone().with_color(c).with_paint(Some(paint));
+            }
+            // Its physical material, unless it is the default, goes as a STEP material property, so
+            // it comes back on import and another program can weigh the part (#25169). A body with
+            // an assignment (or a copy's inherited one) under its own name has that; a placed copy
+            // of a component's body, named for its placement, has its definition body's, as the
+            // look above does.
+            let key = if self.resolved_body_material_with(&b.name, &creators).is_some() { b.name.as_str() } else { b.definition_name() };
+            let material = self.body_material_with(key, &creators);
+            let material = (material != DEFAULT_MATERIAL)
+                .then(|| self.material_density(&material).map(|density| solidcraft_kernel::PhysicalMaterial { name: material, density }))
+                .flatten();
+            if b.body.material() != material.as_ref() {
+                b.body = b.body.clone().with_material(material);
             }
         }
         st
@@ -8002,12 +8119,33 @@ impl Document {
     /// [`Document::resolved_body_material`], with the features that created `body` and its
     /// seeds found through `creators`: [`BodyCreators::indexed`] when resolving many bodies.
     pub(crate) fn resolved_body_material_with<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> Option<&'a str> {
-        if let Some(m) = self.materials.get(body) {
-            return Some(m.as_str());
+        self.resolved_material_entry(body, creators).map(|(_, material)| material)
+    }
+
+    /// [`Self::resolved_body_material_with`] with the body whose entry in [`Self::materials`] it
+    /// is: `body` itself, or the copy seed it inherits from (the first, of unanimous seeds).
+    fn resolved_material_entry<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> Option<(&'a str, &'a str)> {
+        if let Some((key, m)) = self.materials.get_key_value(body) {
+            return Some((key.as_str(), m.as_str()));
         }
         let mut visited: Vec<&str> = Vec::new();
         let mut budget = self.features.len().saturating_mul(8).max(64);
         self.resolved_inherited_material(body, body, creators, &mut visited, &mut budget)
+    }
+
+    /// Whether body `body`'s material is still the one the file it was imported from gave it
+    /// ([`Self::file_materials`]), its own or, for a copy, its seed's: then a colour the body has
+    /// from that file shows over the material's look (#25169). A material assigned since the
+    /// import is not, and a body with no material from a file has none.
+    pub fn material_from_file(&self, body: &str) -> bool {
+        self.material_from_file_with(body, &BodyCreators::search(self))
+    }
+
+    /// [`Self::material_from_file`], with the features that created `body` and its seeds found
+    /// through `creators` (see [`Self::resolved_body_material_with`]).
+    pub(crate) fn material_from_file_with<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> bool {
+        self.resolved_material_entry(body, creators)
+            .is_some_and(|(key, material)| self.file_materials.get(key).is_some_and(|from_file| from_file.eq_ignore_ascii_case(material)))
     }
 
     fn resolved_inherited_material<'a>(
@@ -8017,7 +8155,7 @@ impl Document {
         creators: &BodyCreators<'a>,
         visited: &mut Vec<&'a str>,
         budget: &mut usize,
-    ) -> Option<&'a str> {
+    ) -> Option<(&'a str, &'a str)> {
         if *budget == 0 || visited.len() >= self.features.len() {
             return None;
         }
@@ -8026,12 +8164,12 @@ impl Document {
             CopyMaterialSources::None => None,
             CopyMaterialSources::Single(seed) => self.resolve_seed_material(seed, root, creators, visited, budget),
             CopyMaterialSources::Unanimous(seeds) => {
-                let mut unanimous: Option<&'a str> = None;
+                let mut unanimous: Option<(&'a str, &'a str)> = None;
                 for seed in seeds {
                     let mat = self.resolve_seed_material(seed.0.as_str(), root, creators, visited, budget)?;
                     match unanimous {
                         None => unanimous = Some(mat),
-                        Some(first) if !mat.eq_ignore_ascii_case(first) => return None,
+                        Some(first) if !mat.1.eq_ignore_ascii_case(first.1) => return None,
                         Some(_) => {}
                     }
                 }
@@ -8047,12 +8185,12 @@ impl Document {
         creators: &BodyCreators<'a>,
         visited: &mut Vec<&'a str>,
         budget: &mut usize,
-    ) -> Option<&'a str> {
+    ) -> Option<(&'a str, &'a str)> {
         if seed == root || visited.contains(&seed) {
             return None;
         }
-        if let Some(m) = self.materials.get(seed) {
-            return Some(m.as_str());
+        if let Some((key, m)) = self.materials.get_key_value(seed) {
+            return Some((key.as_str(), m.as_str()));
         }
         visited.push(seed);
         let result = self.resolved_inherited_material(seed, root, creators, visited, budget);
@@ -8065,7 +8203,13 @@ impl Document {
     /// usable density, else [`DEFAULT_MATERIAL`]. The assignment as stored (`materials`) is
     /// left as it is.
     pub fn body_material(&self, body: &str) -> String {
-        self.resolved_body_material(body)
+        self.body_material_with(body, &BodyCreators::search(self))
+    }
+
+    /// [`Self::body_material`], with the features that created `body` and its seeds found through
+    /// `creators` (see [`Self::resolved_body_material_with`]).
+    pub(crate) fn body_material_with<'a>(&'a self, body: &str, creators: &BodyCreators<'a>) -> String {
+        self.resolved_body_material_with(body, creators)
             .and_then(|m| self.material_name(m))
             .filter(|m| self.material_density(m).is_some())
             .unwrap_or_else(|| DEFAULT_MATERIAL.into())
@@ -8092,8 +8236,8 @@ impl Document {
     pub fn material_name(&self, name: &str) -> Option<String> {
         MATERIALS
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name.trim()))
-            .map(|(n, _)| n.to_string())
+            .find(|(n, ..)| n.eq_ignore_ascii_case(name.trim()))
+            .map(|(n, ..)| n.to_string())
             .or_else(|| self.user_material(name).map(|m| m.name.clone()))
     }
 
@@ -8117,7 +8261,7 @@ impl Document {
 
     /// Every physical material's name: the built-in library, then the design's own.
     pub fn material_names(&self) -> Vec<String> {
-        MATERIALS.iter().map(|(n, _)| n.to_string()).chain(self.user_materials.iter().map(|m| m.name.clone())).collect()
+        MATERIALS.iter().map(|(n, ..)| n.to_string()).chain(self.user_materials.iter().map(|m| m.name.clone())).collect()
     }
 
     /// The component a body belongs to: where it was moved, else its feature's.
@@ -8176,7 +8320,7 @@ impl Document {
     /// or placed from a source, keeps the component it was given; any other is
     /// [`Document::legacy_body_component`]'s. `feature_component` finds a feature's component:
     /// the timeline for one body, a map built once for many ([`Document::body_owners`]).
-    pub(crate) fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
+    pub fn model_body_component_with(&self, body: &crate::ModelBody, feature_component: impl FnOnce(u64) -> Option<u64>) -> u64 {
         if body.transferred || body.source_name.is_some() {
             body.component
         } else {
@@ -8525,8 +8669,13 @@ impl Document {
     /// The name a new feature of `base`'s kind gets (`Extrude` → `Extrude3`): the first number not taken.
     pub fn unique_name(&self, base: &str) -> String {
         // The numbers taken after `base`, gathered once: the thousandth cylinder of a design
-        // tried Cylinder1, Cylinder2 … each against every feature's name.
-        let taken = crate::params::numbers_after(base, self.features.iter().map(|f| f.name.as_str()));
+        // tried Cylinder1, Cylinder2 … each against every feature's name. A name in another letter
+        // case takes its number too: two sketches clash in any case (`name_clash`).
+        let after_base = self
+            .features
+            .iter()
+            .filter_map(|f| f.name.get(..base.len()).filter(|start| same_feature_name(start, base)).and_then(|_| f.name.get(base.len()..)));
+        let taken = crate::params::numbers_after("", after_base);
         let n = (1..).find(|n| !taken.contains(n)).unwrap_or(1);
         format!("{base}{n}")
     }
@@ -9022,10 +9171,29 @@ impl Document {
     pub fn eval(&self, e: &str, kind: Kind) -> Result<f64> {
         // The parameters are evaluated only when the expression names one: most expressions an
         // agent sends are plain values, and evaluating every parameter of a large design for
-        // each of them made every new feature cost more than the last.
-        let vals: std::cell::OnceCell<std::collections::BTreeMap<String, expr::Value>> = std::cell::OnceCell::new();
+        // each of them made every new feature cost more than the last. Then only the ones it
+        // reads are: a field that names a parameter is evaluated on every frame, and evaluating
+        // them all took milliseconds each time in a large design.
+        let read: std::cell::RefCell<Option<std::collections::BTreeMap<String, Option<expr::Value>>>> = std::cell::RefCell::new(None);
         expr::eval_with(e, &|n| {
-            vals.get_or_init(|| self.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
+            let known = read.borrow().as_ref().and_then(|read| read.get(n).copied());
+            let value = match known {
+                Some(value) => value,
+                None => {
+                    // All the names the expression reads at once, the first time.
+                    let mut names = if read.borrow().is_none() { expr::references(e) } else { Vec::new() };
+                    names.push(n.to_string());
+                    let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let vals = self.param_values_of(&wanted);
+                    let mut read = read.borrow_mut();
+                    let read = read.get_or_insert_with(Default::default);
+                    for name in &names {
+                        read.insert(name.clone(), vals.get(name).copied());
+                    }
+                    vals.get(n).copied()
+                }
+            };
+            value.ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
         })?
         .to_kind(kind)
     }
@@ -9718,7 +9886,7 @@ impl<'a> BodyCreators<'a> {
 /// The built-in material library: (name, density), and each material's colour.
 #[path = "../embedded/assets/materials/library.rs"]
 mod materials;
-pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS, material_color};
+pub use materials::{DEFAULT_DENSITY, DEFAULT_MATERIAL, MATERIALS};
 
 /// A physical material defined in a design (`material.create`): its name, its density and,
 /// optionally, the look it gives bodies without an appearance of their own.
@@ -9747,7 +9915,7 @@ pub fn valid_density(d: f64) -> bool {
 
 /// Density of a built-in physical material (g/cm³).
 pub fn material_density(name: &str) -> Option<f64> {
-    MATERIALS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, d)| *d)
+    MATERIALS.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name.trim())).map(|(_, d, _)| *d)
 }
 
 /// How a textual reference matches a feature name: ASCII case does not matter.

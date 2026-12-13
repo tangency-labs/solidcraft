@@ -2414,4 +2414,47 @@ mod tests {
         let body = create_linear_sweep(&mut k, &[Some(&triangle)], z, 10.0, true).unwrap();
         assert_eq!(body.face_list().len(), 5, "three walls and two caps");
     }
+
+    /// solidcore#3659: a square with a sliver hole (a triangle 20 long and 3e-6 wide,
+    /// whose last line ends 5e-6 from where its first starts) extrudes 10 mm. Its end
+    /// cap's plane, 10 mm above the sketch, is the sketch's, so the sweep is a solid
+    /// with a wall per line and two caps.
+    #[test]
+    fn issue_3659_a_square_with_a_sliver_hole_extrudes() {
+        let mut k = Kernel::default();
+        let segment = |a: [f64; 2], b: [f64; 2]| {
+            Curve::from(
+                api_curves::create_line_segment(
+                    Point3::new(a[0], a[1], 0.0),
+                    Point3::new(b[0], b[1], 0.0),
+                )
+                .expect("line"),
+            )
+        };
+        let profile = [
+            segment([-100.0, -100.0], [100.0, -100.0]),
+            segment([100.0, -100.0], [100.0, 100.0]),
+            segment([100.0, 100.0], [-100.0, 100.0]),
+            segment([-100.0, 100.0], [-100.0, -100.0]),
+            segment([60.0, 20.0], [80.0, 20.0]),
+            segment([80.0, 20.0], [70.0, 20.0 + 3e-6]),
+            segment([70.0, 20.0 + 3e-6], [60.0, 20.0 + 5e-6]),
+        ];
+        let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let mut body = create_linear_sweep(&mut k, &curves, z, 10.0, true).unwrap();
+        // A wall per line and two caps; a bottom, a top and a side edge per line; a
+        // bottom and a top vertex per line end.
+        assert_eq!(body.face_list().len(), 9, "seven walls and two caps");
+        assert_eq!(body.edge_list().len(), 21);
+        assert_eq!(body.vertex_list().len(), 14);
+        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        let check = crate::topology::brep::validation::check_brep(
+            &mut k,
+            &mut body,
+            crate::topology::brep::validation::CheckLevel::Level0,
+        )
+        .unwrap();
+        assert!(check.is_valid(), "{:?}", check.lines());
+    }
 }

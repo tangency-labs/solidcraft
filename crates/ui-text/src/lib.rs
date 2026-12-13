@@ -588,6 +588,12 @@ pub fn resolved_labels() -> ResolvedLabels {
     label_scope(true)
 }
 
+/// Whether this thread is in a [`resolved_labels`] scope, where [`tr_label`] and [`tr_command`]
+/// give their labels back unchanged: a cache of translated labels keys on it with [`language`].
+pub fn labels_resolved() -> bool {
+    RESOLVED_LABELS.with(Cell::get)
+}
+
 /// Restore catalog lookup for content embedded in a surface with pretranslated labels.
 pub fn catalog_labels() -> ResolvedLabels {
     label_scope(false)
