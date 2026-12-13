@@ -1,0 +1,1 @@
+boolean: a ball centred on a cone's or cylinder's axis that comes a hair through the wall all round cuts and joins it instead of being refused (#29896)

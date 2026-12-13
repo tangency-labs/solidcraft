@@ -1572,6 +1572,36 @@ fn paste_new_refuses_world_capture_through_external_placement_of_shared_descenda
     assert!(err.contains("outside the copied component tree"), "{err}");
 }
 
+/// A copied cut that keeps the material it removes keeps it under the copy's name: Paste New
+/// names the copy's kept body `Slug (2)`, as the copied features after it call it, so the copied
+/// Move of the slug moves the copy's slug, and the slug is not left as a new `BodyN` in place.
+#[test]
+fn paste_new_names_a_copied_cuts_kept_material_as_the_features_after_it_call_it() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Plate");
+    run(&mut s, "solid.box", json!({"length":40,"width":10,"height":10,"body_name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Hole"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[6,4],"p1":[8,6]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut =
+        json!({"sketch":"Hole","distance":10,"operation":"cut","targets":["Plate"],"name":"Core","keep_removed":true,"body_names":["Slug","Spare"]});
+    run(&mut s, "solid.extrude", cut);
+    run(&mut s, "solid.move", json!({"bodies":["Slug"],"translate":[0,0,30]}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let state = s.model.state();
+    let names: Vec<(&str, u64)> = state.bodies.iter().map(|b| (b.name.as_str(), b.component)).collect();
+    let slug = state.body("Slug (2)").unwrap_or_else(|| panic!("the copy's kept material is `Slug (2)`: {names:?}"));
+    assert_eq!(slug.component, new, "{names:?}");
+    let m = solidcraft_kernel::measure(&slug.body).unwrap();
+    near(m.volume, 40.0);
+    near(m.centroid.z, 35.0);
+    assert_eq!(names.len(), 4, "{names:?}");
+    let core = s.doc.features.iter().find(|f| f.component == new && f.keep_removed).unwrap();
+    // A name kept for more material than the cut keeps now is the copy's own too.
+    assert_eq!(core.kept_names, ["Slug (2)", "Spare (2)"]);
+    assert!(core.body_names.is_empty(), "{:?}", core.body_names);
+}
+
 /// A copy made by Paste New asks for its own bodies' names, not its source's: with a
 /// configuration that suppresses the source and not the copy, the copy keeps `Plate (2)`, which
 /// the copied features after it use, instead of taking `Plate` from the suppressed source.

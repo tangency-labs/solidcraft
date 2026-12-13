@@ -1020,6 +1020,29 @@ impl HeldBody for Loopback {
         Some(m.map(|m| solidcraft_kernel_api::HeldMass { volume: m.volume, area: m.area, centroid: m.centroid.into() }).map_err(BackendError::from))
     }
 
+    fn face_line_hit(&self, face: u64, through: [f64; 3], direction: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        // solidcore's meeting on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        Some(self.body.face_line_hit(face, v(through), v(direction)).map(|hit| hit.map(|p| [p.x, p.y, p.z])).map_err(BackendError::from))
+    }
+
+    fn face_square_level(
+        &self,
+        face: u64,
+        direction: [f64; 3],
+        origin: [f64; 3],
+    ) -> Option<Result<Option<solidcraft_kernel_api::SquareFaceLevel>, BackendError>> {
+        // solidcore's answer on its own body; ids are its record's indices.
+        let Ok(face) = usize::try_from(face) else {
+            return Some(Err(BackendError::Invalid(format!("no face {face}"))));
+        };
+        let v = |a: [f64; 3]| solidcore_record::Vec3::new(a[0], a[1], a[2]);
+        Some(self.body.face_square_level(face, v(direction), v(origin)).map_err(BackendError::from))
+    }
+
     fn face_area(&self, face: u64, accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
         // solidcore's integration on its own body; ids are its record's indices.
         let Ok(face) = usize::try_from(face) else {
@@ -1483,6 +1506,36 @@ mod tests {
             assert_eq!(held.sketch_plane_of_face(f), want, "face {f}");
         }
         assert_eq!(flat, rounded.face_count() - 1, "every face but the round");
+        assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
+    }
+
+    /// A held body's faces met by a line and its faces square to a direction are its kernel's
+    /// answers ([`HeldBody::face_line_hit`], [`HeldBody::face_square_level`]), the same as
+    /// solidcore's on its own body, with no record made: every face of a drilled box, met by
+    /// lines through the hole's axis and off it, along each axis, and its levels along each axis.
+    #[test]
+    fn a_held_bodys_line_meetings_and_square_levels_are_its_kernels_with_no_record() {
+        let rod = crate::cylinder(Vec3::new(5.0, 5.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 40.0).unwrap();
+        let drilled = crate::boolean(&boxed(), &rod, crate::BoolOp::Cut).unwrap().unwrap();
+        let held = hold(drilled.clone());
+        let axes = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let (mut hits, mut square) = (0, 0);
+        for f in 0..drilled.face_count() {
+            for through in [Vec3::new(5.0, 5.0, 3.0), Vec3::new(1.5, 2.5, 3.5), Vec3::new(7.0, 5.0, 10.0)] {
+                for d in axes {
+                    let want = drilled.face_line_hit(f, through, d).unwrap();
+                    hits += usize::from(want.is_some());
+                    let bits = |p: Option<Vec3>| p.map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+                    assert_eq!(bits(held.face_line_hit(f, through, d).unwrap()), bits(want), "face {f} through {through:?} along {d:?}");
+                }
+            }
+            for d in axes {
+                let want = drilled.face_square_level(f, d, Vec3::new(1.0, 2.0, 3.0)).unwrap();
+                square += usize::from(want.is_some());
+                assert_eq!(held.face_square_level(f, d, Vec3::new(1.0, 2.0, 3.0)).unwrap(), want, "face {f} along {d:?}");
+            }
+        }
+        assert!(hits > 0 && square > 0, "some lines meet faces ({hits}) and some faces are square ({square})");
         assert_eq!(held.held_record_reads(), Some((false, 0)), "{:?}", crate::record_reads().sites);
     }
 

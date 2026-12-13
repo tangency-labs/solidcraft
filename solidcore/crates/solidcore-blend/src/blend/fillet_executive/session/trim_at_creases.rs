@@ -1833,6 +1833,8 @@ impl SessionObjects<'_> {
                     &mut faces,
                     &end_surface,
                     continued,
+                    // (#24779) several pieces only for the concave overflow trim's chamfers
+                    executive.took_concave_overflow_trim && !executive.roll_over_pass,
                     vertex_point,
                     edge_mid,
                     solver_tol,
@@ -2579,7 +2581,9 @@ impl FilletSession<'_> {
                 for &(rim, wall) in crossings {
                     continued_walls.entry(wall).or_default().insert(rim);
                     if let std::collections::btree_map::Entry::Vacant(entry) = cliffs.entry(wall) {
-                        entry.insert(outward_plane(k, self.objects.target, wall)?);
+                        // Not the fork's (#24779): a curved wall (a concave blend's floor
+                        // consumed up to the body's round outline) is judged by its own side
+                        entry.insert(continued_wall_plane(k, self.objects.target, wall)?);
                     }
                 }
             }
@@ -2830,9 +2834,19 @@ impl FilletSession<'_> {
                         "Fillet Error: a corner's face between blends that add and blends that take off material, past their faces or at an open setback, is not built",
                     );
                 }
-                let beyond_cliff = cliffs
-                    .values()
-                    .any(|&(at, outward)| (inner - at).dot(outward) > tol);
+                let mut beyond_cliff = false;
+                for (&wall, plane) in &cliffs {
+                    beyond_cliff = match *plane {
+                        Some((at, outward)) => (inner - at).dot(outward) > tol,
+                        None => {
+                            outward_face_side(k, self.objects.target, wall, inner, tol)?
+                                == Some(crate::query::continuity::FaceSide::Front)
+                        }
+                    };
+                    if beyond_cliff {
+                        break;
+                    }
+                }
                 let mut inside_obstacle = false;
                 for &wall in &obstacle_walls {
                     if outward_face_side(k, self.objects.target, wall, inner, tol)?
@@ -2992,7 +3006,7 @@ impl FilletSession<'_> {
                     blended_edges,
                     tol,
                     rim,
-                    rim.is_none() && all_obstacle_walls.contains(&f),
+                    rim.is_some() || all_obstacle_walls.contains(&f),
                 )? {
                     ExtendOutcome::Refused(why) => {
                         // the fork's NoteFitOnFace(f) (49f393d, WR-696)
@@ -3657,6 +3671,21 @@ fn curved_obstacle_walls_for_sheet_face(
         }
     }
     Ok(walls)
+}
+
+/// The plane of a continued cliff wall with its normal facing the body's exterior
+/// ([`outward_plane`]), or `None` for a wall that is not planar (not the fork's, #24779),
+/// whose side the trim judges with [`outward_face_side`].
+///
+/// # Errors
+/// Those of [`outward_plane`] other than a wall that is not planar.
+fn continued_wall_plane(k: &Kernel, b: &Brep, wall: FaceId) -> Result<Option<(Point3, Vec3)>> {
+    let surface =
+        face::p2::surface(b, wall)?.ok_or_else(|| input_missing(OverflowInput::FaceSurface))?;
+    if plane_of(k, surface)?.is_none() {
+        return Ok(None);
+    }
+    outward_plane(k, b, wall).map(Some)
 }
 
 /// Side of `point` relative to `wall`'s outward faceuse (`Front` = air/outward, `Back` =
