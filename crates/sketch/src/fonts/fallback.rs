@@ -298,10 +298,7 @@ pub const DEVANAGARI: Candidates = &[
     ),
     // macOS
     ("Kohinoor Devanagari", &["/System/Library/Fonts/Kohinoor.ttc"]),
-    (
-        "Devanagari Sangam MN",
-        &["/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc", "/System/Library/Fonts/Devanagari Sangam MN.ttc"],
-    ),
+    ("Devanagari Sangam MN", &["/System/Library/Fonts/Supplemental/Devanagari Sangam MN.ttc", "/System/Library/Fonts/Devanagari Sangam MN.ttc"]),
     ("Devanagari MT", &["/System/Library/Fonts/Supplemental/DevanagariMT.ttc"]),
     ("Noto Sans Devanagari", &["/Library/Fonts/NotoSansDevanagari-Regular.ttf"]),
     // Linux

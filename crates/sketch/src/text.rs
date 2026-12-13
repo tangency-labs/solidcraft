@@ -675,14 +675,10 @@ fn font_spans(
                         && let Some((last_span, last_face)) = spans.last_mut()
                         && *last_face == 0
                         && let Some(seq) = line.get(last_span.clone())
-                        && let Some((base_rel, _)) =
-                            seq.char_indices().rev().find(|(_, c)| unicode_bidi::bidi_class(*c) != NSM)
+                        && let Some((base_rel, _)) = seq.char_indices().rev().find(|(_, c)| unicode_bidi::bidi_class(*c) != NSM)
                     {
                         let seq_start = last_span.start + base_rel;
-                        if line
-                            .get(seq_start..last_span.end)
-                            .is_some_and(|s| s.chars().all(|c| has(fb, c)))
-                        {
+                        if line.get(seq_start..last_span.end).is_some_and(|s| s.chars().all(|c| has(fb, c))) {
                             let end = last_span.end;
                             if seq_start > last_span.start {
                                 last_span.end = seq_start;
@@ -847,11 +843,7 @@ fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) 
 }
 
 /// Resolve installed fallback faces for `lacking` characters in `dirs`, applying nearest bold/italic style.
-fn sketch_fallback_faces(
-    dirs: &[PathBuf],
-    lacking: &BTreeSet<char>,
-    style: &TextStyle,
-) -> (Vec<FontData>, HashMap<char, usize>) {
+fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &TextStyle) -> (Vec<FontData>, HashMap<char, usize>) {
     let (mut others, mut found) = (Vec::new(), HashMap::new());
     if lacking.is_empty() {
         return (others, found);
@@ -920,18 +912,17 @@ pub(crate) fn lay_text_in(
             font_spans(line, &faces, &found, false).is_ok_and(|spans| {
                 spans.iter().any(|(span, face)| {
                     *face == 0
-                        && line.get(span.clone()).is_some_and(|s| {
-                            s.chars().any(|ch| is_complex_script(ch) && !metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty())
-                        })
+                        && line
+                            .get(span.clone())
+                            .is_some_and(|s| s.chars().any(|ch| is_complex_script(ch) && !metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty()))
                 })
             })
         });
     }
     let own_em = f64::from(metrics.units_per_em());
     let scales: Vec<f64> = faces.iter().map(|f| k * own_em / f64::from(f.units_per_em())).collect();
-    let shears: Vec<f64> = std::iter::once(shear)
-        .chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 }))
-        .collect();
+    let shears: Vec<f64> =
+        std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
 
     let mut out = Vec::new();
     for (row, line) in text.split('\n').enumerate() {
@@ -939,8 +930,7 @@ pub(crate) fn lay_text_in(
         let laid = if found.is_empty() {
             metrics.laid_out(line, k)
         } else {
-            mixed_line(line, &faces, &found, &scales, None, false)
-                .map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))?
+            mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))?
         };
         let start = style.align.start(laid.width);
         for run in &laid.runs {
@@ -963,14 +953,8 @@ pub(crate) fn lay_text_in(
                     let (gx, gy) = (f64::from(gx) * face_scale, f64::from(gy) * face_scale);
                     origin + dir * (gx + gy * face_shear) + up * (gy + rise)
                 });
-                let mut ob = Outline {
-                    replacements: Vec::new(),
-                    loops: Vec::new(),
-                    start: origin,
-                    cur: origin,
-                    noise: height * GLYPH_NOISE_FRACTION,
-                    map,
-                };
+                let mut ob =
+                    Outline { replacements: Vec::new(), loops: Vec::new(), start: origin, cur: origin, noise: height * GLYPH_NOISE_FRACTION, map };
                 let _ = face_metrics.face.outline_glyph(gid, &mut ob);
                 ob.finish();
                 out.extend(ob.loops.iter().flatten().filter_map(LinkGeom::from_seg));

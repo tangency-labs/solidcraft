@@ -673,10 +673,7 @@ fn hindi_and_indic_conjuncts_shape_with_harfrust() {
 
 #[test]
 fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
-    let dev_font = build_font(
-        "Fallback Devanagari",
-        &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] }],
-    );
+    let dev_font = build_font("Fallback Devanagari", &[Glyph { ch: '\u{0915}', advance: 700, contours: vec![block(100, 0, 600, 700)] }]);
     let folder = Folder::new("indic-fallback");
     std::fs::write(folder.0.join("dev.ttf"), dev_font).unwrap();
     let dirs = std::slice::from_ref(&folder.0);
@@ -724,9 +721,18 @@ fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
     let seq_dir = Folder::new("indic-seq-fallback");
     std::fs::write(seq_dir.0.join("seq.ttf"), seq_font).unwrap();
     let base_data = font_data(Some(&base_path.to_string_lossy())).unwrap();
-    let (seq_geom, unresolved) =
-        crate::text::lay_text_in(std::slice::from_ref(&seq_dir.0), &base_data, false, "\u{0915}\u{094D}", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None)
-            .unwrap();
+    let (seq_geom, unresolved) = crate::text::lay_text_in(
+        std::slice::from_ref(&seq_dir.0),
+        &base_data,
+        false,
+        "\u{0915}\u{094D}",
+        Vec2::ZERO,
+        10.0,
+        0.0,
+        &TextStyle::default(),
+        None,
+    )
+    .unwrap();
     assert!(!unresolved, "combining sequence moved to fallback that covers both base and mark");
     assert_eq!(seq_geom.len(), 8, "both base and mark outlined from fallback");
 }
