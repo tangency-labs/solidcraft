@@ -479,3 +479,36 @@ fn a_boxs_fillets_and_holes_sizes_come_in() {
     let read = added(&mut s, &second);
     assert!(read.len() == 1 && read[0].0 == "Height" && near(read[0].1, 10.0), "{second}");
 }
+
+/// The shaft of #29388: a cylinder 40 across and 100 tall with a hole 20 across in its top.
+fn shaft() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 40, "height": 100, "operation": "new_body", "name": "Shaft"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 100], "diameter": 20, "name": "Bore"}));
+    s
+}
+
+/// #29388: a turned part of primitives brings in its own dimensions. On the shaft's front view its
+/// radius comes in as the diameter between its silhouettes (40), its height between its caps (100)
+/// and the hole's diameter between its wall's silhouettes (20); on its top view the radius and the
+/// hole's diameter come in as radial dimensions of their circles (20 and 20), and the height can't
+/// be measured there.
+#[test]
+fn a_cylinders_and_its_holes_sizes_come_in() {
+    let mut s = shaft();
+    let front = view(&mut s, json!("front"), [120.0, 150.0]);
+    let reply = brought(&mut s, &front, json!({}));
+    let read = added(&mut s, &reply);
+    let names: Vec<&str> = read.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Radius", "Height", "Diameter"], "{reply}");
+    assert!(read.iter().zip([40.0, 100.0, 20.0]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
+
+    let mut s = shaft();
+    let top = view(&mut s, json!("top"), [120.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let read = added(&mut s, &reply);
+    let names: Vec<&str> = read.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["Radius", "Diameter"], "{reply}");
+    assert!(read.iter().zip([20.0, 20.0]).all(|((_, r), e)| near(*r, e)), "{read:?} {reply}");
+    assert_eq!(skipped_for(&reply, "unmeasurable"), ["Height"], "{reply}");
+}

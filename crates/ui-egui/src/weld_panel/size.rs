@@ -86,7 +86,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState) {
                 SizeFigure::Tack
             }
             WeldType::Edge => {
-                rows.push(SizeRow { name: "w", value: &mut values.w, hint: None });
+                rows.push(SizeRow { name: "w", value: &mut values.w, hint: Some("ui.weld.size.edge_width") });
                 SizeFigure::Edge
             }
             WeldType::Seam => {

@@ -3,7 +3,10 @@
 //! band's room built over the face's far edge, and one whose balls fold refused, alike by each
 //! variable-round call; rounds on a slot's walls in a revolved body refused where they would run
 //! off the wall (#18506); a chain round that would roll onto a round its end face misses refused,
-//! naming the size that builds (T-4583).
+//! naming the size that builds (T-4583); a crease round too large for the narrow strip of an
+//! earlier round refused naming the size that builds, its sizing's work bounded
+//! (solidcore#3553); a boss's foot round running past the block's rim, trimmed by the block's
+//! side continued (owner 2026-12-06: overflow builds).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 
 mod common;
@@ -477,4 +480,180 @@ fn a_chain_round_that_rolls_onto_a_round_its_end_face_misses_names_the_size_that
         named.push(size);
     }
     builds(named[0]);
+}
+
+/// solidcore#3553 (the shape of #26589): a 20 x 40 x 3 plate with 2 mm plan corners, its top
+/// edge rounded 1 (cylinders along the sides, tori at the corners), then cut flat at z 2.4; with
+/// `holes`, fifteen holes of radius 1 through it, x = -3, 0, 3 and y = -12 to 12 by 6. The
+/// crease between the flat top and the narrow strip of the r 1 round left below it (z 2.0 to
+/// 2.4) lies 9 + sqrt(1 - 0.4^2) = 9.9165 from the plate's middle along the long sides. Along
+/// those sides its round fits only while the ball touching the top at z 2.4 touches the strip
+/// above its lower edge: r <= 0.4. The holes' rims are edges of the top face at least 5 from
+/// the crease.
+fn plate_with_cut_round_top(holes: bool) -> Body {
+    let b = make_box([-10.0, -20.0, 0.0], [20.0, 40.0, 3.0]).unwrap();
+    let uprights = [
+        [10.0, 20.0, 1.5],
+        [-10.0, 20.0, 1.5],
+        [-10.0, -20.0, 1.5],
+        [10.0, -20.0, 1.5],
+    ];
+    let edges = pick::edges(&b, &uprights, 1e-3).unwrap().unwrap();
+    blend(&b, Blend::Round, &edges, &[2.0; 4], &[], Corners::Filled).unwrap();
+    let d = std::f64::consts::SQRT_2;
+    let top = [
+        [0.0, 20.0, 3.0],
+        [0.0, -20.0, 3.0],
+        [10.0, 0.0, 3.0],
+        [-10.0, 0.0, 3.0],
+        [8.0 + d, 18.0 + d, 3.0],
+        [-8.0 - d, 18.0 + d, 3.0],
+        [-8.0 - d, -18.0 - d, 3.0],
+        [8.0 + d, -18.0 - d, 3.0],
+    ];
+    let edges = pick::edges(&b, &top, 1e-3).unwrap().unwrap();
+    blend(&b, Blend::Round, &edges, &[1.0; 8], &[], Corners::Filled).unwrap();
+    let cut = make_box([-15.0, -25.0, 0.0], [30.0, 50.0, 2.4]).unwrap();
+    let mut b = boolean::boolean(b, cut, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    if holes {
+        for x in [-3.0, 0.0, 3.0] {
+            for y in [-12.0, -6.0, 0.0, 6.0, 12.0] {
+                let hole = make_cylinder([x, y, -1.0], 1.0, 5.0).unwrap();
+                b = boolean::boolean(b, hole, BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+    }
+    b
+}
+
+/// The crease's loop (its four straight edges and four arcs) on [`plate_with_cut_round_top`]
+/// rounded `r`.
+fn round_the_crease(b: &Body, r: f64) -> Result<Blended> {
+    let x = 9.0 + det::sqrt(1.0 - 0.16);
+    let d = (1.0 + det::sqrt(1.0 - 0.16)) * std::f64::consts::FRAC_1_SQRT_2;
+    let picked = [
+        [x, 0.0, 2.4],
+        [-x, 0.0, 2.4],
+        [0.0, x + 10.0, 2.4],
+        [0.0, -x - 10.0, 2.4],
+        [8.0 + d, 18.0 + d, 2.4],
+        [-8.0 - d, 18.0 + d, 2.4],
+        [-8.0 - d, -18.0 - d, 2.4],
+        [8.0 + d, -18.0 - d, 2.4],
+    ];
+    let edges = pick::edges(b, &picked, 1e-3).unwrap().unwrap();
+    assert_eq!(edges.len(), 8, "r {r}");
+    blend(b, Blend::Round, &edges, &[r; 8], &[], Corners::Filled)
+}
+
+/// The crease round of `r` on [`plate_with_cut_round_top`] (with or without `holes`), refused
+/// as larger than its faces, its rail leaving the face it rolls on: the size it names and the
+/// polls the refusal made (counted by its token), after checking it left the body untouched.
+fn crease_refused(holes: bool, r: f64) -> (f64, u64) {
+    let b = plate_with_cut_round_top(holes);
+    let before = b.volume(1e-12).unwrap();
+    let counted = cancel::CancelToken::after_polls(u64::MAX);
+    // the kernel's refusal alone: the one blend of its estimate a refusal then builds is not
+    // the search this counts
+    let refused = cancel::within(&counted, || {
+        with_estimated_sizes(|| round_the_crease(&b, r))
+    });
+    let size = match refused {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        }) => size,
+        other => panic!("holes {holes}: not the sized refusal: {other:?}"),
+    };
+    assert_eq!(b.volume(1e-12).unwrap().to_bits(), before.to_bits());
+    (size, counted.polls().unwrap())
+}
+
+/// solidcore#3553: the crease round too large for the strip is refused as larger than its
+/// faces, naming a size below the sides' 0.4 at which the round builds. Sizing it looks, at
+/// points along each edge of the faces the rounds roll on, for the ball through each that
+/// touches the other face, each step of that search a drop polling the kernel. The holes' rims
+/// lie further from the strip than any ball up to twice the radius reaches: at their points the
+/// search stops after one drop, where it made 34 (on a free-form part each a global solve: the
+/// refusal of T-5013 spent 25 s in them). The holes are the same
+/// refusal with fifteen more rims on the face the rounds roll on; the polls they add, counted
+/// (never timed), are bounded at about twice what they add now, 107 a hole; they added 573 a
+/// hole before.
+#[test]
+fn a_crease_round_too_large_for_a_narrow_strip_is_refused_with_few_polls() {
+    all_fixes();
+    let (size, plain) = crease_refused(false, 0.5);
+    let (on_perforated, polls) = crease_refused(true, 0.5);
+    assert!(size > 0.0 && size < 0.4, "{size}");
+    assert_eq!(on_perforated.to_bits(), size.to_bits());
+    assert!(
+        polls <= plain + 15 * 250,
+        "the holes added {} polls to the refusal",
+        polls.saturating_sub(plain)
+    );
+    for holes in [false, true] {
+        let b = plate_with_cut_round_top(holes);
+        let before = b.volume(1e-12).unwrap();
+        round_the_crease(&b, size).unwrap();
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "holes {holes}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "holes {holes}");
+        assert!(b.volume(1e-12).unwrap() < before, "holes {holes}");
+    }
+}
+
+/// A 40 x 60 x 20 block with a boss of radius 2.5 and height 10 on its top, centred 4 in from
+/// its +x side and 4.5 from its -y side (SolidCraft T-823's part).
+fn boss_near_the_rim() -> Body {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    built(|k| {
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 60.0, 20.0)?;
+        let boss = create_cylinder(k, Vec3::new(36.0, 4.5, 20.0), 2.5, 10.0)?;
+        boolean_union(k, block, boss)
+    })
+}
+
+/// Owner 2026-12-06 (overflow builds): the boss's foot round rolls on the top out
+/// to 2.5 + r from the axis, past the +x side's rim (4 from the axis) and, at r 4, past the -y
+/// side's too (4.5 from it). The round keeps its surface, and each side, a plane, is continued
+/// up into the void to trim it: the whole ring less what lies past the sides. Pappus: the ring
+/// adds 2 pi A (2.5 + c r), A = (1 - pi/4) r^2 its section, c = (10 - 3 pi) / (3 (4 - pi)) its
+/// centroid's offset from the foot over r. What lies past the sides is the integral over rho of
+/// the section's height at rho, r - sqrt(r^2 - (rho - 2.5 - r)^2), times rho and the angle of
+/// the circle of radius rho past them, 2 acos(4 / rho) + 2 acos(4.5 / rho) less the arc past
+/// both, by quadrature (4e5 midpoints): 0.019653711339 at r 2 (past x = 40 only) and
+/// 4.564410213605 at r 4. Before, the kernel refused both as a concave overflow.
+#[test]
+fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    for (r, past_the_sides) in [(2.0, 0.019_653_711_339), (4.0, 4.564_410_213_605)] {
+        let b = boss_near_the_rim();
+        let base = volume(&b);
+        assert!(rel(base, 48_000.0 + pi * 2.5 * 2.5 * 10.0) < 1e-9, "{base}");
+        let foot = edge_at(&b, [33.5, 4.5, 20.0]);
+        let ring = 2.0
+            * pi
+            * (1.0 - pi / 4.0)
+            * r
+            * r
+            * (2.5 + (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi)) * r);
+        let want = base + ring - past_the_sides;
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled).unwrap();
+        let v = volume(&b);
+        assert!((v - want).abs() < 1e-6, "r {r}: {v} vs {want}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "r {r}: the rounded body is valid"
+        );
+    }
 }

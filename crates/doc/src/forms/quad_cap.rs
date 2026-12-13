@@ -2,10 +2,10 @@
 use super::{Definition, FittedSource, Placement, convert_source, edge_curve};
 use crate::kernel::history::{EdgeOrigin, FaceOrigin};
 use crate::{DocError, Result, kernel};
+use solidcraft_feature_forms::hierarchy::QuadCapRim;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::fill_iso::{CapSupport, QuadCapPiece, quad_cap_support};
-use solidcraft_geom::subdivision::hierarchy::QuadCapRim;
-use solidcraft_kernel::api::record::brep::Loop;
+use solidcraft_kernel::api::topology::TopoLoop;
 use std::collections::{BTreeMap, BTreeSet};
 
 const CORNERS: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -101,7 +101,8 @@ impl FittedQuadCap {
             }
             CapSupport::PlanarRim(surface) => {
                 let sheet = kernel::nurbs_region_sheet_with_planar_support(&surface, &boundaries)?;
-                if !matches!(sheet.record().faces.as_slice(), [face] if matches!(face.surface, solidcraft_kernel::api::record::brep::Surface::Plane { .. }))
+                if sheet.topology().face_count() != 1
+                    || !matches!(sheet.face_exact(0).map(|face| face.surface), Some(solidcraft_kernel::api::record::brep::Surface::Plane { .. }))
                 {
                     return Err(invalid("quad cap needs a plane bounded by its four source edges"));
                 }
@@ -163,19 +164,22 @@ fn cap_corners(surface: &NurbsSurface) -> Result<[[f64; 3]; 4]> {
 // Planar support changes only the support and pcurves.
 fn cap_edge_sides(sheet: &kernel::Body, surface: &NurbsSurface) -> Result<[usize; 4]> {
     let corners = cap_corners(surface)?;
-    let record = sheet.record();
-    let [face] = record.faces.as_slice() else { return Err(invalid("quad cap needs one source face")) };
-    let [Loop::Edges { edges }] = face.loops.as_slice() else { return Err(invalid("quad cap needs one source wire")) };
+    let topology = sheet.topology();
+    if topology.face_count() != 1 {
+        return Err(invalid("quad cap needs one source face"));
+    }
+    let loops = topology.face_loops(0).unwrap_or_default();
+    let [TopoLoop::Edges(edges)] = loops.as_slice() else { return Err(invalid("quad cap needs one source wire")) };
     let mut sides = [None; 4];
-    for edge_use in edges {
-        let edge = record.edges.get(edge_use.edge as usize).ok_or_else(|| invalid("quad cap lost a source edge"))?;
-        let [a, b] = if edge_use.forward { edge.vertices } else { [edge.vertices[1], edge.vertices[0]] };
-        let a = record.vertices.get(a as usize).ok_or_else(|| invalid("quad cap lost an edge start"))?.point;
-        let b = record.vertices.get(b as usize).ok_or_else(|| invalid("quad cap lost an edge end"))?.point;
+    for &(edge, forward) in edges {
+        let ends = topology.edge_vertices(edge as usize).ok_or_else(|| invalid("quad cap lost a source edge"))?;
+        let [a, b] = if forward { ends } else { [ends[1], ends[0]] };
+        let a: [f64; 3] = sheet.vertex_point(a as usize).ok_or_else(|| invalid("quad cap lost an edge start"))?.into();
+        let b: [f64; 3] = sheet.vertex_point(b as usize).ok_or_else(|| invalid("quad cap lost an edge end"))?.into();
         let side = (0..4)
             .find(|&side| a == corners[side] && b == corners[(side + 1) % 4])
             .ok_or_else(|| invalid("quad cap edge is not a directed source chart side"))?;
-        let slot = sides.get_mut(edge_use.edge as usize).ok_or_else(|| invalid("quad cap lost its source edge slots"))?;
+        let slot = sides.get_mut(edge as usize).ok_or_else(|| invalid("quad cap lost its source edge slots"))?;
         if slot.replace(side).is_some() {
             return Err(invalid("quad cap repeated a source edge"));
         }
@@ -222,11 +226,11 @@ fn check_cap_seams(body: &kernel::Body, owners: &[usize], source_owners: &[usize
 // the four original corners to assign each restricted edge to its source side.
 fn atlas_edge_sides(sheet: &kernel::Body, surface: &NurbsSurface) -> Result<BTreeMap<usize, usize>> {
     let corners = cap_corners(surface)?;
-    let record = sheet.record();
+    let topology = sheet.topology();
     let mut incident = BTreeMap::<u32, Vec<(usize, u32)>>::new();
     let mut count = 0;
-    for (index, edge) in record.edges.iter().enumerate().filter(|(_, edge)| edge.uses.len() == 1) {
-        let [a, b] = edge.vertices;
+    for index in (0..topology.edge_count()).filter(|&edge| topology.edge_uses(edge).is_some_and(|uses| uses.len() == 1)) {
+        let Some([a, b]) = topology.edge_vertices(index) else { continue };
         if a == b {
             return Err(invalid("quad cap atlas perimeter has a closed edge"));
         }
@@ -239,7 +243,7 @@ fn atlas_edge_sides(sheet: &kernel::Body, surface: &NurbsSurface) -> Result<BTre
         if edges.len() != 2 {
             return Err(invalid("quad cap atlas perimeter branches or is open"));
         }
-        let point = record.vertices.get(vertex as usize).ok_or_else(|| invalid("missing quad cap atlas perimeter vertex"))?.point;
+        let point: [f64; 3] = sheet.vertex_point(vertex as usize).ok_or_else(|| invalid("missing quad cap atlas perimeter vertex"))?.into();
         if let Some(index) = corners.iter().position(|&corner| corner == point)
             && anchors[index].replace(vertex).is_some()
         {

@@ -1,5 +1,5 @@
 //! Record-coordinate access to subdivision stencils.
-use solidcore::geom::form_subdivision as kernel;
+use solidcore::form_subdivision as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
@@ -75,6 +75,13 @@ pub fn smooth_limit(
         diagonals.into_iter().map(vec3),
         valence,
     ))
+}
+
+/// The kernel's `star_tangents`.
+pub fn star_tangents(derivatives: &[Vec3]) -> Vec<Vec3> {
+    let derivatives = derivatives.iter().copied().map(vec3).collect::<Vec<_>>();
+    let tangents = kernel::star_tangents(&derivatives).into_iter();
+    tangents.map(record_vec3).collect()
 }
 
 /// Whether a semi-sharp corner's successive values have converged.

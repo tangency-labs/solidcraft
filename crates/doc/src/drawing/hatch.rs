@@ -10,9 +10,9 @@
 
 use std::f64::consts::FRAC_PI_4;
 
+use cad_values::{Region2, Vec2};
 use serde::{Deserialize, Serialize};
-use solidcore_record::profile::line_family::LineFamily;
-use solidcore_record::{Region2, Vec2};
+use solidcraft_kernel::api::record::profile::line_family::LineFamily;
 use solidcraft_kernel::hatch::{MAX_FAMILIES, Mark, clip_line_family};
 
 /// The longest pattern name, in ASCII bytes.

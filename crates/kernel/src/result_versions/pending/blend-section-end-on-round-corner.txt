@@ -1,0 +1,1 @@
+blend: a section two rounds share is trimmed on the second round at its own parameters also where it ends on a corner of that round, so the faces beside it mesh (#29960)

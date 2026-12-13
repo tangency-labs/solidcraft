@@ -5,6 +5,7 @@
 //! the command refuses; then the warnings `joint.drive` and `motion.study` give for values beyond
 //! limits.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -89,7 +90,7 @@ const BAR_INERTIA: f64 = (0.01 * 0.01 + 0.1 * 0.1) / 12.0 + 0.05 * 0.05;
 /// The speed (rad/s) of the bar, let go at 30°, when it reaches `degrees` on the other side of
 /// vertical: ½ I ω² = m g d (cos θ − cos 30°).
 fn bar_speed(degrees: f64) -> f64 {
-    (2.0 * G * 50.0 * (degrees.to_radians().cos() - 30f64.to_radians().cos()) / (BAR_INERTIA * 1e6)).sqrt()
+    (2.0 * G * 50.0 * (degrees.to_radians().det_cos() - 30f64.to_radians().det_cos()) / (BAR_INERTIA * 1e6)).sqrt()
 }
 
 fn swinging_bar(limits: Value) -> Session {
@@ -186,7 +187,7 @@ fn a_compliant_stop_is_pressed_in_by_the_energy_it_stops() {
     let (k, a, v) = (50.0 * 1e3, 1.0, (2.0 * 1000.0 * 50.0_f64).sqrt() * 1e-3);
     let omega = (k / m).sqrt();
     let p0 = m * a / k;
-    let pressed = (p0 + (p0 * p0 + (v / omega).powi(2)).sqrt()) * 1e3;
+    let pressed = (p0 + (p0 * p0 + (v / omega).det_powi(2)).sqrt()) * 1e3;
     near(num(&first["stroke_used"]), pressed, 2e-2, "penetration, mm");
     near(num(&first["peak_force"]), 50.0 * pressed, 2e-2, "peak force, N");
     near(num(&first["arrival_speed"]), v * 1e3, 1e-4, "arrival speed");
@@ -213,7 +214,7 @@ fn a_damper_takes_the_stroke_and_energy_its_force_curve_implies() {
     assert_eq!((hit["element"].as_str(), hit["bound"].as_str(), hit["bottomed_out"].as_bool()), (Some("damper"), Some("max"), Some(false)));
     near(num(&hit["time"]), 0.4, 1e-4, "time");
     near(num(&hit["arrival_speed"]), 400.0, 1e-4, "arrival speed");
-    let stroke = 400.0_f64.powi(2) / (2.0 * 7000.0);
+    let stroke = 400.0_f64.det_powi(2) / (2.0 * 7000.0);
     near(num(&hit["stroke_used"]), stroke, 1e-2, "stroke used, mm");
     near(num(&hit["peak_force"]), f0, 1e-6, "peak force, N");
     near(num(&hit["absorbed_energy_j"]), f0 * stroke * 1e-3, 2e-2, "absorbed energy, J");
@@ -239,7 +240,7 @@ fn a_damper_that_bottoms_out_says_so_and_the_stop_behind_it_takes_the_rest() {
     near(num(&hits[0]["stroke_used"]), 20.0, 1e-6, "stroke used");
     assert_eq!(hits[1]["element"], "end_stop");
     // It leaves the damper at v² = 400² − 2·500·20 → 374.2 mm/s and meets the stop with that.
-    near(num(&hits[1]["arrival_speed"]), (400.0_f64.powi(2) - 2.0 * 500.0 * 20.0).sqrt(), 1e-3, "speed at the stop");
+    near(num(&hits[1]["arrival_speed"]), (400.0_f64.det_powi(2) - 2.0 * 500.0 * 20.0).sqrt(), 1e-3, "speed at the stop");
     assert!(warned(&r, "bottomed out"), "{}", r["warnings"]);
 }
 
@@ -249,7 +250,7 @@ fn damper_capacities_warn_per_impact_and_per_hour() {
     slide(&mut s);
     run(&mut s, "joint.limits", json!({"joint": "Slide", "min": -100, "max": 100}));
     let m = mass(&mut s);
-    let absorbed = 8.0 * m * (400.0_f64.powi(2) / 14000.0) * 1e-3;
+    let absorbed = 8.0 * m * (400.0_f64.det_powi(2) / 14000.0) * 1e-3;
     let with = |caps: Value| {
         let mut damper = json!({"joint": "Slide", "bound": "max", "stroke": 20, "model": "table", "table": [[0, 8.0 * m], [20, 8.0 * m]]});
         for (k, v) in caps.as_object().unwrap_or_else(|| panic!("{caps}")) {

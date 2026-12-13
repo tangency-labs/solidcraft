@@ -1,5 +1,6 @@
 //! The OCCT adapter's row of the kernel support matrix (`docs/kernel-support.md`): every case of
-//! the operations it takes, built through the router on solidcore and on Open CASCADE, graded
+//! the operations it takes, built through the router on solidcore and on Open CASCADE (the
+//! router's choice, `solidcraft_kernel::foreign`), graded
 //! against its closed-form volume and area and by the shared check.
 //!
 //! `cargo run --release -p solidcraft-kernel --features backend-occt --example occt_matrix`
@@ -15,10 +16,11 @@
 //! looser when one of them is larger on Open CASCADE than on solidcore by more than 1e-15 (the
 //! last bits of a double), and is counted again when it is also above 1e-12.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 use std::time::Instant;
 
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::foreign::{self, Kernel};
 use solidcraft_kernel::{Body, BoolOp, Result};
 
@@ -67,20 +69,33 @@ fn piece(b: Result<Vec<Body>>, i: usize) -> Result<Option<Body>> {
     Ok(b?.into_iter().nth(i))
 }
 
+/// The plane through `origin` square to `normal`, its x axis the world x (or y, for a normal near
+/// x) made square to the normal: `None` for a zero normal.
+fn plane_square_to(origin: Vec3, normal: Vec3) -> Option<Plane> {
+    let dot = |a: Vec3, b: Vec3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let unit = |a: Vec3| {
+        let len = dot(a, a).sqrt();
+        (len > 1e-12).then(|| a * (1.0 / len))
+    };
+    let n = unit(normal)?;
+    let along = if n.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) };
+    let x = unit(along - n * dot(along, n))?;
+    let y = Vec3::new(n.y * x.z - n.z * x.y, n.z * x.x - n.x * x.z, n.x * x.y - n.y * x.x);
+    Some(Plane { origin, x, y })
+}
+
 /// A split of `body` by the plane through `origin` square to `normal`.
 fn split(body: Result<Body>, origin: Vec3, normal: Vec3) -> Result<Vec<Body>> {
-    use solidcraft_geom::PlaneGeom as _;
-    let plane = Plane::from_normal(origin, normal).ok_or_else(|| solidcraft_kernel::KernelError::Invalid("no plane".into()))?;
+    let plane = plane_square_to(origin, normal).ok_or_else(|| solidcraft_kernel::KernelError::Invalid("no plane".into()))?;
     solidcraft_kernel::split_body(&body?, &solidcraft_kernel::SplitTool::Plane(plane))
 }
 
 /// A 10 square sheet on XY (with a hole of r 2 in its middle when `holed`), trimmed by the plane
 /// x = 3 (or x = 5 with the hole), keeping the side of x = 9.
 fn trimmed(holed: bool) -> Result<Option<Body>> {
-    use solidcraft_geom::PlaneGeom as _;
     let holes = if holed { vec![Loop2::circle(Vec2::new(5.0, 5.0), 2.0)] } else { vec![] };
     let sheet = solidcraft_kernel::patch_region(&Plane::XY, &Region2 { outer: rect(0.0, 0.0, 10.0, 10.0), holes })?;
-    let plane = Plane::from_normal(v(if holed { 5.0 } else { 3.0 }, 0.0, 0.0), v(1.0, 0.0, 0.0))
+    let plane = plane_square_to(v(if holed { 5.0 } else { 3.0 }, 0.0, 0.0), v(1.0, 0.0, 0.0))
         .ok_or_else(|| solidcraft_kernel::KernelError::Invalid("no plane".into()))?;
     some(solidcraft_kernel::trim_keep(&sheet, &solidcraft_kernel::SplitTool::Plane(plane), solidcraft_kernel::TrimKeep::Side(v(9.0, 5.0, 0.0))))
 }
@@ -398,7 +413,7 @@ fn cases() -> Vec<Case> {
             name: "a side of a 10 cube tilted 0.1 rad in going up from z 0",
             build: || some(solidcraft_kernel::draft(&cube(0.0, 10.0)?, &[v(10.0, 5.0, 5.0)], &Plane::XY, v(0.0, 0.0, 1.0), 0.1)),
             // The cube less a wedge of section 10 · 10 tan(0.1) / 2, 10 deep (area not derived).
-            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.tan(), area: None },
+            answer: Answer::Solid { volume: 1000.0 - 500.0 * 0.1_f64.det_tan(), area: None },
         },
         Case {
             op: "loft",

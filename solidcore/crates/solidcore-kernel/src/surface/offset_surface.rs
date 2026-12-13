@@ -667,6 +667,39 @@ impl OffsetSurface {
         self.singularities
     }
 
+    /// Not upstream (check-once): the content digest of what this offset reads besides its
+    /// base: the distance, whether it may extend its base, its periodicity and singularities,
+    /// and the extension it holds now (pending, else stored; an evaluation past the base's
+    /// domain reads it), through `extension` ([`Surface`]'s content or evaluation digest). The
+    /// caller writes the base. Whether it owns its base says who frees it, not what it is.
+    pub(crate) fn content_head(
+        &self,
+        d: &mut crate::geom::content::Digest,
+        extension: impl FnOnce(&Surface, &mut crate::geom::content::Digest) -> Option<()>,
+    ) -> Option<()> {
+        let Self {
+            offset_distance,
+            allow_extension,
+            owns_surface: _,
+            surface: _,
+            extended_surface: _,
+            pending_extension: _,
+            is_periodic_on_u,
+            is_periodic_on_v,
+            singularities,
+        } = self;
+        d.tag(0x000F_F5E7);
+        d.f64(offset_distance.get());
+        d.bool(*allow_extension);
+        d.hashed(is_periodic_on_u);
+        d.hashed(is_periodic_on_v);
+        d.hashed(singularities);
+        self.with_current_extension(|e| {
+            d.bool(e.is_some());
+            e.map_or(Some(()), |e| extension(e, d))
+        })
+    }
+
     /// `GetMaxAnalyticDomain`: the base surface's.
     ///
     /// # Errors
@@ -3975,6 +4008,54 @@ mod tests {
         let off = offset(1.0);
         let r = off.evaluate(k, Point2::new(0.5, 0.5), 0, 2, flags(true, true));
         assert!(matches!(r, Err(SolidError::InvalidInput { .. })));
+    }
+
+    /// check-once: an offset surface has a content and an evaluation digest, so an edge's gap
+    /// to a face on it is sampled once and the body check keeps the face clean: the same for its
+    /// copy, another for another distance, base or extension.
+    #[test]
+    fn an_offset_surface_has_a_digest() {
+        use crate::geom::content::{Content, Digest};
+        let k = Kernel::default();
+        let content = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let eval = |s: &Surface| {
+            let mut d = Digest::new();
+            s.eval_content(&mut d).map(|()| d.finish())
+        };
+        let a = Surface::from(offset(2.0));
+        assert!(content(&a).is_some(), "an offset of a plane has a digest");
+        assert!(eval(&a).is_some(), "and an evaluation digest");
+        assert_eq!(content(&a), content(&a.clone()), "its copy has the same");
+        assert_eq!(eval(&a), eval(&a.clone()));
+        let other = Surface::from(offset(3.0));
+        assert_ne!(content(&a), content(&other), "another distance");
+        assert_ne!(eval(&a), eval(&other));
+        let moved = Surface::from(
+            OffsetSurface::new(
+                &k,
+                2.0,
+                Surface::from(Plane::new(
+                    Vec3::new(0.0, 0.0, 1.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    Vec2::new(1.0, 1.0),
+                    &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                )),
+                true,
+                crate::geom::extent2d::SS_NONE,
+            )
+            .unwrap(),
+        );
+        assert_ne!(content(&a), content(&moved), "another base");
+        assert_ne!(eval(&a), eval(&moved));
+        let extended = offset(2.0);
+        extended.pending_extension.set(Some(Box::new(plane())));
+        let extended = Surface::from(extended);
+        assert_ne!(content(&a), content(&extended), "another extension");
+        assert_ne!(eval(&a), eval(&extended));
     }
 
     #[test]

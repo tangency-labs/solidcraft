@@ -1,0 +1,5 @@
+{
+  "issue": "tangency-labs/solidcraft#24512",
+  "reason": "obstacle N: an end 1e-4 rad off tangent is still taken as a tangent end, its rib fails at the hyperbola's knee, and ops reports it as 'a face beside its edge narrows to a point ... no fillet of any size fits there'",
+  "fails": "call 5 (blend_dropping) refused: a face beside the blend's edge narrows to a point at (26.837, 32.308, 2.000), where the edge touches another edge of that face tangentially, so no blend of any size fits there"
+}

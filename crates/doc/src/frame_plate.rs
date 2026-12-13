@@ -1,9 +1,10 @@
 //! Mounting plates: a perforated planar profile extruded as a separate fabrication body.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 
+use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::expr::{Kind, Value};
@@ -19,11 +20,16 @@ pub struct PlateMember {
 }
 
 /// The frame member line whose face supports a plate, so frame edits move it with that member;
-/// `None` when the face does not come from a Frame Member.
+/// `None` when the face does not belong to a body directly produced by a Frame Member (such as a
+/// plain solid or a patterned copy of a member).
 pub fn plate_member(doc: &Document, state: &ModelState, plane: &crate::PlaneRef) -> Result<Option<PlateMember>> {
     let anchor = crate::face_anchor::plane_face_anchor(plane).ok_or_else(|| invalid("plate support needs a persistent face"))?;
     let source = doc.feature(anchor.target.origin_feature).ok_or_else(|| invalid("plate support producer no longer exists"))?;
     if !matches!(&source.kind, FeatureKind::FrameMember { .. }) {
+        return Ok(None);
+    }
+    let body = state.body(&anchor.target.body).ok_or_else(|| invalid("plate support body no longer exists"))?;
+    if body.feature != source.id {
         return Ok(None);
     }
     let line = crate::frame::member_of_body(doc, state, source, &anchor.target.body)?
@@ -119,7 +125,7 @@ pub fn plate_region(shape: &PlateShape, holes: &PlateHoles, mut length: impl FnM
             let centres = (0..*count)
                 .map(|i| {
                     let a = angle + std::f64::consts::TAU * f64::from(i) / f64::from(*count);
-                    Vec2::new(a.cos() * r, a.sin() * r)
+                    Vec2::new(a.det_cos() * r, a.det_sin() * r)
                 })
                 .collect();
             (d, centres)
@@ -191,7 +197,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     let z = plate_length(length(offset)?, false)?;
     let (dx, dy) = (plate_length(length(x_offset)?, false)?, plate_length(length(y_offset)?, false)?);
     let support = support_plane(doc, f, st, plane, member)?;
-    let (s, c) = turn.sin_cos();
+    let (s, c) = turn.det_sin_cos();
     let plane = Plane::new(support.origin + support.x * dx + support.y * dy, support.x * c + support.y * s, support.y * c - support.x * s)
         .ok_or_else(|| invalid("plate plane is degenerate"))?;
     let mut bodies = solidcraft_kernel::extrude(&plane, &[region], z, z + t)?;

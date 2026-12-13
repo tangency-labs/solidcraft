@@ -11,7 +11,7 @@
 //! layout, which `drawing.note.inspect` answers with. A view's label is set the same way, without
 //! a leader ([`label_group`]).
 
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::Status;
 use solidcraft_doc::drawing::note::{Note, Resolved};
@@ -107,14 +107,26 @@ fn box_centre(note: &Note, half: Vec2) -> Vec2 {
     Vec2::new(note.at[0] + reach, note.at[1])
 }
 
-/// The height of a view label's capitals: the ISO 3098 height after a dimension's.
-const LABEL_MM: f64 = 5.0;
+/// The height of a view label's capitals for ISO drawings: the ISO 3098-2 height after a
+/// dimension's (at least 3.5 mm).
+pub(crate) const ISO_LABEL_MM: f64 = 5.0;
+/// The height of a view or section label's capitals for ASME drawings (ASME Y14.2-2014 Table 1:
+/// at least 6 mm / 0.24 in on every sheet size).
+pub(crate) const ASME_LABEL_MM: f64 = 6.0;
 
-/// View `view`'s label reading `text` (#13044), set as a note's text is, its capitals [`LABEL_MM`]
+/// The capital height of a view or detail label for `standard`.
+pub(crate) fn label_cap_mm(standard: solidcraft_geom::gdt::Standard) -> f64 {
+    match standard {
+        solidcraft_geom::gdt::Standard::Iso1101_2017Iso5459_2024 => ISO_LABEL_MM,
+        solidcraft_geom::gdt::Standard::AsmeY14_5_2018 => ASME_LABEL_MM,
+    }
+}
+
+/// View `view`'s label reading `text` (#13044), set as a note's text is, its capitals `cap_mm`
 /// high, centred on the origin for the scene to place by its view: its group, and half its size.
-pub fn label_group(view: u64, text: &str, lettering: &PaperFonts) -> (OnPaper, Vec2) {
-    let text = Text::set(Some(text), LABEL_MM, lettering, &TextStyle::default());
-    let items = placed(text.runs, text.half, LABEL_MM, Vec2::ZERO, Vec2::X).collect();
+pub fn label_group(view: u64, text: &str, cap_mm: f64, lettering: &PaperFonts) -> (OnPaper, Vec2) {
+    let text = Text::set(Some(text), cap_mm, lettering, &TextStyle::default());
+    let items = placed(text.runs, text.half, cap_mm, Vec2::ZERO, Vec2::X).collect();
     let group = Group { object: view, kind: ObjectKind::ViewLabel, items };
     (OnPaper { group, fonts: text.fonts, why: text.why, pending: text.pending, layout: Layout::default() }, text.half)
 }

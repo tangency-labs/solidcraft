@@ -190,7 +190,9 @@ fn release() -> Release {
         "solidcraft-linux-x86_64.flatpak",
         "solidcraft-linux-x86_64.rpm",
         "solidcraft-linux-x86_64.snap",
+        "solidcraft-macos-aarch64.dmg",
         "solidcraft-macos-universal.dmg",
+        "solidcraft-macos-x86_64.dmg",
         "solidcraft-windows-arm64-portable.zip",
         "solidcraft-windows-arm64.msi",
         "solidcraft-windows-x64-portable.zip",
@@ -235,7 +237,8 @@ fn each_installation_gets_its_own_file() {
     // The lone .exe updates from the portable zip (the same app, compressed).
     assert_eq!(name(InstallKind::WindowsExe, "x86_64").as_deref(), Some("solidcraft-windows-x64-portable.zip"));
     assert_eq!(name(InstallKind::WindowsExe, "aarch64").as_deref(), Some("solidcraft-windows-arm64-portable.zip"));
-    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-universal.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-aarch64.dmg"));
+    assert_eq!(name(InstallKind::MacApp("/A.app".into()), "x86_64").as_deref(), Some("solidcraft-macos-x86_64.dmg"));
     assert_eq!(name(InstallKind::Other, "x86_64"), None);
     assert_eq!(name(InstallKind::Deb, "riscv64"), None);
     // Download: the file, or the page when there is none or a package manager updates it.
@@ -265,7 +268,7 @@ fn each_installation_gets_its_own_file() {
 #[test]
 fn release_answers_are_checked() {
     let r = release();
-    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 20));
+    assert_eq!((r.tag.as_str(), r.version(), r.assets.len()), ("v0.10.0", "0.10.0", 22));
     let bad = |v: Value| Release::parse(v.to_string().as_bytes()).is_err();
     assert!(bad(json!({"tag_name": "v0.11.0-rc.1", "prerelease": true})));
     assert!(bad(json!({"tag_name": "v0.11.0", "draft": true})));

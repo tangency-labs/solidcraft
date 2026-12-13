@@ -729,6 +729,20 @@ pub enum EmptyAnswer {
     NoPointWithinTarget,
 }
 
+/// A surface-point solve whose target omissions carry their distance certificate.
+///
+/// A missing certificate does not authorize discarding a candidate: the bound-aware
+/// entry retains it in `solutions`. It is still a surface point, not a proof of a hit
+/// or of the nearest point; callers must check its geometric distance.
+#[derive(Debug, Clone)]
+pub struct BoundedPointSolve<O: Copy> {
+    /// The solutions, including an unproved target omission retained conservatively.
+    pub solutions: SolutionArray<O>,
+    /// A certified lower bound over the whole solve domain, when the target omitted
+    /// every candidate. Every point in that domain is at least this far away.
+    pub dropped_lower_bound: Option<f64>,
+}
+
 impl Surface {
     /// The new global surface-point solve (`GlobalPointSolve_1`).
     ///
@@ -796,6 +810,33 @@ impl Surface {
         requested: SolutionRequested,
         surface_object: Option<O>,
     ) -> Result<(SolutionArray<O>, EmptyAnswer)> {
+        let (solutions, answer, _) = self.global_point_solve_1_outcome(
+            k,
+            domain,
+            op,
+            point,
+            distance_tolerance,
+            target_distance,
+            requested,
+            surface_object,
+        )?;
+        Ok((solutions, answer))
+    }
+
+    /// The ordinary solve and its original omitted candidate. Keeping the candidate
+    /// here changes neither the solve order nor the ordinary API's selected answers.
+    #[allow(clippy::too_many_arguments)]
+    fn global_point_solve_1_outcome<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        op: SolverOperation,
+        point: Point3,
+        distance_tolerance: f64,
+        target_distance: Option<f64>,
+        requested: SolutionRequested,
+        surface_object: Option<O>,
+    ) -> Result<(SolutionArray<O>, EmptyAnswer, Option<Solution<O>>)> {
         let mut solver = SurfPtGlobalSolver::new(
             k,
             self,
@@ -806,9 +847,9 @@ impl Surface {
             target_distance,
             requested,
         )?;
-        let found = solver.solve(k, surface_object)?;
+        let (found, omitted) = solver.solve_with_omitted(k, surface_object)?;
         if !solver.dropped_beyond_target() {
-            return Ok((found, EmptyAnswer::Unproved));
+            return Ok((found, EmptyAnswer::Unproved, None));
         }
         Ok(
             match self.tree_solve_within_target(
@@ -821,11 +862,79 @@ impl Surface {
                 requested,
                 surface_object,
             )? {
-                Some((tree, true)) if tree.is_empty() => (tree, EmptyAnswer::NoPointWithinTarget),
-                Some((tree, _)) => (tree, EmptyAnswer::Unproved),
-                None => (found, EmptyAnswer::Unproved),
+                Some((tree, true)) if tree.is_empty() => {
+                    (tree, EmptyAnswer::NoPointWithinTarget, omitted)
+                }
+                Some((tree, _)) => (tree, EmptyAnswer::Unproved, omitted),
+                None => (found, EmptyAnswer::Unproved, omitted),
             },
         )
+    }
+
+    /// The same global solve with a certified distance bound for target omissions.
+    /// An unsupported or insufficient enclosure retains the original candidate; it
+    /// never turns a failed certificate into an empty answer. No solver is retried.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::global_point_solve_1`] and cancellation during certification.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn global_point_solve_1_bounded<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        domain: &Extent2d,
+        op: SolverOperation,
+        point: Point3,
+        distance_tolerance: f64,
+        target_distance: Option<f64>,
+        requested: SolutionRequested,
+        surface_object: Option<O>,
+    ) -> Result<(BoundedPointSolve<O>, EmptyAnswer)> {
+        let (mut solutions, answer, omitted) = self.global_point_solve_1_outcome(
+            k,
+            domain,
+            op,
+            point,
+            distance_tolerance,
+            target_distance,
+            requested,
+            surface_object,
+        )?;
+        let mut dropped_lower_bound = None;
+        if solutions.is_empty() {
+            if let (Some(mut candidate), Some(target)) = (omitted, target_distance) {
+                let want = target.abs() + distance_tolerance;
+                let lower = crate::surface::distance_bound::surface_solve_distance_lower_bound(
+                    k, self, domain, point, want,
+                )?;
+                if lower.is_some_and(|lower| lower > want) {
+                    dropped_lower_bound = lower;
+                } else {
+                    // A certificate's absence is not evidence that the point is absent.
+                    // Read a fresh point at the retained parameters: even a local solve's
+                    // stale/error output cannot become a geometric hit through this path.
+                    let uv = Point2::new(candidate.start.param(0)?, candidate.start.param(1)?);
+                    candidate.start.solution_value =
+                        with_out_of_bounds_enabled_in_place(self, || {
+                            Ok(self.evaluate_point(k, uv)?.distance(point))
+                        })?;
+                    if !candidate.start.solution_value.is_finite() {
+                        return Err(SolidError::invalid_input(
+                            "surface::surface_point_solve::p3::global_point_solve_1_bounded",
+                            "the retained candidate has no finite geometric distance",
+                        ));
+                    }
+                    solutions.add(&candidate);
+                }
+            }
+        }
+        Ok((
+            BoundedPointSolve {
+                solutions,
+                dropped_lower_bound,
+            },
+            answer,
+        ))
     }
 
     /// The tree solve [`Surface::global_point_solve_1`] answers with when the global

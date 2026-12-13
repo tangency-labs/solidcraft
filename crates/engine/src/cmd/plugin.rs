@@ -104,7 +104,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     .map_err(|e| bad("plugin.inspect", e.to_string()))
 }
 fn install(s: &mut Session, p: &Value) -> Result<Value> {
-    use plugin::install::{InstallError, MAX_ZIP_BYTES, unpack};
+    use plugin::install::{InstallError, read_zip, unpack};
     // Serde also accepts sequences for structs; approvals must use the declared object shape.
     if !p.is_object() {
         return Err(bad("plugin.install", "parameters must be an object"));
@@ -129,9 +129,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         .into());
     }
     let (zip, source): (Vec<u8>, Option<(plugin::github::Source, String)>) = match (p.path.as_deref(), p.url.as_deref()) {
-        (Some(path), None) => {
-            (solidcraft_io::vfs::read(path, MAX_ZIP_BYTES).map_err(|e| crate::EngineError::Other(format!("could not read {path}: {e}")))?, None)
-        }
+        (Some(path), None) => (read_zip(path).map_err(crate::EngineError::Other)?, None),
         (None, Some(_)) if !plugin::install::NETWORK_INSTALLS => return Err(plugin::install::network_install_refused().into()),
         (None, Some(url)) => {
             let source = plugin::github::Source::parse(url)?;

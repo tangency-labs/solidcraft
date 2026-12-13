@@ -116,6 +116,15 @@ pub trait ToolBody {
 
     /// The Endplate Connector's Edit Plate… button and plate preview.
     fn end_plate_preview(&mut self, _app: &mut SolveApp, _k: &mut crate::dialogs_end_plate::EndPlate) {}
+    /// The GD&T fields of a model Datum Feature or Feature Control Frame: the drawing's own editor
+    /// ([`crate::drawing_workspace::gdt::fields`]). Returns the standard picked, when another one was.
+    fn gdt_fields(
+        &mut self,
+        _draft: &mut crate::drawing_workspace::gdt::Draft,
+        _given: &crate::drawing_workspace::gdt::Given<'_>,
+    ) -> Option<&'static str> {
+        None
+    }
 
     fn popup_visible(&mut self, _id: &'static str) {}
     fn start_drag<T: Send + Sync + 'static>(&mut self, _value: T) {}

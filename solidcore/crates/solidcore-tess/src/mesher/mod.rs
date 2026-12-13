@@ -76,6 +76,7 @@ use solidcore::Vec3;
 use solidcore::eval::plan::EvalSurface;
 use solidcore_record::brep::{self, Curve, Loop, Shell};
 
+use crate::tolerance::ToleranceRules;
 use crate::{Result, TessError};
 
 /// The three of a triangle's corners (or sides) read from number `k` on, wrapping round.
@@ -539,7 +540,9 @@ fn plan_with_stations(
                 })
                 .collect();
             let was: Vec<Option<TessError>> = left.clone();
-            let counts: Vec<usize> = nodes.iter().map(|n| n.points.len()).collect();
+            // Each edge's nodes before: an edge whose nodes untangling changes (more of them, or
+            // one moved onto another edge's, see [`touching_nodes`]) has its faces planned again.
+            let before: Vec<Vec<Vec3>> = nodes.iter().map(|n| n.points.clone()).collect();
             let face_boundary = |fi: usize, nodes: &[edges::Nodes]| match (
                 faces.get(fi),
                 evals.get(fi),
@@ -562,7 +565,7 @@ fn plan_with_stations(
                 Some(&moved),
             )?;
             for (e, n) in nodes.iter().enumerate() {
-                if counts.get(e) != Some(&n.points.len()) {
+                if before.get(e).map(Vec::as_slice) != Some(n.points.as_slice()) {
                     // A face left out stays out: its boundary was not built again.
                     for &fi in edge_faces
                         .get(e)
@@ -1313,8 +1316,9 @@ struct Boundary {
 /// such a boundary. The edge segments whose chords cross another of the face (in its loop or
 /// another, see [`tangle::crossing`]) are split at their crossing fractions, on the edge,
 /// so every face of the edge gets the new nodes; the faces of every edge split are checked again,
-/// until no chords cross. Boundaries that still cross after [`MAX_UNTANGLE`] rounds, or would
-/// put more than [`edges::MAX_EDGE_NODES`] on an edge, are an error naming the face and edges.
+/// until no chords cross. Where two curves touch a hair apart, their nodes there are made one
+/// point first (see [`touching_nodes`]). Boundaries that still cross after [`MAX_UNTANGLE`]
+/// rounds, or would put more than [`edges::MAX_EDGE_NODES`] on an edge, are an error naming the face and edges.
 /// `only`: the faces looked at first (every face where `None`); every face of an edge split is
 /// looked at again, whichever it is.
 #[allow(clippy::too_many_arguments)]
@@ -1420,8 +1424,32 @@ fn untangle(
         // midpoint split; evaluating the curve at the event parts its chords directly. The
         // loop may traverse the edge backwards, while edge parameters always increase.
         let faces: Vec<usize> = tangled.iter().map(|(fi, _)| *fi).collect();
-        let split = crossing_parameters(&faces, boundaries, evals, nodes);
         let mut redo: Vec<usize> = Vec::new();
+        // Two curves touching a hair apart become one point first; what still crosses is split
+        // in the next round.
+        let welds = touching_nodes(&faces, boundaries, evals, nodes, tol);
+        let welded = !welds.is_empty();
+        let split = if welds.is_empty() {
+            crossing_parameters(&faces, boundaries, evals, nodes)
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        for ((e, i), to) in welds {
+            let Some(n) = nodes.get_mut(e as usize) else {
+                continue;
+            };
+            if let (Some(slot), Some(&t)) = (n.points.get_mut(i), n.params.get(i)) {
+                *slot = to;
+                if !n.snapped.contains(&t) {
+                    n.snapped.push(t);
+                }
+            }
+            redo.extend(edge_faces.get(e as usize).into_iter().flatten().copied());
+        }
+        // A face whose crossings wait for this round's welds is looked at again in the next.
+        if welded {
+            redo.extend(faces.iter().copied());
+        }
         for (e, ts) in split {
             let Some(slot) = nodes.get_mut(e as usize) else {
                 continue;
@@ -1535,6 +1563,79 @@ fn crossing_parameters(
         split.entry(e).or_default().push(t);
     }
     split
+}
+
+/// The nodes of the faces `faces` where two of their curves touch a hair apart (tangent at one
+/// point, a rounding or a few nanometres off it, as two round holes touching): a node of one edge
+/// on a chord of another (see [`tangle::events`]), within `tol` of that chord's end node.
+/// Splitting the chord there puts a node on the other edge a rounding from that node: one point
+/// in space, two in the face's (u, v), and no triangulation follows both. The two nodes are one
+/// point instead, as where the curves touch exactly: the node of the higher edge (or the one not
+/// at a vertex) takes the other's point, and is marked snapped (see [`edges::snap`]), so the
+/// face's boundary passes that point of its (u, v) twice, a pinch, as at a vertex two loops share.
+/// A node another one takes the point of keeps its own. Each move: (edge, node) and the point.
+fn touching_nodes(
+    faces: &[usize],
+    boundaries: &[Boundary],
+    evals: &[poles::Face],
+    nodes: &[edges::Nodes],
+    tol: f64,
+) -> std::collections::BTreeMap<(u32, usize), Vec3> {
+    let mut faces = faces.to_vec();
+    faces.sort_unstable();
+    let inner = |n: &edges::Nodes, k: usize| k > 0 && k + 1 < n.points.len();
+    // Each move: the node moved, the node whose point it takes, and that point.
+    let mut moves: Vec<((u32, usize), (u32, usize), Vec3)> = Vec::new();
+    for fi in faces {
+        let (Some(fb), Some(s)) = (boundaries.get(fi), evals.get(fi)) else {
+            continue;
+        };
+        for event in tangle::events(s, fb.reach, &fb.loops) {
+            let Some(end) = event.end else { continue };
+            let segment = |(l, k): (usize, usize)| fb.segments.get(l)?.get(k).copied();
+            let (Some((e, j)), Some((oe, oj))) = (segment(event.at), segment(event.other)) else {
+                continue;
+            };
+            let (Some(n), Some(on)) = (nodes.get(e as usize), nodes.get(oe as usize)) else {
+                continue;
+            };
+            let Some(other_start) = fb
+                .loops
+                .get(event.other.0)
+                .and_then(|lp| lp.pts.get(event.other.1))
+            else {
+                continue;
+            };
+            let other_forward = on.points.get(oj as usize) == Some(other_start);
+            let o = oj as usize + if other_forward { end } else { 1 - end };
+            let Some(&q) = on.points.get(o) else { continue };
+            let j = j as usize;
+            let Some((i, p)) = [j, j + 1]
+                .into_iter()
+                .filter_map(|i| n.points.get(i).map(|p| (i, *p)))
+                .min_by(|a, b| a.1.dist(q).total_cmp(&b.1.dist(q)))
+            else {
+                continue;
+            };
+            if e == oe || p == q || !(p.dist(q) <= tol) {
+                continue;
+            }
+            match (inner(n, i), inner(on, o)) {
+                (true, true) if e > oe => moves.push(((e, i), (oe, o), q)),
+                (_, true) => moves.push(((oe, o), (e, i), p)),
+                (true, false) => moves.push(((e, i), (oe, o), q)),
+                (false, false) => {}
+            }
+        }
+    }
+    let from: std::collections::BTreeSet<(u32, usize)> = moves.iter().map(|m| m.0).collect();
+    let mut out = std::collections::BTreeMap::new();
+    for (node, to, point) in moves {
+        if !from.contains(&to) {
+            out.entry(node).or_insert(point);
+        }
+    }
+    out
 }
 
 /// Rounds of [`snap_touches`] before a face that still crosses itself is refused.

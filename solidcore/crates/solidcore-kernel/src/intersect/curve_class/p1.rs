@@ -615,6 +615,10 @@ pub struct CurveClassification<O> {
     /// where it meets a seam or a pole (docs/booleans.md, "Seams and poles"). `None` until
     /// it is set or first read ([`CurveClassification::source_reach_in`]).
     pub(super) source_reach: Option<SourceReach>,
+    /// Not upstream (#13645): the tolerance of the edge the classified curve copies, when
+    /// it is one (a coincident face pair's edge copy). A curve meets an edge of the face
+    /// within the sum of both edges' tolerances.
+    pub(super) source_edge_zone: Option<f64>,
     /// Not upstream: whether the face named here has a seam edge (an edge with the face
     /// on both sides, [`crate::topology::edge::face_on_both_sides`]), as found once by
     /// [`crate::query::face::p2::curve_on_classify_mut_with_seams`] for its run. Read only
@@ -780,6 +784,7 @@ impl<O: ClassObject> CurveClassification<O> {
             doing_fillets: false,
             ok_to_set_tolerance: true,
             source_reach: None,
+            source_edge_zone: None,
             seam_hint: None,
             tangency_partner: None,
             native_material_face: None,
@@ -849,6 +854,7 @@ impl<O: ClassObject> CurveClassification<O> {
             doing_fillets: self.doing_fillets,
             ok_to_set_tolerance: self.ok_to_set_tolerance,
             source_reach: self.source_reach,
+            source_edge_zone: self.source_edge_zone,
             native_material_face: self.native_material_face.map(&mut *f).transpose()?,
             native_foreign_support: self
                 .native_foreign_support
@@ -1203,6 +1209,11 @@ impl<O: ClassObject> CurveClassification<O> {
         matches!(self.seam_hint, Some((h, false)) if self.face == Some(h))
     }
 
+    /// Not upstream (#13645): sets the tolerance of the edge the classified curve copies.
+    pub fn set_source_edge_zone(&mut self, zone: Option<f64>) {
+        self.source_edge_zone = zone;
+    }
+
     /// Not upstream: sets how far across itself the classified curve is known.
     pub fn set_source_reach(&mut self, source_reach: SourceReach) {
         self.source_reach = Some(source_reach);
@@ -1267,6 +1278,14 @@ impl<O: ClassObject> CurveClassification<O> {
         // make assignment
         self.curve = curve;
         self.is_curve_owned = is_curve_owned;
+        self.is_curve_current = true;
+    }
+
+    /// Replaces the curve handle with an identical snapshot copy without invalidating
+    /// retained native-material/support metadata (#28719).
+    pub(crate) fn replace_curve_snapshot(&mut self, curve: O) {
+        self.curve = Some(curve);
+        self.is_curve_owned = false;
         self.is_curve_current = true;
     }
 
@@ -3317,20 +3336,23 @@ fn surface_global_point_solve(
     point: Point3,
 ) -> Result<Option<(f64, Point2)>> {
     let tol = 0.001 * size.length();
-    let solutions = ignored(
-        surface.global_point_solve_point_test_off::<crate::surface::surface::p4::NoObject>(
+    let Some(bounded) = ignored(
+        surface.global_point_solve_point_test_off_bounded::<crate::surface::surface::p4::NoObject>(
             k,
             Some(crate::surface::surface::p4::NoObject),
             &surface.natural_uv_domain_with_nurb(k)?,
-            SolverOperation::Minimize,
             point,
             tol,
-            Some(1.0),
-            SolutionRequested::Single,
+            1.0,
         ),
     )?
-    .unwrap_or_default();
-    Ok(solutions.as_slice().first().map(|s| {
+    else {
+        return Ok(None);
+    };
+    if let Some(lower) = bounded.dropped_lower_bound {
+        check_target_omission(lower, 1.0, tol)?;
+    }
+    Ok(bounded.solutions.as_slice().first().map(|s| {
         (
             s.start.solution_value,
             Point2::new(
@@ -3339,6 +3361,22 @@ fn surface_global_point_solve(
             ),
         )
     }))
+}
+
+/// A checked omission must exclude the caller's entire acceptance band, not just
+/// the target itself. NaN, infinity and a bound on the boundary prove no omission.
+fn check_target_omission(lower: f64, target: f64, tolerance: f64) -> Result<()> {
+    if lower.is_finite() && lower > target.abs() + tolerance {
+        Ok(())
+    } else {
+        Err(SolidError::intersect(
+            OP_GAPS,
+            IntersectFailure::Defect {
+                why:
+                    "a bounded surface solve omitted a candidate without excluding the target band",
+            },
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -3451,5 +3489,62 @@ mod tests {
         assert!(!c.is_referenced(None));
         assert_eq!(object_dimension(Some(v)), 0);
         assert_eq!(object_dimension::<H>(None), 4);
+    }
+
+    #[test]
+    fn a_target_omission_must_exclude_the_whole_acceptance_band() {
+        assert!(check_target_omission(1.25, 1.0, 0.125).is_ok());
+        for lower in [0.0, 1.0, 1.125, f64::NAN, f64::INFINITY] {
+            let error = check_target_omission(lower, 1.0, 0.125).unwrap_err();
+            assert!(error.is_defect(), "{lower}: {error}");
+        }
+        assert!(check_target_omission(1.25, -1.0, 0.125).is_ok());
+    }
+
+    /// All four homogeneous weights are -1. Dividing coordinates by the same
+    /// nonzero weight gives S(u,v)=(u,v,0) exactly, but the positive-weight hull
+    /// certificate deliberately does not support this representation. It cannot
+    /// authorize discarding the real foot at (1/4,1/4,0), distance 2 away.
+    #[test]
+    fn an_uncertified_target_drop_keeps_a_real_surface_gap() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let pw = vec![
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, -1.0),
+                CPoint::new(0.0, -1.0, 0.0, -1.0),
+            ],
+            vec![
+                CPoint::new(-1.0, 0.0, 0.0, -1.0),
+                CPoint::new(-1.0, -1.0, 0.0, -1.0),
+            ],
+        ];
+        let surface = Surface::from(
+            BSplineSurface::from_data(
+                1,
+                1,
+                1,
+                1,
+                3,
+                3,
+                &pw,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let point = Point3::new(0.25, 0.25, 2.0);
+        let solution: Solution<()> = Solution::new();
+        let gaps =
+            get_cci_surface_gaps(&k, point, point, &solution, &[&surface], &[None], 0).unwrap();
+        assert!(gaps.success);
+        assert_eq!(gaps.uv_points.len(), 1);
+        let actual = surface.evaluate_point(&k, gaps.uv_points[0]).unwrap();
+        assert!(actual.distance(Point3::new(0.25, 0.25, 0.0)) < 1e-10);
+        assert!((gaps.curve_surface_gap - actual.distance(point)).abs() < 1e-12);
+        assert!((gaps.curve_surface_gap - 2.0).abs() < 1e-10);
+        // A retained point supplies its distance; its mere existence is not a hit.
+        assert!(gaps.curve_surface_gap > 1.0);
     }
 }

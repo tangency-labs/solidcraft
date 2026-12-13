@@ -2,6 +2,8 @@
 //! behind the parameters dialog — list, add, rename, favourite, comment, users, dependency
 //! graph, CSV/JSON import and export, expression evaluation and autocomplete.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use solidcraft_doc::FeatureKind;
 use solidcraft_doc::expr::{self, Kind};
@@ -462,7 +464,8 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
             return None;
         }
     }
-    let flipped_expr = if expr::references(expr_text).is_empty() { s.doc.design_length(-w).1 } else { format!("-({expr_text})") };
+    let flipped_expr =
+        if expr::references(expr_text).is_empty() { s.doc.design_length(-w).1 } else { format!("-({})", expr::without_formula_marker(expr_text)) };
     if s.doc_mut().change_param(name, &flipped_expr, None, None).is_ok() { Some(flipped_expr) } else { None }
 }
 
@@ -499,11 +502,23 @@ fn construction_offset_hold(sk: &Sketch, kind: &ConstraintKind) -> Vec<usize> {
     }
 }
 
+/// Each parameter's expression by name, read once per change instead of a `Document::param` scan
+/// per dimension (#28857). The first parameter of a name wins, as in `Document::param`.
+fn param_exprs(doc: &solidcraft_doc::Document) -> HashMap<&str, &str> {
+    let mut exprs = HashMap::new();
+    for p in &doc.params {
+        #[cfg(test)]
+        tests::count_param_row();
+        exprs.entry(p.name.as_str()).or_insert(p.expr.as_str());
+    }
+    exprs
+}
+
 /// The points to hold while `name` changes. The first dimension whose parameter is `name` wins,
 /// as it did before, including when that dimension holds nothing. An earlier dimension that only
 /// mentions `name` in its expression is skipped when it holds no points, so it cannot hide that
 /// direct dimension. A construction offset is the expression match that does hold its reference.
-fn held_for_parameter(sketch: &Sketch, doc: &solidcraft_doc::Document, name: &str) -> Option<Vec<usize>> {
+fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) -> Option<Vec<usize>> {
     let mut offset = None;
     for c in sketch.constraints.iter().filter(|c| !c.driven) {
         let Some(param) = c.param.as_deref() else { continue };
@@ -511,7 +526,7 @@ fn held_for_parameter(sketch: &Sketch, doc: &solidcraft_doc::Document, name: &st
             let points = dimension_held_points(sketch, &c.kind);
             return (!points.is_empty()).then_some(points);
         }
-        let mentions = doc.param(param).is_some_and(|p| expr::references(&p.expr).iter().any(|r| r == name));
+        let mentions = exprs.get(param).is_some_and(|e| expr::references(e).iter().any(|r| r == name));
         if !mentions {
             continue;
         }
@@ -534,12 +549,13 @@ fn held_for_parameter(sketch: &Sketch, doc: &solidcraft_doc::Document, name: &st
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
 /// another branch (#4823).
 fn keep_dimension_start(s: &mut Session, name: &str) {
+    let exprs = param_exprs(&s.doc);
     let targets: Vec<(u64, Vec<usize>)> = s
         .doc
         .features
         .iter()
         .filter_map(|f| match &f.kind {
-            FeatureKind::Sketch { sketch, .. } => held_for_parameter(sketch, &s.doc, name).map(|points| (f.id, points)),
+            FeatureKind::Sketch { sketch, .. } => held_for_parameter(sketch, &exprs, name).map(|points| (f.id, points)),
             _ => None,
         })
         .collect();
@@ -954,8 +970,13 @@ fn completions(all: &[solidcraft_doc::ParamRow], text: &str) -> ExprCompletions 
     // the starts of their words; within each, favourites, then user parameters, then the others.
     rows.sort_by_key(|r| (!starts(&r.name), !contains(&r.name), !r.favorite, r.source != "user"));
     for r in rows.into_iter().take(200) {
-        // The completion shows the parameter's own unit, so it reads `display_value`.
-        let v = r.display_value.or(r.value).map(|v| format!("{v:.4} {}", r.unit).trim().to_string()).unwrap_or_else(|| "error".into());
+        // The completion shows the parameter's own unit, so it reads `display_value`; a text
+        // parameter shows its words, quoted (#29737), not a number it has none of.
+        let v = match &r.text {
+            Some(t) if r.error.is_none() => format!("'{t}'"),
+            Some(_) => "error".into(),
+            None => r.display_value.or(r.value).map(|v| format!("{v:.4} {}", r.unit).trim().to_string()).unwrap_or_else(|| "error".into()),
+        };
         let mut detail = format!("{} = {v}", r.expression);
         if let (Some(f), Some(i)) = (&r.feature, r.input) {
             detail.push_str(&format!(" ({f} {i})"));

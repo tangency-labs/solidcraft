@@ -32,8 +32,8 @@ fn error_problem(field: impl Into<String>, text: impl Into<String>, fix: impl In
 pub fn read(path: &str) -> std::result::Result<(Unpacked, Source), CheckProblem> {
     let is_zip = Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
     if is_zip {
-        let zip = solidcraft_io::vfs::read(path, install::MAX_ZIP_BYTES)
-            .map_err(|e| error_problem("package", format!("could not read {path}: {e}"), "Give the path of the plugin's .zip, at most 80 MiB."))?;
+        let zip = install::read_zip(path)
+            .map_err(|e| error_problem("package", e, "Give the path of the plugin's own .zip, the one with its plugin.json, at most 80 MiB."))?;
         return install::unpack(&zip).map(|u| (u, Source::Zip)).map_err(|e| install_problem(&e));
     }
     let meta = solidcraft_io::vfs::check(path).and_then(|()| std::fs::metadata(path)).map_err(|e| {

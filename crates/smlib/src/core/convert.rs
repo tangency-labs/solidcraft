@@ -24,6 +24,7 @@
 // The SmBrepData records are filled field by field, as FlatToBrepData fills them after ReSet.
 #![allow(clippy::field_reassign_with_default)]
 
+use cad_geom::det::DetMath;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -2248,8 +2249,8 @@ fn conic_domain_of_nurbs(nurbs: &BSplineCurve, o: Point3, z: &mut Vec3, x: &mut 
         let d = p - o;
         let (u, v) = (d.dot(*x) / rx, d.dot(y) / ry);
         // (hypot - 1) scaled by the larger radius bounds the point's distance off the conic in its plane
-        let on = ((u.hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
-        on.then(|| v.atan2(u) * 180.0 / std::f64::consts::PI)
+        let on = ((u.det_hypot(v)) - 1.0).abs() * rx.max(ry) <= tol && d.dot(*z).abs() <= tol;
+        on.then(|| v.det_atan2(u) * 180.0 / std::f64::consts::PI)
     };
     let n = 16;
     let (mut a0, mut prev) = (0.0, 0.0);
@@ -2471,7 +2472,7 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 // the finite segment, built at its bottom and its axial parameter then [0, height]
                 let (vmin, vmax) = (domain.v_min(), domain.v_max());
                 let height = vmax - vmin;
-                let tan = deg2rad(semi).tan();
+                let tan = deg2rad(semi).det_tan();
                 let (bottom, top) = (radius + vmin * tan, radius + vmax * tan);
                 if height > EFF_ZERO && bottom >= -EFF_ZERO && top >= -EFF_ZERO {
                     origin += z * vmin;

@@ -2727,7 +2727,15 @@ fn on_axis_from(
         Some(form) => sweep_about(&placement, rev.swap_uv, form)?.ok_or_else(not_form)?,
         None => (d.u_min(), d.u_max()),
     };
-    rev.anal_uv_domain = Extent2d::from_bounds(u0, lo, u1, hi);
+    // A sweep measured about the stored axis can cross +360 degrees. Use
+    // the equivalent interval one turn earlier, preserving its span and
+    // meridians. Keep u0 for the generator's quarter-turn correction below.
+    let (sweep_lo, sweep_hi) = if about_axis.is_some() && u1 > 360.0 {
+        (u0 - 360.0, u1 - 360.0)
+    } else {
+        (u0, u1)
+    };
+    rev.anal_uv_domain = Extent2d::from_bounds(sweep_lo, lo, sweep_hi, hi);
     rev.position = placement;
     // the generator stood on the first meridian: `cone_conventions_on` reads its cone with x
     // there and the sweep from `d.u_min()` = 0. That meridian stands at `u0` in the support's
@@ -4906,6 +4914,76 @@ mod tests {
         assert_eq!(worst, 96, "the deepest chain, at (10, 10)");
     }
 
+    /// A drafted cylinder whose cone support starts the face at a different meridian.
+    #[test]
+    fn offset_seam_keeps_the_drafted_cone_sweep_and_step_points() {
+        let k = Kernel::default();
+        let placement = Axis2Placement::IDENTITY;
+        let radius = 5.0_f64;
+        let height = 8.0_f64;
+        let angle_deg = -1.0_f64;
+        let slope = det::tan(angle_deg.to_radians());
+        let support = AnalyticSupport::Cone {
+            placement,
+            base_radius: radius,
+            semi_angle_deg: angle_deg,
+        };
+
+        for (start, span, expected_min, expected_max) in [
+            (0.0_f64, 270.0, 0.0, 270.0),
+            (90.0, 270.0, 90.0, 360.0),
+            (90.0, 315.0, -270.0, 45.0),
+        ] {
+            let (x, y) = if start == 0.0 {
+                (placement.x_axis(), placement.y_axis())
+            } else {
+                (placement.y_axis(), -placement.x_axis())
+            };
+            let mut cylinder = Cone::new_cylinder_bounded(
+                placement.origin(),
+                x,
+                y,
+                radius,
+                0.0,
+                span,
+                height,
+                false,
+                false,
+                false,
+            );
+            cylinder.make_nurb(&k).unwrap();
+            let drafted = cylinder.lean_cylinder(&k, slope, 0.0).unwrap();
+            let form = drafted.rev.base().copy();
+            let (raw_min, raw_max) = sweep_about(&placement, drafted.rev.swap_uv, &form)
+                .unwrap()
+                .expect("recover cone meridians");
+            assert!((raw_min - start).abs() < 1e-8);
+            assert!((raw_max - (start + span)).abs() < 1e-8);
+            let placed = support.place_on(&k, &form).expect("place drafted cone");
+            assert_eq!(AnalyticSupport::of(&placed), Some(support));
+            let SurfaceKind::Cone(cone) = placed.kind() else {
+                panic!("expected analytic cone");
+            };
+            let angles = cone.rev.anal_uv_domain;
+            assert!(
+                (angles.u_min() - expected_min).abs() < 1e-8
+                    && (angles.u_max() - expected_max).abs() < 1e-8,
+                "CONE DOMAIN: {start} + {span} returned {angles:?}"
+            );
+            let domain = form.natural_uv_domain();
+            for u in [0.1, 0.3, 0.6, 0.9] {
+                for v in [0.2, 0.7] {
+                    let uv = domain.evaluate(u, v);
+                    let step = placed.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                    let actual = placed.evaluate_step_point(&k, step).unwrap();
+                    let expected = form.evaluate_point(uv).unwrap();
+                    assert!((actual - expected).length() < 1e-9);
+                }
+            }
+            eprintln!("CONE PASS: {start} + {span} retained label, span, and STEP points");
+        }
+    }
+
     /// #25712: a near-semicircular cylinder whose `reparam_mult_knots` placed unequal interior
     /// double knots builds as a drafted cone via `exact_form_converter`, round-trips its label,
     /// and both a turned support frame (#2588) and a Moebius-reparametrised span are still
@@ -5073,6 +5151,51 @@ mod tests {
                 turned.place_on(&k, &form).is_err(),
                 "sweep ({start_deg}, {end_deg}): turned frame must be refused by place_on"
             );
+        }
+    }
+
+    #[test]
+    fn offset_seam_uses_an_equivalent_cylinder_angle_interval() {
+        let k = Kernel::default();
+        let origin = Point3::new(4.0, -3.0, 2.0);
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        let support = AnalyticSupport::Cylinder {
+            placement: Axis2Placement::new(origin, x, y),
+            radius: 10.0,
+        };
+        for (x0, y0, span) in [
+            (x, y, 360.0),
+            (y, -x, 360.0),
+            (-x, -y, 360.0),
+            (-x, -y, 270.0),
+            (-x, -y, 180.0),
+            (-y, x, 360.0),
+        ] {
+            for swap in [false, true] {
+                let mut cylinder = Cone::new_cylinder_bounded(
+                    origin, x0, y0, 10.0, 0.0, span, 15.0, swap, false, false,
+                );
+                cylinder.make_nurb(&k).unwrap();
+                let form = cylinder.rev.base().copy();
+                let placed = support.place_on(&k, &form).unwrap();
+                assert_eq!(AnalyticSupport::of(&placed), Some(support));
+                let SurfaceKind::Cone(c) = placed.kind() else {
+                    panic!("expected a cylindrical surface");
+                };
+                let d = c.rev.anal_uv_domain;
+                assert!(d.u_min() >= -360.0 && d.u_max() <= 360.0, "{d:?}");
+                assert!((d.u_max() - d.u_min() - span).abs() < 1e-8, "{d:?}");
+                let d = form.natural_uv_domain();
+                for u in [0.1, 0.3, 0.6, 0.9] {
+                    for v in [0.2, 0.7] {
+                        let uv = d.evaluate(u, v);
+                        let step = placed.convert_uv_from_nurbs_to_step(&k, uv).unwrap();
+                        let p = placed.evaluate_step_point(&k, step).unwrap();
+                        assert!((p - form.evaluate_point(uv).unwrap()).length() < 1e-9);
+                    }
+                }
+            }
         }
     }
 }

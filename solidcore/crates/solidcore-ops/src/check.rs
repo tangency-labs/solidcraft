@@ -141,6 +141,34 @@ impl Body {
         })?)
     }
 
+    /// Diagnose a tight UV trim on a result whose ordinary full check already
+    /// refused it. Return its edge in the supplied record order, if exact.
+    ///
+    /// # Errors
+    /// As for a session check on a copy of this body.
+    pub fn tight_uv_trim_edge(&self, order: &Order) -> Result<Option<usize>> {
+        let guard = self.lock();
+        let known = guard.naming() != NamingScheme::Unknown;
+        let trusted = guard.trusted_record();
+        drop(guard);
+        if !known {
+            return Ok(None);
+        }
+        measure_body_mapped("locate refused UV trim", self, |k, copy, map| {
+            if trusted {
+                copy.set_validate_only(true);
+            }
+            let check = check_brep_scoped(k, copy, KernelCheckLevel::Level2, ValidityScope::Body)?;
+            let Some(edge) = check.tight_uv_trim_edge(copy) else {
+                return Ok(None);
+            };
+            let Ok(Some(EntityRef::Edge(source))) = map.get_at(Some(EntityRef::Edge(edge))) else {
+                return Ok(None);
+            };
+            Ok(order.edges.iter().position(|id| *id == source))
+        })
+    }
+
     /// The tests [`Body::check`] runs of some of the body's entities and of no other
     /// ([`check_brep_local`]): the faces record indices `faces` name through `order` (the
     /// [`Order`] of this body's record), with their loops, and the edges `edges` names, with the

@@ -401,7 +401,8 @@ pub fn gn_invert<S: Ring>(tg: &Tay<S>, d: &Tay<S>, w0: S) -> Tay<S> {
 /// `I^(m)(w) / m!` for every w in it, and the hull of the cells an interval meets holds
 /// them over that interval. An interval off the grid is taken on its own, and I at a
 /// point of w (the root's guess) too: each once, kept by its ends' bits (the same w, the
-/// same sum; f9b133a, smlib#109).
+/// same sum; f9b133a, smlib#109), an interval's ends first widened to a grid matched to
+/// its width ([`snap_out`], #13383).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GnAreaCells {
     /// `lOrder`: n.
@@ -439,20 +440,37 @@ impl GnAreaCells {
         })
     }
 
-    /// `Over`'s interval off the grid, taken on its own once.
-    fn off_grid(&mut self, k: &Kernel, w: Ivl) -> Tay<Ivl> {
+    /// `Over`'s interval off the grid, taken on its own once, and the interval it is summed
+    /// over: `w` widened by [`snap_out`], or `w` itself where the widened interval would
+    /// reach w = 1 and `w` does not (I's integrand divides by `1 - w + w t` and `1 - w t`,
+    /// which vanish there; the sum over `w` stays finite).
+    fn off_grid(&mut self, k: &Kernel, w: Ivl) -> (Tay<Ivl>, Ivl) {
         let order = self.order;
-        *self
+        let wide = snap_out(w);
+        let w = if wide.hi >= 1.0 && w.hi < 1.0 {
+            w
+        } else {
+            wide
+        };
+        let series = *self
             .off
             .entry((w.lo.to_bits(), w.hi.to_bits()))
             .or_insert_with(|| {
                 count_area_sum(k);
                 gn_area_sum(order, Tay::of_terms(w, Ivl::from(1.0)))
-            })
+            });
+        (series, w)
     }
 
     /// `Over`: the series of I in w over the interval `w`.
     pub fn over(&mut self, k: &Kernel, w: Ivl) -> Tay<Ivl> {
+        self.over_held(k, w).0
+    }
+
+    /// [`Self::over`], and an interval that holds `w` over all of which the series holds
+    /// I's coefficients: off the grid the interval it was summed over (#13383), on the
+    /// grid `w` itself (the cells' hull holds more; the fork's Newton test takes `w`).
+    pub fn over_held(&mut self, k: &Kernel, w: Ivl) -> (Tay<Ivl>, Ivl) {
         let cells = self.ends.len().saturating_sub(1);
         let (Some(&front), Some(&back)) = (self.ends.first(), self.ends.last()) else {
             return self.off_grid(k, w);
@@ -482,7 +500,41 @@ impl GnAreaCells {
                 *rm = if k == k0 { sm } else { rm.hull(sm) };
             }
         }
-        r
+        (r, w)
+    }
+}
+
+/// The exponent bits of an f64: of a positive normal `d` (sign bit clear), they alone are
+/// `2^floor(log2 d)`.
+const EXP_MASK: u64 = 0x7ff0_0000_0000_0000;
+
+/// An interval of w widened outward to a power-of-two grid matched to its width, so the
+/// near-equal intervals the root's Newton steps and the pieces of one span ask about
+/// (#13383: an edge whose thumbweight hardly varies) share one area sum. The step is
+/// `2^floor(log2 d) / 4`, `d` the width as rounded (`w.hi - w.lo` in f64): a power of two
+/// in `(d / 8, d / 4]`. Each end moves out by less than a step, so the interval grows by
+/// less than half its width (at most 1.5 times as wide), and dividing by the step,
+/// flooring and multiplying back are exact: the result holds `w`, and a sum over it holds
+/// the sums over `w`. The grids of different widths are nested (powers of two), so where
+/// both are widened, an interval inside another widens to one inside the other's widened
+/// interval. A point, an interval with a NaN or infinite end or width, one too narrow for
+/// a normal step, or one whose snapped ends do not hold it is kept as it is.
+fn snap_out(w: Ivl) -> Ivl {
+    let d = w.hi - w.lo;
+    if !(d.is_normal() && d > 0.0 && w.lo.is_finite() && w.hi.is_finite()) {
+        return w;
+    }
+    // 2^floor(log2 d), from the exponent bits (d > 0 and normal), over 4
+    let step = f64::from_bits(d.to_bits() & EXP_MASK) * 0.25;
+    if !step.is_normal() {
+        return w;
+    }
+    let lo = (w.lo / step).floor() * step;
+    let hi = (w.hi / step).ceil() * step;
+    if lo <= w.lo && hi >= w.hi && lo.is_finite() && hi.is_finite() {
+        Ivl::new(lo, hi)
+    } else {
+        w
     }
 }
 
@@ -562,14 +614,19 @@ mod tests {
     }
 
     /// f9b133a (smlib#109): an interval off the grid and a point of w are each summed once,
-    /// and a kept sum is the one a fresh sum gives, bit for bit; `Init` forgets them.
+    /// and a kept sum is the one a fresh sum gives, bit for bit; `Init` forgets them. Since
+    /// #13383 an interval is kept by its ends widened to a grid matched to its width
+    /// ([`snap_out`]): the fresh sum is the widened interval's.
     #[test]
     fn sums_off_the_cells_are_kept_by_their_bits() {
         let k = Kernel::default();
         let mut cells = GnAreaCells::default();
         cells.init(3, -1.0, 0.5, 8);
         let off = Ivl::new(0.6, 0.7);
-        let fresh_off = gn_area_sum(3, Tay::of_terms(off, Ivl::from(1.0)));
+        // width 0.1: a step of 2^-6, so [38, 45] steps
+        let wide = snap_out(off);
+        assert_eq!((wide.lo, wide.hi), (38.0 / 64.0, 45.0 / 64.0));
+        let fresh_off = gn_area_sum(3, Tay::of_terms(wide, Ivl::from(1.0)));
         let fresh_at = gn_area_sum::<Ivl>(3, Ivl::from(-0.25));
         for _ in 0..3 {
             assert_eq!(cells.over(&k, off), fresh_off);
@@ -579,13 +636,137 @@ mod tests {
         // inside the grid: the cells', not counted
         let _ = cells.over(&k, Ivl::new(-0.3, -0.2));
         assert_eq!(k.blend_counts.get().area_sums, 2);
-        // another point, and the next ulp of the same interval's end, are other sums
+        // another point is another sum; the next ulp of the same interval's end widens to
+        // the same interval and shares its sum, one past the grid's next step does not
         let _ = cells.at(&k, -0.24);
         let _ = cells.over(&k, Ivl::new(0.6, f64::from_bits(0.7_f64.to_bits() + 1)));
+        assert_eq!(k.blend_counts.get().area_sums, 3);
+        let _ = cells.over(&k, Ivl::new(0.6, 0.71));
         assert_eq!(k.blend_counts.get().area_sums, 4);
         cells.init(3, -1.0, 0.5, 8);
         assert!(cells.off.is_empty() && cells.at.is_empty());
         let _ = cells.at(&k, -0.25);
         assert_eq!(k.blend_counts.get().area_sums, 5);
+    }
+
+    /// #13383: the widened interval holds the interval, grows by at most half its width,
+    /// and keeps a point or an interval with an infinite end as they are; nearby
+    /// intervals of about the same width widen to the same one.
+    #[test]
+    fn snap_out_holds_the_interval_and_shares_nearby_ones() {
+        let cases = [
+            (0.6, 0.7),
+            (-0.5252124045875581, -0.5252124045875555),
+            (-1.0e-300, 1.0e-300),
+            (1.0e10, 1.0e10 + 3.0),
+            (-0.3, -0.2999999),
+        ];
+        for (lo, hi) in cases {
+            let s = snap_out(Ivl::new(lo, hi));
+            assert!(
+                s.lo <= lo && s.hi >= hi,
+                "[{lo}, {hi}] -> [{}, {}]",
+                s.lo,
+                s.hi
+            );
+            assert!(
+                (s.hi - s.lo) <= 1.5 * (hi - lo),
+                "[{lo}, {hi}] grew past half"
+            );
+        }
+        for (lo, hi) in [(0.5, 0.5), (0.0, f64::INFINITY), (f64::NEG_INFINITY, 0.0)] {
+            let s = snap_out(Ivl::new(lo, hi));
+            assert_eq!(
+                (s.lo.to_bits(), s.hi.to_bits()),
+                (lo.to_bits(), hi.to_bits())
+            );
+        }
+        // a few ulps apart, the same width's grid: one interval
+        let a = snap_out(Ivl::new(0.25 + 1.0e-9, 0.25 + 9.0e-9));
+        let b = snap_out(Ivl::new(0.25 + 1.0e-9 + 2.0e-16, 0.25 + 9.0e-9 - 3.0e-16));
+        assert_eq!(
+            (a.lo.to_bits(), a.hi.to_bits()),
+            (b.lo.to_bits(), b.hi.to_bits())
+        );
+    }
+
+    /// #13383: the cases [`snap_out`]'s proof turns on. Kept as they are: a NaN end, a
+    /// width that overflows (`d = inf`), a subnormal width. On its grid already: the same
+    /// interval. The worst growth: a width just over four steps whose low end is just under
+    /// a grid line and high end just over one, six steps wide after (`1.5 d` less a hair).
+    /// Nested: an interval inside another widens inside the other's widened interval.
+    #[test]
+    fn snap_out_keeps_what_it_cannot_widen_and_nests() {
+        let same = |lo: f64, hi: f64| {
+            let s = snap_out(Ivl::new(lo, hi));
+            assert_eq!(
+                (s.lo.to_bits(), s.hi.to_bits()),
+                (lo.to_bits(), hi.to_bits()),
+                "[{lo}, {hi}] -> [{}, {}]",
+                s.lo,
+                s.hi
+            );
+        };
+        same(f64::NAN, 0.5);
+        same(0.5, f64::NAN);
+        same(-1.0e308, 1.0e308);
+        same(0.0, 4.0 * f64::from_bits(1));
+        same(0.5, 0.75);
+        // step 2^-5: lo 2^-5 - 2^-20 floors to 0, hi 5 * 2^-5 + 2^-20 ceils to 6 * 2^-5
+        let nudge = 9.5367431640625e-7; // 2^-20
+        let lo = 0.03125 - nudge;
+        let hi = 0.15625 + nudge;
+        let s = snap_out(Ivl::new(lo, hi));
+        assert_eq!((s.lo, s.hi), (0.0, 0.1875));
+        let grown = (s.hi - s.lo) / (hi - lo);
+        assert!(grown > 1.4999 && grown < 1.5, "{grown}");
+        let nested = [
+            ((0.6, 0.7), (0.61, 0.69)),
+            ((0.6, 0.7), (0.6, 0.6000001)),
+            ((-0.53, -0.52), (-0.5252124045875581, -0.5252124045875555)),
+            (
+                (0.25 + 1.0e-9, 0.25 + 9.0e-9),
+                (0.25 + 2.0e-9, 0.25 + 3.0e-9),
+            ),
+        ];
+        for ((olo, ohi), (ilo, ihi)) in nested {
+            let (o, i) = (snap_out(Ivl::new(olo, ohi)), snap_out(Ivl::new(ilo, ihi)));
+            assert!(
+                o.lo <= i.lo && i.hi <= o.hi,
+                "[{ilo}, {ihi}] -> [{}, {}] not in [{}, {}]",
+                i.lo,
+                i.hi,
+                o.lo,
+                o.hi
+            );
+        }
+    }
+
+    /// #13383: off the cells' grid, an interval whose widened interval would reach w = 1
+    /// (where I's integrand divides by 0) is summed as it is: `[0.82, 0.98]`, width 0.16,
+    /// step 2^-5, would widen to `[0.8125, 1]`. The series is finite, and the interval it
+    /// holds is the one asked. One whose widened interval stays under 1 is widened.
+    #[test]
+    fn sums_off_the_cells_stay_below_one() {
+        let k = Kernel::default();
+        let mut cells = GnAreaCells::default();
+        cells.init(2, -0.6, -0.5, 8);
+        let w = Ivl::new(0.82, 0.98);
+        assert_eq!(snap_out(w).hi, 1.0);
+        let (series, held) = cells.over_held(&k, w);
+        assert_eq!((held.lo, held.hi), (0.82, 0.98));
+        assert!(
+            series
+                .c
+                .iter()
+                .all(|c| c.lo.is_finite() && c.hi.is_finite()),
+            "{series:?}"
+        );
+        let (_, held) = cells.over_held(&k, Ivl::new(0.6, 0.7));
+        assert_eq!((held.lo, held.hi), (38.0 / 64.0, 45.0 / 64.0));
+        // on the grid: the interval asked
+        let on = Ivl::new(-0.58, -0.52);
+        let (_, held) = cells.over_held(&k, on);
+        assert_eq!((held.lo, held.hi), (on.lo, on.hi));
     }
 }

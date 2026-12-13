@@ -42,13 +42,14 @@
 //! chart: each piece folds and lies flat where the panel does. A cut that leaves the sheet in
 //! several pieces says nothing of it: every piece is as much the sheet as any other.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-use solidcore_record::brep::Loop as Bounds;
-use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Cut, Development, EdgeFrom, Fold, Joint, JointKind, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::{Body, BoolOp, FaceSurface, face_surface, planar_regions_boolean};
 
 use crate::sheet::FlatWork;
@@ -103,7 +104,7 @@ pub struct Countersink {
 impl Countersink {
     /// The cone's radius where it ends `depth` into the thickness.
     pub fn inner_radius(&self) -> f64 {
-        (self.outer_radius - self.depth * self.half_angle.tan()).max(0.0)
+        (self.outer_radius - self.depth * self.half_angle.det_tan()).max(0.0)
     }
 
     /// The outer opening circle in the panel's chart (counter-clockwise).
@@ -235,7 +236,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 }
                 let far = a.z > 0.0;
                 let apex_p = inv.point(apex);
-                let tan_h = half_angle.tan();
+                let tan_h = half_angle.det_tan();
                 let outer_radius = if far { (t - apex_p.z) * tan_h } else { apex_p.z * tan_h };
                 if !(outer_radius.is_finite() && outer_radius > tol) {
                     continue;
@@ -266,7 +267,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 let concave = pts_3d.iter().find_map(|p| {
                     let uv = q.face_uv(f, *p, z_tol)?;
                     let n = inv.vector(q.face_normal(f, uv)?);
-                    Some(if far { n.z > 0.5 * half_angle.sin() } else { n.z < -0.5 * half_angle.sin() })
+                    Some(if far { n.z > 0.5 * half_angle.det_sin() } else { n.z < -0.5 * half_angle.det_sin() })
                 });
                 if concave != Some(true) {
                     continue;
@@ -335,7 +336,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
         let (head_clearance, outer_radius, raw_depth) = if raw_hc <= z_tol {
             (0.0, g.outer_radius, if g.far { t - g.z_min } else { g.z_max })
         } else {
-            let r_top = g.outer_radius - raw_hc * g.half_angle.tan();
+            let r_top = g.outer_radius - raw_hc * g.half_angle.det_tan();
             if r_top <= tol {
                 continue;
             }
@@ -358,7 +359,7 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
         if depth <= z_tol {
             continue;
         }
-        let inner_radius = outer_radius - depth * g.half_angle.tan();
+        let inner_radius = outer_radius - depth * g.half_angle.det_tan();
         if inner_radius <= tol {
             continue;
         }
@@ -370,10 +371,13 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
 
 /// How a wall of a cut lies to a flat panel, read exactly from its surface (see [`lean`]).
 enum Lean {
-    /// Square to the panel all over (a plane square to it, a cylinder whose axis runs through the
-    /// thickness), or a floor parallel to it: the panel's faces show what it took. A wall of no
-    /// analytic kind is read so too, as it was.
+    /// Square to the panel all over: a plane square to it or a cylinder whose axis runs through
+    /// the thickness.
     Square,
+    /// A plane parallel to the panel, at its depth from the panel's surface.
+    Parallel(f64),
+    /// A surface with no analytic kind. The panel reader still compares both faces.
+    Unclassified,
     /// On a cylinder lying along the panel, its axis square to the fibers: a point of its axis,
     /// the axis, and its radius.
     Lying(Vec3, Vec3, f64),
@@ -385,22 +389,60 @@ enum Lean {
     Leaning,
 }
 
-/// How face `f` of `b` lies to a flat panel whose material lies toward `z` (see [`Lean`]): a
-/// direction is along `z`, or square to it, within the body's tolerance across it, as
+/// How face `f` of `b` lies to a flat panel in `frame` (see [`Lean`]): a direction is
+/// along the thickness, or square to it, within the body's tolerance across it, as
 /// [`on_panel`] reads a face parallel to the panel.
-fn lean(b: &Body, f: usize, z: Vec3, t: f64, tol: f64) -> Lean {
+fn lean(b: &Body, f: usize, frame: &Rigid3, t: f64, tol: f64) -> Lean {
+    let z = frame.z;
     let (size, slight) = (b.size(), t / 10.0);
     let along = |v: Vec3, over: f64| v.cross(z).len() * over <= tol;
     let across = |v: Vec3, over: f64| v.dot(z).abs() * over <= tol;
     match face_surface(b, f) {
-        Some(FaceSurface::Plane { normal, .. }) if along(normal.vec(), size) || across(normal.vec(), size) => Lean::Square,
+        Some(FaceSurface::Plane { normal, point }) if along(normal.vec(), size) => {
+            Lean::Parallel(Plane { origin: frame.shift, x: frame.x, y: frame.y }.height(point))
+        }
+        Some(FaceSurface::Plane { normal, .. }) if across(normal.vec(), size) => Lean::Square,
         Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec(), size) => Lean::Square,
         Some(FaceSurface::Cylinder { origin, axis, radius }) if across(axis.vec(), size) => Lean::Lying(origin, axis.vec(), radius),
         Some(FaceSurface::Plane { normal, .. }) if across(normal.vec(), slight) => Lean::Slight,
         Some(FaceSurface::Cylinder { axis, .. }) if along(axis.vec(), slight) => Lean::Slight,
         Some(_) => Lean::Leaning,
-        None => Lean::Square,
+        None => Lean::Unclassified,
     }
+}
+
+/// A round that gives a flat panel material back can grow both broad faces. The face comparison
+/// includes these grown faces in `walls`, even though they are the rims of the round. Their
+/// outlines can reach the bend. The other faces must run square through the panel, meeting one
+/// of its broad faces or another square wall at each edge.
+fn through_flat_panel(body: &Body, q: &Query, walls: &[usize], frame: &Rigid3, t: f64, tol: f64) -> bool {
+    let mut through = false;
+    for &wall in walls {
+        let Some(face) = q.record().faces.get(wall) else { return false };
+        match lean(body, wall, frame, t, tol) {
+            Lean::Parallel(depth) if depth.abs() <= tol || (depth - t).abs() <= tol => continue,
+            Lean::Square => {}
+            _ => return false,
+        }
+        let (mut near, mut far) = (false, false);
+        for bound in &face.loops {
+            let Bounds::Edges { edges } = bound else { return false };
+            for edge in edges {
+                let Some(other) = q.edge_faces(edge.edge as usize).into_iter().find(|&f| f != wall) else { return false };
+                match lean(body, other, frame, t, tol) {
+                    Lean::Parallel(depth) if depth.abs() <= tol => near = true,
+                    Lean::Parallel(depth) if (depth - t).abs() <= tol => far = true,
+                    Lean::Square => {}
+                    _ => return false,
+                }
+            }
+        }
+        if !(near && far) {
+            return false;
+        }
+        through = true;
+    }
+    through
 }
 
 /// What the cut takes through flat panel `name` (its frame `frame`, `t` thick) with each bore
@@ -424,13 +466,13 @@ fn lying(
     tol: f64,
 ) -> std::result::Result<(Vec<Region2>, BTreeSet<usize>), String> {
     let (mut bands, mut read) = (Vec::new(), BTreeSet::new());
-    if !here.iter().any(|f| matches!(lean(now, *f, frame.z, t, tol), Lean::Lying(..))) {
+    if !here.iter().any(|f| matches!(lean(now, *f, frame, t, tol), Lean::Lying(..))) {
         return Ok((bands, read));
     }
     let size = now.size();
     let parallel = |u: Vec3, v: Vec3| u.cross(v).len() * size <= tol;
     for group in components(q, here).map_err(|e| e.to_string())? {
-        let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame.z, t, tol) {
+        let Some((o, a, r)) = group.iter().find_map(|f| match lean(now, *f, frame, t, tol) {
             Lean::Lying(o, a, r) => Some((o, a, r)),
             _ => None,
         }) else {
@@ -558,43 +600,179 @@ fn perimeter(regions: &[Region2]) -> f64 {
     regions.iter().flat_map(|r| std::iter::once(&r.outer).chain(&r.holes)).flat_map(|l| &l.segs).map(|s| s.length()).sum()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times [`same_loop`] ran on this thread.
+    static LOOPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many pairs the matching below tested on this thread: a piece's start against another
+    /// loop's piece in [`same_loop`], a recess or a countersink against another.
+    static PAIRS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count(counter: &'static std::thread::LocalKey<std::cell::Cell<u64>>) {
+    counter.with(|n| n.set(n.get() + 1));
+}
+
+/// Below this many pieces, loops, recesses or countersinks to match against, the matching below
+/// scans them all: an index would cost more than it saves.
+const SCAN_BELOW: usize = 8;
+
+/// How far out (in cells) [`Near`] numbers a point's cell: below 2⁴⁰ cells, a coordinate over a
+/// cell's width is off by at most 2⁻¹³ of a cell, so two points within half a cell of each other
+/// along an axis are in the same cell or in neighbouring ones.
+const KEYED_BELOW: f64 = 1_099_511_627_776.0;
+
+/// Items by points of theirs on a grid of square cells `2 tol` wide: an item with a point within
+/// `tol` of a given point (by their distance, so within `tol` along each axis) has it in one of the
+/// 3 × 3 cells round that point's. Only a pre-filter: the exact test still decides each item it
+/// gives, and an item it leaves out has no point within `tol` of the one asked about.
+struct Near {
+    cell: f64,
+    cells: std::collections::HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl Near {
+    /// The grid of `points`, each an item and a point of its; `None` where `tol` is no positive
+    /// finite width, or a point won't take a cell number (not finite, or too far out): then scan
+    /// every item.
+    fn new(tol: f64, points: impl IntoIterator<Item = (usize, Vec2)>) -> Option<Near> {
+        let cell = 2.0 * tol;
+        if !(tol > 0.0 && cell.is_finite()) {
+            return None;
+        }
+        let mut cells: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+        for (i, p) in points {
+            let items = cells.entry(cell_of(p, cell)?).or_default();
+            if items.last() != Some(&i) {
+                items.push(i);
+            }
+        }
+        Some(Near { cell, cells })
+    }
+
+    /// The items with a point in the 3 × 3 cells round `p`'s, in order, each once; `None` where
+    /// `p` won't take a cell number.
+    fn around(&self, p: Vec2) -> Option<Vec<usize>> {
+        let (x, y) = cell_of(p, self.cell)?;
+        let mut out: Vec<usize> = Vec::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                out.extend(self.cells.get(&(x + dx, y + dy)).into_iter().flatten());
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Some(out)
+    }
+}
+
+/// The number of the cell `cell` wide that `p` lies in, if it is below [`KEYED_BELOW`] along
+/// each axis.
+fn cell_of(p: Vec2, cell: f64) -> Option<(i64, i64)> {
+    let (x, y) = (p.x / cell, p.y / cell);
+    (x.abs() < KEYED_BELOW && y.abs() < KEYED_BELOW).then(|| (x.floor() as i64, y.floor() as i64))
+}
+
+/// Whether `test` holds for one of the items `0..n`: of those `near` gives round `at` where it can
+/// (an item it leaves out fails `test`, which asks for a point within the grid's `tol` of `at`),
+/// else of them all.
+fn any_near(near: Option<&Near>, at: Option<Vec2>, n: usize, test: impl FnMut(usize) -> bool) -> bool {
+    match near.zip(at).and_then(|(g, p)| g.around(p)) {
+        Some(found) => found.into_iter().any(test),
+        None => (0..n).any(test),
+    }
+}
+
+/// [`Near`] over the ends of each of `loops`' pieces, item for loop, where there are enough loops
+/// to be worth it.
+fn by_ends<'a>(loops: impl ExactSizeIterator<Item = &'a Loop2>, tol: f64) -> Option<Near> {
+    if loops.len() < SCAN_BELOW {
+        return None;
+    }
+    Near::new(tol, loops.enumerate().flat_map(|(i, l)| l.segs.iter().flat_map(move |s| [(i, s.start()), (i, s.end())])))
+}
+
+/// Where loop `l` starts: its first piece's start, which [`same_loop`] asks to be within `tol` of
+/// an end of a piece of the other loop.
+fn first_start(l: &Loop2) -> Option<Vec2> {
+    l.segs.first().map(|s| s.start())
+}
+
 /// Whether loops `a` and `b` are one loop, within `tol`: as many pieces, starting at the same
 /// points, as long.
-fn same_loop(a: &Loop2, b: &Loop2, tol: f64) -> bool {
+pub(crate) fn same_loop(a: &Loop2, b: &Loop2, tol: f64) -> bool {
+    #[cfg(test)]
+    count(&LOOPS);
     if a.segs.len() != b.segs.len() {
         return false;
     }
     let length = |l: &Loop2| l.segs.iter().map(|s| s.length()).sum::<f64>();
-    (length(a) - length(b)).abs() <= tol * a.segs.len().max(1) as f64
-        && a.segs.iter().all(|s| b.segs.iter().any(|t| t.start().dist(s.start()) <= tol || t.end().dist(s.start()) <= tol))
+    (length(a) - length(b)).abs() <= tol * a.segs.len().max(1) as f64 && starts_on_ends(a, b, tol)
+}
+
+/// Whether each piece of `a` starts within `tol` of an end of a piece of `b`.
+fn starts_on_ends(a: &Loop2, b: &Loop2, tol: f64) -> bool {
+    let ends = || Near::new(tol, b.segs.iter().enumerate().flat_map(|(k, t)| [(k, t.start()), (k, t.end())]));
+    let near = (b.segs.len() >= SCAN_BELOW).then(ends).flatten();
+    a.segs.iter().all(|s| {
+        let p = s.start();
+        any_near(near.as_ref(), Some(p), b.segs.len(), |k| {
+            #[cfg(test)]
+            count(&PAIRS);
+            b.segs.get(k).is_some_and(|t| t.start().dist(p) <= tol || t.end().dist(p) <= tol)
+        })
+    })
+}
+
+/// Whether each loop of `a` is one of `b`'s (see [`same_loop`]).
+fn each_among(a: &[Loop2], b: &[Loop2], tol: f64) -> bool {
+    let near = by_ends(b.iter(), tol);
+    a.iter().all(|h| any_near(near.as_ref(), first_start(h), b.len(), |k| b.get(k).is_some_and(|l| same_loop(h, l, tol))))
 }
 
 /// Whether regions `a` and `b` are the same regions, loop for loop.
 fn same_regions(a: &[Region2], b: &[Region2], tol: f64) -> bool {
-    let same = |x: &Region2, y: &Region2| {
-        x.holes.len() == y.holes.len() && same_loop(&x.outer, &y.outer, tol) && x.holes.iter().all(|h| y.holes.iter().any(|k| same_loop(h, k, tol)))
-    };
-    a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| same(x, y)))
+    if a.len() != b.len() {
+        return false;
+    }
+    let same = |x: &Region2, y: &Region2| x.holes.len() == y.holes.len() && same_loop(&x.outer, &y.outer, tol) && each_among(&x.holes, &y.holes, tol);
+    let near = by_ends(b.iter().map(|y| &y.outer), tol);
+    a.iter().all(|x| any_near(near.as_ref(), first_start(&x.outer), b.len(), |k| b.get(k).is_some_and(|y| same(x, y))))
 }
 
 /// Whether the recesses `a` read from a panel are the ones `b` it has, to `tol`: as many, and each
 /// from the same face, as deep, over the same region.
 fn same_recesses(a: &[Recess], b: Vec<&Recess>, tol: f64) -> bool {
-    a.len() == b.len()
-        && a.iter().all(|x| {
-            b.iter().any(|y| {
+    if a.len() != b.len() {
+        return false;
+    }
+    // The same region has the same outline (see [`same_regions`]).
+    let near = by_ends(b.iter().map(|y| &y.region.outer), tol);
+    a.iter().all(|x| {
+        any_near(near.as_ref(), first_start(&x.region.outer), b.len(), |k| {
+            #[cfg(test)]
+            count(&PAIRS);
+            b.get(k).is_some_and(|y| {
                 x.far == y.far
                     && (x.depth - y.depth).abs() <= tol
                     && same_regions(std::slice::from_ref(&x.region), std::slice::from_ref(&y.region), tol)
             })
         })
+    })
 }
 
 /// Whether the countersinks `a` read from a panel are the ones `b` it has, to `tol`.
 fn same_countersinks(a: &[Countersink], b: Vec<&Countersink>, tol: f64) -> bool {
-    a.len() == b.len()
-        && a.iter().all(|x| {
-            b.iter().any(|y| {
+    if a.len() != b.len() {
+        return false;
+    }
+    let near = (b.len() >= SCAN_BELOW).then(|| Near::new(tol, b.iter().enumerate().map(|(k, y)| (k, y.center)))).flatten();
+    a.iter().all(|x| {
+        any_near(near.as_ref(), Some(x.center), b.len(), |k| {
+            #[cfg(test)]
+            count(&PAIRS);
+            b.get(k).is_some_and(|y| {
                 x.far == y.far
                     && x.center.dist(y.center) <= tol
                     && (x.outer_radius - y.outer_radius).abs() <= tol
@@ -603,6 +781,7 @@ fn same_countersinks(a: &[Countersink], b: Vec<&Countersink>, tol: f64) -> bool 
                     && (x.head_clearance - y.head_clearance).abs() <= tol
             })
         })
+    })
 }
 
 /// `list` unioned whenever any two regions come near each other, so a boolean taking them as one
@@ -628,7 +807,7 @@ fn disjoint(list: Vec<Region2>, tol: f64) -> std::result::Result<Vec<Region2>, S
 /// with `k = 1 / tan(half_angle)`. Exact circle when coaxial, exact 4-conic ellipse when their
 /// half-angles match, and a smooth fitted closed oval otherwise.
 fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64) -> std::result::Result<Vec<Region2>, String> {
-    let (tan_a, tan_b) = (a.half_angle.tan(), b.half_angle.tan());
+    let (tan_a, tan_b) = (a.half_angle.det_tan(), b.half_angle.det_tan());
     if !(tan_a > 0.0 && tan_b > 0.0 && tan_a.is_finite() && tan_b.is_finite()) {
         return Ok(Vec::new());
     }
@@ -709,7 +888,7 @@ fn opposing_breakthrough_pair(a: &Countersink, b: &Countersink, t: f64, tol: f64
     const N: usize = 64;
     let mut pts = Vec::with_capacity(N + 1);
     for k in 0..N {
-        let (sin_t, cos_t) = (TAU * k as f64 / N as f64).sin_cos();
+        let (sin_t, cos_t) = (TAU * k as f64 / N as f64).det_sin_cos();
         let dir = u * cos_t + v * sin_t;
         let (mut lo, mut hi) = (0.0, r_hi);
         for _ in 0..52 {
@@ -1076,7 +1255,7 @@ pub(crate) fn to_segment(p: Vec2, a: Vec2, b: Vec2) -> f64 {
 /// Whether the way `v` from an arc's center lies within the arc, from angle `start` round
 /// `sweep` (counter-clockwise where above 0).
 pub(crate) fn on_arc(v: Vec2, start: f64, sweep: f64) -> bool {
-    sweep.abs() >= TAU || ((v.y.atan2(v.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
+    sweep.abs() >= TAU || ((v.y.det_atan2(v.x) - start) * sweep.signum()).rem_euclid(TAU) <= sweep.abs()
 }
 
 /// How far point `p` lies from the arc round `center`, `radius` from it, from `start` round
@@ -1353,7 +1532,7 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
             let y_at = |t: f64| match t {
                 t if t <= 0.0 => start_y,
                 t if t >= 1.0 => end.y,
-                t => center.y + radius * (start + sweep * t).sin(),
+                t => center.y + radius * (start + sweep * t).det_sin(),
             };
             let count_stops = |stops: &mut [f64]| {
                 stops.sort_by(f64::total_cmp);
@@ -1362,8 +1541,8 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
                     .filter(|w| {
                         let &[t0, t1] = *w else { return false };
                         // Along a piece the way across from the center keeps its side: x is on it.
-                        let side = (start + sweep * 0.5 * (t0 + t1)).cos().signum();
-                        let x = center.x + side * (radius * radius - (p.y - center.y).powi(2)).max(0.0).sqrt();
+                        let side = (start + sweep * 0.5 * (t0 + t1)).det_cos().signum();
+                        let x = center.x + side * (radius * radius - (p.y - center.y).det_powi(2)).max(0.0).sqrt();
                         counts(y_at(t0), y_at(t1)) && x > p.x
                     })
                     .count()
@@ -1465,8 +1644,9 @@ pub(crate) fn frames(sk: &SurfaceSheet, dev: &Development) -> Result<Vec<Option<
 
 /// The frame `r` puts a chart in, within the plane of `base`.
 pub(crate) fn lift(base: &Rigid3, r: &Rigid2) -> Rigid3 {
-    let (x, y) = (base.x * r.cos + base.y * r.sin, base.y * r.cos - base.x * r.sin);
-    Rigid3 { x, y, z: base.z, shift: base.shift + base.x * r.shift.x + base.y * r.shift.y }
+    let (cos, sin, shift) = (r.cos(), r.sin(), r.shift());
+    let (x, y) = (base.x * cos + base.y * sin, base.y * cos - base.x * sin);
+    Rigid3 { x, y, z: base.z, shift: base.shift + base.x * shift.x + base.y * shift.y }
 }
 
 /// What feature `f` cut from each sheet made from surfaces whose body it changed, read back onto
@@ -1516,8 +1696,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for i in 0..after.surface_sheets.len() {
-        let Some(sk) = after.surface_sheets.get(i).cloned() else { continue };
+    for (i, sk) in after.surface_sheets.iter().enumerate() {
         // A sheet the feature changed itself (a cut read straight into it) has its body already.
         if before
             .surface_sheets
@@ -1530,13 +1709,12 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         if was.body.same_shape(&now.body) {
             continue;
         }
-        let (was, now) = (was.body.clone(), now.body.clone());
         // A sheet's body that keeps a change the sheet can't hold has drifted from the sheet:
         // what later features change of it stays on it.
         if sk.altered_by.is_some() {
             continue;
         }
-        match cut(&sk, &was, &now, weigh, drawn) {
+        match cut(sk, &was.body, &now.body, weigh, drawn) {
             Ok((cut, built)) => {
                 let drilled_tip = matches!(
                     &f.kind,
@@ -1915,8 +2093,8 @@ fn onto_panels(
         let folded = Folded::new(carriers(sk, &dev, fold.as_ref(), &pieces)?, fold.as_ref(), t);
         for group in components(&qb, walls).map_err(|e| e.to_string())?.into_iter().filter(|_| flat.is_none()) {
             let reach = reached(&qb, &folded, &group, sag).map_err(|e| e.to_string())?;
-            touched.extend(reach.iter().copied());
-            let mut panels = reach.iter().map(|k| match pieces.get(*k).map(|p| p.0) {
+            let piece = |k: &usize| pieces.get(*k).map(|p| p.0);
+            let mut panels = reach.iter().map(|k| match piece(k) {
                 Some(Piece::Panel(i)) => Some(i),
                 _ => None,
             });
@@ -1924,6 +2102,22 @@ fn onto_panels(
             if first.is_some() && panels.all(|i| i == first) {
                 continue;
             }
+            // A round can grow the two panel faces whose outlines meet the bend. Let the
+            // panel's own reader keep the round when its walls run between those faces.
+            if !sk.unfolded
+                && let Some(p) = first
+                && reach.iter().all(|k| match piece(k) {
+                    Some(Piece::Panel(i)) => i == p,
+                    Some(Piece::Zone(_)) => true,
+                    _ => false,
+                })
+                && sk.sheet.panels.get(p).is_some_and(|panel| matches!(panel.surface, Surface::Plane))
+                && let Some(Some(frame)) = frames.get(p)
+                && through_flat_panel(now, &qb, &group, frame, t, tol)
+            {
+                continue;
+            }
+            touched.extend(reach.iter().copied());
             let through = shadow(now, &qb, &folded, &group, &names(sk, &pieces, &reach), 0.0, tol, sag)?;
             // Each region is kept in the chart of the panel where it lies (see `holder`).
             for r in &through {
@@ -1999,8 +2193,8 @@ fn onto_panels(
         // outline's ends are joined within ([`Lean::Slight`]) is square, its faces' outlines one
         // within that: its shadow would step aside by less than that where its lean turns (a cut
         // drawn on a plane tilted 1e-7 rad, #23743).
-        let leans: Vec<Lean> = others.iter().map(|f| lean(now, *f, frame.z, t, tol)).collect();
-        let leaning = leans.iter().any(|l| !matches!(l, Lean::Square | Lean::Slight));
+        let leans: Vec<Lean> = others.iter().map(|f| lean(now, *f, frame, t, tol)).collect();
+        let leaning = leans.iter().any(|l| !matches!(l, Lean::Square | Lean::Parallel(_) | Lean::Slight | Lean::Unclassified));
         let slight = leans.iter().any(|l| matches!(l, Lean::Slight));
         // The panel's flat material before the cut, and each face's after it (its own face, or
         // a floor seen from it).
@@ -2365,7 +2559,7 @@ fn flat_gone(
     walls: &[usize],
     tol: f64,
 ) -> std::result::Result<Option<Vec<Region2>>, String> {
-    if walls.iter().any(|f| !matches!(lean(now, *f, sk.flat.z, sk.sheet.thickness, tol), Lean::Square)) {
+    if walls.iter().any(|f| !matches!(lean(now, *f, &sk.flat, sk.sheet.thickness, tol), Lean::Square | Lean::Parallel(_) | Lean::Unclassified)) {
         return Ok(None);
     }
     let t = sk.sheet.thickness;
@@ -2445,9 +2639,10 @@ fn bounded(q: &Query, frame: &Rigid3, group: &[usize], gone: &[Region2], near: f
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+    use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
     use super::{holds, loop_box_in, ray_crossings, reaches, seg_box};
@@ -2627,14 +2822,14 @@ mod tests {
             let y_at = |t: f64| match t {
                 t if t <= 0.0 => s.start().y,
                 t if t >= 1.0 => end.y,
-                t => center.y + radius * (start + sweep * t).sin(),
+                t => center.y + radius * (start + sweep * t).det_sin(),
             };
             stops
                 .windows(2)
                 .filter(|w| {
                     let &[t0, t1] = *w else { return false };
-                    let side = (start + sweep * 0.5 * (t0 + t1)).cos().signum();
-                    let x = center.x + side * (radius * radius - (p.y - center.y).powi(2)).max(0.0).sqrt();
+                    let side = (start + sweep * 0.5 * (t0 + t1)).det_cos().signum();
+                    let x = center.x + side * (radius * radius - (p.y - center.y).det_powi(2)).max(0.0).sqrt();
                     counts(y_at(t0), y_at(t1)) && x > p.x
                 })
                 .count()
@@ -2664,3 +2859,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "sheet_surface_cuts_match_tests.rs"]
+mod match_tests;

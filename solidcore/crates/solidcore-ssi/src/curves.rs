@@ -22,7 +22,7 @@
 //! deviation is measured at the points and at three points in every span; it is not
 //! yet a proved bound.
 
-use crate::patches::{CurvePoint, Intersection, Patch};
+use crate::patches::{CurveKind, CurvePoint, Intersection, Patch};
 use solidcore::curve::curve::Curve;
 use solidcore::geom::vector2d::Point2;
 use solidcore::geom::vector3d::Vec3;
@@ -36,8 +36,10 @@ use solidcore::surface::surface::Surface;
 use crate::Error;
 use solidcore::math::det;
 
-/// Below this sine of the angle between the normals the surfaces are tangent at a
-/// point: the 3D tangent comes from the neighboring points, not the normals.
+/// Below this sine of the angle between the normals, `na × nb` is too ill-conditioned
+/// for the 3D Hermite tangent direction, so the tangent comes from the neighboring
+/// points instead. This never decides [`TsectCurveType`], which comes from the proved
+/// [`CurveKind`].
 const SIN_CROSSING: f64 = 1e-3;
 
 /// A normals' tangent further than this from the neighboring points' direction (the
@@ -1022,8 +1024,6 @@ struct Fit {
     /// Each surface's UV points and tangents.
     uv: [Vec<[f64; 2]>; 2],
     duv: [Vec<[f64; 2]>; 2],
-    /// Whether the normals are parallel at every node.
-    tangent: bool,
     /// The largest gap between a node and either surface at its parameters.
     at_nodes: f64,
 }
@@ -1055,7 +1055,6 @@ impl Fit {
 
         let mut dx = Vec::with_capacity(run.len());
         let mut duv: [Vec<[f64; 2]>; 2] = Default::default();
-        let mut tangent = true;
         let mut at_nodes: f64 = 0.0;
         for (i, n) in run.iter().enumerate() {
             let jets = [pair.jet(0, n.uv[0])?, pair.jet(1, n.uv[1])?];
@@ -1074,7 +1073,6 @@ impl Fit {
                     let c = cross(na, nb);
                     let sin = norm(c);
                     if sin > SIN_CROSSING {
-                        tangent = false;
                         let dir = scale(c, 1.0 / sin);
                         let dir = if dot(dir, chord) < 0.0 {
                             scale(dir, -1.0)
@@ -1125,7 +1123,6 @@ impl Fit {
             dx,
             uv,
             duv,
-            tangent,
             at_nodes,
         })
     }
@@ -1237,6 +1234,7 @@ fn build_run(
     domains: &Domains,
     run: Vec<Node>,
     periodic: bool,
+    kind: CurveKind,
     tol: f64,
     out: &mut SurfaceIntersection,
 ) -> Result<(), Error> {
@@ -1276,10 +1274,10 @@ fn build_run(
         let d3: Vec<[f64; 3]> = d.iter().map(|&q| lift(q)).collect();
         list.push(Some(bspline(2, &p3, &d3, &fit.t)?));
     }
-    out.curve_types.push(if fit.tangent {
-        TsectCurveType::Tangent
-    } else {
-        TsectCurveType::Crossing
+    out.curve_types.push(match kind {
+        CurveKind::Crossing => TsectCurveType::Crossing,
+        CurveKind::Tangent => TsectCurveType::Tangent,
+        CurveKind::RegionBoundary => TsectCurveType::RegionBoundary,
     });
     out.deviations.push(deviation);
     Ok(())
@@ -1349,7 +1347,7 @@ pub fn build(
                 _ => false,
             });
         for run in pieces {
-            build_run(&pair, &domains, run, periodic, tol, &mut out)?;
+            build_run(&pair, &domains, run, periodic, curve.kind, tol, &mut out)?;
         }
     }
     for q in &found.points {

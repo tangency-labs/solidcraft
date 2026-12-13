@@ -159,7 +159,3 @@ impl JsonSchema for MatchOrder {
         json_schema!({"type": "string", "pattern": "^[gG][123]$"})
     }
 }
-
-#[cfg(test)]
-#[path = "surface_match_tests.rs"]
-mod tests;

@@ -749,11 +749,11 @@ fn a_refused_entry_list_names_the_entry_and_the_rule() {
 fn larger_manifests_fit_without_removing_input_descriptions() {
     let serialized = serde_json::to_vec(&manifest()).unwrap();
     assert!(serialized.len() < 16 * 1024);
-    assert_eq!(MAX_MANIFEST_BYTES, 64 * 1024);
+    assert_eq!(MAX_MANIFEST_BYTES, 128 * 1024);
 
     // Whitespace pads a real manifest to exact byte boundaries without changing its
-    // meaning. The old 16 KiB cap no longer rejects a valid manifest.
-    for len in [16 * 1024 + 1, 64 * 1024] {
+    // meaning. The old 16 KiB and 64 KiB caps no longer reject a valid manifest.
+    for len in [16 * 1024 + 1, 64 * 1024 + 1, 128 * 1024] {
         let mut bytes = serialized.clone();
         bytes.resize(len, b' ');
         let parsed = parse_manifest(&bytes, "sample").unwrap();
@@ -762,7 +762,7 @@ fn larger_manifests_fit_without_removing_input_descriptions() {
 
     let mut too_large = serialized;
     too_large.resize(MAX_MANIFEST_BYTES + 1, b' ');
-    assert!(matches!(parse_manifest(&too_large, "sample"), Err(HostError::LimitExceeded { limit }) if limit.contains("64 KiB")));
+    assert!(matches!(parse_manifest(&too_large, "sample"), Err(HostError::LimitExceeded { limit }) if limit.contains("128 KiB")));
 }
 
 #[test]
@@ -841,6 +841,27 @@ fn entries_share_field_definitions_through_defs_and_ref() {
     }
     doubling.insert("d20".into(), json!({"type":"string"}));
     assert!(refused(Value::Object(doubling), json!({"$ref":"#/$defs/d0"})));
+    // Few refs to one large definition multiply the manifest too: 20 x 100 refs copy a 60 KB
+    // definition 2,000 times, 120 MB from a 64 KB manifest. What they copy has a limit as well.
+    let large = |copies: usize| {
+        let refs = |name: &str, count: usize| -> serde_json::Map<String, Value> {
+            (0..count).map(|i| (format!("p{i}"), json!({"$ref": format!("#/$defs/{name}")}))).collect()
+        };
+        let defs = json!({
+            "big": {"type":"string","description":"x".repeat(60_000)},
+            "hundred": {"type":"object","properties":refs("big", 100)},
+        });
+        (defs, json!({"type":"object","properties":refs("hundred", copies)}))
+    };
+    let (defs, property) = large(20);
+    assert!(serde_json::to_vec(&defs).unwrap().len() < 64 * 1024);
+    assert!(refused(defs, property), "copying 120 MB of definitions is refused");
+    // Under the 8 MiB limit the same definitions still expand: 100 copies of 60 KB, 6 MB.
+    let (defs, property) = large(1);
+    let mut value = manifest();
+    value["$defs"] = defs;
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"a":property}}}]);
+    assert!(parse(&value).is_ok(), "{:?}", parse(&value).err());
 }
 
 #[test]
@@ -1040,6 +1061,19 @@ fn panel_layouts_are_bounded_trees_with_declared_actions() {
     assert!(!parse(&hidden).unwrap().runtime.unwrap().ui.unwrap().panels[0].initially_visible);
     hidden["runtime"]["ui"]["panels"][0]["initially_visible"] = json!("false");
     assert!(parse(&hidden).is_err());
+    assert_eq!(declarations.panels[0].default_height, None, "a panel leaves its height to the host unless it says otherwise");
+    let mut short = valid.clone();
+    short["runtime"]["ui"]["panels"][0]["default_height"] = json!(160);
+    assert_eq!(parse(&short).unwrap().runtime.unwrap().ui.unwrap().panels[0].default_height, Some(160.0));
+    for hostile in [json!(0), json!(-40), json!(1e40), json!("160"), json!(null), json!([160])] {
+        short["runtime"]["ui"]["panels"][0]["default_height"] = hostile.clone();
+        let parsed = parse(&short);
+        if hostile.is_null() {
+            assert_eq!(parsed.unwrap().runtime.unwrap().ui.unwrap().panels[0].default_height, None, "null is the same as leaving it out");
+        } else {
+            assert!(parsed.is_err(), "default_height {hostile} is refused");
+        }
+    }
     let mut importing = importer();
     importing["capabilities"] = json!(["formats@0.2", "ui@0.1"]);
     importing["runtime"]["ui"] = json!({"ui_version":1,"panels":[],"workspaces":[]});

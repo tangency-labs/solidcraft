@@ -1141,11 +1141,38 @@ impl FilletCorner {
                             BlendEnd::AtSmooth,
                         ))
                     } else {
-                        Some(blend_corner(
-                            FilletCornerKind::NByOne,
-                            BlendCornerEvent::End,
-                            BlendEnd::OnEndFace,
-                        ))
+                        // Not the fork's (#29842): a blended edge continuing tangentially into
+                        // an edge of the opposite convexity where its other side meets a knife
+                        // edge folded away from the blend (e.g. a tab overhanging a rounded
+                        // edge) has no transverse end face; cap it on the plane through the
+                        // vertex (`MakeEndAtSmoothVertex`). If the curvature probe is
+                        // `Unmeasurable`, keep the existing `NByOne` path rather than turning
+                        // an existing corner into a failure.
+                        match crate::blend::blend_corner::end::end_at_knife_overhang(
+                            k,
+                            b,
+                            vertex,
+                            eu0,
+                            &all_eus,
+                            tan_tol_deg,
+                            earlier_pass_faces,
+                        )? {
+                            crate::blend::blend_corner::end::KnifeOverhang::Capped => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::Capped,
+                                ))
+                            }
+                            crate::blend::blend_corner::end::KnifeOverhang::NotApplicable
+                            | crate::blend::blend_corner::end::KnifeOverhang::Unmeasurable => {
+                                Some(blend_corner(
+                                    FilletCornerKind::NByOne,
+                                    BlendCornerEvent::End,
+                                    BlendEnd::OnEndFace,
+                                ))
+                            }
+                        }
                     }
                 }
             }

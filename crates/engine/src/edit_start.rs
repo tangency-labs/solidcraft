@@ -265,6 +265,7 @@ impl Session {
         if self.edit_entry_depth != 0 || !self.command_starts_edit(spec, params) {
             return Ok(None);
         }
+        self.finish_mode_for(spec);
         if spec.id == "sketch.edit"
             && let Some(key) = params.get("sketch").and_then(|value| match value {
                 Value::String(s) => Some(s.clone()),

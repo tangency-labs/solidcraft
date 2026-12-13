@@ -35,7 +35,8 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::offset::offset_geometry_creation::{
-    EdgeuseOffset, OffsetBrep, OffsetExecutive as CreatorExecutive, OffsetGeometryCreation,
+    EdgeuseOffset, MateSsiAhead, OffsetBrep, OffsetExecutive as CreatorExecutive,
+    OffsetGeometryCreation,
 };
 use crate::query::edge::ClosestPoint;
 use crate::surface::surface::Surface;
@@ -1144,6 +1145,7 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
         u: Handle,
         curve: Option<Handle>,
         max_dist: f64,
+        extended: Option<bool>,
     ) -> Result<()> {
         let (arena, u) = u.edgeuse()?;
         let mut raise_by = max_dist;
@@ -1153,6 +1155,13 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
                 // (not upstream, #18009: bounded by the trim's proved distance from the edge
                 // curve where it is enclosed, see the trait method)
                 raise_by = eu3::trim_raise_distance(k, self.brep_mut(arena), u, &c, max_dist)?;
+                // Not upstream (#24961): that distance is taken on the face's present surface,
+                // where a trim on its extension is measured against the surface's side.
+                if let Some(stand_in) = extended.filter(|_| raise_by > max_dist) {
+                    if stand_in || trim_is_on_extension(k, self.brep(arena), u, &c)? {
+                        raise_by = max_dist;
+                    }
+                }
                 eu::UvTrimCurveArg::New(Box::new(c))
             }
             None => eu::UvTrimCurveArg::Null,
@@ -1328,6 +1337,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.inner.operation() == OffsetOperation::LocalOperation
     }
 
+    fn refines_thread_corners(&self) -> bool {
+        self.inner.has_thread_reach()
+    }
+
     fn keeps_edge(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => self.inner.keeps_edgeuse(u),
@@ -1470,6 +1483,15 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         }
     }
 
+    fn take_mate_ssi_ahead(&mut self, surface1: Handle, surface2: Handle) -> Option<MateSsiAhead> {
+        match (surface1.object, surface2.object) {
+            (Object::FaceSurface(Arena::Offset, f1), Object::FaceSurface(Arena::Offset, f2)) => {
+                self.inner.mate_ssis_ahead.remove(&(f1, f2))
+            }
+            _ => None,
+        }
+    }
+
     /// The face's recorded margin, as its extension's (the derived reach, at least the
     /// body's tolerance in a local operation; the reach and the offset otherwise): not
     /// upstream's five offset distances, which in a local operation (whose offset distance
@@ -1523,6 +1545,29 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         self.made.insert(key, handle);
         Ok((handle, domain))
     }
+}
+
+/// Not upstream (#24961): whether the UV trim `trim` of the edge use `u` runs past its face's
+/// present surface, by the test with which `choose_extended_domain` later extends the face.
+fn trim_is_on_extension(k: &Kernel, b: &Brep, u: EdgeuseId, trim: &Curve) -> Result<bool> {
+    let Some(f) = eu::face(b, u)? else {
+        return Ok(false);
+    };
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let request = crate::nurbs::b_spline_curve::p2::BoundingBoxRequest {
+        normal: true,
+        ..Default::default()
+    };
+    let Some(trim_box) = trim
+        .calculate_bounding_box(k, &trim.natural_interval(), request, true)?
+        .normal
+    else {
+        return Ok(false);
+    };
+    Ok(!Extent2d::from_extent3d(&trim_box).is_contained_by(&domain, crate::math::EFF_ZERO))
 }
 
 /// The caller's notification data for an edge cap's edits.
@@ -1583,6 +1628,148 @@ pub(super) fn build(
         mark_type,
     )?;
     backend.take_output(made)
+}
+
+/// A mate [`work_out_mates_ahead`] works out: the two offset faces, in mate order, and
+/// for each its own surface, its margin and its extension if the executive has made it.
+struct MateAhead<'a> {
+    faces: [FaceId; 2],
+    surfaces: [&'a Surface; 2],
+    margins: [f64; 2],
+    extensions: [Option<&'a Surface>; 2],
+}
+
+/// Not upstream: the intersections of the mates of `pairs` (each an original edge use and
+/// the one across its edge it is mated with, in the order they are mated) worked out
+/// ahead on the kept workers ([`solidcore_kernel::work_out_beside`]) and kept in the
+/// executive by their offset faces ([`MateSsiAhead`]), for `MateEdges` to take where its
+/// inputs read as they did here. Nothing else is written: an extension the executive has
+/// not made yet is made on the worker for its mate only ([`super::p1::extension_of`]), and
+/// the faces' surfaces are only read. Pairs of one face, faces whose extension is their
+/// own surface (whose mate solves on the face's own cache), faces met again and a
+/// thread's offsets are left to their mates. `offset_key_of` names
+/// the offset faces as the mates' executive does.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+pub(super) fn work_out_mates_ahead(
+    kernel: &Kernel,
+    executive: &mut OffsetExecutive,
+    original: &Brep,
+    pairs: &[(EdgeuseId, EdgeuseId)],
+    offset_key_of: &dyn Fn(EntityRef) -> ObjectRef,
+) -> Result<()> {
+    executive.mate_ssis_ahead.clear();
+    // (a thread's supports are extended and marched otherwise: left to their mates)
+    if !executive.extend_convex_edges()
+        || executive.has_thread_reach()
+        || solidcore_kernel::works_alone(kernel)
+    {
+        return Ok(());
+    }
+    let tangency = executive.geometry_creator().tangency_tol_radians();
+    let tol = original.tolerance();
+    let made = {
+        let exec: &OffsetExecutive = executive;
+        let offset = exec.required_offset_brep()?;
+        let mut seen = BTreeSet::new();
+        let mut mates = Vec::new();
+        for &(edgeuse, radial) in pairs {
+            let (Some(off1), Some(off2)) =
+                (exec.offset_edgeuse(edgeuse), exec.offset_edgeuse(radial))
+            else {
+                continue;
+            };
+            let (Some(f1), Some(f2)) = (eu::face(offset, off1)?, eu::face(offset, off2)?) else {
+                continue;
+            };
+            if f1 == f2 || !seen.insert((f1, f2)) {
+                continue;
+            }
+            let mut surfaces = Vec::new();
+            let mut margins = Vec::new();
+            let mut extensions = Vec::new();
+            for f in [f1, f2] {
+                let Some(surface) = offset.face(f)?.surface.as_ref() else {
+                    break;
+                };
+                let margin = exec.offset_extension_margin(f);
+                let extension = exec.extended_surface(offset_key_of(EntityRef::Face(f)).key.0);
+                // (an extension by no margin is the face's own surface, solved on its
+                // face's cache)
+                if extension.is_none() && margin == 0.0 {
+                    break;
+                }
+                surfaces.push(surface);
+                margins.push(margin);
+                extensions.push(extension);
+            }
+            if let ([s1, s2], [m1, m2], [e1, e2]) = (&surfaces[..], &margins[..], &extensions[..]) {
+                mates.push(MateAhead {
+                    faces: [f1, f2],
+                    surfaces: [s1, s2],
+                    margins: [*m1, *m2],
+                    extensions: [*e1, *e2],
+                });
+            }
+        }
+        if mates.len() < 2 {
+            return Ok(());
+        }
+        let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
+            let mate = mates.get(i)?;
+            // the extensions as the mate holds them: copies of the executive's, each with
+            // its domain taken on the copy
+            let mut copies = Vec::new();
+            for ((extension, surface), margin) in mate
+                .extensions
+                .into_iter()
+                .zip(mate.surfaces)
+                .zip(mate.margins)
+            {
+                let copy = match extension {
+                    Some(made) => made.clone(),
+                    None => super::p1::extension_of(wk, surface, margin).ok()?.clone(),
+                };
+                if copy.face().ok()?.is_some() {
+                    return None;
+                }
+                let domain = copy.natural_uv_domain_with_nurb(wk).ok()?;
+                copies.push((copy, domain));
+            }
+            let [(c1, d1), (c2, d2)] = &copies[..] else {
+                return None;
+            };
+            MateSsiAhead::work_out(
+                wk,
+                [
+                    Some(Handle::new(Object::NewSurface(0))),
+                    Some(Handle::new(Object::NewSurface(1))),
+                ],
+                [Some(c1), Some(c2)],
+                [d1, d2],
+                [
+                    (mate.surfaces[0], mate.margins[0]),
+                    (mate.surfaces[1], mate.margins[1]),
+                ],
+                tol,
+                tangency,
+            )
+            .ok()
+        }) else {
+            return Ok(());
+        };
+        mates
+            .iter()
+            .zip(made)
+            .filter_map(|(mate, made)| made.uncounted().map(|m| (mate.faces, m)))
+            .collect::<Vec<_>>()
+    };
+    for ([f1, f2], ahead) in made {
+        executive.mate_ssis_ahead.insert((f1, f2), ahead);
+    }
+    Ok(())
 }
 
 /// Not upstream (WR-346): `MateEdges(ctx, this, pEdgeuse, pAcross, pOffsetEU,
@@ -1723,6 +1910,89 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.sm_status(), Some(1001));
+        Ok(())
+    }
+
+    /// The tolerance of an edge of the box `[0, 10]^3` before and after the trim it has on a face,
+    /// moved by `into` towards the face's middle, is set with the edge's tolerance as upstream's
+    /// distance. `curve`: the edge's curve is moved as well.
+    fn tolerance_with_moved_trim(
+        k: &mut Kernel,
+        into: f64,
+        curve: bool,
+        extended: Option<bool>,
+    ) -> Result<[f64; 2]> {
+        let mut original = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let mut offset = create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)?;
+        let (k, b): (&Kernel, _) = (k, &mut offset);
+        let f = b.faces().ids().next().unwrap();
+        let e = crate::topology::topology_traverser::face_edges(b, f)?[0];
+        let u = edge::upward_edgeuse_of_face(b, e, Some(f))?.unwrap();
+        let mut trim = eu3::create_uv_trim_curve(k, b, u, false, None)?.curve;
+        // The face's plane has its parameters in mm, and its box is the surface's.
+        let surface = b.face(f)?.surface.as_ref().unwrap();
+        let at = trim.evaluate_point(k, trim.natural_interval().evaluate(0.5))?;
+        let at = Point2::new(at.x, at.y);
+        let middle = surface.natural_uv_domain_with_nurb(k)?.evaluate(0.5, 0.5);
+        let in_uv = Vec3::new(middle.x - at.x, middle.y - at.y, 0.0);
+        let in_space = surface.evaluate_point(k, middle)? - surface.evaluate_point(k, at)?;
+        let move_by = |c: &mut Curve, way: Vec3| -> Result<()> {
+            let to = way.unitize()? * into;
+            let frame = crate::geom::axis2_placement::Axis2Placement::new(to, Vec3::X, Vec3::Y);
+            c.transform(k, &frame, None)
+        };
+        move_by(&mut trim, in_uv)?;
+        if curve {
+            move_by(b.edge_mut(e)?.curve.as_mut().unwrap(), in_space)?;
+        }
+        let before = b.edge(e)?.tolerance;
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut backend = EdgeBrep {
+            kernel: k,
+            original: &mut original,
+            offset: &mut offset,
+            curves: Vec::new(),
+            surfaces: Vec::new(),
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            original_key_of: &dummy_key,
+            offset_key_of: &dummy_key,
+            marks: MarkSource::Records,
+        };
+        let trim = backend.insert_curve(trim).unwrap();
+        let use_h = Handle::topology(Arena::Offset, EntityRef::Edgeuse(u));
+        backend.edgeuse_set_uv_trim_curve(k, use_h, Some(trim), before, extended)?;
+        Ok([before, offset.edge(e)?.tolerance])
+    }
+
+    /// #24961: a trim 0.004 off its edge's curve raises the edge to that proved distance, or to
+    /// twice the distance seen with "Certify geometry" off. On a tangent edge's second face a
+    /// stand-in, or a trim that runs with the curve on the extension 0.004 outside the face's box,
+    /// raises it only to twice the distance asked, upstream's raise. A proved distance below that
+    /// still stands: 1e-9 raises nothing.
+    #[test]
+    fn a_stand_in_or_a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most(
+    ) -> Result<()> {
+        for (certify, own) in [(true, 0.004), (false, 0.008)] {
+            let mut k = Kernel {
+                certify_geometry: certify,
+                ..Default::default()
+            };
+            for extended in [None, Some(false)] {
+                let [_, raised] = tolerance_with_moved_trim(&mut k, 0.004, false, extended)?;
+                assert!((raised - own).abs() < 1.0e-6, "{raised}");
+            }
+            for (into, curve, stand_in) in [(0.004, false, true), (-0.004, true, false)] {
+                let [before, after] =
+                    tolerance_with_moved_trim(&mut k, into, curve, Some(stand_in))?;
+                assert_eq!(after, 2.0 * before, "moved by {into}, certified {certify}");
+            }
+        }
+        let mut k = Kernel::default();
+        let [before, after] = tolerance_with_moved_trim(&mut k, 1.0e-9, false, Some(true))?;
+        assert_eq!(after, before);
         Ok(())
     }
 

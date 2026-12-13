@@ -1247,6 +1247,9 @@ impl Surface {
                 big_domain.add_point(plane.project_point_to_uv_domain(corner));
             }
         }
+        // Not upstream (tangency-labs/solidcraft#14418): where the drops' angles lie, for the
+        // seam moves and the clip below; `big_domain` but for a torus's tube ([`cover_window`]).
+        let window = cover_window(k, self, &big_domain)?;
 
         // upstream ignores the status of the point evaluations; the fork passes it on
         let mut max_dist = -1.0;
@@ -1292,14 +1295,7 @@ impl Surface {
                 let at_pole = pole_drops && location == LocationType::Pole;
                 if !at_pole {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        uv_this,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, uv_this, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => uv_this = moved,
                         None => return Ok(failure),
@@ -1419,14 +1415,7 @@ impl Surface {
                     uv_this = pole_drop(uv_this, guess_uv);
                 } else {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        uv_this,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, uv_this, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => uv_this = moved,
                         None => return Ok(failure),
@@ -1563,14 +1552,7 @@ impl Surface {
                     drop_uv = pole_drop(drop_uv, guess_uv);
                 } else {
                     match ignored(check_seam_drop(
-                        k,
-                        self,
-                        drop_uv,
-                        &big_domain,
-                        other,
-                        uv_other,
-                        &other_dom,
-                        location,
+                        k, self, drop_uv, &window, other, uv_other, &other_dom, location,
                     ))? {
                         Some(moved) => drop_uv = moved,
                         None => return Ok(failure),
@@ -1639,7 +1621,9 @@ impl Surface {
         // would happen if the domain is against the seam of a surface of revolution, for
         // example.
         // (status ignored upstream; passed on as the fork does)
-        new_domain = with_pole_v(new_domain.intersect(&big_domain)?, &pole_v);
+        // Not upstream (tangency-labs/solidcraft#14418): a torus's tube angle within its
+        // generator's domain ([`cover_window`]).
+        new_domain = with_pole_v(new_domain.intersect(&window)?, &pole_v);
 
         // Now union the projection of Other surface on our domain with our original
         // domain, and update our domain to it.
@@ -2436,6 +2420,36 @@ fn sweep_turn_window(surface: &Surface) -> Option<Extent1d> {
     (own.length() < 360.0).then(|| Extent1d::from_min_max(own.max() - 360.0, own.min() + 360.0))
 }
 
+/// Not upstream (tangency-labs/solidcraft#14418): the domain `CoverCoincidentSurface` keeps the
+/// covered part within and moves a drop on a seam to. That is `big` (the surface's maximum
+/// analytic domain, `GetMaxAnalyticDomain`), except for the tube angle v of a torus, which is
+/// the generator circle's maximum analytic domain, as for every other surface of revolution
+/// ([`SurfOfRevolution::max_analytic_domain`]). `SmTorus::GetMaxAnalyticDomain` gives v as
+/// `[0, 360]` whatever the circle's interval is. But a torus's drops solve v on that circle
+/// over the circle's own maximum analytic domain (`solve_on_generator`): the circle's interval
+/// when it is a whole turn, `[min, min + 360]` when it runs across 0, `[-360, 0]` below 0. Its
+/// v seam is at that domain's ends too. Off the XY plane, Pipe and Sweep make tori whose tube
+/// starts at -180 or -90 degrees. Clipped to `[0, 360]`, the part of the covered face below 0
+/// was lost (or the clip failed as disjoint), and a seam drop moved to v = 0 or 360, which is
+/// a point on the far side of the tube. Where the circle's domain is `[0, 360]` (a tube from
+/// 0, as for these tori on XY), the window is `big` exactly. The sweep angle u is `big`'s for
+/// every kind.
+///
+/// [`SurfOfRevolution::max_analytic_domain`]:
+///     crate::surface::surf_of_revolution::SurfOfRevolution::max_analytic_domain
+fn cover_window(k: &Kernel, surface: &Surface, big: &Extent2d) -> Result<Extent2d> {
+    let SurfaceKind::Torus(torus) = surface.kind() else {
+        return Ok(*big);
+    };
+    let tube = torus.base().max_analytic_domain(k)?.v_interval();
+    Ok(Extent2d::from_bounds(
+        big.min().x,
+        tube.min(),
+        big.max().x,
+        tube.max(),
+    ))
+}
+
 /// The drop of `point` onto `surface` in `CoverCoincidentSurface`, searching `anal_domain`, the
 /// surface's domain expanded for the cover. Not upstream (#23441): a cone, or a torus or
 /// surface of revolution with a planar generator, inverts in closed form over its own sweep
@@ -2891,6 +2905,128 @@ mod tests {
             this.cover_coincident_surface_deferring_trims(&k, &cone(0.0, 1.0), 1.0e-6, None)?;
         assert!(!covered.success && covered.fold.is_none(), "{covered:?}");
         assert_eq!(this.step_uv_domain(), before);
+        Ok(())
+    }
+
+    /// The torus about z with major radius 10 and minor radius 3, over the sweep `[0, 90]` and
+    /// the tube angles `tube` (solidcraft#14418).
+    fn quarter_torus(k: &Kernel, tube: (f64, f64)) -> Result<Surface> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::torus::{Torus, TorusOptions};
+        let domain = Extent2d::from_bounds(0.0, tube.0, 90.0, tube.1);
+        Ok(Surface::from(Torus::create_canonical(
+            k,
+            &Axis2Placement::IDENTITY,
+            10.0,
+            3.0,
+            TorusOptions::default(),
+            Some(&domain),
+        )?))
+    }
+
+    /// `cover_window` (solidcraft#14418): a torus's tube angle v is its generator circle's
+    /// maximum analytic domain. That is the tube itself when the tube is a whole turn
+    /// (`[-180, 180]`, `[-90, 270]`, `[0, 360]`), the turn from its start when it runs across 0
+    /// (`[-90, 90]` gives `[-90, 270]`), `[0, 360]` above 0 and `[-360, 0]` below 0. The sweep
+    /// angle u is `big`'s (here `[-5, 365]`, to tell it from the torus's `[0, 90]` and from
+    /// `[0, 360]`). A plane and a cone get `big` itself.
+    #[test]
+    fn the_cover_window_is_a_torus_generator_turn_in_v_and_big_elsewhere() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let big = Extent2d::from_bounds(-5.0, 0.0, 365.0, 360.0);
+        for (tube, window) in [
+            ((-180.0, 180.0), (-180.0, 180.0)),
+            ((-90.0, 270.0), (-90.0, 270.0)),
+            ((0.0, 360.0), (0.0, 360.0)),
+            ((-90.0, 90.0), (-90.0, 270.0)),
+            ((30.0, 120.0), (0.0, 360.0)),
+            ((-120.0, -30.0), (-360.0, 0.0)),
+        ] {
+            let torus = quarter_torus(&k, tube)?;
+            assert_eq!(
+                cover_window(&k, &torus, &big)?,
+                Extent2d::from_bounds(-5.0, window.0, 365.0, window.1),
+                "tube {tube:?}"
+            );
+        }
+        let plane = Surface::from(Plane::create_canonical(&Axis2Placement::IDENTITY)?);
+        assert_eq!(cover_window(&k, &plane, &big)?, big);
+        let cone = Surface::from(Cone::new_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            0.5,
+            -270.0,
+            90.0,
+            0.5,
+            false,
+            false,
+            false,
+        ));
+        assert_eq!(cover_window(&k, &cone, &big)?, big);
+        Ok(())
+    }
+
+    /// A torus whose tube is a whole turn from -180 to 180 degrees covers the same torus's
+    /// face over the quarter of the tube next to its seam, `[-180, -90]` or `[90, 180]`
+    /// (solidcraft#14418 review). The other face's edge on the seam drops onto this torus's
+    /// seam, where a drop is read at v = -180 or 180 (`check_seam_drop` moves a drop it finds
+    /// on the seam to an end of the window, not to `GetMaxAnalyticDomain`'s 0 or 360, the far
+    /// side of the tube). For `[-180, -90]` the covered v is the drops' `[-180, -90]` widened
+    /// by 2 % of its 90 degrees (1.8) and cut at the seam: `[-180, -88.2]`. Clipped to
+    /// `[0, 360]`, as before, the drops did not meet it and the cover was an error. For
+    /// `[90, 180]` the drops on the seam come back at -180, the boundary walk steps across the
+    /// seam, and the cover keeps the tube's whole turn (WR-599), with or without the window.
+    /// The tube keeps `[-180, 180]` in both.
+    #[test]
+    fn a_torus_tube_from_minus_180_covers_its_own_face_at_the_seam() -> Result<()> {
+        let k = Kernel::default();
+        for (tube, covered_v) in [
+            ((-180.0, -90.0), (-180.0, -88.2)),
+            ((90.0, 180.0), (-180.0, 180.0)),
+        ] {
+            let mut this = quarter_torus(&k, (-180.0, 180.0))?;
+            let other = quarter_torus(&k, tube)?;
+            let covered =
+                this.cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, None)?;
+            assert!(covered.success, "tube {tube:?}: {covered:?}");
+            let v = covered
+                .covered_step_domain
+                .map_or_else(Extent1d::new, |d| d.v_interval());
+            assert!(
+                (v.min() - covered_v.0).abs() < 1.0e-9 && (v.max() - covered_v.1).abs() < 1.0e-9,
+                "tube {tube:?}: covered v {v:?}"
+            );
+            let own = this.step_uv_domain().v_interval();
+            assert_eq!((own.min(), own.max()), (-180.0, 180.0), "tube {tube:?}");
+        }
+        Ok(())
+    }
+
+    /// A torus whose tube is the half turn `[-90, 90]` covers the same torus's face over
+    /// `[-80, -10]` (solidcraft#14418 review). The drops' v lie in the generator circle's
+    /// `[-90, 270]`, and the covered v is `[-80, -10]` widened by 2 % of its 70 degrees (1.4):
+    /// `[-81.4, -8.6]`. Clipped to `GetMaxAnalyticDomain`'s `[0, 360]`, as before, the drops
+    /// did not meet the clip and the cover was an error. The tube keeps `[-90, 90]`.
+    #[test]
+    fn a_half_tube_across_zero_covers_its_own_face_below_zero() -> Result<()> {
+        let k = Kernel::default();
+        let mut this = quarter_torus(&k, (-90.0, 90.0))?;
+        let other = quarter_torus(&k, (-80.0, -10.0))?;
+        let covered = this.cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, None)?;
+        assert!(covered.success, "{covered:?}");
+        let v = covered
+            .covered_step_domain
+            .map_or_else(Extent1d::new, |d| d.v_interval());
+        assert!(
+            (v.min() + 81.4).abs() < 1.0e-9 && (v.max() + 8.6).abs() < 1.0e-9,
+            "covered v {v:?}"
+        );
+        let own = this.step_uv_domain().v_interval();
+        assert_eq!((own.min(), own.max()), (-90.0, 90.0));
         Ok(())
     }
 

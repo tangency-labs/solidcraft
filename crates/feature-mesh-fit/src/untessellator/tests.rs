@@ -1,5 +1,6 @@
 use super::brep::FaceSurface;
 use super::*;
+use cad_geom::det::DetMath;
 
 /// A closed cylinder of `radius` and `height` along z, `n` facets round, outward-facing.
 fn cylinder(radius: f64, height: f64, n: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
@@ -7,7 +8,7 @@ fn cylinder(radius: f64, height: f64, n: u32) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) 
     for z in [0.0, height] {
         for i in 0..n {
             let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
-            positions.push([radius * a.cos(), radius * a.sin(), z]);
+            positions.push([radius * a.det_cos(), radius * a.det_sin(), z]);
         }
     }
     positions.push([0.0, 0.0, 0.0]);

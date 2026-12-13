@@ -26,13 +26,13 @@ mod soundness;
 pub(crate) mod spatial;
 mod wide_vertices;
 
-pub(crate) use assert_valid::edges_read_in_radial_order;
 pub use assert_valid::{
     assert_valid, assert_valid_scoped, check_brep, check_brep_full, check_brep_local,
     check_brep_scoped, check_brep_with_keys, check_brep_with_keys_scoped, curve_assert_valid,
     validate_and_update_tolerances, BrepCheck, CheckLevel, FailureClass, ToleranceGaps,
     ValidityScope,
 };
+pub(crate) use assert_valid::{edge_ends, edges_read_in_radial_order};
 pub use pointers::validate_geometry;
 pub(crate) use pointers::{curve_clears, GROWTH_PAST_RATIO};
 pub use pointers::{

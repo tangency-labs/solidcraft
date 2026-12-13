@@ -1,0 +1,20 @@
+[package]
+name = "solidcore-meshfit"
+description = "solidcore's mesh fitting: a closed triangle mesh rebuilt as a certified solid of planes and cylinders, or of its own facets"
+edition = "2024"
+license.workspace = true
+# The kernel's crates are released together under one version.
+version = "1.0.1"
+# Let chains (edition 2024, Rust 1.88), as in the module it was moved from.
+rust-version = "1.88"
+
+[features]
+profile = ["solidcore-kernel/profile"]
+
+[dependencies]
+solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
+# The constrained triangulation that caps a fitted part's open ends.
+spade = { version = "2.15", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

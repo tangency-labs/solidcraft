@@ -447,6 +447,19 @@ pub struct Tree<O> {
     /// The surface of an owning surface cache (`SmSurfaceCache::GetSurface`), as the
     /// caller's handle.
     owner_surface: Option<O>,
+    /// (not upstream, #26758) Whether every surface box of this tree holds the surface a
+    /// local solve evaluates: set by a B-rep cache's build when no face of the B-rep keeps
+    /// a procedural definition or a fitted net, whose evaluation may leave the box of its
+    /// net. False by default, so a tree nobody vouched for keeps every surface for the
+    /// segment cull.
+    surface_boxes_exact: bool,
+    /// (not upstream, #27545) Whether every node box of this tree holds what a local solve
+    /// evaluates over that node: set by a point tree, and by a curve or surface cache whose
+    /// spans or patches are exact pieces of the curve's or surface's NURB. False by default,
+    /// so a tree of approximated spans or patches (their boxes hold a fit, which may lie off
+    /// the curve or surface) keeps the solve's own tolerance in a single minimum's cull
+    /// ([`crate::geom::global_solver::GlobalSolver::cull_tolerance`]).
+    boxes_hold_pieces: bool,
 }
 
 /// C `int` expression `1 << count` widened to `ULONG` (sign-extended, as on
@@ -554,7 +567,11 @@ impl<O> Tree<O> {
         if self.owner_surface.is_some() || self.lists.iter().any(|l| l.object.is_some()) {
             return None;
         }
+        // sized up front: a memo hit copies every node, and growing the vector by
+        // doubling cost more than the copy itself (T-5008); a size past the
+        // allocation limit just grows as it goes
         let mut nodes = Vec::new();
+        let _ = crate::limits::try_reserve_total(&mut nodes, self.nodes.len());
         for n in &self.nodes {
             let data = match &n.data {
                 NodeData::None => NodeData::None,
@@ -592,6 +609,8 @@ impl<O> Tree<O> {
             curve_data: self.curve_data.clone(),
             owner_curve,
             owner_surface: None,
+            surface_boxes_exact: self.surface_boxes_exact,
+            boxes_hold_pieces: self.boxes_hold_pieces,
         })
     }
 
@@ -659,6 +678,8 @@ impl<O: Copy + PartialEq> Tree<O> {
             curve_data: None,
             owner_curve: None,
             owner_surface: None,
+            surface_boxes_exact: false,
+            boxes_hold_pieces: false,
         }
     }
 
@@ -686,6 +707,8 @@ impl<O: Copy + PartialEq> Tree<O> {
         }
         tree.nodes.push(node);
         tree.top = Some(NodeId(0));
+        // (not upstream, #27545) the box holds the point
+        tree.boxes_hold_pieces = true;
         tree
     }
 
@@ -770,6 +793,36 @@ impl<O: Copy + PartialEq> Tree<O> {
         self.owner = owner;
     }
 
+    /// (not upstream, #26758) Whether every surface box of this tree holds the surface a
+    /// local solve evaluates ([`Tree::set_surface_boxes_exact`]); false unless set.
+    #[must_use]
+    pub const fn surface_boxes_exact(&self) -> bool {
+        self.surface_boxes_exact
+    }
+
+    /// (not upstream, #26758) Records that every surface box of this tree holds the
+    /// surface a local solve evaluates: no surface keeps a procedural definition or a
+    /// fitted net.
+    pub fn set_surface_boxes_exact(&mut self, exact: bool) {
+        self.surface_boxes_exact = exact;
+    }
+
+    /// (not upstream, #27545) Whether every node box of this tree holds what a local solve
+    /// evaluates over that node ([`Tree::set_boxes_hold_pieces`]): a point tree's does, a
+    /// curve or surface cache's when its spans or patches are exact pieces of the NURB;
+    /// false unless set.
+    #[must_use]
+    pub const fn boxes_hold_pieces(&self) -> bool {
+        self.boxes_hold_pieces
+    }
+
+    /// (not upstream, #27545) Records whether every node box of this tree holds what a local
+    /// solve evaluates over that node: a cache sets it when its spans or patches are exact
+    /// pieces of the curve's or surface's NURB, not fits of it.
+    pub fn set_boxes_hold_pieces(&mut self, exact: bool) {
+        self.boxes_hold_pieces = exact;
+    }
+
     /// The curve or surface the tree was built for, when the owner is a curve
     /// or surface cache (`SmTree::GetOwnerObject`).
     pub fn owner_object(&self) -> Result<Option<O>> {
@@ -820,6 +873,16 @@ impl<O: Copy + PartialEq> Tree<O> {
         &self,
         map: impl Fn(O) -> Result<P>,
     ) -> Result<Tree<P>> {
+        self.map_objects_with_surface(&map, |surface| map(surface).map(Some))
+    }
+
+    /// Maps surface references separately from topology references, even when
+    /// both are represented by the same handle in the source tree.
+    pub(crate) fn map_objects_with_surface<P: Copy + PartialEq>(
+        &self,
+        map: impl Fn(O) -> Result<P>,
+        map_surface: impl Fn(O) -> Result<Option<P>>,
+    ) -> Result<Tree<P>> {
         let mut lists = Vec::new();
         for item in &self.lists {
             lists.push(ObjectList {
@@ -839,7 +902,7 @@ impl<O: Copy + PartialEq> Tree<O> {
                     is_marked: aux.is_marked,
                     node_class: aux.node_class,
                     face: aux.face.map(&map).transpose()?,
-                    surface: aux.surface.map(&map).transpose()?,
+                    surface: aux.surface.map(&map_surface).transpose()?.flatten(),
                     slot: aux.slot,
                 }),
             };
@@ -863,7 +926,9 @@ impl<O: Copy + PartialEq> Tree<O> {
             lists,
             curve_data: self.curve_data.clone(),
             owner_curve: self.owner_curve.map(&map).transpose()?,
-            owner_surface: self.owner_surface.map(map).transpose()?,
+            owner_surface: self.owner_surface.map(map_surface).transpose()?.flatten(),
+            surface_boxes_exact: self.surface_boxes_exact,
+            boxes_hold_pieces: self.boxes_hold_pieces,
         })
     }
 

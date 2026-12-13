@@ -1,7 +1,7 @@
 //! Original light and dark palette values.
 use crate::{IconColors, Tokens};
 use egui::Color32;
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 
 /// The primary (`active-3`) strokes, light then dark, that the tokens share with SolidCraft's icon artwork
 /// (`crates/color/inputs/palette.toml`, including its colour vision variants). The look crate's icon tests hold them equal.
@@ -342,6 +342,7 @@ impl Tokens {
                 Color32::from_rgb(204, 0, 140),
             ],
             analysis: AnalysisColors::DEFAULT,
+            kernel_kinds: KernelKindColors::DEFAULT,
             icons: IconColors { highlight: Color32::WHITE, agent: Color32::from_rgb(168, 85, 247), marker_halo: Color32::from_black_alpha(150) },
             logo: [Color32::from_rgb(96, 158, 236), Color32::from_rgb(58, 136, 238), Color32::from_rgb(55, 108, 197)],
         }

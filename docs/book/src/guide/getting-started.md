@@ -75,7 +75,8 @@ Server lets only administrators run installers unless the `DisableMsi` policy al
 
 ### macOS
 
-Open the release `.dmg` and drag `SolidCraft.app` onto Applications.
+Open the release `.dmg` for your Mac (`aarch64` for Apple silicon, `x86_64` for Intel) and drag
+`SolidCraft.app` onto Applications.
 
 The release `.dmg` is signed with a Developer ID and notarized by Apple, and the app and the disk
 image carry the notarization ticket, so macOS opens SolidCraft normally, even offline.

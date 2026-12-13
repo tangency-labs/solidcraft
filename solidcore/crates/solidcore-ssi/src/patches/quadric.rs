@@ -28,7 +28,7 @@ use std::f64::consts::TAU;
 use crate::patches::algebraic::{Algebraic, Fitter};
 use crate::patches::field::Field;
 use crate::patches::geom3::{Frame, V3 as Exact3};
-use crate::patches::intersect::{Curve, CurvePoint, Param};
+use crate::patches::intersect::{Arc, Curve, CurveKind, CurvePoint, Param};
 use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
 use crate::patches::piece::{add, cross, dot, norm, scale, sub, Piece, V3};
@@ -49,7 +49,7 @@ pub(crate) struct Settings {
 pub(crate) struct Closed {
     /// Arcs a patch's boundary cut, oriented along nA × nB, to be joined with
     /// the other pairs' arcs.
-    pub arcs: Vec<Vec<CurvePoint>>,
+    pub arcs: Vec<Arc>,
     /// Closed curves wholly inside both patches, finished: a loop smaller than
     /// the link would not survive joining (all its points within the link of
     /// its first, it reads as a curve of no length).
@@ -356,6 +356,7 @@ fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
         orient(sides, &mut points);
         out.loops.push(Curve {
             closed: true,
+            kind: CurveKind::Crossing,
             points,
         });
         return;
@@ -378,7 +379,10 @@ fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
                 let mut done = std::mem::take(&mut arc);
                 if done.len() > 1 {
                     orient(sides, &mut done);
-                    out.arcs.push(done);
+                    out.arcs.push(Arc {
+                        kind: CurveKind::Crossing,
+                        points: done,
+                    });
                 }
             }
             (None, None) => {}

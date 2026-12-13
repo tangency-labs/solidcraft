@@ -54,7 +54,7 @@ pub(crate) fn record(state: &WeldPanelState) -> weld::Result<weld::Weld> {
     }
     .symbol()
 }
-/// Manufacturing side; `convention` chooses ISO A's identification-line position for it.
+/// Manufacturing side: the arrow side or the other side of the joint.
 fn on_other_side(state: &WeldPanelState) -> bool {
     state.side == 1
 }
@@ -84,13 +84,13 @@ fn format_number(value: f64) -> weld::Result<(String, f64)> {
     Ok((shown.text, shown.value))
 }
 
+/// ISO 2553:2019 4.7.1 A: the dashed identification line is drawn below the continuous line
+/// whichever side is welded; the side shows by the line the symbol sits on (Table 5, note 1).
 pub(crate) fn convention(state: &WeldPanelState) -> weld::Convention {
     match state.symbol_standard.as_str() {
         "iso2553_2019_b" => weld::Convention::Iso2553_2019B,
         "aws_a2_4_2020" => weld::Convention::AwsA2_4_2020,
-        _ => weld::Convention::Iso2553_2019A {
-            identification: if on_other_side(state) { weld::IdentificationLine::Below } else { weld::IdentificationLine::Above },
-        },
+        _ => weld::Convention::Iso2553_2019A { identification: weld::IdentificationLine::Below },
     }
 }
 
@@ -106,7 +106,7 @@ pub(super) fn drawing(ui: &Ui, record: &weld::Weld, state: &WeldPanelState, t: &
 
 /// The arrow leader at the left end of the reference line, pointing down-left at the joint.
 fn add_arrow(drawing: &mut weld::Drawing, h: f64, width: f64) {
-    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    use cad_values::{Loop2, Region2, Seg2, Vec2};
     use solidcraft_engine::geom::paper::Item;
     let tip = Vec2::new(-1.4 * h, -2.0 * h);
     let along = Vec2::new(-0.57, -0.82);

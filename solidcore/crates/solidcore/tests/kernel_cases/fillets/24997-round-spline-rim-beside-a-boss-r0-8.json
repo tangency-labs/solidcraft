@@ -337,7 +337,7 @@
     "turn": "auto"
    },
    "error": "too large: the largest Radius that fits is 0.69",
-   "refused_as": "too large: the largest Radius that fits is 0.69"
+   "refused_as": "too large: it builds at a Radius of 0.69"
   }
  ],
  "case": "24997-round-spline-rim-beside-a-boss-r0-8",

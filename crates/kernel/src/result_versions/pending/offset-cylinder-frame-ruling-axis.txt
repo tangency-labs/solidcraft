@@ -1,0 +1,1 @@
+offset: a tall small-radius cylinder far from the origin keeps its ruling axis on recognition and passes validation (#29848)

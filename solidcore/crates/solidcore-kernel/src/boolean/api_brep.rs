@@ -1095,17 +1095,59 @@ fn merge_boolean_by(
 
 fn merge_boolean_with_driver(
     k: &mut Kernel,
-    brep1: Brep,
-    brep2: Brep,
+    mut brep1: Brep,
+    mut brep2: Brep,
     operation: BooleanOperation,
     options: Option<MergeOptions>,
     method: MergeMethod,
     driver: crate::boolean::merge::p3::DependencyMerge,
 ) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+    use crate::geom::tol::{MODEL_SIZE_ESTIMATE, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D};
+
+    struct RestoreZone<'a> {
+        kernel: &'a mut Kernel,
+        previous: f64,
+    }
+    impl Drop for RestoreZone<'_> {
+        fn drop(&mut self) {
+            self.kernel.tolerances.zone_tol_3d = self.previous;
+        }
+    }
+
+    // A model with its own finer scale can supply the scale of a default operand
+    // that cuts it. Leave the sizing of two default operands to the caller.
+    if matches!(method, MergeMethod::ByOperands)
+        && options.is_none()
+        && matches!(
+            operation,
+            BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+        && k.context.stored_model_size_estimate() == USE_DEFAULT
+        && k.tolerances.model_size_estimate == MODEL_SIZE_ESTIMATE
+        && k.tolerances.zone_tol_3d == ZONE_TOL_3D
+    {
+        crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
+    }
+
+    // Curve intersection and trim classification use the kernel's zone for
+    // temporary geometry. The system default can collapse a shallow transverse
+    // cut onto an edge of a finer operand. Use the larger stored zone of the two
+    // operands, bounded above by the caller's zone.
+    let held = k.tolerances.zone_tol_3d;
+    let (first_zone, second_zone) = (brep1.tolerance(), brep2.tolerance());
+    if [first_zone, second_zone].into_iter().all(|zone| {
+        zone.is_finite() && zone > 0.0 && zone != UNINIT_TOL && zone != USE_DEFAULT && zone < held
+    }) {
+        k.tolerances.zone_tol_3d = first_zone.max(second_zone);
+    }
+    let scope = RestoreZone {
+        kernel: k,
+        previous: held,
+    };
     // (not upstream, tangency-labs/solidcraft#26422) the trims the boolean rebuilds on loose
     // edges are fitted tightly where a loose fit would raise the edge again
     // (`Caches::refit_loose_trims`)
-    k.with_loose_trim_refit(|k| {
+    scope.kernel.with_loose_trim_refit(|k| {
         merge_boolean_with_driver_in(k, brep1, brep2, operation, options, method, driver)
     })
 }

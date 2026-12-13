@@ -326,6 +326,7 @@ impl Editor {
 #[derive(Clone, Debug)]
 struct KeyRow {
     id: NodeId,
+    depth: usize,
     select: Selectable,
     fold: Option<bool>,
     rename: Rename,
@@ -671,15 +672,20 @@ impl<'s> Browser<'s> {
             });
             egui::DragAndDrop::set_payload(ui.ctx(), Dragged { source, class, ids, data });
         }
+        if keyboard {
+            state.keys = done.keys;
+            // A search draws only its matches and the rows above them: the keys move over those.
+            // Taken before the update below, the set is the one this frame was drawn with.
+            if searching && let Some(shown) = &state.shown {
+                state.keys.retain(|row| shown.contains(&row.id));
+            }
+        }
         if searching {
             let shown = search_shown(&done.matches);
             if state.shown.as_ref() != Some(&shown) {
                 state.shown = Some(shown);
                 ui.ctx().request_repaint();
             }
-        }
-        if keyboard {
-            state.keys = done.keys;
         }
         if done.clicked_row {
             state.focused = true;
@@ -822,7 +828,7 @@ impl Rows<'_> {
             self.done.selected.push((id, drag));
         }
         if self.keyboard {
-            self.done.keys.push(KeyRow { id, select, fold, rename, name: name.to_owned() });
+            self.done.keys.push(KeyRow { id, depth, select, fold, rename, name: name.to_owned() });
         }
         if let Some(query) = self.query.as_deref() {
             let matches = label.to_lowercase().contains(query) || secondary.to_lowercase().contains(query);
@@ -1158,6 +1164,29 @@ fn search_shown(rows: &[(NodeId, usize, bool)]) -> HashSet<NodeId> {
     shown
 }
 
+/// The nearest row above `id` that holds it and can be selected.
+fn parent_row(rows: &[KeyRow], id: NodeId) -> Option<NodeId> {
+    let at = rows.iter().position(|r| r.id == id)?;
+    let mut depth = rows.get(at)?.depth;
+    for row in rows.get(..at)?.iter().rev() {
+        if row.depth >= depth {
+            continue;
+        }
+        if matches!(row.select, Selectable::Yes(_)) {
+            return Some(row.id);
+        }
+        depth = row.depth;
+    }
+    None
+}
+
+/// The first row inside `id` that can be selected.
+fn first_child_row(rows: &[KeyRow], id: NodeId) -> Option<NodeId> {
+    let at = rows.iter().position(|r| r.id == id)?;
+    let depth = rows.get(at)?.depth;
+    rows.get(at + 1..)?.iter().take_while(|r| r.depth > depth).find(|r| matches!(r.select, Selectable::Yes(_))).map(|r| r.id)
+}
+
 /// The arrow keys, Enter and F2 while the panel has the keyboard, over the last frame's rows.
 fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
     let mut out = Vec::new();
@@ -1209,12 +1238,32 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
     }
     let cursor = state.cursor.and_then(|c| state.keys.iter().find(|r| r.id == c)).cloned();
     if let Some(row) = cursor {
-        if take(ui, Key::ArrowLeft) && row.fold == Some(true) {
+        // As in a file tree: Left closes an open row, else goes to the row it sits in; Right
+        // opens a closed row, else goes to its first item (#27402).
+        let left = take(ui, Key::ArrowLeft);
+        if left && row.fold == Some(true) {
             out.push(Event::Fold { id: row.id, open: false });
         }
-        if take(ui, Key::ArrowRight) && row.fold == Some(false) {
+        let right = take(ui, Key::ArrowRight);
+        if right && row.fold == Some(false) {
             out.push(Event::Fold { id: row.id, open: true });
         }
+        let to = if left && row.fold != Some(true) {
+            parent_row(&state.keys, row.id)
+        } else if right && !left && row.fold == Some(true) {
+            // Not with Left in the same frame: that closes the row, hiding its items.
+            first_child_row(&state.keys, row.id)
+        } else {
+            None
+        };
+        if let Some(id) = to {
+            state.anchor = Some(id);
+            state.cursor = Some(id);
+            state.scroll_to = Some(id);
+            out.push(Event::Select { id, how: How::Only });
+        }
+        // Enter and F2 in the same frame act on the row just moved to.
+        let row = to.and_then(|id| state.keys.iter().find(|r| r.id == id).cloned()).unwrap_or(row);
         if take(ui, Key::Enter) {
             out.push(Event::Open(row.id));
         }
