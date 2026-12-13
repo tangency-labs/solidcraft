@@ -28,10 +28,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use solidcore_kernel::curve::curve::CurveKind;
+use solidcore_kernel::curve::ellipse::Ellipse;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER,
 };
+use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::vector2d::Point2;
 use solidcore_kernel::geom::vector3d::{Point3, Vec3};
@@ -39,6 +42,7 @@ use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{det, PI};
 use solidcore_kernel::nurbs::b_spline_surface::p1::BSplineSurface;
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::offset::construction::sheets::{
     certify_regular, classify_radius, least_wall, Regularity, SheetClass,
 };
@@ -47,8 +51,9 @@ use solidcore_kernel::surface::implicit::AnalyticSupport;
 use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use solidcore_kernel::surface::side::BoxSide;
 use solidcore_kernel::surface::sphere::Sphere;
+use solidcore_kernel::surface::surf_of_revolution::SurfOfRevolution;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
-use solidcore_kernel::surface::torus::Torus;
+use solidcore_kernel::surface::torus::{Torus, TorusOptions};
 use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p3::with_nurb;
 use solidcore_kernel::topology::edgeuse::p1 as eu1;
@@ -231,6 +236,154 @@ pub(crate) fn offset_analytic_surface(
     }
 }
 
+enum RevolvedOffset {
+    Exact {
+        surface: Box<Surface>,
+        class: SheetClass,
+    },
+    Spine,
+    NonCircular,
+}
+
+fn offset_surf_of_revolution(
+    k: &Kernel,
+    rev: &SurfOfRevolution,
+    signed_surf_d: f64,
+    tol: f64,
+) -> Result<RevolvedOffset> {
+    if signed_surf_d == 0.0 {
+        return Ok(RevolvedOffset::Exact {
+            surface: Box::new(Surface::from(rev.clone())),
+            class: SheetClass::Regular,
+        });
+    }
+
+    let rev_surf = Surface::from(rev.clone());
+    let dom = rev_surf.natural_uv_domain_with_nurb(k)?;
+    let uv_mid = dom.mid();
+    let pt = rev_surf.evaluate_point(k, uv_mid)?;
+    let n = rev_surf
+        .evaluate_normal(k, uv_mid, Side::Right, Side::Right)?
+        .unitize()?;
+
+    if let Some(nurb) = with_nurb(k, &rev_surf)? {
+        if let Some(tor) = Torus::is_nurb_surface_torus(k, &nurb, 1.0)? {
+            let t_origin = tor.base.position.origin();
+            let t_z = tor.base.position.z_axis().unitize()?;
+            let axial = (pt - t_origin).dot(t_z);
+            let axis_pt = t_origin + t_z * axial;
+            let radial = (pt - t_origin) - t_z * axial;
+            if let Ok(radial_dir) = radial.unitize() {
+                let tube_center = axis_pt + radial_dir * tor.major_radius();
+                if let Ok(out_from_tube) = (pt - tube_center).unitize() {
+                    let n_tor_out = out_from_tube * torus_offset_sign(&tor);
+                    let tor_aligned = if n.dot(n_tor_out) >= 0.0 {
+                        tor
+                    } else {
+                        let opts = TorusOptions {
+                            swap_uv: tor.base.swap_uv(),
+                            inside_out: !tor.inside_out(),
+                            circle_nurb: None,
+                        };
+                        Torus::create_canonical(
+                            k,
+                            &tor.base.position,
+                            tor.major_radius(),
+                            tor.minor_radius(),
+                            opts,
+                            None,
+                        )?
+                    };
+                    return match offset_torus(k, &tor_aligned, signed_surf_d, tol)? {
+                        Some((surface, class)) => Ok(RevolvedOffset::Exact {
+                            surface: Box::new(surface),
+                            class,
+                        }),
+                        None => Ok(RevolvedOffset::Spine),
+                    };
+                }
+            }
+        }
+    }
+
+    let gen = rev.create_generator_from_angle(k, 0.0)?;
+    let ell = match gen.kind() {
+        CurveKind::Ellipse(ell) => ell.clone(),
+        CurveKind::BSpline(_) => {
+            let Some(ell) = Ellipse::is_nurb_curve_circle(k, &gen, None)? else {
+                return Ok(RevolvedOffset::NonCircular);
+            };
+            ell
+        }
+        _ => return Ok(RevolvedOffset::NonCircular),
+    };
+    if !(ell.is_circle_class() || (ell.radius_x - ell.radius_y).abs() <= tol * 10.0) {
+        return Ok(RevolvedOffset::NonCircular);
+    }
+
+    let pos = rev.position;
+    let origin = pos.origin();
+    let z_axis = pos.z_axis().unitize()?;
+    let c_gen = ell.position().origin();
+    let r_minor = 0.5 * (ell.radius_x + ell.radius_y);
+    let z_off = (c_gen - origin).dot(z_axis);
+    let axis_center = origin + z_axis * z_off;
+    let radial_vec = c_gen - axis_center;
+    let r_major = radial_vec.length();
+
+    if r_major > tol {
+        let off_axis = (pt - axis_center) - z_axis * (pt - axis_center).dot(z_axis);
+        let radial_at_pt = off_axis.unitize()?;
+        let tube_center = axis_center + radial_at_pt * r_major;
+        let out_from_tube = (pt - tube_center).unitize()?;
+        let sign = if n.dot(out_from_tube) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let r_after = r_minor + sign * signed_surf_d;
+        match classify_radius(r_after, tol) {
+            SheetClass::Spine => Ok(RevolvedOffset::Spine),
+            class @ (SheetClass::Regular | SheetClass::Inverted) => {
+                let x_tor = radial_vec.unitize()?;
+                let y_tor = z_axis.cross(x_tor).unitize()?;
+                let tor_pos = Axis2Placement::new(axis_center, x_tor, y_tor);
+                let opts = TorusOptions {
+                    swap_uv: false,
+                    inside_out: sign < 0.0,
+                    circle_nurb: None,
+                };
+                let tor = Torus::create_canonical(k, &tor_pos, r_major, r_after.abs(), opts, None)?;
+                Ok(RevolvedOffset::Exact {
+                    surface: Box::new(Surface::from(tor)),
+                    class,
+                })
+            }
+        }
+    } else {
+        let out_from_center = (pt - axis_center).unitize()?;
+        let sign = if n.dot(out_from_center) >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let r_after = r_minor + sign * signed_surf_d;
+        match classify_radius(r_after, tol) {
+            SheetClass::Spine => Ok(RevolvedOffset::Spine),
+            class @ (SheetClass::Regular | SheetClass::Inverted) => {
+                let x_sph = pos.x_axis().unitize()?;
+                let y_sph = z_axis.cross(x_sph).unitize()?;
+                let sph_pos = Axis2Placement::new(axis_center, x_sph, y_sph);
+                let sph = Sphere::create_canonical(k, &sph_pos, sign * r_after.abs())?;
+                Ok(RevolvedOffset::Exact {
+                    surface: Box::new(Surface::from(sph)),
+                    class,
+                })
+            }
+        }
+    }
+}
+
 fn cone_offset_sign(cone: &Cone) -> f64 {
     (if cone.rev.swap_uv() { -1.0 } else { 1.0 }) * (if cone.inside_out() { -1.0 } else { 1.0 })
 }
@@ -408,11 +561,7 @@ fn offset_sphere(
             Ok(Some((Surface::from(off), SheetClass::Regular)))
         }
         SheetClass::Inverted => {
-            let target_r = r_after.abs();
-            let delta_d = sign * (target_r - sphere.radius());
-            let Some(off) = sphere.create_offset_surface(k, delta_d, tol)? else {
-                return Ok(None);
-            };
+            let off = Sphere::create_canonical(k, &sphere.base().position, sign * r_after.abs())?;
             Ok(Some((Surface::from(off), SheetClass::Inverted)))
         }
     }
@@ -443,10 +592,19 @@ fn offset_torus(
         }
         SheetClass::Inverted => {
             let target_r = r_after.abs();
-            let delta_d = sign * (target_r - torus.minor_radius());
-            let Some(off) = torus.create_offset_surface(k, delta_d, tol)? else {
-                return Ok(None);
+            let opts = TorusOptions {
+                swap_uv: torus.base.swap_uv(),
+                inside_out: torus.inside_out(),
+                circle_nurb: None,
             };
+            let off = Torus::create_canonical(
+                k,
+                &torus.base.position,
+                torus.major_radius(),
+                target_r,
+                opts,
+                None,
+            )?;
             Ok(Some((Surface::from(off), SheetClass::Inverted)))
         }
     }
@@ -726,24 +884,45 @@ pub fn build_offset_sheets(
             let extended = extend_analytic_surface(k, &base, reach_dist)?;
             (base, extended, class, 0.0)
         } else {
-            let (def_base, total_d) = resolve_general_base(&surface, signed_surf_d)?;
-            let (base, base_bound) = certify_general_offset(k, face, &def_base, total_d, tol)?;
-            // Extend the base surface BEFORE certifying so `extended_surface` preserves a
-            // proved `OffsetDefinition` rather than stripping its certificate.
-            let (extended, final_tol) = if reach_dist > 0.0 {
-                match reach::extended_by_margin(k, &def_base, reach_dist) {
-                    Ok(ext_base) => {
-                        let (ext_off, ext_bound) =
-                            certify_general_offset(k, face, &ext_base, total_d, tol)?;
-                        (ext_off, base_bound.max(ext_bound))
+            let revolved_exact = match surface.kind() {
+                SurfaceKind::SurfOfRevolution(rev) => {
+                    match offset_surf_of_revolution(k, rev, signed_surf_d, tol)? {
+                        RevolvedOffset::Spine => {
+                            plan.spine_faces.insert((face, side));
+                            continue;
+                        }
+                        RevolvedOffset::Exact { surface, class } => {
+                            let base = *surface;
+                            let extended = extend_analytic_surface(k, &base, reach_dist)?;
+                            Some((base, extended, class, 0.0))
+                        }
+                        RevolvedOffset::NonCircular => None,
                     }
-                    Err(SolidError::ExtendRefused { .. }) => (base.clone(), base_bound),
-                    Err(e) => return Err(e),
                 }
-            } else {
-                (base.clone(), base_bound)
+                _ => None,
             };
-            (base, extended, SheetClass::Regular, final_tol)
+            if let Some(exact) = revolved_exact {
+                exact
+            } else {
+                let (def_base, total_d) = resolve_general_base(&surface, signed_surf_d)?;
+                let (base, base_bound) = certify_general_offset(k, face, &def_base, total_d, tol)?;
+                // Extend the base surface BEFORE certifying so `extended_surface` preserves a
+                // proved `OffsetDefinition` rather than stripping its certificate.
+                let (extended, final_tol) = if reach_dist > 0.0 {
+                    match reach::extended_by_margin(k, &def_base, reach_dist) {
+                        Ok(ext_base) => {
+                            let (ext_off, ext_bound) =
+                                certify_general_offset(k, face, &ext_base, total_d, tol)?;
+                            (ext_off, base_bound.max(ext_bound))
+                        }
+                        Err(SolidError::ExtendRefused { .. }) => (base.clone(), base_bound),
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    (base.clone(), base_bound)
+                };
+                (base, extended, SheetClass::Regular, final_tol)
+            }
         };
 
         let flip_for_side = side == SheetSide::Reversed;
@@ -838,12 +1017,9 @@ pub fn sheet_displacement_normal_at(
         .into_error()
     })?;
     let uv = Point2::new(sol.start.param(0)?, sol.start.param(1)?);
-    let n = sheet.source_surface.evaluate_normal(
-        k,
-        uv,
-        solidcore_kernel::nurbs::knots::Side::Right,
-        solidcore_kernel::nurbs::knots::Side::Right,
-    )?;
+    let n = sheet
+        .source_surface
+        .evaluate_normal(k, uv, Side::Right, Side::Right)?;
     let n = n.unitize()?;
     Ok(if sheet.source_fu_opposite { -n } else { n })
 }

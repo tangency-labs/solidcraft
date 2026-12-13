@@ -59,7 +59,8 @@ use solidcore_kernel::topology::{
 use self::edges::{
     build_step_wall_surface, classify_edge_pair, edgeuse_vertices, expected_edge_midpoint,
     expected_edge_point, is_lamina_edge, offset_edge_curve, orient_trimmed_curve,
-    select_curve_for_endpoints, sharp_mitre_curves, trim_curve_between_points,
+    select_curve_for_endpoints, sharp_edge_tangent_line, sharp_mitre_curves,
+    trim_curve_between_points,
 };
 use self::sheets::{build_offset_sheets, PreparedSheet, SheetPlan};
 use self::vertices::solve_vertex_mitre;
@@ -459,6 +460,7 @@ struct PendingSharedEdge {
     v_end_key: CornerKey,
     expected_mid: Point3,
     expected_quarter: Point3,
+    expected_tangent_line: Option<(Point3, Vec3)>,
     edge_tol: f64,
     candidates: Vec<(Curve, Extent1d)>,
 }
@@ -1121,6 +1123,22 @@ pub fn build_raw_offset_surface(
                 prefer_a_only,
                 prefer_b_only,
             )?;
+            let expected_tangent_line = match kind {
+                MitreKind::Sharp | MitreKind::AcrossSpine => sharp_edge_tangent_line(
+                    k,
+                    brep,
+                    eu_a,
+                    sheet_a.displacement,
+                    eu_b,
+                    sheet_b.displacement,
+                    tol,
+                )?,
+                MitreKind::TangentSame
+                | MitreKind::Seam
+                | MitreKind::StepWall
+                | MitreKind::VertexGraph
+                | MitreKind::ApexCap => None,
+            };
             let (candidates, edge_tol) = match kind {
                 MitreKind::Sharp | MitreKind::AcrossSpine => {
                     let p0 = brep.vertex(vs)?.point;
@@ -1227,6 +1245,7 @@ pub fn build_raw_offset_surface(
                 v_end_key: ke,
                 expected_mid,
                 expected_quarter,
+                expected_tangent_line,
                 edge_tol,
                 candidates,
             });
@@ -1414,29 +1433,36 @@ pub fn build_raw_offset_surface(
             .map(|v| v.point)
             .ok_or_else(|| failed(OffsetFailure::VertexNotGiven))?;
 
+        let anchor_mid = if v_start == v_end {
+            se.expected_mid
+        } else if let Some((lp, ld)) = se.expected_tangent_line {
+            let chord_mid = Point3::new(
+                0.5 * (p_start.x + p_end.x),
+                0.5 * (p_start.y + p_end.y),
+                0.5 * (p_start.z + p_end.z),
+            );
+            lp + ld * (chord_mid - lp).dot(ld)
+        } else {
+            se.expected_mid
+        };
+
         let sel_tol = tol.max(se.edge_tol);
-        let chosen = select_curve_for_endpoints(
-            k,
-            &se.candidates,
-            p_start,
-            p_end,
-            se.expected_mid,
-            sel_tol,
-        )?
-        .ok_or_else(|| {
-            let src_face = plan
-                .sheets
-                .get(se.sheet_a.0)
-                .map_or(FaceId::from_index(0), |s| s.source_face);
-            let disp = plan
-                .sheets
-                .get(se.sheet_a.0)
-                .map_or(0.0, |s| s.displacement);
-            failed(OffsetFailure::NotCertified {
-                face: src_face,
-                distance: disp,
-            })
-        })?;
+        let chosen =
+            select_curve_for_endpoints(k, &se.candidates, p_start, p_end, anchor_mid, sel_tol)?
+                .ok_or_else(|| {
+                    let src_face = plan
+                        .sheets
+                        .get(se.sheet_a.0)
+                        .map_or(FaceId::from_index(0), |s| s.source_face);
+                    let disp = plan
+                        .sheets
+                        .get(se.sheet_a.0)
+                        .map_or(0.0, |s| s.displacement);
+                    failed(OffsetFailure::NotCertified {
+                        face: src_face,
+                        distance: disp,
+                    })
+                })?;
 
         let (trimmed_curve, trimmed_ivl) = trim_curve_between_points(
             k,
@@ -1444,7 +1470,7 @@ pub fn build_raw_offset_surface(
             chosen.1,
             p_start,
             p_end,
-            Some(se.expected_mid),
+            Some(anchor_mid),
             sel_tol,
         )?;
         let (trimmed_curve, trimmed_ivl) = if v_start == v_end {
@@ -1766,6 +1792,36 @@ pub fn build_raw_offset_surface(
 
     for sw_sheet in built_step_sheets {
         out_sheets.push(sw_sheet);
+    }
+
+    // For trimmed `Inverted` `Cone` or `Torus` sheets (`J < 0`, one negative principal
+    // curvature), `offset_cone` / `offset_torus` preserve `(swap_uv, inside_out)` so the
+    // natural normal on the antipodal branch is `-N_orig`, which already equals the Stokes
+    // pushforward normal `O_u × O_v` matching `∂Σ = 0` on its non-seam boundary loops.
+    // Undo the `PreparedSheet` inversion flip so both B-rep face trimming and `Σ` winding
+    // match `O_u × O_v`. Closed seam-only inverted tori (and spheres) keep their flip so an
+    // over-shelled closed torus/sphere carries `w_Σ = -1` and produces no spurious cavity.
+    for ts in &mut out_sheets {
+        let is_inverted_cone_or_torus = matches!(
+            ts.role,
+            SheetRole::OffsetFace {
+                class: SheetClass::Inverted,
+                ..
+            }
+        ) && matches!(
+            ts.surface.kind(),
+            SurfaceKind::Cone(_) | SurfaceKind::Torus(_)
+        );
+        if is_inverted_cone_or_torus {
+            let has_non_seam_edge = ts.loops.iter().flat_map(|lp| &lp.edges).any(|oe| {
+                out_edges
+                    .get(oe.edge.0)
+                    .is_some_and(|e| e.kind != MitreKind::Seam)
+            });
+            if has_non_seam_edge {
+                ts.outward_reversed = !ts.outward_reversed;
+            }
+        }
     }
 
     let raw = RawOffsetSurface {
