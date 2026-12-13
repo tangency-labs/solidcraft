@@ -372,7 +372,7 @@ pub enum Analytic {
 }
 
 impl Analytic {
-    fn kernel(self) -> solidcore::query::same_surface::Analytic {
+    pub(crate) fn kernel(self) -> solidcore::query::same_surface::Analytic {
         use solidcore::query::same_surface::Analytic as K;
         let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
         match self {
