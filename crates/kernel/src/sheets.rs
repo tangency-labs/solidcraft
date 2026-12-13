@@ -48,6 +48,7 @@ fn held_extrusion(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) -> 
 /// # Errors
 /// The kernel's refusal (a zero or unbounded distance, a chain with a gap).
 pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Extrude);
     if let Some(made) = held_extrusion(plane, chains, start, end) {
         return made;
     }
@@ -60,6 +61,7 @@ pub fn extrude_sheet(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64) 
 /// # Errors
 /// As [`extrude_sheet`].
 pub fn extrude_sheet_whole_curves(plane: &Plane, chains: &[Vec<Seg2>], start: f64, end: f64, one_curve: OneCurve<'_>) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Extrude);
     if let Some(made) = held_extrusion(plane, chains, start, end) {
         return made;
     }
@@ -79,6 +81,7 @@ fn held_revolution(plane: &Plane, chains: &[Vec<Seg2>], axis: Axis2, start: f64,
 /// # Errors
 /// The kernel's refusal (a zero angle, curves crossing the axis).
 pub fn revolve_sheet(plane: &Plane, chains: &[Vec<Seg2>], axis_origin: Vec2, axis_dir: Vec2, start: f64, sweep: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Revolve);
     if let Some(made) = held_revolution(plane, chains, Axis2 { origin: axis_origin, dir: axis_dir }, start, sweep, true) {
         return made;
     }
@@ -100,6 +103,7 @@ pub fn revolve_sheet_whole_curves(
     sweep: f64,
     one_curve: OneCurve<'_>,
 ) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Revolve);
     if let Some(made) = held_revolution(plane, chains, Axis2 { origin: axis_origin, dir: axis_dir }, start, sweep, true) {
         return made;
     }
@@ -112,6 +116,7 @@ pub fn revolve_sheet_whole_curves(
 /// # Errors
 /// As [`revolve_sheet`].
 pub fn revolve_sheet_legacy_sides(plane: &Plane, chains: &[Vec<Seg2>], axis_origin: Vec2, axis_dir: Vec2, start: f64, sweep: f64) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Revolve);
     if let Some(made) = held_revolution(plane, chains, Axis2 { origin: axis_origin, dir: axis_dir }, start, sweep, false) {
         return made;
     }
@@ -138,6 +143,7 @@ pub fn sweep_sheet(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg]) -> Res
 /// # Errors
 /// As [`sweep_sheet`], and options solidcore does not take.
 pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepControl) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Sweep);
     if let Some(made) = held_sweep(plane, chains, path, ctl) {
         return made;
     }
@@ -150,6 +156,7 @@ pub fn sweep_sheet_with(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], c
 /// # Errors
 /// As [`sweep_sheet_with`].
 pub fn sweep_sheet_whole_curves(plane: &Plane, chains: &[Vec<Seg2>], path: &[PathSeg], ctl: &SweepControl, one_curve: OneCurve<'_>) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Sweep);
     if let Some(made) = held_sweep(plane, chains, path, ctl) {
         return made;
     }
@@ -211,6 +218,7 @@ pub fn loft_sheet(sections: &[(Plane, Vec<Seg2>)]) -> Result<Body> {
 /// # Errors
 /// As [`loft_sheet`], and rails that miss a section.
 pub fn loft_sheet_with_rails(sections: &[(Plane, Vec<Seg2>)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Loft);
     if let Some(made) = held_sheet("loft sheet", || Ok(()), |k| k.loft_sheet(sections, rails, fit)) {
         return made;
     }
