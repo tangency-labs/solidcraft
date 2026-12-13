@@ -182,8 +182,8 @@ thread_local! {
 /// Only a face holding `position` within `tol` counts (each kind of face below checks it with
 /// `point_lies_on_face`), and a point further than `tol` from a face's box
 /// ([`Body::face_boxes`]) is further than `tol` from the face, so such faces are skipped before
-/// any exact test. On a threaded body of 1,169 faces this looks at 8 faces a hole instead of
-/// all of them (#11615).
+/// any exact test. Over the 8 calls of #11615's script (modelled threads, then holes) it
+/// looks at 8 faces in all, one a call, instead of the 1,169 faces of the bodies it is given.
 #[must_use]
 pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, tol: f64) -> f64 {
     if body.is_mesh() || !(reach > 0.0 && reach.is_finite()) {
