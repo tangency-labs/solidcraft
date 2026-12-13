@@ -416,20 +416,21 @@ fn disc_rims(k: &mut Kernel, d: f64, xsect: u32) -> solidcore::Result<()> {
 }
 
 /// #2784: both rims of a disc blended by its height or more were sent on to the build, which
-/// failed inside it (`not a closed solid`). Past half the height they are refused, naming half
-/// the height (where the bands meet), for a round as for a chamfer.
+/// failed inside it (`not a closed solid`). Past half the height they are refused as bands that
+/// overlap, naming half the height (where the bands meet), for a round as for a chamfer, on
+/// both sides of the height (0.99999 puts each rail within the face's tolerance of the other
+/// rim).
 #[test]
 fn rims_taking_a_disc_s_whole_side_are_refused_with_a_size() {
     for xsect in [1, 0] {
-        for d in [0.75, 1.0, 1.5, 4.0] {
+        for d in [0.75, 0.999_99, 1.0, 1.5, 4.0] {
             let mut k = kernel();
             let (reason, fit, kind) = refusal(disc_rims(&mut k, d, xsect));
-            let want = if d < 1.0 {
-                NoRoomReason::BandsOverlap
-            } else {
-                NoRoomReason::FaceConsumed
-            };
-            assert_eq!(reason, Some(want), "xsect {xsect}, d {d}");
+            assert_eq!(
+                reason,
+                Some(NoRoomReason::BandsOverlap),
+                "xsect {xsect}, d {d}"
+            );
             assert_eq!(kind, FitKind::Radius, "xsect {xsect}, d {d}");
             assert!((fit - 0.5).abs() <= 1e-9, "xsect {xsect}, d {d}: fit {fit}");
         }

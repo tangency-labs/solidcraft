@@ -703,9 +703,10 @@ pub struct FilletExecutive<O> {
     /// `FilletSession::set_groups_apart`.
     pub groups_apart: bool,
     /// Not upstream (#2784): with [`Self::groups_apart`], the refusal recorded is that of
-    /// bands that meet only across curved faces (`FaceConsumed` from the bands, or
-    /// `BandsOverlap`), or, where no band contact is found, of a band reaching another blended
-    /// edge of a curved face (the faces-outlast check's reach), while no blend adds material
+    /// bands that meet only across curved faces (`BandsOverlap`, from the band check or from
+    /// the faces-outlast check's reach where the bands' contact is found), or, where no band
+    /// contact is found, of a band reaching another blended edge of a curved face
+    /// (`FaceConsumed`), while no blend adds material
     /// and no polygon is taken whole: the event in which each group's blend
     /// takes off what it takes alone, so the body is the intersection of what each group
     /// leaves. The refusal, with its size, stands for when that construction gives no body.
@@ -3810,10 +3811,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let mut site = None;
             // the event only where every meeting of bands is on a curved face (a plane's
             // bands keep their refusal), and no polygon is taken whole
-            let (mut met, mut all_curved) = (false, true);
+            let (mut met, mut all_curved, mut curved_contact) = (false, true, false);
             for fit in access.creation_bands_meet(k, &solvers)? {
                 met |= no_polygon;
                 all_curved &= fit.curved;
+                curved_contact |= fit.curved;
                 if (no_polygon || fit.curved)
                     && (self.fit_radius < 0.0 || fit.size < self.fit_radius)
                 {
@@ -3827,10 +3829,21 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let curved_only = if met { all_curved } else { reached };
             self.bands_meet_apart =
                 (met || reached) && curved_only && self.blends_take_material(k, access)?;
-            let refused = self.record_no_room(
-                NoRoomReason::FaceConsumed,
-                "Fillet Error: the blends take the whole of a face they roll on, some at an angle to it (the blend is larger than the faces allow)",
-            );
+            // a reach whose bands meet on a curved face is their overlap, the reason the band
+            // check gives below the face's height, kept at and past it (a boss wall's two
+            // rounds, #20532), so it does not change where a rail comes within the face's
+            // tolerance of the other edge
+            let refused = if reached && curved_contact {
+                self.record_no_room(
+                    NoRoomReason::BandsOverlap,
+                    "Fillet Error: a blend's rail runs inside the band another blend takes off a face they share (the blends are larger than the face allows)",
+                )
+            } else {
+                self.record_no_room(
+                    NoRoomReason::FaceConsumed,
+                    "Fillet Error: the blends take the whole of a face they roll on, some at an angle to it (the blend is larger than the faces allow)",
+                )
+            };
             if let Some(fit) = site {
                 self.error.edge = Some(fit.edge);
                 self.error.vertex = None;
