@@ -1583,7 +1583,8 @@ fn paste_new_names_a_copied_cuts_kept_material_as_the_features_after_it_call_it(
     run(&mut s, "sketch.create", json!({"plane":"XY","name":"Hole"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[6,4],"p1":[8,6]}));
     run(&mut s, "sketch.finish", json!({}));
-    let cut = json!({"sketch":"Hole","distance":10,"operation":"cut","targets":["Plate"],"name":"Core","keep_removed":true,"body_name":"Slug"});
+    let cut =
+        json!({"sketch":"Hole","distance":10,"operation":"cut","targets":["Plate"],"name":"Core","keep_removed":true,"body_names":["Slug","Spare"]});
     run(&mut s, "solid.extrude", cut);
     run(&mut s, "solid.move", json!({"bodies":["Slug"],"translate":[0,0,30]}));
     let new = copy(&mut s, part)["component"].as_u64().unwrap();
@@ -1596,6 +1597,7 @@ fn paste_new_names_a_copied_cuts_kept_material_as_the_features_after_it_call_it(
     near(m.centroid.z, 35.0);
     assert_eq!(names.len(), 4, "{names:?}");
     let core = s.doc.features.iter().find(|f| f.component == new && f.keep_removed).unwrap();
-    assert_eq!(core.kept_names, ["Slug (2)"]);
+    // A name kept for more material than the cut keeps now is the copy's own too.
+    assert_eq!(core.kept_names, ["Slug (2)", "Spare (2)"]);
     assert!(core.body_names.is_empty(), "{:?}", core.body_names);
 }
