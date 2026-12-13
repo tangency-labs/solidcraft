@@ -5095,6 +5095,84 @@ fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_pocket_split_at_an_arc_b
     assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
 }
 
+/// A circular pocket of radius 0.36 mm debossed 0.2 mm into a radius-30 cylinder and
+/// chamfered 0.2 mm (the full depth), cut from a revolved band (radii 29 to 30) whose flat
+/// ends sit at z = 14.64 and z = 15.36, tangent to the pocket's rim (#29753). Before
+/// merging adjacent same-edge intervals whose common split point lies on a neighbour edge,
+/// both ends left an unmated vertex ~0.003 mm off the apex and failed in `make_faceuse`
+/// ("no radial sector lies between the faces") or in `create_line_segment` for a wider band.
+#[test]
+fn a_band_cut_by_a_cylinder_with_a_full_depth_chamfered_round_pocket_builds() {
+    const R: f64 = 30.0;
+    const HEIGHT: f64 = 40.0;
+    const RADIUS: f64 = 0.36;
+    const DEPTH: f64 = 0.2;
+    const ZC: f64 = 15.0;
+
+    fn run_round_pocket(z_lo: f64, z_hi: f64, chamfer: f64) -> (f64, f64, [f64; 3]) {
+        let mut s = Session::default();
+        for (command, params) in [
+            ("solid.cylinder", json!({"radius": R, "height": HEIGHT, "body_name": "Sleeve"})),
+            ("sketch.create", json!({"plane": {"origin": [0, R, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Dots"})),
+            ("sketch.circle.center", json!({"center": [0.0, ZC], "radius": RADIUS})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.emboss",
+                json!({"sketch": "Dots", "profiles": "all", "face": [0, R, ZC], "depth": DEPTH, "mode": "deboss", "targets": ["Sleeve"]}),
+            ),
+            ("solid.chamfer", json!({"body": "Sleeve", "edges": [[-0.0, R - DEPTH, ZC + RADIUS]], "distance": format!("{chamfer} mm")})),
+            ("sketch.create", json!({"plane": "XZ", "name": "Ring"})),
+            ("sketch.line", json!({"points": [[R - 1.0, -z_lo], [R, -z_lo], [R, -z_hi], [R - 1.0, -z_hi]], "closed": true})),
+            ("sketch.finish", json!({})),
+            (
+                "solid.revolve",
+                json!({"sketch": "Ring", "axis": "y", "angle": "360 deg", "operation": "new", "body_name": "Band", "profiles": [{"point": [R - 0.5, -(z_lo + z_hi) / 2.0]}]}),
+            ),
+            ("solid.combine", json!({"operation": "cut", "target": "Band", "tools": ["Sleeve"], "keep_tools": true})),
+        ] {
+            let result = s.execute(command, &params);
+            assert!(result.is_ok(), "z=[{z_lo}, {z_hi}] chamfer={chamfer} {command}: {result:?}");
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "z=[{z_lo}, {z_hi}] chamfer={chamfer}: {errors:?}");
+        let state = s.model.state();
+        for name in ["Band", "Sleeve"] {
+            let body = &state.body(name).unwrap().body;
+            let validity = body.validity();
+            assert!(validity.is_empty(), "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}: {validity:?}");
+            assert_eq!(body.shell_count(), 1, "z=[{z_lo}, {z_hi}] chamfer={chamfer} {name}");
+        }
+        let m_band = solidcraft_kernel::measure(&state.body("Band").unwrap().body).unwrap();
+        let sleeve = volume(&s, "Sleeve");
+        (m_band.volume, sleeve, [m_band.centroid.x, m_band.centroid.y, m_band.centroid.z])
+    }
+
+    let cylinder = std::f64::consts::PI * R * R * HEIGHT;
+    let area = std::f64::consts::PI * RADIUS * RADIUS;
+    let pocket = area / R * (R * R - (R - DEPTH).det_powi(2)) / 2.0;
+    let fill_bound = DEPTH * DEPTH / 2.0 * (2.0 * std::f64::consts::PI * RADIUS);
+
+    let (band, sleeve, centroid) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, DEPTH);
+    assert!((band + sleeve - cylinder).abs() < 1e-6 * cylinder, "band {band} + sleeve {sleeve} vs cylinder {cylinder}");
+    assert!(band < pocket && band > pocket - fill_bound, "band {band} outside ({}, {pocket})", pocket - fill_bound);
+    assert!(centroid[0].abs() < 1e-5, "Band centroid x not symmetric: {centroid:?}");
+    assert!((centroid[2] - ZC).abs() < 1e-5, "Band centroid z not centered at {ZC}: {centroid:?}");
+
+    let (band_wide, sleeve_wide, _) = run_round_pocket(14.5, 15.5, DEPTH);
+    assert!((band_wide + sleeve_wide - cylinder).abs() < 1e-6 * cylinder, "band_wide {band_wide} + sleeve_wide {sleeve_wide} vs cylinder {cylinder}");
+    assert!((band_wide - band).abs() < 1e-6, "band_wide {band_wide} vs touching band {band}");
+
+    let (band_half_chamfer, sleeve_half_chamfer, _) = run_round_pocket(ZC - RADIUS, ZC + RADIUS, 0.1);
+    assert!(
+        (band_half_chamfer + sleeve_half_chamfer - cylinder).abs() < 1e-6 * cylinder,
+        "half chamfer conservation failed: {band_half_chamfer} + {sleeve_half_chamfer} vs {cylinder}"
+    );
+    assert!(
+        band < band_half_chamfer && band_half_chamfer < pocket,
+        "expected band ({band}) < half_chamfer ({band_half_chamfer}) < pocket ({pocket})"
+    );
+}
+
 /// #28719: cutting a revolved ring with a coaxial cylinder whose debossed slot's floor chamfer
 /// meets the outer rim (depth == chamfer distance == 0.2 mm). During intersection-loop closing,
 /// `IIREdgeBrep` split the rim B-spline edge while both classifications still pointed to the
