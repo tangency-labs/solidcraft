@@ -41,7 +41,9 @@
 
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
-use crate::curve::geodesic_offset::{geodesic_end, geodesic_from, geodesic_offset, Side};
+use crate::curve::geodesic_offset::{
+    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, Side,
+};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -600,7 +602,8 @@ fn corner(
 }
 
 /// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`geodesic_offset`]),
-/// within a tenth of `tol`: piece by piece between the curve's knots where it is at most once
+/// within a tenth of `tol` (measured at each span's middle and quarter points against the
+/// geodesics shot there, [`geodesic_offset_between`]: not proved): piece by piece between the curve's knots where it is at most once
 /// differentiable (as many as its degree less one: a rational circle's quarters, a cubic fit's
 /// Hermite joints), each piece interpolated on its own (an interpolating cubic does not converge
 /// across a jump in the curve's second derivative), joined end to end on the curve's own
@@ -619,24 +622,24 @@ fn offset_by_pieces(
     tol: f64,
 ) -> Result<Curve> {
     let mut breaks = vec![ivl.min()];
-    // the knots of the curve's own form (a conic's are its rational quarters'); a kind with none
-    // to read has no joints
-    if let (Ok((knots, mults)), Ok(degree)) = (curve.knots(k, Some(ivl)), curve.degree()) {
-        for (kn, m) in knots.into_iter().zip(mults) {
-            // where the curve is at most once differentiable: an interpolating cubic converges
-            // to it only on either side
-            if !(kn > ivl.min() && kn < ivl.max() && m + 1 >= degree) {
-                continue;
-            }
-            // farther than the tolerance from either end along the curve (its speed there
-            // times the parameter between): nearer, the piece would be no longer than a point
-            let speed = curve
-                .evaluate(k, kn, 1, false, true)?
-                .get(1)
-                .map_or(0.0, |d| d.length());
-            if (kn - ivl.min()) * speed > tol && (ivl.max() - kn) * speed > tol {
-                breaks.push(kn);
-            }
+    // the knots of the curve's own form (a conic's are its rational quarters'); one that cannot
+    // be read is a failure, not a curve without joints
+    let (knots, mults) = curve.knots(k, Some(ivl))?;
+    let degree = curve.degree()?;
+    for (kn, m) in knots.into_iter().zip(mults) {
+        // where the curve is at most once differentiable: an interpolating cubic converges to
+        // it only on either side
+        if !(kn > ivl.min() && kn < ivl.max() && m + 1 >= degree) {
+            continue;
+        }
+        // farther than the tolerance from either end along the curve (its speed there times
+        // the parameter between): nearer, the piece would be no longer than a point
+        let speed = curve
+            .evaluate(k, kn, 1, false, true)?
+            .get(1)
+            .map_or(0.0, |d| d.length());
+        if (kn - ivl.min()) * speed > tol && (ivl.max() - kn) * speed > tol {
+            breaks.push(kn);
         }
     }
     breaks.push(ivl.max());
@@ -649,8 +652,11 @@ fn offset_by_pieces(
         let mut span = Extent1d::from_raw(*a, *z);
         part.trim(k, &mut span, TrimMode::Silent)?;
         let off = geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol)?;
+        // read at the spans' quarter points too, not only their middles
+        let between =
+            geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)?;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-        if !(off.worst <= 0.1 * tol) {
+        if !(off.worst.max(between) <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance
             return Err(SolidError::NotConverged {
                 operation: OP,
@@ -1063,6 +1069,29 @@ mod tests {
         for p in [[0.0, 10.0, 20.0], [10.0, 0.0, 17.5], [-10.0, 0.0, 17.5]] {
             edge_at(&k, &out.brep, p);
         }
+    }
+
+    /// The half cylinder's flat top (a rational half circle) offset piece by piece on a query
+    /// whose optional work has run out: reading the curve's knots stops it, and that stop is
+    /// the answer (not a curve with no joints, offset in one piece).
+    #[test]
+    fn a_knot_read_that_stops_stops_the_offset() {
+        use crate::geom::context::ProofWork;
+        let mut k = Kernel::default();
+        let (b, f) = trimmed_face(&mut k, false, flat_top(15.0), 15.0);
+        let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+        let s = b.face(f).unwrap().surface.clone().unwrap();
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let edge = b.edge(top).unwrap();
+        let c = edge.curve.clone().unwrap();
+        k.context.set_proof_work(Some(ProofWork::new(0)));
+        let got = offset_by_pieces(&k, &s, &dom, &c, &edge.interval, 5.0, Side::Left, TOL);
+        assert!(
+            matches!(&got, Err(SolidError::OutOfFuel { operation, .. })
+                if *operation == "curve::curve::p2::Curve"),
+            "{:?}",
+            got.map(|_| ())
+        );
     }
 
     /// Cut at z = 18 and moved up 5, the top passes the surface's own top (z = 20): the cylinder

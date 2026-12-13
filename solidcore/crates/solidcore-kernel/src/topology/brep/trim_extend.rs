@@ -261,8 +261,10 @@ fn hit(
     let never =
         || unsupported("a neighbouring edge carried along its tangent never meets the moved edge");
     let ray = Curve::from(create_line_segment(from, from + along * reach)?);
-    match first_crossing(k, &ray, curve, from, tol) {
-        Ok(Some((p, t, _))) => Ok((p, t)),
+    // the intersector's own failures are a miss, as they were; a stop (a cancellation, fuel run
+    // out) or a port defect is passed on ([`native_failure`])
+    match native_failure(first_crossing(k, &ray, curve, from, tol))? {
+        Some(Some((p, t, _))) => Ok((p, t)),
         _ => Err(never()),
     }
 }
@@ -1104,6 +1106,36 @@ mod tests {
         stop.cancel();
         k.set_cancel_token(stop);
         let got = passes_through(&k, &bow, Point3::new(2.0, 1.5, 0.0), 1e-6);
+        assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
+    }
+
+    /// The ray from (2, -1) straight up meets the Bezier bow (0, 0), (1, 2), (3, 2), (4, 0) at
+    /// its middle, (2, 1.5); on a cancelled kernel the intersector's stop is the answer, not a
+    /// neighbour that never meets the moved edge.
+    #[test]
+    fn a_carried_neighbours_crossing_passes_a_stop_on() {
+        let mut k = Kernel::default();
+        let net = [[0.0, 0.0], [1.0, 2.0], [3.0, 2.0], [4.0, 0.0]]
+            .map(|[x, y]| crate::nurbs::math::CPoint::new(x, y, 0.0, 1.0));
+        let bow = Curve::from(
+            crate::nurbs::b_spline_curve::BSplineCurve::from_data(
+                3,
+                3,
+                7,
+                3,
+                &net,
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .expect("cubic"),
+        );
+        let from = Point3::new(2.0, -1.0, 0.0);
+        let up = Vec3::new(0.0, 1.0, 0.0);
+        let (p, _) = hit(&k, from, up, 10.0, &bow, 1e-6).unwrap();
+        assert!(p.distance(Point3::new(2.0, 1.5, 0.0)) <= 1e-6, "{p:?}");
+        let stop = crate::kernel::CancelToken::new();
+        stop.cancel();
+        k.set_cancel_token(stop);
+        let got = hit(&k, from, up, 10.0, &bow, 1e-6);
         assert!(matches!(got, Err(SolidError::Cancelled { .. })), "{got:?}");
     }
 

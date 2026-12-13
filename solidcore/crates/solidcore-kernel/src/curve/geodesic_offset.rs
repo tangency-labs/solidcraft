@@ -134,10 +134,7 @@ pub fn geodesic_offset(
     fitted(
         k,
         |count| {
-            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-            let steps = (count - 1) as f64;
-            #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
-            let params: Vec<f64> = (0..count).map(|i| ivl.evaluate(i as f64 / steps)).collect();
+            let params = station_params(&ivl, count);
             let mut ends = Vec::new();
             let mut tangents = Vec::new();
             for &t in &params {
@@ -170,6 +167,56 @@ pub fn geodesic_offset(
         |t| Ok(shoot.end_at(t)?.0),
         tolerance,
     )
+}
+
+/// The parameters of `count` stations evenly spread over `ivl`, its ends included: where
+/// [`geodesic_offset`] shoots its geodesics.
+#[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
+fn station_params(ivl: &Extent1d, count: usize) -> Vec<f64> {
+    let steps = count.saturating_sub(1) as f64;
+    (0..count).map(|i| ivl.evaluate(i as f64 / steps)).collect()
+}
+
+/// The farthest `offset` (what [`geodesic_offset`] made of `curve` over `interval` with these
+/// arguments) lies from the ends of the geodesics shot at the quarter points of its spans
+/// between stations: a second reading between the stations, either side of the middles
+/// [`GeodesicOffset::worst`] reads, which a bulge of the fit away from the middles passes.
+/// Measured, not proved.
+///
+/// # Errors
+/// As [`geodesic_offset`]'s for one station.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_offset_between(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    offset: &GeodesicOffset,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+) -> Result<f64> {
+    let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
+    let params = station_params(interval, offset.stations);
+    gap_at_quarters(k, &offset.curve, &params, |t| Ok(shoot.end_at(t)?.0))
+}
+
+/// The farthest `fit` lies from `truth` at the quarter points of the spans between `params`.
+fn gap_at_quarters(
+    k: &Kernel,
+    fit: &Curve,
+    params: &[f64],
+    mut truth: impl FnMut(f64) -> Result<Point3>,
+) -> Result<f64> {
+    let mut worst = 0.0_f64;
+    for (a, b) in params.iter().zip(params.iter().skip(1)) {
+        for f in [0.25, 0.75] {
+            let t = a + f * (b - a);
+            worst = worst.max(fit.evaluate_point(k, t)?.distance(truth(t)?));
+        }
+    }
+    Ok(worst)
 }
 
 /// The cubic B-spline through the points `stations(count)` gives at its parameters, measured at
@@ -281,20 +328,25 @@ pub fn geodesic_from(
         .map_err(|_| invalid("a geodesic's direction with no part along the surface"))?;
     let (a, b) = Shoot::parameter_direction(&d, along)?;
     let start = [uv.x, uv.y, a, b];
-    // the point the geodesic reaches `s` along, settled; and how far short of `s` it stopped
-    // at a side of the box
-    let at = |s: f64| -> Result<(Point3, f64)> {
+    // the point the geodesic reaches `s` along, settled; and the length it ran where it
+    // stopped at a side of the box
+    let at = |s: f64| -> Result<(Point3, Option<f64>)> {
         if s <= 0.0 {
-            return Ok((d.p, 0.0));
+            return Ok((d.p, None));
         }
         let mut steps = FIRST_STEPS;
-        let (end, _, short) = shoot.integrate_over(start, steps, s)?;
-        let mut last = (shoot.derivs(end, (0.0, 0.0))?.p, short);
+        let (end, _, stopped) = shoot.integrate_over(start, steps, s)?;
+        let mut last = (shoot.derivs(end, (0.0, 0.0))?.p, stopped);
         while steps < MAX_STEPS {
             steps *= 2;
-            let (end, (a, b), short) = shoot.integrate_over(start, steps, s)?;
-            let next = (shoot.derivs(end, (-a, -b))?.p, short);
-            if next.0.distance(last.0) <= shoot.settle && (next.1 - last.1).abs() <= shoot.settle {
+            let (end, (a, b), stopped) = shoot.integrate_over(start, steps, s)?;
+            let next = (shoot.derivs(end, (-a, -b))?.p, stopped);
+            let same_stop = match (next.1, last.1) {
+                (None, None) => true,
+                (Some(x), Some(y)) => (x - y).abs() <= shoot.settle,
+                _ => false,
+            };
+            if next.0.distance(last.0) <= shoot.settle && same_stop {
                 return Ok(next);
             }
             last = next;
@@ -309,28 +361,28 @@ pub fn geodesic_from(
     // one cut at the side in a single step): it is run again only twice as far as it got, until
     // it runs at least half the length asked (each run halves the length at least)
     let mut ask = length;
-    let (_, mut short) = at(ask)?;
-    let mut run = ask - short;
+    let mut stopped = at(ask)?.1;
+    let mut run = stopped.unwrap_or(ask);
     for _ in 0..EXIT_HALVINGS {
-        if !(short > 0.0 && run < 0.5 * ask) {
+        if !(stopped.is_some() && run < 0.5 * ask) {
             break;
         }
         ask = 2.0 * run;
-        short = at(ask)?.1;
-        run = ask - short;
+        stopped = at(ask)?.1;
+        run = stopped.unwrap_or(ask);
     }
     // stopped at a side within the settling of its start (a geodesic that ran all its length,
     // however short, did not leave)
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-    if !(run > 0.0) || (short > 0.0 && run <= shoot.settle) {
+    if !(run > 0.0) || (stopped.is_some() && run <= shoot.settle) {
         return Err(invalid(
             "a geodesic leaving the parameter box at its start: it starts on a side moving out across it",
         ));
     }
     // a station short of the side by no more than the settling is on the geodesic to it
     let on = |s: f64| -> Result<Point3> {
-        let (p, short) = at(s)?;
-        if short > shoot.settle {
+        let (p, stopped) = at(s)?;
+        if stopped.is_some_and(|ran| s - ran > shoot.settle) {
             return Err(invalid(
                 "the offset leaves the surface: a geodesic runs out of its parameter box",
             ));
@@ -476,16 +528,17 @@ impl<'a> Shoot<'a> {
                 0.0
             })
         };
-        // the knot lines (a surface with none to read is integrated without cuts), and the
-        // box's sides where the surface does not run on across them: a geodesic is cut there
-        // and stops (`Shoot::integrate_over`)
+        // the knot lines (a surface with none to read is integrated without cuts), and, for a
+        // geodesic that stops at the box ([`Shoot::stops_at_sides`]), the box's sides where the
+        // surface does not run on across them: it is cut there and stops
+        // (`Shoot::integrate_over`)
         let periods = (period(SurfParamType::U)?, period(SurfParamType::V)?);
         let knots = |along: SurfParamType, period: f64| -> Vec<f64> {
             let mut knots = surface
                 .knots_with_nurb(k, along, None)
                 .map(|(knots, _)| knots)
                 .unwrap_or_default();
-            if period == 0.0 {
+            if curve.is_none() && period == 0.0 {
                 let side = if along == SurfParamType::U {
                     domain.u_interval()
                 } else {
@@ -528,17 +581,55 @@ impl Shoot<'_> {
         inside.then_some(at)
     }
 
-    /// Whether state `s` lies on a side of the box that is not a periodic seam (a step was cut
-    /// there, its parameter put on the side) moving out across it: where a geodesic leaves the
-    /// surface.
-    fn leaving(&self, s: [f64; 4]) -> bool {
+    /// Whether the geodesics stop where they leave the box, across a side that is not a
+    /// periodic seam: one geodesic from a point does ([`geodesic_from`]: the part on the
+    /// surface); an offset's may not leave it ([`geodesic_offset`]: refused).
+    fn stops_at_sides(&self) -> bool {
+        self.curve.is_none()
+    }
+
+    /// One step's poll of the caller's cancellation (the analytic evaluations a step makes
+    /// take no kernel). A geodesic from a point spends the caller's fuel too, a poll a step; an
+    /// offset's geodesics leave the fuel to the offset's callers, who account for it.
+    fn poll(&self) -> Result<()> {
+        if self.stops_at_sides() {
+            self.k.check_cancelled(OP)
+        } else {
+            self.k.check_real_cancelled(OP)
+        }
+    }
+
+    /// Whether state `s`, `left` short of its geodesic's end, leaves the box here: it lies on
+    /// (or past) a side that is not a periodic seam (a step was cut there, its parameter put
+    /// on the side), moving out across it fast enough to pass the side by more than the
+    /// settling over the length left. (A state moving out slower than that runs along the side
+    /// to the integration's resolution, as a ruling or a circle on a box's side does, its rate
+    /// across the side a rounding off zero: it is not stopped.) The distance from a side of
+    /// constant u grows at `|du/ds| |S_u x S_v| / |S_v|` (the parallelogram's height over the
+    /// side), and from one of constant v at `|dv/ds| |S_u x S_v| / |S_u|`.
+    fn leaving(&self, s: [f64; 4], left: f64) -> Result<bool> {
         let [u, v, a, b] = s;
-        let out = |x: f64, rate: f64, lo: f64, hi: f64, period: f64| {
-            period == 0.0 && ((x <= lo && rate < 0.0) || (x >= hi && rate > 0.0))
+        let out = |x: f64, rate: f64, side: Extent1d, period: f64| {
+            (period == 0.0 && ((x <= side.min() && rate < 0.0) || (x >= side.max() && rate > 0.0)))
+                .then_some(rate.abs())
         };
-        let (ui, vi) = (self.domain.u_interval(), self.domain.v_interval());
-        out(u, a, ui.min(), ui.max(), self.periods.0)
-            || out(v, b, vi.min(), vi.max(), self.periods.1)
+        let across_u = out(u, a, self.domain.u_interval(), self.periods.0);
+        let across_v = out(v, b, self.domain.v_interval(), self.periods.1);
+        if across_u.is_none() && across_v.is_none() {
+            return Ok(false);
+        }
+        // past the box's own tolerance: already off the surface
+        let Some(at) = self.inside(Point2::new(u, v)) else {
+            return Ok(true);
+        };
+        let d = self.derivs(at, (a, b))?;
+        let area = d.su.cross(d.sv).length();
+        let height =
+            |rate: Option<f64>, along: Vec3| rate.map_or(0.0, |r| r * area / along.length());
+        let speed = height(across_u, d.sv).max(height(across_v, d.su));
+        // NaN (a side of no length) counts as leaving
+        #[allow(clippy::neg_cmp_op_on_partial_ord)]
+        Ok(!(speed * left <= self.settle))
     }
 
     /// The derivatives at `uv`, read on the spans a line moving along `(a, b)` runs into (at
@@ -645,22 +736,24 @@ impl Shoot<'_> {
     /// the classical Runge-Kutta rule, and its parameter direction there; refused where it
     /// leaves the box.
     fn integrate(&self, start: [f64; 4], steps: usize) -> Result<(Point2, (f64, f64))> {
-        let (end, along, short) = self.integrate_over(start, steps, self.distance)?;
-        if short > 0.0 {
+        let (end, along, stopped) = self.integrate_over(start, steps, self.distance)?;
+        if stopped.is_some() {
             return Err(leaves());
         }
         Ok((end, along))
     }
 
     /// [`Shoot::integrate`] for a geodesic of length `distance`, stopped where it leaves the box
-    /// across a side that is not a periodic seam: its end there, its direction, and how much of
-    /// `distance` is left (0 where it ran all of it).
+    /// across a side that is not a periodic seam: its end there, its direction, and the length
+    /// it ran where it stopped there (`None` where it ran all of `distance`). The length run is
+    /// added up step by step, not read as `distance` less what is left: a short run of a long
+    /// length would round away.
     fn integrate_over(
         &self,
         start: [f64; 4],
         steps: usize,
         distance: f64,
-    ) -> Result<(Point2, (f64, f64), f64)> {
+    ) -> Result<(Point2, (f64, f64), Option<f64>)> {
         #[allow(clippy::cast_precision_loss)] // at most MAX_STEPS
         let h = distance / steps as f64;
         let add = |s: [f64; 4], r: [f64; 4], f: f64| {
@@ -699,35 +792,40 @@ impl Shoot<'_> {
         // step ends a rounding's width short of a knot and reads the span behind it.
         let mut s = start;
         let mut left = distance;
+        let mut ran = 0.0;
         let most = steps.saturating_mul(MAX_CUTS);
         for _ in 0..most {
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // stops on NaN too
             if !(left > CUT_MARGIN * h) {
                 break;
             }
-            // each step polls the caller's cancellation and fuel (the analytic evaluations it
-            // makes take no kernel)
-            self.k.check_cancelled(OP)?;
-            // on a side of the box, moving out: the geodesic leaves the surface here
-            if self.leaving(s) {
-                let [u, v, a, b] = s;
-                let end = self.inside(Point2::new(u, v)).ok_or_else(leaves)?;
-                return Ok((end, (a, b), left));
+            self.poll()?;
+            // on a side of the box, moving out: a geodesic from a point leaves the surface here
+            if self.stops_at_sides() && self.leaving(s, left)? {
+                return self.stopped(s, ran);
             }
             let hh = h.min(left);
-            // a step one of whose stages runs out of the box is cut where the state's own
-            // direction meets the box's side (a knot line), or a knot before it
-            let (next, out) = if let Some(next) = step(s, hh)? {
-                (next, false)
-            } else {
-                let [u, v, a, b] = s;
-                ([u + hh * a, v + hh * b, a, b], true)
+            // a step one of whose stages runs out of the box: an offset's geodesic leaves the
+            // surface (refused); one from a point is cut where the state's own direction meets
+            // the box's side (a knot line), or a knot before it
+            let (next, out) = match step(s, hh)? {
+                Some(next) => (next, false),
+                None if !self.stops_at_sides() => return Err(leaves()),
+                None => {
+                    let [u, v, a, b] = s;
+                    ([u + hh * a, v + hh * b, a, b], true)
+                }
             };
             let mut knot = self.first_knot(s, next, (left / hh).min(1.5))?;
-            if out && knot.is_none() {
-                // a side nearer than the knots' margin (a sliver of a long step): the step
-                // still stops there, as only a state on the side moving out ends the geodesic
-                knot = self.side_on_way(s, next);
+            if out {
+                // the side the step runs out across, where it comes before the first knot: one
+                // nearer than the knots' margin (a sliver of a long step) is still cut at, as
+                // only a state on the side moving out ends the geodesic
+                if let Some(side) = self.side_on_way(s, next) {
+                    if knot.is_none_or(|(f, _, _)| side.0 < f) {
+                        knot = Some(side);
+                    }
+                }
             }
             if let Some((f, axis, at)) = knot {
                 // where the step meets the knot: Newton's rule on the parameter along the
@@ -750,18 +848,18 @@ impl Shoot<'_> {
                     *x = at;
                 }
                 left -= cut;
+                ran += cut;
             } else if out {
                 return Err(leaves());
             } else {
                 s = next;
                 left -= hh;
+                ran += hh;
             }
         }
         if left > CUT_MARGIN * h {
-            if self.leaving(s) {
-                let [u, v, a, b] = s;
-                let end = self.inside(Point2::new(u, v)).ok_or_else(leaves)?;
-                return Ok((end, (a, b), left));
+            if self.stops_at_sides() && self.leaving(s, left)? {
+                return self.stopped(s, ran);
             }
             s = step(s, left)?.ok_or_else(leaves)?;
         }
@@ -769,8 +867,16 @@ impl Shoot<'_> {
         Ok((
             self.inside(Point2::new(u, v)).ok_or_else(leaves)?,
             (a, b),
-            0.0,
+            None,
         ))
+    }
+
+    /// [`Shoot::integrate_over`]'s result for a geodesic stopped at state `s` on a side of the
+    /// box, having run `ran`.
+    fn stopped(&self, s: [f64; 4], ran: f64) -> Result<(Point2, (f64, f64), Option<f64>)> {
+        let [u, v, a, b] = s;
+        let end = self.inside(Point2::new(u, v)).ok_or_else(leaves)?;
+        Ok((end, (a, b), Some(ran)))
     }
 
     /// The fraction of the way from state `s` to state `next` (by the parameters, linearly, at

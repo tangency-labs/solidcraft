@@ -591,24 +591,42 @@ fn too_long(e: &KernelError) -> bool {
 /// too long ([`too_long`]) shortened. While it lengthens one again the search takes any failure
 /// as a fold (one so near its fold it cannot be built); any other failure met there is kept
 /// ([`kept_refusal`]) and said where no length cuts at the target, rather than told as a fold.
+/// A failure of the work itself ([`halts`]: it was stopped, or the kernel failed inside) ends the
+/// search there: it is the answer, and no other length is tried.
 fn searched<T>(reach: f64, mut attempt: impl FnMut(f64) -> Result<Option<T>>) -> Result<Reach<T>> {
     let mut refused = None;
+    let mut halted: Option<KernelError> = None;
     let found = solidcore_ops::ruled_strip::up_to_target(
         reach,
         |length| {
+            // once halted the search only runs out its steps, trying nothing
+            if let Some(e) = &halted {
+                return Err(e.clone());
+            }
             attempt(length).inspect_err(|e| {
-                if !too_long(e) {
+                if halts(e) {
+                    halted = Some(e.clone());
+                } else if !too_long(e) {
                     refused = kept_refusal(refused.take(), e);
                 }
             })
         },
         too_long,
-    )?;
-    match (found, refused) {
+    );
+    if let Some(e) = halted {
+        return Err(e);
+    }
+    match (found?, refused) {
         (Reach::Cut(cut), _) => Ok(Reach::Cut(cut)),
         (_, Some(e)) => Err(e),
         (found, None) => Ok(found),
     }
+}
+
+/// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
+/// inside, or the work on this thread was stopped (cancelled, or its allowance spent).
+fn halts(e: &KernelError) -> bool {
+    matches!(e, KernelError::Internal(_)) || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) || crate::watch::cancelled()
 }
 
 /// The faces extended past the target and trimmed back where the target meets them, keeping the
@@ -957,6 +975,33 @@ mod tests {
             }
         });
         assert_eq!(got, Err(other));
+    }
+
+    /// A search stopped while it narrows down (the reach too long, half of it missing the
+    /// target): the attempt that met the stop gives the answer, its failure, over a refusal met
+    /// before it, and no length is tried after it.
+    #[test]
+    fn an_up_to_search_stops_where_its_work_is_stopped() {
+        let other = KernelError::Invalid("the body it extends up to cuts the surface itself".into());
+        let stopped = KernelError::Failed("the extension cancelled".into());
+        let stop = solidcraft_smlib::stop::Stop::new();
+        let mut calls = 0;
+        let got = stop.within(|| {
+            searched(20.0, |l| {
+                calls += 1;
+                match calls {
+                    1 => Err(KernelError::Invalid("the offset folds over itself".into())),
+                    2 => Ok(None::<f64>),
+                    3 => Err(other.clone()),
+                    _ => {
+                        stop.stop();
+                        assert!(l > 10.0 && l < 20.0, "{l}");
+                        Err(stopped.clone())
+                    }
+                }
+            })
+        });
+        assert_eq!((got, calls), (Err(stopped), 4));
     }
 
     fn rel(a: f64, b: f64) -> f64 {
