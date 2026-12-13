@@ -88,6 +88,7 @@ mod envelopes;
 mod export_stamp;
 mod extrude_component;
 mod face;
+mod face_dxf;
 mod fastener_rationalize;
 mod features;
 mod features_more;
@@ -987,6 +988,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
+    v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
