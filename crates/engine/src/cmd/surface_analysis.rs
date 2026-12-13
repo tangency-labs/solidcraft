@@ -553,7 +553,7 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody]) -> Vec<ThicknessBudge
             if !measurable(b) {
                 return 0;
             }
-            let faces = solidcraft_kernel::query::Query::of(&b.body).record().faces.len();
+            let faces = b.body.face_count();
             b.mesh().positions.len().saturating_mul(faces + THICKNESS_RAY_COST)
         })
         .collect();
@@ -995,7 +995,7 @@ fn measure_thickness(b: &solidcraft_doc::ModelBody, mesh: std::sync::Arc<solidcr
     let mut spent = [0usize; 3];
     if skipped.is_none() {
         let q = solidcraft_kernel::query::Query::of(&b.body);
-        let faces = q.record().faces.len().max(1);
+        let faces = b.body.face_count().max(1);
         let order = measuring_order(&face);
         // Each closed-form ray is tested against every face of the body, beside its own cost.
         let affordable = budget.face_tests / (faces + THICKNESS_RAY_COST);

@@ -12,14 +12,17 @@
 //! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
 use cad_geom::det::DetMath;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
+use std::path::PathBuf;
 
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Ring;
 use solidcraft_geom::prelude::*;
 
-use crate::fonts::{FontData, SavedFontNote, font_data_saved, font_data_styled};
+use crate::fonts::fallback::{self, Han, Query};
+use crate::fonts::{FontData, SavedFontNote, face_at, face_family, font_data_saved, font_data_styled, font_dirs, variable_bold};
 use crate::link::{LinkGeom, LinkKind, LinkSource, MAX_LINK_ENTITIES};
 use crate::model::{Result, Sketch, SketchError};
 
@@ -307,7 +310,7 @@ pub struct TextMetrics<'a> {
     fallback: Option<ttf_parser::GlyphId>,
     letter_spacing: f64,
     line_spacing: f64,
-    /// The font's bytes and face index, for shaping a right-to-left line.
+    /// The font's bytes, face index, and optional variable weight (`wght`), for shaping.
     bytes: &'a [u8],
     index: u32,
     /// The weight a variable face is set to (its `wght` axis), which shaping sets too, so a shaped line advances as
@@ -466,6 +469,14 @@ impl<'a> TextMetrics<'a> {
         ob.loops
     }
 
+    pub(crate) fn units_per_em(&self) -> u16 {
+        self.face.units_per_em().max(1)
+    }
+
+    pub(crate) fn is_italic(&self) -> bool {
+        self.face.is_italic() || self.face.is_oblique()
+    }
+
     /// A line with right-to-left characters or complex scripts, set the way the script needs it: the Unicode
     /// bidirectional algorithm puts its runs in display order, each run is shaped by the font's own rules in its own
     /// direction (joined letters, conjuncts, ligatures, marks attached to their letters), and the glyphs come out left
@@ -573,6 +584,137 @@ pub fn text_geometry(text: &str, at: Vec2, height: f64, angle: f64) -> Result<Ve
     text_geometry_in(None, text, at, height, angle)
 }
 
+/// Why laying a line across primary and fallback faces failed.
+pub(crate) enum MixedLineError {
+    Missing(Vec<char>),
+    Unshapable,
+}
+
+/// Lay out `line` across `faces` (0 is the text's own, `1..` are fallbacks) with `scales` and optional `language`.
+/// When `require_all` is true, any character lacking a glyph in `faces`/`found` returns `MixedLineError::Missing`;
+/// otherwise it stays on face 0.
+pub(crate) fn mixed_line(
+    line: &str,
+    faces: &[&TextMetrics],
+    found: &HashMap<char, usize>,
+    scales: &[f64],
+    language: Option<&str>,
+    require_all: bool,
+) -> std::result::Result<LaidLine, MixedLineError> {
+    let spans = font_spans(line, faces, found, require_all).map_err(MixedLineError::Missing)?;
+    let info = unicode_bidi::BidiInfo::new(line, None);
+    let mut laying = Laying::default();
+    for paragraph in &info.paragraphs {
+        let (levels, level_runs) = info.visual_runs(paragraph, paragraph.range.clone());
+        for level_run in level_runs {
+            let rtl = levels.get(level_run.start).is_some_and(|level| level.is_rtl());
+            let cut = |(span, face): &(Range<usize>, usize)| {
+                let (start, end) = (span.start.max(level_run.start), span.end.min(level_run.end));
+                (start < end).then_some((start..end, *face))
+            };
+            let mut pieces: Vec<(Range<usize>, usize)> = spans.iter().filter_map(cut).collect();
+            if rtl {
+                pieces.reverse();
+            }
+            for (piece, face) in pieces {
+                let (metrics, k) = (*faces.get(face).ok_or(MixedLineError::Unshapable)?, *scales.get(face).ok_or(MixedLineError::Unshapable)?);
+                let complex = line.get(piece.clone()).is_some_and(|s| s.chars().any(is_complex_script));
+                let set = match (face, rtl, complex) {
+                    (0, false, false) => metrics.plain_run(line, piece, k, face, &mut laying),
+                    (0, true, _) => metrics.shape_run(line, piece, true, None, k, face, &mut laying),
+                    (_, false, true) => {
+                        let Some(piece_str) = line.get(piece.clone()) else {
+                            return Err(MixedLineError::Unshapable);
+                        };
+                        let mut ok = Some(());
+                        for sub in split_script_runs(piece_str, piece.start) {
+                            let sub_complex = line.get(sub.clone()).is_some_and(|s| s.chars().any(is_complex_script));
+                            ok = if face != 0 || sub_complex {
+                                metrics.shape_run(line, sub, false, language, k, face, &mut laying)
+                            } else {
+                                metrics.plain_run(line, sub, k, face, &mut laying)
+                            };
+                            if ok.is_none() {
+                                break;
+                            }
+                        }
+                        ok
+                    }
+                    _ => metrics.shape_run(line, piece, rtl, language, k, face, &mut laying),
+                };
+                set.ok_or(MixedLineError::Unshapable)?;
+            }
+        }
+    }
+    Ok(laying.line())
+}
+
+/// Which font sets each stretch of `line`, in the line's order, or the characters no font has when `require_all` is true.
+fn font_spans(
+    line: &str,
+    faces: &[&TextMetrics],
+    found: &HashMap<char, usize>,
+    require_all: bool,
+) -> std::result::Result<Vec<(Range<usize>, usize)>, Vec<char>> {
+    use unicode_bidi::BidiClass::{AL, BN, L, NSM, R};
+    let has = |face: usize, ch: char| faces.get(face).is_some_and(|metrics| metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty());
+    let own = |ch: char| if has(0, ch) { Some(0) } else { found.get(&ch).copied() };
+    let (mut spans, mut missing): (Vec<(Range<usize>, usize)>, Vec<char>) = (Vec::new(), Vec::new());
+    for (at, ch) in line.char_indices() {
+        let current = spans.last().map(|(_, face)| *face);
+        let face = match unicode_bidi::bidi_class(ch) {
+            L | R | AL => own(ch),
+            NSM => match current {
+                None => own(ch),
+                Some(face) if has(face, ch) => Some(face),
+                // In sketch text, if the current primary face has the base letter but lacks a
+                // combining mark, move the whole combining sequence to a fallback that covers it.
+                Some(0) if !require_all => {
+                    let fb = found.get(&ch).copied().filter(|&f| has(f, ch));
+                    if let Some(fb) = fb
+                        && let Some((last_span, last_face)) = spans.last_mut()
+                        && *last_face == 0
+                        && let Some(seq) = line.get(last_span.clone())
+                        && let Some((base_rel, _)) = seq.char_indices().rev().find(|(_, c)| unicode_bidi::bidi_class(*c) != NSM)
+                    {
+                        let seq_start = last_span.start + base_rel;
+                        if line.get(seq_start..last_span.end).is_some_and(|s| s.chars().all(|c| has(fb, c))) {
+                            let end = last_span.end;
+                            if seq_start > last_span.start {
+                                last_span.end = seq_start;
+                                spans.push((seq_start..end, fb));
+                            } else {
+                                *last_face = fb;
+                            }
+                            Some(fb)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                Some(_) => None,
+            },
+            BN => current.filter(|face| *face != 0 || has(0, ch)).or_else(|| own(ch)),
+            _ => current.filter(|face| has(*face, ch)).or_else(|| own(ch)),
+        };
+        let face = match face {
+            Some(face) => face,
+            None if !require_all => 0,
+            None => {
+                missing.push(ch);
+                continue;
+            }
+        };
+        match spans.last_mut() {
+            Some((span, last)) if *last == face && span.end == at => span.end = at + ch.len_utf8(),
+            _ => spans.push((at..at + ch.len_utf8(), face)),
+        }
+    }
+    if missing.is_empty() { Ok(spans) } else { Err(missing) }
+}
+
 /// Outline geometry of `text` in `font` (None: the built-in font; else a font file path or an
 /// installed family name, see [`crate::fonts::font_data`]) with its baseline starting at `at`,
 /// capital height `height` (mm), rotated by `angle` (radians) about `at`. Lines break at `\n`.
@@ -592,9 +734,24 @@ pub fn text_geometry_styled(
     style: &TextStyle,
     path: Option<&[Vec2]>,
 ) -> Result<Vec<LinkGeom>> {
+    text_geometry_styled_in(&font_dirs(), font, text, at, height, angle, style, path)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn text_geometry_styled_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<Vec<LinkGeom>> {
     check_text(text, at, height, angle, style)?;
     let (data, slant) = font_data_styled(font, style.bold, style.italic)?;
-    lay_text(&data, slant, text, at, height, angle, style, path)
+    let (geom, _, _) = lay_text_in(dirs, &data, slant, text, at, height, angle, style, path)?;
+    Ok(geom)
 }
 
 /// [`text_geometry_styled`] for a text saved in a design: when this computer lacks its font or
@@ -609,9 +766,87 @@ pub fn saved_text_geometry(
     style: &TextStyle,
     path: Option<&[Vec2]>,
 ) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
+    saved_text_geometry_in(&font_dirs(), font, text, at, height, angle, style, path)
+}
+
+pub(crate) fn saved_text_geometry_in(
+    dirs: &[PathBuf],
+    font: Option<&str>,
+    text: &str,
+    at: Vec2,
+    height: f64,
+    angle: f64,
+    style: &TextStyle,
+    path: Option<&[Vec2]>,
+) -> Result<(Vec<LinkGeom>, Option<SavedFontNote>)> {
     check_text(text, at, height, angle, style)?;
-    let ((data, slant), note) = font_data_saved(font, style.bold, style.italic)?;
-    Ok((lay_text(&data, slant, text, at, height, angle, style, path)?, note))
+    let ((data, slant), mut note) = font_data_saved(font, style.bold, style.italic)?;
+    let (geom, unresolved_complex, used_fallback) = lay_text_in(dirs, &data, slant, text, at, height, angle, style, path)?;
+    if note.is_none() && (unresolved_complex || used_fallback) {
+        note = Some(if unresolved_complex {
+            SavedFontNote {
+                reason: "the font lacks glyphs for this script and no fallback font is installed here".into(),
+                substitution: "the text keeps its saved outlines until a matching font is installed".into(),
+            }
+        } else {
+            SavedFontNote {
+                reason: "the font lacks glyphs for this script and used a system fallback font".into(),
+                substitution: "the text keeps its saved outlines so another computer does not reshape it with a different fallback font".into(),
+            }
+        });
+    }
+    Ok((geom, note))
+}
+
+/// What fallback fonts (if any) sketch text uses for missing complex-script characters in `text`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SketchTextFontNote {
+    pub fallback_families: Vec<String>,
+    pub missing_scripts: Vec<&'static str>,
+}
+
+/// Inspects whether `font` covers the complex-script characters of `text`, and which fallback
+/// families or missing scripts apply. Returns `None` when `font` already covers all complex-script
+/// characters (or when the font itself cannot be loaded).
+pub fn sketch_text_font_note(font: Option<&str>, text: &str, bold: bool, italic: bool) -> Option<SketchTextFontNote> {
+    sketch_text_font_note_in(&font_dirs(), font, text, bold, italic)
+}
+
+pub(crate) fn sketch_text_font_note_in(dirs: &[PathBuf], font: Option<&str>, text: &str, bold: bool, italic: bool) -> Option<SketchTextFontNote> {
+    if !text.chars().any(is_complex_script) {
+        return None;
+    }
+    let style = TextStyle { bold, italic, ..TextStyle::default() };
+    let (data, _) = font_data_styled(font, bold, italic).ok()?;
+    let metrics = TextMetrics::new(&data, &style).ok()?;
+    let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
+    if lacking.is_empty() {
+        return None;
+    }
+    let queries: Vec<Query> = lacking.iter().map(|ch| Query::new(dirs, Han::SimplifiedChinese, bold, italic, *ch)).collect();
+    let answers = fallback::answers(&queries, true).unwrap_or_else(|| vec![None; queries.len()]);
+    let mut fallback_families = Vec::new();
+    let mut missing_scripts = Vec::new();
+    for (ch, answer) in lacking.iter().zip(answers) {
+        if let Some((path, index)) = answer
+            && let Some(face_data) = face_at(&path, index)
+        {
+            if let Some(name) = face_family(&face_data)
+                && !fallback_families.contains(&name)
+            {
+                fallback_families.push(name);
+            }
+            continue;
+        }
+        let script = match fallback::script_name(*ch, Han::SimplifiedChinese).0 {
+            "Other text" => "Complex script",
+            name => name,
+        };
+        if !missing_scripts.contains(&script) {
+            missing_scripts.push(script);
+        }
+    }
+    Some(SketchTextFontNote { fallback_families, missing_scripts })
 }
 
 /// The numbers of a text, checked before its font is looked for: finding an installed font can
@@ -627,9 +862,47 @@ fn check_text(text: &str, at: Vec2, height: f64, angle: f64, style: &TextStyle) 
     check_spacing(style)
 }
 
-/// The outlines of `text` set in the face `data` (`slant`: slanted, as the font has no italic).
+/// Resolve installed fallback faces for `lacking` characters in `dirs`, applying nearest bold/italic style.
+fn sketch_fallback_faces(dirs: &[PathBuf], lacking: &BTreeSet<char>, style: &TextStyle) -> (Vec<FontData>, HashMap<char, usize>) {
+    let (mut others, mut found) = (Vec::new(), HashMap::new());
+    if lacking.is_empty() {
+        return (others, found);
+    }
+    let queries: Vec<Query> = lacking.iter().map(|ch| Query::new(dirs, Han::SimplifiedChinese, style.bold, style.italic, *ch)).collect();
+    let Some(answers) = fallback::answers(&queries, true) else {
+        return (others, found);
+    };
+    let mut places: HashMap<(PathBuf, u32), usize> = HashMap::new();
+    for (ch, answer) in lacking.iter().zip(answers) {
+        let Some(key) = answer else { continue };
+        let place = match places.get(&key) {
+            Some(place) => *place,
+            None => {
+                let Some(mut face_data) = face_at(&key.0, key.1) else { continue };
+                if style.bold
+                    && ttf_parser::Face::parse(face_data.bytes(), face_data.index).is_ok_and(|f| !f.is_bold())
+                    && let Some(weight) = variable_bold(&face_data)
+                {
+                    face_data.weight = Some(weight);
+                }
+                if TextMetrics::new(&face_data, style).is_err() {
+                    continue;
+                }
+                others.push(face_data);
+                places.insert(key, others.len());
+                others.len()
+            }
+        };
+        found.insert(*ch, place);
+    }
+    (others, found)
+}
+
+/// The outlines of `text` set in the face `data` (`slant`: slanted, as the font has no italic),
+/// falling back per run for missing complex-script characters in `dirs`.
 #[allow(clippy::too_many_arguments)]
-fn lay_text(
+pub(crate) fn lay_text_in(
+    dirs: &[PathBuf],
     data: &FontData,
     slant: bool,
     text: &str,
@@ -638,51 +911,88 @@ fn lay_text(
     angle: f64,
     style: &TextStyle,
     path: Option<&[Vec2]>,
-) -> Result<Vec<LinkGeom>> {
+) -> Result<(Vec<LinkGeom>, bool, bool)> {
     let metrics = TextMetrics::new(data, style)?;
     let (k, pitch) = (metrics.scale(height)?, metrics.line_pitch(height)?);
-    let shear = if slant { SLANT_DEG.to_radians().det_tan() } else { 0.0 };
+    let lean = SLANT_DEG.to_radians().det_tan();
+    let shear = if slant { lean } else { 0.0 };
     let along = path.map(|pts| Path::new(pts, style.reverse)).transpose()?;
     let anchor = along.as_ref().map(|p| p.anchor(style.align)).unwrap_or(0.0);
     let (sin, cos) = angle.det_sin_cos();
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
+
+    let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
+    let (other_data, found) = sketch_fallback_faces(dirs, &lacking, style);
+    let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
+    let other_metrics = other_data.iter().map(|d| TextMetrics::new(d, style)).collect::<Result<Vec<_>>>()?;
+    let mut faces = vec![&metrics];
+    faces.extend(&other_metrics);
+    if !unresolved_complex && !found.is_empty() {
+        unresolved_complex = text.split('\n').any(|line| {
+            font_spans(line, &faces, &found, false).is_ok_and(|spans| {
+                spans.iter().any(|(span, face)| {
+                    *face == 0
+                        && line
+                            .get(span.clone())
+                            .is_some_and(|s| s.chars().any(|ch| is_complex_script(ch) && !metrics.missing(ch.encode_utf8(&mut [0; 4])).is_empty()))
+                })
+            })
+        });
+    }
+    let own_em = f64::from(metrics.units_per_em());
+    let scales: Vec<f64> = faces.iter().map(|f| k * own_em / f64::from(f.units_per_em())).collect();
+    let shears: Vec<f64> =
+        std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
+
     let mut out = Vec::new();
+    let mut used_fallback = false;
     for (row, line) in text.split('\n').enumerate() {
         let base_y = lift - (row as f64) * pitch;
-        let laid = metrics.laid_out(line, k);
+        let laid = if found.is_empty() {
+            metrics.laid_out(line, k)
+        } else {
+            mixed_line(line, &faces, &found, &scales, None, false).map_err(|_| SketchError::Invalid("a run of text the font can't shape".into()))?
+        };
         let start = style.align.start(laid.width);
-        for Glyph { id: gid, x, advance, rise, .. } in laid.glyphs {
-            // The glyph's frame: its origin on the baseline and the way the baseline runs.
-            let (origin, dir) = match &along {
-                None => {
-                    let dir = Vec2::new(cos, sin);
-                    (at + dir * (start + x) + Vec2::new(-sin, cos) * base_y, dir)
+        for run in &laid.runs {
+            if run.face != 0 {
+                used_fallback = true;
+            }
+            let (face_metrics, face_scale, face_shear) = (faces[run.face], scales[run.face], shears[run.face]);
+            let Some(glyphs) = laid.glyphs.get(run.glyphs.clone()) else { continue };
+            for &Glyph { id: gid, x, advance, rise, .. } in glyphs {
+                // The glyph's frame: its origin on the baseline and the way the baseline runs.
+                let (origin, dir) = match &along {
+                    None => {
+                        let dir = Vec2::new(cos, sin);
+                        (at + dir * (start + x) + Vec2::new(-sin, cos) * base_y, dir)
+                    }
+                    Some(p) => {
+                        let (mid, dir) = p.frame(anchor + start + x + advance / 2.0, advance);
+                        (mid - dir * (advance / 2.0) + Vec2::new(-dir.y, dir.x) * base_y, dir)
+                    }
+                };
+                let up = Vec2::new(-dir.y, dir.x);
+                let map = Box::new(move |gx: f32, gy: f32| {
+                    let (gx, gy) = (f64::from(gx) * face_scale, f64::from(gy) * face_scale);
+                    origin + dir * (gx + gy * face_shear) + up * (gy + rise)
+                });
+                let mut ob =
+                    Outline { replacements: Vec::new(), loops: Vec::new(), start: origin, cur: origin, noise: height * GLYPH_NOISE_FRACTION, map };
+                let _ = face_metrics.face.outline_glyph(gid, &mut ob);
+                ob.finish();
+                out.extend(ob.loops.iter().flatten().filter_map(LinkGeom::from_seg));
+                // A font can give a glyph any number of points: stop where the link would be refused anyway.
+                if out.len() > MAX_LINK_ENTITIES {
+                    return Err(SketchError::TooLarge);
                 }
-                Some(p) => {
-                    let (mid, dir) = p.frame(anchor + start + x + advance / 2.0, advance);
-                    (mid - dir * (advance / 2.0) + Vec2::new(-dir.y, dir.x) * base_y, dir)
-                }
-            };
-            let up = Vec2::new(-dir.y, dir.x);
-            let map = Box::new(move |gx: f32, gy: f32| {
-                let (gx, gy) = (f64::from(gx) * k, f64::from(gy) * k);
-                origin + dir * (gx + gy * shear) + up * (gy + rise)
-            });
-            let mut ob =
-                Outline { replacements: Vec::new(), loops: Vec::new(), start: origin, cur: origin, noise: height * GLYPH_NOISE_FRACTION, map };
-            let _ = metrics.face.outline_glyph(gid, &mut ob);
-            ob.finish();
-            out.extend(ob.loops.iter().flatten().filter_map(LinkGeom::from_seg));
-            // A font can give a glyph any number of points: stop where the link would be refused anyway.
-            if out.len() > MAX_LINK_ENTITIES {
-                return Err(SketchError::TooLarge);
             }
         }
     }
     if out.iter().any(|g| !geom_finite(g)) {
         return Err(SketchError::Invalid("the text does not fit its path".into()));
     }
-    Ok(out)
+    Ok((out, unresolved_complex, used_fallback))
 }
 
 fn geom_finite(g: &LinkGeom) -> bool {

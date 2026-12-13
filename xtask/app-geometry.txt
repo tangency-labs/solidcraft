@@ -1181,7 +1181,7 @@ crates/feature-plastic/src/emboss/chain.rs:Chain::flat_piece components=3,cross=
 crates/feature-plastic/src/emboss/chain.rs:Chain::outline dot=1
 crates/feature-plastic/src/emboss/chain.rs:Chain::point components=2
 crates/feature-plastic/src/emboss/flat.rs:line_ends dot=1,normalized=1
-crates/feature-plastic/src/emboss/flat.rs:tangent_flats dot=5,normalized=2
+crates/feature-plastic/src/emboss/flat.rs:tangent_flats dot=5,normalized=1
 crates/feature-plastic/src/emboss/wall.rs:angle_about atan2=1,dot=3
 crates/feature-plastic/src/emboss/wall.rs:circle_round_axis cross=1,dot=2
 crates/feature-plastic/src/emboss/wall.rs:ellipse_on_wall dot=4
@@ -1647,7 +1647,7 @@ crates/kernel-solidcore/src/ops.rs:transform components=21,normalized=1
 crates/kernel-solidcore/src/placement.rs:Affine::conic atan2=1
 crates/kernel-solidcore/src/planar_sources.rs:PlaneIndex::near dot=1
 crates/kernel-solidcore/src/planar_sources.rs:PlaneIndex::new dot=1
-crates/kernel-solidcore/src/planar_sources.rs:actual_planes cross=1
+crates/kernel-solidcore/src/planar_sources.rs:oriented_plane cross=1
 crates/kernel-solidcore/src/planar_sources.rs:same_support cross=1,dot=3
 crates/kernel-solidcore/src/plane_fit.rs:loop_area components=9
 crates/kernel-solidcore/src/point_path.rs:curve_path cross=1,dot=1
@@ -2332,10 +2332,10 @@ crates/ui-egui/src/drawing_sheet_page.rs:offscreen_arrow normalized=1
 crates/ui-egui/src/drawing_sheet_page.rs:show components=2
 crates/ui-egui/src/drawing_sheet_page.rs:tile_mesh components=4
 crates/ui-egui/src/drawing_workspace/detail.rs:outline components=1
-crates/ui-egui/src/drawing_workspace/dimension.rs:at_scale components=1
 crates/ui-egui/src/drawing_workspace/dimension.rs:kind_for normalized=1
-crates/ui-egui/src/drawing_workspace/dimension.rs:shape_of cross=1,dot=1,normalized=1
 crates/ui-egui/src/drawing_workspace/dimension.rs:smaller_angle atan2=1,dot=5,normalized=3
+crates/ui-egui/src/drawing_workspace/edge_pick.rs:at_scale components=1
+crates/ui-egui/src/drawing_workspace/edge_pick.rs:shape_of cross=1,dot=1,normalized=1
 crates/ui-egui/src/drawing_workspace/gdt.rs:paint_layout components=2
 crates/ui-egui/src/drawing_workspace/gdt.rs:preview components=1
 crates/ui-egui/src/drawing_workspace/placement.rs:Placement::target cross=1

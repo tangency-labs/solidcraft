@@ -2809,6 +2809,9 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         PAD_AT.set(None);
     }
     match done {
+        // An existing dimension's box emptied means "not typed", as an emptied field does in the
+        // draw tools and the Parameters window (#28157): the value stays as it was (#31535).
+        Some(true) if e.sheet.is_none() && e.draft.is_none() && e.expr.trim().is_empty() => {}
         Some(true) => {
             // The first attempt submits exactly what was typed. Only the explicit
             // Create variable button can substitute a definition after refusal.
