@@ -11445,7 +11445,15 @@ fn a_tapered_extrusion_with_one_spline_wall_shells_open() {
     let top = face(&body, &order, |bounds| (bounds.min.z - 30.0).abs() < 1e-6);
     shell(&body, &order, &[top], -2.0).unwrap();
     assert_eq!(body.counts().unwrap(), [19, 40, 24]);
-    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    let (record, result_order) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_offset_plane(
+        &body,
+        &result_order,
+        &record,
+        [10.0, 10.0, 2.0],
+        [0.0, 0.0, 1.0],
+    );
     assert!(body.is_manifold_solid().unwrap());
 }
 
