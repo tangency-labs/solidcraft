@@ -19,7 +19,9 @@
 //! The certified bounds are solidcore's own since #2559: its intervals take knot
 //! differences, factorials and radii outward-rounded, where the fork rounds them to
 //! nearest first, so a bound is a few ulps of the part above the fork's. The spans and
-//! points are the fork's, bit for bit.
+//! points are the fork's, bit for bit, but the replaced rail's: since #30754 it holds a
+//! station's knot twice where it is C1 there (the fork three times), the same curve to
+//! rounding, so its points are the fork's to that rounding ([`assert_rail_pt`]).
 
 #![allow(
     clippy::unwrap_used,
@@ -301,6 +303,22 @@ fn assert_pt(got: Point3, want: [f64; 3], what: &str) {
     assert_eq!([got.x, got.y, got.z], want, "{what}");
 }
 
+/// `got`, a point of the replaced `rail`, is the fork's `want` to the rounding of a rail that
+/// leaves out the point of a station it holds twice (#30754). With `M` the largest coordinate
+/// of its control points: the point left out is the one inserting the knot again puts back, to
+/// the 8 epsilon of `|v| + |P-| + |P+|` the build allows (16 u of three points, at most
+/// gamma(48) M), and evaluating either curve rounds by at most gamma(18) M (three levels of de
+/// Boor, six roundings each); a convex combination moves no more than its control points, so
+/// each coordinate moves by at most gamma(84) M.
+fn assert_rail_pt(rail: &BSplineCurve, got: Point3, want: [f64; 3], what: &str) {
+    let m = rail.control_points().unwrap().iter().fold(0.0_f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    let bound = 3.0_f64.sqrt() * solidcore::nurbs::math::gamma(84) * m;
+    let d = got.distance(Point3::new(want[0], want[1], want[2]));
+    assert!(d <= bound, "{what}: {d:e} from the fork's, past {bound:e}");
+}
+
 const RAIL_037: [f64; 3] = [3.700_000_000_000_001_07, 0.0, 2.090_715_071_385_112_81];
 
 /// `Build` with the solver's radius: the fork's certificate, replaced rail and points, bit
@@ -318,7 +336,12 @@ fn the_ball_s_build_is_the_fork_s() {
     // the ball is far from a focal distance of the plane or the low bump), the spans the
     // fork's
     assert_eq!((spans, bound), (40, 5.402_814_802_230_933e-9));
-    assert_pt(rail.evaluate_point(0.37).unwrap(), RAIL_037, "rail (0.37)");
+    assert_rail_pt(
+        &rail,
+        rail.evaluate_point(0.37).unwrap(),
+        RAIL_037,
+        "rail (0.37)",
+    );
     let uv = Point2::new(0.37, 0.5);
     assert_pt(
         net_of(&s).evaluate_point(uv).unwrap(),
@@ -368,7 +391,12 @@ fn the_exact_circle_s_round_is_its_definition() {
     let k = kernel();
     let (s, rail) = generator_round(&k, &mut exact(), [R, R]);
     assert!(is_definition(&s));
-    assert_pt(rail.evaluate_point(0.37).unwrap(), RAIL_037, "rail (0.37)");
+    assert_rail_pt(
+        &rail,
+        rail.evaluate_point(0.37).unwrap(),
+        RAIL_037,
+        "rail (0.37)",
+    );
 }
 
 /// Otherwise the round is built as before (a B-spline, the rails as they were): the

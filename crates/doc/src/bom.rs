@@ -455,7 +455,7 @@ pub struct Tree<'a> {
     /// evaluate.
     amounts: HashMap<u64, Option<Amount>>,
     /// The state's flat patterns of sheet metal bodies, which say what press-in hardware a part has.
-    sheets: &'a [crate::SurfaceSheet],
+    sheets: &'a crate::SurfaceSheets,
 }
 
 /// One occurrence: its id, and the component it places with the type it counts as there.
@@ -478,7 +478,7 @@ fn same_copy_as_seed<'a>(
     doc: &'a Document,
     creators: &crate::document::BodyCreators<'a>,
     face_overrides: &std::cell::OnceCell<FaceOverrides<'a>>,
-    sheets: &[crate::SurfaceSheet],
+    sheets: &crate::SurfaceSheets,
     copy: &ModelBody,
     seed: &ModelBody,
 ) -> bool {
@@ -555,7 +555,7 @@ fn copied_parts<'a>(
     doc: &'a Document,
     children: &HashMap<u64, Vec<Placed>>,
     bodies: &mut HashMap<u64, Vec<&'a ModelBody>>,
-    sheets: &[crate::SurfaceSheet],
+    sheets: &crate::SurfaceSheets,
 ) -> HashMap<u64, usize> {
     let mut copies = HashMap::new();
     // A copy that joined another component than its feature's is transferred there.

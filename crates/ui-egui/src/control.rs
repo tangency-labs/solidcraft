@@ -2448,7 +2448,8 @@ pub(crate) struct BackgroundContext<'a> {
     pub(crate) custom_titlebar: bool,
     pub(crate) persist_design_present: bool,
     pub(crate) open_documents: Vec<solidcraft_engine::schema::documents::OpenDocument>,
-    pub(crate) active_document_id: String,
+    /// The design the window shows (`document.list`'s `shown_document_id`).
+    pub(crate) shown_document_id: String,
     /// Whether the File / Start page covers the designs (`document.list`'s `start_page`).
     pub(crate) start_page: bool,
     pub(crate) open_paths: Vec<String>,
@@ -2723,6 +2724,8 @@ fn execute_background(
     if id == "document.list" {
         let _: solidcraft_engine::schema::documents::DocumentListParams =
             serde_json::from_value(if params.is_null() { json!({}) } else { params }).map_err(|e| format!("{id}: {e}"))?;
+        // The caller's commands act on this background design, not on the shown one.
+        let active = &session.document_id;
         let documents: Vec<_> = bg
             .open_documents
             .iter()
@@ -2730,12 +2733,13 @@ fn execute_background(
                 document_id: doc.document_id.clone(),
                 name: doc.name.clone(),
                 path: doc.path.clone().filter(|p| vfs::check(p).is_ok()),
-                active: doc.active,
+                active: doc.document_id == *active,
                 dirty: doc.dirty,
             })
             .collect();
         return serde_json::to_value(solidcraft_engine::schema::documents::DocumentListResult {
-            active_document_id: bg.active_document_id.clone(),
+            active_document_id: active.clone(),
+            shown_document_id: Some(bg.shown_document_id.clone()).filter(|shown| shown != active),
             documents,
             start_page: bg.start_page,
             param_warnings: Vec::new(),
@@ -4713,6 +4717,43 @@ pub(crate) mod tests {
         assert_eq!(h.app.session.doc.to_json(), unchanged, "the other tab is unchanged");
         assert_eq!(h.app.docs.count(), 1);
         assert!(crate::control_job::changes_the_design("document.close"), "it must wait for computation");
+    }
+
+    /// The control bridge closes the shown design with unsaved changes only when told
+    /// `discard: true`, an edited read-only one included, and asks nothing: no save prompt opens,
+    /// and the design shown next keeps what it holds. Without it, or with `discard: false`, the
+    /// design stays open as it was.
+    #[test]
+    fn document_close_discard_closes_a_dirty_design_without_a_prompt() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        h.app.run("file.save_as", json!({"path": h.dir.join("kept.solidcraft").to_string_lossy()})).unwrap();
+        let kept = h.app.session.document_id.clone();
+
+        h.call("ui.documents", json!({"action": "new"}));
+        assert_eq!(h.app.docs.count(), 2);
+        h.app.run("solid.box", json!({"length": 6, "width": 6, "height": 6})).unwrap();
+        h.app.session.read_only = true;
+        let edited = h.app.session.document_id.clone();
+        let old = h.app.session.doc.to_json();
+        for refused in [json!({"document_id": edited}), json!({"document_id": edited, "discard": false})] {
+            let reply = h.call("document.close", refused.clone());
+            assert_eq!(reply["ok"], false, "{refused}: {reply}");
+            assert!(reply["error"].as_str().unwrap().contains("file.save_as"), "{refused}: {reply}");
+            assert_eq!(h.app.session.document_id, edited);
+            assert_eq!(h.app.session.doc.to_json(), old);
+            assert!(h.app.docs.closing.is_none(), "no interactive prompt blocks an agent");
+        }
+
+        let reply = h.call("document.close", json!({"document_id": edited, "discard": true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["closed_document_id"], json!(edited), "{reply}");
+        assert_eq!(reply["result"]["document_id"], json!(kept), "{reply}");
+        assert_eq!(h.app.docs.count(), 1);
+        assert_eq!(h.app.session.document_id, kept);
+        assert!(!h.app.session.is_dirty(), "the saved design is untouched");
+        assert!(h.app.docs.closing.is_none() && h.app.docs.closing_busy.is_none());
     }
 
     /// #6646: `document.revision` names the active design and what it holds. The revision moves on
