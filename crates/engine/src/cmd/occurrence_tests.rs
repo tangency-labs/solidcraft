@@ -840,6 +840,24 @@ fn hostile_moves_copies_and_reused_ids_do_not_leak_state() {
     assert_eq!(s.doc.occurrences.iter().find(|occurrence| occurrence.id == other).unwrap().transform[3][0], 20.0);
 }
 
+/// #31979: a placement that shows no body can be isolated, so a part being built in an assembly is
+/// kept on its own: the root's bodies and every other placement are hidden, and Exit Isolation puts
+/// them back.
+#[test]
+fn isolate_keeps_a_placement_with_no_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Root"}));
+    let (_, empty) = created(&mut s, "Empty");
+    assert!(s.occurrence_bodies(&[empty], true).unwrap().is_empty(), "a part with no bodies yet");
+    run(&mut s, "browser.visibility", json!({"visible": true, "paths": [[empty]], "isolate": true}));
+    assert!(s.visibility.before_isolate.is_some(), "isolated");
+    assert_eq!(s.visibility.hidden_bodies, vec!["Root".to_string()], "the root's bodies are hidden");
+    assert!(s.visibility.hidden_occurrences.is_empty(), "and the kept placement holds nothing else");
+    assert!(!s.body_visible("Root"));
+    run(&mut s, "browser.unisolate", json!({}));
+    assert!(s.body_visible("Root"), "Exit Isolation puts the rest back");
+}
+
 #[test]
 fn isolate_nested_child_hides_ancestor_material_and_sibling() {
     let mut s = Session::default();

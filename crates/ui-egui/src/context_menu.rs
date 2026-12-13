@@ -695,10 +695,23 @@ fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
 /// Returns an isolation menu item for a component. While an Isolate is in effect, the menu adds
 /// Exit Isolation after it.
 pub fn isolate_component_item(app: &SolveApp, id: u64, bodies: &[String]) -> Option<Item> {
-    if bodies.is_empty() || id == 0 {
+    if id == 0 {
         return None;
     }
-    Some(isolate_bodies_item(app, bodies))
+    if !bodies.is_empty() {
+        return Some(isolate_bodies_item(app, bodies));
+    }
+    // A component with no bodies yet is isolated by its placements: a part being built in the
+    // assembly is kept, with everything inside it, and the rest is hidden (#31979).
+    let paths: Vec<Vec<u64>> = app
+        .session
+        .doc
+        .occurrences
+        .iter()
+        .filter(|occurrence| occurrence.component == id)
+        .filter_map(|occurrence| app.session.doc.occurrence_path(occurrence.id))
+        .collect();
+    (!paths.is_empty()).then(|| act("ui.isolateOccurrence", "Isolate", "body").with(json!({ "paths": paths })).key(&isolate_key(app)))
 }
 
 /// The eight radial commands, clockwise from the top.
@@ -2118,7 +2131,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         // This placement's own Isolate, whatever the component's first placement shows; with
         // more than one placement selected, Isolate keeps all of them.
-        "ui.isolate" => {
+        "ui.isolate" | "ui.isolateOccurrence" => {
             *item = isolate_occurrence_item(app, path);
             if selected_paths.len() > 1 {
                 item.params = Some(json!({"paths": selected_paths}));
@@ -2157,10 +2170,12 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     if let Some(entry) = entries.iter_mut().find(|item| item.id == "ui.opacity") {
         *entry = crate::opacity_menu::menu(app, &crate::opacity_menu::Targets::paths(crate::browser::selected_occurrence_paths(app, path)));
     }
-    // A placement that shows bodies can be isolated even when its component owns none, as a
-    // sub-assembly of parts defined elsewhere (#22710): its own Isolate goes before Zoom to Selection.
+    // Every placement can be isolated, and one that shows bodies can be isolated even when its
+    // component owns none, as a sub-assembly of parts defined elsewhere (#22710); a placement that
+    // shows nothing yet is isolated so a new part can be built inside it with the rest of the
+    // assembly out of the way (#31979). Its own Isolate goes before Zoom to Selection.
     let isolates = |item: &Item| item.id == "ui.isolate" || item.id == "ui.isolateOccurrence";
-    if has_bodies && !entries.iter().any(isolates) {
+    if !entries.iter().any(isolates) {
         let mut isolate = isolate_occurrence_item(app, path);
         if selected_paths.len() > 1 {
             isolate.params = Some(json!({"paths": selected_paths}));
