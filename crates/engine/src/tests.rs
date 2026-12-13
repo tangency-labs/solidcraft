@@ -9235,6 +9235,78 @@ fn hole_to_object_and_at_sketch_points() {
     assert!(rel(w0 - volume(&mut t), 3.0 * PI * 2.25 * 10.0) < 1e-3, "{r} {}", w0 - volume(&mut t));
 }
 
+/// Hole To the cut face of a split: both halves keep that face under one name, on one plane, so
+/// the hole ends there, from one position or at each point of a sketch (#31138). A 3 mm hole from
+/// x = 27 to the cut face at x = 10 removes pi 2.25 17 mm³ each. It was refused, saying the face
+/// "no longer exists as it was picked", though it was picked a moment before.
+#[test]
+fn hole_to_the_cut_face_of_a_split_ends_on_it() {
+    let split = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+        run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+        s
+    };
+    let one = PI * 2.25 * 17.0;
+    let mut s = split();
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [27, 17.5, 5.5], "direction": [-1, 0, 0], "diameter": 3, "to": [10, 17.5, 5.5]}));
+    assert!(rel(v0 - volume(&mut s), one) < 1e-3, "{} {one}", v0 - volume(&mut s));
+    // Two sketch points on the end face x = 27: the To face is the hole's first face slot.
+    let mut t = split();
+    run(&mut t, "sketch.create", json!({"plane": "YZ", "name": "Spots", "offset": 27}));
+    for y in [10, 25] {
+        run(&mut t, "sketch.point", json!({"point": [y, 5]}));
+    }
+    run(&mut t, "sketch.finish", json!({}));
+    let w0 = volume(&mut t);
+    run(&mut t, "solid.hole", json!({"sketch": "Spots", "diameter": 3, "to": [10, 17.5, 5.5]}));
+    assert!(rel(w0 - volume(&mut t), 2.0 * one) < 1e-3, "{} {}", w0 - volume(&mut t), 2.0 * one);
+}
+
+/// A hole To a slanted cut face shared by two halves ends where its axis meets that face, not
+/// level with the picked point: the cut x + z = 15 meets the axis z = 3 at x = 12, 15 mm in from
+/// x = 27, though the pick [10, 17.5, 5] is 17 mm in. A tunnel across the starting half (x 18 to
+/// 22, z 1 to 5) is the first thing its axis meets there, so only the other half shows where the
+/// axis meets the face; with the halves in either order the hole removes what a 15 mm hole does.
+#[test]
+fn hole_to_a_slanted_cut_face_ends_where_its_axis_meets_it() {
+    for normal in [[1, 0, 1], [-1, 0, -1]] {
+        let removed = |hole: Value| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 27, "width": 35, "height": 11, "operation": "new"}));
+            run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [15, 0, 0], "normal": normal}}));
+            run(&mut s, "solid.box", json!({"corner": [18, 0, 1], "length": 4, "width": 35, "height": 4, "operation": "cut"}));
+            let v0 = volume(&mut s);
+            run(&mut s, "solid.hole", hole);
+            v0 - volume(&mut s)
+        };
+        let to = removed(json!({"position": [27, 17.5, 3], "direction": [-1, 0, 0], "diameter": 3, "to": [10, 17.5, 5]}));
+        let deep = removed(json!({"position": [27, 17.5, 3], "direction": [-1, 0, 0], "diameter": 3, "depth": 15}));
+        assert!(rel(to, deep) < 1e-6, "normal {normal:?}: To removes {to}, a 15 mm hole {deep}");
+    }
+}
+
+/// A Single hole at one sketch point To a round face that two bodies hold under one name: a
+/// Combine that keeps its round tool leaves the bar's hollow and the tool's side both named after
+/// the tool's face (#25379). The hole takes the face its axis enters, as it did before #31265,
+/// and ends where the axis meets it: 27 mm into the bar, removing pi 2.25 27 mm³. The lookup the
+/// To face of a split takes finds only flat faces, and refused this one.
+#[test]
+fn a_sketch_point_hole_to_a_round_face_a_kept_tool_shares_ends_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 5, -5], "radius": 3, "height": 20, "operation": "new", "body_name": "Clip"}));
+    run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Clip"], "operation": "cut", "keep_tools": true}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Spot"}));
+    run(&mut s, "sketch.point", json!({"point": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let v0 = volume(&mut s);
+    run(&mut s, "solid.hole", json!({"sketch": "Spot", "points": ["p1"], "single": true, "diameter": 3, "to": [27, 5, 5]}));
+    let want = PI * 2.25 * 27.0;
+    assert!(rel(v0 - volume(&mut s), want) < 1e-3, "{} {want}", v0 - volume(&mut s));
+}
+
 /// A 40 x 30 x 20 box and `D` = 12 mm: a construction plane `Floor` at z = 20 - D, inside it.
 fn hole_reference_box() -> Session {
     let mut s = Session::default();
