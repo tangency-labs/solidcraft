@@ -985,12 +985,14 @@ Each cause is decided from its own geometry, before the construction that it wou
   the Join there places the next round's section through the centre,
   and the piece is the ball's triangle (#2403). So the same middle edge in a chain with the
   upright and the arc's top edge builds at that radius. A face of no natural quadric (a B-spline)
-  is read from its geometry where the ball touches it, at the contact of each station's section:
-  as wide as the ball at every station, its offset collapses onto its focal curve as a cylinder's
-  does onto its axis; at some stations only, or with its radius crossing the ball's between two, it
-  is refused, naming its least radius there, open. A face that bends tighter than the ball only on
-  the strip beside the edge, which the round takes away, has no offset collapsing where the ball
-  rolls, and the round is traced.
+  is read from its geometry at stations along the edge: as wide as the ball at every station, its
+  offset collapses onto its focal curve as a cylinder's does onto its axis; at some stations only,
+  or with its radius crossing the ball's between two, it is refused, naming its least radius there,
+  open. Where the edge's points find the zone open, the face is read again where the ball touches
+  it, at the contact of each station's section: a face that bends tighter than the ball only on the
+  strip beside the edge, which the round takes away, has no offset collapsing where the ball rolls,
+  and the round is traced (or collapses, as wide as the ball at every contact). A zone open at the
+  contacts too is refused as the edge's points read it, naming the same radius.
 - **An open end of an overflow.** An overflow's open end whose end face does not cut the blend,
   and a trimmed blend that keeps no length where no corner takes any, names where the blend stays
   on its faces (`LargestSizeOnItsFaces`, open).

@@ -834,11 +834,14 @@ pub(crate) fn ball_section_at(
 
 /// [`ball_zone_state`] for the solver's ball (of `radius`, `None`: its own), its faces read
 /// where the ball touches them (solidcraft #23594). Read first at the edge's points, as
-/// before; only where that finds an offset collapsing (the zone open or closed) are the
-/// ball's sections solved ([`ball_contacts_along_edge`]) and the faces read again at their
-/// contacts. A face is as wide as the ball where the ball touches it, not on the strip
-/// beside the edge the round takes away; reading at the contacts can only lift what the
-/// edge's points found, so a zone they leave unclassified stays so without the solves.
+/// before; only where that finds the zone open (the refusal of `refuse_collapsed_offsets`
+/// and the cap of `refuse_irregular_balls`) are the ball's sections solved
+/// ([`ball_contacts_along_edge`]) and the faces read again at their contacts. A face is as
+/// wide as the ball where the ball touches it, not on the strip beside the edge the round
+/// takes away. The second reading only lifts the first: where it finds the zone open too,
+/// the first reading's answer (its radius named) stands, so a refusal that stays names the
+/// size the edge's points allow, as before; a zone unclassified or closed at the edge's
+/// points stays so without the solves.
 ///
 /// [`ball_zone_state`]: crate::blend::fillet_exact::ball_zone_state
 ///
@@ -852,20 +855,26 @@ pub(crate) fn ball_zone(
     joined: &[EdgeId],
 ) -> Result<CollapsedBallZone> {
     let at_edge = ball_zone_state(ops_of(solver), k, target, radius, joined, &[])?;
-    if at_edge == CollapsedBallZone::Unclassified {
+    if !matches!(at_edge, CollapsedBallZone::Open(_)) {
         return Ok(at_edge);
     }
     let contacts = ball_contacts_along_edge(k, target, solver, radius)?;
-    if contacts.is_empty() {
+    if contacts.iter().all(Option::is_none) {
         return Ok(at_edge);
     }
-    ball_zone_state(ops_of(solver), k, target, radius, joined, &contacts)
+    Ok(
+        match ball_zone_state(ops_of(solver), k, target, radius, joined, &contacts)? {
+            CollapsedBallZone::Open(_) => at_edge,
+            lifted => lifted,
+        },
+    )
 }
 
 /// Not the fork's (solidcraft #23594): the ball's contacts with its two faces (each face's
 /// uv) at the [`EDGE_STATIONS`]` + 1` equally spaced stations of the solver's edge, with a
 /// ball of `radius` (`None`: the solver's own, which it has again after), each section solved
-/// from the one before ([`ball_section_at`]); `None` at a station without a section. Empty
+/// from the one before ([`ball_section_at`]); `None` at a station without a section or whose
+/// solve fails (an error other than an unported step or a cancel, which are returned). Empty
 /// where both faces are a plane, cone, cylinder, sphere or torus, which
 /// [`ball_zone_open_at_an_end`] reads by their quadric, not at the contacts, or where the
 /// solver has no edge or rolls no constant ball.
@@ -916,7 +925,8 @@ pub(crate) fn ball_contacts_along_edge(
     let solved = (|| -> Result<()> {
         for i in 0..=stations {
             let t = ivl.evaluate(f64::from(i) / f64::from(stations));
-            let section = ball_section_at(
+            // a station whose solve fails has no section: the edge's point reads it
+            let section = match ball_section_at(
                 k,
                 target,
                 solver,
@@ -924,7 +934,11 @@ pub(crate) fn ball_contacts_along_edge(
                 t,
                 near.as_ref(),
                 SeamDomain::Wrapped,
-            )?;
+            ) {
+                Ok(section) => section,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
             contacts.push(section.as_ref().map(|p| {
                 let [[a, _], [b, _]] = p.uv_curve_pv;
                 [Point2::new(a.x, a.y), Point2::new(b.x, b.y)]
