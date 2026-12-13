@@ -272,22 +272,45 @@ pub fn button_lines(painter: &egui::Painter, label: &str, width: f32) -> Vec<Str
     // so a shortened line loses characters on the left, where the ellipsis then goes.
     let rtl = solidcraft_ui_text::bidi::has_rtl(label);
     for line in &mut lines {
-        if label_width(painter, line) > width {
-            while !line.is_empty() {
-                if rtl {
-                    line.remove(0);
-                } else {
-                    line.pop();
-                }
-                let shortened = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-                if label_width(painter, &shortened) <= width {
-                    break;
-                }
-            }
-            *line = if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
-        }
+        *line = shortened(line, width, rtl, |text| label_width(painter, text));
     }
     lines
+}
+
+/// `line` as it fits in `width` by `measure`: whole, or cut at Unicode character boundaries with
+/// an ellipsis where the cut is (on the left of a right-to-left line, which comes in display
+/// order).
+fn shortened(line: &str, width: f32, rtl: bool, measure: impl Fn(&str) -> f32) -> String {
+    if measure(line) <= width {
+        return line.to_owned();
+    }
+    let mut line = line.to_owned();
+    let cut = |line: &str| if rtl { format!("…{}", line.trim_start()) } else { format!("{}…", line.trim_end()) };
+    while !line.is_empty() {
+        if rtl {
+            line.remove(0);
+        } else {
+            line.pop();
+        }
+        if measure(&cut(&line)) <= width {
+            break;
+        }
+    }
+    cut(&line)
+}
+
+/// The room a group's name keeps beside it for its drop-down arrow.
+const SECTION_ARROW_ROOM: f32 = 12.0;
+
+/// A group's name as it is drawn in a label row `room` wide: whole when it fits beside its arrow
+/// (the exit group has none), otherwise shortened with an ellipsis, so it never runs past the
+/// group's edges (#31460). Measured in the semibold face the name takes when hovered or open, so
+/// hovering never changes where it is cut.
+pub fn section_label(painter: &egui::Painter, label: &str, room: f32, arrow: bool) -> String {
+    let font = crate::type_face::semibold(solidcraft_theme::Tokens::get().font_caption);
+    let room = (room - if arrow { SECTION_ARROW_ROOM } else { 0.0 }).max(0.0);
+    let measure = |text: &str| painter.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER).size().x;
+    shortened(label, room, solidcraft_ui_text::bidi::has_rtl(label), measure)
 }
 
 pub fn label_width(painter: &egui::Painter, text: &str) -> f32 {
@@ -981,9 +1004,10 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
         }
         let open = group.open || hidden_running;
         let font = if open || hot { crate::type_face::semibold(t.font_caption) } else { FontId::proportional(t.font_caption) };
-        let label_width = painter.layout_no_wrap(group.label.to_string(), font, t.text_dim).size().x;
+        let label = section_label(&painter, group.label, lr.width(), !exit);
+        let label_width = painter.layout_no_wrap(label.clone(), font, t.text_dim).size().x;
         let ink = if open { accent.ink } else { t.text_dim };
-        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), group.label, t.font_caption, ink, open || hot);
+        text(ui, lr.center() - vec2(if exit { 0.0 } else { 6.0 }, 0.0), &label, t.font_caption, ink, open || hot);
         if !exit {
             dropdown_arrow(&painter, pos2(lr.center().x + label_width / 2.0 + 1.0, lr.center().y + 0.5), ink);
         }

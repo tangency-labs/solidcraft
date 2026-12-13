@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.drawing_panel.image": "Insert Image",
+    "ui.drawing_image_tool.place": "Click the sheet to place the picture.",
+    "ui.drawing_image_tool.files": "Pictures",
+    "ui.drawing_title_cell.logo": "Logo…",
+    "ui.drawing_title_cell.remove_logo": "Remove Logo"
+  },
+  "ar": {
+    "ui.drawing_panel.image": "إدراج صورة",
+    "ui.drawing_image_tool.place": "انقر على الورقة لوضع الصورة.",
+    "ui.drawing_image_tool.files": "الصور",
+    "ui.drawing_title_cell.logo": "شعار…",
+    "ui.drawing_title_cell.remove_logo": "إزالة الشعار"
+  },
+  "de": {
+    "ui.drawing_panel.image": "Bild einfügen",
+    "ui.drawing_image_tool.place": "Klicken Sie auf das Blatt, um das Bild zu platzieren.",
+    "ui.drawing_image_tool.files": "Bilder",
+    "ui.drawing_title_cell.logo": "Logo…",
+    "ui.drawing_title_cell.remove_logo": "Logo entfernen"
+  },
+  "he": {
+    "ui.drawing_panel.image": "הוספת תמונה",
+    "ui.drawing_image_tool.place": "יש ללחוץ על הגיליון כדי למקם את התמונה.",
+    "ui.drawing_image_tool.files": "תמונות",
+    "ui.drawing_title_cell.logo": "לוגו…",
+    "ui.drawing_title_cell.remove_logo": "הסרת לוגו"
+  },
+  "ja": {
+    "ui.drawing_panel.image": "画像を挿入",
+    "ui.drawing_image_tool.place": "シートをクリックして画像を配置します。",
+    "ui.drawing_image_tool.files": "画像",
+    "ui.drawing_title_cell.logo": "ロゴ…",
+    "ui.drawing_title_cell.remove_logo": "ロゴを削除"
+  },
+  "ko": {
+    "ui.drawing_panel.image": "이미지 삽입",
+    "ui.drawing_image_tool.place": "시트를 클릭하여 그림을 배치합니다.",
+    "ui.drawing_image_tool.files": "그림",
+    "ui.drawing_title_cell.logo": "로고…",
+    "ui.drawing_title_cell.remove_logo": "로고 제거"
+  },
+  "vi": {
+    "ui.drawing_panel.image": "Chèn ảnh",
+    "ui.drawing_image_tool.place": "Nhấp vào bản vẽ để đặt ảnh.",
+    "ui.drawing_image_tool.files": "Ảnh",
+    "ui.drawing_title_cell.logo": "Logo…",
+    "ui.drawing_title_cell.remove_logo": "Gỡ logo"
+  },
+  "zh": {
+    "ui.drawing_panel.image": "插入图像",
+    "ui.drawing_image_tool.place": "单击图纸以放置图片。",
+    "ui.drawing_image_tool.files": "图片",
+    "ui.drawing_title_cell.logo": "徽标…",
+    "ui.drawing_title_cell.remove_logo": "删除徽标"
+  }
+}
