@@ -1471,6 +1471,48 @@ fn combine_across_a_turned_occurrence_meets_the_tool_where_it_is_shown() {
     assert!((volume(&s, "Base") - want).abs() < 1e-6 * want, "{} vs {want}", volume(&s, "Base"));
 }
 
+/// A second placement added before an existing Combine must survive editing the Combine (#31404).
+#[test]
+fn editing_combine_consumes_only_the_original_tool_placement() {
+    for later in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":10,"body_name":"Base"}));
+        let tool = run(
+            &mut s,
+            "solid.box",
+            json!({"length":20,"width":20,"height":5,"corner":[5,5,5],"operation":"new_component","component_name":"Part","body_name":"Tool"}),
+        );
+        let params = json!({"target":"Base","tools":["Tool"],"operation":"cut","keep_tools":false});
+        let combine = run(&mut s, "solid.combine", params.clone())["feature"].as_u64().unwrap();
+        if later {
+            // The later feature already owns the name the copy would normally take.
+            run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"corner":[100,100,0],"operation":"new","body_name":"Tool (2)"}));
+        }
+        run(&mut s, "timeline.roll_to", json!({"feature":tool["feature"]}));
+        // Only a copy made for the edit can use the part at this point in history.
+        let error = s.execute("component.paste_new", &json!({"component":"Part"})).unwrap_err();
+        assert!(error.to_string().contains("move the timeline marker to the end"), "{error}");
+        let copy = run(&mut s, "occurrence.copy", json!({"component":"Part","translate":[40,0,0]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "timeline.roll_to", json!({"position":"end"}));
+        run(&mut s, "timeline.redefine", json!({"feature":combine,"command":"solid.combine","params":params}));
+
+        let state = s.model.state();
+        let copied = if later { "Tool (3)" } else { "Tool (2)" };
+        assert!(s.model.state_before(combine).body(copied).is_some());
+        assert!(state.body(copied).is_none());
+        assert_eq!(state.body("Tool (2)").is_some(), later);
+        assert_eq!(state.bodies.len(), if later { 3 } else { 2 });
+        assert!(s.model.result(combine).unwrap().error.is_none());
+        let base = solidcraft_kernel::measure(&state.body("Base").unwrap().body).unwrap();
+        near(&json!(base.volume), 60.0 * 40.0 * 10.0 - 20.0 * 20.0 * 5.0);
+        let frames = s.doc.body_frames_with_source(&state);
+        let tools: Vec<_> = frames.iter().filter(|f| f.1 == "Tool").collect();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].3, [copy]);
+        near(&json!(tools[0].4[3][0]), 40.0);
+    }
+}
+
 /// #20040: a combine with tools from several placements of one component cuts at each of them,
 /// not at the component's first placement. Drill holds a 10 x 10 x 5 bit; its copies at x, y 20
 /// and 60 each take 500 from the top of a 100 x 100 x 10 board, the first placement (at the
