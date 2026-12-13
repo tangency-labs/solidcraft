@@ -682,13 +682,21 @@ pub enum ConstraintKind {
     /// Distance from point `p` to the edge of circle or arc `c`, along the radius through the
     /// point: `|p − centre| − radius` while the point is outside the circle or, `inside`, how
     /// far within the edge it lies, `radius − |p − centre|`. Zero puts the point on the circle.
-    /// An arc is measured to its whole circle.
+    /// With `far`, the distance to the far edge, across the centre from the point:
+    /// `|p − centre| + radius`, whether the point is inside or outside. With a horizontal or
+    /// vertical `axis` the same edges are measured along x or y, the offset of the point from
+    /// the centre along it standing for `|p − centre|`: to the circle's leftmost or rightmost
+    /// point, or its lowest or highest. An arc is measured to its whole circle.
     PointCircleDistance {
         p: usize,
         c: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        far: bool,
+        #[serde(default, skip_serializing_if = "crate::dims::LinearAxis::is_aligned")]
+        axis: crate::dims::LinearAxis,
     },
     /// Distance between the edges of circles or arcs `a` and `b`, along the line through their
     /// centres: the gap between them, how far they overlap, or the narrowest gap between the

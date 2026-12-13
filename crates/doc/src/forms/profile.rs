@@ -8,7 +8,6 @@ use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::Cage;
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::tess::{from_kernel, to_kernel};
 use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeSet;
 
@@ -127,7 +126,7 @@ impl Profile {
             for &point in &cage.points {
                 let point = placement.point(point);
                 let uv = surface.parameters(point, None, tolerance)?;
-                maximum = maximum.max(from_kernel(surface.surface.eval(uv[0], uv[1]).0).dist(point));
+                maximum = maximum.max(surface.surface.eval(uv[0], uv[1]).0.dist(point));
             }
             exact_guides = super::SelectionGuides::Native(Box::new(guides.exact));
             guides.samples
@@ -154,7 +153,7 @@ impl Profile {
                 .map(|&p| {
                     let point = placement.point(p);
                     let uv = surface.parameters(point, None, tolerance)?;
-                    maximum = maximum.max(from_kernel(surface.surface.eval(uv[0], uv[1]).0).dist(point));
+                    maximum = maximum.max(surface.surface.eval(uv[0], uv[1]).0.dist(point));
                     Ok(uv)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -167,7 +166,7 @@ impl Profile {
                     let curve = (0..=24)
                         .map(|i| {
                             let t = i as f64 / 24.0;
-                            from_kernel(surface.surface.eval(a[0] * (1.0 - t) + b[0] * t, a[1] * (1.0 - t) + b[1] * t).0)
+                            surface.surface.eval(a[0] * (1.0 - t) + b[0] * t, a[1] * (1.0 - t) + b[1] * t).0
                         })
                         .collect::<Vec<_>>();
                     if curve.iter().any(|p| !p.is_finite()) {
@@ -295,7 +294,7 @@ impl Profile {
                     let uv = orientation.map(anchor.uv);
                     let a = span[0][0] + (span[0][1] - span[0][0]) * uv[0];
                     let b = span[1][0] + (span[1][1] - span[1][0]) * uv[1];
-                    from_kernel(geometry.surface.eval(a, b).0).dist(*point) <= 1e-7
+                    geometry.surface.eval(a, b).0.dist(*point) <= 1e-7
                 })
             })?;
             let rest = world.into_iter().map(|p| definition.placement.local_point(p)).collect();
@@ -499,11 +498,11 @@ pub(super) fn quilt_guide_edges(
                     let point = a * (1.0 - t) + b * t;
                     let mut nearest: Option<(f64, Vec3)> = None;
                     for (((face, domain), starts), hint) in surfaces.iter().zip(&domains).zip(&starts).zip(&mut hints) {
-                        let Some(parameters) = uv::project_with(&face.surface, domain, starts, to_kernel(point), *hint, f64::INFINITY) else {
+                        let Some(parameters) = uv::project_with(&face.surface, domain, starts, point, *hint, f64::INFINITY) else {
                             continue;
                         };
                         *hint = Some(parameters);
-                        let candidate = from_kernel(face.surface.eval(parameters[0], parameters[1]).0);
+                        let candidate = face.surface.eval(parameters[0], parameters[1]).0;
                         let distance = candidate.dist(point);
                         if candidate.is_finite() && distance.is_finite() && nearest.is_none_or(|(best, _)| distance < best) {
                             nearest = Some((distance, candidate));
@@ -631,7 +630,7 @@ fn sample(body: &kernel::Body, face: usize, [u, v]: [usize; 2]) -> Result<Vec<Ve
         for i in 0..=u {
             let a = span[0][0] + (span[0][1] - span[0][0]) * i as f64 / u as f64;
             let b = span[1][0] + (span[1][1] - span[1][0]) * j as f64 / v as f64;
-            let p = from_kernel(geometry.surface.eval(a, b).0);
+            let p = geometry.surface.eval(a, b).0;
             if !p.is_finite() || p.len() > 100_000.0 {
                 return Err(invalid("the source face has no finite bounded guide grid"));
             }
@@ -703,7 +702,7 @@ fn chart_samples(body: &kernel::Body, face: usize, segments: [usize; 2]) -> Resu
                         let uv = orientation.map([i as f64 / u as f64, j as f64 / v as f64]);
                         let a = span[0][0] + (span[0][1] - span[0][0]) * uv[0];
                         let b = span[1][0] + (span[1][1] - span[1][0]) * uv[1];
-                        let p = from_kernel(geometry.surface.eval(a, b).0);
+                        let p = geometry.surface.eval(a, b).0;
                         if !p.is_finite() || p.len() > 100_000.0 {
                             return Err(invalid("the source face has no finite bounded guide grid"));
                         }
