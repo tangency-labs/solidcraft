@@ -6394,6 +6394,26 @@ fn a_face_look_picked_on_a_moved_part_goes_on_that_part() {
     assert!(painted[0].1.as_deref().is_some_and(|n| n.ends_with(":-z")), "its bottom face: {painted:?}");
 }
 
+/// Two face picks of one call that are the same point in their own frames each take the body under
+/// their own pick: the root plate's bottom and the moved pin's bottom, not the first one's body twice.
+#[test]
+fn two_face_picks_at_one_local_point_paint_their_own_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+    let c = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 5, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": c["occurrence"], "translate": [100, 0, 0]}));
+    // (105, 5, 0) is the pin's bottom shown at x = 105, (5, 5, 0) the plate's bottom: both are
+    // (5, 5, 0) in their own frames.
+    let reply = run(&mut s, "appearance.assign", json!({"faces": [[105, 5, 0], [5, 5, 0]], "color": "#00ff00"}));
+    assert_eq!(reply["faces"][0]["body"], "PinBody", "{reply}");
+    assert_eq!(reply["faces"][1]["body"], "Plate", "{reply}");
+    let mut painted: Vec<String> = s.doc.appearances.faces.iter().map(|f| f.body.clone()).collect();
+    painted.sort();
+    assert_eq!(painted, ["PinBody", "Plate"], "{painted:?}");
+}
+
 /// `appearance.list`'s `in_design` lists every look the design shows, not only assigned ones
 /// (#14856): a physical material's look on a body with no look of its own, and the body and face
 /// colours a STEP file gave, each with its source and the items that show it. A look hidden by a
