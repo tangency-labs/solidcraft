@@ -469,6 +469,40 @@ fn dimension_tool_click_on_an_existing_dimension_edits_its_value() {
     crate::dim_view::cancel();
 }
 
+/// #31535: an existing dimension's value box, emptied and taken with Enter or by clicking away,
+/// means "not typed", as an emptied field does in the draw tools and the Parameters window
+/// (#28157). It sent the empty text to `parameters.change`, which refused it ("expression: empty
+/// expression"). The box closes, the value stays as it was, no error shows and nothing is
+/// recorded for undo.
+#[test]
+fn an_emptied_dimension_value_box_leaves_the_value_as_it_was() {
+    for enter in [true, false] {
+        let mut h = line([20., 0.]);
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":20,"text_at":[10,8]})).unwrap();
+        h.settle();
+        let undo = h.app.session.undo.len();
+        let before = h.app.session.doc.param("d1").unwrap().expr.clone();
+        h.app.status = None;
+        h.step(&json!({"start":"sketch.dimension"})).unwrap();
+        h.step(&json!({"click":{"dimension":"d1"}})).unwrap();
+        assert!(crate::dim_view::editing(), "a click on the dimension opens its value");
+        h.frames(5);
+        type_value(&mut h, "");
+        if enter {
+            h.step(&json!({"key":"Enter"})).unwrap();
+        } else {
+            h.frames(40);
+            h.step(&json!({"click":{"world":[30,30,0]}})).unwrap();
+        }
+        h.frames(3);
+        assert!(!crate::dim_view::editing(), "enter {enter}: the box stays open: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|s| !s.2), "enter {enter}: an error shows: {:?}", h.app.status);
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, before, "enter {enter}");
+        assert_eq!(h.app.session.undo.len(), undo, "enter {enter}: a change was recorded");
+        crate::dim_view::cancel();
+    }
+}
+
 /// With dimensions off in the selection filter, the Dimension tool leaves them alone.
 #[test]
 fn dimension_tool_click_respects_the_selection_filter() {
