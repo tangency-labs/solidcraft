@@ -164,7 +164,7 @@ fn a_mate_has_a_centre_to_centre_option() {
     picked(&mut app);
     let (text, _) = shown(&mut app);
     let option = tr!("constrain.center_faces");
-    assert!(text.iter().any(|t| t == &option), "{text:?}");
+    assert!(text.iter().any(|t| t == option), "{text:?}");
     let d = app.dialog.as_ref().unwrap();
     let c = apply_commands(&app, d).unwrap();
     assert_eq!(c[0].1["center_faces"].as_bool(), Some(false), "{}", c[0].1);
@@ -183,7 +183,7 @@ fn a_mate_has_a_centre_to_centre_option() {
     picked(&mut app);
     form(&mut app).rule = Some(Constraint::Distance);
     let (text, _) = shown(&mut app);
-    assert!(!text.iter().any(|t| t == &option), "{text:?}");
+    assert!(!text.iter().any(|t| t == option), "{text:?}");
 }
 
 /// The status line reads the preview's reply while a rule is previewed, and the saved design
