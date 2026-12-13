@@ -703,6 +703,38 @@ fn each_occurrence_of_a_subassembly_is_rigid_or_flexible_and_has_its_own_pose() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The placement `occurrence.properties` reports for a part of a flexible occurrence is where its
+/// pose shows it and its totals are measured, as `assembly.mass_properties` frames it: the hinge
+/// driven to 90 degrees turns the arm a quarter turn about +Z to (2, 10, 5) in the hinge, which
+/// stands at z 50. The design's own placement of the arm, (0, 8, 5) unturned, is not where it is.
+#[test]
+fn a_flexible_occurrences_part_reports_the_placement_its_pose_shows() {
+    let dir = scratch("flexible-placement");
+    let hinge = save_hinge(&dir);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "translate": [0, 0, 50], "structure": true}));
+    let (top, first) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    let arm = placements(&s, component(&s, "arm"), top)[0];
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let r = run(&mut s, "occurrence.properties", json!({"occurrence": arm, "path": [first, arm]}));
+    let rounded = |v: &Value| -> Vec<i64> { v.as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1e3).round() as i64).collect() };
+    // The arm, 30 x 4 x 4 mm, turned up: x -2..2, y 10..40, z 55..59, its centre at (0, 25, 57).
+    assert_eq!(rounded(&r["total"]["center_of_mass"]), [0, 25000, 57000], "{r}");
+    let (local, world) = (&r["placement"]["in_parent"], &r["placement"]["world"]);
+    assert_eq!((rounded(&local["position"]), rounded(&world["position"])), (vec![2000, 10000, 5000], vec![2000, 10000, 55000]), "{r}");
+    assert_eq!((rounded(&local["axis"]), (local["angle_deg"].as_f64().unwrap() * 1e3).round() as i64), (vec![0, 0, 1000], 90000), "{r}");
+    // The same frame as the mass properties give the arm.
+    let mass = run(&mut s, "assembly.mass_properties", json!({}));
+    let framed = mass["occurrences"].as_array().unwrap().iter().find(|o| o["occurrence"] == arm).unwrap();
+    assert_eq!(rounded(&framed["frame"]["origin"]), rounded(&world["position"]), "{mass}");
+    for (row, k) in [(0, "x"), (1, "y"), (2, "z")] {
+        let column: Vec<i64> = (0..3).map(|i| (world["matrix"][i][row].as_f64().unwrap() * 1e3).round() as i64).collect();
+        assert_eq!(column, rounded(&framed["frame"][k]), "{k} axis: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A joint of this design made to a part of a flexible occurrence is on that occurrence's own
 /// copy of the part: it moves the part by the design's joint, not the whole subassembly.
 #[test]
@@ -1638,6 +1670,41 @@ fn a_previewed_study_shows_a_flexible_occurrences_parts_without_changing_the_des
     // The preview ends: the world is the design's again.
     s.pending_poses = None;
     assert_eq!(boxes(&s), at_rest);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30145 review: `model_threads` exports a scratch copy of the design, and a scratch copy drops
+/// the poses a previewed study shows (`Session::pending_poses`); the copy is given them, so the
+/// file with `model_threads` is the plain export's, with the arm turned. Without the preview the
+/// file differs, so the poses are really in it.
+#[test]
+fn an_export_with_model_threads_writes_the_previewed_poses() {
+    let dir = scratch("preview-model-threads");
+    let (mut s, top, first, _) = two_hinges(&dir);
+    let (_, name) = joint_of(&s, top, first);
+    let mut copy = s.scratch();
+    let keys = json!([{"joint": name, "points": [[0, 0], [10, 90]]}]);
+    let study = run(&mut copy, "motion.study", json!({"name": "Swing", "steps": 10, "keys": keys}))["study"].clone();
+    run(&mut copy, "motion.play", json!({"study": study, "step": 10}));
+    s.pending_poses = Some(copy.doc.assembly.poses.clone());
+    // The triangles: the 80-byte header of an STL differs between any two exports.
+    let stl = |s: &mut Session, file: &str, threads: bool| {
+        let path = dir.join(file);
+        let mut p = json!({"path": path});
+        if threads && let Some(m) = p.as_object_mut() {
+            m.insert("model_threads".into(), json!("all"));
+        }
+        let reply = run(s, "file.export", p);
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        (bytes.get(80..).unwrap_or_default().to_vec(), reply)
+    };
+    let (plain, _) = stl(&mut s, "plain.stl", false);
+    let (threaded, reply) = stl(&mut s, "threaded.stl", true);
+    assert_eq!(reply["modelled_threads"], json!(0), "{reply}");
+    assert!(plain == threaded, "the file with model_threads shows the previewed poses");
+    s.pending_poses = None;
+    let (rest, _) = stl(&mut s, "rest.stl", true);
+    assert!(rest != threaded, "the preview's poses change the file");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2970,5 +3037,28 @@ fn updating_a_suppressed_structured_link_leaves_a_same_named_body_of_another_lin
 
     assert_eq!(host.doc.body_components.get("Block").copied(), owner, "Block stays on the second link's component");
     assert_eq!(host.doc.body_offsets.get("Block").copied(), offset);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exploded view moves a part of a flexible occurrence from where its pose shows it: the hinge
+/// driven to 90 degrees turns the arm up to y 10..40, and a view that lifts it 30 mm shows it
+/// there at z 85..89, not turned back to the arm as the design was saved (y 8..12, x 0..30).
+#[test]
+fn an_exploded_view_lifts_a_flexible_occurrences_part_from_its_pose() {
+    let dir = scratch("flexible-explode");
+    let hinge = save_hinge(&dir);
+    let mut s = Session::default();
+    let inserted = run(&mut s, "component.insert_design", json!({"path": hinge, "translate": [0, 0, 50], "structure": true}));
+    let top = inserted["component"].as_u64().unwrap();
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    let arm = placements(&s, component(&s, "arm"), top)[0];
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let up = mm(&[[0, 0, 50, 40, 20, 55], [-2, 10, 55, 2, 40, 59]]);
+    assert_eq!(boxes(&s), up);
+    run(&mut s, "explode.create", json!({"name": "Lift", "moves": [{"occurrence": arm, "translate": [0, 0, 30]}]}));
+    run(&mut s, "explode.show", json!({"view": "Lift"}));
+    assert_eq!(boxes(&s), mm(&[[0, 0, 50, 40, 20, 55], [-2, 10, 85, 2, 40, 89]]), "the arm stays turned up");
+    run(&mut s, "explode.show", json!({}));
+    assert_eq!(boxes(&s), up);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -108,6 +108,12 @@ pub struct View {
     /// Its own presentation breaks, never inherited by a view projected from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breaks: Option<ViewBreaks>,
+    /// What the person named it (#24734): one line of at most [`MAX_VIEW_NAME_BYTES`], shown
+    /// wherever the app names the view, in place of the name it would get. Empty: none. A label it
+    /// shows prints it as its name line, unless the label has a name line of its own
+    /// ([`ViewLabel::name`]); a view with no label prints it nowhere.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
 }
 
 /// Parallel breaks owned by one view. Coordinates are absolute model millimetres on its
@@ -168,6 +174,9 @@ pub struct AutoMarks {
     pub exclude: Vec<ModelEdge>,
 }
 
+/// The most bytes a view's name has, as a sheet's name has.
+pub const MAX_VIEW_NAME_BYTES: usize = super::MAX_NAME_BYTES;
+
 /// The most letters a view's letter has: `ZZZ` is the last one given.
 pub const MAX_LETTERS: usize = 3;
 /// What a new label prints before its letter: English capitals, as a new parts list's headings are,
@@ -190,7 +199,7 @@ pub struct ViewLabel {
     pub words: String,
     /// What it prints before its scale, [`SCALE_WORDS`] when made.
     pub scale_words: String,
-    /// A name, on a line of its own under its letter's; empty: none.
+    /// A name, on a line of its own under its letter's; empty: its view's name ([`View::name`]), if any.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
@@ -930,6 +939,8 @@ impl Drawing {
         view.settings.pose.as_ref().map_or(Ok(()), check_pose)?;
         view.settings.overlays.as_deref().map_or(Ok(()), check_overlays)?;
         self.check_view_breaks(view)?;
+        let name = view.name.len() <= MAX_VIEW_NAME_BYTES && !view.name.chars().any(char::is_control) && view.name.trim() == view.name;
+        require(name, || format!("its name is one line of at most {MAX_VIEW_NAME_BYTES} bytes, with no space at either end"))?;
         if let Some(label) = &view.label {
             let letter = (1..=MAX_LETTERS).contains(&label.letter.len()) && label.letter.bytes().all(|b| b.is_ascii_uppercase());
             require(letter, || "its letter is one to three capital letters A to Z".into())?;
@@ -1276,7 +1287,7 @@ impl Drawing {
     }
 
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
-    /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
+    /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name (else the view's), then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
     /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
     /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
@@ -1294,7 +1305,8 @@ impl Drawing {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),
                 (letter, turn) => letter.or(turn),
             },
-            Some(label.name.clone()).filter(|name| !name.is_empty()),
+            // The label's own name line, else the view's name (#24734).
+            [&label.name, &view.name].into_iter().find(|name| !name.is_empty()).cloned(),
             scale.filter(|_| label.show_scale).map(|scale| after(&label.scale_words, scale.to_string())),
         ]
         .into_iter()
