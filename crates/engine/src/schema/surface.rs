@@ -474,7 +474,7 @@ fn extend_mode<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 
 fn extend_mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
+        "description": "How the surface continues: natural, the surface itself continued; tangent, tangent to it across the edge (G1); curvature, keeping its curvature across the edge too (G2) (natural, tangent and curvature extend a trimmed edge of a curved face too, growing its trim across the surface); law, a ruled strip built from the picked edges themselves (one chain; trimmed edges too) leaving them at `angle` to the surface. Default: natural.",
         "type": "string",
         "enum": ["natural", "tangent", "curvature", "law"]
     })
@@ -503,7 +503,7 @@ fn up_to_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     let plane = generator.subschema_for::<PlaneParam>();
     json_schema!({
-        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there); or a plane.",
+        "description": "Extend up to this instead of by `distance`: `bounds`, back to the surface's own bounds (natural mode only); a face, its surface extended; a whole body, where the surface first runs into any of its faces (natural or law mode: a law strip stops there; where the body is smaller than the extension, the surfaces of the faces it meets first are extended for the cut); or a plane.",
         "anyOf": [{"const": "bounds"}, face, whole, plane]
     })
 }
@@ -548,6 +548,11 @@ pub struct SurfaceExtendParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// With `up_to` a whole body: the faces of that body the extension stops on grow too, their
+    /// surfaces continued, so the two meet all along the extension's far end (a surface body's
+    /// faces only). Default: false, the body left as it is.
+    #[serde(default)]
+    pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -576,7 +581,7 @@ fn trim_keep_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::E
 fn keep_points_schema(generator: &mut SchemaGenerator) -> Schema {
     let point = point_schema(generator);
     json_schema!({
-        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut.",
+        "description": "A point on the side to keep, or points on the regions to keep: the pieces that hang together once cut. Where the cut is by a sheet whose faces lie on several surfaces (a mutual trim or a whole-sheet tool), each point keeps the connected piece nearest it, and a point on the cut is refused.",
         "anyOf": [point, {"type": "array", "items": point, "minItems": 1, "maxItems": MAX_PICKS}]
     })
 }
@@ -592,7 +597,7 @@ fn trim_with<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 
 fn trim_with_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Mutual trim: another surface body, one face each; each is cut where the other's surface (extended) meets it. Leave out `plane`, `tool` and `curves`.",
+        "description": "Mutual trim: another surface body; either or both may have several faces. Each is cut where the other meets it: by the other's surface (extended) when the other is one face or all its faces lie on one surface (coplanar stitched patches), else by the other's whole bounded sheet as it is, which must cut it through (a sheet that meets it only inside is refused). A surface whose edge or corner lies on the other ends on it and is kept whole; one that touches it only at a corner has no edge to sew, so `stitch` refuses it. `keep_with` says what to keep of it. Leave out `plane`, `tool` and `curves`.",
         "type": "string"
     })
 }
@@ -652,10 +657,15 @@ pub struct SurfaceTrimParams {
     #[serde(default, deserialize_with = "trim_keep_with", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "keep_points_schema")]
     pub keep_with: Option<Value>,
-    /// Mutual trim: a surface that stops short of the other is extended to meet it.
+    /// Mutual trim only (with `with`), default false: the side of a surface that stops short of
+    /// the other, nearest the other, is continued naturally up to the other's surface, or up to
+    /// its sheet as it is where its faces lie on several surfaces (refused where part of the
+    /// extension would pass beside that sheet). Without it, a surface short of the other is
+    /// refused.
     #[serde(default)]
     pub extend: Option<bool>,
-    /// Mutual trim: the kept pieces are sewn into `body`, and `with` is then gone.
+    /// Mutual trim only (with `with`), default false: the kept pieces are sewn into `body`, and
+    /// `with` is then gone; refused where they share no edge.
     #[serde(default)]
     pub stitch: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]

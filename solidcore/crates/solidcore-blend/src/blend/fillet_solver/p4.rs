@@ -2513,7 +2513,14 @@ fn c3_trace_start(
         }
     }
     if let Some(&end) = start_from {
-        if st.store.get(cx.fillets, end)?.point_type == IntersectionPointType::TangentPoint {
+        // Not upstream (#31207): the merged point of a degenerate corner, which
+        // `check_and_fix_degeneracy` marks SM_IP_SINGULARITY, is such a tangency too: the
+        // rails meet at the vertex there, so the offsets touch at the ball's centre and a
+        // trace toward it runs past it.
+        if matches!(
+            st.store.get(cx.fillets, end)?.point_type,
+            IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
+        ) {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;
@@ -4391,7 +4398,7 @@ fn c6_compute_point_values(
 ) -> Result<()> {
     use super::p1::compute_uv_vectors;
     use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex};
-    use crate::math::EFF_ZERO_SQ;
+    use crate::math::{EFF_ZERO_RAD, EFF_ZERO_SQ};
 
     // :3557 set the surface positions, tangents, normals and the tangent plane angle
     FilletSolver::compute_surface_values(k, ops, uv_values, point)?;
@@ -4402,8 +4409,15 @@ fn c6_compute_point_values(
         .cross(point.srf_norm(SrfIndex::Second))
         * curve_trace_direction;
 
-    // :3571 surfaces tangent to within tolerance
-    if point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ {
+    // :3571 surfaces tangent to within tolerance. Not upstream (#31466): with a previous
+    // point, normals parallel to within `SM_EFF_ZERO_RAD` (the intersector's
+    // `start_parallel_tol_radians`) count too. Their cross product there is rounding
+    // noise, not the tangent: at a node, such as the start of a trace on a vertex where
+    // two faces touch, its direction is any between the crossing branches. The previous
+    // point's tangent and the finite differences along it pick the branch.
+    let tangent_within_tolerance = point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ
+        || (previous.is_some() && point.tangent_plane_angle_rad < EFF_ZERO_RAD);
+    if tangent_within_tolerance {
         point.point_type = IntersectionPointType::TangentPoint;
         match previous {
             // use the previous point's curve tangent

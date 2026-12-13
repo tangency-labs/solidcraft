@@ -1,0 +1,1 @@
+offset: rounds put back by face edits end at a real corner where an arc meets a line just off tangent (#9451)
