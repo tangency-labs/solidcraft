@@ -4901,4 +4901,36 @@ mod tests {
             "chosen queued message was submitted immediately"
         );
     }
+
+    #[test]
+    fn removing_steered_queued_message_while_busy_keeps_remaining_messages_queued() {
+        let ctx = crate::fonts::test_context();
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.agent_chat.state = Some(State::Busy);
+        for text in ["First", "Second", "Third"] {
+            app.agent_chat.pending.push(super::Pending {
+                text: text.into(),
+                image: false,
+                context: super::Context::default(),
+                files: Vec::new(),
+                quotes: Vec::new(),
+            });
+        }
+        // User asks to send row 1 immediately while busy (interrupts turn), then deletes row 1
+        // before the interrupted turn finishes.
+        super::send_pending_now(&mut app, &ctx, 1);
+        super::remove_pending(&mut app, 1);
+        assert_eq!(app.agent_chat.pending.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["First", "Third"]);
+
+        // Turn finishes cancelled: remaining queued rows must stay queued and not be sent.
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.ended = Some("cancelled".into());
+        super::after_turn(&mut app, &ctx, false);
+        assert_eq!(
+            app.agent_chat.pending.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            vec!["First", "Third"],
+            "deleting the steered row must not drain the remaining queued messages when the cancelled turn ends"
+        );
+        assert!(app.agent_chat.items.is_empty(), "no remaining queued message should have been sent");
+    }
 }

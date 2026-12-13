@@ -1219,6 +1219,7 @@ impl AgentChat {
             turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
         }
         self.steering = false;
+        self.steer_index = None;
         // A discarded backend can no longer finish the retired turn.
         self.discard_end = false;
         // The next agent starts without this one's memory of the design.
@@ -1552,6 +1553,7 @@ impl AgentChat {
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
                 self.steering = false;
+                self.steer_index = None;
                 for item in &mut self.items {
                     if let Item::Tool { status, .. } = item
                         && !matches!(status, Some(ToolStatus::Completed | ToolStatus::Failed))
@@ -2491,6 +2493,7 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
     end_turn(app);
     let chat = &mut app.agent_chat;
     chat.steering = false;
+    chat.steer_index = None;
     chat.last = None;
     chat.unfinished = None;
     // A prompt waiting for startup or sign-in has not reached the backend yet. Keep it
@@ -3359,9 +3362,15 @@ pub fn remove_pending(app: &mut SolveApp, index: usize) {
         if let Some(target) = chat.steer_index {
             if target == index {
                 chat.steer_index = None;
+                chat.steering = false;
+                chat.stopped = true;
             } else if target > index {
                 chat.steer_index = Some(target - 1);
             }
+        }
+        if chat.pending.is_empty() && chat.steering {
+            chat.steering = false;
+            chat.stopped = true;
         }
     }
     chat.pending_edit = None;
@@ -3485,6 +3494,7 @@ fn start_turn_with_on(
     chat.stopped = false;
     chat.unread_done = false;
     chat.steering = false;
+    chat.steer_index = None;
     chat.ended = None;
     if let Some(b) = chat.backend.as_mut() {
         b.prompt(&parts);
@@ -3623,6 +3633,7 @@ pub fn cancel(app: &mut SolveApp) {
 
 fn cancel_on(chat: &mut AgentChat) {
     chat.steering = false;
+    chat.steer_index = None;
     chat.stopped = true;
     interrupt_on(chat);
 }
