@@ -13486,7 +13486,6 @@ fn shared_part_sibling_assemblies_keep_interactive_reservation() {
     app.preferences.update_changed_links = true;
     app.session.doc_mut().name = "AsmA".into();
     app.run("component.insert_design", json!({"path": part_path})).unwrap();
-    let tab_a = app.docs.current_tab();
 
     crate::documents::open_tab(&mut app, part).unwrap();
 
@@ -13494,6 +13493,8 @@ fn shared_part_sibling_assemblies_keep_interactive_reservation() {
     asm_b.doc_mut().name = "AsmB".into();
     asm_b.execute("component.insert_design", &json!({"path": part_path})).unwrap();
     crate::documents::open_tab(&mut app, asm_b).unwrap();
+    let tab_a = app.docs.slot(0).unwrap().tab;
+    assert_ne!(tab_a, 0);
 
     // Open an active sketch in AsmB; an external request (`req_turn == None`) targeting AsmA must
     // still be reserved through SharedPart.
