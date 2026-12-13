@@ -317,6 +317,15 @@ fn axis_through_two_points_takes_the_picked_origin_as_the_origin() {
     let corner = Vec3::new(-30.0, 30.0, 30.0);
     let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
     assert_eq!(construct_ref(&h.app, &origin).unwrap(), json!({"type": "origin"}));
+    // A snap woken at the origin (a line's middle there) keeps its own reference, which follows
+    // the line; the origin is only the pick nothing else was woken at.
+    {
+        use solidcraft_engine::snap::{SnapKind, SnapPoint};
+        let edge = Sel::Edge { body: body.clone(), index: 0, point: Vec3::new(0.0, -30.0, -30.0) };
+        h.app.viewport.snapped = vec![(edge, SnapPoint { at: Vec3::ZERO, kind: SnapKind::Middle, body: body.clone() })];
+        assert_eq!(construct_ref(&h.app, &origin).unwrap()["type"], "snap");
+        h.app.viewport.snapped.clear();
+    }
     h.app.session.selection = vec![origin, Sel::Vertex { body, point: corner }];
     let d = Dialog::for_command(&h.app, "construct.axis.two_points").unwrap();
     for (command, mut params) in apply_commands(&h.app, &d).unwrap() {
