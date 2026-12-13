@@ -2242,6 +2242,12 @@ impl Body {
     /// revolution is flat when the kernel finds it so, which [`Body::planar_face`] does not ask,
     /// so the other callers keep their answers. The other kinds answer as [`Body::planar_face`].
     pub fn sketch_plane_of_face(&self, index: usize) -> SketchPlane {
+        // A body another kernel holds: its kernel's answer, so no record of it is made.
+        if let Some(given) = self.held_face_answer("sketch plane", index, None, |b, id| b.sketch_plane(id)) {
+            return given.map_or(SketchPlane::NotFlat, |p| {
+                SketchPlane::Flat(solidcore_record::Plane { origin: Vec3::from(p.origin), x: Vec3::from(p.x), y: Vec3::from(p.y) })
+            });
+        }
         let Some(face) = self.record.faces.get(index) else { return SketchPlane::NotFlat };
         if !matches!(face.surface, Surface::Blend { .. } | Surface::PlacedRevolution { .. }) {
             return self.planar_face(index).map_or(SketchPlane::NotFlat, SketchPlane::Flat);
