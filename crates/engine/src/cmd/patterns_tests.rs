@@ -2446,7 +2446,7 @@ fn path_pattern_straight_spacing_spaces_the_copies_by_the_chord() {
         run(&mut s, "solid.pattern.path", p);
         copy_centres(&mut s, "Ball")
     };
-    let chord = 2.0 * (10.0_f64 / 40.0).asin().to_degrees();
+    let chord = 2.0 * (10.0_f64 / 40.0).det_asin().to_degrees();
     let straight = [on_circle(20.0, 45.0 + chord), on_circle(20.0, 45.0 + 2.0 * chord)];
     assert_centres(&pattern(json!({"spacing_measured": "straight", "orientation": "path"})), &straight, "straight, turned");
     assert_centres(&pattern(json!({"spacing_measured": "straight"})), &straight, "straight, identical");
