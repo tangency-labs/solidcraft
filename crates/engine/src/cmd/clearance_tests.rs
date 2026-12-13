@@ -2379,3 +2379,93 @@ fn nearest_lists_bench() {
         }
     }
 }
+
+/// A bushing (bore 4, flange on top) and a pin seated in it line to line, its head on the flange,
+/// along the z axis through `(x, y)`: they touch and share nothing.
+fn seated_pin(s: &mut Session, tag: &str, x: f64, y: f64) {
+    let (bush, pin) = (format!("Bush{tag}"), format!("Pin{tag}"));
+    run(s, "solid.cylinder", json!({"radius": 5, "height": 12, "base": [x, y, 0], "operation": "new", "body_name": &bush}));
+    run(s, "solid.cylinder", json!({"radius": 7.5, "height": 1, "base": [x, y, 12], "operation": "join", "targets": [&bush]}));
+    run(s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [x, y, -3], "operation": "cut", "targets": [&bush]}));
+    run(s, "solid.cylinder", json!({"radius": 4, "height": 15, "base": [x, y, -2], "operation": "new", "body_name": &pin}));
+    run(s, "solid.cylinder", json!({"radius": 7, "height": 1.5, "base": [x, y, 13], "operation": "join", "targets": [&pin]}));
+}
+
+/// Each near pair measured on the exact faces has, to the bit, the distance and points
+/// `body_distance` gives its two bodies for the same clearance: faces, edges, a cylinder's side,
+/// a sphere, and contact (distance 0), where the nearest mesh pair is at 0.
+#[test]
+fn near_pairs_are_body_distances_answer_to_the_bit() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [10.5, 2.0, 3.0]);
+    cube(&mut s, "C", 10.0, [12.0, 13.0, 0.0]);
+    cube(&mut s, "D", 10.0, [0.0, -10.0, 0.0]);
+    run(&mut s, "solid.cylinder", json!({"base": [-5.3, 5, 0], "radius": 5, "height": 10, "operation": "new", "body_name": "Rod"}));
+    run(&mut s, "solid.sphere", json!({"radius": 6, "center": [5, 5, 16.7], "operation": "new", "body_name": "Ball"}));
+    seated_pin(&mut s, "", 100.0, 0.0);
+    let gap = 4.0;
+    let r = run(&mut s, "inspect.clearance", json!({"clearance": gap}));
+    let st = s.world_state().unwrap();
+    let (mut compared, mut contact) = (0, 0);
+    for n in r["near"].as_array().cloned().unwrap_or_default() {
+        if n.get("overlap_mm3").is_some() {
+            // Contact with a sliver of shared volume: placed by the intersection, not measured.
+            continue;
+        }
+        let (Some(a), Some(b)) = (n["a"].as_str(), n["b"].as_str()) else { panic!("{n}") };
+        let (ba, bb) = (st.body(a).unwrap(), st.body(b).unwrap());
+        let (ma, mb) = (ba.mesh(), bb.mesh());
+        let sa = solidcraft_kernel::DistanceShape::new(&ba.body, &ma, ba.display_tol());
+        let sb = solidcraft_kernel::DistanceShape::new(&bb.body, &mb, bb.display_tol());
+        let mut want = solidcraft_kernel::body_distance(&sa, &sb, gap).unwrap().unwrap();
+        if want.distance < 1e-6 {
+            want.distance = 0.0;
+            contact += 1;
+        }
+        let point = |v: &Value| [0, 1, 2].map(|k| f(&v[k]).to_bits());
+        let bits = |p: Vec3| [p.x, p.y, p.z].map(f64::to_bits);
+        assert_eq!(f(&n["distance_mm"]).to_bits(), want.distance.to_bits(), "{a} {b}: {n}");
+        assert_eq!(point(&n["from"]), bits(want.from), "{a} {b}: {n}");
+        assert_eq!(point(&n["to"]), bits(want.to), "{a} {b}: {n}");
+        assert_eq!(n.get("exact").is_none(), want.exact, "{a} {b}: {n}");
+        compared += 1;
+    }
+    assert!(compared >= 5 && contact >= 1, "{compared} pairs compared, {contact} in contact: {r}");
+}
+
+/// FNV-1a of `text`.
+fn fingerprint(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Bench: `inspect.clearance` on pins seated line to line in their bushings (contact) and on
+/// spheres 0.3 mm apart (near), the pair cache emptied before each call. Prints the time per call
+/// and a fingerprint of the answer (overlaps, near, unchecked), which must not change.
+#[test]
+#[ignore = "bench: prints the clearance time and the answer's fingerprint"]
+fn clearance_mesh_walks_bench() {
+    let mut s = Session::default();
+    for k in 0..6 {
+        let x = 40.0 * f64::from(k);
+        seated_pin(&mut s, &k.to_string(), x, 0.0);
+        run(&mut s, "solid.sphere", json!({"radius": 8, "center": [x, 60, 0], "operation": "new", "body_name": format!("S{k}")}));
+        run(&mut s, "solid.sphere", json!({"radius": 8, "center": [x + 16.3, 60, 0], "operation": "new", "body_name": format!("T{k}")}));
+    }
+    let p = json!({"clearance": 0.5});
+    let mut r = run(&mut s, "inspect.clearance", p.clone());
+    let reps = 5;
+    let started = web_time::Instant::now();
+    for _ in 0..reps {
+        if let Ok(mut cache) = s.clearance_cache.lock() {
+            cache.clear();
+        }
+        r = run(&mut s, "inspect.clearance", p.clone());
+    }
+    let ms = started.elapsed().as_secs_f64() * 1000.0 / f64::from(reps);
+    let answer = json!([r["overlaps"], r["near"], r["unchecked"]]).to_string();
+    let near = r["near"].as_array().map_or(0, Vec::len);
+    println!("CLEARANCE_MESH_WALKS pairs={} near={near} reps={reps} ms_per_call={ms:.2} answer={:016x}", r["pairs_checked"], fingerprint(&answer));
+    assert_eq!(r["pairs_reused"], 0, "{r}");
+    assert_eq!(near, 12, "{r}");
+}

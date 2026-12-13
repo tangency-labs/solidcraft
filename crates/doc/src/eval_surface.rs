@@ -370,7 +370,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface } => {
+        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -385,19 +385,25 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => 0.0,
             };
             let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
+            if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
+                return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
+            }
             // A body or face to stop at is used where it is shown, as Trim's cutting body is: the
             // model as seen from this feature's component (a body is kept in its own frame). The
             // sheet is read in that frame too, and the extended sheet put back in its own.
             let placed_target = matches!(up_to, Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)));
             let tst = if placed_target { crate::eval::state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(&*st) };
+            // The matrix that takes a body from where it is shown (in this feature's component
+            // frame) back to its own frame; none where the two are the same.
+            let back_into_own = |b: &ModelBody| -> Result<Option<_>> {
+                let frame = doc.component_transform(f.component);
+                let inverse =
+                    crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
+                let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
+                Ok(crate::mat_inverse(&moved).filter(|_| !crate::is_identity(&moved)))
+            };
             let (sheet, back) = match tst.body(body).filter(|_| placed_target) {
-                Some(shown) => {
-                    let frame = doc.component_transform(f.component);
-                    let inverse = crate::mat_inverse(&frame)
-                        .ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-                    let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], &mb);
-                    (shown.body.clone(), crate::mat_inverse(&moved).filter(|_| !crate::is_identity(&moved)))
-                }
+                Some(shown) => (shown.body.clone(), back_into_own(&mb)?),
                 None => (mb.body.clone(), None),
             };
             let out = match up_to {
@@ -412,7 +418,27 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
                     let tb = tst.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
-                    kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                    if *extend_target {
+                        // The target's faces the extension stops on grow to meet it (#31077): the
+                        // target is changed in place, under its name. It is read where it is shown
+                        // and the grown body goes back into its own frame.
+                        let j = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                        let Some(own) = st.bodies.get(j).cloned() else { return Err(DocError::Invalid("body".into())) };
+                        let limit = at(kernel::ExtendLimit::UpToBody(&tb.body));
+                        let (out, grown) = kernel::extend_surface_growing_target(&sheet, &crate::plain(edges), &limit)?;
+                        if let Some(grown) = grown {
+                            let grown = match back_into_own(&own)? {
+                                Some(back) => kernel::transform_matrix(&grown, back)?,
+                                None => grown,
+                            };
+                            if let Some(slot) = st.bodies.get_mut(j) {
+                                *slot = own.remade(Traced::step(grown, &[&own.traced()]));
+                            }
+                        }
+                        out
+                    } else {
+                        kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                    }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
                     let tb = tst.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
@@ -840,11 +866,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
+                // The profile joins the path where both are shown: in the feature's frame, as
+                // `edge_path_segments` reads the path's body (#31386).
+                let profile = super::sketch_in_feature_frame(doc, ss, f.component)?;
+                let ss = &profile;
                 let chains = sheet_chains(ss, profiles.as_ref(), curves)?;
                 // The path runs on from the end nearest the middle of the curves.
                 let pts: Vec<Vec2> = chains.iter().flatten().flat_map(|s| s.polyline(1e-2)).collect();
                 let start = ss.plane.to_world(pts.iter().fold(Vec2::default(), |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
-                let segs = crate::eval::edge_path_segments(st, body, path_edges, start, Some(&ss.plane))?;
+                let segs = crate::eval::edge_path_segments(doc, st, f.component, body, path_edges, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = crate::eval::rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = crate::eval::sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;

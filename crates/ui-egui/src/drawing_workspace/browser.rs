@@ -587,6 +587,16 @@ pub(crate) fn name_of(app: &SolveApp, id: u64) -> Option<String> {
 }
 
 pub(crate) fn view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
+    // What the person named it comes first (#24734).
+    if !view.name.is_empty() {
+        return view.name.clone();
+    }
+    given_view_name(app, drawing, view, number)
+}
+
+/// What view `view` is called when nobody has named it: the name Edit View's Name field shows
+/// greyed out.
+pub(crate) fn given_view_name(app: &SolveApp, drawing: &Drawing, view: &View, number: usize) -> String {
     // A view with a label is called what its label says: its name, else what the sheet label
     // calls it (`DETAIL A`, a section `A-A`), never nothing.
     if let Some(label) = &view.label {
