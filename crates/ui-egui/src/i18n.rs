@@ -369,8 +369,7 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
     const PREFIX: &str = "Model cache not saved: ";
     const MIDDLE: &str = "; opening this design will rebuild its model.";
     if let Some(rest) = text.strip_prefix(PREFIX)
-        && let Some((english_reason, after)) = rest.split_once(MIDDLE)
-        && after.is_empty()
+        && let Some((english_reason, after)) = rest.strip_suffix(MIDDLE).map(|reason| (reason, ""))
     {
         let reason = match english_reason {
             "there are no evaluated bodies to cache" => tr!(locale, "diagnostic.save_cache_reason.no_evaluated_bodies").to_string(),
@@ -410,8 +409,7 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
         }
         if let Some((count, rest)) = rest.split_once(MANY_MIDDLE)
             && count.bytes().all(|c| c.is_ascii_digit())
-            && let Some((feature, after)) = rest.split_once(") were left out of the cache; opening this design will re-evaluate only those features.")
-            && after.is_empty()
+            && let Some(feature) = rest.strip_suffix(") were left out of the cache; opening this design will re-evaluate only those features.")
         {
             return Some(tr!(locale, "diagnostic.save_cache_partial_many", count = count, feature = &locale.given_name(feature)).to_string());
         }
@@ -435,9 +433,8 @@ fn save_warning(locale: Locale, text: &str) -> Option<String> {
                     (None, Some(feature))
                 } else if let Some((n, rest)) = clause.split_once(MANY_MIDDLE)
                     && n.bytes().all(|c| c.is_ascii_digit())
-                    && let Some((feature, after)) =
-                        rest.split_once(") were left out of the cache; opening this design will re-evaluate only those features.")
-                    && after.is_empty()
+                    && let Some(feature) =
+                        rest.strip_suffix(") were left out of the cache; opening this design will re-evaluate only those features.")
                 {
                     (Some(n), Some(feature))
                 } else {
@@ -1263,6 +1260,23 @@ mod tests {
         }
         let zh = Locale::for_language("zh").diagnostic(refusals[0]);
         assert!(zh.contains("模型缓存已部分保存") && zh.contains("重新求值"), "{zh}");
+
+        // A feature name may itself contain one of the terminal clauses. Only the trailing
+        // clause is framing: splitting at its first occurrence would truncate the name and
+        // leave the warning untranslated.
+        let embedded = [
+            "Model cache not saved: feature A) were left out of the cache; opening this design will re-evaluate only those features. has an error; opening this design will rebuild its model.",
+            "Model cache saved partially: 2 features with errors (including A) were left out of the cache; opening this design will re-evaluate only those features.) were left out of the cache; opening this design will re-evaluate only those features.",
+            "Model cache saved partially: body 'Boss {1}' could not be stored exactly: native body encoding failed; 1 feature left without a cached state, which opening this design will evaluate again. 2 features with errors (including A) were left out of the cache; opening this design will re-evaluate only those features.) were left out of the cache; opening this design will re-evaluate only those features.",
+        ];
+        for message in embedded {
+            assert_eq!(Locale::for_language("en").diagnostic(message), message, "English stays unchanged");
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(message);
+                assert_ne!(translated, message, "{language}: a terminal clause inside a feature name must not block translation: {translated}");
+                assert!(!translated.contains("Model cache"), "{language}: {translated}");
+            }
+        }
     }
 
     #[test]
