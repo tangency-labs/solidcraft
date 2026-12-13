@@ -6708,6 +6708,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcraft-geom",
+ "solidcraft-kernel",
  "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
@@ -6956,9 +6957,11 @@ name = "solidcraft-kernel"
 version = "0.63.0"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "log",
  "serde",
  "serde_json",
+ "solidcore-nurbs",
  "solidcraft-kernel-api",
  "solidcraft-kernel-probe",
  "solidcraft-kernel-solidcore",

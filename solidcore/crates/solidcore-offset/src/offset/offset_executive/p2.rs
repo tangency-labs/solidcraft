@@ -96,6 +96,7 @@ use crate::geom::object::{FaceKey, NotifyOperation, ObjectRef};
 use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch};
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
+use crate::heal::tolerance_defects::collapse_short_edge_onto;
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -454,6 +455,59 @@ fn make_shell_edges_exact(
         key_of: notifications.result_key_of,
     };
     make_edges_on_analytics_exact(kernel, shell, &mut stores)
+}
+
+/// Not upstream (solidcraft#31383): squeezes the edges of a shell that are shorter than their
+/// own tolerance into one of their vertices, before [`make_shell_edges_exact`]. The offset's
+/// faces are cut along marched intersections, each within the approximation tolerance of the
+/// exact one. Where two of those curves meet at a small angle `a` (the corner of two block
+/// sides and a ball, near the wall at which the sides first meet), their crossing is known
+/// along them only to that tolerance over `a`, and the offset finds it twice, with an edge
+/// between the two points that the body check refuses. Only an edge certified to lie within its
+/// tolerance of the vertex that stays, with the edges of the other certified ending there, goes
+/// ([`collapse_short_edge_onto`]); any other stays as it is, for the check to judge.
+fn collapse_short_shell_edges(
+    kernel: &mut Kernel,
+    shell: &mut Brep,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    let editing = shell.editing_enabled();
+    shell.set_editing_enabled(true);
+    let key_of = notifications.result_key_of;
+    let (records, attributes) = (&mut *notifications.records, &mut *notifications.attributes);
+    let collapsed = crate::geom::context::Context::with_notification_context(
+        kernel,
+        |kernel, context| -> Result<()> {
+            let mut env = crate::topology::edge::NotifyEnv {
+                records,
+                attributes,
+                context: Some(context),
+                key_of,
+            };
+            for e in bp1::edges(shell, None)? {
+                // an earlier squeeze may have taken the edge
+                if shell.edge(e).is_err() {
+                    continue;
+                }
+                let (Some(v), Some(w)) = crate::topology::edge::start_end_vertices(shell, e)?
+                else {
+                    continue;
+                };
+                let apart = shell.vertex(v)?.point.distance(shell.vertex(w)?.point);
+                if v == w || apart > crate::topology::edge::tolerance(shell, e)? {
+                    continue;
+                }
+                for survivor in [v, w] {
+                    if collapse_short_edge_onto(kernel, shell, &mut env, e, survivor)?.is_ok() {
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    shell.set_editing_enabled(editing);
+    collapsed?
 }
 
 /// Not upstream (#2350): refuses the offset surface `offset` of `face` with
@@ -1927,6 +1981,7 @@ impl OffsetExecutive {
             {
                 return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
             }
+            collapse_short_shell_edges(kernel, &mut shell, notifications)?;
             make_shell_edges_exact(kernel, &mut shell, notifications)?;
             Ok(shell)
         })();

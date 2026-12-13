@@ -259,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
-        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
+        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
@@ -3040,6 +3040,7 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
                 .chain(&on.dimensions)
                 .chain(&on.balloons)
                 .chain(&on.notes)
+                .chain(&on.tags)
                 .chain(&on.tables)
                 .filter(|object| d.has_object(**object))
                 .take(MAX_SELECTION + 1)
@@ -4881,9 +4882,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     trial.construct_only = blend;
     let hidden_before = trial.visibility.hidden_bodies.clone();
     let r = {
-        // Offset Plane has no parameter mapping in `frames::map_local`: its constructor maps
-        // the complete definition, or captures a face directly in the authoring frame.
-        let _world = (spec.id == "construct.plane.offset").then(crate::frames::world_geometry);
+        // Offset Plane and Trim have no parameter mapping in `frames::map_local`: their constructors
+        // map a world plane themselves, or capture a face directly in the authoring frame.
+        let _world = matches!(spec.id, "construct.plane.offset" | "frame.trim").then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
     // The bodies the constructor hides (`hide_body`), hidden here once the edit stands.

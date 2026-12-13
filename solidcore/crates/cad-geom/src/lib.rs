@@ -16,6 +16,7 @@ pub mod affine;
 pub mod arc_fit;
 pub mod bezier;
 pub mod box2;
+pub mod cage_symmetry;
 pub mod chain;
 pub mod constraint;
 pub mod cylinder;

@@ -470,6 +470,29 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Where `point` is, without naming a face: in the material, outside it, or within the
+    /// body's tolerance of its boundary. What a test of which side a point lies on asks
+    /// (`Body::classify_point`) when [`HeldBody::classify`] gives no answer. `None`: the router
+    /// asks the record.
+    fn point_class(&self, _point: [f64; 3]) -> Option<Result<crate::body_values::PointClass, BackendError>> {
+        None
+    }
+
+    /// The point of face `face` (its [`HeldTopology`] id) nearest `point`, when `point` lies on
+    /// that face itself within `tolerance` (mm), on its exact surface and trim; `Ok(None)` when it
+    /// does not. What snapping a hole's start onto the face it lies on asks. `None`: the router
+    /// reads the record's.
+    fn point_on_face(&self, _face: u64, _point: [f64; 3], _tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
+    /// [`HeldBody::point_on_face`] against the face's outer trim loop alone: over an opening in
+    /// the face (the mouth of a bore) but not past its edge. What a hole started over the mouth
+    /// of a bore asks. `None`: the router reads the record's.
+    fn point_within_face_outline(&self, _face: u64, _point: [f64; 3], _tolerance: f64) -> Option<Result<Option<[f64; 3]>, BackendError>> {
+        None
+    }
+
     /// The body's topology in the kernel's own ids, which the router numbers into canonical
     /// order with no record. `None`: the router reads the record's.
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
