@@ -23231,3 +23231,175 @@ fn issue_31041_chamfer_loft_bottom_loop_concave_corners() {
     }
     all_fixes();
 }
+
+/// #31044: rounding the lips of a one-turn helical slot cut into a cylinder must succeed
+/// regardless of whether the slot's end caps cross the cylinder's seam (`phase = 0.0` vs
+/// `phase = 0.01`), producing valid solids with matching removed volumes at every radius.
+#[test]
+fn issue_31044_round_helical_slot_lips_across_cylinder_seam() {
+    use solidcore_ops::blend::{blend_ordered, BlendOptions};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::sweep::{sweep_placed, Curve, SweepFrame};
+
+    let build_slotted_drum = |phase: f64| {
+        let (radius, pitch, pieces) = (7.0, 0.8, 8);
+        let step = std::f64::consts::TAU / f64::from(pieces);
+        let k = 4.0 / 3.0 * (step / 4.0).tan() * radius;
+        let dz = pitch * step / std::f64::consts::TAU / 3.0;
+        let path: Vec<Curve> = (0..pieces)
+            .map(|i| {
+                let (a0, a1) = (phase + f64::from(i) * step, phase + f64::from(i + 1) * step);
+                let (z0, z1) = (pitch * f64::from(i) / 8.0, pitch * f64::from(i + 1) / 8.0);
+                let p0 = [radius * a0.cos(), radius * a0.sin(), z0];
+                let p3 = [radius * a1.cos(), radius * a1.sin(), z1];
+                let p1 = [p0[0] - a0.sin() * k, p0[1] + a0.cos() * k, z0 + dz];
+                let p2 = [p3[0] + a1.sin() * k, p3[1] - a1.cos() * k, z1 - dz];
+                Curve::Nurbs {
+                    degree: 3,
+                    points: [p0, p1, p2, p3]
+                        .iter()
+                        .map(|p| [p[0], p[1], p[2], 1.0])
+                        .collect(),
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                }
+            })
+            .collect();
+        let n = k.hypot(dz);
+        let tangent = [-phase.sin() * k / n, phase.cos() * k / n, dz / n];
+        let start = [radius * phase.cos(), radius * phase.sin(), 0.0];
+        let section = Curve::Arc {
+            center: start,
+            axis: tangent,
+            reference: [phase.cos(), phase.sin(), 0.0],
+            radius: 0.35,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        };
+        let (slot, _, _) = sweep_placed(&[section], &path, SweepFrame::Follow, true)
+            .expect("helical slot sweep must build");
+        let drum = make_cylinder([0.0, 0.0, -1.0], 7.12, 3.0).expect("drum cylinder must build");
+        let drum = boolean(drum, slot, BooleanOp::Subtract)
+            .expect("drum - slot boolean must succeed")
+            .expect("drum - slot must be non-empty");
+        let order = drum.own_order();
+        let samples = drum
+            .edge_samples(&order, &[0.0, 0.25, 0.5, 0.75, 1.0])
+            .unwrap();
+        let in_cap = |p: &[f64; 3], z: f64| {
+            let d = [p[0] - start[0], p[1] - start[1], p[2] - z];
+            (d[0] * tangent[0] + d[1] * tangent[1] + d[2] * tangent[2]).abs() < 1e-6
+        };
+        let lips: Vec<usize> = (0..order.edges.len())
+            .filter(|&e| {
+                let s = &samples[e];
+                !s.is_empty()
+                    && s.iter().all(|p| (p[0].hypot(p[1]) - 7.12).abs() < 1e-4)
+                    && s.iter()
+                        .any(|p| (p[2] + 1.0).abs() > 1e-6 && (p[2] - 2.0).abs() > 1e-6)
+                    && s.iter()
+                        .any(|p| (p[0] - s[0][0]).hypot(p[1] - s[0][1]) > 1e-6)
+                    && !s.iter().all(|p| in_cap(p, 0.0))
+                    && !s.iter().all(|p| in_cap(p, pitch))
+            })
+            .collect();
+        assert_eq!(lips.len(), 4, "phase={phase}: expected 4 lip edges");
+        (drum, lips)
+    };
+
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            solidcore_ops::session::set_thread_fixes([]).unwrap();
+        }
+        let (ref_drum, ref_lips) = build_slotted_drum(0.01);
+        let ref_base_vol = ref_drum.volume(1e-9).unwrap();
+        let (seam_drum, seam_lips) = build_slotted_drum(0.0);
+        let seam_base_vol = seam_drum.volume(1e-9).unwrap();
+        assert!(
+            (seam_base_vol - ref_base_vol).abs() < 1e-3,
+            "all_on={all_on}: rotated slotted drums must have equal volume ({seam_base_vol} vs {ref_base_vol})"
+        );
+
+        let mut prev_seam_vol: Option<f64> = None;
+        for r in [0.001, 0.01, 0.02, 0.05] {
+            let ref_body = ref_drum.copy().unwrap();
+            let ref_copy_order = ref_body.own_order();
+            blend_ordered(
+                &ref_body,
+                &ref_copy_order,
+                Blend::Round,
+                &ref_lips,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("phase=0.01 r={r} all_on={all_on} must succeed: {e:?}"));
+            let ref_removed = ref_base_vol - ref_body.volume(1e-9).unwrap();
+
+            let seam_body = seam_drum.copy().unwrap();
+            let seam_copy_order = seam_body.own_order();
+            let res = blend_ordered(
+                &seam_body,
+                &seam_copy_order,
+                Blend::Round,
+                &seam_lips,
+                &[r],
+                &[],
+                Corners::Filled,
+                BlendOptions::default(),
+            );
+            assert!(
+                res.is_ok(),
+                "phase=0.0 r={r} all_on={all_on} must succeed: {res:?}"
+            );
+            let check = seam_body.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "phase=0.0 r={r} all_on={all_on} must produce a valid solid: {}",
+                check.text
+            );
+            let seam_vol = seam_body.volume(1e-9).unwrap();
+            let seam_removed = seam_base_vol - seam_vol;
+            assert!(
+                (seam_removed - ref_removed).abs() <= 0.05 * ref_removed.max(1e-6),
+                "phase=0.0 r={r} all_on={all_on}: removed volume {seam_removed:.6e} differs from rotated reference {ref_removed:.6e}"
+            );
+            if let Some(prev) = prev_seam_vol {
+                assert!(
+                    seam_vol < prev,
+                    "phase=0.0 r={r} all_on={all_on}: volume {seam_vol:.6} must decrease from {prev:.6}"
+                );
+            }
+            prev_seam_vol = Some(seam_vol);
+        }
+
+        // Single-face wrapping cylinder case: phase = 0.002 puts the end cap just past
+        // the cylinder seam without splitting the cylinder into two faces, leaving a short
+        // ~0.008 lip piece smaller than r = 0.05 on a full-turn chain.
+        let (near_drum, near_lips) = build_slotted_drum(0.002);
+        let near_order = near_drum.own_order();
+        let near_res = blend_ordered(
+            &near_drum,
+            &near_order,
+            Blend::Round,
+            &near_lips,
+            &[0.05],
+            &[],
+            Corners::Filled,
+            BlendOptions::default(),
+        );
+        assert!(
+            near_res.is_ok(),
+            "phase=0.002 r=0.05 all_on={all_on} must succeed: {near_res:?}"
+        );
+        let near_check = near_drum.check(CheckLevel::All).unwrap();
+        assert!(
+            near_check.is_valid(),
+            "phase=0.002 r=0.05 all_on={all_on} must produce a valid solid: {}",
+            near_check.text
+        );
+    }
+    all_fixes();
+}

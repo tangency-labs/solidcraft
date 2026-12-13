@@ -1391,12 +1391,14 @@ impl OffsetExecutive {
                 );
                 let extension = if let Some((thread, definition)) = thread.filter(|_| margin != 0.0)
                 {
-                    crate::sweep::screw::continue_screw_support(
+                    let lift = crate::sweep::screw::retained_screw_lift(base, definition);
+                    crate::sweep::screw::continue_screw_support_with_lift(
                         kernel,
                         definition,
                         margin,
                         thread.turns,
                         self.approximation_tol_3d,
+                        lift,
                     )?
                 } else {
                     // (a margin of zero: the base itself)
