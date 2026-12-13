@@ -28,6 +28,8 @@ pub mod offset;
 pub mod ops;
 /// The stub build's sweep path searches, unanswered.
 pub mod path;
+/// The stub build's process-level kernel calls: guards, crash checks, pools, memory, profile, fuzz.
+pub mod process;
 /// The stub build's exact record queries, each refused or answered with nothing.
 pub mod query;
 /// The stub build's checks of a feature's results: none left for later, a body's own refused.
