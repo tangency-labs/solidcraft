@@ -175,6 +175,17 @@ impl FaceSurface {
         Ok(FaceSurface { form: kernel().face_surface(record, face)? })
     }
 
+    /// Face `face` of `body`'s exact surface ([`FaceSurface::of`] on its record). A body another
+    /// kernel holds has its record made, and that read counted where this is asked from
+    /// ([`crate::record_reads`]), until that kernel answers this itself.
+    ///
+    /// # Errors
+    /// As [`FaceSurface::of`].
+    #[track_caller]
+    pub fn of_body(body: &crate::Body, face: usize) -> Result<FaceSurface, QueryRefused> {
+        FaceSurface::of(body.record(), face)
+    }
+
     /// The face's parameter box, `[[u0, u1], [v0, v1]]`, in its own (u, v).
     #[must_use]
     pub fn domain(&self) -> [[f64; 2]; 2] {

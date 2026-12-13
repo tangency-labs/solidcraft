@@ -1,0 +1,1 @@
+offset: moving a face whose outline touches itself where a square pad's corner meets a cylinder's rim within tolerance builds instead of being refused (#29698)

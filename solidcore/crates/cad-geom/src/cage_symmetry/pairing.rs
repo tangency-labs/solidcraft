@@ -8,9 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::Cage;
-use cad_geom::ring::around;
-use cad_geom::symmetry::MirrorPlane;
-use cad_geom::vec_geom::Vec3Geom;
+use crate::ring::around;
+use crate::symmetry::MirrorPlane;
+use crate::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 
 /// Faces of each shell tried as the image of a start, nearest first.
@@ -35,7 +35,7 @@ pub(super) struct Pairing {
 }
 
 /// Why no pairing was found.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Unpaired {
     /// The layout is not mirrored.
     Layout,
@@ -319,16 +319,17 @@ impl<'a> Search<'a> {
                     };
                     let fits = self.grow(start, own, best.as_ref().map(|best| best.score.0));
                     let score = self.score;
-                    if fits.is_some() && best.as_ref().is_none_or(|best| score < best.score) {
-                        if let Some(upper) = self.halves() {
-                            best = Some(Trial {
-                                controls: self.controls.log.clone(),
-                                faces: self.faces.log.clone(),
-                                score,
-                                aside: self.aside(&upper, !own),
-                                upper,
-                            });
-                        }
+                    if fits.is_some()
+                        && best.as_ref().is_none_or(|best| score < best.score)
+                        && let Some(upper) = self.halves()
+                    {
+                        best = Some(Trial {
+                            controls: self.controls.log.clone(),
+                            faces: self.faces.log.clone(),
+                            score,
+                            aside: self.aside(&upper, !own),
+                            upper,
+                        });
                     }
                     self.work
                         .spend(self.controls.log.len() + self.faces.log.len())?;
