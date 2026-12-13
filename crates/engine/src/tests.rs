@@ -290,6 +290,25 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// How many times this thread worked out a drawing view's hardware holes rather than reusing the list
+/// (`drawing_hardware_callout::holes`), for the perf tests.
+pub(crate) mod hardware_holes_read {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
