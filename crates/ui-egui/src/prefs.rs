@@ -1838,6 +1838,8 @@ pub struct PrefsWindow {
     /// The Profile operations preference the profiler last followed: applied when it changes,
     /// so `diagnostics.profile` (an agent) and SOLIDCRAFT_PROFILE can switch it in between.
     applied_profile: Option<bool>,
+    /// The Kernel preference the router last switched to ([`apply_kernel`]).
+    applied_kernel: Option<String>,
     /// The display quality this window's frame set up its views with ([`apply`]), so a result
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
@@ -2518,6 +2520,7 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.prefs_window.applied_profile = Some(profile);
     }
+    apply_kernel(app);
     apply_file_limits(&app.preferences);
     apply_sketch_limit(&app.preferences);
     apply_tolerance_heal(&app.preferences);
@@ -2565,6 +2568,73 @@ pub fn apply(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // After a drag ends, as scaling under a held slider would move it.
     ui_kit::prefs_appearance::apply_ui_scale(ctx, app.preferences.ui_scale);
+}
+
+/// The kernel the Kernel preference (`Prefs::kernel`) names among those this build offers
+/// (`solidcraft_kernel::held_kernel::offered`): `None` for solidcore, or a name this build has no
+/// kernel for.
+pub(crate) fn kernel_named<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a str> {
+    offered.iter().copied().find(|k| *k == pref.trim())
+}
+
+/// The kernel the General page shows as the one the designs are built on: the one the Kernel
+/// preference names, else the one the router asks first now (chosen at start by `--kernel` or
+/// `SOLIDCRAFT_KERNEL` while the preference names none), else solidcore (`None`).
+pub(crate) fn kernel_shown<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a str> {
+    if pref.trim() == solidcraft_engine::kernel::api::route::SOLIDCORE {
+        return None;
+    }
+    kernel_named(pref, offered).or_else(|| {
+        let first = solidcraft_engine::kernel::held_kernel::first()?;
+        offered.iter().copied().find(|k| *k == first)
+    })
+}
+
+/// The router asks the kernel the Kernel preference names first, switched when the preference
+/// changes, and every open design is built again on it: its results reused would stay the other
+/// kernel's. An empty preference (the default) switches nothing, so the kernel `--kernel` or
+/// `SOLIDCRAFT_KERNEL` chose at start stands; `solidcore` switches to solidcore alone. A build
+/// that offers no other kernel (the builds we ship) never switches.
+pub(crate) fn apply_kernel(app: &mut SolveApp) {
+    let pref = app.preferences.kernel.trim().to_owned();
+    if app.prefs_window.applied_kernel.as_deref() == Some(pref.as_str()) {
+        return;
+    }
+    app.prefs_window.applied_kernel = Some(pref.clone());
+    let offered = solidcraft_engine::kernel::held_kernel::offered();
+    if offered.is_empty() {
+        return;
+    }
+    // Empty: the kernel the program started with (`--kernel`), back again after a switch.
+    if pref.is_empty() {
+        if solidcraft_engine::kernel::held_kernel::switch_to_start() {
+            log::info!("the designs are built on the kernel the program started with again");
+            rebuild_open_designs(app);
+        }
+        return;
+    }
+    let name = kernel_named(&pref, &offered);
+    if name.is_none() && pref != solidcraft_engine::kernel::api::route::SOLIDCORE {
+        log::warn!("the Kernel preference names {pref}, which this build has no kernel for; the designs are built as before");
+        return;
+    }
+    if solidcraft_engine::kernel::held_kernel::first().as_deref() == name {
+        return;
+    }
+    if let Err(e) = solidcraft_engine::kernel::held_kernel::switch(name) {
+        log::warn!("Kernel preference: {e}");
+        return;
+    }
+    log::info!("the designs are built on {} now", name.unwrap_or(solidcraft_engine::kernel::api::route::SOLIDCORE));
+    rebuild_open_designs(app);
+}
+
+/// Every open design built again on the kernel the program switched to.
+fn rebuild_open_designs(app: &mut SolveApp) {
+    app.session.rebuild_on_kernel();
+    for slot in app.docs.background_mut() {
+        slot.session.rebuild_on_kernel();
+    }
 }
 
 /// The user's analysis policy applies immediately to every open design, without document edits.

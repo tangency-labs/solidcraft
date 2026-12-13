@@ -126,7 +126,7 @@ pub use modelling::{
     mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides,
     shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
     sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face,
-    trim_keep, wedge,
+    trim_keep, union_all, wedge,
 };
 
 /// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
@@ -160,6 +160,30 @@ pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks
 pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChecks>;
 /// A body read from a STEP file, over this build's body.
 pub type ImportedBody = solidcraft_kernel_api::import::ImportedBody<Body>;
+
+/// The kernel case of the failure `run` gives ([`solidcraft_kernel_api::KernelCase`]): the
+/// operation (the command `command`, run again with nothing taken from a cache) traced by the
+/// kernel that runs it, its failing call and the calls that made its operands written as one
+/// entry of that kernel's rig. `commit` names the build.
+///
+/// # Errors
+/// Why there is no case: the operation builds now, its failure is no kernel call's, or this build
+/// has no kernel that traces.
+pub fn kernel_case<T, E: std::fmt::Display>(
+    command: &str,
+    commit: &str,
+    run: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<solidcraft_kernel_api::KernelCase, String> {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::traced_case(command, commit, run)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = (command, commit, run);
+        Err("this build has no kernel that traces its operations".into())
+    }
+}
 
 /// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
 /// dropped.
@@ -214,7 +238,9 @@ pub mod result_versions;
 pub mod rigor;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
-pub use report::{KernelRoute, active_backend, kernel_route, persistent_cache_backend, route_spelling, route_spelling_words};
+pub use report::{
+    KernelRoute, active_backend, kernel_route, persistent_cache_backend, persistent_cache_kernel, route_spelling, route_spelling_words,
+};
 pub mod sections;
 #[cfg(feature = "solidcore")]
 mod sheets;

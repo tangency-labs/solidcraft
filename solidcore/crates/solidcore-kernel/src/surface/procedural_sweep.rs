@@ -83,6 +83,16 @@ pub mod meridian_separator;
 pub mod path;
 pub mod record;
 mod refined_net;
+
+/// Axial lift representation of the retained screw chart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrewAxialLift {
+    /// The original rational quadratic support.
+    #[default]
+    Quadratic,
+    /// The compact rational cubic support.
+    Cubic,
+}
 pub mod screw_offset;
 pub mod section_order;
 
@@ -752,6 +762,34 @@ impl ProceduralSweep {
         station_limit: usize,
         point_limit: usize,
     ) -> Result<BSplineSurface> {
+        self.refined_normal_support_with_lift(
+            k,
+            divisions,
+            tolerance,
+            station_limit,
+            point_limit,
+            ScrewAxialLift::Quadratic,
+        )
+    }
+
+    /// Build a retained normal-offset support with a specified axial lift representation.
+    ///
+    /// Both representations keep the original angular chart. The degree is retained by the
+    /// control net and lets a reader rebuild older quadratic nets with their original coefficients.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refined_normal_support`].
+    #[allow(clippy::too_many_arguments)] // The support budget and chart belong to the same build.
+    pub fn refined_normal_support_with_lift(
+        &mut self,
+        k: &Kernel,
+        divisions: Option<usize>,
+        tolerance: f64,
+        station_limit: usize,
+        point_limit: usize,
+        lift: ScrewAxialLift,
+    ) -> Result<BSplineSurface> {
         if !(tolerance.is_finite() && tolerance > 0.0) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
@@ -762,9 +800,12 @@ impl ProceduralSweep {
         let point_limit = point_limit.min(4_000_000);
         let divisions = match divisions {
             Some(n) => n,
+            None if lift == ScrewAxialLift::Cubic => {
+                refined_net::cubic_subdivisions(self, station_limit, tolerance * 0.5)?
+            }
             None => refined_net::subdivisions(self, station_limit, tolerance * 0.5)?,
         };
-        let refined = refined_net::build(k, self, divisions, station_limit, point_limit)?;
+        let refined = refined_net::build(k, self, divisions, station_limit, point_limit, lift)?;
         if refined.normal_offset_error > tolerance {
             return Err(SolidError::invalid_input(
                 OP_CREATE,
