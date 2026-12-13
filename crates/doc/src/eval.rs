@@ -570,10 +570,10 @@ impl ModelBody {
         !self.body.is_mesh() && (self.is_closed_sheet() || self.is_open())
     }
 
-    /// A surface body whose shells all close (a full turn of a closed profile): no solid until
-    /// Stitch makes it one.
+    /// A surface body whose shells all close (a full turn of a closed profile, or open surfaces
+    /// united into a closed void shell): no solid until Stitch makes it one.
     pub fn is_closed_sheet(&self) -> bool {
-        self.sheet && !self.body.is_mesh() && !self.is_open()
+        !self.body.is_mesh() && !self.is_open() && (self.sheet || self.body.is_surface())
     }
 
     /// The body encloses a volume: a solid whose shells all close ([`ModelBody::is_surface`]),
@@ -584,7 +584,16 @@ impl ModelBody {
     }
 
     fn is_open(&self) -> bool {
-        let open = |b: &Body| if b.is_mesh() { !b.is_closed_mesh() } else { b.is_surface() };
+        let open = |b: &Body| {
+            if b.is_mesh() {
+                !b.is_closed_mesh()
+            } else if !b.is_surface() {
+                false
+            } else {
+                let topo = b.topology();
+                topo.edge_count() == 0 || (0..topo.edge_count()).any(|e| topo.edge_uses(e).is_some_and(|u| u.len() == 1))
+            }
+        };
         match self.surface.get_or_init(|| (self.body.clone(), open(&self.body))) {
             (measured, s) if measured.same(&self.body) => *s,
             // The body was replaced in this cell's holder since: look again.
@@ -12739,6 +12748,7 @@ fn join_pattern_copies(
         return Ok(());
     }
     let Some(kept) = st.bodies.get(*first).cloned() else { return Ok(()) };
+    let all_surfaces = group.iter().all(|i| st.bodies.get(*i).is_some_and(ModelBody::is_surface));
     let others: Vec<Traced> = rest.iter().filter_map(|i| st.bodies.get(*i).map(ModelBody::traced)).collect();
     let (joined, _) = join_union_batch(&kept.traced(), &others, true).map_err(|e| DocError::Invalid(format!("joining the pattern's copies: {e}")))?;
     let pieces = joined.body.lumps()?;
@@ -12755,12 +12765,16 @@ fn join_pattern_copies(
     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
         if k == 0 {
             if let Some(slot) = st.bodies.get_mut(*first) {
-                *slot = ModelBody::new(kept.name.clone(), piece, kept.feature).with_lineage(lineage);
+                let mut body = ModelBody::new(kept.name.clone(), piece, kept.feature).with_lineage(lineage);
+                body.sheet = all_surfaces;
+                *slot = body;
             }
         } else {
             let name = copy_body_name(st, f, output, &kept.name);
             outputs.push(name.clone());
-            st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
+            let mut body = ModelBody::new(name, piece, f.id).with_lineage(lineage);
+            body.sheet = all_surfaces;
+            st.bodies.push(body);
             output += 1;
         }
     }
@@ -26671,7 +26685,8 @@ fn replay_planned(
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.
             let (carry, landed_in) = {
-                let aimed: &[String] = if !src.participants.is_empty() { &src.participants } else { &f.participants };
+                let (src_scope, f_scope) = (effective_participants(st, src), effective_participants(st, f));
+                let aimed: &[String] = if !src_scope.is_empty() { &src_scope } else { &f_scope };
                 let aimed: &[String] = if aimed.iter().any(|b| b == "*") { &[] } else { aimed };
                 // A mirrored hole carried by a body transfer is aimed at the body carrying it.
                 let aimed: &[String] = if transferred_mirror_hole(doc, st, f, src).is_some() { targets } else { aimed };
@@ -27950,7 +27965,8 @@ fn copy_targets<'a>(st: &ModelState, f: &'a Feature, src: &Feature) -> (Operatio
         }
         _ => feature_op(src),
     };
-    let targets = if targets.is_empty() { src.participants.clone() } else { targets };
+    // A part-scoped source's copies take part in the part's bodies, as the source does.
+    let targets = if targets.is_empty() { effective_participants(st, src).into_owned() } else { targets };
     let own = copies_may_use_source_component(f, src, op, &targets) && !st.bodies.iter().any(|b| b.in_default_scope(f) && b.feature != f.id);
     let scope = if own { std::borrow::Cow::Owned(Feature { component: src.component, ..f.clone() }) } else { std::borrow::Cow::Borrowed(f) };
     (op, targets, scope)
@@ -30087,6 +30103,22 @@ fn keep_edges_forced_to_fail() -> bool {
     }
 }
 
+/// The bodies `f` names as participants, as the evaluator reads them in `st`: a part scope
+/// (`*component:<id>`, T-6296) is every body of that component there now, so a body added to the
+/// part earlier in the history takes part too; any other list is `f`'s own. A part with no body
+/// left keeps the marker, which names no body and is refused as one. Every step that reads a
+/// feature's participants as body names (the feature itself, and a pattern's or mirror's copies
+/// of it) reads them through here.
+pub(crate) fn effective_participants<'a>(st: &ModelState, f: &'a Feature) -> std::borrow::Cow<'a, [String]> {
+    match f.part_scope() {
+        Some(component) => {
+            let names: Vec<String> = st.bodies.iter().filter(|b| !b.envelope && b.component == component).map(|b| b.name.clone()).collect();
+            if names.is_empty() { std::borrow::Cow::Borrowed(&f.participants) } else { std::borrow::Cow::Owned(names) }
+        }
+        None => std::borrow::Cow::Borrowed(&f.participants),
+    }
+}
+
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
@@ -30105,6 +30137,18 @@ fn eval_feature(
     sources: Option<&SourceStates>,
 ) -> Result<()> {
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+    // A part scope (`*component:<id>`, T-6296) is read once, here, as the plain names every
+    // other step takes ([`effective_participants`]).
+    let scoped;
+    let f = match effective_participants(st, f) {
+        std::borrow::Cow::Owned(names) => {
+            let mut g = f.clone();
+            g.participants = names;
+            scoped = g;
+            &scoped
+        }
+        std::borrow::Cow::Borrowed(_) => f,
+    };
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
@@ -31567,6 +31611,7 @@ fn eval_feature_kind(
                 for (p, res) in prepped.into_iter().zip(results) {
                     match res? {
                         MirrorOut::Combined(parts) => {
+                            let was_surface = p.mb.is_surface();
                             let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             copy_modelled_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             st.threads.extend(threads);
@@ -31574,12 +31619,16 @@ fn eval_feature_kind(
                             for (k, (piece, lineage)) in parts.into_iter().enumerate() {
                                 if k == 0 {
                                     if let Some(slot) = st.bodies.get_mut(p.index) {
-                                        *slot = ModelBody::new(p.mb.name.clone(), piece, p.mb.feature).with_lineage(lineage);
+                                        let mut body = ModelBody::new(p.mb.name.clone(), piece, p.mb.feature).with_lineage(lineage);
+                                        body.sheet = was_surface;
+                                        *slot = body;
                                     }
                                 } else {
                                     let name = copy_body_name(st, f, output, &p.mb.name);
                                     outputs.push(name.clone());
-                                    st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
+                                    let mut body = ModelBody::new(name, piece, f.id).with_lineage(lineage);
+                                    body.sheet = was_surface;
+                                    st.bodies.push(body);
                                     output += 1;
                                 }
                             }
@@ -31593,6 +31642,7 @@ fn eval_feature_kind(
                             st.threads.extend(threads);
                             copy_sheet(st, &p.mb.name, &name, &p.copy);
                             let mut body = ModelBody::traced_new(name, *mirrored, f.id);
+                            body.sheet = p.mb.sheet;
                             if !placements.is_empty() {
                                 body.mirrored_mesh = placed_mesh::PlacedMesh::mirrored(&p.mb, &body.body, &p.copy).map(Arc::new);
                             }
@@ -31611,6 +31661,7 @@ fn eval_feature_kind(
                 // the updated target body.
                 for p in prepped {
                     let Some(mb) = st.bodies.get(p.index).cloned() else { continue };
+                    let was_surface = mb.is_surface();
                     let copied = kernel::transform_matrix(&mb.body, p.own)?;
                     let mirrored = moved_copy(&mb, copied, 1);
                     let joined = crate::flush_join::join_bodies(&mb.body, &mirrored.body, "the mirror join produced nothing")?;
@@ -31624,12 +31675,16 @@ fn eval_feature_kind(
                     for (k, (piece, lineage)) in pieces.into_iter().zip(lineages).enumerate() {
                         if k == 0 {
                             if let Some(slot) = st.bodies.get_mut(p.index) {
-                                *slot = ModelBody::new(mb.name.clone(), piece, mb.feature).with_lineage(lineage);
+                                let mut body = ModelBody::new(mb.name.clone(), piece, mb.feature).with_lineage(lineage);
+                                body.sheet = was_surface;
+                                *slot = body;
                             }
                         } else {
                             let name = copy_body_name(st, f, output, &mb.name);
                             outputs.push(name.clone());
-                            st.bodies.push(ModelBody::new(name, piece, f.id).with_lineage(lineage));
+                            let mut body = ModelBody::new(name, piece, f.id).with_lineage(lineage);
+                            body.sheet = was_surface;
+                            st.bodies.push(body);
                             output += 1;
                         }
                     }

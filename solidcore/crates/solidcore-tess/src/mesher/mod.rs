@@ -2808,6 +2808,32 @@ fn turning_poles(s: &poles::Face, reach: f64, per: f64, uv: &[[f64; 2]]) -> Vec<
         .collect()
 }
 
+/// A loop that starts at a pole, started instead at the first node past the pole
+/// (tangency-labs/solidcraft#31117). A node at a pole carries the free parameter of the edge
+/// that leaves it, so where the loop goes from one side of a seam to the other across the
+/// pole, the parameter jumps on the step into the pole. Whether a loop winds round a closed
+/// direction ([`seam::drift`]) counts each step as it is but the closing one, which it takes
+/// to the nearest copy: a loop that started at such a pole lost the jump into it, and a
+/// whole sphere bounded by its seam, split where it touched another face, was refused as
+/// winding round. The step out of a pole runs along one edge, so it closes the loop with no
+/// jump to lose. A loop with every node at a pole, or on a surface closed in neither direction
+/// (which no loop winds round), is kept as it is.
+fn start_after_pole(s: &poles::Face, dom: &uv::Domain, reach: f64, l: &mut seam::Loop) {
+    let n = l.uv.len();
+    if n < 2 || l.pts.len() != n || dom.period.iter().all(Option::is_none) {
+        return;
+    }
+    let at_pole = |k: usize| l.uv.get(k).is_some_and(|q| (0..2).any(|d| s.pole(*q, d, reach)));
+    if !at_pole(0) {
+        return;
+    }
+    let Some(start) = (1..n).find(|&k| !at_pole(k)) else {
+        return;
+    };
+    l.uv.rotate_left(start);
+    l.pts.rotate_left(start);
+}
+
 /// A loop with one pole, where it turns straight back along a seam, that winds once around the
 /// periodic direction as projected: a half sphere's rim, then its seam down to the pole and up
 /// again. Unwrapped along the loop, both runs of the seam lie on one parameter line, and the
@@ -3051,6 +3077,7 @@ pub(crate) fn polygons(
     // A loop that runs up a seam from a pole and straight back down it (a half sphere bounded
     // by its rim and its seam used both ways) winds once as projected: it is opened at the pole.
     for l in projected.iter_mut() {
+        start_after_pole(s, &dom, reach, l);
         open_at_pole(s, &dom, reach, l);
     }
     let wound: Vec<usize> = (0..2)

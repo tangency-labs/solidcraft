@@ -1295,8 +1295,9 @@ impl Body {
     }
 
     /// The held body's triangles at `t`, as a mesh, when its kernel gives them: checked as
-    /// any mesh from outside is, an error when they do not hold together.
-    fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
+    /// any mesh from outside is, an error when they do not hold together. Its edges carry the
+    /// seams and smooth joins its kernel flags.
+    pub(crate) fn held_mesh(&self, t: &MeshTolerance) -> Option<Result<Mesh>> {
         let made = self.held_answer(|h| h.tessellate(t.chord, t.angle))?;
         let faces = self.held_answer(|h| h.counts()).map(|(faces, _)| faces);
         let numbering = match &self.record {
@@ -1360,6 +1361,33 @@ impl Body {
             Err(()) => None,
             Ok(Some(p)) => Some(Vec3::from(p)),
             Ok(None) => self.record().vertices.get(vertex).map(|v| Vec3::from(v.point)),
+        }
+    }
+
+    /// For each of `edges` (canonical indices), whether its faces meet within `angle` all along
+    /// it, as the kernel holding this body answers ([`solidcraft_kernel_api::HeldBody::edges_within`]);
+    /// `None` when no other kernel holds it, its kernel gives no topology or no answer (an error
+    /// or a panic is logged), or an edge is past the body's edges: the record answers then.
+    pub(crate) fn held_edges_within(&self, edges: &[usize], angle: f64) -> Option<Vec<Option<bool>>> {
+        let RecordCell::Held(cell) = &self.record else { return None };
+        let numbering = cell.numbering()?;
+        let ids: Vec<u64> = edges.iter().map(|&e| numbering.edge_id(e)).collect::<Option<_>>()?;
+        match crate::guard("edges within an angle", || cell.body.edges_within(&ids, angle).transpose().map_err(KernelError::from)) {
+            Ok(Some(given)) if given.len() == edges.len() => Some(given),
+            Ok(Some(given)) => {
+                log::warn!(
+                    "the body {} holds answers {} of {} edges within an angle; its record answers",
+                    cell.body.backend(),
+                    given.len(),
+                    edges.len()
+                );
+                None
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::warn!("the body {} holds gives no edges within an angle ({e}); its record answers", cell.body.backend());
+                None
+            }
         }
     }
 
