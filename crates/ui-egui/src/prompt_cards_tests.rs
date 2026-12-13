@@ -489,6 +489,74 @@ fn opacity_of_a_mixed_selection_sets_the_placement_and_the_other_bodies() {
     assert_eq!((set.body("Block"), set.body("Inner"), set.placement(&[part])), (40, 100, 40), "{set:?}");
 }
 
+/// A design with a joint driven and not captured yet: the Capture Position question is due.
+fn with_a_driven_joint() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Base", "grounded": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BaseBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "Arm", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 10], "body_name": "ArmBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app
+        .run(
+            "joint.as_built",
+            json!({"type": "revolute", "name": "Hinge", "a": "Base:1", "b": "Arm:1", "at": {"occurrence": "Base:1", "point": [0, 0, 10], "z": [0, 0, 1]}}),
+        )
+        .unwrap();
+    h.app.run("joint.drive", json!({"joint": "Hinge", "value": 45})).unwrap();
+    assert!(h.app.session.has_uncaptured_positions(), "the driven joint is not captured yet");
+    h
+}
+
+/// #31977: the Inspect tab's commands read the design or draw an overlay, so they start without the
+/// Capture Position question; a command that changes the design still asks, as saving does.
+#[test]
+fn inspection_commands_start_without_the_capture_question() {
+    let mut h = with_a_driven_joint();
+    for id in [
+        "inspect.measure",
+        "note.add",
+        "inspect.center_of_mass",
+        "component.properties",
+        "inspect.section",
+        "inspect.interference",
+        "inspect.draft",
+        "inspect.accessibility",
+        "contact.check",
+        "inspect.zebra",
+        "inspect.curvature_map",
+        "inspect.curvature_comb",
+        "inspect.isocurve",
+        "document.inspect",
+        // The commands that capture, revert or keep the moves themselves.
+        "component.capture_position",
+        "component.revert_position",
+        "occurrence.move",
+        "occurrence.drag",
+        "joint.drive",
+        "joint.create",
+        "joint.edit",
+        "occurrence.ground",
+        "motion.study",
+        "edit.undo",
+        "edit.redo",
+    ] {
+        assert!(!crate::browser::needs_capture(&h.app, id), "{id} must not ask to capture the position first");
+    }
+    for id in ["sketch.create", "solid.extrude", "solid.box", "occurrence.copy"] {
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} changes the design, so it asks first");
+    }
+    assert!(crate::browser::needs_capture(&h.app, crate::browser::SAVE), "saving asks: a file can't hold the move");
+
+    // Pressing one of the buttons runs the command instead of opening the question.
+    h.app.start("inspect.zebra");
+    h.frames(3);
+    assert!(h.app.tree.capture_prompt.is_none(), "Zebra starts without the Capture Position question");
+    assert!(h.app.session.analysis.is_some(), "and Zebra is on");
+}
+
 #[test]
 fn needs_capture_ignores_explode_show_and_prompts_for_driven_joints_with_revert_and_cancel() {
     let mut h = Harness::new();

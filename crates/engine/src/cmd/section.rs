@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST)
         .output(output_schema_for::<contract::SectionListResult>)
         .doc_only(),
-    CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section))
+    CommandSpec::new("inspect.section", "Section Analysis", crate::checked!("inspect.section", section)).no_capture_question()
     .contract(&SECTION).output(output_schema_for::<contract::SectionResult>)
     .at("SOLID", "INSPECT").icon("section").params(
         "plane: XY|XZ|YZ | construction plane name or id | {origin, normal}; offset?: expr, how far the cut moves against the plane's \

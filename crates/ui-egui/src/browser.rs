@@ -4986,35 +4986,19 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 }
 
 /// Does starting `what` (a command id or [`SAVE`]) need the Capture Position question first?
-/// Yes while components were moved without capturing their positions, except for the commands
-/// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
-/// an assembly together moves parts, and asking at every joint only got in the way (#26617).
+/// Yes while components were moved without capturing their positions, unless the command says it
+/// does not: the ones that capture, revert or keep moving, the ones that join, ground or unjoin
+/// parts (#26617), and the ones that record document state the moved pose does not touch
+/// (`CommandSpec::no_capture_question`). A command that adds no history entry, or that only reads
+/// the design, never asks: it cannot build on the moved pose or lose it, so the question would only
+/// be in the way (#31977: Measure, Note, Mass Center, Properties, Section, Interference, Draft,
+/// Access, Contact, Zebra, Curvature, Curv. Comb, Isocurve and Inspect).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
     app.session.has_uncaptured_positions()
-        && !matches!(
-            what,
-            "component.capture_position"
-                | "component.revert_position"
-                | "occurrence.move"
-                | "occurrence.align"
-                | "occurrence.drag"
-                | "occurrence.ground"
-                | "joint.create"
-                | "joint.as_built"
-                | "joint.edit"
-                | "joint.limits"
-                | "joint.rigid_group"
-                | "joint.delete"
-                | "joint.drive"
-                | "joint.reach"
-                | "joint.gear"
-                | "joint.screw"
-                | "joint.rack_pinion"
-                | "motion.study"
-                | "edit.undo"
-                | "edit.redo"
-        )
         && app.tree.capture_prompt.is_none()
+        // Save, Save As and Download carry no command spec, and a file can't hold a move not
+        // captured yet (#9736).
+        && solidcraft_engine_app::find_command(what).is_none_or(|command| command.asks_capture())
 }
 
 /// Answer the Capture Position question: `capture`, `revert` or `cancel`. The waiting command

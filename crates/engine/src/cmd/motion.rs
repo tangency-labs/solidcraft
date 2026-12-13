@@ -121,7 +121,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
         .params("→ pairs in contact sets that pass through each other now"),
-    CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
+    CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study)).no_capture_question()
         .at("SOLID", "ASSEMBLE")
         .icon("play")
         .contract(&STUDY_CONTRACT)
