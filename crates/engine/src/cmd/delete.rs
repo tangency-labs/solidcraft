@@ -13,7 +13,7 @@ use solidcraft_doc::{FeatureKind, ids};
 
 use super::{CommandSpec, sketch_store};
 use crate::params::{bad, bool_};
-use crate::schema::delete::{SelectionDeleteParams, SelectionDeleteResult};
+use crate::schema::delete::{DeletedOccurrence, SelectionDeleteParams, SelectionDeleteResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Sel, Session};
 
@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_occurrences (if any: [{occurrence, name}], those asked for and those their component took), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), tables, placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, tables, centre_marks, centre_lines, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -58,6 +58,17 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
+/// Leaves out of the sketch `entities` a Delete sends each point that ends one of its curves and
+/// that a curve left out of them also uses: an end the two share. A box round two of three joined
+/// lines takes it with them, and deleting it would take the third line, which nobody picked
+/// (#31717). It stays, with that curve; a point picked alone still takes its curves.
+fn keep_shared_ends(sk: &solidcraft_sketch::Sketch, entities: &mut Vec<String>) {
+    let picked: std::collections::BTreeSet<usize> = entities.iter().filter_map(|id| sk.curve_index(id)).collect();
+    let ends_picked = |q: usize| picked.iter().any(|&c| sk.curves.get(c).is_some_and(|c| c.kind.uses(q)));
+    let used_elsewhere = |q: usize| sk.curves.iter().enumerate().any(|(c, curve)| !picked.contains(&c) && curve.kind.uses(q));
+    entities.retain(|id| sk.curve_index(id).is_some() || sk.point_index(id).is_none_or(|q| !(ends_picked(q) && used_elsewhere(q))));
+}
+
 /// Deletes the views, annotations, tables, placed symbols and placed images `items` name in the
 /// drawing open, as one change through the record's removal
 /// ([`solidcraft_doc::drawing::Drawing::remove_objects`]), with no model evaluated. A view takes its
@@ -75,7 +86,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         && items.iter().all(|item| matches!(item, Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchConstraint { .. }))
     {
         let sketch = s.active_sheet_sketch.as_ref().map(|entry| entry.sketch);
-        let entities = items
+        let mut entities = items
             .iter()
             .map(|item| match item {
                 Sel::SketchCurve { id, sketch: target } if target.is_none() || *target == sketch => Ok(id.clone()),
@@ -83,11 +94,15 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
                 _ => Err(bad(cmd, "sketch geometry must belong to the active sheet sketch")),
             })
             .collect::<Result<Vec<_>>>()?;
+        if let Ok(sk) = sketch_store::read_for_command(s, &json!({}), cmd) {
+            keep_shared_ends(&sk, &mut entities);
+        }
         let spec = super::find_command("sketch.delete").ok_or_else(|| EngineError::UnknownCommand("sketch.delete".into()))?;
         spec.run_nested_continuing(s, &json!({"entities":entities}))?;
         return serde_json::to_value(SelectionDeleteResult {
             deleted: Vec::new(),
             emptied_ink_sketches: Vec::new(),
+            deleted_occurrences: Vec::new(),
             deleted_joints: Vec::new(),
             bodies: Vec::new(),
             would_fail: Vec::new(),
@@ -228,6 +243,7 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     let reply = SelectionDeleteResult {
         deleted: also,
         emptied_ink_sketches: Vec::new(),
+        deleted_occurrences: Vec::new(),
         deleted_joints: Vec::new(),
         bodies: Vec::new(),
         would_fail: Vec::new(),
@@ -332,6 +348,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, why));
     }
     let features_before: Vec<(u64, String)> = s.doc.features.iter().map(|f| (f.id, f.name.clone())).collect();
+    let occurrences_before: Vec<(u64, String)> = s.doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
     let mut skipped: Vec<String> = Vec::new();
     let mut skip = |why: String| {
         if !skipped.contains(&why) {
@@ -435,6 +452,9 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     for id in &joints {
         sub(s, "joint.delete", json!({"joint": id}))?;
         done = true;
+    }
+    if let Some(sk) = sketch_store::active(s).and_then(|id| sketch_store::read(&s.doc, id).ok()) {
+        keep_shared_ends(sk, &mut entities);
     }
     if !entities.is_empty() {
         if s.active_sketch.is_none() {
@@ -542,6 +562,13 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.refresh();
     let deleted: Vec<String> = features_before.iter().filter(|(id, _)| s.doc.feature(*id).is_none()).map(|(_, n)| n.clone()).collect();
+    // Every occurrence that went, alone or with its component, as `deleted` names the features.
+    let left: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    let deleted_occurrences: Vec<DeletedOccurrence> = occurrences_before
+        .into_iter()
+        .filter(|(id, _)| !left.contains(id))
+        .map(|(occurrence, name)| DeletedOccurrence { occurrence, name })
+        .collect();
     // Features after a rolled-back marker count too (#3471), except during a
     // sketch-only edit: Finish Sketch reports those failures (#24256).
     let broken = if sketch_only {
@@ -553,6 +580,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SelectionDeleteResult {
         deleted,
         emptied_ink_sketches,
+        deleted_occurrences,
         deleted_joints: joints,
         bodies,
         would_fail,
@@ -1270,6 +1298,7 @@ mod tests {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         };
         d.add_views([Arc::new(on_other)]);
         s.doc_mut().put_drawing(Arc::new(d));
@@ -1366,6 +1395,7 @@ mod tests {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         };
         d.add_views([Arc::new(cut)]);
         s.doc_mut().put_drawing(Arc::new(d));
@@ -1630,6 +1660,41 @@ mod tests {
         let id = s.model.state().sketch(sk).unwrap().sketch.curves[0].id.clone();
         run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_curve", "id": id}]}));
         assert!(s.model.state().sketch(sk).unwrap().sketch.curves.is_empty());
+    }
+
+    /// #31717: a box round the first two of three joined lines takes them and their ends, the
+    /// end the second shares with the third included. Delete takes the two lines and their own
+    /// ends; the third line and the end it shares stay. A point picked alone still takes the
+    /// lines it ends.
+    #[test]
+    fn a_box_round_two_of_three_joined_lines_deletes_only_those_two() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [20, 0], [30, 10]]}));
+        let sketch = |s: &Session| s.model.state().sketch(sk).unwrap().sketch.clone();
+        let (lines, ends): (Vec<String>, Vec<Vec<String>>) = {
+            let k = sketch(&s);
+            assert_eq!(k.curves.len(), 3, "three joined lines");
+            let ends = k.curves.iter().map(|c| c.kind.point_ids().iter().map(|&q| k.points[q].id.clone()).collect()).collect();
+            (k.curves.iter().map(|c| c.id.clone()).collect(), ends)
+        };
+        let shared = ends[1].iter().find(|q| ends[2].contains(q)).cloned().expect("the second and third lines share an end");
+        let mut items: Vec<Value> = lines[..2].iter().map(|id| json!({"type": "sketch_curve", "id": id})).collect();
+        let mut points: Vec<String> = ends[0].iter().chain(&ends[1]).cloned().collect();
+        points.sort();
+        points.dedup();
+        items.extend(points.iter().map(|id| json!({"type": "sketch_point", "id": id})));
+        run(&mut s, "selection.delete", json!({ "items": items }));
+        let k = sketch(&s);
+        assert_eq!(k.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![lines[2].clone()], "only the third line stays");
+        assert!(k.point_index(&shared).is_some(), "the end it shares stays with it");
+        let gone: Vec<&String> = points.iter().filter(|q| **q != shared).collect();
+        assert!(gone.iter().all(|q| k.point_index(q).is_none()), "the two lines' own ends go: {gone:?}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(sketch(&s).curves.len(), 3);
+        // The shared end picked on its own takes both lines it ends.
+        run(&mut s, "selection.delete", json!({"items": [{"type": "sketch_point", "id": shared}]}));
+        assert_eq!(sketch(&s).curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), vec![lines[0].clone()]);
     }
 
     /// A rectangle picked by clicking inside it (a profile) goes with Delete while sketching
