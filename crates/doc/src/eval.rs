@@ -13187,11 +13187,11 @@ fn apply_op(doc: &Document, state: &mut ModelState, f: &Feature, tools: Vec<Body
     apply_traced(doc, state, f, tools.into_iter().map(Traced::unnamed).collect(), op, targets)
 }
 
-/// The most cut tools [`clear_tools_as_one`] joins into one tool. The kernel's boolean takes
-/// far longer for a tool of many pieces than for several of fewer: one cut of 20 apart pieces
-/// into a ring took 0.34 s, of 40 1.75 s, of 60 6.4 s, of about 105 (a pattern of a pattern,
-/// #8765) 23 s. So more tools are joined in groups of at most this many, each cut in turn. This
-/// works around the boolean's cost; it does not change what is cut.
+/// The most cut tools [`clear_tools_as_one`] joins into one tool when their boxes do not show
+/// them all apart: more are joined in groups of at most this many, each cut in turn (#8765).
+/// Tools whose boxes are all apart are joined however many there are, as one cut is then no
+/// slower than several: 400 cylinders into a tube took 31 s in one cut and 44 s in 13
+/// (0.63.0). This chooses how to cut; it does not change what is cut.
 const MAX_JOINED_TOOLS: usize = 32;
 
 #[cfg(test)]

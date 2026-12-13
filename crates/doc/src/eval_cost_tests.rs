@@ -5562,7 +5562,7 @@ fn rectangular_cut_tools_batch_beyond_cap_only_when_exactly_apart() {
 /// exactly apart. The whole-set union bypasses the historical 32-tool cap: each grid must
 /// cut the plate once, rather than in 4 or 16 batches. Counted, not timed (#14587).
 #[test]
-fn a_pattern_of_512_holes_cuts_the_plate_once_for_each_joined_tool() {
+fn a_pattern_of_512_holes_cuts_the_plate_once() {
     for (count1, count2) in [(16, 8), (32, 16)] {
         let (v, hole, work) = plate_with_hole_pattern(count1, count2);
         let n = (count1 * count2) as f64;

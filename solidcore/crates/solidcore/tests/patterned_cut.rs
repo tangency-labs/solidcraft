@@ -92,40 +92,39 @@ fn honeycomb_6_by_4_plate_cuts_at_and_away_from_origin() {
         let mut k = Kernel::default();
         let mut plate = create_box(&mut k, Point3::new(ox, oy, 0.0), 300.0, 150.0, 3.0).unwrap();
         let radius = 4.041451884327381;
-        for (cx, cy, rows) in [(7.625, 8.749056610490435, 4)] {
-            let mut tools = Vec::new();
-            for row in 0..rows {
-                for column in 0..6 {
-                    let points: Vec<_> = (0..6)
-                        .map(|i| {
-                            let angle = (30.0 + 60.0 * f64::from(i)).to_radians();
-                            Point3::new(
-                                ox + cx
-                                    + 8.5 * f64::from(column)
-                                    + radius * solidcore::math::det::cos(angle),
-                                oy + cy
-                                    + 14.722431864335457 * f64::from(row)
-                                    + radius * solidcore::math::det::sin(angle),
-                                -1.0,
-                            )
-                        })
-                        .collect();
-                    let curves: Vec<Curve> = points
-                        .iter()
-                        .zip(points.iter().cycle().skip(1))
-                        .take(6)
-                        .map(|(&a, &b)| create_line_segment(a, b).unwrap().into())
-                        .collect();
-                    let refs: Vec<_> = curves.iter().map(Some).collect();
-                    tools.push(
-                        create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 5.0, true)
-                            .unwrap(),
-                    );
-                }
+        let (cx, cy, rows) = (7.625, 8.749056610490435, 4);
+        let mut tools = Vec::new();
+        for row in 0..rows {
+            for column in 0..6 {
+                let points: Vec<_> = (0..6)
+                    .map(|i| {
+                        let angle = (30.0 + 60.0 * f64::from(i)).to_radians();
+                        Point3::new(
+                            ox + cx
+                                + 8.5 * f64::from(column)
+                                + radius * solidcore::math::det::cos(angle),
+                            oy + cy
+                                + 14.722431864335457 * f64::from(row)
+                                + radius * solidcore::math::det::sin(angle),
+                            -1.0,
+                        )
+                    })
+                    .collect();
+                let curves: Vec<Curve> = points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .take(6)
+                    .map(|(&a, &b)| create_line_segment(a, b).unwrap().into())
+                    .collect();
+                let refs: Vec<_> = curves.iter().map(Some).collect();
+                tools.push(
+                    create_linear_sweep(&mut k, &refs, Vec3::new(0.0, 0.0, 1.0), 5.0, true)
+                        .unwrap(),
+                );
             }
-            let tool = union_all_breps(&mut k, tools).unwrap().unwrap();
-            plate = boolean_difference(&mut k, plate, tool).unwrap();
         }
+        let tool = union_all_breps(&mut k, tools).unwrap().unwrap();
+        plate = boolean_difference(&mut k, plate, tool).unwrap();
         solidcore::topology::integrity::check(&plate).unwrap();
         assert!(p2::is_manifold_solid(&plate).unwrap());
         let want =
