@@ -831,9 +831,9 @@ impl CurveLoops {
 
         // every other loop as it was, the joined one in place of the first of `a`, `b`
         let first = a.min(b);
-        let mut new_loops = Vec::with_capacity(self.loop_counts.len() - 1);
-        let mut new_curves = Vec::with_capacity(curves.len() + self.curves.len());
-        let mut new_orients = Vec::with_capacity(new_curves.capacity());
+        let mut new_loops = Vec::new();
+        let mut new_curves = Vec::new();
+        let mut new_orients = Vec::new();
         let mut start = 0usize;
         for (ii, &c) in self.loop_counts.iter().enumerate() {
             if ii == first {
