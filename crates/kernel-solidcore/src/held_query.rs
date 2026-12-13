@@ -4,8 +4,8 @@
 //!
 //! Each face and edge index is numbered into the kernel's id through the body's topology
 //! ([`crate::topology::canonical`]), and each id the kernel answers with back into an index; a
-//! kernel that gives no topology numbers its ids as the record's indices. A kernel that panics
-//! answers nothing (logged), as a query with no answer.
+//! kernel that gives no topology is not asked (its ids are never guessed), and the record
+//! answers. A kernel that panics answers nothing (logged), as a query with no answer.
 
 use solidcore_record::Vec3;
 use solidcraft_kernel_api::HeldQueries;
@@ -16,7 +16,7 @@ use crate::topology::Numbering;
 /// A held body's exact queries, asked in its own face and edge indices ([`crate::Body::held_query`]).
 pub struct HeldQuery<'a> {
     queries: Box<dyn HeldQueries + 'a>,
-    numbering: Option<&'a Numbering>,
+    numbering: &'a Numbering,
     backend: &'static str,
     faces: usize,
 }
@@ -36,7 +36,7 @@ fn vec3(a: [f64; 3]) -> Vec3 {
 }
 
 impl<'a> HeldQuery<'a> {
-    pub(crate) fn new(queries: Box<dyn HeldQueries + 'a>, numbering: Option<&'a Numbering>, backend: &'static str, faces: usize) -> Self {
+    pub(crate) fn new(queries: Box<dyn HeldQueries + 'a>, numbering: &'a Numbering, backend: &'static str, faces: usize) -> Self {
         HeldQuery { queries, numbering, backend, faces }
     }
 
@@ -52,25 +52,16 @@ impl<'a> HeldQuery<'a> {
     }
 
     fn face_id(&self, face: usize) -> Option<u64> {
-        match self.numbering {
-            Some(n) => n.face_id(face),
-            None => u64::try_from(face).ok(),
-        }
+        self.numbering.face_id(face)
     }
 
     fn edge_id(&self, edge: usize) -> Option<u64> {
-        match self.numbering {
-            Some(n) => n.edge_id(edge),
-            None => u64::try_from(edge).ok(),
-        }
+        self.numbering.edge_id(edge)
     }
 
     /// Face `id`'s index; `None` for an id the body's topology does not have (logged).
     fn face_index(&self, id: u64) -> Option<usize> {
-        let index = match self.numbering {
-            Some(n) => n.faces.get(&id).map(|&i| i as usize),
-            None => usize::try_from(id).ok(),
-        };
+        let index = self.numbering.faces.get(&id).map(|&i| i as usize);
         if index.is_none() {
             log::warn!("the body {} holds answers with face {id}, which its topology does not have", self.backend);
         }
@@ -79,10 +70,7 @@ impl<'a> HeldQuery<'a> {
 
     /// Edge `id`'s index; `None` for an id the body's topology does not have (logged).
     fn edge_index(&self, id: u64) -> Option<usize> {
-        let index = match self.numbering {
-            Some(n) => n.edges.get(&id).map(|&i| i as usize),
-            None => usize::try_from(id).ok(),
-        };
+        let index = self.numbering.edges.get(&id).map(|&i| i as usize);
         if index.is_none() {
             log::warn!("the body {} holds answers with edge {id}, which its topology does not have", self.backend);
         }
@@ -294,11 +282,36 @@ mod tests {
         let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let (_, numbering) = crate::topology::canonical(&crate::topology::of_record(solid.record())).unwrap();
         let faces = solid.face_count();
-        let q = HeldQuery::new(Box::new(Unknown), Some(&numbering), "unknown", faces);
+        let q = HeldQuery::new(Box::new(Unknown), &numbering, "unknown", faces);
         let (o, d) = (Vec3::new(0.5, 0.5, 5.0), Vec3::new(0.0, 0.0, -1.0));
         assert_eq!(q.ray(o, d, 1e-6, f64::INFINITY), Err(faces));
         let (hits, untested) = q.ray_known(o, d, 1e-6, f64::INFINITY);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1.0], "only the meeting before it");
         assert_eq!(untested, Some(faces));
+    }
+
+    /// A kernel that gives queries but no topology is not asked: its ids are not the record's
+    /// indices by any promise, so the record answers (the router's `Query` takes the record form).
+    #[test]
+    fn a_kernel_with_queries_but_no_topology_is_not_asked() {
+        #[derive(Debug)]
+        struct NoTopology(solidcore_record::brep::Brep);
+        impl solidcraft_kernel_api::HeldBody for NoTopology {
+            fn backend(&self) -> solidcraft_kernel_api::BackendId {
+                solidcraft_kernel_api::BackendId("no-topology")
+            }
+            fn export(&self) -> Result<solidcraft_kernel_api::Exported, solidcraft_kernel_api::BackendError> {
+                Ok(solidcraft_kernel_api::Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, solidcraft_kernel_api::BackendError>> {
+                Some(Ok(Box::new(Unknown)))
+            }
+        }
+        let solid = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0)).unwrap();
+        let held = crate::Body::held(std::sync::Arc::new(NoTopology(solid.record().clone())));
+        assert!(held.held_query().is_none(), "no topology: the record answers");
     }
 }
