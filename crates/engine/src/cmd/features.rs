@@ -4851,6 +4851,14 @@ fn finish_pattern(
 ) -> Result<Value> {
     let comps = string_list(UNKNOWN_COMMAND, p, "components")?;
     let paths = pattern_occurrences(p, "pattern (components)")?;
+    // `components` copies each component from its first placement and `occurrences` the
+    // placements picked: given both, the picked placements were dropped without a word.
+    if !comps.is_empty() && !paths.is_empty() {
+        return Err(bad(
+            "pattern",
+            "give `components` (each copied from its first placement) or `occurrences` (the placements picked by their paths), not both",
+        ));
+    }
     let join = match p.get("join") {
         None | Some(Value::Null) => false,
         Some(v) => v.as_bool().ok_or_else(|| bad("pattern", "`join` must be true or false"))?,

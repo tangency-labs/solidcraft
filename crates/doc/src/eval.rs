@@ -1819,8 +1819,9 @@ pub struct ModelState {
     /// body.
     pub reserved_body_names: std::collections::BTreeSet<String>,
     /// Bodies converted to sheet metal (#6748): their flat patterns. Such a
-    /// body is the folded sheet.
-    pub surface_sheets: Vec<crate::SurfaceSheet>,
+    /// body is the folded sheet. Shared between states, as the sketches are: a feature that does
+    /// not change a sheet keeps it as it was.
+    pub surface_sheets: crate::SurfaceSheets,
     /// Construction planes, axes and points as evaluated (by feature).
     pub construct: Vec<crate::construct::Construct>,
     /// Frame members as made and trimmed so far (`frame.member`, `frame.trim`).
@@ -3473,11 +3474,13 @@ impl ModelState {
             self.bodies.iter().filter(|b| !solids.contains(&b.body)).map(|b| if b.bytes > 0 { b.bytes } else { b.body.retained_bytes() }).sum();
         let kept: std::collections::HashSet<*const SolvedSketch> = before.sketches.iter().map(Arc::as_ptr).collect();
         let sketches: usize = self.sketches.iter().filter(|s| !kept.contains(&Arc::as_ptr(s))).map(|s| s.retained_bytes()).sum();
-        // A state holds its sheets made from surfaces as it holds its threads, a copy of its own:
-        // each is charged.
+        // Its sheets made from surfaces are shared as its sketches are: those `before` holds are
+        // paid for.
+        let kept_sheets: std::collections::HashSet<*const crate::SurfaceSheet> = before.surface_sheets.shared().map(Arc::as_ptr).collect();
+        let sheets = self.surface_sheets.shared().filter(|s| !kept_sheets.contains(&Arc::as_ptr(s))).count();
         bodies
             + sketches
-            + self.surface_sheets.len() * 4096
+            + sheets * 4096
             + self.threads.len() * 192
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
@@ -3922,6 +3925,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Emboss { face: None, .. }) {
+        // Saved embosses with no picked face predating their profiles meeting a body of another,
+        // moved component where it is shown rebuild once.
+        "emboss-tools-where-shown".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetRecognize { .. }) {
         // Saved sheet-metal recognitions predating profile areas and centres summed about a
         // point of the loop (#29898) rebuild once.
@@ -4028,6 +4036,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved lofts through a section of another component, read in the loft's own frame
         // before #26197, rebuild once.
         "loft-section-frame-26197".hash(&mut h);
+    }
+    if matches!(
+        &f.kind,
+        FeatureKind::Sweep { path_body: Some(_), .. }
+            | FeatureKind::SurfaceSweep { path_body: Some(_), .. }
+            | FeatureKind::Pipe { path_body: Some(_), .. }
+            | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_body: Some(_), .. }, .. }
+    ) {
+        // Saved features along a body's edges, which read a body of another, moved component
+        // where it is modelled rather than where it is shown, rebuild once (#31386).
+        "edge-path-shown-frame-31386".hash(&mut h);
     }
     // A sketch on a face reads its projection again from a piece of its face, or makes it again
     // from an outline it cannot be matched to, only while nothing outside it names its curves,
@@ -8304,8 +8323,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
     }
     match &f.kind {
+        // A path along a body's edges is read where that body is placed relative to the feature.
         FeatureKind::Sweep { sketch, path_sketch, path, path_body, rails, .. } => {
-            if path_body.is_none() {
+            if let Some(body) = path_body {
+                reads.placed_body(st, &body.0);
+                read_mapped_sketch(&mut reads, sketch.0);
+            } else {
                 read_mapped_sketch(&mut reads, path_sketch.0);
                 for entry in path {
                     read_mapped_sketch(&mut reads, entry.split(*path_sketch).0.0);
@@ -8317,7 +8340,10 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             }
         }
         FeatureKind::SurfaceSweep { sketch, path_sketch, path_body, rails, .. } => {
-            if path_body.is_none() {
+            if let Some(body) = path_body {
+                reads.placed_body(st, &body.0);
+                read_mapped_sketch(&mut reads, sketch.0);
+            } else {
                 read_mapped_sketch(&mut reads, path_sketch.0);
                 read_mapped_sketch(&mut reads, sketch.0);
             }
@@ -8325,8 +8351,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 read_mapped_sketch(&mut reads, sketch.0);
             }
         }
-        FeatureKind::Pipe { path_sketch, .. } | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_sketch, .. }, .. } => {
+        FeatureKind::Pipe { path_sketch, path_body, .. }
+        | FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_sketch, path_body, .. }, .. } => {
             read_mapped_sketch(&mut reads, path_sketch.0);
+            if let Some(body) = path_body {
+                reads.placed_body(st, &body.0);
+            }
         }
         FeatureKind::FrameMember { path_sketch: Some(p), .. } => {
             read_mapped_sketch(&mut reads, p.0);
@@ -8672,6 +8702,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         FeatureKind::Rib { sketch, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
             reads.drawn_targets(st, f);
+        }
+        // And an emboss with no picked face, whose tools are built where its sketch is drawn. It
+        // keeps its targets in its own kind, not in `feature_op`, so they are read from there.
+        FeatureKind::Emboss { sketch, face: None, targets, .. } => {
+            frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
+            match st {
+                Some(st) => reads.targets(st, f, &crate::plain(targets)),
+                None => reads.all = true,
+            }
         }
         FeatureKind::FramePlate { plane, .. } => {
             if let Some(anchor) = crate::face_anchor::plane_face_anchor(plane) {
@@ -12885,9 +12924,7 @@ fn absorb_sheet_cuts(
         if let Some(b) = after.bodies.iter_mut().find(|b| b.name == sk.body) {
             more::replace_traced_sheet_body(b, built, lineage, &sk.frames);
         }
-        if let Some(slot) = after.surface_sheets.get_mut(i) {
-            *slot = sk;
-        }
+        after.surface_sheets.set(i, sk);
     }
     note_press_in_hardware(doc, before, after, f, warning);
     Ok(())
@@ -12921,7 +12958,9 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
         }
     };
     let length = hardware.length.as_ref().and_then(|e| doc.eval(e, Kind::Length).ok());
-    for sk in after.surface_sheets.iter_mut() {
+    // Only a sheet the feature cut is changed (copied, when another state shares it).
+    for i in 0..after.surface_sheets.len() {
+        let Some(sk) = after.surface_sheets.get(i) else { continue };
         let old = before.surface_sheets.iter().find(|b| b.body == sk.body);
         if old.is_some_and(|o| o.regions == sk.regions) {
             continue;
@@ -12930,7 +12969,9 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
             append_warning(warning, note);
         }
         let marks = crate::sheet_hardware::marks(old, sk, f.id, hardware, length);
-        sk.hardware.extend(marks);
+        if let Some(sk) = after.surface_sheets.get_mut(i) {
+            sk.hardware.extend(marks);
+        }
     }
 }
 
@@ -12984,10 +13025,15 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     ) {
         return;
     }
-    for sk in after.surface_sheets.iter_mut() {
+    // Every feature comes here: a sheet is changed (copied, when another state shares it) only
+    // when its mark is cleared.
+    for i in 0..after.surface_sheets.len() {
+        let Some(sk) = after.surface_sheets.get(i) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
         if old.altered_by.is_some()
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
+            && sk.altered_by.is_some()
+            && let Some(sk) = after.surface_sheets.get_mut(i)
             && let Some(lost) = sk.altered_by.take()
         {
             append_warning(
@@ -21432,10 +21478,14 @@ fn feature_tools_with_constructor(
             let ss = require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
             if let Some(body) = path_body {
+                // The profile joins the path where both are shown: in the feature's frame, as
+                // `edge_path_segments` reads the path's body (#31386).
+                let profile = sketch_in_feature_frame(doc, ss, f.component)?;
+                let ss = &profile;
                 let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
                 let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
                 let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
-                let segs = edge_path_segments(st, body, path_edges, start, Some(&ss.plane))?;
+                let segs = edge_path_segments(doc, st, f.component, body, path_edges, start, Some(&ss.plane))?;
                 let path_start = segs.first().map(kernel::PathSeg::start).unwrap_or(start);
                 let rails = rail_polylines(doc, st, rails, f.component, path_start)?;
                 let ctl = sweep_control(vals, orientation, twist, scale, rails, *rail_fit)?;
@@ -21484,7 +21534,7 @@ fn feature_tools_with_constructor(
             // The path is a chain of a body's edges (#16084), in the chain's own order, or the
             // curves of a sketch.
             let segs = match path_body {
-                Some(body) => edge_path_segments(st, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
+                Some(body) => edge_path_segments(doc, st, f.component, body, path_edges, Vec3::new(f64::NAN, f64::NAN, f64::NAN), None)?,
                 None => {
                     let ps = require_sketch(doc, st, path_sketch.0, "sketch")?;
                     let mapped = path_in_frame(doc, ps, f.component)?;
@@ -21985,13 +22035,27 @@ fn path_segments(ps: &SolvedSketch, ids: &[String], start: Vec3) -> Result<Vec<k
 /// closed chain begins at the profile instead: the edge the profile's plane crosses there
 /// split in two, the chain rejoined from that point.
 pub(crate) fn edge_path_segments(
+    doc: &Document,
     st: &ModelState,
+    comp: u64,
     body: &crate::BodyName,
     edges: &[crate::Position],
     start: Vec3,
     profile: Option<&Plane>,
 ) -> Result<Vec<kernel::PathSeg>> {
-    let Some(b) = st.body(&body.0) else { return Err(DocError::Unknown(format!("body `{body}`"))) };
+    let Some(found) = st.body(&body.0) else { return Err(DocError::Unknown(format!("body `{body}`"))) };
+    // The edges are picked, and the path is followed, in the frame of the feature's component
+    // `comp`: a body of another component, moved or turned, is read where it is shown.
+    let frame = doc.component_transform(comp);
+    let inv = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {comp}'s frame cannot be inverted")))?;
+    let m = body_frame_in(doc, comp, &frame, &inv, &[], found);
+    let placed;
+    let b = if crate::is_identity(&m) {
+        found
+    } else {
+        placed = st.body_in_frame(found, &m)?;
+        &placed
+    };
     let points: Vec<Vec3> = crate::plain(edges);
     if points.is_empty() {
         return Err(DocError::Invalid("the path needs at least one edge".into()));
@@ -24389,7 +24453,7 @@ fn source_pattern_transforms(
             let (mut segs, normal) = match path_body {
                 Some(body) => {
                     let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
-                    let segs = kernel::PathSeg::flattened(&edge_path_segments(st, body, path_edges, start, None)?);
+                    let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, start, None)?);
                     let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
@@ -31588,8 +31652,10 @@ fn eval_feature_kind(
                             thread.body.clone_from(name);
                         }
                     }
-                    for sheet in &mut st.surface_sheets {
-                        if let Some(name) = renamed.get(&sheet.body) {
+                    for i in 0..st.surface_sheets.len() {
+                        if let Some(name) = st.surface_sheets.get(i).and_then(|sheet| renamed.get(&sheet.body))
+                            && let Some(sheet) = st.surface_sheets.get_mut(i)
+                        {
                             sheet.body.clone_from(name);
                         }
                     }
@@ -33462,13 +33528,17 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
 
 /// The component whose frame a feature's drawn tools are made in: its own for a feature with
 /// drawn tools (see [`drawn_tools_change_bodies`]), and its sketch's for a hole at sketch points,
-/// whose points are kept in that sketch's frame (#17623), and for a rib (#17655). `None` for every other feature: a hole
+/// whose points are kept in that sketch's frame (#17623), for a rib (#17655) and for an Emboss
+/// with no picked face. `None` for every other feature: a hole
 /// at a picked position is kept in the frame of the body it was picked on. A free position is in
 /// the hole feature's own frame.
 fn tools_component(doc: &Document, f: &Feature) -> Option<u64> {
     match &f.kind {
         FeatureKind::Hole { points: Some(sp), .. } => doc.feature(sp.sketch.0).map(|s| s.component),
         FeatureKind::Rib { sketch, .. } => doc.feature(sketch.0).map(|s| s.component),
+        // An Emboss with no picked face raises its profiles from its sketch's plane, in that
+        // sketch's frame; one on a picked face places them on the face itself.
+        FeatureKind::Emboss { sketch, face: None, .. } => doc.feature(sketch.0).map(|s| s.component),
         kind if drawn_tools_change_bodies(kind) => Some(f.component),
         _ => None,
     }

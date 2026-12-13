@@ -3996,6 +3996,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
+                reach: [None, None],
             };
             let paper = crate::drawing_dimension_paper::paper_group(
                 &dimension,

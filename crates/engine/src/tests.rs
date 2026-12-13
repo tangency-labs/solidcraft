@@ -290,6 +290,25 @@ pub(crate) mod doc_copies {
     }
 }
 
+/// How many times this thread worked out a drawing view's hardware holes rather than reusing the list
+/// (`drawing_hardware_callout::holes`), for the perf tests.
+pub(crate) mod hardware_holes_read {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The count since the last call.
+    pub fn take() -> usize {
+        COUNT.with(|c| c.replace(0))
+    }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
         Ok(v) => v,
@@ -13874,11 +13893,11 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
 
-pub(crate) fn w23_sheet_of(s: &Session) -> String {
+pub(crate) fn sheet_of(s: &Session) -> String {
     solidcraft_doc::ids::encode(s.drawing("test").unwrap().sheets[0].id)
 }
 
-pub(crate) fn w23_id_of(reply: &Value) -> u64 {
+pub(crate) fn id_of(reply: &Value) -> u64 {
     solidcraft_doc::ids::decode(reply["table"].as_str().unwrap()).unwrap()
 }
 

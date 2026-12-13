@@ -1266,6 +1266,13 @@ fn build_to(
             *body = Some(BodyName(name));
         }
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, frozen_faces)?;
+        // The copy asks for its own bodies' names: asking for its source's, it took them from the
+        // source wherever a configuration suppresses the source and not the copy.
+        for name in f.requested_body_names.iter_mut().chain(&mut f.requested_kept_names) {
+            if let Some(copy) = bodies.get(name.as_str()) {
+                name.clone_from(copy);
+            }
+        }
         if f.profile_frame.is_some()
             && let Some(old_sketch) = old.kind.constructor_profile_sketch()
             && features.contains_key(&old_sketch)
