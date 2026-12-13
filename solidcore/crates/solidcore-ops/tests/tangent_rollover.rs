@@ -6965,6 +6965,47 @@ mod strip_step {
         supports
     }
 
+    /// A second value of the definition's volume for own1 with chain A alone below its event
+    /// (r < 1.5), worked out another way than the other expected values: the body less the set
+    /// of its points no ball reaches, `(x - (15 - r))^2 + (r - t)^2 >= r^2` with `t` the depth
+    /// under the side, integrated in closed form across the strip and the slant and by Gauss's
+    /// rule along the ball's angle.
+    fn own1_chain_a_alone(r: f64) -> f64 {
+        const NODES: [(f64, f64); 5] = [
+            (0.0, 0.568_888_888_888_888_9),
+            (-0.538_469_310_105_683_1, 0.478_628_670_499_366_47),
+            (0.538_469_310_105_683_1, 0.478_628_670_499_366_47),
+            (-0.906_179_845_938_664, 0.236_926_885_056_189_08),
+            (0.906_179_845_938_664, 0.236_926_885_056_189_08),
+        ];
+        let (rs, a_t) = (OWN1.rs, OWN1.a_t());
+        let strip = |th: f64| {
+            let (t, c) = (r * (1.0 - det::cos(th)), r - r * det::sin(th));
+            let rho = rs - t;
+            let split = det::asin((OWN1.z_split - OWN1.z_c) / rho);
+            let k = (r - 1.5) - r * det::sin(th);
+            let top = det::asin(k / rho);
+            let v = c * rho * (split - a_t)
+                + rho * (k * (top - split) + rho * (det::cos(top) - det::cos(split)));
+            v * r * det::sin(th)
+        };
+        let slant = |th: f64| {
+            let (t, c) = (r * (1.0 - det::cos(th)), r - r * det::sin(th));
+            c * (13.0 / 12.0) * (24.0 + 5.0 * t / 13.0) * r * det::sin(th)
+        };
+        let pieces = 64_u32;
+        let width = std::f64::consts::FRAC_PI_2 / f64::from(pieces);
+        let mut removed = 0.0;
+        for i in 0..pieces {
+            let mid = (f64::from(i) + 0.5) * width;
+            for (x, w) in NODES {
+                let th = mid + 0.5 * width * x;
+                removed += w * (strip(th) + slant(th)) * 0.5 * width;
+            }
+        }
+        OWN1.v0 - removed
+    }
+
     /// One control: a radius below the chain's event, which main builds as the definition.
     fn control(what: &str, part: &Part, side: Side, mask: u8, r: f64, volume: f64) -> Body {
         let made = round(part, side, mask, ORDER, None, r).unwrap();
@@ -7001,25 +7042,32 @@ mod strip_step {
             Side::Convex,
             B,
             0.4,
-            30299.732815931806,
+            30299.732815758973,
         );
         assert_definition(
             "own1 B 0.4",
             &made,
             Side::Convex,
-            30299.732815931806,
+            30299.732815758973,
             1e-5,
             &[
                 [15.0, 19.83364996058, 31.0],
                 [15.0, 20.115961231851, 30.298859793087],
             ],
         );
-        let made = control("own1 B 0.5", &OWN1, Side::Convex, B, 0.5, 30299.57851316695);
+        let made = control(
+            "own1 B 0.5",
+            &OWN1,
+            Side::Convex,
+            B,
+            0.5,
+            30299.578513034678,
+        );
         assert_definition(
             "own1 B 0.5",
             &made,
             Side::Convex,
-            30299.57851316695,
+            30299.578513034678,
             1e-5,
             &[
                 [15.0, 19.706517311655, 31.0],
@@ -7030,20 +7078,24 @@ mod strip_step {
             no_gouge("own1 B 0.5", &OWN1, Side::Convex, B, 0.5, &made),
             [Support::Wall, Support::Strip]
         );
-        control(
-            "own1 A 1.0",
+        control("own1 A 1.0", &OWN1, Side::Convex, A, 1.0, 30294.14465686143);
+        for (r, volume) in [(1.0, 30294.14465686143), (1.4, 30288.484719383185)] {
+            let closed = own1_chain_a_alone(r);
+            assert!((closed - volume).abs() <= 1e-9, "own1 A {r}: {closed}");
+        }
+        let made = control(
+            "own1 A 1.4",
             &OWN1,
             Side::Convex,
             A,
-            1.0,
-            30294.144657649857,
+            1.4,
+            30288.484719383185,
         );
-        let made = control("own1 A 1.4", &OWN1, Side::Convex, A, 1.4, 30288.4847215371);
         assert_definition(
             "own1 A 1.4",
             &made,
             Side::Convex,
-            30288.4847215371,
+            30288.484719383185,
             1e-5,
             &[[13.6, 20.499230723709, 32.4]],
         );
@@ -7057,23 +7109,16 @@ mod strip_step {
             Side::Convex,
             B,
             0.5,
-            24083.410558955704,
+            24083.410558250784,
         );
-        control(
-            "own2 A 0.8",
-            &OWN2,
-            Side::Convex,
-            A,
-            0.8,
-            24078.573920322386,
-        );
+        control("own2 A 0.8", &OWN2, Side::Convex, A, 0.8, 24078.57391983099);
         control(
             "own1 cove B 0.9",
             &OWN1,
             Side::Cove,
             B,
             0.9,
-            30298.883993968026,
+            30298.88399340066,
         );
         control(
             "own1 cove A 1.0",
@@ -7081,7 +7126,7 @@ mod strip_step {
             Side::Cove,
             A,
             1.0,
-            30294.14643199696,
+            30294.146431210425,
         );
     }
 
@@ -7123,7 +7168,7 @@ mod strip_step {
         PastTheEdge {
             what: "own1 B 1.0",
             r: 1.0,
-            volume: 30298.215700718443,
+            volume: 30298.21569809753,
             vertices: &[
                 [15.0, 19.038705507839, 31.0],
                 [15.0, 19.667154605421, 29.201171053012],
@@ -7134,7 +7179,7 @@ mod strip_step {
         PastTheEdge {
             what: "own1 B 2.0",
             r: 2.0,
-            volume: 30291.95153258497,
+            volume: 30291.951511616862,
             // Q, R, the feet at W|U, the feet at L|P, the far end
             vertices: &[
                 [15.0, 17.66074434901121, 31.0],
@@ -7153,7 +7198,7 @@ mod strip_step {
         PastTheEdge {
             what: "own2 B 1.5",
             r: 1.5,
-            volume: 24077.251249034336,
+            volume: 24077.251231077676,
             vertices: &[
                 [16.0, 18.725, 29.0],
                 [17.681818181818, 18.472727272727, 24.963636363636],
@@ -7162,7 +7207,7 @@ mod strip_step {
         PastTheEdge {
             what: "own2 B 2.5",
             r: 2.5,
-            volume: 24059.447450446747,
+            volume: 24059.447367335586,
             vertices: &[
                 [16.0, 16.875, 29.0],
                 [18.80303030303, 16.454545454545, 22.272727272727],
@@ -7183,7 +7228,7 @@ mod strip_step {
         let what = format!("{} {side:?} {order:?} {turn:?}", case.what);
         let made =
             round(part, side, B, order, turn, case.r).unwrap_or_else(|e| panic!("{what}: {e:?}"));
-        assert_definition(&what, &made, side, case.volume, VOLUME, case.vertices);
+        assert_definition(&what, &made, side, case.volume, 1e-5, case.vertices);
         assert_eq!(
             no_gouge(&what, part, side, B, case.r, &made),
             supports,
@@ -7191,14 +7236,6 @@ mod strip_step {
         );
     }
 
-    /// The volume's tolerance past the event. The bodies have every vertex of the definition
-    /// within 1e-9, every sampled point of the round on a ball of the definition within 1e-9
-    /// and every edge within 1e-9 of its faces, yet the kernel's volume is below the
-    /// definition's by 2.6e-6 (own1 at 1.0), 2.1e-5 (own1 at 2.0), 1.8e-5 (own2 at 1.5) and
-    /// 8.3e-5 (own2 at 2.5). Main's own single-chain bodies are below it the same way (1.3e-7
-    /// at own1 B 0.5, 2.2e-6 at own1 A 1.4); its two-chain bodies, which are not cut by the
-    /// merge, are within 1e-8.
-    const VOLUME: f64 = 1e-4;
     const SPLIT: [Support; 4] = [
         Support::Wall,
         Support::Strip,
@@ -7268,6 +7305,41 @@ mod strip_step {
                 "own1 {mask:04b} {r}: {:?}",
                 got.err()
             );
+        }
+    }
+
+    /// A chain past its event and an ordinary round far from it in one call are the two rounds
+    /// made apart: the volume is the two volumes less the part's, whichever is picked first.
+    /// (The end past the smooth edge is cut by the merge of the whole call's sheet with the
+    /// body, which the far round then goes through too.)
+    #[test]
+    fn a_round_past_a_smooth_edge_and_a_far_round_in_one_call_are_the_two_apart() {
+        fixes();
+        for (what, part, case, far) in [
+            ("own1", &OWN1, &OWN1_B[1], [-15.0, 0.0, 6.0]),
+            ("own1u", &OWN1U, &OWN1_B[1], [-15.0, 0.0, 6.0]),
+            ("own2", &OWN2, &OWN2_B[1], [-16.0, 0.0, 11.0]),
+            ("own2u", &OWN2U, &OWN2_B[1], [-16.0, 0.0, 11.0]),
+        ] {
+            let alone = body(part, Side::Convex);
+            let edge = edge_at(&alone, far);
+            blend(&alone, Blend::Round, &[edge], &[1.0], &[], Corners::Filled).unwrap();
+            let expected = case.volume + alone.volume(1e-12).unwrap() - part.v0;
+            for far_first in [false, true] {
+                let what = format!("{what} {} far first: {far_first}", case.r);
+                let made = body(part, Side::Convex);
+                let picks = part.picks();
+                let (b0, b1) = (edge_at(&made, picks[0]), edge_at(&made, picks[1]));
+                let edge = edge_at(&made, far);
+                let (edges, sizes) = if far_first {
+                    ([edge, b0, b1], [1.0, case.r, case.r])
+                } else {
+                    ([b0, b1, edge], [case.r, case.r, 1.0])
+                };
+                blend(&made, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_definition(&what, &made, Side::Convex, expected, 1e-5, case.vertices);
+            }
         }
     }
 
