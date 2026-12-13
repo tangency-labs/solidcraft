@@ -59,6 +59,14 @@ pub(crate) mod displayed;
 pub(crate) mod light;
 #[path = "render_workspace_live.rs"]
 pub(crate) mod live;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "render_workspace_penumbra.rs"]
+mod penumbra;
+
+fn is_gpu_image_executor(id: &str) -> bool {
+    id == "gpu-path" || id == solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID
+}
+
 #[path = "render_workspace_prepare.rs"]
 pub(crate) mod prepare;
 
@@ -141,6 +149,10 @@ pub struct State {
     pending_setup: Option<PathFactory>,
     pub host: Option<ExecutorDescriptor>,
     pub path_host: PathHost,
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra_host: PathHost,
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra_manual: bool,
     /// How long the last path tracer setup took, in seconds, per viewport adapter
     /// ([`adapter_key`]); kept in the preferences to estimate the next one.
     pub setup_seconds: std::collections::BTreeMap<String, f64>,
@@ -195,6 +207,7 @@ pub struct State {
 /// Provisional pixels are never an export source and never replace the retained final image.
 struct PreviewImage {
     info: PreviewInfo,
+    sensor_size: [u32; 2],
     image: Result<egui::TextureHandle, String>,
 }
 
@@ -213,6 +226,13 @@ struct DisplayImage<'a> {
     info: &'a solidcraft_engine::render::job::FrameInfo,
     image: &'a Result<egui::TextureHandle, String>,
     preview: Option<&'a PreviewInfo>,
+    sensor_size: [u32; 2],
+}
+
+impl<'a> DisplayImage<'a> {
+    fn final_image(info: &'a solidcraft_engine::render::job::FrameInfo, image: &'a Result<egui::TextureHandle, String>) -> Self {
+        Self { info, image, preview: None, sensor_size: [info.width, info.height] }
+    }
 }
 
 /// Application-wide setup, retained across document changes. The worker owns a
@@ -603,6 +623,10 @@ impl Default for State {
             thumbnails: Default::default(),
             host: None,
             path_host: PathHost::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            penumbra_host: PathHost::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            penumbra_manual: false,
             pending_setup: None,
             setup_seconds: Default::default(),
             setup_key: None,
@@ -1010,6 +1034,8 @@ pub(crate) fn apply_memory_policy(app: &SolveApp) {
 
 pub fn sync_backend(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
+    penumbra::sync(app);
+    #[cfg(not(target_arch = "wasm32"))]
     if wants_path_host(app) {
         app.render_workspace.start_deferred_path_host();
     }
@@ -1047,6 +1073,10 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if let Some(image) = app.render_workspace.clipboard_image.take() {
         ctx.copy_image(image);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(app.render_workspace.penumbra_host, PathHost::Preparing(..)) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     if matches!(app.render_workspace.path_host, PathHost::Preparing(..)) {
         // Poll even in Design or an idle window, without continuously redrawing.
@@ -1111,6 +1141,8 @@ pub fn reset_document(app: &mut SolveApp) {
     let image_host = app.render_workspace.image_host.clone();
     let geometry_budget = app.render_workspace.geometry_budget;
     let path_host = std::mem::take(&mut app.render_workspace.path_host);
+    #[cfg(not(target_arch = "wasm32"))]
+    let penumbra_host = std::mem::take(&mut app.render_workspace.penumbra_host);
     let setup_seconds = std::mem::take(&mut app.render_workspace.setup_seconds);
     let setup_key = app.render_workspace.setup_key.take();
     let pending_setup = app.render_workspace.pending_setup.take();
@@ -1125,6 +1157,7 @@ pub fn reset_document(app: &mut SolveApp) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         // The running-setup marker is the application's, like the setup itself.
+        app.render_workspace.penumbra_host = penumbra_host;
         app.render_workspace.setup_marker = setup_marker;
         app.render_workspace.crashed_setup = crashed_setup;
     }
@@ -1402,6 +1435,8 @@ pub(crate) fn job_busy(app: &SolveApp) -> bool {
 }
 pub(crate) fn output_stage_tools(app: &mut SolveApp, ui: &mut egui::Ui) {
     inspector::stage_tools(app, ui);
+    #[cfg(not(target_arch = "wasm32"))]
+    penumbra::controls(app, ui);
 }
 
 pub(crate) fn job_ready(app: &SolveApp, id: &str) -> Result<(), String> {
@@ -2162,7 +2197,7 @@ fn cache_completed_image(app: &mut SolveApp, ctx: &egui::Context) {
                 return Ok(texture);
             }
             let captured = handle.status().map_err(|e| e.to_string())?;
-            let budget = if frame.info.executor.as_str() == "gpu-path" {
+            let budget = if is_gpu_image_executor(frame.info.executor.as_str()) {
                 solidcraft_engine::render::job::GPU_PATH_LIMITS
             } else {
                 captured_image_limits(&captured.request)
@@ -2195,7 +2230,7 @@ fn cache_denoise_mask(app: &mut SolveApp, ctx: &egui::Context) {
         let png = frame.denoise_mask_png().ok_or(tr!("render.denoise_mask_unavailable"))?;
         let mask = frame.denoise_mask_info().ok_or(tr!("render.denoise_mask_unavailable"))?;
         let captured = handle.status().map_err(|error| error.to_string())?;
-        let budget = if frame.info.executor.as_str() == "gpu-path" {
+        let budget = if is_gpu_image_executor(frame.info.executor.as_str()) {
             solidcraft_engine::render::job::GPU_PATH_LIMITS
         } else {
             captured_image_limits(&captured.request)
@@ -2222,14 +2257,19 @@ fn cache_denoise_mask(app: &mut SolveApp, ctx: &egui::Context) {
 fn displayed_image(app: &SolveApp) -> Option<DisplayImage<'_>> {
     let state = &app.render_workspace;
     if quality::mask_active(app) {
-        return Some(DisplayImage { info: state.denoise_mask_info.as_ref()?, image: &state.denoise_mask_image.as_ref()?.1, preview: None });
+        return Some(DisplayImage::final_image(state.denoise_mask_info.as_ref()?, &state.denoise_mask_image.as_ref()?.1));
     }
     if let Some(preview) = &state.preview_image
         && state.view.job == Some(preview.info.frame.job)
     {
-        return Some(DisplayImage { info: &preview.info.frame, image: &preview.image, preview: Some(&preview.info) });
+        return Some(DisplayImage {
+            info: &preview.info.frame,
+            image: &preview.image,
+            preview: Some(&preview.info),
+            sensor_size: preview.sensor_size,
+        });
     }
-    Some(DisplayImage { info: state.image_info.as_ref()?, image: &state.image.as_ref()?.1, preview: None })
+    Some(DisplayImage::final_image(state.image_info.as_ref()?, &state.image.as_ref()?.1))
 }
 
 fn captured_adaptive_preview(
@@ -2254,6 +2294,27 @@ fn captured_adaptive_preview(
     }
 }
 
+fn checkpoint_size_matches(executor: &str, mut sensor: [u32; 2], checkpoint: [u32; 2]) -> bool {
+    if sensor.contains(&0) || checkpoint.contains(&0) {
+        return false;
+    }
+    if checkpoint == sensor {
+        return true;
+    }
+    if executor != solidcraft_engine::render::EXPERIMENTAL_WAVEFRONT_V2_ID {
+        return false;
+    }
+    // Penumbra's tiled checkpoint covers the whole sensor, reduced by a
+    // shared power of two with integer rounding (including 1-pixel axes).
+    while sensor != [1, 1] {
+        sensor = sensor.map(|dimension| (dimension / 2).max(1));
+        if checkpoint == sensor {
+            return true;
+        }
+    }
+    false
+}
+
 fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewInfo, png: &[u8]) {
     if app.render_workspace.view.job != Some(info.frame.job) {
         return;
@@ -2266,19 +2327,23 @@ fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewIn
     {
         return;
     }
+    let checkpoint = [info.frame.width, info.frame.height];
+    let mut sensor_size = checkpoint;
     let result = (|| -> Result<egui::TextureHandle, String> {
         if info.frame_sequence == 0 || info.samples_per_pixel == 0 {
             return Err(tr!("render.error_provisional_identity").into());
         }
         let handle = app.session.render_job_handle(info.frame.job).map_err(|e| e.to_string())?;
         let captured = handle.status().map_err(|e| e.to_string())?;
-        if (info.frame.width, info.frame.height) != (captured.request.width, captured.request.height) {
-            return Err(tr!("render.error_checkpoint_dimensions").into());
-        }
         if info.frame.executor != captured.resolved.executor || info.frame.scene_generation != captured.scene_generation {
             return Err(tr!("render.error_provisional_identity").into());
         }
-        let limits = if info.frame.executor.as_str() == "gpu-path" {
+        let captured_size = [captured.request.width, captured.request.height];
+        if !checkpoint_size_matches(captured.resolved.executor.as_str(), captured_size, checkpoint) {
+            return Err(tr!("render.error_checkpoint_dimensions").into());
+        }
+        sensor_size = captured_size;
+        let limits = if is_gpu_image_executor(info.frame.executor.as_str()) {
             let target = captured.options.preview_target().map_err(|e| e.to_string())?;
             let adaptive =
                 solidcraft_engine::render::job::adaptive::AdaptivePreview::at(captured.options, info.samples_per_pixel).map_err(|e| e.to_string())?;
@@ -2309,7 +2374,7 @@ fn cache_preview_frame(app: &mut SolveApp, ctx: &egui::Context, info: &PreviewIn
         Ok(ctx.load_texture("sc_render_preview", image, egui::TextureOptions::LINEAR))
     })();
     // Cache errors by identity too: a malformed publication cannot decode on every repaint.
-    app.render_workspace.preview_image = Some(PreviewImage { info: info.clone(), image: result });
+    app.render_workspace.preview_image = Some(PreviewImage { info: info.clone(), sensor_size, image: result });
 }
 
 fn cache_preview_image(app: &mut SolveApp, ctx: &egui::Context) {
@@ -2491,9 +2556,8 @@ fn decode_render_image_filtered(
 }
 
 fn reduced_display(app: &SolveApp) -> bool {
-    displayed_image(app).is_some_and(|display| {
-        display.image.as_ref().is_ok_and(|texture| texture.size() != [display.info.width as usize, display.info.height as usize])
-    })
+    displayed_image(app)
+        .is_some_and(|display| display.image.as_ref().is_ok_and(|texture| texture.size() != display.sensor_size.map(|size| size as usize)))
 }
 
 /// The image has its own per-document orthographic camera. Shared navigation can temporarily
@@ -2657,7 +2721,7 @@ fn result_header(app: &mut SolveApp, ui: &mut egui::Ui) {
             .ok()
             .and_then(|handle| handle.status().ok())
             .map(|status| {
-                if preview.frame.executor.as_str() == "gpu-path" {
+                if is_gpu_image_executor(preview.frame.executor.as_str()) {
                     status.options.samples
                 } else {
                     status.request.raytrace.as_ref().and_then(|options| options.preview_target().ok()).unwrap_or(preview.samples_per_pixel)
@@ -2819,7 +2883,7 @@ fn update_host_result_camera(app: &mut SolveApp, ctx: &egui::Context, canvas: eg
     let size = if let Some(comparison) = &view.compare {
         view.retained.iter().find(|result| result.frame.job == comparison.reference).map(|result| [result.frame.width, result.frame.height])
     } else {
-        displayed_image(app).map(|display| [display.info.width, display.info.height])
+        displayed_image(app).map(|display| display.sensor_size)
     };
     let Some(size) = size else { return };
     let scale = view.result_scale;
@@ -2865,7 +2929,7 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut content = ui.new_child(egui::UiBuilder::new().max_rect(viewport).id_salt("render_result_content"));
     content.set_clip_rect(viewport.intersect(ui.clip_rect()));
     let ui = &mut content;
-    let Some(info) = displayed_image(app).map(|display| display.info.clone()) else {
+    let Some(size) = displayed_image(app).map(|display| display.sensor_size) else {
         let cached = if quality::mask_active(app) { &app.render_workspace.denoise_mask_image } else { &app.render_workspace.image };
         let message = match cached {
             Some((_, Err(error))) => error.clone(),
@@ -2902,7 +2966,6 @@ fn show_result(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.rect = Some(rect);
     crate::viewport::refresh_layout(app, ui.ctx());
     app.render_workspace.result_navigation = Some((rect, response, false));
-    let size = [info.width, info.height];
     let camera = app.render_workspace.view.result_camera;
     let mut image_rect = result_rect(camera, size, rect);
     if app.render_workspace.view.result_scale == ResultScale::Actual {
@@ -4209,6 +4272,11 @@ pub(crate) fn interactive_command_info(app: &SolveApp, command: &solidcraft_engi
         info.disabled_reason = app.panel_contextual_disabled_reason(action);
         info.enabled = info.disabled_reason.is_none();
         return info;
+    }
+    // Outside a sketch, Dimension dimensions on an annotation plane (RFC 0025).
+    if command.id == crate::model_gdt::DIMENSION && crate::model_gdt::dimensions_on_a_plane(app) {
+        info.enabled = true;
+        info.disabled_reason = None;
     }
     // A drawing tool on the SKETCH tab kept shown outside a sketch starts one (#7904).
     if crate::workspace::starts_a_sketch(app, command.id) {

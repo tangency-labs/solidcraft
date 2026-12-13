@@ -3,9 +3,10 @@
 //! faces, beads meeting at a vertex joined, and the refusals.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
+use solidcore::surface::procedural_blend::bead::half_circle_bound;
 use solidcore_ops::bead::{
-    beads, between_angle, inside_corners, meet_angle, meet_read, pair_angle, weld_among, weld_body,
-    Between, End, Joint, Meet, Placed, Run, Size,
+    beads, between_angle, inside_corners, legs_and_throat, meet_angle, meet_read, pair_angle,
+    weld_among, weld_body, BeadFace, Between, End, Joint, Meet, Placed, Run, Size,
 };
 use solidcore_ops::boolean::imprint;
 use solidcore_ops::boolean::union_all;
@@ -1548,4 +1549,404 @@ fn a_weld_between_two_parts_runs_on_across_a_split_face() {
             "{name}: a part changed"
         );
     }
+}
+
+/// `body` with the bottom edge of a block from z = 13 up (wider than the rod of radius 15 round
+/// x = y = 50) imprinted on it: the rod's side, a cylinder from z = 10, is split in two along the
+/// circle at z = 13, 3 mm above the rod's foot.
+fn rod_split_at_13(body: Body) -> Body {
+    let block = make_box([20.0, 20.0, 13.0], [60.0, 60.0, 100.0]).unwrap();
+    let (split, changed) = imprint(body, block).unwrap();
+    assert!(changed, "the imprint split no face");
+    split
+}
+
+/// The leg that fits of a leg refusal `got`.
+fn leg_fit<T>(got: Result<T, Error>, name: &str) -> f64 {
+    let Err(Error::TooLarge { size, kind, .. }) = got else {
+        panic!("{name}: {:?}", got.map(|_| "built"))
+    };
+    assert_eq!(kind, FitKind::Leg, "{name}");
+    size
+}
+
+/// The beads of legs `legs` round the foot of the rod of `part` (a rod of radius 15 round
+/// x = y = 50 standing on a plate at z = 10, as one part), the first leg up the rod, picked at
+/// (50, 65, 10) (off the rod's seam, where two edges of the foot meet).
+fn round_the_rod_s_foot(part: &Body, legs: [f64; 2]) -> Result<Vec<Body>, Error> {
+    let e = edge_at(part, [50.0, 65.0, 10.0]);
+    let faces = edge_faces_along(part, e, [0.0, 0.0, 1.0]).unwrap();
+    // the plate's top faces up, the rod's side sideways
+    let [side, top] = if faces[0].1 > faces[1].1 {
+        [faces[1].0, faces[0].0]
+    } else {
+        [faces[0].0, faces[1].0]
+    };
+    beads(
+        &[part],
+        &[Joint::Edge {
+            body: 0,
+            edge: e,
+            legs,
+            faces: Some([side, top]),
+        }],
+        0.0,
+    )
+}
+
+/// T362: a toe that crosses a split of a curved face runs on onto the next piece, as on a flat
+/// one (T205). A rod of radius 15 standing on a plate, as one part, its side split 3 mm above
+/// the foot: a bead of legs 6 round the foot runs up the rod past the split (a point at height
+/// 4 is inside it, one at 7 outside), and a leg along the rod past its whole side is refused
+/// with the leg that fits on the same part with its side whole, not the 3 mm piece.
+#[test]
+fn a_toe_across_a_split_curved_face_runs_on_onto_the_next_piece() {
+    let rod_on_plate = || {
+        let rod = solidcore_ops::make_cylinder([50.0, 50.0, 10.0], 15.0, 50.0).unwrap();
+        let plate = make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap();
+        union_all(vec![plate, rod]).unwrap()
+    };
+    let part = rod_split_at_13(rod_on_plate());
+    let before = part.to_smb(false).unwrap();
+    let got = round_the_rod_s_foot(&part, [LEG, LEG]).unwrap();
+    got[0].check_solid().unwrap();
+    let classes = got[0]
+        .classify_points(&[[50.0, 65.5, 14.0], [50.0, 65.5, 17.0]])
+        .unwrap();
+    assert_eq!(
+        classes.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+        [PointClass::Inside, PointClass::Outside]
+    );
+    let split = leg_fit(round_the_rod_s_foot(&part, [60.0, LEG]), "split");
+    let whole = leg_fit(round_the_rod_s_foot(&rod_on_plate(), [60.0, LEG]), "whole");
+    assert!(
+        split > 10.0 && (split - whole).abs() <= 1e-3,
+        "fits at {split}, {whole} on the whole side"
+    );
+    assert_eq!(part.to_smb(false).unwrap(), before, "the part changed");
+}
+
+/// T362 between two separate parts ([`weld_among`]): a rod of radius 15 standing on a plate, its
+/// side split 3 mm above the foot, the rod's side and the plate's top welded round the foot. The
+/// toe up the rod crosses the split onto the other piece: the bead is the ring of the triangle of
+/// legs 6 round the rod (Pappus), past the split. In place and with both parts turned by 37
+/// degrees about z and about (1, 2, 3) and read back from their records, where the pieces'
+/// surfaces may no longer be stored alike; neither part changes. In place, a leg along the rod
+/// past its whole side is refused with the leg that fits with the rod's side whole.
+#[test]
+fn a_weld_between_two_parts_runs_on_across_a_split_curved_face() {
+    let pappus = LEG * LEG / 2.0 * std::f64::consts::TAU * (15.0 + LEG / 3.0);
+    for (name, a, shift) in SPLIT_TURNS {
+        let at = |p: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|j| p[0] * a[0][j] + p[1] * a[1][j] + p[2] * a[2][j] + shift[j])
+        };
+        let new_rod = || solidcore_ops::make_cylinder([50.0, 50.0, 10.0], 15.0, 50.0).unwrap();
+        let rod = turned(&rod_split_at_13(new_rod()), a, shift);
+        let plate = turned(&make_box([0.0; 3], [100.0, 100.0, 10.0]).unwrap(), a, shift);
+        let (top, plate_order) = record_face_at(&plate, at([30.0, 50.0, 10.0]));
+        let before = [rod.to_smb(false).unwrap(), plate.to_smb(false).unwrap()];
+        // the rod's side at the foot and the plate's top welded, the first leg up the rod
+        let weld = |rod: &Body, legs: [f64; 2]| {
+            let (side, rod_order) = record_face_at(rod, at([65.0, 50.0, 11.0]));
+            let meet = Placed::Meet(Meet {
+                parts: [0, 1],
+                faces: [side, top],
+                size: Size::Legs(legs),
+            });
+            weld_among(
+                &[(rod, &rod_order), (&plate, &plate_order)],
+                &[meet],
+                0.0,
+                &[],
+                [End::Square; 2],
+            )
+        };
+        let bead = weld(&rod, [LEG, LEG]).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-9).unwrap();
+        assert!(
+            (v - pappus).abs() <= 1e-3 * pappus,
+            "{name}: {v} against {pappus}"
+        );
+        let got = bead
+            .classify_points(&[at([65.5, 50.0, 14.0]), at([65.5, 50.0, 17.0])])
+            .unwrap();
+        assert_eq!(
+            got.into_iter().map(Result::unwrap).collect::<Vec<_>>(),
+            [PointClass::Inside, PointClass::Outside],
+            "{name}"
+        );
+        // in place only: each refusal round the rod takes minutes (all three turns took 36 min)
+        if name == "in place" {
+            let split = leg_fit(weld(&rod, [60.0, LEG]), name);
+            let whole = leg_fit(weld(&turned(&new_rod(), a, shift), [60.0, LEG]), name);
+            assert!(
+                split > 10.0 && (split - whole).abs() <= 1e-3,
+                "{name}: fits at {split}, {whole} on the whole side"
+            );
+        }
+        assert_eq!(
+            [rod.to_smb(false).unwrap(), plate.to_smb(false).unwrap()],
+            before,
+            "{name}: a part changed"
+        );
+    }
+}
+
+/// A bead of two halves ([`BeadFace::Halves`]) along the tee's corner, through the foot blend
+/// (never the planar bead): the flat bead's triangle, plus the convex half's segment over its
+/// half-chord, less the concave half's.
+#[test]
+fn a_two_half_bead_adds_one_half_and_takes_the_other() {
+    let t = tee(0.0);
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let run = Run {
+        edge: e,
+        faces: None,
+        size: Size::Legs([LEG, LEG]),
+    };
+    let triangle = LEG * LEG / 2.0;
+    let half_chord = LEG * std::f64::consts::SQRT_2 / 2.0;
+    let signed = |h: f64| segment_area(half_chord, h).copysign(h);
+    for [a, b] in [[0.6, -0.3], [-0.3, 0.6], [0.5, -0.5]] {
+        let face = BeadFace::Halves([a, b]);
+        let bead = weld_body(&t, &order, &[run], face, &[], [End::Square; 2]).unwrap();
+        bead.check_solid().unwrap();
+        let v = bead.volume(1e-12).unwrap();
+        let want = (triangle + signed(a) + signed(b)) * LENGTH;
+        assert!((v - want).abs() <= 1e-6 * want, "{face:?}: {v} {want}");
+    }
+}
+
+/// Two beads of two halves in the inside corner at the foot of an L-shaped block on a plate:
+/// one body, and on each joint the convex half (`Halves([0.6, 0.0])`'s first) lies on the side
+/// of the face listed first, the plate's for one joint and the wall's for the other.
+#[test]
+fn two_half_beads_join_round_an_inside_corner_with_each_half_on_its_own_face() {
+    let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    let long = make_box([40.0, 40.0, 10.0], [20.0, 40.0, 20.0]).unwrap();
+    let wide = make_box([40.0, 40.0, 10.0], [40.0, 20.0, 20.0]).unwrap();
+    let part = union_all(vec![plate, long, wide]).unwrap();
+    // the walls' feet meet in the inside corner at (60, 60, 10)
+    let (a, order) = record_edge_at(&part, [60.0, 70.0, 10.0]);
+    let (b, _) = record_edge_at(&part, [70.0, 60.0, 10.0]);
+    let (floor, _) = record_face_at(&part, [90.0, 90.0, 10.0]);
+    let (wall_a, _) = record_face_at(&part, [60.0, 70.0, 20.0]);
+    let (wall_b, _) = record_face_at(&part, [70.0, 60.0, 20.0]);
+    let runs = [
+        Run {
+            edge: a,
+            faces: Some([floor, wall_a]),
+            size: Size::Legs([LEG, LEG]),
+        },
+        Run {
+            edge: b,
+            faces: Some([wall_b, floor]),
+            size: Size::Legs([LEG, LEG]),
+        },
+    ];
+    let face = BeadFace::Halves([0.6, 0.0]);
+    let bead = weld_body(&part, &order, &runs, face, &[], [End::Square; 2]).unwrap();
+    bead.check_solid().unwrap();
+    // in each joint's section: the floor's toe 6 out along the floor, the wall's 6 up it, the
+    // chord's middle at (3, 3) from the root; each half's middle stood 0.3 off its chord
+    // (inside the convex half's segment, outside the flat half)
+    let off = 0.3 / std::f64::consts::SQRT_2;
+    let (on_floor, on_wall) = ([4.5 + off, 1.5 + off], [1.5 + off, 4.5 + off]);
+    // joint a runs along y at x = 60, its bead toward +x; joint b along x at y = 60, toward +y
+    let at_a = |[out, up]: [f64; 2]| [60.0 + out, 70.0, 10.0 + up];
+    let at_b = |[out, up]: [f64; 2]| [70.0, 60.0 + out, 10.0 + up];
+    let probes = [at_a(on_floor), at_a(on_wall), at_b(on_wall), at_b(on_floor)];
+    let got: Vec<PointClass> = bead
+        .classify_points(&probes)
+        .unwrap()
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        got,
+        [
+            PointClass::Inside,
+            PointClass::Outside,
+            PointClass::Inside,
+            PointClass::Outside
+        ]
+    );
+}
+
+/// A half past its bound is refused naming that half ([`FitKind::SagittaFirstHalf`],
+/// [`FitKind::SagittaSecondHalf`]) with the height that fits it, a magnitude below the half's
+/// bound on its half-chord; a retry at it, the other half as asked, builds. The error says which
+/// half.
+#[test]
+#[allow(clippy::disallowed_methods)] // the bounds' closed forms
+fn a_two_half_bead_past_its_bound_names_the_half() {
+    let t = tee(0.0);
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let runs = [Run {
+        edge: e,
+        faces: None,
+        size: Size::Legs([LEG, LEG]),
+    }];
+    let square = [End::Square; 2];
+    // the half-chord 3 sqrt 2, the toes at 45 degrees: a concave half below a quarter of the
+    // chord times tan(22.5), a convex one below the capped half circle on its half-chord
+    let quarter = LEG * std::f64::consts::SQRT_2 / 4.0;
+    let capped = half_circle_bound(quarter * 2.0);
+    let concave = quarter * (std::f64::consts::PI / 8.0).tan();
+    for (face, kind, bound) in [
+        (
+            BeadFace::Halves([0.3, -5.0]),
+            FitKind::SagittaSecondHalf,
+            concave,
+        ),
+        (
+            BeadFace::Halves([-5.0, 0.3]),
+            FitKind::SagittaFirstHalf,
+            concave,
+        ),
+        // a little under the half circle is one piece's limit (its weight's floor): refused
+        // naming the half, and its retry at the fit builds
+        (
+            BeadFace::Halves([0.3, 20.0]),
+            FitKind::SagittaSecondHalf,
+            capped,
+        ),
+    ] {
+        let got = weld_body(&t, &order, &runs, face, &[], square);
+        let Err(
+            e @ Error::TooLarge {
+                size, kind: got, ..
+            },
+        ) = got
+        else {
+            panic!("{face:?}: {got:?}")
+        };
+        assert_eq!(got, kind, "{face:?}");
+        assert!(size > 0.0 && size <= bound, "{face:?}: {size} {bound}");
+        assert!(e.to_string().contains(kind.word()), "{face:?}: {e}");
+        let BeadFace::Halves([a, b]) = face else {
+            panic!("{face:?}")
+        };
+        let retry = match kind {
+            FitKind::SagittaFirstHalf => BeadFace::Halves([size.copysign(a), b]),
+            _ => BeadFace::Halves([a, size.copysign(b)]),
+        };
+        weld_body(&t, &order, &runs, retry, &[], square).unwrap();
+    }
+}
+
+/// Two beads of two halves round the outside corner at a block's foot on a plate, wrapped
+/// round it: one body, the halves split at the chord's middle in the wrap too (so the kink is
+/// an edge, and the body is sound), and along each side and halfway round the corner the
+/// convex half (`Halves([0.4, -0.2])`'s first) on the floor, the face listed first, and the
+/// concave half on the wall.
+#[test]
+fn two_half_beads_wrap_round_an_outside_corner_with_each_half_on_its_own_face() {
+    let plate = make_box([0.0, 0.0, 0.0], [100.0, 100.0, 10.0]).unwrap();
+    let block = make_box([40.0, 40.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    let part = union_all(vec![plate, block]).unwrap();
+    let (a, order) = record_edge_at(&part, [50.0, 40.0, 10.0]);
+    let (b, _) = record_edge_at(&part, [40.0, 50.0, 10.0]);
+    let (floor, _) = record_face_at(&part, [10.0, 10.0, 10.0]);
+    let (wall_a, _) = record_face_at(&part, [50.0, 40.0, 20.0]);
+    let (wall_b, _) = record_face_at(&part, [40.0, 50.0, 20.0]);
+    let run = |edge, wall| Run {
+        edge,
+        faces: Some([floor, wall]),
+        size: Size::Legs([LEG, LEG]),
+    };
+    let face = BeadFace::Halves([0.4, -0.2]);
+    let runs = [run(a, wall_a), run(b, wall_b)];
+    let bead = weld_body(&part, &order, &runs, face, &[], [End::Square; 2]).unwrap();
+    bead.check_solid().unwrap();
+    // in a section: the floor half's middle 0.2 off its chord (inside its convex segment), the
+    // wall half's middle on its chord (outside: the concave half dips 0.2 below it there)
+    let off = 0.2 / std::f64::consts::SQRT_2;
+    let (on_floor, on_wall) = ([4.5 + off, 1.5 + off], [1.5, 4.5]);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let sections: [&dyn Fn([f64; 2]) -> [f64; 3]; 3] = [
+        &|[out, up]| [50.0, 40.0 - out, 10.0 + up],
+        &|[out, up]| [40.0 - out, 50.0, 10.0 + up],
+        &|[out, up]| [40.0 - out * diagonal, 40.0 - out * diagonal, 10.0 + up],
+    ];
+    for (i, at) in sections.iter().enumerate() {
+        let got: Vec<PointClass> = bead
+            .classify_points(&[at(on_floor), at(on_wall)])
+            .unwrap()
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            got,
+            [PointClass::Inside, PointClass::Outside],
+            "section {i}"
+        );
+    }
+}
+
+/// Sized by its throat, a concave half past its bound is refused with a fit that holds at the
+/// same throat (#29353): the half's dip grows the throat's legs, so the kernel's fit at the legs
+/// it built (about 0.79 for a 3 mm throat and a 1.2 deep half: legs about 5.4) shrinks the legs
+/// to about 4.9, where about 0.72 fits, and would be refused again. The named fit is below that,
+/// and a retry at it, still sized by the throat, builds, for either half.
+#[test]
+fn a_concave_half_sized_by_its_throat_is_refused_with_a_fit_at_that_throat() {
+    let t = tee(0.0);
+    let (e, order) = record_edge_at(&t, [45.0, 50.0, 10.0]);
+    let runs = [Run {
+        edge: e,
+        faces: None,
+        size: Size::Throat(3.0),
+    }];
+    let square = [End::Square; 2];
+    for (face, kind) in [
+        (BeadFace::Halves([-1.2, 0.0]), FitKind::SagittaFirstHalf),
+        (BeadFace::Halves([0.2, -1.2]), FitKind::SagittaSecondHalf),
+    ] {
+        let got = weld_body(&t, &order, &runs, face, &[], square);
+        let Err(Error::TooLarge {
+            size, kind: got, ..
+        }) = got
+        else {
+            panic!("{face:?}: {got:?}")
+        };
+        assert_eq!(got, kind, "{face:?}");
+        assert!(size > 0.0 && size < 0.75, "{face:?}: {size}");
+        let BeadFace::Halves([a, b]) = face else {
+            panic!("{face:?}")
+        };
+        let retry = match kind {
+            FitKind::SagittaFirstHalf => BeadFace::Halves([-size, b]),
+            _ => BeadFace::Halves([a, -size]),
+        };
+        weld_body(&t, &order, &runs, retry, &[], square).unwrap();
+    }
+}
+
+/// [`legs_and_throat`] gives no sizes for halves the build refuses between two planes (#29353),
+/// as for an arc past its bound: 5 mm legs at 90 degrees take a 2 mm convex half on neither
+/// side (its half circle's bound there is about 1.68), by legs or by the throat of those legs,
+/// and take a 1 mm one.
+#[test]
+fn legs_and_throat_gives_no_sizes_for_a_half_past_its_bound() {
+    let right = std::f64::consts::FRAC_PI_2;
+    let throat = 5.0 / std::f64::consts::SQRT_2;
+    for face in [BeadFace::Halves([2.0, 0.0]), BeadFace::Halves([0.0, 2.0])] {
+        assert_eq!(
+            legs_and_throat(Size::Legs([5.0; 2]), right, face),
+            None,
+            "{face:?}"
+        );
+        assert_eq!(
+            legs_and_throat(Size::Throat(throat), right, face),
+            None,
+            "{face:?}"
+        );
+    }
+    let (legs, a) =
+        legs_and_throat(Size::Legs([5.0; 2]), right, BeadFace::Halves([1.0, 0.0])).unwrap();
+    assert_eq!(legs, [5.0; 2]);
+    assert!((a - throat).abs() <= 1e-12, "{a}");
+    assert!(legs_and_throat(Size::Throat(throat), right, BeadFace::Halves([1.0, 0.0])).is_some());
 }

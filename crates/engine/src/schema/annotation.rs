@@ -349,3 +349,114 @@ pub enum KindParam {
 pub struct ListResult {
     pub items: Vec<ItemResult>,
 }
+
+/// What `annotation.begin` takes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct BeginParams {
+    /// The annotation plane the tools put annotations on (none: the first tool picks one).
+    #[serde(default)]
+    pub plane: Option<u64>,
+}
+
+/// What `annotation.begin`, `annotation.finish` and `annotation.cancel` return.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ModeResult {
+    /// Whether Annotate mode is open now.
+    pub annotating: bool,
+    /// Its active annotation plane.
+    pub plane: Option<u64>,
+    /// The changes made in the mode that Finish kept as one step, or Cancel took back.
+    pub steps: usize,
+}
+
+/// What `annotation.check` takes.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct CheckParams {
+    /// Only this component's annotations (default: every component's).
+    #[serde(default)]
+    pub component: Option<u64>,
+}
+
+/// What a finding of `annotation.check` is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckKind {
+    /// What it references is gone from the model.
+    Lost,
+    /// Its name finds several faces or edges, and none is chosen.
+    Ambiguous,
+    /// A feature it depends on is suppressed or rolled back.
+    Suppressed,
+    /// A feature it depends on failed.
+    Failed,
+    /// It can't be worked out yet (for example on a placed component).
+    Unmeasurable,
+    /// A frame names a datum letter no datum feature of its component has.
+    MissingDatum,
+    /// A frame whose grammar its component's standard or its pick refuses.
+    InvalidFrame,
+    /// A datum feature whose letters another of its component has too.
+    DuplicateDatum,
+    /// A frame or datum feature on a face or edge of a body of another component.
+    OtherComponent,
+    /// A frame or datum feature on a plane dimension that measures no feature of size: a
+    /// location, a pitch, a length along an arc, or two faces that face the same way.
+    NotASize,
+}
+
+impl CheckKind {
+    pub const ALL: [CheckKind; 10] = [
+        CheckKind::Lost,
+        CheckKind::Ambiguous,
+        CheckKind::Suppressed,
+        CheckKind::Failed,
+        CheckKind::Unmeasurable,
+        CheckKind::MissingDatum,
+        CheckKind::InvalidFrame,
+        CheckKind::DuplicateDatum,
+        CheckKind::OtherComponent,
+        CheckKind::NotASize,
+    ];
+}
+
+/// The record a finding names.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckedRecord {
+    /// `plane`, `frame`, `datum`, `dimension` or `bend_note`.
+    pub kind: String,
+    /// Its id; a dimension's constraint id.
+    pub id: Value,
+}
+
+/// One thing `annotation.check` found.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckFinding {
+    pub kind: CheckKind,
+    pub object: CheckedRecord,
+    /// The plane it is on (none for a bend note on no plane).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
+    pub component: u64,
+    /// What is wrong.
+    pub why: String,
+    /// What fixes it, with the command that does it.
+    pub fix: String,
+}
+
+/// How many findings of one kind.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckCount {
+    pub kind: CheckKind,
+    pub count: usize,
+}
+
+/// What `annotation.check` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CheckResult {
+    pub findings: Vec<CheckFinding>,
+    pub counts: Vec<CheckCount>,
+}

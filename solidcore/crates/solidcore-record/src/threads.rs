@@ -92,6 +92,8 @@ pub enum ThreadItem {
     StiInch,
     /// `STI, metric`.
     StiMetric,
+    /// `Camera filter (ISO 1948)`: ISO 1948 / JIS B 7111 screw-in photographic filter threads.
+    CameraFilter,
     /// `Custom`: a thread off the standards' lists, `Custom <d>x<P>x<angle>` for a V or
     /// `Custom <symbol><d>x<P>`, in millimetres
     /// (`Custom 10x1.5x60`, `Custom Tr20x2.5`): a standard's profile at the diameter and pitch
