@@ -12,6 +12,7 @@ use super::{
     Result, SolverObject,
 };
 use crate::blend::fillet_executive::topology_changes::TopologyChangesAccess;
+use crate::blend::fillet_geom::p1::{FaceDomains, SplitHints};
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
 use crate::geom::attribute::ObjectKey;
 use crate::geom::extent3d::Extent3d;
@@ -275,7 +276,26 @@ pub struct TargetTopologyChanges<'a> {
     /// [`crate::query::face::p1::proved_face_box`]'s copy of the target, where the trims
     /// a face's classification can make are made (one per B-rep, as that function asks).
     split_box_scratch: Option<Brep>,
+    /// The split's faces' UV domains, worked out once for all its classifications (#6478).
+    domains: FaceDomains,
 }
+/// The split's kept face domains for its classifications: `None` in a test that turns
+/// them off ([`SPLIT_DOMAINS_OFF`]), to compare with working each one out per point.
+fn kept_domains(domains: &FaceDomains) -> Option<&FaceDomains> {
+    #[cfg(test)]
+    let off = SPLIT_DOMAINS_OFF.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let off = false;
+    (!off).then_some(domains)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Whether this thread's (a test's) splits work out each classification's face domains
+    /// afresh, as before #6478.
+    pub(crate) static SPLIT_DOMAINS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl<'a> TargetTopologyChanges<'a> {
     /// In a surface/surface fillet with a second base B-rep, the rail side whose base
     /// B-rep is this target (`target` is the second base B-rep for side 1). The other
@@ -340,6 +360,7 @@ impl<'a> TargetTopologyChanges<'a> {
             split_box: None,
             split_matches: None,
             split_box_scratch: None,
+            domains: FaceDomains::default(),
         })
     }
     /// A proved box holding every point of `face` within its face, edge and vertex
@@ -524,7 +545,10 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
             Some(new),
             self.target,
             self.corners,
-            new_face_box.as_ref(),
+            SplitHints {
+                new_face_box: new_face_box.as_ref(),
+                domains: kept_domains(&self.domains),
+            },
         );
         for (rail, face) in withheld {
             self.pseudo.fillet_edge_mut(rail)?.set_original_face(face);
@@ -559,7 +583,10 @@ impl TopologyChangesAccess<FilletObject> for TargetTopologyChanges<'_> {
             old,
             new,
             self.corners,
-            new_face_box.as_ref(),
+            SplitHints {
+                new_face_box: new_face_box.as_ref(),
+                domains: kept_domains(&self.domains),
+            },
         )
     }
 }

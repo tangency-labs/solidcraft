@@ -823,6 +823,53 @@ mod tests {
             assert_eq!(volume_batch, volume_one, "round {round}: the same volume");
         }
     }
+    /// A chamfer and a round of a plate with two holes, made with each split's face domains
+    /// kept for all its classifications and with each one worked out per point as before
+    /// (#6478): the same body and volume bits, with fewer domains worked out. The splits of the
+    /// top face classify several rails and corners each, so a split that keeps its domains
+    /// works out each face's once.
+    #[test]
+    fn keeping_a_splits_face_domains_gives_the_body_of_working_them_out_per_point() {
+        use crate::blend::fillet_executive::session::insertion::SPLIT_DOMAINS_OFF;
+        use crate::blend::fillet_geom::p1::FACE_TRIM_DOMAINS;
+        let made = |off: bool, round: bool| {
+            SPLIT_DOMAINS_OFF.with(|c| c.set(off));
+            FACE_TRIM_DOMAINS.with(|c| c.set(0));
+            let mut k = Kernel::default();
+            let mut body =
+                crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 60.0, 30.0, 5.0)
+                    .unwrap();
+            for x in [15.0, 45.0] {
+                let drill = crate::primitive::api_primitives::create_cylinder(
+                    &mut k,
+                    Vec3::new(x, 15.0, -1.0),
+                    5.0,
+                    7.0,
+                )
+                .unwrap();
+                body = crate::boolean::api_brep::boolean_difference(&mut k, body, drill).unwrap();
+            }
+            if round {
+                circular_fillet(&mut k, &mut body, 1.0).unwrap();
+            } else {
+                chamfer_fillet(&mut k, &mut body, 1.0).unwrap();
+            }
+            SPLIT_DOMAINS_OFF.with(|c| c.set(false));
+            crate::topology::integrity::check(&body).unwrap();
+            let worked_out = FACE_TRIM_DOMAINS.with(std::cell::Cell::get);
+            (shape(&body), volume(&k, &mut body).to_bits(), worked_out)
+        };
+        for round in [false, true] {
+            let (shape_each, volume_each, each) = made(true, round);
+            let (shape_kept, volume_kept, kept) = made(false, round);
+            assert!(
+                kept > 0 && kept < each,
+                "round {round}: kept domains work out fewer ({kept} against {each})"
+            );
+            assert_eq!(shape_kept, shape_each, "round {round}: the same body");
+            assert_eq!(volume_kept, volume_each, "round {round}: the same volume");
+        }
+    }
 
     /// #6478 review: the same comparison on a plate with a through hole, every edge chamfered
     /// and then, on a fresh plate, rounded. Its top and bottom faces each hold two loops (the

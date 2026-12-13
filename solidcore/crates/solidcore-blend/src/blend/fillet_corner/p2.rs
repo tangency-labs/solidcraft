@@ -96,11 +96,11 @@ use crate::blend::fillet_corner::p3::{
 use crate::blend::fillet_corner::topology::{corner_input, no_original_face, set_up};
 use crate::blend::fillet_custom_solver::SurfaceId;
 use crate::blend::fillet_executive::p3::{ErrorInfo, FilletExecutive};
-use crate::blend::fillet_geom::p1::FilletErrorType;
 use crate::blend::fillet_geom::p1::{
     FilStatus, FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletGeomId,
     FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType,
 };
+use crate::blend::fillet_geom::p1::{FilletErrorType, SplitHints};
 use crate::blend::fillet_geom::p2::{srf_srf_intersection, SrfSrfOptions};
 use crate::blend::fillet_geom::p4::set_edge_curve;
 use crate::blend::fillet_section::section::{GnSectionFsg, GN_DEFAULT_THUMBWEIGHT};
@@ -113,7 +113,6 @@ use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, FilletSetUp, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
-use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::SolutionObject;
 use crate::geom::vector2d::Point2;
@@ -274,7 +273,13 @@ impl FilletCorner {
         corners: &[FilletCorner],
     ) -> Result<()> {
         self.update_split_face_with_breps_apart_from(
-            k, pseudo, target, orig_face, split_face, corners, None,
+            k,
+            pseudo,
+            target,
+            orig_face,
+            split_face,
+            corners,
+            SplitHints::default(),
         )
     }
 
@@ -289,17 +294,10 @@ impl FilletCorner {
         orig_face: FaceId,
         split_face: FaceId,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         for &v in &self.vertices {
-            pseudo.update_split_face_apart_from(
-                k,
-                v,
-                target,
-                orig_face,
-                split_face,
-                new_face_box,
-            )?;
+            pseudo.update_split_face_apart_from(k, v, target, orig_face, split_face, split)?;
         }
         for &e in &self.edges {
             pseudo.update_edge_split_face_apart_from(
@@ -309,7 +307,7 @@ impl FilletCorner {
                 Some(split_face),
                 target,
                 corners,
-                new_face_box,
+                split,
             )?;
         }
         Ok(())
