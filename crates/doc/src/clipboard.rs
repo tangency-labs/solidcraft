@@ -354,6 +354,17 @@ fn remap_plane(
     Ok(())
 }
 
+/// A plane that lies on the features and bodies of a copied component (a canvas's), moved onto
+/// their copies: `ids` maps the feature ids and `bodies` the body names to the copy's.
+pub fn remap_plane_clone(
+    plane: &mut PlaneRef,
+    ids: &BTreeMap<u64, u64>,
+    bodies: &BTreeMap<String, String>,
+    placements: Option<&ClonePlacements<'_>>,
+) -> crate::Result<()> {
+    remap_plane(plane, ids, bodies, 0, PlacementRemap::Clone(placements), &BTreeMap::new(), &BTreeMap::new())
+}
+
 /// A plane attached to a face of body `old`, with the body's name `new` in it. `None` for any
 /// other plane.
 pub(crate) fn renamed_face_plane(plane: &PlaneRef, old: &str, new: &str) -> Option<PlaneRef> {
