@@ -3,7 +3,7 @@ use serde_json::json;
 
 use super::*;
 use crate::Services;
-use crate::dialogs::{apply_commands, face_sel, for_feature as edit_dialog};
+use crate::dialogs::{apply_commands, face_sel, face_sel_on, for_feature as edit_dialog};
 
 fn app_with(cmds: &[(&str, Value)]) -> SolveApp {
     let mut s = solidcraft_engine_app::session();
@@ -39,6 +39,63 @@ fn boss_from_a_face_pick() {
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].0, "timeline.redefine");
     assert_eq!(c[0].1["params"]["direction"], json!([0.0, 0.0, 1.0]));
+}
+
+/// Edit Feature on a boss whose ribs were given a count but no sizes (as a command or a script
+/// leaves them) keeps the boss's own sizes on OK. The dialog showed 1, 3 and 1 mm there, and OK
+/// wrote them in: a 10 mm boss's 1.5 mm ribs, 5 mm long and up to its top, became 1 mm thick,
+/// 3 mm long and 1 mm below it. A boss with no ribs still offers those sizes for new ribs.
+#[test]
+fn editing_a_boss_keeps_the_rib_sizes_it_left_to_the_boss() {
+    let mut app = app_with(&[
+        ("solid.box", json!({"length": 60, "width": 60, "height": 3})),
+        ("plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "hole_diameter": 4, "ribs": 4})),
+    ]);
+    let volume = |app: &mut SolveApp| app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut app);
+    let id = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    let p = &c[0].1["params"];
+    assert!(p.get("rib_thickness").is_none() && p.get("rib_length").is_none() && p.get("rib_offset").is_none(), "{p}");
+    run_all(&mut app, c);
+    assert!((volume(&mut app) - before).abs() < 1e-6, "OK changed the boss: {} mm³ before, {} after", before, volume(&mut app));
+    // A boss without ribs, or with a count of 0: adding them in Edit Feature starts from the
+    // dialog's sizes.
+    for ribs in [json!(null), json!(0)] {
+        let app = app_with(&[
+            ("solid.box", json!({"length": 60, "width": 60, "height": 3})),
+            ("plastic.boss", json!({"position": [30, 30, 3], "diameter": 10, "height": 12, "ribs": ribs})),
+        ]);
+        let id = app.session.doc.features.last().unwrap().id;
+        let e = edit_dialog(&app, id, None).unwrap();
+        assert!(
+            matches!(&e.kind, Kind::Plastic(Pl::Boss { rib_thickness, rib_length, rib_offset, .. })
+            if rib_thickness == "1 mm" && rib_length == "3 mm" && rib_offset == "1 mm"),
+            "ribs {ribs}"
+        );
+    }
+}
+
+/// Two bodies touching at the picked point: Edit Feature keeps the feature on the body it is on.
+#[test]
+fn edit_keeps_the_body_of_a_plastic_feature_where_two_bodies_touch() {
+    for tool in ["plastic.boss", "plastic.rest", "plastic.snap_fit"] {
+        let mut app = app_with(&[
+            ("solid.box", json!({"length": 60, "width": 60, "height": 3, "corner": [0, 0, 3], "body_name": "Lid", "operation": "new_body"})),
+            ("solid.box", json!({"length": 60, "width": 60, "height": 3, "body_name": "Base", "operation": "new_body"})),
+        ]);
+        app.session.selection = face_sel_on(&app.session, Some("Base"), Vec3::new(30.0, 30.0, 3.0)).into_iter().collect();
+        app.start(tool);
+        let c = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(c[0].1["body"], "Base", "{tool}");
+        run_all(&mut app, c);
+        app.dialog = None;
+        let id = app.session.doc.features.last().unwrap().id;
+        let e = edit_dialog(&app, id, None).unwrap();
+        let c = apply_commands(&app, &e).unwrap();
+        assert_eq!(c[0].1["params"]["body"], "Base", "{tool}");
+    }
 }
 
 /// Paint the same host used when the tool is opened from the application ribbon.
@@ -233,6 +290,36 @@ fn snap_fit_base_height_and_new_body_dialog() {
     let f = app.session.doc.features.last().unwrap().clone();
     let e = edit_dialog(&app, f.id, None).unwrap();
     assert!(matches!(&e.kind, Kind::Plastic(Pl::SnapFit { base_height, new_body, .. }) if base_height == "2 mm" && *new_body));
+}
+
+/// Edit Feature keeps a snap fit's catch direction when it is none of the four the dialog lists
+/// (a command or a script may give any direction across the face). OK sent the first listed one
+/// instead, so the catch turned from (1, 1, 0) to +X.
+#[test]
+fn editing_a_snap_fit_keeps_a_catch_direction_the_dialog_does_not_list() {
+    let mut app = app_with(&[
+        ("solid.box", json!({"length": 40, "width": 40, "height": 4})),
+        (
+            "plastic.snap_fit",
+            json!({"position": [20, 20, 4], "hook": [1, 1, 0], "length": 8, "thickness": 1.5, "width": 4, "catch_depth": 1, "catch_length": 2}),
+        ),
+    ]);
+    let id = app.session.doc.features.last().unwrap().id;
+    let e = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let hook: Vec<f64> = c[0].1["params"]["hook"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(hook.len() == 3 && (hook[0] - h).abs() < 1e-9 && (hook[1] - h).abs() < 1e-9 && hook[2].abs() < 1e-9, "{hook:?}");
+    run_all(&mut app, c);
+    let FeatureKind::SnapFit { hook, .. } = &app.session.doc.feature(id).unwrap().kind else { panic!("no snap fit") };
+    assert!(hook.0.dist(Vec3::new(h, h, 0.0)) < 1e-9, "{:?}", hook.0);
+    // A listed direction picked in the dialog still replaces it.
+    let mut e = edit_dialog(&app, id, None).unwrap();
+    if let Kind::Plastic(Pl::SnapFit { hook, .. }) = &mut e.kind {
+        *hook = 2;
+    }
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].1["params"]["hook"], json!([0.0, 1.0, 0.0]));
 }
 
 /// `shown_expr` adds the unit only to a bare number of a length or an angle.
