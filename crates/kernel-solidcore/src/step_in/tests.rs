@@ -11773,12 +11773,10 @@ fn step_import_keeps_numeric_part_numbers_and_revisions() {
 #[test]
 fn step_import_skips_an_oversized_identifier_for_a_valid_fallback() {
     let long = "x".repeat(5000);
-    let text = product_with_metadata()
-        .replace("PRODUCT('BR-1042',", "PRODUCT('Bracket',")
-        .replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", &format!("PRODUCT_DEFINITION('{long}','Wspornik',"));
+    let text = product_with_metadata().replace("PRODUCT('BR-1042',", &format!("PRODUCT('{long}',"));
     let imp = step_import(&text).unwrap();
     let root = imp.tree.first().expect("a root product");
-    assert_eq!(root.metadata.part_number, "Bracket", "the product id is the fallback");
+    assert_eq!(root.metadata.part_number, "R-77", "the drawing number is the fallback when the product id exceeds the metadata limit");
 }
 
 /// A tapered tube, radius 4 at z = 0 and 1 at z = 14, its wall one closed cubic B-spline surface
