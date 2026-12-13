@@ -2925,6 +2925,8 @@ pub fn run() -> eframe::Result {
             commands: false,
             design: false,
             view: false,
+            // As a guest SolidCraft keeps its own look until it takes a host's (feature `look`).
+            look: false,
         };
         craft_embed::eframe_guest::run(
             "SolidCraft",

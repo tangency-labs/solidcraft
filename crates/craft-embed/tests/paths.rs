@@ -736,6 +736,71 @@ fn the_uncovered_part_reaches_the_guest() {
     close(&mut host);
 }
 
+/// Paints its panel in the accent of the host's look once it has taken one (`BASE` before), and
+/// answers each look: refused when it has no accent.
+#[derive(Default)]
+struct LookApp {
+    accent: Option<egui::Color32>,
+}
+
+impl eframe::App for LookApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some((serial, look)) = craft_embed::look::take(ui.ctx()) {
+            let accent = look.colors.get("accent").and_then(|c| c.first()).and_then(|hex| {
+                let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok()?;
+                let [r, g, b, a] = v.to_be_bytes();
+                Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a))
+            });
+            craft_embed::look::answer(ui.ctx(), serial, accent.map(|_| ()).ok_or_else(|| "no accent".to_owned()));
+            self.accent = accent.or(self.accent);
+        }
+        ui.painter().rect_filled(ui.max_rect(), 0.0, self.accent.unwrap_or(BASE));
+    }
+}
+
+/// The host's look reaches the app, which draws with it and says so; the same look is not sent
+/// twice, and a look the app cannot take is answered with its reason.
+#[test]
+fn the_hosts_look_becomes_the_apps() {
+    if craft_embed::is_embedded() {
+        let options = craft_embed::eframe_guest::Options { look: true, ..Default::default() };
+        craft_embed::eframe_guest::run("LookApp", Vec::new(), options, Box::new(|_| Ok(Box::new(LookApp::default())))).expect("eframe guest");
+        return;
+    }
+
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "the_hosts_look_becomes_the_apps", config(SIZE.0, SIZE.1, Vec::new()));
+    until("the guest's hello", || {
+        pump(&mut host);
+        host.is_connected().then_some(())
+    });
+    let [r, g, b, _] = BLUE_SET.to_array();
+    let look =
+        craft_embed::protocol::Look { dark: true, colors: [("accent".to_owned(), vec![format!("#{r:02x}{g:02x}{b:02x}ff")])].into_iter().collect() };
+    let serial = host.set_look(&look).expect("a look sent");
+    assert_eq!(host.set_look(&look), None, "the same look is not sent again");
+    let mut seen = Vec::new();
+    let taken = until("the look taken", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::LookTaken { serial: s, result } if *s == serial => Some(result.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(taken, Ok(()));
+    until_frame(&gpu, &mut host, SIZE, bgra(BLUE_SET), "the panel in the host's accent");
+    let refused = host.set_look(&craft_embed::protocol::Look::default()).expect("another look sent");
+    let reason = until("the look refused", || {
+        poll(&mut host, &mut seen);
+        seen.iter().find_map(|event| match event {
+            HostEvent::LookTaken { serial: s, result } if *s == refused => Some(result.clone()),
+            _ => None,
+        })
+    });
+    assert_eq!(reason, Err("no accent".to_owned()));
+    close(&mut host);
+}
+
 /// A guest that does not list `document` is never sent `Save`: the host refuses the save itself.
 #[test]
 fn save_is_refused_to_a_guest_that_cannot() {
@@ -1060,6 +1125,7 @@ fn eframe_app_draws_with_msaa_and_depth() {
             commands: false,
             design: false,
             view: false,
+            look: false,
         };
         craft_embed::eframe_guest::run("DepthApp", Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
         return;

@@ -578,32 +578,33 @@ General rules for all three:
 Feature `look`. Wayland: none; a compositor never themes its clients.
 
 ```
-host   Look { serial: u32, theme: ThemeState }
-guest  LookTaken { serial: u32, applied: bool, reason: Option<String> }
+host   Look { serial: u32, look: Look }
+guest  LookTaken { serial: u32, result: Result<(), String> }
 ```
 
-`ThemeState` is the host's look as resolved, never a theme name the guest would have to resolve on
+`Look` is the host's look as it resolved it, never a theme name the guest would have to resolve on
 its own (a guest may not have the host's theme files, or the user's edits to them):
 
 | Field | What |
 |---|---|
-| `tokens_version` | the version of the shared token contract (`solidcraft_theme::TOKENS_VERSION`) the tokens below follow |
-| `tokens` | every colour and size the interface draws with: the host's resolved `solidcraft_theme::Tokens`, after the theme file, the user's accent, panel opacity and surface brightness |
 | `dark` | whether the interface is dark |
-| `viewport_dark` | the 3D view's own light or dark, when the user set it apart from the interface (`None`: as `dark`) |
-| `view_background` | the 3D view's background (`ViewBackground`: top, middle, bottom) |
-| `color_vision` | the colour vision mode (`Off`, `Protan`, `Deutan`, `Tritan`) |
-| `font` | the interface font family, and its scale (1.0: the theme's sizes) |
-| `motion` | `Full` or `Reduced`: whether animations play |
-| `blur` | whether panels blur what is behind them |
+| `colors` | every colour of the shared kit's tokens (`solidcraft_theme::Tokens`) by the name a theme file gives it (`solidcraft_ui_kit::theme_files::keys`: `accent`, `panel`, `text`, `grid`, …), each `#rrggbbaa` with its alpha not premultiplied, a list for the tokens that hold several: the host's tokens after its theme file, the user's accent and the colour vision mode |
 
-- The guest installs them as its own look (FieldCraft: `solidcraft_theme::set_custom` with the
-  tokens, `set_vision`, `set_viewport_background`, its font and motion settings), so every widget
-  of the shared kit and every colour of its own that derives from the tokens follows.
-- `tokens_version` differing from the guest's: the guest applies `dark`, `color_vision`,
-  `view_background`, `font` and `motion` only, keeps its own palette and answers
-  `applied: false` with the reason. Both apps take their theme crate from one commit while the
-  protocol is a prototype, so this does not happen between builds of one release.
+- The host sends `Look` once the guest has said hello and whenever its colours change (a theme, an
+  accent or a colour vision mode chosen), never the same look twice. SolidCraft rebuilds it only
+  when the theme crate's colour key changes.
+- The guest installs it as its own look the way it installs a theme file (FieldCraft: the colours
+  over the kit's base for `dark`, `solidcraft_theme::set_custom`, then its own tokens from the
+  kit's), so every widget of the shared kit and every colour of its own that derives from the
+  tokens follows. It answers `LookTaken`, with the reason when it could not.
+- Colours travel by name, so neither side needs the other's build of the token set: a guest takes
+  the names it knows and keeps its own colour for a token it was not sent, and ignores a name it
+  does not know. Sizes (spacing, radii, fonts) are not sent: both apps take them from the same
+  theme crate.
+- Colours a guest has of its own and the kit has no token for (FieldCraft's result scale, element
+  and setup symbol colours) stay the guest's.
+- The view's background travels with the colours (`viewport_top`, `viewport_bottom`); the user's own
+  middle colour, font, motion and blur are not in version 1.
 - `scale` (pixels per point) is not in `Look`: it belongs to where a surface is shown, and travels
   with its size (`Welcome`, `Resize`, `PartPlaced`).
 
@@ -979,10 +980,10 @@ with these parts of version 2 already in:
   - `commands`: `Run` and `Ran`;
   - `view`: `View` and `ViewChanged`, every field;
   - `Resize` with `clear` (no serial yet);
-  - `popups` for placed parts: `room` in `PartPlaced`, `PopupsShown` and `Surface::Popups`.
+  - `popups` for placed parts: `room` in `PartPlaced`, `PopupsShown` and `Surface::Popups`;
+  - `look`: `Look` (dark and every colour token) and `LookTaken`.
 
-  Not yet: `look` (the prototype sends only `dark_mode` in `Welcome`), `preferences`, `settings`,
-  `notices` and `roles`.
+  Not yet: `preferences`, `settings`, `notices` and `roles`.
 
 Its two-process tests (`tests/paths.rs`) pass on Linux (Vulkan); Windows is not compiled yet. Version 1 uses JSON, so a message gains a field only with `#[serde(default)]`, and a new
 message is sent only to a peer that listed its feature. Version 2 changes these things from the

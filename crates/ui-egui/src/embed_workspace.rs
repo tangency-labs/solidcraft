@@ -184,7 +184,7 @@ mod desktop {
     use std::process::Command;
 
     use craft_embed::host::{Host, HostConfig, HostEvent};
-    use craft_embed::protocol::{Grid, GridPlane, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
+    use craft_embed::protocol::{Grid, GridPlane, Look, Role, SaveOutcome, UpAxis, ViewState, VisualStyle};
     use craft_embed::locate::Known;
     use craft_embed::ui::GuestPanel;
     use serde_json::{Value, json};
@@ -221,6 +221,8 @@ mod desktop {
         design: Option<(u64, u64, Option<String>, bool)>,
         /// The view the user made in the app's viewport, not yet taken as SolidCraft's own.
         view: Option<ViewState>,
+        /// The colours and darkness last given to the app (feature `look`).
+        look_key: Option<(u64, bool)>,
     }
 
     fn known(which: EmbedApp) -> Known {
@@ -321,6 +323,7 @@ mod desktop {
             stopped: None,
             design: None,
             view: None,
+            look_key: None,
         });
         state.shown = true;
         Ok(program)
@@ -397,6 +400,7 @@ mod desktop {
         }
         let said = std::mem::take(&mut state.said);
         share_view(app);
+        share_look(app);
         tell(app, said);
         let state = &mut app.embed_workspace.desktop;
         if !state.shown
@@ -420,6 +424,37 @@ mod desktop {
         if let Some(hosted) = &mut app.embed_workspace.desktop.hosted {
             hosted.host.set_view(view);
         }
+    }
+
+    /// SolidCraft's look, as resolved (its theme, the user's accent, the colour vision mode), for the
+    /// app inside to take as its own (feature `look`). Built again only when the colours change.
+    fn share_look(app: &mut SolveApp) {
+        let Some(hosted) = &mut app.embed_workspace.desktop.hosted else { return };
+        let tokens = solidcraft_theme::Tokens::get();
+        let key = (solidcraft_ui_kit::theme_files::color_key(&tokens), solidcraft_theme::is_dark());
+        // Once the app has said hello: before, it is not known whether it takes a look.
+        if hosted.look_key == Some(key) || !hosted.host.is_connected() {
+            return;
+        }
+        hosted.host.set_look(&look_of(tokens, key.1));
+        hosted.look_key = Some(key);
+    }
+
+    /// Every colour of `tokens` by its theme-file name, as `#rrggbbaa` (alpha not premultiplied,
+    /// as a theme file writes it).
+    fn look_of(mut tokens: solidcraft_theme::Tokens, dark: bool) -> Look {
+        let colors = solidcraft_ui_kit::theme_files::keys()
+            .into_iter()
+            .filter_map(|key| {
+                let slot = solidcraft_ui_kit::theme_files::slot(&mut tokens, key)?;
+                let hex = slot.iter().map(|c| {
+                    let [r, g, b, a] = c.to_srgba_unmultiplied();
+                    format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+                });
+                Some((key.to_owned(), hex.collect()))
+            })
+            .collect();
+        Look { dark, colors }
     }
 
     /// SolidCraft's view as the protocol carries it: the camera as drawn (the projection the view
@@ -544,6 +579,8 @@ mod desktop {
                 }
                 HostEvent::Warning(message) => log::warn!("embed: {message}"),
                 HostEvent::View(view) => hosted.view = Some(view),
+                HostEvent::LookTaken { result: Err(reason), .. } => log::warn!("embed: {label} kept its own look: {reason}"),
+                HostEvent::LookTaken { result: Ok(()), .. } => {}
                 HostEvent::Saved { outcome, .. } => {
                     log::info!("embed: {label} answered a save: {outcome:?}");
                     said.push(match outcome {

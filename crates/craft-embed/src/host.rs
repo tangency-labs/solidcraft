@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use crate::Result;
 use crate::channel::{self, Fd, Sender};
 use crate::protocol::{
-    AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, GuestToHost, HostToGuest, LAYER3D, PROTOCOL_VERSION, Part, Role, SURFACES, SaveOutcome, Surface,
-    ToolSet, VIEW, ViewState,
+    AdapterId, COMMANDS, Camera, DESIGN, DOCUMENT, GuestToHost, HostToGuest, LAYER3D, LOOK, Look, PROTOCOL_VERSION, Part, Role, SURFACES,
+    SaveOutcome, Surface, ToolSet, VIEW, ViewState,
 };
 use crate::surface::{self, ImportSource, SharedTexture};
 
@@ -61,6 +61,11 @@ pub enum HostEvent {
     /// The user changed the view in the guest's viewport (feature `view`): the host takes it as its
     /// own. One that answered an older [`Host::set_view`] than the last is not reported.
     View(ViewState),
+    /// The guest took the host's look number `serial`, or could not (feature `look`).
+    LookTaken {
+        serial: u32,
+        result: std::result::Result<(), String>,
+    },
 }
 
 /// The frame currently on show.
@@ -143,6 +148,9 @@ pub struct Host {
     /// The view last sent or taken (feature `view`), and the serial of the last `View` sent.
     view: Option<ViewState>,
     view_serial: u32,
+    /// The look last sent (feature `look`), and its serial.
+    look: Option<Look>,
+    look_serial: u32,
     /// Whether the host shows the panel, as last told to the guest.
     shown: bool,
 }
@@ -208,6 +216,8 @@ impl Host {
             camera_serial: 0,
             view: None,
             view_serial: 0,
+            look: None,
+            look_serial: 0,
             shown: true,
         })
     }
@@ -323,6 +333,9 @@ impl Host {
                 GuestToHost::ViewChanged { serial, view } if serial == self.view_serial => {
                     self.view = Some(view);
                     events.push(HostEvent::View(view));
+                }
+                GuestToHost::LookTaken { serial, result } => {
+                    events.push(HostEvent::LookTaken { serial, result });
                 }
                 GuestToHost::ViewChanged { .. } => {}
             }
@@ -595,6 +608,19 @@ impl Host {
         self.send_quietly(&HostToGuest::Camera(camera));
         self.frame_requested = false;
         Some(self.camera_serial)
+    }
+
+    /// Give the guest the host's look (feature `look`) when it differs from the last one sent.
+    /// Returns the `Look`'s serial; `None` when nothing was sent (the same look, or a guest that
+    /// does not speak [`LOOK`] or has not said hello yet). Cheap to call every frame.
+    pub fn set_look(&mut self, look: &Look) -> Option<u32> {
+        if self.look.as_ref() == Some(look) || !self.speaks(LOOK) {
+            return None;
+        }
+        self.look_serial = self.look_serial.wrapping_add(1);
+        self.look = Some(look.clone());
+        self.send_quietly(&HostToGuest::Look { serial: self.look_serial, look: look.clone() });
+        Some(self.look_serial)
     }
 
     /// Give the guest the host's view (feature `view`), when it differs from the last one sent or

@@ -91,6 +91,21 @@ pub const DESIGN: (&str, u32) = ("design", 1);
 /// the user's changes back (`ViewChanged`), so going back to the host's design keeps the view.
 pub const VIEW: (&str, u32) = ("view", 1);
 
+/// Feature `look`, version 1: the host's look as it resolved it (its theme, the user's accent and
+/// colour vision mode applied), which the guest takes as its own, so the two apps look one
+/// (`Look`, `LookTaken`).
+pub const LOOK: (&str, u32) = ("look", 1);
+
+/// The host's look: dark or light, and every colour of the shared kit's tokens by the name a theme
+/// file gives it (`solidcraft_ui_kit::theme_files::keys`), each as `#rrggbbaa` (a list for the
+/// tokens that hold several). A guest takes the names it knows and keeps its own colour for any it
+/// was not sent, so either side may know a token the other does not.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    pub dark: bool,
+    pub colors: std::collections::BTreeMap<String, Vec<String>>,
+}
+
 /// Which world axis is up.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpAxis {
@@ -289,6 +304,12 @@ pub enum GuestToHost {
         role: Role,
         rect: Option<[f32; 4]>,
     },
+    /// The guest took the host's `Look` number `serial` as its own, or could not, for `reason`
+    /// (feature `look`).
+    LookTaken {
+        serial: u32,
+        result: Result<(), String>,
+    },
     /// The user changed the view in the guest's viewport (feature `view`). `serial` is the last
     /// `View` the guest had taken: a host that has sent a newer one since drops it.
     ViewChanged {
@@ -404,6 +425,12 @@ pub enum HostToGuest {
     View {
         serial: u32,
         view: ViewState,
+    },
+    /// The host's look, which the guest takes as its own and answers with `LookTaken` (feature
+    /// `look`). Sent when it changes: a theme, an accent or a colour vision mode chosen.
+    Look {
+        serial: u32,
+        look: Look,
     },
 }
 
