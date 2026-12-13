@@ -1794,6 +1794,34 @@ pub fn collapse_short_edge(
     collapse_short_edge_with_defer(k, b, env, e, target, false)
 }
 
+/// [`collapse_short_edge`] into `survivor`, one of edge `e`'s two vertices, where it is: the
+/// other vertex goes, and only its edges are re-ended and certified; those at `survivor` keep
+/// their curves. `Ok(Err(Refusal))`, with nothing changed, when a proof is missing.
+///
+/// # Errors
+///
+/// As [`collapse_short_edge`]; `InvalidInput` for a `survivor` the edge does not end at.
+pub fn collapse_short_edge_onto(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    e: EdgeId,
+    survivor: VertexId,
+) -> Result<std::result::Result<Squeezed, Refusal>> {
+    let Some((v, w)) = ends(b, e)? else {
+        return Ok(Err(Refusal::Closed));
+    };
+    let removed = if survivor == v {
+        w
+    } else if survivor == w {
+        v
+    } else {
+        return Err(invalid("a vertex the edge does not end at"));
+    };
+    let p = vertex::point(b, survivor)?;
+    collapse_short_edge_into(k, b, env, e, survivor, removed, p, false)
+}
+
 pub(crate) fn collapse_short_edge_with_defer(
     k: &mut Kernel,
     b: &mut Brep,
