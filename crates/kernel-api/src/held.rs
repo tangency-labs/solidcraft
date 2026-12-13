@@ -262,6 +262,19 @@ pub struct EdgeTaper {
     pub law: RadiusLaw,
 }
 
+/// How a tangent chain walks ([`HeldBody::edge_chain`]), angles in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChainAngles {
+    /// Edges meeting at a shared vertex at less than this continue one another.
+    pub join: f64,
+    /// An edge whose faces meet at less than this all along it is smooth, with nothing to round:
+    /// it ends a chain. It also decides an edge's convexity at a vertex.
+    pub smooth: f64,
+    /// Whether the chain stops at a vertex where the crease of two curved faces closes (two
+    /// tubes mitred meet along an ellipse whose crease closes where they are tangent).
+    pub stop_where_creases_close: bool,
+}
+
 /// How a morph carries a body from one surface onto another ([`HeldKernel::morph`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeldMorph {
@@ -571,6 +584,18 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
     /// picked, to refuse rounding a join with nothing to round. `None`: the router reads the
     /// record's.
     fn edges_within(&self, _edges: &[u64], _angle: f64) -> Option<Result<Vec<Option<bool>>, BackendError>> {
+        None
+    }
+
+    /// The tangent chain of `seeds` (its [`HeldTopology`] edge ids, each once): the seeds first,
+    /// in order, then every other edge that continues one of them tangentially at a shared
+    /// vertex (within `angles.join`), until no more do. An edge only one face uses ends a chain,
+    /// and so do a seam and a smooth edge (within `angles.smooth`); a chain does not run on into
+    /// an edge of the other convexity, nor (with `angles.stop_where_creases_close`) past a vertex
+    /// where the crease of its two curved faces closes, nor into an edge of `passed_over` (one a
+    /// pick passed over: a seam or a smooth join at a rim's vertex). What a fillet run along a
+    /// chain asks. `None`: the router reads the record's.
+    fn edge_chain(&self, _seeds: &[u64], _passed_over: &[u64], _angles: ChainAngles) -> Option<Result<Vec<u64>, BackendError>> {
         None
     }
 }
