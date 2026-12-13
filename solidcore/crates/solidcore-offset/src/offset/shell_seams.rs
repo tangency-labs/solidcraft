@@ -640,11 +640,8 @@ fn placement_with(
             }
         }
         if off_axis {
-            let inside = match face2::calculate_an_internal_point(k, b, f) {
-                Ok(p) => angle_about(&position, p),
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                Err(_) => None,
-            };
+            // An error is the caller's to record ([`seams_clear_of_loops`]).
+            let inside = angle_about(&position, face2::calculate_an_internal_point(k, b, f)?);
             match inside {
                 Some(a) => windows.push(((a + PI).rem_euclid(TURN), 0.0)),
                 None => return leave(Leave::LoopNotEnclosed),
