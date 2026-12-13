@@ -5218,13 +5218,11 @@ impl Body {
     }
 
     /// Whether this body and `other` share material or touch (within a fine mesh tolerance).
-    pub fn meets(&self, other: &Body) -> Result<bool> {
-        self.meets_with(other, |of_other, t| if of_other { other.mesh(t) } else { self.mesh(t) })
-    }
-
-    /// [`Body::meets`], each body's contact mesh at `t` given by `mesh` (`false`: this body's,
-    /// `true`: `other`'s).
-    fn meets_with<M: std::borrow::Borrow<Mesh>>(&self, other: &Body, mesh: impl Fn(bool, &MeshTolerance) -> Result<M>) -> Result<bool> {
+    /// `other` is a body, or a pair of a [`ContactMeshes`] ([`ContactMeshes::meets`]): the two
+    /// meshes are then the ones it keeps for the pairs among its bodies, made here when it has
+    /// none yet.
+    pub fn meets<'b>(&self, other: impl Into<MeetsWith<'b>>) -> Result<bool> {
+        let MeetsWith { other, shared } = other.into();
         self.require_brep("contact test")?;
         other.require_brep("contact test")?;
         let tol = contact_tolerance(self, other);
@@ -5233,8 +5231,15 @@ impl Body {
             return Ok(false);
         }
         let t = MeshTolerance::chord(tol);
-        let (a, b) = (mesh(false, &t)?, mesh(true, &t)?);
-        shell_groups::meshes_meet(a.borrow(), b.borrow(), gap)
+        let mesh = |of_other: bool| {
+            let body = if of_other { other } else { self };
+            match shared {
+                Some((contact, i, j)) => contact.mesh(if of_other { j } else { i }, &t, || body.mesh(&t)),
+                None => body.mesh(&t).map(std::sync::Arc::new),
+            }
+        };
+        let (a, b) = (mesh(false)?, mesh(true)?);
+        shell_groups::meshes_meet(&a, &b, gap)
     }
 
     /// The same contact test for several tools, reusing this unchanged body's
@@ -5278,6 +5283,19 @@ fn contact_tolerance(a: &Body, b: &Body) -> f64 {
 /// Meshes kept at most at once by [`ContactMeshes`], in bytes.
 const CONTACT_MESH_BYTES: usize = 256 << 20;
 
+/// What [`Body::meets`] tests a body against: another body, alone, or with the meshes a
+/// [`ContactMeshes`] keeps for the pair `i`, `j` of its bodies (the body tested and `other`).
+pub struct MeetsWith<'b> {
+    other: &'b Body,
+    shared: Option<(&'b ContactMeshes<'b>, usize, usize)>,
+}
+
+impl<'b> From<&'b Body> for MeetsWith<'b> {
+    fn from(other: &'b Body) -> Self {
+        MeetsWith { other, shared: None }
+    }
+}
+
 /// Contact tests ([`Body::meets`]) of many pairs among the same bodies, sharing their meshes:
 /// each body is meshed once at each chord its pairs need, rather than once for every pair it is
 /// in, and its mesh is let go after the last pair listed for it. The answers are
@@ -5320,7 +5338,7 @@ impl<'a> ContactMeshes<'a> {
         let (Some(&a), Some(&b)) = (self.bodies.get(i), self.bodies.get(j)) else {
             return Err(KernelError::Invalid(format!("contact test: no bodies {i} and {j}")));
         };
-        let r = a.meets_with(b, |of_other, t| if of_other { self.mesh(j, b, t) } else { self.mesh(i, a, t) });
+        let r = a.meets(MeetsWith { other: b, shared: Some((self, i, j)) });
         self.skip(i, j);
         r
     }
@@ -5340,15 +5358,16 @@ impl<'a> ContactMeshes<'a> {
         }
     }
 
-    /// Body `k`'s mesh at `t`: the one kept, else made, and kept while within the budget.
-    fn mesh(&self, k: usize, body: &Body, t: &MeshTolerance) -> Result<std::sync::Arc<Mesh>> {
+    /// Body `k`'s mesh at `t`: the one kept, else the one `make` makes ([`Body::meets`] meshes
+    /// the body), kept while within the budget.
+    fn mesh(&self, k: usize, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<std::sync::Arc<Mesh>> {
         let key = (k, t.chord.to_bits());
         let cell = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slots.get(&key).map(|s| s.mesh.clone());
         let Some(cell) = cell else {
-            return body.mesh(t).map(std::sync::Arc::new);
+            return make().map(std::sync::Arc::new);
         };
         cell.get_or_init(|| {
-            let made = body.mesh(t).map(std::sync::Arc::new);
+            let made = make().map(std::sync::Arc::new);
             if let Ok(m) = &made {
                 let bytes = crate::mesh_cache::bytes(m);
                 let mut kept = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
