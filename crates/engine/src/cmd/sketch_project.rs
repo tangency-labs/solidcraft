@@ -173,8 +173,7 @@ fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
         if off(bb.min.x, at.x, bb.max.x) || off(bb.min.y, at.y, bb.max.y) || off(bb.min.z, at.z, bb.max.z) {
             continue;
         }
-        let d =
-            (0..b.body.record().edges.len()).filter_map(|i| super::features::edge_foot(&b.body, i, at).map(|(d, _)| d)).fold(f64::INFINITY, f64::min);
+        let d = (0..b.body.edge_count()).filter_map(|i| super::features::edge_foot(&b.body, i, at).map(|(d, _)| d)).fold(f64::INFINITY, f64::min);
         if d <= reach {
             near.push((d, b.name.as_str()));
         }
