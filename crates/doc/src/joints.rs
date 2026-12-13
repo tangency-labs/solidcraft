@@ -5410,9 +5410,28 @@ pub fn keep_in_place_params(
     let got_tb = through(&check, &(fa, fb), &check.values, true, &ta).ok_or_else(|| format!("{}: its frames are singular", j.name))?;
     let (dt, da) = mismatch(&got_tb, &tb);
     if dt > CONFLICT_MM || da > CONFLICT_RAD {
-        return Err(format!("{}: the new origins and limits cannot hold the parts in place (off by {dt:.4} mm and {:.3}°)", j.name, da.to_degrees()));
+        return Err(format!("{}: the new origins and limits cannot hold the parts in place ({})", j.name, keep_in_place_gap(dt, da)));
     }
     Ok(KeepInPlace { flip, offset_xy, offset, angle, values: check.values })
+}
+
+/// How far keep_in_place would leave a part (`dt` mm, `da` rad), each against its limit. The
+/// limits are a ten-thousandth of a millimetre and a microradian, so fixed decimals would print
+/// a refused gap as zero (a few microradians is a few thousandths of a degree).
+fn keep_in_place_gap(dt: f64, da: f64) -> String {
+    let small = |x: f64| if x == 0.0 { "0".to_string() } else { format!("{x:.2e}") };
+    let against = |gap: f64, limit: f64, unit: &str| {
+        let side = if gap > limit { "over" } else { "within" };
+        format!("{side} the {limit:e} {unit} limit")
+    };
+    format!(
+        "off by {} mm, {}, and by {} rad ({}°), {}",
+        small(dt),
+        against(dt, CONFLICT_MM, "mm"),
+        small(da),
+        small(da.to_degrees()),
+        against(da, CONFLICT_RAD, "rad")
+    )
 }
 
 #[cfg(test)]
