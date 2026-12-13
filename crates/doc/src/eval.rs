@@ -1561,6 +1561,27 @@ fn append_warning(warning: &mut Option<String>, note: String) {
     });
 }
 
+/// Offset Face's move of the faces at `faces` by `d` ([`kernel::offset_faces`]), done by the
+/// feature itself and by a pattern or mirror that repeats it. A thread's flank is moved exactly,
+/// as a sweep, only when its thread runs along a world axis and its groove starts in a world plane
+/// (#14683). Any other swept face is moved as a spline fitted to its offset, and so fewer faces are
+/// sweeps: `warning` then says so, once.
+fn offset_faces_noting(body: &Body, faces: &[Vec3], d: f64, warning: &mut Option<String>) -> Result<Body> {
+    let moved = kernel::offset_faces(body, faces, d)?;
+    if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(body) && !warning.as_deref().is_some_and(|w| w.contains(APPROXIMATE_FLANK)) {
+        append_warning(
+            warning,
+            format!(
+                "{APPROXIMATE_FLANK}: Offset Face moves a thread's flank exactly only when the thread runs along a world axis and its groove starts in a world plane (XY, YZ or ZX)"
+            ),
+        );
+    }
+    Ok(moved)
+}
+
+/// The start of [`offset_faces_noting`]'s warning.
+const APPROXIMATE_FLANK: &str = "a swept face, such as a thread's flank, was moved approximately, as a spline fitted to its offset";
+
 /// Warn of a modelled thread depth that ran past its wall, given as (depth, wall length) (#30844).
 fn warn_short_thread(warning: &mut Option<String>, short: Option<(f64, f64)>) {
     if let Some((depth, wall)) = short {
@@ -3882,6 +3903,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     }
     if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
         // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
+        "offset-face-approximate-flank-note".hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && features.iter().any(|g| doc.feature(g.0).is_some_and(|g| matches!(g.kind, FeatureKind::OffsetFace { .. })))
+    {
+        // Saved patterns and mirrors of an Offset Face rebuild once, for the same note.
         "offset-face-approximate-flank-note".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Hole { far: Some(_), .. }) {
@@ -27156,7 +27183,7 @@ fn replay_planned(
                     continue;
                 }
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-                let nb = mb.traced().then(kernel::offset_faces(&mb.body, &moved, d)?);
+                let nb = mb.traced().then(offset_faces_noting(&mb.body, &moved, d, warning)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
                 }
@@ -32053,16 +32080,7 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let moved = kernel::offset_faces(&mb.body, &crate::plain(faces), d)?;
-            // A thread's flank is moved exactly, as a sweep, only when its thread runs along a
-            // world axis and its groove starts in a world plane (#14683). Any other swept face is
-            // moved as a spline fitted to its offset, and so fewer faces are sweeps: say so.
-            if kernel::sweep_face_count(&moved) < kernel::sweep_face_count(&mb.body) {
-                append_warning(
-                    warning,
-                    "a swept face, such as a thread's flank, was moved approximately, as a spline fitted to its offset: Offset Face moves a thread's flank exactly only when the thread runs along a world axis and its groove starts in a world plane (XY, YZ or ZX)".into(),
-                );
-            }
+            let moved = offset_faces_noting(&mb.body, &crate::plain(faces), d, warning)?;
             let nb = Traced::step(moved, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);

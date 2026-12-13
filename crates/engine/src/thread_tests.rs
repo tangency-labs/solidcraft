@@ -6666,3 +6666,61 @@ fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
         assert!((lost - exact_lost).abs() <= 1e-4 * exact_lost, "{what}: lost {lost} mm³, exactly {exact_lost} mm³");
     }
 }
+
+/// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
+/// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
+/// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,
+/// and a second pattern, the same as the first, repeats the Offset Face on the copy's flank. Turned
+/// 30° about an axis beside the rod, the copy's groove starts off the world planes, its flank is
+/// moved as a spline, and the second pattern warns. Whatever the copy, the second pattern warns
+/// exactly when the copy's flank lost its sweep, and takes the copy the volume the first took.
+#[test]
+fn a_pattern_of_an_offset_face_warns_when_it_moves_a_copied_flank_approximately() {
+    use solidcraft_kernel::api::record::brep::Surface;
+    const NOTE: &str = "such as a thread's flank, was moved approximately";
+    let cases = [
+        (
+            "turned 30° about an axis beside the rod",
+            "solid.pattern.circular",
+            json!({"axis": {"origin": [30, 0, 0], "dir": [0, 0, 1]}, "count": 2, "angle": "30 deg"}),
+            Some(true),
+        ),
+        ("moved 20 mm along x", "solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 20}), None),
+    ];
+    for (what, command, copies, approximate) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 3], "designation": "M10", "modeled": true}));
+        let flank = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        let mut bodies = copies.clone();
+        bodies["bodies"] = json!(["Rod"]);
+        run(&mut s, command, bodies);
+        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Rod").unwrap();
+        let sweeps = |s: &Session| {
+            let state = s.model.state();
+            state.body(&copy).unwrap().body.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count()
+        };
+        let warned = |s: &Session| s.model.results.last().and_then(|r| r.warning.as_deref()).is_some_and(|w| w.contains(NOTE));
+        // Named by its face, the Offset Face holds to no one body: its copy moves the copy's flank.
+        let rod = exact_volume(&s, "Rod");
+        run(&mut s, "solid.offset_face", json!({"faces": [flank], "distance": "-0.05", "name": "Offset"}));
+        assert!(!warned(&s), "{what}: the rod's own flank is moved exactly");
+        let taken = rod - exact_volume(&s, "Rod");
+        let (before, volume) = (sweeps(&s), exact_volume(&s, &copy));
+        let mut offsets = copies.clone();
+        offsets["features"] = json!(["Offset"]);
+        run(&mut s, command, offsets);
+        let lost = sweeps(&s) < before;
+        assert_eq!(warned(&s), lost, "{what}: the copy's flank lost its sweep: {lost}");
+        if let Some(approximate) = approximate {
+            assert_eq!(lost, approximate, "{what}: the copy's flank moved approximately");
+        }
+        let copy_taken = volume - exact_volume(&s, &copy);
+        assert!((copy_taken - taken).abs() <= 1e-4 * taken, "{what}: the copy lost {copy_taken} mm³, the rod {taken} mm³");
+    }
+}
