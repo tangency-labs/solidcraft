@@ -403,7 +403,7 @@ fn manifest_is_inert_bounded_and_refuses_unknown_capabilities() {
         mutate(&mut m);
         assert!(parse_manifest(&serde_json::to_vec(&m).unwrap(), "sample").is_err(), "{m}");
     }
-    assert_eq!(MAX_MANIFEST_BYTES, 64 * 1024);
+    assert_eq!(MAX_MANIFEST_BYTES, 128 * 1024);
     assert!(parse_manifest(&vec![b' '; MAX_MANIFEST_BYTES + 1], "sample").is_err());
 }
 #[test]
@@ -935,6 +935,7 @@ fn every_built_command_is_reachable_and_sensitive_ones_need_their_group() {
         ("sketch.insert_dxf", Some("file")),
         ("canvas.insert", Some("file")),
         ("library.export", Some("file")),
+        ("library.places.add", Some("app")),
         ("doc.open", Some("doc")),
         ("doc.info", Some("doc")),
         ("settings.get", Some("app")),
@@ -1196,6 +1197,78 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     }
     host.rollback_transaction().unwrap();
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_file_commands_preserve_caller_scope_and_default_hidden_restrictions() {
+    use solidcraft_io::vfs::{self, PathScope};
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    // Claim a fresh fixture, including when a previous test process left a folder behind.
+    let root = (0_u64..)
+        .find_map(|n| {
+            let path = vfs::temp_dir().join(format!("solidcraft-plugin-native-file-scope-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => Some(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("create fixture {}: {e}", path.display()),
+            }
+        })
+        .unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let mut results = Vec::new();
+    for mode in ["automatic", "unscoped", "explicit"] {
+        let granted = root.join(mode);
+        std::fs::create_dir_all(granted.join(".hidden")).unwrap();
+        let caller = match mode {
+            "automatic" => Some(PathScope::default().with_design_folder(&granted)),
+            "explicit" => Some(PathScope::new([granted.clone()])),
+            _ => None,
+        };
+        let hidden = granted.join(".hidden/export.sc");
+        if let Some(scope) = &caller {
+            assert!(scope.check(&granted.to_string_lossy()).is_ok(), "{mode}: root is admitted");
+            assert_eq!(scope.check(&hidden.to_string_lossy()).is_ok(), mode == "explicit", "{mode}: caller policy");
+        }
+        let mut session = Session::default();
+        session.plugin_state.file_grants.push(FileGrant { name: "project".into(), folder: granted.clone(), read: true, write: true });
+        let mut host = SolidCraftHost {
+            session,
+            input_folders: Vec::new(),
+            view: None,
+            evaluation: None,
+            forms: Vec::new(),
+            form_source: None,
+            messages: Vec::new(),
+            usage: None,
+            user_data: None,
+            file_read_folders: vec![granted.clone()],
+            transaction: None,
+            sketch_exits: Vec::new(),
+            groups: BTreeSet::from(["file".into()]),
+            file_folders: vec![granted.clone()],
+        };
+        host.begin_transaction().unwrap();
+        vfs::scoped(caller, || {
+            assert_eq!(host.granted_folders().len(), 1, "{mode}: filtering the root cannot protect its descendants");
+            let public = granted.join("public.sc");
+            host.run_command("file.save_as", &json!({"path":public.to_string_lossy(), "format":"json"})).unwrap();
+            assert!(public.is_file(), "{mode}: an empty design can be saved inside the grant");
+            let reply = host.run_command("file.save_as", &json!({"path":hidden.to_string_lossy(), "format":"json"}));
+            // Collect all three cases before asserting so the before-proof shows both refusals.
+            results.push((mode, reply.is_ok(), hidden.is_file(), reply.err().map(|e| e.to_string())));
+        });
+    }
+    let actual: Vec<_> = results.iter().map(|(mode, succeeded, written, _)| (*mode, *succeeded, *written)).collect();
+    assert_eq!(
+        actual,
+        vec![("automatic", false, false), ("unscoped", false, false), ("explicit", false, false)],
+        "native file commands must preserve caller restrictions and exclude hidden children even for explicit callers: {results:?}",
+    );
 }
 
 #[test]
@@ -1498,6 +1571,41 @@ mod native {
         // Outside any plugin run the command answers too.
         assert_eq!(s.execute("plugin.preview", &json!({})).unwrap()["preview"], json!(false));
         assert!(s.execute("plugin.preview", &json!({"x": 1})).is_err(), "it takes no parameters");
+    }
+
+    /// A run the host stops (here: the plugin needs more memory than its limit) is kept as the
+    /// plugin's last failure (#30451). Its next run reads it with `plugin.last_failure`, which needs
+    /// no command group, and a successful run forgets it.
+    #[test]
+    fn a_failed_run_is_kept_for_the_plugin_until_a_run_of_it_succeeds() {
+        // 2048 pages are 128 MiB, more than the fixture's 1 MiB: the grow fails and the entry traps.
+        let f = Fixture::new("call $box i32.const 2048 memory.grow i32.const -1 i32.eq if unreachable end");
+        let mut s = Session::default();
+        let error = f.run(&mut s).unwrap_err().to_string();
+        let failure = s.plugin_state.run_failures.get("sample").cloned().expect("the failed run is kept");
+        assert_eq!(failure.entry, "make");
+        assert_eq!(failure.message, error);
+        assert!(failure.message.contains("needed more than the 1 MiB of memory allowed"), "{}", failure.message);
+        assert!(failure.at_ms > 0);
+        // Outside a plugin run, nobody's failure is answered.
+        assert_eq!(s.execute("plugin.last_failure", &json!({})).unwrap()["failure"], Value::Null);
+        assert!(s.execute("plugin.last_failure", &json!({"x": 1})).is_err(), "it takes no parameters");
+        // The next run asks for its last failure and returns the reply as its result.
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!(["plugin.last_failure"]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        let source = component_template()
+            .replace("      call $box\n      call $box\n", "      call $box\n")
+            .replace("i32.const 9\n      i32.const 1024\n      i32.const 33", "i32.const 19\n      i32.const 1024\n      i32.const 2")
+            .replace("\"solid.box\"", "\"plugin.last_failure\"")
+            .replace(r#""{\22length\22:2,\22width\22:3,\22height\22:4}""#, r#""{}""#);
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let reply = f.run(&mut s).unwrap();
+        assert_eq!(reply["result"]["failure"]["message"], json!(error), "{reply}");
+        assert_eq!(reply["result"]["failure"]["entry"], json!("make"));
+        assert!(s.plugin_state.run_failures.get("sample").is_none(), "that run succeeded and forgot the failure");
+        assert!(s.plugin_state.run_failures.is_empty());
+        std::fs::remove_dir_all(&f.0).unwrap();
     }
 
     /// A plugin can try a feature, see it fail and delete it, and its run goes on and commits
@@ -3782,6 +3890,18 @@ mod native {
         m["runtime"]["limits"] = json!({"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
         let reply = check(&mut s, &zip(&m, &component));
         assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.fuel".to_string())]));
+        // An entry with no host UI is reported as declared; naming a slot as well is refused.
+        let mut m = manifest();
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"edit","host_ui":false}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!((reply["ok"].as_bool(), reply["entries"][0]["host_ui"].as_bool()), (Some(true), Some(false)), "{reply}");
+        m["runtime"]["entries"][0]["slots"] = json!([{"kind":"menu","name":"File"}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!(
+            (reply["ok"].as_bool(), fields(&reply).first()),
+            (Some(false), Some(&("error".to_string(), "runtime.entries.make.host_ui".to_string()))),
+            "{reply}"
+        );
         // A core module, and a command component declared as an importer, do not link.
         let core = wat::parse_str("(module)").unwrap();
         let reply = check(&mut s, &zip(&manifest(), &core));
@@ -4589,7 +4709,9 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "component.metadata",
         "contact.list",
         "explode.list",
+        "expr.evaluate",
         "joint.list",
+        "model.threads",
         "motion.list",
         "note.list",
         "parameters.list",
@@ -5978,6 +6100,9 @@ mod exporters {
             let e = s.execute("file.export", &p).unwrap_err().to_string();
             assert!(e.contains("own formats"), "{p}: {e}");
         }
+        // The flat-face mode is SolidCraft's mesh control too: refused, not dropped (#24520).
+        let e = s.execute("file.export", &json!({"path": at(&root, "c.smp"), "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces` is for SolidCraft's own formats"), "{e}");
         assert_eq!(files(&root), ["bracket.smp", "copy.json", "own.json"]);
         // A disabled plugin writes nothing.
         s.disabled_plugins.insert("smp".into());
@@ -6102,6 +6227,54 @@ mod install_zip {
         m["version"] = json!(version);
         zip(&[("gears-0.1.0/plugin.json", &serde_json::to_vec(&m).unwrap()[..]), ("gears-0.1.0/plugin.wasm", b"\0asm"), ("__MACOSX/._x", b"")])
     }
+    /// #29468: a file over the 80 MiB a package may be is first told whether it is a plugin
+    /// package at all, from the `.zip`'s list of entries, without reading it whole. A large `.zip`
+    /// with no plugin.json, as an app's download is, and a file that is not a `.zip` are "not a
+    /// SolidCraft plugin package"; only a package with a plugin.json is "too large". Install and
+    /// Check give the same answer.
+    #[test]
+    fn an_oversized_file_says_whether_it_is_a_plugin_package() {
+        use std::io::Write as _;
+        let root = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-plugin-oversized-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut s = Session::default();
+        s.plugin_state.plugins_dir = Some(root.join("plugins"));
+        let limit = crate::plugin::install::MAX_ZIP_BYTES;
+        // An app's .zip: one stored entry just past the limit, and no plugin.json.
+        let app = root.join("SolidCraft-app.zip");
+        {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(&app).unwrap());
+            let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("SolidCraft/solidcraft.bin", stored).unwrap();
+            let chunk = vec![0u8; 1 << 20];
+            for _ in 0..=(limit >> 20) {
+                zip.write_all(&chunk).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        // Not a .zip at all: zeros past the limit (sparse where the file system allows).
+        let data = root.join("data.zip");
+        std::fs::File::create(&data).unwrap().set_len(limit as u64 + 1).unwrap();
+        for (path, says) in [(&app, "the .zip has no plugin.json"), (&data, "it is not a .zip file")] {
+            let path = path.to_string_lossy();
+            let expected = format!("{path} is not a SolidCraft plugin package: {says}");
+            let installed = s.execute("plugin.install", &json!({"path": path})).unwrap_err().to_string();
+            assert!(installed.contains(&expected), "{installed}");
+            assert!(!installed.contains("too large"), "{installed}");
+            let checked = s.execute("plugin.check", &json!({"path": path})).unwrap();
+            assert!(checked.to_string().contains(&expected), "{checked}");
+        }
+        assert!(!root.join("plugins").exists(), "nothing was installed");
+        // A package with a plugin.json is told its size against the limit.
+        let package = root.join("gears.zip");
+        std::fs::write(&package, zip(&[("gears/plugin.json", &manifest_bytes("gears", json!(["commands@0.1"]))[..])])).unwrap();
+        let path = package.to_string_lossy();
+        let message = crate::plugin::install::oversized(&path, limit as u64 + 1);
+        assert_eq!(message, format!("{path} is too large for a plugin package: 81 MiB, where a package may be at most 80 MiB"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn uninstall_keeps_user_data_unless_explicitly_removed() {
         let (mut s, root) = session("user-data-removal");

@@ -16,7 +16,10 @@
 //! the exact ellipse it cuts the halfway plane in. Not joined yet, and said so
 //! ([`JointKind::Open`]): a flat wall along a round wall's axis (a rib on a tube) or across it at
 //! a slant, a flat wall square to a round wall that does not go all the way round its axis (half
-//! a tube: the joint is an arc), and round walls meeting round walls. Every decision is made on
+//! a tube: the joint is an arc), and round walls meeting round walls. Flat walls are joined on the
+//! line their halfway planes meet in; [`flat_joints`] lists those joints (a corner, a T, an X) as
+//! the build's own joining makes them, with each line's ends, and the ones it does not make, with
+//! why (walls meeting at a slant are not always joined yet). Every decision is made on
 //! the exact faces: the overlap is an exact region boolean, "is anything in between?" an exact
 //! ray, a rim's width the exact points of its edges against the wall (solidcore's
 //! `mid_sheet::wall_holds`). The geometry itself (facing faces, joints and the curves they lie on,
@@ -29,11 +32,12 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::services::face_pair::{
     CylinderFace, DraftedPlanes, OutwardPlane, axial_range_in, drafted_contact_offset, drafted_planes, drafted_thickness, drafted_thickness_gradient,
-    facing_cylinders, facing_planes, inset, material_toward_axis, round_directions,
+    facing_cylinders, facing_planes, inset, material_toward_axis, round_directions, wall_steps,
 };
+pub use solidcraft_kernel::services::mid_joint::WallsMeet;
 use solidcraft_kernel::services::mid_joint::{
-    JointCircle, PlaneCylinder, along_axis_to_plane, ellipse_in_frame, join_on_circles, move_edge_onto_line, onto_cylinder, plane_meets_cylinder,
-    planes_meeting, rim_on_plane,
+    JointCircle, Line, Meeting, PlaneCylinder, SheetOnPlane, along_axis_to_plane, ellipse_in_frame, join_on_circles, joint_lines,
+    move_edge_onto_line, onto_cylinder, plane_meets_cylinder, planes_angle, planes_meeting,
 };
 use solidcraft_kernel::services::mid_sheet::{self as ms, Frame, Wall};
 use solidcraft_kernel::{
@@ -289,10 +293,12 @@ pub struct Analysis {
     pub faces: usize,
     /// The slack the distances were decided with (mm): two thicknesses closer than this are one.
     pub tolerance: f64,
-    /// The smallest distance (mm) between two faces facing each other across material past the
-    /// largest thickness looked for: the thinnest wall the analysis saw but left out. A suggested
-    /// limit stays short of it.
-    pub beyond: Option<f64>,
+    /// The distances (mm) between two faces facing each other across material past the largest
+    /// thickness looked for, thinnest first: the walls the analysis saw but left out. A suggested
+    /// limit stays short of the first one it can tell apart from its cluster. Only those a cluster
+    /// could still take as its own (within 1% and twice the slack of the limit plus the slack) are
+    /// all kept, and the first past them: no cluster can tell a thicker one apart before it.
+    pub beyond: Vec<f64>,
     /// Where a flat wall meets a round one, or two round walls meet (an edge of the body between
     /// their faces), each pair of walls once: the proposed joint, read before any sheet is built
     /// (how their sheets would be joined, or why they are not). A [`JointKind::Circle`] is a
@@ -332,6 +338,42 @@ pub enum JointKind {
     Open(String),
 }
 
+/// Where flat walls meet, as a build of every analysed pair joins them ([`flat_joints`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatJoint {
+    /// The pairs, as indices into the analysis's pairs. For a joint made: every pair with a sheet
+    /// on the joint line (a wall split by the others is several pairs), in increasing order. For
+    /// one not made: two pairs; when the build names it in its warning, the pair whose sheet it
+    /// names first, then the pair it meets; when the build would fail, or the two sheets share no
+    /// stretch of the line, the lower index first. For one not read: two pairs, the lower index
+    /// first.
+    pub pairs: Vec<usize>,
+    /// How their sheets meet.
+    pub kind: FlatJointKind,
+}
+
+/// How the sheets of flat walls meet ([`FlatJoint`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlatJointKind {
+    /// Joined on the line the walls' halfway planes meet in, from `ends[0]` to `ends[1]` (mm):
+    /// the sheets' edges there were moved onto it, or the line runs across a sheet that goes on
+    /// past it on both sides. `meet` says how the walls meet: a corner (L), a wall ending on
+    /// another (T), two walls crossing (X), or three walls or more. `warning` is what the build's
+    /// warning still says about it (a sheet the line runs across has no edge of its own there, and
+    /// the build names the joint not made on that sheet), when it says anything: "on the sheet of
+    /// faces [a, b]: " and then the build's note on that sheet word for word, several joined by
+    /// "; ". Every joint made that holds both pairs the note names carries it.
+    Made { meet: WallsMeet, ends: [[f64; 3]; 2], warning: Option<String> },
+    /// Not joined: why, in words (when the build's warning names it, it does on the first pair's
+    /// sheet).
+    Open(String),
+    /// Not known: the survey could not read how the build joins these walls, why in words (a
+    /// sheet whose outline has curved edges, which the joint lines are not read from yet, or a
+    /// reading of the joint lines that was refused). The build may still join them; nothing is
+    /// said either way.
+    Unread(String),
+}
+
 /// A round sheet's end at a [`JointKind::Circle`] joint: the round pair and the flat one (indices
 /// into the pairs read), a point on the end's edge of the sheet (its face's edge carried onto the
 /// halfway radius) and how far along the axis the joint's plane lies from it. An edge between a
@@ -353,16 +395,15 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
     let mut joints: Vec<Joint> = Vec::new();
     let mut ends: Vec<RoundEnd> = Vec::new();
     let tol = (body.size() * 1e-6).max(1e-6);
-    for e in 0..body.record().edges.len() {
-        let on = q.edge_faces(e);
-        let [fa, fb] = on.as_slice() else { continue };
-        let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
-        for (flat_face, round_face) in [(*fa, *fb), (*fb, *fa)] {
+    for &Between { faces: [fa, fb], middle, smooth } in &edges_between(body, q, pairs) {
+        // The kernel decides whether the two faces meet tangentially along the edge: asked
+        // already for every edge a joint is read on (`edges_between`), else for this one alone.
+        let is_tangent = || middle.is_some_and(|m| smooth.unwrap_or_else(|| smooth_all(body, &[m]).is_some_and(|s| s.first() == Some(&true))));
+        for (flat_face, round_face) in [(fa, fb), (fb, fa)] {
             for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(&flat_face)) {
                 for (ri, pr) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&round_face)) {
                     let (Some(round), Wall::Round { axis_point, axis, inner, outer }) = (&pr.round, pr.wall) else { continue };
-                    // The kernel decides whether the two faces meet tangentially along the edge.
-                    let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
+                    let tangent = is_tangent();
                     let radius = 0.5 * (inner + outer);
                     let met = plane_meets_cylinder(&pf.mid, axis_point, axis, radius);
                     let kind = match (&met, tangent) {
@@ -414,14 +455,12 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         if fa == fb {
             continue;
         }
-        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fa)) {
-            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fb)) {
+        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fa)) {
+            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(&fb)) {
                 if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) {
                     continue;
                 }
-                // The kernel decides whether the two faces meet tangentially along the edge.
-                let tangent = middle.is_some_and(|m| smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true)));
-                let kind = if tangent {
+                let kind = if is_tangent() {
                     JointKind::Tangent
                 } else {
                     JointKind::Open("two round walls meet (the joint is a curve on both round sheets): not joined yet".to_string())
@@ -431,6 +470,84 @@ fn round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<Roun
         }
     }
     (joints, ends)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`smooth_all`] has asked the kernel on this thread.
+    static SMOOTH_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An edge of the body between two faces, as [`round_joints`] reads a joint on it: its faces,
+/// the point halfway along it and, where it was asked, whether its faces meet tangentially there.
+#[derive(Clone, Copy)]
+struct Between {
+    faces: [usize; 2],
+    middle: Option<Vec3>,
+    smooth: Option<bool>,
+}
+
+/// The edges of `body` between two faces, in the body's order, with whether the faces meet
+/// tangentially at the middle of each edge a joint of `pairs` is read on ([`asks_tangent`]).
+/// [`smooth_picks`] takes the body's whole mesh and kernel form on every call, so those middles
+/// are asked in one call rather than one call each.
+///
+/// The answers are those of a call for each middle alone, bit for bit. The kernel resolves each
+/// pick to its edge on its own, against the same mesh and edge flags, and decides each edge's
+/// smoothness on its own, on its own budget of points: a pick's answer does not depend on the
+/// others. A call that fails fails for all its picks (a pick that is not finite or finds no
+/// edge, a mesh body, a cancel): then nothing is filled in, and [`round_joints`] asks each middle
+/// alone, as before. Only finite middles are asked together (one that is not is refused alone).
+fn edges_between(body: &Body, q: &Query, pairs: &[Pair]) -> Vec<Between> {
+    let mut between: Vec<Between> = (0..body.edge_count())
+        .filter_map(|e| {
+            let on = q.edge_faces(e);
+            let [fa, fb] = on.as_slice() else { return None };
+            let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
+            Some(Between { faces: [*fa, *fb], middle, smooth: None })
+        })
+        .collect();
+    let asked: Vec<(usize, Vec3)> =
+        between.iter().enumerate().filter_map(|(i, b)| b.middle.filter(|m| m.is_finite() && asks_tangent(pairs, b.faces)).map(|m| (i, m))).collect();
+    if asked.is_empty() {
+        return between;
+    }
+    let picks: Vec<Vec3> = asked.iter().map(|&(_, m)| m).collect();
+    if let Some(smooth) = smooth_all(body, &picks).filter(|s| s.len() == asked.len()) {
+        for (&(i, _), s) in asked.iter().zip(smooth) {
+            if let Some(b) = between.get_mut(i) {
+                b.smooth = Some(s);
+            }
+        }
+    }
+    between
+}
+
+/// Whether [`round_joints`] asks if the faces meet tangentially on an edge between `faces`: a
+/// flat pair holds one face and a round pair with a round wall the other, or two round pairs
+/// sharing no face hold one each.
+fn asks_tangent(pairs: &[Pair], [fa, fb]: [usize; 2]) -> bool {
+    let flat = |f: usize| pairs.iter().any(|p| p.round.is_none() && p.faces.contains(&f));
+    let round = |f: usize| pairs.iter().any(|p| p.round.is_some() && matches!(p.wall, Wall::Round { .. }) && p.faces.contains(&f));
+    let rounds = || {
+        fa != fb
+            && pairs.iter().enumerate().any(|(ia, pa)| {
+                pa.round.is_some()
+                    && pa.faces.contains(&fa)
+                    && pairs
+                        .iter()
+                        .enumerate()
+                        .any(|(ib, pb)| ia != ib && pb.round.is_some() && pb.faces.contains(&fb) && !pa.faces.iter().any(|f| pb.faces.contains(f)))
+            })
+    };
+    (flat(fa) && round(fb)) || (flat(fb) && round(fa)) || rounds()
+}
+
+/// [`smooth_picks`] for `picks`, `None` where the kernel refuses them.
+fn smooth_all(body: &Body, picks: &[Vec3]) -> Option<Vec<bool>> {
+    #[cfg(test)]
+    SMOOTH_ASKS.set(SMOOTH_ASKS.get() + 1);
+    smooth_picks(body, picks).ok()
 }
 
 /// Records the joint of `pairs` read on one edge. A joint read on several edges keeps the first
@@ -474,6 +591,24 @@ fn nearer(slot: &mut Option<f64>, gap: f64) {
     *slot = Some(slot.map_or(gap, |x| x.min(gap)));
 }
 
+/// Records a wall `gap` thick past the analysis's limit in `beyond` (sorted, thinnest first).
+/// Every cluster lies within the limit plus the slack, so a wall past `past` (1% and twice the
+/// slack beyond that) is told apart from each of them: of those only the thinnest is kept. Those
+/// up to `past` are all kept, as some clusters can tell them apart and others cannot.
+fn note_beyond(beyond: &mut Vec<f64>, gap: f64, past: f64) {
+    if gap > past {
+        match beyond.last_mut() {
+            Some(last) if *last > past => *last = last.min(gap),
+            _ => beyond.push(gap),
+        }
+        return;
+    }
+    let at = beyond.partition_point(|t| *t < gap);
+    if beyond.get(at) != Some(&gap) {
+        beyond.insert(at, gap);
+    }
+}
+
 /// A planar face as the analysis sees it.
 struct Flat {
     plane: Plane,
@@ -501,7 +636,29 @@ fn frame_of(p: &Plane) -> Frame {
 }
 
 fn ops_err(what: &str) -> impl Fn(solidcraft_kernel::services::Error) -> DocError + '_ {
-    move |e| DocError::Invalid(format!("midsurface: {what}: {e}"))
+    move |e| ops_error(what, e)
+}
+
+/// Whether the ops error `e` stopped the work (cancelled, out of fuel, or a call made inside
+/// another) rather than refused the input.
+fn stops(e: &solidcraft_kernel::services::Error) -> bool {
+    use solidcraft_kernel::services::Error;
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. } | Error::Reentered)
+}
+
+/// The doc error for the ops error `e`, met at `what`. Work that was stopped ([`stops`]) is the
+/// kernel's failure, [`DocError::Kernel`]; a refusal of the input is [`DocError::Invalid`]. Every
+/// ops error here is mapped through this, so the survey [`flat_joints`] reads tells the two apart
+/// ([`stopped`]) and passes a stop on rather than listing it as a joint not made.
+fn ops_error(what: impl std::fmt::Display, e: solidcraft_kernel::services::Error) -> DocError {
+    let words = format!("midsurface: {what}: {e}");
+    if stops(&e) { DocError::Kernel(solidcraft_kernel::KernelError::Failed(words)) } else { DocError::Invalid(words) }
+}
+
+/// Whether `e`, from the sheets' construction, is work that was stopped ([`ops_error`]): the only
+/// kernel failure it gives. Its refusals of the geometry are [`DocError::Invalid`].
+fn stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(_))
 }
 
 /// The faces' edges of face `f`, in its loops' order.
@@ -640,7 +797,7 @@ fn common_round(x: &[Region2], y: &[Region2], slack: f64, what: &str) -> Result<
     }
     let mut common = 0.0;
     for turns in [-1.0, 0.0, 1.0] {
-        let turned = solidcraft_feature_sheet_metal::Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, turns * std::f64::consts::TAU) };
+        let turned = solidcraft_feature_sheet_metal::Rigid2::shifted(Vec2::new(0.0, turns * std::f64::consts::TAU));
         let moved: Vec<Region2> = y.iter().map(|r| Region2 { outer: turned.loop2(&r.outer), holes: Vec::new() }).collect();
         let shared = planar_regions_boolean(x, &moved, BoolOp::Intersect, slack)
             .map_err(|e| DocError::Invalid(format!("midsurface: {what} compared round their axis: {e}")))?;
@@ -726,6 +883,81 @@ fn round_between(look: &Look, rounds: &Rounds, faces: [usize; 2], chart: &Region
         }
     }
     Ok(None)
+}
+
+/// What lies inside the round wall between faces `faces` (radii `inner` and `outer` about
+/// `cylinder`'s axis), of any surface: a void or another face the sheet would span, as a note for
+/// review; `None` when the wall is clear. Any other face has edges there: an exact point of an
+/// edge strictly between the two radii (more than a margin from each) and well within the wall (the
+/// kernel finds the nearest points of both faces a thickness apart through it, and through it moved
+/// a quarter of the thickness along the axis or round it) is one. The edges of the two faces
+/// and of every face bordering them are the wall's rims and bores, not inside it. An edge or a
+/// point the kernel cannot read leaves the wall unchecked, which is said too.
+fn edge_in_round_wall(look: &Look, faces: [usize; 2], outer_face: usize, cylinder: &CylinderFace, inner: f64, outer: f64) -> Option<String> {
+    let Look { body, q, tol, .. } = *look;
+    let inner_face = if faces[0] == outer_face { faces[1] } else { faces[0] };
+    let margin = (tol * 100.0).min((outer - inner) * 0.25);
+    let shell = Wall::Round { axis_point: cylinder.axis_point, axis: cylinder.axis, inner: inner + margin, outer: outer - margin };
+    let mut near: Vec<usize> = faces.to_vec();
+    for f in faces {
+        for e in face_edges(q, f) {
+            near.extend(q.edge_faces(e));
+        }
+    }
+    let unchecked =
+        |what: String| Some(format!("unchecked: {what} could not be tested for whether it lies inside the round wall of faces {faces:?}"));
+    // The axis must have a direction to step along (the kernel's reading, as `wall_steps` needs).
+    if round_directions(cylinder.axis, [0.0; 3]).is_err() {
+        return unchecked("its axis".to_string());
+    }
+    let nudge = (outer - inner) * 0.25;
+    let reach = outer - inner + tol;
+    // Inside the wall, the nearest points of the two faces lie on one line through the point,
+    // the wall's thickness apart: past the wall's end (beside it) they are its rims, and farther.
+    // The outer face's nearest point when the point is inside; `Err` when the kernel cannot tell.
+    let within = |p: Vec3| -> std::result::Result<Option<Vec3>, ()> {
+        let on_outer = body.point_lies_on_face(outer_face, p, reach).map_err(|_| ())?;
+        let on_inner = body.point_lies_on_face(inner_face, p, reach).map_err(|_| ())?;
+        Ok(on_outer.zip(on_inner).filter(|(o, i)| p.dist(*o) + p.dist(*i) <= outer - inner + tol).map(|(o, _)| o))
+    };
+    for e in 0..q.record().edges.len() {
+        if q.edge_faces(e).into_iter().any(|g| near.contains(&g)) {
+            continue;
+        }
+        let Some([t0, t1]) = q.edge_interval(e) else { return unchecked(format!("edge {e}")) };
+        for k in 0..=8 {
+            let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) else { return unchecked(format!("edge {e}")) };
+            match ms::wall_holds(&shell, &[array(p)], 0.0) {
+                Ok(false) => continue,
+                Ok(true) => {}
+                Err(_) => return unchecked(format!("edge {e}")),
+            }
+            let o = match within(p) {
+                Ok(Some(o)) => o,
+                Ok(None) => continue,
+                Err(()) => return unchecked(format!("edge {e}")),
+            };
+            // Well inside, not on the wall's end or its sides: moved a quarter of the thickness
+            // along the axis or round it (the kernel's directions, across being toward `o`), either
+            // way, the point is still inside.
+            let Ok(steps) = wall_steps(cylinder.axis, array(o - p)) else { return unchecked(format!("edge {e}")) };
+            let mut all = true;
+            for d in steps {
+                match within(p + vec3(d) * nudge) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => all = false,
+                    Err(()) => return unchecked(format!("edge {e}")),
+                }
+            }
+            if all {
+                return Some(format!(
+                    "blocked: an edge of the body runs inside the round wall of faces {faces:?} at ({:.3}, {:.3}, {:.3}): a void or another face lies between them",
+                    p.x, p.y, p.z
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// A chart region's extent: its x range and its y range.
@@ -836,6 +1068,8 @@ fn round_pair(
                 notes.push(format!(
                     "blocked: face {g}, round at radius {r:.3} on the same axis, lies between radii {inner:.3} and {outer:.3}: the two faces may be separate walls with a gap between"
                 ));
+            } else if let Some(note) = edge_in_round_wall(look, faces, outer_face, &a.cylinder, inner, outer) {
+                notes.push(note);
             }
             if !aligned && shorter.is_none() {
                 notes.push(format!(
@@ -931,7 +1165,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     // Every edge's exact points, read once, each with its edge: what the blocking test looks for
     // between two faces.
     let mut samples: Vec<([f64; 3], usize)> = Vec::new();
-    for e in 0..body.record().edges.len() {
+    for e in 0..body.edge_count() {
         let Some([t0, t1]) = q.edge_interval(e) else { continue };
         for k in 0..=8 {
             if let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) {
@@ -953,7 +1187,9 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
     // Why a drafted candidate of each face could not be settled, kept apart from `nearest` (which
     // `missed` holds while the scan runs).
     let mut unchecked: Vec<Option<String>> = vec![None; n];
-    let mut beyond: Option<f64> = None;
+    let mut beyond: Vec<f64> = Vec::new();
+    // Past this, a wall is told apart from every cluster (see `thickness_clusters`).
+    let past = (opts.max_thickness + tol) * 1.01 + 1e-6 + 2.0 * tol;
     // Records, for faces `f` and `g`, a face looking back `gap` away that made no pair: tilted
     // `steep` degrees apart, past the largest draft, when that is why. Only a wall some thickness
     // limit could take (`fits`: not one past the largest draft, whatever its thickness) counts
@@ -970,7 +1206,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
             return;
         }
         if fits && gap > opts.max_thickness + tol {
-            nearer(&mut beyond, gap);
+            note_beyond(&mut beyond, gap, past);
         }
         for slot in [f, g] {
             if let Some(near) = nearest.get_mut(slot) {
@@ -1131,7 +1367,7 @@ pub fn analyze(body: &Body, opts: &Options) -> Result<Analysis> {
                     pool.push(*s);
                 }
             }
-            found = edge_block(&pool, a, &p.mid, p.thickness, &p.shared, p.faces, tol);
+            found = edge_block(&mut HalfWalls::new(&pool, a, &p.mid, p.thickness, tol * 100.0), &p.shared, &[], p.faces);
         }
         let Some(p) = pairs.get_mut(flat) else { continue };
         p.notes.retain(|n| !dropped.contains(n));
@@ -1427,21 +1663,96 @@ fn openings(r: &Region2) -> Vec<Region2> {
 /// Whether `p` lies in `r` and at least `margin` from each of its edges (not on its outline or a
 /// hole's, where a wall's own rim and bores have their edges).
 fn well_inside(r: &Region2, p: Vec2, margin: f64) -> bool {
-    r.contains(p) && r.loops().flat_map(|l| l.segs.iter()).all(|s| s.point_at(s.closest_param(p)).dist(p) >= margin)
+    r.contains(p) && clear_of_edges(r, p, margin)
 }
 
-/// The first of `samples` (exact points of the body's edges) that lies strictly between the two
-/// faces of a wall `gap` thick, more than `margin` from either, and well inside `shared` (in face
-/// `a`'s frame). `mid` is the plane halfway between them; the kernel's wall test reads the two
-/// halves of the wall either side of it, each `margin` short of its face. `None` when there is
-/// none.
-fn edge_between(samples: &[([f64; 3], usize)], a: &Flat, mid: &OutwardPlane, gap: f64, shared: &[Region2], margin: f64) -> Option<[f64; 3]> {
-    let margin = margin.min(gap * 0.25);
-    let half = gap * 0.5 - margin;
-    let [x, y, z] = mid.outward;
-    let halves =
-        [Wall::Flat { face: *mid, thickness: half }, Wall::Flat { face: OutwardPlane { point: mid.point, outward: [-x, -y, -z] }, thickness: half }];
-    edge_inside(samples, &a.plane, &halves, shared, margin, &|_| false)
+/// Whether `p` lies at least `margin` from each edge of `r`.
+fn clear_of_edges(r: &Region2, p: Vec2, margin: f64) -> bool {
+    r.loops().flat_map(|l| l.segs.iter()).all(|s| s.point_at(s.closest_param(p)).dist(p) >= margin)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`HalfWalls`] has asked the kernel's wall test on this thread.
+    static HALF_WALL_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many loops [`HalfWalls::first`] has prepared on this thread: a polyline each at most.
+    static LOOPS_PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many points it has tested on this thread: each made at least one polyline before.
+    static POINTS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: it tests each point with [`well_inside`], as before.
+    static TESTED_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The samples (exact points of the body's edges) between the two faces of a flat wall `gap`
+/// thick, read in face `a`'s frame. `mid` is the plane halfway between the faces; the kernel's
+/// wall test reads the two halves of the wall either side of it, each `margin` short of its face.
+/// Whether a sample lies in a half depends on the wall alone, not on the region searched: it is
+/// asked once per sample and kept for every opening of the pair, so each search makes the same
+/// tests on the same points, in the same order, as asking afresh.
+struct HalfWalls<'a> {
+    samples: &'a [([f64; 3], usize)],
+    frame: Frame,
+    halves: [Wall; 2],
+    margin: f64,
+    /// Each sample's answer once asked: its point in `frame` when it lies in a half, else `None`.
+    seen: Vec<Option<Option<Vec2>>>,
+}
+
+impl<'a> HalfWalls<'a> {
+    fn new(samples: &'a [([f64; 3], usize)], a: &Flat, mid: &OutwardPlane, gap: f64, margin: f64) -> Self {
+        let margin = margin.min(gap * 0.25);
+        let half = gap * 0.5 - margin;
+        let [x, y, z] = mid.outward;
+        let halves = [
+            Wall::Flat { face: *mid, thickness: half },
+            Wall::Flat { face: OutwardPlane { point: mid.point, outward: [-x, -y, -z] }, thickness: half },
+        ];
+        HalfWalls { samples, frame: frame_of(&a.plane), halves, margin, seen: vec![None; samples.len()] }
+    }
+
+    /// The first sample, not one of `skip`, that lies strictly between the two faces, more than
+    /// the margin from either, and well inside `shared`. `None` when there is none. The regions'
+    /// polylines are made once for the search, when a sample first needs them.
+    fn first(&mut self, shared: &[Region2], skip: &[[f64; 3]]) -> Option<[f64; 3]> {
+        let HalfWalls { samples, frame, halves, margin, seen } = self;
+        let (frame, halves, margin) = (&*frame, &halves[..], *margin);
+        #[cfg(test)]
+        if TESTED_AS_BEFORE.get() {
+            return samples.iter().zip(seen.iter_mut()).filter(|((p, _), _)| !skip.contains(p)).find_map(|((p, _), seen)| {
+                let at = *seen.get_or_insert_with(|| in_half(halves, frame, *p));
+                at.filter(|uv| shared.iter().any(|r| well_inside(r, *uv, margin))).map(|_| *p)
+            });
+        }
+        let mut regions: Option<Vec<_>> = None;
+        samples.iter().zip(seen.iter_mut()).filter(|((p, _), _)| !skip.contains(p)).find_map(|((p, _), seen)| {
+            let uv = (*seen.get_or_insert_with(|| in_half(halves, frame, *p)))?;
+            let regions = regions.get_or_insert_with(|| {
+                #[cfg(test)]
+                LOOPS_PREPARED.with(|n| n.set(n.get() + shared.iter().flat_map(Region2::loops).count()));
+                shared.iter().map(|r| (r, r.prepared())).collect()
+            });
+            let inside = regions.iter().any(|(r, prepared)| {
+                #[cfg(test)]
+                POINTS_TESTED.with(|n| n.set(n.get() + 1));
+                prepared.contains(uv) && clear_of_edges(r, uv, margin)
+            });
+            inside.then_some(*p)
+        })
+    }
+}
+
+/// Where `p` lies in `frame` when it lies in one of `halves` (the kernel's test, no slack).
+fn in_half(halves: &[Wall], frame: &Frame, p: [f64; 3]) -> Option<Vec2> {
+    let inside = halves.iter().any(|w| {
+        #[cfg(test)]
+        HALF_WALL_ASKS.with(|n| n.set(n.get() + 1));
+        ms::wall_holds(w, std::slice::from_ref(&p), 0.0).unwrap_or(false)
+    });
+    if !inside {
+        return None;
+    }
+    let [u, v] = ms::in_frame(frame, p).ok()?;
+    Some(Vec2::new(u, v))
 }
 
 /// The first of `samples` (each a point and its edge) that lies in one of `walls` (the kernel's
@@ -1470,10 +1781,67 @@ fn edge_inside(
 /// point classification: `Some(false)` in its material, `None` on its boundary or where the
 /// classification refuses.
 fn air_at(body: &Body, p: [f64; 3]) -> Option<bool> {
-    match body.classify_point(vec3(p)).ok()? {
+    #[cfg(test)]
+    AIR_ASKS.with(|n| n.set(n.get() + 1));
+    air(body.classify_point(vec3(p)).ok()?)
+}
+
+/// [`air_at`]'s answer for a point of class `c`.
+fn air(c: solidcraft_kernel::PointClass) -> Option<bool> {
+    match c {
         solidcraft_kernel::PointClass::Outside => Some(true),
         solidcraft_kernel::PointClass::Inside => Some(false),
         solidcraft_kernel::PointClass::OnBoundary => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the openings' middle points were classified on this thread (a batch counts
+    /// once).
+    static AIR_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: [`Airs`] classifies each point on its own, as before the batch.
+    static AIR_ONE_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`air_at`] at the middle point of each opening of a wall (`None`: it has none), with all the
+/// points classified in one call ([`Body::classify_points`]: one classification of the body, not
+/// one a point). The batch gives each point the class [`Body::classify_point`] gives it. When it
+/// fails (as a whole, on the first point it cannot classify) or another kernel holds the body
+/// (which the single call asks first), each point is classified on its own when it is read.
+struct Airs<'a> {
+    body: &'a Body,
+    middles: Vec<Option<[f64; 3]>>,
+    /// Each opening's class from the batch, when it answered.
+    batch: Option<Vec<Option<solidcraft_kernel::PointClass>>>,
+}
+
+impl<'a> Airs<'a> {
+    fn of(body: &'a Body, middles: Vec<Option<[f64; 3]>>) -> Self {
+        let at: Vec<Vec3> = middles.iter().flatten().map(|p| vec3(*p)).collect();
+        #[cfg(test)]
+        if AIR_ONE_BY_ONE.get() {
+            return Airs { body, middles, batch: None };
+        }
+        let batch = if at.len() > 1 && body.held_body().is_none() {
+            #[cfg(test)]
+            AIR_ASKS.with(|n| n.set(n.get() + 1));
+            body.classify_points(&at).ok().map(|classes| {
+                let mut classes = classes.into_iter();
+                middles.iter().map(|p| p.and_then(|_| classes.next())).collect()
+            })
+        } else {
+            None
+        };
+        Airs { body, middles, batch }
+    }
+
+    /// [`air_at`] at opening `i`'s middle point; `None` when it has none.
+    fn at(&self, i: usize) -> Option<bool> {
+        match &self.batch {
+            Some(classes) => air(classes.get(i).copied().flatten()?),
+            None => air_at(self.body, self.middles.get(i).copied().flatten()?),
+        }
     }
 }
 
@@ -1556,31 +1924,31 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
             faces[0], faces[1], at[0], at[1], at[2]
         )
     };
-    for r in &mouths {
+    // The edges' points between the faces, tested once for every opening below and the blocking
+    // test after them.
+    let mut walls = HalfWalls::new(samples, a, &mid, gap, tol * 100.0);
+    // Nothing met between the faces is the same for air (a bore) and for solid (a pin, a boss on
+    // each face): the body's exact point classification says which, at the mouth's middle on the
+    // mid-plane. Every mouth's middle is classified in one call.
+    let middles = mouths
+        .iter()
+        .map(|r| ms::from_frame(&frame_of(&a.plane), [r.interior_point().x, r.interior_point().y]).and_then(|p| ms::onto_plane(&mid, p)).ok())
+        .collect();
+    let airs = Airs::of(body, middles);
+    for (i, r) in mouths.iter().enumerate() {
         // The one bore behind the mouth (its section's centre in it), if just one.
         let behind: Vec<&Bore> = bores.iter().filter(|x| r.contains(x.centre)).collect();
         let bore = if let [one] = behind.as_slice() { Some(*one) } else { None };
         let cut = bore.map_or(r, |x| &x.section);
         let own = bore.map(|x| own_points(&x.faces)).unwrap_or_default();
-        let others: Vec<([f64; 3], usize)>;
-        let pool = if own.is_empty() {
-            samples
-        } else {
-            others = samples.iter().filter(|(s, _)| !own.contains(s)).copied().collect();
-            others.as_slice()
-        };
-        // Nothing met between the faces is the same for air (a bore) and for solid (a pin, a
-        // boss on each face): the body's exact point classification says which, at the mouth's
-        // middle on the mid-plane.
-        let middle = ms::from_frame(&frame_of(&a.plane), [r.interior_point().x, r.interior_point().y]).and_then(|p| ms::onto_plane(&mid, p));
         match between(r.interior_point(), &[]) {
-            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+            Ok(None) => match airs.at(i) {
                 Some(false) => {}
                 None => notes.push(format!(
                     "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
                     faces[0], faces[1]
                 )),
-                Some(true) => match edge_between(pool, a, &mid, gap, std::slice::from_ref(cut), tol * 100.0) {
+                Some(true) => match walls.first(std::slice::from_ref(cut), &own) {
                     None => {
                         if let Some(x) = bore {
                             bored.push(r.interior_point());
@@ -1608,9 +1976,8 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // between them: a hole, cut out as its section.
     for x in bores.iter().filter(|x| !mouths.iter().any(|r| r.contains(x.centre)) && outline.iter().any(|o| o.contains(x.centre))) {
         let own = own_points(&x.faces);
-        let pool: Vec<([f64; 3], usize)> = samples.iter().filter(|(s, _)| !own.contains(s)).copied().collect();
         match between(x.centre, &x.faces) {
-            Ok(None) => match edge_between(&pool, a, &mid, gap, std::slice::from_ref(&x.section), tol * 100.0) {
+            Ok(None) => match walls.first(std::slice::from_ref(&x.section), &own) {
                 None => {
                     bored.extend(x.mouths);
                     sections.push(x.section.clone());
@@ -1684,14 +2051,7 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // inside) has edges there: an exact point of the body's edges strictly between the two
     // planes and well inside the shared region is material, or a void, the sheet would span. A
     // slanted bore's own edges are the wall's boundary.
-    let others: Vec<([f64; 3], usize)>;
-    let pool = if bore_points.is_empty() {
-        samples
-    } else {
-        others = samples.iter().filter(|(s, _)| !bore_points.contains(s)).copied().collect();
-        others.as_slice()
-    };
-    if !blocked && let Some((at, note)) = edge_block(pool, a, &mid, gap, &shared, faces, tol) {
+    if !blocked && let Some((at, note)) = edge_block(&mut walls, &shared, &bore_points, faces) {
         marks.push((Mark::EdgeBlock(at), note.clone()));
         notes.push(note);
     }
@@ -1730,18 +2090,10 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     }))
 }
 
-/// The first of `samples` between the faces of flat pair `faces` (first face `a`, `gap` apart,
-/// halfway plane `mid`) well inside `shared`, and the `blocked` note it makes.
-fn edge_block(
-    samples: &[([f64; 3], usize)],
-    a: &Flat,
-    mid: &OutwardPlane,
-    gap: f64,
-    shared: &[Region2],
-    faces: [usize; 2],
-    tol: f64,
-) -> Option<([f64; 3], String)> {
-    let at = edge_between(samples, a, mid, gap, shared, tol * 100.0)?;
+/// The first of the samples between the faces of flat pair `faces` (`walls`), not one of
+/// `skip`, well inside `shared`, and the `blocked` note it makes.
+fn edge_block(walls: &mut HalfWalls<'_>, shared: &[Region2], skip: &[[f64; 3]], faces: [usize; 2]) -> Option<([f64; 3], String)> {
+    let at = walls.first(shared, skip)?;
     let note = format!(
         "blocked: an edge of the body runs between faces {} and {} at ({:.3}, {:.3}, {:.3}), inside the wall the sheet would span",
         faces[0], faces[1], at[0], at[1], at[2]
@@ -2103,11 +2455,12 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
-    for r in mouths {
-        // As for a flat wall: air (a bore) or solid (a pin) at the mouth's middle on the bisector.
-        let middle = ms::from_frame(&frame, [r.interior_point().x, r.interior_point().y]);
+    // As for a flat wall: air (a bore) or solid (a pin) at the mouth's middle on the bisector,
+    // every mouth's middle classified in one call.
+    let airs = Airs::of(body, mouths.iter().map(|r| ms::from_frame(&frame, [r.interior_point().x, r.interior_point().y]).ok()).collect());
+    for (i, r) in mouths.into_iter().enumerate() {
         match between(r.interior_point())? {
-            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+            Ok(None) => match airs.at(i) {
                 Some(false) => {}
                 None => notes.push(format!(
                     "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
@@ -2309,7 +2662,7 @@ struct Joined {
 fn joined(p: &Pair, circles: &[(usize, JointCircle)], tol: f64) -> Result<Joined> {
     let only: Vec<JointCircle> = circles.iter().map(|(_, c)| *c).collect();
     let made = join_on_circles(&p.shared, &p.filled, p.filled_over, &only, tol)
-        .map_err(|e| DocError::Invalid(format!("midsurface: the joints of the sheet of faces {:?}: {e}", p.faces)))?;
+        .map_err(|e| ops_error(format_args!("the joints of the sheet of faces {:?}", p.faces), e))?;
     let rounds_of = |at: &[usize]| at.iter().filter_map(|k| circles.get(*k).map(|(r, _)| *r)).collect();
     Ok(Joined { rounds: rounds_of(&made.joined), partial: rounds_of(&made.partial), shared: made.shared, filled_over: made.filled_over })
 }
@@ -2447,10 +2800,10 @@ fn carry_ends(
 }
 
 /// Whether an open edge of sheet `sheet` (its rim) is a circle lying whole within `tol` of
-/// `plane`: the kernel's exact bound (`mid_joint::rim_on_plane`), no points sampled. A rim the
+/// `plane`: the kernel's exact bound ([`Body::rim_on_plane`]), no points sampled. A rim the
 /// kernel cannot read (input it refuses) does not count as on the plane: the end is not carried.
 fn rim_on(sheet: &Body, plane: &OutwardPlane, tol: f64) -> bool {
-    rim_on_plane(sheet.record(), plane, tol).is_ok_and(|on| on)
+    sheet.rim_on_plane(Vec3::from(plane.point), Vec3::from(plane.outward), tol).is_ok_and(|on| on)
 }
 
 /// The widest a hole is: the largest distance between two points of its outline, whatever way
@@ -2461,6 +2814,32 @@ fn hole_size(h: &Loop2, tol: f64) -> f64 {
     let pts = h.polyline((rough * 1e-4).max(tol));
     let pts: Vec<Vec2> = pts.iter().copied().collect();
     pts.iter().enumerate().flat_map(|(i, p)| pts.iter().skip(i + 1).map(move |q| p.dist(*q))).fold(0.0, f64::max)
+}
+
+/// Whether `build` would fill a hole of a round wall's outer face `outer_face`: one no wider than
+/// its size to fill below, as [`hole_size`] fills a flat hole. A drilled hole's outline is a curve
+/// no chart loop holds, so each loop of the face is measured on its exact edges (the largest
+/// distance between two of their points, never more than the outline's length on the face): when
+/// every loop is wider than the size, so is every hole, and none is filled. Otherwise, or when a
+/// loop cannot be read, true: the build refuses rather than carry a hole it was asked to fill.
+fn round_hole_filled(body: &Body, outer_face: usize, build: &Build) -> bool {
+    let q = Query::new(body.record());
+    let Some(face) = q.record().faces.get(outer_face) else { return true };
+    let below = build.suppress_holes_below;
+    face.loops.iter().any(|l| {
+        let Bounds::Edges { edges } = l else { return true };
+        let mut points: Vec<Vec3> = Vec::new();
+        for u in edges {
+            let e = u.edge as usize;
+            let Some([t0, t1]) = q.edge_interval(e) else { return true };
+            for k in 0..=8 {
+                let Some((p, _)) = q.edge_at(e, t0 + (t1 - t0) * (f64::from(k) / 8.0)) else { return true };
+                points.push(p);
+            }
+        }
+        // Wider than `below` as soon as two points are farther apart.
+        !points.iter().enumerate().any(|(i, a)| points.iter().skip(i + 1).any(|b| a.dist(*b) > below))
+    })
 }
 
 /// The mid-sheets of `pairs` (a choice among an [`Analysis`]'s pairs), joined: where a solid edge
@@ -2478,6 +2857,52 @@ type Carry = fn(Body, &[RoundEnd], &[Pair], usize, &[(usize, usize)], f64) -> (B
 /// [`sheets_with`], the round sheets' ends carried by `carry` ([`carry_ends`]; a test gives one
 /// that misses the plane, to see both sheets keep their own edges).
 fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> Result<Vec<Sheet>> {
+    Ok(make_sheets(body, pairs, build, Run::Build(carry))?.0.into_iter().map(|(_, s)| s).collect())
+}
+
+/// How [`make_sheets`] runs.
+#[derive(Clone, Copy)]
+enum Run {
+    /// A build: the round sheets made and their ends carried by the [`Carry`] given, and the first
+    /// refusal ends it.
+    Build(Carry),
+    /// A survey for [`flat_joints`]: no round sheet is made (a round sheet is never moved by a
+    /// flat joint), and a flat joint the kernel refuses to make is recorded with why while the
+    /// others are made.
+    Survey,
+}
+
+/// What the joints between flat walls did ([`join_flat`]).
+#[derive(Default)]
+struct FlatJoining {
+    /// For each two flat pairs that meet (owner, other): whether the owner's sheet was joined to
+    /// the other's along some edge.
+    meets: Vec<(usize, usize, bool)>,
+    /// Each two flat pairs whose sheets were tried on an edge, once, with the line their halfway
+    /// planes meet in.
+    tried: Vec<(Line, usize, usize)>,
+    /// In a survey: the joints the kernel refused, (pair, pair, why), the lower index first, each
+    /// two pairs once, in the order the survey met them (a build fails at the first instead).
+    failed: Vec<(usize, usize, String)>,
+    /// The flat pairs whose sheet is said not to be joined to another flat pair it meets, (owner,
+    /// other), each once ([`unjoined`]): the build's note on the owner's sheet.
+    unjoined: Vec<(usize, usize)>,
+}
+
+impl FlatJoining {
+    /// The kernel refused the joint of pairs `a` and `b` (`why`): recorded the lower index first,
+    /// unless those two pairs are recorded already (seen on another edge, either way round).
+    fn refused(&mut self, a: usize, b: usize, why: String) {
+        let (lo, hi) = (a.min(b), a.max(b));
+        if !self.failed.iter().any(|(x, y, _)| (*x, *y) == (lo, hi)) {
+            self.failed.push((lo, hi, why));
+        }
+    }
+}
+
+/// The sheets of `pairs`, each with its pair (an index into `pairs`), and what their flat joints
+/// did: the build ([`Run::Build`]) or the survey [`flat_joints`] reads ([`Run::Survey`]).
+fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run) -> Result<(Vec<(usize, Sheet)>, FlatJoining)> {
     let bad = |m: String| DocError::Invalid(format!("midsurface: {m}"));
     if body.is_mesh() {
         return Err(bad("a mesh body has no exact faces to join".into()));
@@ -2531,13 +2956,15 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
         let mut fresh: Vec<(usize, usize, String)> = Vec::new();
         for (i, p) in pairs.iter().enumerate() {
             let Some(round) = &p.round else { continue };
+            let Run::Build(carry) = run else { continue };
             // The faces cover different parts of the wall: the outer face's offset would add the
             // parts with no inner face. Not built (`report` names its faces), even when accepted.
             if !round.whole {
                 continue;
             }
-            // The offset carries every hole of the sheet face: holes cannot be filled over yet.
-            if round.holes > 0 && (!build.carry_holes || build.suppress_holes_below > 0.0) {
+            // The offset carries every hole of the outer face: holes cannot be filled over yet. A
+            // size to fill below that every hole is wider than fills none of them.
+            if round.holes > 0 && (!build.carry_holes || (build.suppress_holes_below > 0.0 && round_hole_filled(body, round.sheet_face, build))) {
                 return Err(bad(format!(
                     "the round wall of faces {:?} has {} holes, and holes in a round wall cannot be filled over yet: build it with holes carried and none suppressed, or leave the pair out",
                     p.faces, round.holes
@@ -2667,76 +3094,7 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
     // sheets' corners as they were before any joint moved them (at a corner where three walls
     // meet, the first joint moves the corner the second's edge ends at); the move is made on the
     // corners as they are now, at the same place (a move keeps the number of corners).
-    let original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
-    // For each pair of pairs that meet, whether each one's sheet was joined along some edge.
-    let mut meets: Vec<(usize, usize, bool)> = Vec::new();
-    for e in 0..body.record().edges.len() {
-        let on = q.edge_faces(e);
-        let [fa, fb] = on.as_slice() else { continue };
-        let ends = q.edge_interval(e).and_then(|[t0, t1]| Some((q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0)));
-        // Whether flat pair `i`'s sheet, as it was before any joint, has an edge along this one
-        // seen on its halfway plane.
-        let runs_along = |i: usize| {
-            let (Some(p), Some((p0, p1))) = (pairs.get(i), ends) else { return false };
-            let (Ok(e0), Ok(e1)) = (ms::onto_plane(&p.mid, array(p0)), ms::onto_plane(&p.mid, array(p1))) else { return false };
-            p.round.is_none()
-                && built.iter().zip(&original).any(|((j, s), before)| *j == i && !s.curved && edge_along(before, e0, e1, matching).is_some())
-        };
-        // The pairs holding a face. A face in several (a skin split by the walls behind it): the
-        // ones whose sheets run along the edge meet there, whatever the pairs' order; the others
-        // cover another part of the face. When none does, each is tried, and says so.
-        let owners = |f: &usize| -> Vec<usize> {
-            let all: Vec<usize> = pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(f)).map(|(i, _)| i).collect();
-            if all.len() < 2 {
-                return all;
-            }
-            let along: Vec<usize> = all.iter().copied().filter(|i| runs_along(*i)).collect();
-            if along.is_empty() { all } else { along }
-        };
-        let (side_a, side_b) = (owners(fa), owners(fb));
-        for (ia, ib) in side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib))) {
-            if ia == ib {
-                continue;
-            }
-            let (Some(pa), Some(pb)) = (pairs.get(ia), pairs.get(ib)) else { continue };
-            // A flat wall meeting a round one is joined (or said not to be) by its joint above.
-            if pa.round.is_some() || pb.round.is_some() {
-                continue;
-            }
-            let joint = planes_meeting(&pa.mid, &pb.mid).map_err(|e| bad(format!("joint of pairs {ia} and {ib}: {e}")))?;
-            let Some(joint) = joint else { continue };
-            let Some((p0, p1)) = ends else { continue };
-            for (owner_index, other, plane) in [(ia, ib, &pa.mid), (ib, ia, &pb.mid)] {
-                let mut joined = false;
-                // The edge seen on this pair's halfway plane.
-                if let (Ok(e0), Ok(e1)) = (ms::onto_plane(plane, array(p0)), ms::onto_plane(plane, array(p1))) {
-                    for ((_, sheet), before) in built.iter_mut().zip(&original).filter(|((i, s), _)| *i == owner_index && !s.curved) {
-                        if before.len() != sheet.corners.len() {
-                            continue;
-                        }
-                        let Some(k) = edge_along(before, e0, e1, matching) else { continue };
-                        // A sheet its earlier joints already closed up (a rib as tall as the
-                        // plate) has no edge left to move: it is absorbed below, and needs no
-                        // more joints.
-                        if sheet.corners != *before && ms::polygon_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching {
-                            joined = true;
-                            continue;
-                        }
-                        let moved = move_edge_onto_line(&sheet.corners, k, &joint)
-                            .map_err(|e| bad(format!("moving an edge of the sheet of faces {:?}: {e}", sheet.faces)))?;
-                        if let Some(moved) = moved {
-                            sheet.corners = moved;
-                            joined = true;
-                        }
-                    }
-                }
-                match meets.iter_mut().find(|(o, w, _)| *o == owner_index && *w == other) {
-                    Some(slot) => slot.2 |= joined,
-                    None => meets.push((owner_index, other, joined)),
-                }
-            }
-        }
-    }
+    let FlatPass { original, mut joining } = join_flat(body, &q, pairs, &mut built, matching, matches!(run, Run::Survey))?;
     // A wall no taller than the plate it stands in (a rib between slots) has both its edges moved
     // onto the plate's halfway line: nothing is left of it, and the plate already holds that
     // material. Only a sheet a joint moved: a small plate no joint touched keeps its sheet.
@@ -2780,19 +3138,374 @@ fn sheets_carried(body: &Body, pairs: &[Pair], build: &Build, carry: Carry) -> R
     }
     // Never silent: a wall that meets another but whose sheet was joined to it along no edge (a
     // wall absorbed into the other needs no joint of its own).
-    let standing = |built: &[(usize, Sheet)], i: usize| built.iter().any(|(j, s)| *j == i && !s.curved && !s.collapsed);
-    for (owner, other, joined) in meets {
-        if joined || !standing(&built, owner) || !standing(&built, other) {
-            continue;
-        }
-        let Some(theirs) = pairs.get(other).map(|p| p.faces) else { continue };
-        if let Some((_, sheet)) = built.iter_mut().find(|(i, s)| *i == owner && !s.curved && !s.collapsed) {
-            sheet.notes.push(format!(
-                "a joint with the sheet of faces {theirs:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet"
-            ));
+    joining.unjoined = unjoined(&joining.meets, &built);
+    for (owner, other) in &joining.unjoined {
+        let Some(theirs) = pairs.get(*other).map(|p| p.faces) else { continue };
+        if let Some((_, sheet)) = built.iter_mut().find(|(i, s)| i == owner && !s.curved && !s.collapsed) {
+            sheet.notes.push(unjoined_note(theirs));
         }
     }
-    Ok(built.into_iter().map(|(_, s)| s).collect())
+    Ok((built, joining))
+}
+
+/// The build's note on a flat sheet joined along no edge to the sheet of faces `theirs` it meets
+/// ([`unjoined`]); [`flat_joints`] gives the same words as a joint's warning.
+fn unjoined_note(theirs: [usize; 2]) -> String {
+    format!("a joint with the sheet of faces {theirs:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet")
+}
+
+/// Why [`flat_joints`] lists two flat pairs not joined when the build moved their sheets onto the
+/// line their halfway planes meet in, or tried to, and gives no warning, but the sheets share no
+/// stretch of that line.
+const NO_STRETCH: &str = "the two sheets share no stretch of the line their halfway planes meet in, so no joint is made there";
+
+/// Puts the build's note of each joint not made in `unjoined` (owner, other) on every joint made
+/// in `out` that holds both pairs, as its warning: the note word for word, after the faces of the
+/// owner's sheet it is on (`faces` gives a pair's faces). Returns the ones no joint made holds.
+fn warn_unjoined(out: &mut [FlatJoint], unjoined: &[(usize, usize)], faces: impl Fn(usize) -> Option<[usize; 2]>) -> Vec<(usize, usize)> {
+    let mut lone = Vec::new();
+    for (owner, other) in unjoined {
+        let (Some(mine), Some(theirs)) = (faces(*owner), faces(*other)) else {
+            lone.push((*owner, *other));
+            continue;
+        };
+        let said = format!("on the sheet of faces {mine:?}: {}", unjoined_note(theirs));
+        let mut on_line = false;
+        for j in out.iter_mut().filter(|j| j.pairs.contains(owner) && j.pairs.contains(other)) {
+            if let FlatJointKind::Made { warning, .. } = &mut j.kind {
+                on_line = true;
+                *warning = Some(match warning.take() {
+                    Some(before) => format!("{before}; {said}"),
+                    None => said.clone(),
+                });
+            }
+        }
+        if !on_line {
+            lone.push((*owner, *other));
+        }
+    }
+    lone
+}
+
+/// The two pairs of each joint in `tried`, the lower index first, each two once, whose sheets
+/// both stand (`stands`) but that no entry of `listed` holds both of: their sheets share no
+/// stretch of the line, and the build says nothing about them.
+fn unlisted(tried: &[(Line, usize, usize)], listed: &[FlatJoint], stands: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (_, a, b) in tried {
+        let (lo, hi) = ((*a).min(*b), (*a).max(*b));
+        if stands(lo) && stands(hi) && !out.contains(&(lo, hi)) && !listed.iter().any(|j| j.pairs.contains(&lo) && j.pairs.contains(&hi)) {
+            out.push((lo, hi));
+        }
+    }
+    out
+}
+
+/// The pairs whose sheets stand (a flat sheet the joints did not absorb) among `built`.
+fn standing(built: &[(usize, Sheet)], i: usize) -> bool {
+    built.iter().any(|(j, s)| *j == i && !s.curved && !s.collapsed)
+}
+
+/// The flat pairs `meets` (owner, other, joined) says are not joined to another flat pair they
+/// meet, (owner, other), each once: both sheets stand ([`standing`]; a wall absorbed into the
+/// other needs no joint of its own) and the owner's sheet was joined to the other's along no
+/// edge. The build names each on the owner's sheet.
+fn unjoined(meets: &[(usize, usize, bool)], built: &[(usize, Sheet)]) -> Vec<(usize, usize)> {
+    meets.iter().filter(|(o, w, joined)| !joined && standing(built, *o) && standing(built, *w)).map(|(o, w, _)| (*o, *w)).collect()
+}
+
+/// What [`join_flat`] did: the sheets' corners as they were before any flat joint moved them,
+/// and what the joints did.
+struct FlatPass {
+    original: Vec<Vec<[f64; 3]>>,
+    joining: FlatJoining,
+}
+
+/// Edge `k` of the sheet `sheet` (its corners `before` any joint moved it) moved onto `joint`,
+/// unless an earlier joint closed the sheet up; whether the sheet is joined there.
+fn join_side(sheet: &mut Sheet, before: &[[f64; 3]], k: usize, joint: &Line, matching: f64) -> Result<bool> {
+    // A sheet its earlier joints already closed up (a rib as tall as the plate) has no edge left
+    // to move: it is absorbed, and needs no more joints.
+    if sheet.corners != *before && ms::polygon_area(&sheet.corners).map_err(ops_err("a sheet's area"))? <= matching * matching {
+        return Ok(true);
+    }
+    let moved =
+        move_edge_onto_line(&sheet.corners, k, joint).map_err(|e| ops_error(format!("moving an edge of the sheet of faces {:?}", sheet.faces), e))?;
+    Ok(match moved {
+        Some(moved) => {
+            sheet.corners = moved;
+            true
+        }
+        None => false,
+    })
+}
+
+/// The joints between flat walls: solid edges between faces of two flat pairs. Each edge is
+/// matched against the sheets' corners as they were before any joint moved them (at a corner
+/// where three walls meet, the first joint moves the corner the second's edge ends at); the move
+/// is made on the corners as they are now, at the same place (a move keeps the number of
+/// corners). In a `survey` a joint the kernel refuses is recorded and the others are made; in a
+/// build the refusal is the error. Work that was stopped ([`stopped`]) is the error in both.
+fn join_flat(body: &Body, q: &Query, pairs: &[Pair], built: &mut [(usize, Sheet)], matching: f64, survey: bool) -> Result<FlatPass> {
+    let original: Vec<Vec<[f64; 3]>> = built.iter().map(|(_, s)| s.corners.clone()).collect();
+    let mut out = FlatJoining::default();
+    for e in 0..body.edge_count() {
+        let on = q.edge_faces(e);
+        let [fa, fb] = on.as_slice() else { continue };
+        let ends = q.edge_interval(e).and_then(|[t0, t1]| Some((q.edge_at(e, t0)?.0, q.edge_at(e, t1)?.0)));
+        // Whether flat pair `i`'s sheet, as it was before any joint, has an edge along this one
+        // seen on its halfway plane.
+        let runs_along = |i: usize| {
+            let (Some(p), Some((p0, p1))) = (pairs.get(i), ends) else { return false };
+            let (Ok(e0), Ok(e1)) = (ms::onto_plane(&p.mid, array(p0)), ms::onto_plane(&p.mid, array(p1))) else { return false };
+            p.round.is_none()
+                && built.iter().zip(&original).any(|((j, s), before)| *j == i && !s.curved && edge_along(before, e0, e1, matching).is_some())
+        };
+        // The pairs holding a face. A face in several (a skin split by the walls behind it): the
+        // ones whose sheets run along the edge meet there, whatever the pairs' order; the others
+        // cover another part of the face. When none does, each is tried, and says so.
+        let owners = |f: &usize| -> Vec<usize> {
+            let all: Vec<usize> = pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(f)).map(|(i, _)| i).collect();
+            if all.len() < 2 {
+                return all;
+            }
+            let along: Vec<usize> = all.iter().copied().filter(|i| runs_along(*i)).collect();
+            if along.is_empty() { all } else { along }
+        };
+        let (side_a, side_b) = (owners(fa), owners(fb));
+        for (ia, ib) in side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib))) {
+            if ia == ib {
+                continue;
+            }
+            let (Some(pa), Some(pb)) = (pairs.get(ia), pairs.get(ib)) else { continue };
+            // A flat wall meeting a round one is joined (or said not to be) by its joint above.
+            if pa.round.is_some() || pb.round.is_some() {
+                continue;
+            }
+            let joint = match planes_meeting(&pa.mid, &pb.mid) {
+                Ok(joint) => joint,
+                // A survey records the refusal and goes on; work that was stopped stops it.
+                Err(e) if survey && !stops(&e) => {
+                    out.refused(ia, ib, format!("where their halfway planes meet could not be read: {e}"));
+                    continue;
+                }
+                Err(e) => return Err(ops_error(format_args!("joint of pairs {ia} and {ib}"), e)),
+            };
+            let Some(joint) = joint else { continue };
+            let Some((p0, p1)) = ends else { continue };
+            // Only the survey reads the meetings tried ([`flat_joints`]); a build does not keep them.
+            if survey && !out.tried.iter().any(|(_, x, y)| (*x, *y) == (ia, ib) || (*x, *y) == (ib, ia)) {
+                out.tried.push((joint, ia, ib));
+            }
+            for (owner_index, other, plane) in [(ia, ib, &pa.mid), (ib, ia, &pb.mid)] {
+                let mut joined = false;
+                // The edge seen on this pair's halfway plane.
+                if let (Ok(e0), Ok(e1)) = (ms::onto_plane(plane, array(p0)), ms::onto_plane(plane, array(p1))) {
+                    for ((_, sheet), before) in built.iter_mut().zip(&original).filter(|((i, s), _)| *i == owner_index && !s.curved) {
+                        if before.len() != sheet.corners.len() {
+                            continue;
+                        }
+                        let Some(k) = edge_along(before, e0, e1, matching) else { continue };
+                        match join_side(sheet, before, k, &joint, matching) {
+                            Ok(made) => joined |= made,
+                            Err(e) if survey && !stopped(&e) => out.refused(ia, ib, e.to_string()),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                match out.meets.iter_mut().find(|(o, w, _)| *o == owner_index && *w == other) {
+                    Some(slot) => slot.2 |= joined,
+                    None => out.meets.push((owner_index, other, joined)),
+                }
+            }
+        }
+    }
+    Ok(FlatPass { original, joining: out })
+}
+
+/// The joints a build of every pair of `analysis` (as `include_review_pairs` builds) makes
+/// between flat walls, and those it does not make, with why. They are read from the build's own
+/// joining ([`make_sheets`] as a survey: the same sheets, the same edges moved onto the same
+/// lines; no round sheet is made, as no flat joint moves one), and each joint line from the sheets
+/// the build leaves (the kernel's `mid_joint::joint_lines`: its two ends and how the walls meet).
+/// A joint the kernel refuses to make fails the whole build: then every flat joint is listed not
+/// made, each two pairs once with the lower index first, the first refusal with the build's
+/// error. A joint the build makes is listed made whatever the angle between the walls; one it
+/// does not make between walls not square to each other says they meet at a slant (the build
+/// does not make every such joint yet, issue #24285). The build's note of a joint not made is
+/// the warning of every joint made that holds both its pairs. Two standing sheets the build
+/// moved onto a line but that share no stretch of it are listed not made. A build of fewer pairs makes only the
+/// joints between the pairs it builds, and their ends may then lie elsewhere.
+///
+/// What the survey cannot read is listed unread ([`FlatJointKind::Unread`]), never not made: two
+/// walls the build tried to join where a sheet's outline has curved edges (the joint lines are
+/// read from straight outlines only), each two pairs once with the lower index first, and every
+/// two flat walls meeting when the kernel refuses to read the joint lines (too many meetings).
+///
+/// # Errors
+/// The work stopped while the survey ran (cancelled, out of fuel, or a call made inside another):
+/// no joint is listed, made or not, from a survey that did not finish.
+pub fn flat_joints(body: &Body, analysis: &Analysis) -> Result<Vec<FlatJoint>> {
+    let pairs = &analysis.pairs;
+    let (built, joining) = match make_sheets(body, pairs, &Build::default(), Run::Survey) {
+        Ok(made) => made,
+        Err(e) if stopped(&e) => return Err(e),
+        Err(e) => {
+            let why = format!("the build fails before it joins flat walls ({e}), so no joint between them is made");
+            return Ok(meeting_anywhere(body, pairs, &FlatJointKind::Open(why)));
+        }
+    };
+    // A joint not made, `a` and `b` in the order given. Walls not square to each other: the build
+    // does not make every joint of walls meeting at a slant yet (#24285), and the entry says so.
+    let open = |a: usize, b: usize, why: String| -> Result<FlatJoint> {
+        let slant = pairs.get(a).zip(pairs.get(b)).map(|(pa, pb)| planes_angle(&pa.mid, &pb.mid));
+        let why = match slant {
+            Some(Ok(angle)) if !angle.square => format!(
+                "the walls meet at a slant ({:.1} degrees, not square), where the build does not make every joint yet (issue #24285); {why}",
+                angle.angle.to_degrees()
+            ),
+            Some(Err(e)) if stops(&e) => return Err(ops_error("the angle between the walls", e)),
+            Some(Err(e)) => format!("the angle between the walls could not be read ({e}); {why}"),
+            _ => why,
+        };
+        Ok(FlatJoint { pairs: vec![a, b], kind: FlatJointKind::Open(why) })
+    };
+    // The build stops at the first joint the kernel refuses: no joint is made at all. Each two
+    // pairs once, the lower index first; the first holds the build's error.
+    if let Some((fa, fb, _)) = joining.failed.first() {
+        let fails = format!("not made: the build fails at the joint of pairs {fa} and {fb}, so no joint is made");
+        let mut out: Vec<FlatJoint> = Vec::new();
+        for (n, (a, b, why)) in joining.failed.iter().enumerate() {
+            out.push(match n {
+                0 => open(*a, *b, format!("the build fails here: {why}"))?,
+                _ => open(*a, *b, format!("{fails} (this joint is refused too: {why})"))?,
+            });
+        }
+        for (_, a, b) in &joining.tried {
+            let (lo, hi) = (*a.min(b), *a.max(b));
+            if !out.iter().any(|j| j.pairs == [lo, hi]) {
+                out.push(open(lo, hi, fails.clone())?);
+            }
+        }
+        return Ok(out);
+    }
+    // The flat sheets the joints left standing, each with its pair, as the kernel reads them.
+    let mut on: Vec<SheetOnPlane> = Vec::new();
+    let mut of_pair: Vec<usize> = Vec::new();
+    let mut index: Vec<Option<usize>> = Vec::with_capacity(built.len());
+    for (i, s) in &built {
+        match pairs.get(*i) {
+            Some(p) if !s.curved && !s.collapsed && s.corners.len() >= 3 => {
+                index.push(Some(on.len()));
+                on.push(SheetOnPlane { corners: s.corners.clone(), plane: p.mid });
+                of_pair.push(*i);
+            }
+            _ => index.push(None),
+        }
+    }
+    let meetings: Vec<Meeting> = joining
+        .tried
+        .iter()
+        .map(|(line, a, b)| Meeting {
+            line: *line,
+            sheets: built.iter().zip(&index).filter(|((i, _), _)| i == a || i == b).filter_map(|(_, k)| *k).collect(),
+        })
+        .collect();
+    let lines = match joint_lines(&on, &meetings) {
+        Ok(lines) => lines,
+        Err(e) => return lines_unread(body, pairs, e),
+    };
+    let mut out: Vec<FlatJoint> = lines
+        .into_iter()
+        .map(|l| {
+            let mut on_line: Vec<usize> = l.sheets.iter().filter_map(|s| of_pair.get(*s).copied()).collect();
+            on_line.sort_unstable();
+            on_line.dedup();
+            FlatJoint { pairs: on_line, kind: FlatJointKind::Made { meet: l.meet, ends: l.ends, warning: None } }
+        })
+        .collect();
+    // The build's notes of joints not made: on every joint line both pairs are on (a floor the
+    // line runs across, whose sheet has no edge there), the build's warning about it, word for
+    // word; otherwise a joint not made.
+    for (owner, other) in warn_unjoined(&mut out, &joining.unjoined, |i| pairs.get(i).map(|p| p.faces)) {
+        out.push(open(
+            owner,
+            other,
+            "no edge of the first pair's sheet lies along the second's, so the build leaves it its own edge there and says the joint was not made (the two sheets may not meet)".to_string(),
+        )?);
+    }
+    // Two walls the build joined on both sides whose sheets share no stretch of the line: not
+    // joined, though the build says nothing.
+    for (a, b) in unlisted(&joining.tried, &out, |i| standing(&built, i)) {
+        out.push(open(a, b, NO_STRETCH.to_string())?);
+    }
+    // Two walls the build tried to join where a sheet has curved edges: the joint lines are not
+    // read from it, so how the walls meet there is not known.
+    for (a, b) in curved_meetings(&joining.tried, &out, |i| curved_flat(&built, i)) {
+        let faces = [a, b].into_iter().filter(|i| curved_flat(&built, *i)).filter_map(|i| pairs.get(i).map(|p| p.faces)).collect::<Vec<_>>();
+        out.push(FlatJoint { pairs: vec![a, b], kind: FlatJointKind::Unread(curved_why(&faces)) });
+    }
+    Ok(out)
+}
+
+/// What [`flat_joints`] gives when the kernel does not read the joint lines (`e`): work that was
+/// stopped is the error; a refusal (too many meetings to read) lists every two flat walls
+/// meeting unread, as the build itself never reads the lines and its joints are not known.
+fn lines_unread(body: &Body, pairs: &[Pair], e: solidcraft_kernel::services::Error) -> Result<Vec<FlatJoint>> {
+    if stops(&e) {
+        return Err(ops_error("where the sheets meet", e));
+    }
+    let why = format!("where the sheets meet could not be read ({e}), so whether the build joins these walls is not known");
+    Ok(meeting_anywhere(body, pairs, &FlatJointKind::Unread(why)))
+}
+
+/// Why [`flat_joints`] lists two flat walls unread when a sheet of `faces` has curved edges.
+fn curved_why(faces: &[[usize; 2]]) -> String {
+    format!(
+        "the sheet of faces {faces:?} has curved edges in its outline, and joint lines are read from straight outlines only: how the build joins these walls is not known (it does not extend or trim a sheet with curved edges)"
+    )
+}
+
+/// Whether pair `i` has a flat sheet among `built` whose outline has curved edges (a survey makes
+/// no round sheet, so every curved sheet it leaves is one of these).
+fn curved_flat(built: &[(usize, Sheet)], i: usize) -> bool {
+    built.iter().any(|(j, s)| *j == i && s.curved && !s.collapsed && s.body.is_none())
+}
+
+/// The two pairs of each joint in `tried`, the lower index first, each two once, where a sheet of
+/// either has curved edges (`curved`) and no entry of `listed` holds both.
+fn curved_meetings(tried: &[(Line, usize, usize)], listed: &[FlatJoint], curved: impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for (_, a, b) in tried {
+        let (lo, hi) = ((*a).min(*b), (*a).max(*b));
+        if (curved(lo) || curved(hi)) && !out.contains(&(lo, hi)) && !listed.iter().any(|j| j.pairs.contains(&lo) && j.pairs.contains(&hi)) {
+            out.push((lo, hi));
+        }
+    }
+    out
+}
+
+/// Every two flat pairs of `pairs` whose faces meet on an edge of `body` (pairs sharing a face
+/// are one wall split by others, not two meeting), each once, lower index first, each with
+/// `kind`: what [`flat_joints`] lists when the build fails before it joins them, or when the
+/// joint lines it makes cannot be read.
+fn meeting_anywhere(body: &Body, pairs: &[Pair], kind: &FlatJointKind) -> Vec<FlatJoint> {
+    let q = Query::new(body.record());
+    let mut out: Vec<FlatJoint> = Vec::new();
+    for e in 0..body.edge_count() {
+        let on = q.edge_faces(e);
+        let [fa, fb] = on.as_slice() else { continue };
+        for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(fa)) {
+            for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(fb)) {
+                let key = vec![ia.min(ib), ia.max(ib)];
+                if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) || out.iter().any(|j| j.pairs == key) {
+                    continue;
+                }
+                out.push(FlatJoint { pairs: key, kind: kind.clone() });
+            }
+        }
+    }
+    out
 }
 
 /// The pairs that need no decision: what to build when nobody has chosen. The ones for review
@@ -2969,7 +3682,7 @@ pub fn thickness_clusters(analysis: &Analysis) -> Vec<Cluster> {
             .iter()
             // A limit leaves a pair out when it lies below the pair's thickest.
             .map(|p| p.thickest)
-            .chain(analysis.beyond)
+            .chain(analysis.beyond.iter().copied())
             .filter(|t| *t > c.thickness * 1.01 + 1e-6 && *t > c.up_to)
             .min_by(f64::total_cmp);
         // The scan takes what lies within the limit plus the slack: the limit takes this cluster
@@ -3001,9 +3714,15 @@ pub fn probe_max_thickness(body: &Body) -> f64 {
 
 /// The limit to use when none is given: probe the body with a generous limit (a fifth of its
 /// size, past which no wall is shell-like at the default aspect) and take the thickest confident
-/// cluster's suggestion. `None` when the probe finds no confident pair.
-pub fn suggested_max_thickness(body: &Body) -> Result<Option<f64>> {
-    let probe = Options { max_thickness: probe_max_thickness(body), ..Options::default() };
+/// cluster's suggestion. The probe takes no wall thinner than `min_thickness`, the minimum the
+/// scan will use, so every cluster is at least that thick and its suggestion lies past it. `None`
+/// when the probe finds no confident pair, or the minimum is past the probe's limit.
+pub fn suggested_max_thickness(body: &Body, min_thickness: f64) -> Result<Option<f64>> {
+    let max_thickness = probe_max_thickness(body);
+    if !(min_thickness.is_finite() && min_thickness < max_thickness) {
+        return Ok(None);
+    }
+    let probe = Options { min_thickness: min_thickness.max(0.0), max_thickness, ..Options::default() };
     let a = analyze(body, &probe)?;
     Ok(thickness_clusters(&a).last().map(|c| c.suggested_limit))
 }
@@ -3211,6 +3930,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::{Loop2, Vec2};
     use solidcraft_kernel::extrude;
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -3337,6 +4057,10 @@ mod tests {
         for sheet in &s {
             assert!(sheet.corners.iter().any(|c| (c[0] - 1.0).abs() < 1e-9 && (c[1] - 1.0).abs() < 1e-9), "{sheet:?}");
         }
+        // Listed as an L on that line, the bracket's full depth.
+        let listed = flat_joints_as_built(&bracket, &a);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(made_between(&listed, [1.0, 1.0, 0.0], [1.0, 1.0, 20.0]), (WallsMeet::Corner, vec![0, 1]));
     }
 
     #[test]
@@ -3434,6 +4158,153 @@ mod tests {
         assert!((m.area - 1200.0).abs() < 1e-6, "{m:?}");
         let kept = sheets_with(&plate, &a.pairs, &Build { carry_holes: true, suppress_holes_below: 9.5 }).unwrap();
         assert_eq!(kept[0].holes.len(), 1);
+    }
+
+    /// The half-wall search as it was before [`HalfWalls`] kept each sample's answer: every search
+    /// asks the kernel's wall test afresh for each point of `pool`, counted in `asks`.
+    fn half_wall_search_as_before(
+        pool: &[([f64; 3], usize)],
+        a: &Flat,
+        mid: &OutwardPlane,
+        gap: f64,
+        shared: &[Region2],
+        margin: f64,
+        asks: &mut usize,
+    ) -> Option<[f64; 3]> {
+        let margin = margin.min(gap * 0.25);
+        let half = gap * 0.5 - margin;
+        let [x, y, z] = mid.outward;
+        let halves = [
+            Wall::Flat { face: *mid, thickness: half },
+            Wall::Flat { face: OutwardPlane { point: mid.point, outward: [-x, -y, -z] }, thickness: half },
+        ];
+        let frame = frame_of(&a.plane);
+        pool.iter().map(|(p, _)| *p).find(|s| {
+            let inside = halves.iter().any(|w| {
+                *asks += 1;
+                ms::wall_holds(w, std::slice::from_ref(s), 0.0).unwrap_or(false)
+            });
+            inside && ms::in_frame(&frame, *s).is_ok_and(|[u, v]| shared.iter().any(|r| well_inside(r, Vec2::new(u, v), margin)))
+        })
+    }
+
+    #[test]
+    fn half_walls_find_what_each_search_found_before_and_test_each_point_once() {
+        // A wall 2 thick between z = 0 and z = 2 (halfway plane z = 1), read in the XY frame.
+        let a = Flat { plane: Plane::XY, out: Vec3::new(0.0, 0.0, 1.0), region: rect(40.0, 30.0) };
+        let mid = OutwardPlane { point: [0.0, 0.0, 1.0], outward: [0.0, 0.0, 1.0] };
+        let (gap, margin) = (2.0, 0.1);
+        let mut seed = 28_829_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut samples: Vec<([f64; 3], usize)> = (0..400).map(|e| ([40.0 * unit(), 30.0 * unit(), 3.0 * unit() - 0.5], e)).collect();
+        // Points exactly at the halves' ends (the margin from either face), on the halfway plane
+        // and on the faces, a duplicate under another edge, and points the kernel refuses (not
+        // finite, huge): never between.
+        let edge_cases = [[10.0, 12.0, 0.1], [11.0, 12.0, 1.9], [12.0, 12.0, 1.0], [13.0, 12.0, 0.0], [14.0, 12.0, 2.0], [15.0, 12.0, f64::NAN]];
+        for (i, p) in edge_cases.into_iter().enumerate() {
+            samples.insert(37 * i, (p, 1000 + i));
+        }
+        samples.extend([(samples[37].0, 2000), ([f64::INFINITY, 5.0, 1.0], 2001), ([1e300, 5.0, 1.0], 2002)]);
+        let mut walls = HalfWalls::new(&samples, &a, &mid, gap, margin);
+        let mut before = 0;
+        HALF_WALL_ASKS.with(|n| n.set(0));
+        for k in 0..60 {
+            // Mostly an opening's size, where little is found; every tenth the whole face, and
+            // once round the points above.
+            let (cx, cy, r) = match k {
+                5 => (12.5, 12.0, 3.5),
+                _ if k % 10 == 0 => (40.0 * unit(), 30.0 * unit(), 60.0),
+                _ => (40.0 * unit(), 30.0 * unit(), 0.5 + 2.0 * unit()),
+            };
+            let shared = [Region2 { outer: Loop2::circle(Vec2::new(cx, cy), r), holes: vec![] }];
+            // A bore's own points, left out of the search.
+            let skip: Vec<[f64; 3]> = samples.iter().map(|(p, _)| *p).filter(|_| unit() < 0.1).collect();
+            let pool: Vec<([f64; 3], usize)> = samples.iter().filter(|(p, _)| !skip.contains(p)).copied().collect();
+            let old = half_wall_search_as_before(&pool, &a, &mid, gap, &shared, margin, &mut before);
+            let new = walls.first(&shared, &skip);
+            assert_eq!(old.map(|p| p.map(f64::to_bits)), new.map(|p| p.map(f64::to_bits)), "search {k}");
+        }
+        let now = HALF_WALL_ASKS.with(std::cell::Cell::get);
+        assert!(now <= 2 * samples.len(), "{now} tests for {} points", samples.len());
+        println!("half-wall tests over 60 searches of {} points: {before} before, {now} now", samples.len());
+        assert!(before >= 10 * now, "{before} tests before, {now} now");
+    }
+
+    #[test]
+    fn a_plate_with_a_grid_of_holes_tests_each_edge_point_once_not_once_per_hole() {
+        // A plate 100 x 100 x 4 with 4 x 4 holes of radius 3: one flat pair, 16 mouths, each
+        // searched for an edge between the faces, then the whole sheet.
+        let holes = (0..16_u32).map(|i| Loop2::circle(Vec2::new(20.0 + 20.0 * f64::from(i % 4), 20.0 + 20.0 * f64::from(i / 4)), 3.0)).collect();
+        let plate = extrude(&Plane::XY, &[Region2 { outer: rect(100.0, 100.0).outer, holes }], 0.0, 4.0).unwrap().pop().unwrap();
+        HALF_WALL_ASKS.with(|n| n.set(0));
+        let a = analyze(&plate, &opts(5.0)).unwrap();
+        let asks = HALF_WALL_ASKS.with(std::cell::Cell::get);
+        assert_eq!(a.pairs.len(), 1, "{a:?}");
+        let p = &a.pairs[0];
+        assert_eq!(p.confidence, Confidence::High, "{p:?}");
+        assert!((p.overlap_area - (10_000.0 - 16.0 * 9.0 * PI)).abs() < 1e-6, "{p:?}");
+        // At most both halves per edge point (9 per edge), once for the pair. Asked afresh, the
+        // 17 searches each passed over every point.
+        let points = 9 * plate.edge_count();
+        println!("half-wall tests for 16 holes: {asks} for {points} edge points");
+        assert!(asks > 0 && asks <= 2 * points, "{asks} tests for {points} points");
+    }
+
+    #[test]
+    fn half_wall_searches_over_regions_with_holes_find_what_they_found_before() {
+        // The wall of the half-wall test above, searched over its face less holes, as a sheet's
+        // region is: up to 30 holes placed at random (fixed seed), some points left out.
+        let a = Flat { plane: Plane::XY, out: Vec3::new(0.0, 0.0, 1.0), region: rect(40.0, 30.0) };
+        let mid = OutwardPlane { point: [0.0, 0.0, 1.0], outward: [0.0, 0.0, 1.0] };
+        let (gap, margin) = (2.0, 0.1);
+        let mut seed = 2_995_001_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let samples: Vec<([f64; 3], usize)> = (0..300).map(|e| ([40.0 * unit(), 30.0 * unit(), 3.0 * unit() - 0.5], e)).collect();
+        let mut walls = HalfWalls::new(&samples, &a, &mid, gap, margin);
+        let mut asks = 0;
+        for k in 0..30_u32 {
+            let holes = (0..=k).map(|_| Loop2::circle(Vec2::new(40.0 * unit(), 30.0 * unit()), 0.5 + 4.0 * unit())).collect();
+            let shared = [Region2 { outer: rect(40.0, 30.0).outer, holes }];
+            let skip: Vec<[f64; 3]> = samples.iter().map(|(p, _)| *p).filter(|_| unit() < 0.3).collect();
+            let pool: Vec<([f64; 3], usize)> = samples.iter().filter(|(p, _)| !skip.contains(p)).copied().collect();
+            let old = half_wall_search_as_before(&pool, &a, &mid, gap, &shared, margin, &mut asks);
+            let new = walls.first(&shared, &skip);
+            assert_eq!(old.map(|p| p.map(f64::to_bits)), new.map(|p| p.map(f64::to_bits)), "search {k}");
+        }
+    }
+
+    #[test]
+    fn a_plate_with_a_grid_of_holes_makes_each_loop_polyline_once_per_search() {
+        // The plate above: 16 mouths searched for an edge between the faces, then the sheet with
+        // its 16 holes. The old test of each point and the new one give the same analysis and
+        // the same sheets.
+        let holes = (0..16_u32).map(|i| Loop2::circle(Vec2::new(20.0 + 20.0 * f64::from(i % 4), 20.0 + 20.0 * f64::from(i / 4)), 3.0)).collect();
+        let plate = extrude(&Plane::XY, &[Region2 { outer: rect(100.0, 100.0).outer, holes }], 0.0, 4.0).unwrap().pop().unwrap();
+        let run = |before: bool| {
+            TESTED_AS_BEFORE.with(|s| s.set(before));
+            LOOPS_PREPARED.with(|n| n.set(0));
+            POINTS_TESTED.with(|n| n.set(0));
+            let a = analyze(&plate, &opts(5.0)).unwrap();
+            TESTED_AS_BEFORE.with(|s| s.set(false));
+            let made = (LOOPS_PREPARED.with(std::cell::Cell::get), POINTS_TESTED.with(std::cell::Cell::get));
+            let built = sheets(&plate, &a.pairs).unwrap();
+            (format!("{a:?}"), format!("{built:?}"), made)
+        };
+        let (before, before_sheets, _) = run(true);
+        let (now, now_sheets, (polylines, tests)) = run(false);
+        assert_eq!(now, before);
+        assert_eq!(now_sheets, before_sheets);
+        // Each search makes its regions' polylines once: a mouth's circle, then the sheet's
+        // outline and its 16 holes. Before, each point tested made at least the outline's.
+        println!("loop polylines for 16 holes: {polylines} now, at least {tests} before ({tests} points tested)");
+        assert!(polylines > 0 && polylines <= 16 + 17, "{polylines}");
+        assert!(tests >= 10 * polylines, "{tests} points tested, {polylines} polylines");
     }
 
     #[test]
@@ -3677,6 +4548,16 @@ mod tests {
         let m = solidcraft_kernel::measure(&body).unwrap();
         assert!((m.area - 13600.0).abs() < 1e-6, "{m:?}");
         assert_eq!(m.faces, 5);
+        // Listed: the web stands on each flange's halfway plane in a T, the flange's two halves
+        // either side of it, on x = 20 at y = 2 and y = 58, the beam's whole length.
+        let listed = flat_joints_as_built(&beam, &a);
+        assert_eq!((listed.len(), made_count(&listed)), (2, 2), "{listed:?}");
+        let web = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9);
+        for y in [2.0, 58.0] {
+            let flange = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9 && (p.mid.point[1] - y).abs() < 1e-9);
+            assert_eq!(flange.len(), 2, "{:?}", a.pairs);
+            assert_eq!(made_between(&listed, [20.0, y, 0.0], [20.0, y, 100.0]), (WallsMeet::Tee, sorted([flange, web.clone()].concat())));
+        }
     }
 
     #[test]
@@ -3691,8 +4572,15 @@ mod tests {
         assert!((c[1].thickness - 4.0).abs() < 1e-9 && (c[1].area - 7400.0).abs() < 1e-6 && c[1].pairs == 4, "{c:?}");
         assert!((c[0].suggested_limit - 3.5).abs() < 1e-9 && (c[1].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
         // The beam is 40 x 60 x 100: a fifth of its size is past 4, so the probe sees both.
-        let max = suggested_max_thickness(&i_beam()).unwrap();
+        let max = suggested_max_thickness(&i_beam(), 0.0).unwrap();
         assert!(max.is_some_and(|m| (m - 6.0).abs() < 1e-9), "{max:?}");
+        // A minimum of 3.5 leaves the web (3) out of the probe: the flanges alone, still 6.
+        let max = suggested_max_thickness(&i_beam(), 3.5).unwrap();
+        assert!(max.is_some_and(|m| (m - 6.0).abs() < 1e-9), "{max:?}");
+        // A minimum of 7 is past the flanges' 6: no wall is that thick, so nothing is suggested,
+        // where a probe from 0 offered 6, a limit below the minimum the scan would refuse.
+        let max = suggested_max_thickness(&i_beam(), 7.0).unwrap();
+        assert_eq!(max, None);
     }
 
     #[test]
@@ -3853,7 +4741,7 @@ mod tests {
         // frame (parallel to the shared face) they touch. Neither needs a decision.
         let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
         let plate = a.pairs[0].clone();
-        let (c, s5) = (5.0_f64.to_radians().cos(), 5.0_f64.to_radians().sin());
+        let (c, s5) = (5.0_f64.to_radians().det_cos(), 5.0_f64.to_radians().det_sin());
         let at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
             outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
             holes: vec![],
@@ -3910,11 +4798,36 @@ mod tests {
         let part = union(&cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]), &cuboid([100.0, 0.0, 0.0], [140.0, 30.0, 2.5]));
         let a = analyze(&part, &opts(2.1)).unwrap();
         assert!(a.pairs.len() == 1 && (a.pairs[0].thickness - 2.0).abs() < 1e-9, "{:?}", a.pairs);
-        assert!(a.beyond.is_some_and(|t| (t - 2.5).abs() < 1e-9), "{:?}", a.beyond);
+        // 2.5 is past 2.1 by more than 1% and twice the slack: the 30 and 40 mm walls (the
+        // plates' sides) lie past it and are not kept.
+        assert!(a.beyond.len() == 1 && (a.beyond[0] - 2.5).abs() < 1e-9, "{:?}", a.beyond);
         let c = thickness_clusters(&a);
         assert!(c.len() == 1 && (c[0].suggested_limit - 2.25).abs() < 1e-9, "{c:?}");
         let again = analyze(&part, &opts(c[0].suggested_limit)).unwrap();
         assert!(again.pairs.len() == 1 && (again.pairs[0].thickness - 2.0).abs() < 1e-9, "{:?}", again.pairs);
+    }
+
+    #[test]
+    fn a_suggested_limit_looks_past_a_wall_no_limit_tells_apart_from_its_cluster() {
+        // Three plates 40 x 30, 2, 2.01 and 2.5 thick, analysed up to 2.005 with a slack of
+        // 0.001: the 2 mm plate is the only pair; 2.01 and 2.5 lie past the limit. 2.01 is within
+        // 1% of 2 (2.02), so no limit parts it from the cluster: the limit stops at the middle to
+        // the next one, (2 + 2.5) / 2 = 2.25, not at 2 x 1.5 = 3, which would take the 2.5 wall.
+        let plates = union(
+            &union(&cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 2.0]), &cuboid([100.0, 0.0, 0.0], [140.0, 30.0, 2.01])),
+            &cuboid([200.0, 0.0, 0.0], [240.0, 30.0, 2.5]),
+        );
+        let scan = |max: f64| Options { tolerance: 0.001, ..opts(max) };
+        let a = analyze(&plates, &scan(2.005)).unwrap();
+        assert!(a.pairs.len() == 1 && (a.pairs[0].thickness - 2.0).abs() < 1e-9, "{:?}", a.pairs);
+        // Kept: 2.01 (a cluster up to 2.006 could still take it) and the first wall past
+        // 2.006 x 1.01 + 0.002 = 2.0281, the 2.5.
+        assert!(a.beyond.len() == 2 && (a.beyond[0] - 2.01).abs() < 1e-9 && (a.beyond[1] - 2.5).abs() < 1e-9, "{:?}", a.beyond);
+        let c = thickness_clusters(&a);
+        assert!(c.len() == 1 && (c[0].suggested_limit - 2.25).abs() < 1e-9, "{c:?}");
+        // Scanned with it (walls up to 2.251), the 2.5 plate is still left out.
+        let again = analyze(&plates, &scan(c[0].suggested_limit)).unwrap();
+        assert!(!again.pairs.is_empty() && again.pairs.iter().all(|p| p.thickness < 2.1), "{:?}", again.pairs);
     }
 
     #[test]
@@ -4015,6 +4928,13 @@ mod tests {
             areas.sort_by(f64::total_cmp);
             assert!((areas[0] - 1131.0).abs() < 1e-6 && (areas[1] - 1131.0).abs() < 1e-6 && (areas[2] - 1521.0).abs() < 1e-6, "{areas:?}");
             assert!(!report(&a, &s).iter().any(|n| n.contains("a joint")), "{:?}", report(&a, &s));
+        }
+        // Listed: three Ls from the corner (1, 1, 1), along each wall's foot on the floor and up
+        // where the walls meet.
+        let listed = flat_joints_as_built(&corner, &a);
+        assert_eq!((listed.len(), made_count(&listed)), (3, 3), "{listed:?}");
+        for to in [[1.0, 40.0, 1.0], [40.0, 1.0, 1.0], [1.0, 1.0, 30.0]] {
+            assert_eq!(made_between(&listed, [1.0, 1.0, 1.0], to).0, WallsMeet::Corner, "{to:?}");
         }
     }
 
@@ -4119,6 +5039,11 @@ mod tests {
         assert!(sheets_with(&part, &round, &Build { carry_holes: false, suppress_holes_below: 0.0 }).is_err(), "{round:?}");
         assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 5.0 }).is_err());
         assert!(sheets_with(&part, &round, &Build::default()).is_ok());
+        // Each hole is about 2 wide on the outer face (the drill's diameter, along the axis and
+        // round it): a size to fill below of 0.01 fills none of them, so the wall is built as
+        // with none asked for; 2.5 would fill them, and is refused.
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 0.01 }).is_ok());
+        assert!(sheets_with(&part, &round, &Build { carry_holes: true, suppress_holes_below: 2.5 }).is_err());
     }
 
     #[test]
@@ -4330,6 +5255,24 @@ mod tests {
     }
 
     #[test]
+    fn a_cavity_closed_inside_a_tubes_wall_needs_a_decision() {
+        // The tube of radii 8 and 10, 50 long, with a closed box-shaped void inside its wall:
+        // x -0.4..0.4, y 8.6..9.4, z 20..30 (its corners lie 8.6 to 9.41 from the axis, all
+        // inside). Neither face's outline or openings change, and its faces are flat, so no
+        // round face lies between the two; its edges do: the pair needs a decision.
+        let void = cuboid([-0.4, 8.6, 20.0], [0.4, 9.4, 30.0]);
+        let part = solidcraft_kernel::boolean(&tube(8.0, 10.0, 0.0, 50.0), &void, BoolOp::Cut).unwrap().unwrap();
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let round: Vec<&Pair> = a.pairs.iter().filter(|p| p.is_round()).collect();
+        assert_eq!(round.len(), 1, "{:?}", a.pairs);
+        assert_eq!(round[0].confidence, Confidence::Review, "{:?}", round[0]);
+        assert!(round[0].notes.iter().any(|n| n.starts_with("blocked")), "{:?}", round[0]);
+        // The same tube without the void is one wall, built without a decision.
+        let clear = analyze(&tube(8.0, 10.0, 0.0, 50.0), &opts(5.0)).unwrap();
+        assert!(clear.pairs.iter().any(|p| p.is_round() && p.confidence == Confidence::High), "{:?}", clear.pairs);
+    }
+
+    #[test]
     fn a_short_small_ring_on_a_long_plate_is_still_paired() {
         // A plate 10,000 x 20 x 2 with a ring of radii 3 and 5, 2 tall (z = 2 to 4), standing on
         // it at the origin. A thousandth of the body is about 10: a probe that far from the
@@ -4430,6 +5373,8 @@ mod tests {
         assert!((round[0].overlap_area - 648.0 * PI).abs() < 648.0 * PI * 1e-3, "{:?}", round[0]);
         assert_eq!(flat[0].confidence, Confidence::High, "{:?}", flat[0]);
         assert!((flat[0].overlap_area - (3600.0 - 64.0 * PI)).abs() < 1e-3, "{:?}", flat[0]);
+        // No two flat walls meet: no joint between flat walls is listed.
+        assert!(flat_joints_as_built(&part, &a).is_empty());
         // One joint, a circle of radius 9 about (0, 0, 2).
         assert_eq!(a.joints.len(), 1, "{:?}", a.joints);
         let JointKind::Circle { centre, radius } = a.joints[0].kind.clone() else { panic!("{:?}", a.joints) };
@@ -4581,7 +5526,7 @@ mod tests {
         // degrees from z: the halfway plane z = 1 cuts it in an ellipse of semi-axes 3 and
         // 3 / cos 30, centred at (20, 15). The sheet is 1200 - 9 pi / cos 30. The two faces'
         // openings are that ellipse moved 1 tan 30 either way; what they share is smaller.
-        let (s30, c30) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+        let (s30, c30) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
         let axis = Vec3::new(s30, 0.0, c30);
         let drill = solidcraft_kernel::cylinder(Vec3::new(20.0, 15.0, 1.0) - axis * 10.0, axis, 3.0, 20.0).unwrap();
         let part = cut(&block(40.0, 30.0, 2.0), &drill);
@@ -5049,10 +5994,498 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("meet at an angle")), "{notes:?}");
     }
 
+    /// The joints between flat walls the analysis lists for `part` ([`flat_joints`]), checked
+    /// against a build of every pair it analysed, which is what they describe. Each joint made has
+    /// two pairs at least, in increasing order; its ends lie on the halfway planes of all its
+    /// pairs and on edges of its pairs' built sheets, each at a corner of a built sheet (where the
+    /// build moved their edges to, or where another sheet ends on the line), and its middle on an
+    /// edge of one of its pairs' sheets. The joints listed not made are exactly the build's
+    /// notes of joints not made, each on the first pair's sheet naming the second's faces; a note
+    /// about two pairs that are both on a joint made is that joint's warning. A build that fails
+    /// lists every joint not made, each two pairs once with the lower index first, exactly one of
+    /// them where the build fails, with its own error.
+    fn flat_joints_as_built(part: &Body, a: &Analysis) -> Vec<FlatJoint> {
+        let listed = flat_joints(part, a).unwrap();
+        let built = match sheets(part, &a.pairs) {
+            Ok(s) => s,
+            Err(e) => {
+                assert!(!listed.is_empty() && listed.iter().all(|j| matches!(j.kind, FlatJointKind::Open(_))), "{listed:?}");
+                let e = e.to_string();
+                // Exactly one entry is where the build fails, with its error; each two pairs
+                // once, the lower index first.
+                let fails = listed
+                    .iter()
+                    .filter(|j| matches!(&j.kind, FlatJointKind::Open(why) if why.contains("the build fails here: ")))
+                    .collect::<Vec<_>>();
+                assert!(
+                    fails.len() == 1 && matches!(&fails[0].kind, FlatJointKind::Open(why) if why.contains(&format!("the build fails here: {e}"))),
+                    "{e}: {listed:?}"
+                );
+                for (n, j) in listed.iter().enumerate() {
+                    assert!(j.pairs.len() == 2 && j.pairs[0] < j.pairs[1], "{j:?}");
+                    assert!(!listed[..n].iter().any(|k| k.pairs == j.pairs), "{listed:?}");
+                }
+                return listed;
+            }
+        };
+        // Whether `p` lies on the plane of pair `i`'s halfway plane, and on an edge of `corners`.
+        let on_plane = |i: usize, p: [f64; 3]| {
+            let (o, n) = (a.pairs[i].mid.point, a.pairs[i].mid.outward);
+            let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            ((p[0] - o[0]) * n[0] + (p[1] - o[1]) * n[1] + (p[2] - o[2]) * n[2]).abs() / length < 1e-9
+        };
+        let on_edge = |corners: &[[f64; 3]], p: [f64; 3]| {
+            (0..corners.len()).any(|k| {
+                let (s, e) = (corners[k], corners[(k + 1) % corners.len()]);
+                let d = [e[0] - s[0], e[1] - s[1], e[2] - s[2]];
+                let dd = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                let t = ((p[0] - s[0]) * d[0] + (p[1] - s[1]) * d[1] + (p[2] - s[2]) * d[2]) / dd;
+                (0.0..=1.0).contains(&t) && near([s[0] + d[0] * t, s[1] + d[1] * t, s[2] + d[2] * t], p, 1e-9)
+            })
+        };
+        let standing = |i: usize| built.iter().filter(move |s| s.faces == a.pairs[i].faces && !s.collapsed);
+        let says_not_made = |owner: usize, other: usize| {
+            let note = format!("a joint with the sheet of faces {:?} was not made", a.pairs[other].faces);
+            standing(owner).any(|s| s.notes.iter().any(|n| n.starts_with(&note)))
+        };
+        for j in &listed {
+            match &j.kind {
+                FlatJointKind::Made { ends, warning, .. } => {
+                    assert!(j.pairs.len() >= 2 && j.pairs.windows(2).all(|w| w[0] < w[1]), "{j:?}");
+                    assert!(!near(ends[0], ends[1], 1e-6), "{j:?}");
+                    for end in ends {
+                        // Where an edge the build moved there starts or ends: on an edge of its
+                        // pairs' sheets, at a corner of a sheet (its own, or one ending on the
+                        // line where the walls on it change).
+                        assert!(j.pairs.iter().any(|i| standing(*i).any(|s| on_edge(&s.corners, *end))), "{end:?} of {j:?}");
+                        assert!(
+                            built.iter().any(|s| !s.curved && !s.collapsed && s.corners.iter().any(|c| near(*c, *end, 1e-9))),
+                            "{end:?} of {j:?}"
+                        );
+                        // On the line every wall on it meets in.
+                        assert!(j.pairs.iter().all(|i| on_plane(*i, *end)), "{end:?} of {j:?}");
+                    }
+                    // Its middle on an edge some joint moved there (no stretch without one).
+                    let middle = [(ends[0][0] + ends[1][0]) / 2.0, (ends[0][1] + ends[1][1]) / 2.0, (ends[0][2] + ends[1][2]) / 2.0];
+                    assert!(j.pairs.iter().any(|i| standing(*i).any(|s| on_edge(&s.corners, middle))), "{middle:?} of {j:?}");
+                    let named = j.pairs.iter().any(|o| j.pairs.iter().any(|w| o != w && says_not_made(*o, *w)));
+                    assert_eq!(warning.is_some(), named, "{j:?}");
+                }
+                // Two standing sheets the build joined on both sides that share no stretch of
+                // the line: listed though the build says nothing, the lower index first, and on
+                // no joint made.
+                FlatJointKind::Open(why) if why == NO_STRETCH => {
+                    let [lo, hi] = j.pairs[..] else { panic!("{j:?}") };
+                    assert!(lo < hi && standing(lo).next().is_some() && standing(hi).next().is_some(), "{j:?}");
+                    assert!(!says_not_made(lo, hi) && !says_not_made(hi, lo), "{j:?}");
+                }
+                FlatJointKind::Open(_) => {
+                    let [owner, other] = j.pairs[..] else { panic!("{j:?}") };
+                    assert!(says_not_made(owner, other), "{j:?}");
+                }
+                // Not read: two pairs, the lower index first, one with a sheet of curved edges,
+                // which the build leaves as it is.
+                FlatJointKind::Unread(why) => {
+                    let [lo, hi] = j.pairs[..] else { panic!("{j:?}") };
+                    let curved = |i: usize| built.iter().any(|s| s.faces == a.pairs[i].faces && s.curved && s.body.is_none());
+                    assert!(lo < hi && (curved(lo) || curved(hi)) && why.contains("has curved edges"), "{j:?}");
+                }
+            }
+        }
+        for s in &built {
+            for n in s.notes.iter().filter(|n| n.starts_with("a joint with the sheet of faces")) {
+                let owner = a.pairs.iter().position(|p| p.faces == s.faces).unwrap();
+                let other = a.pairs.iter().position(|p| n.starts_with(&format!("a joint with the sheet of faces {:?} ", p.faces))).unwrap();
+                let listed_so = listed.iter().any(|j| match &j.kind {
+                    FlatJointKind::Open(_) => j.pairs == [owner, other],
+                    FlatJointKind::Unread(_) => false,
+                    FlatJointKind::Made { warning, .. } => j.pairs.contains(&owner) && j.pairs.contains(&other) && warning.is_some(),
+                });
+                assert!(listed_so, "{n}: {listed:?}");
+            }
+        }
+        listed
+    }
+
+    /// The joint made between `from` and `to` (either way round) among `listed`: how the walls
+    /// meet and the pairs on it.
+    fn made_between(listed: &[FlatJoint], from: [f64; 3], to: [f64; 3]) -> (WallsMeet, Vec<usize>) {
+        listed
+            .iter()
+            .find_map(|j| match &j.kind {
+                FlatJointKind::Made { meet, ends, .. }
+                    if (near(ends[0], from, 1e-9) && near(ends[1], to, 1e-9)) || (near(ends[0], to, 1e-9) && near(ends[1], from, 1e-9)) =>
+                {
+                    Some((*meet, j.pairs.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no joint from {from:?} to {to:?}: {listed:?}"))
+    }
+
+    /// The pairs of `a` that `keep` keeps, in increasing order.
+    fn pairs_where(a: &Analysis, keep: impl Fn(&Pair) -> bool) -> Vec<usize> {
+        a.pairs.iter().enumerate().filter(|(_, p)| keep(p)).map(|(i, _)| i).collect()
+    }
+
+    fn sorted(mut v: Vec<usize>) -> Vec<usize> {
+        v.sort_unstable();
+        v
+    }
+
+    fn made_count(listed: &[FlatJoint]) -> usize {
+        listed.iter().filter(|j| matches!(j.kind, FlatJointKind::Made { .. })).count()
+    }
+
+    /// A floor 100 x 100 x 4 (z 0 to 4, centred on the origin) and `ribs` standing through it.
+    fn floor_with(ribs: &[([f64; 3], [f64; 3])]) -> Body {
+        ribs.iter().fold(cuboid([-50.0, -50.0, 0.0], [50.0, 50.0, 4.0]), |part, (lo, hi)| union(&part, &cuboid(*lo, *hi)))
+    }
+
+    /// An open tray 60 x 40 x 20, walls and floor 2 thick.
+    fn tray() -> Body {
+        solidcraft_kernel::boolean(&cuboid([0.0, 0.0, 0.0], [60.0, 40.0, 20.0]), &cuboid([2.0, 2.0, 2.0], [58.0, 38.0, 30.0]), BoolOp::Cut)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn crossing_ribs_on_a_floor_are_listed_as_two_tees_on_its_halfway_plane_and_a_cross() {
+        // Two ribs 3 thick and 20 tall (to z = 24) through the whole floor, one along x and one
+        // along y. They cut the floor's top in four, so the floor is four pairs, and each rib is
+        // two pairs, either side of the crossing. Built, every sheet reaches the halfway planes
+        // z = 2, y = 0 and x = 0. Listed as the build joins them: the rib along x stands on the
+        // floor in a T on y = 0, z = 2 from x = -50 to 50 (the four floor pairs and its two on
+        // it), the rib along y the same on x = 0, and the ribs cross in an X on x = y = 0 from
+        // z = 2 to z = 24. Nothing is left not joined.
+        let part = floor_with(&[([-50.0, -1.5, 0.0], [50.0, 1.5, 24.0]), ([-1.5, -50.0, 0.0], [1.5, 50.0, 24.0])]);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 8, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!((listed.len(), made_count(&listed)), (3, 3), "{listed:?}");
+        let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9);
+        let along_x = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9 && p.mid.outward[1].abs() > 0.5);
+        let along_y = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9 && p.mid.outward[0].abs() > 0.5);
+        assert_eq!((floor.len(), along_x.len(), along_y.len()), (4, 2, 2), "{:?}", a.pairs);
+        let tee_x = made_between(&listed, [-50.0, 0.0, 2.0], [50.0, 0.0, 2.0]);
+        assert_eq!(tee_x, (WallsMeet::Tee, sorted([floor.clone(), along_x.clone()].concat())));
+        let tee_y = made_between(&listed, [0.0, -50.0, 2.0], [0.0, 50.0, 2.0]);
+        assert_eq!(tee_y, (WallsMeet::Tee, sorted([floor, along_y.clone()].concat())));
+        let cross = made_between(&listed, [0.0, 0.0, 2.0], [0.0, 0.0, 24.0]);
+        assert_eq!(cross, (WallsMeet::Cross, sorted([along_x, along_y].concat())));
+        assert!(report(&a, &sheets(&part, &a.pairs).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn an_open_trays_walls_meet_each_other_and_its_floor_in_corners() {
+        // Halfway planes: the floor's z = 1, the walls' x = 1, x = 59, y = 1 and y = 39. Every two
+        // walls meet in an L: the floor and each wall along its foot on z = 1, and each two walls
+        // at a corner from the floor's halfway plane up to the top, (1, 1, 1) to (1, 1, 20) and so
+        // on. Eight corners, all made.
+        let part = tray();
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 5, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!((listed.len(), made_count(&listed)), (8, 8), "{listed:?}");
+        let floor = pairs_where(&a, |p| p.mid.outward[2].abs() > 0.5);
+        // The wall whose halfway plane is square to axis `k` at `at`.
+        let wall = |k: usize, at: f64| pairs_where(&a, |p| p.mid.outward[k].abs() > 0.5 && (p.mid.point[k] - at).abs() < 1e-9);
+        let (west, east, south, north) = (wall(0, 1.0), wall(0, 59.0), wall(1, 1.0), wall(1, 39.0));
+        let corners = [
+            ([1.0, 1.0, 1.0], [1.0, 1.0, 20.0], [west.clone(), south.clone()]),
+            ([59.0, 1.0, 1.0], [59.0, 1.0, 20.0], [east.clone(), south.clone()]),
+            ([59.0, 39.0, 1.0], [59.0, 39.0, 20.0], [east.clone(), north.clone()]),
+            ([1.0, 39.0, 1.0], [1.0, 39.0, 20.0], [west.clone(), north.clone()]),
+            ([1.0, 1.0, 1.0], [1.0, 39.0, 1.0], [floor.clone(), west]),
+            ([59.0, 1.0, 1.0], [59.0, 39.0, 1.0], [floor.clone(), east]),
+            ([1.0, 1.0, 1.0], [59.0, 1.0, 1.0], [floor.clone(), south]),
+            ([1.0, 39.0, 1.0], [59.0, 39.0, 1.0], [floor, north]),
+        ];
+        for (from, to, walls) in corners {
+            assert_eq!(made_between(&listed, from, to), (WallsMeet::Corner, sorted(walls.concat())), "{from:?} to {to:?}");
+        }
+    }
+
+    #[test]
+    fn a_rib_stopping_short_of_the_opposite_wall_is_a_tee_to_the_floor_and_to_its_wall() {
+        // The tray with a rib 3 thick on y = 20 from its x = 0 wall to x = 40, short of the far
+        // wall (x = 58 inside), as tall as the walls. The rib cuts the x = 0 wall's inside in two,
+        // so that wall is two pairs. The rib stands on the floor in a T on y = 20, z = 1 from the
+        // wall's halfway plane x = 1 to its free end x = 40, and on the wall in a T on x = 1,
+        // y = 20 from z = 1 to 20; its end at x = 40 meets nothing. The eight corners stay.
+        // The build also says four joints were not made: each half of the x = 0 wall with the y
+        // wall at its far end (the halves share the wall's outside, whose corner edge meets each y
+        // wall, and only the half next to it runs along it). Listed as the build says them.
+        let part = union(&tray(), &cuboid([2.0, 18.5, 0.0], [40.0, 21.5, 20.0]));
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 7, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!((listed.len(), made_count(&listed)), (14, 10), "{listed:?}");
+        let floor = pairs_where(&a, |p| p.mid.outward[2].abs() > 0.5);
+        let rib = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9);
+        let west = pairs_where(&a, |p| p.mid.outward[0].abs() > 0.5 && (p.mid.point[0] - 1.0).abs() < 1e-9);
+        assert_eq!((floor.len(), rib.len(), west.len()), (1, 1, 2), "{:?}", a.pairs);
+        assert_eq!(made_between(&listed, [1.0, 20.0, 1.0], [40.0, 20.0, 1.0]), (WallsMeet::Tee, sorted([floor.clone(), rib.clone()].concat())));
+        assert_eq!(made_between(&listed, [1.0, 20.0, 1.0], [1.0, 20.0, 20.0]), (WallsMeet::Tee, sorted([west.clone(), rib].concat())));
+        // The floor's corner with the split wall: both halves on it.
+        assert_eq!(made_between(&listed, [1.0, 1.0, 1.0], [1.0, 39.0, 1.0]), (WallsMeet::Corner, sorted([floor, west.clone()].concat())));
+        let open: Vec<&FlatJoint> = listed.iter().filter(|j| matches!(j.kind, FlatJointKind::Open(_))).collect();
+        assert!(open.iter().all(|j| j.pairs.iter().any(|p| west.contains(p))), "{open:?}");
+        assert!(open.iter().all(|j| matches!(&j.kind, FlatJointKind::Open(why) if why.starts_with("no edge of the first pair's sheet"))), "{open:?}");
+    }
+
+    #[test]
+    fn a_rib_standing_inside_a_floor_is_a_tee_whose_warning_the_build_still_gives() {
+        // A rib 3 thick and 20 tall from x = -20 to 20 standing on the middle of the floor: its foot
+        // is an opening in the floor's top only, so the floor's sheet is filled over it and has
+        // no edge there. The rib's sheet is carried down to the floor's halfway plane and ends
+        // inside the floor's sheet: a T on y = 0, z = 2 from x = -20 to 20. The build still says
+        // the floor's side of it was not made (its sheet has no edge there): the T says so.
+        let part = floor_with(&[([-20.0, -1.5, 0.0], [20.0, 1.5, 24.0])]);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 2, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(made_between(&listed, [-20.0, 0.0, 2.0], [20.0, 0.0, 2.0]), (WallsMeet::Tee, vec![0, 1]));
+        let FlatJointKind::Made { warning: Some(warning), .. } = &listed[0].kind else { panic!("{listed:?}") };
+        // The build's own note on the floor's sheet, word for word, after the floor's faces.
+        let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9)[0];
+        let (mine, theirs) = (a.pairs[floor].faces, a.pairs[1 - floor].faces);
+        let note =
+            format!("a joint with the sheet of faces {theirs:?} was not made: no edge of this sheet lies along it, so the two sheets may not meet");
+        assert_eq!(warning, &format!("on the sheet of faces {mine:?}: {note}"));
+        let built = sheets(&part, &a.pairs).unwrap();
+        assert!(built.iter().any(|s| s.faces == mine && s.notes.contains(&note)), "{built:?}");
+    }
+
+    #[test]
+    fn the_builds_note_is_every_joint_lines_warning_that_holds_both_pairs() {
+        // Pairs 0 (faces [0, 1]) and 1 (faces [2, 3]) are on two joint lines, a T and an X (a
+        // floor under a short rib and a long one, all on one line); the build notes pair 0's
+        // sheet not joined to pair 1's. Both lines carry the note; a line without pair 1 does
+        // not. Pair 4 is on no joint made with pair 2: listed on its own.
+        let made = |pairs: Vec<usize>, meet: WallsMeet| FlatJoint {
+            pairs,
+            kind: FlatJointKind::Made { meet, ends: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], warning: None },
+        };
+        let mut out = vec![made(vec![0, 1, 2], WallsMeet::Tee), made(vec![0, 1, 2, 3], WallsMeet::Cross), made(vec![0, 2], WallsMeet::Corner)];
+        let lone = warn_unjoined(&mut out, &[(0, 1), (4, 2)], |i| Some([2 * i, 2 * i + 1]));
+        assert_eq!(lone, vec![(4, 2)]);
+        let note = "on the sheet of faces [0, 1]: a joint with the sheet of faces [2, 3] was not made: no edge of this sheet lies along it, so the two sheets may not meet";
+        let warnings: Vec<Option<&str>> = out
+            .iter()
+            .map(|j| match &j.kind {
+                FlatJointKind::Made { warning, .. } => warning.as_deref(),
+                FlatJointKind::Open(_) | FlatJointKind::Unread(_) => None,
+            })
+            .collect();
+        assert_eq!(warnings, vec![Some(note), Some(note), None]);
+        // Two notes on one line are joined by "; ".
+        let mut one = vec![made(vec![0, 1], WallsMeet::Tee)];
+        assert!(warn_unjoined(&mut one, &[(0, 1), (1, 0)], |i| Some([2 * i, 2 * i + 1])).is_empty());
+        let FlatJointKind::Made { warning: Some(both), .. } = &one[0].kind else { panic!("{one:?}") };
+        assert_eq!(
+            both,
+            &format!(
+                "{note}; on the sheet of faces [2, 3]: a joint with the sheet of faces [0, 1] was not made: no edge of this sheet lies along it, so the two sheets may not meet"
+            )
+        );
+    }
+
+    #[test]
+    fn a_rib_on_a_floor_with_rounded_corners_is_listed_unread_not_left_out() {
+        // The rib of `a_rib_standing_inside_a_floor_is_a_tee_whose_warning_the_build_still_gives`
+        // on a floor whose four outer corners are rounded (radius 5), far from the rib. The
+        // floor's sheet has curved edges in its outline: the build leaves it as it is, and the
+        // joint lines are read from straight outlines only. The meeting is listed, the two pairs
+        // unread with why, rather than left out.
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let arc = |cx: f64, cy: f64, start: f64| Seg2::Arc { center: p(cx, cy), radius: 5.0, start, sweep: FRAC_PI_2 };
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let outline = Loop2 {
+            segs: vec![
+                line(p(-45.0, -50.0), p(45.0, -50.0)),
+                arc(45.0, -45.0, -FRAC_PI_2),
+                line(p(50.0, -45.0), p(50.0, 45.0)),
+                arc(45.0, 45.0, 0.0),
+                line(p(45.0, 50.0), p(-45.0, 50.0)),
+                arc(-45.0, 45.0, FRAC_PI_2),
+                line(p(-50.0, 45.0), p(-50.0, -45.0)),
+                arc(-45.0, -45.0, PI),
+            ],
+        };
+        let floor = extrude(&Plane::XY, &[Region2 { outer: outline, holes: vec![] }], 0.0, 4.0).unwrap().pop().unwrap();
+        let part = union(&floor, &cuboid([-20.0, -1.5, 0.0], [20.0, 1.5, 24.0]));
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 2, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9)[0];
+        assert_eq!(listed[0], FlatJoint { pairs: vec![0, 1], kind: FlatJointKind::Unread(curved_why(&[a.pairs[floor].faces])) });
+    }
+
+    #[test]
+    fn a_stopped_survey_is_an_error_and_a_refused_reading_lists_the_joints_unread() {
+        // Stopped work (cancelled, out of fuel, a call inside another) is the kernel's failure,
+        // which the survey passes on; a refusal of the input is invalid input.
+        use solidcraft_kernel::services::Error;
+        let refused = || Error::Refused { operation: "surface::mid_joint::joint_lines", reason: "too many sheets or meetings" };
+        for e in [Error::Cancelled, Error::OutOfFuel { op: "mid_joint::joint_lines", spent: 10, limit: 10 }, Error::Reentered] {
+            assert!(stopped(&ops_error("x", e)));
+        }
+        assert!(!stopped(&ops_error("x", refused())));
+        // The crossing ribs on a floor: read with the joint lines refused, every two flat walls
+        // that meet are listed unread (the build makes its joints whether or not they are read),
+        // never not made; stopped, the survey is an error.
+        let part = floor_with(&[([-50.0, -1.5, 0.0], [50.0, 1.5, 24.0]), ([-1.5, -50.0, 0.0], [1.5, 50.0, 24.0])]);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let listed = lines_unread(&part, &a.pairs, refused()).unwrap();
+        assert!(!listed.is_empty(), "{listed:?}");
+        assert!(listed.iter().all(|j| matches!(&j.kind, FlatJointKind::Unread(why) if why.contains("too many sheets or meetings"))), "{listed:?}");
+        assert!(matches!(lines_unread(&part, &a.pairs, Error::Cancelled), Err(DocError::Kernel(_))));
+    }
+
+    #[test]
+    fn two_standing_sheets_tried_on_a_line_they_share_no_stretch_of_are_listed_not_joined() {
+        // Joints tried between pairs (2, 0), (0, 1), (1, 3) and (0, 2) again. Pairs 0 and 1 are on
+        // a joint made; 0 and 2 are on none, both standing: listed once, 0 first; 1 and 3 are on
+        // none, but pair 3's sheet does not stand (absorbed): not listed.
+        let line = Line { point: [0.0, 0.0, 0.0], direction: [1.0, 0.0, 0.0] };
+        let listed = vec![FlatJoint {
+            pairs: vec![0, 1],
+            kind: FlatJointKind::Made { meet: WallsMeet::Corner, ends: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], warning: None },
+        }];
+        let tried = [(line, 2, 0), (line, 0, 1), (line, 1, 3), (line, 0, 2)];
+        assert_eq!(unlisted(&tried, &listed, |i| i != 3), vec![(0, 2)]);
+        // A joint not made already listed for two pairs covers them.
+        let open = FlatJoint { pairs: vec![2, 0], kind: FlatJointKind::Open("no edge".into()) };
+        assert!(unlisted(&tried, &[listed[0].clone(), open], |i| i != 3).is_empty());
+    }
+
+    #[test]
+    fn a_wall_leaning_at_a_slant_is_listed_as_the_build_joins_it_and_says_why_where_it_fails() {
+        // A wall 3 thick across its faces, leaning 15 degrees from upright, standing through the
+        // floor (its foot 3 / cos 15 wide on the floor's bottom, centred on x = 0, its top at
+        // z = 24). Its halfway plane, x = z tan 15, meets the floor's z = 2 at 75 degrees, on
+        // x = 2 tan 15 = 0.5358983848622454. The wall splits the floor's top, so the floor is two
+        // pairs.
+        let (sin, cos) = (15.0_f64.to_radians().det_sin(), 15.0_f64.to_radians().det_cos());
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let lean = |z: f64| z * sin / cos;
+        // The front plane's sketch y runs down: -z.
+        let section = Loop2::polygon(&[p(-1.5 / cos, 0.0), p(1.5 / cos, 0.0), p(1.5 / cos + lean(24.0), -24.0), p(-1.5 / cos + lean(24.0), -24.0)]);
+        let leaning = |to: f64| {
+            let wall = extrude(&Plane::XZ, &[Region2 { outer: section.clone(), holes: vec![] }], -50.0, to).unwrap().pop().unwrap();
+            union(&floor_with(&[]), &wall)
+        };
+        // From y = -50 to 50, as wide as the floor: the build joins it, a T from y = -50 to 50
+        // with the floor's two pairs and the wall's on it, listed made whatever the angle, with
+        // the warning the build still gives about it.
+        let part = leaning(50.0);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 3, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let x = 0.535_898_384_862_245_4;
+        assert_eq!(made_between(&listed, [x, -50.0, 2.0], [x, 50.0, 2.0]), (WallsMeet::Tee, vec![0, 1, 2]));
+        // From y = -50 to 100, running on 50 past the floor's edge: the build fails moving the
+        // leaning sheet's edge (joints of walls meeting at a slant, issue #24285). Every joint is
+        // listed not made, each saying the walls meet at a slant, the first with the build's own
+        // error.
+        let part = leaning(100.0);
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 3, "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(made_count(&listed), 0, "{listed:?}");
+        assert!(!listed.is_empty(), "{:?}", a.pairs);
+        for j in &listed {
+            let FlatJointKind::Open(why) = &j.kind else { panic!("{j:?}") };
+            assert!(why.starts_with("the walls meet at a slant (75.0 degrees, not square)") && why.contains("issue #24285"), "{why}");
+        }
+        let FlatJointKind::Open(first) = &listed[0].kind else { panic!("{listed:?}") };
+        assert!(first.contains("the build fails here: "), "{first}");
+    }
+
+    #[test]
+    fn a_rib_above_and_one_below_on_one_line_cross_only_where_both_are() {
+        // The floor with a rib 3 thick under it along y = 0 its whole length (z -20 to 0) and a
+        // short one on top on the same line (x -20 to 20, z 4 to 24). The rib under it splits the
+        // floor's bottom, so the floor is two pairs. Both ribs' halfway planes are y = 0: one
+        // wall, running on past the floor's halfway plane z = 2 on both sides only where the short
+        // rib stands. So an X from (-20, 0, 2) to (20, 0, 2), all four pairs on it, and on either
+        // side a T of the rib under it on the floor, its two pairs and the floor's two.
+        // A block from `lo` to `hi` (the extrude runs from z = lo to z = hi).
+        let block = |lo: [f64; 2], hi: [f64; 2], z0: f64, z1: f64| {
+            let p = |x: f64, y: f64| Vec2::new(x, y);
+            let outer = Loop2::polygon(&[p(lo[0], lo[1]), p(hi[0], lo[1]), p(hi[0], hi[1]), p(lo[0], hi[1])]);
+            extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], z0, z1).unwrap().pop().unwrap()
+        };
+        let part = union(&union(&floor_with(&[]), &block([-20.0, -1.5], [20.0, 1.5], 4.0, 24.0)), &block([-50.0, -1.5], [50.0, 1.5], -20.0, 0.0));
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 4, "{:?}", a.pairs);
+        let floor = pairs_where(&a, |p| (p.thickness - 4.0).abs() < 1e-9);
+        let under = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9 && p.points[0][2] < 0.0);
+        let above = pairs_where(&a, |p| (p.thickness - 3.0).abs() < 1e-9 && p.points[0][2] > 4.0);
+        assert_eq!((floor.len(), under.len(), above.len()), (2, 1, 1), "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(made_count(&listed), 3, "{listed:?}");
+        let tee = sorted([floor.clone(), under.clone()].concat());
+        assert_eq!(made_between(&listed, [-50.0, 0.0, 2.0], [-20.0, 0.0, 2.0]), (WallsMeet::Tee, tee.clone()));
+        assert_eq!(made_between(&listed, [-20.0, 0.0, 2.0], [20.0, 0.0, 2.0]), (WallsMeet::Cross, sorted([floor, under, above].concat())));
+        assert_eq!(made_between(&listed, [20.0, 0.0, 2.0], [50.0, 0.0, 2.0]), (WallsMeet::Tee, tee));
+    }
+
+    #[test]
+    fn a_rib_on_a_plate_a_tube_stands_on_is_listed_as_the_build_with_the_round_sheet_joins_it() {
+        // The tube on the plate, and a rib 3 thick on y = 20 through the plate its whole width
+        // (x -30 to 30, up to z = 24), clear of the tube (radius 10). The rib splits the plate's
+        // top, so the plate is two pairs; the tube stands on one of them. The survey makes no
+        // round sheet; the build makes the tube's and joins it on the circle of radius 9, which
+        // changes only the plate's hole. Listed as the build joins the flat walls: a T on y = 20,
+        // z = 2 from x = -30 to 30, the plate's two pairs and the rib's on it; nothing else.
+        let part = union(&tube_on_plate(), &cuboid([-30.0, 18.5, 0.0], [30.0, 21.5, 24.0]));
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        let plate = pairs_where(&a, |p| !p.is_round() && (p.thickness - 4.0).abs() < 1e-9);
+        let rib = pairs_where(&a, |p| !p.is_round() && (p.thickness - 3.0).abs() < 1e-9);
+        assert_eq!((plate.len(), rib.len(), a.pairs.iter().filter(|p| p.is_round()).count()), (2, 1, 1), "{:?}", a.pairs);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(made_between(&listed, [-30.0, 20.0, 2.0], [30.0, 20.0, 2.0]), (WallsMeet::Tee, sorted([plate, rib].concat())));
+    }
+
+    #[test]
+    fn walls_at_a_slant_the_build_joins_are_listed_as_made() {
+        // A plate 2 thick bent up at 120 degrees: a floor z 0 to 2 from x = 0 to 40, and a leg
+        // leaning out from its x = 0 end at 60 degrees from the floor, up to z = 30, 2 thick
+        // across its faces (its outer face through the origin, sin 60 x + cos 60 z = 0, its inner
+        // face = 2), y -50 to 50. Halfway planes z = 1 and sin 60 x + cos 60 z = 1: they meet on
+        // z = 1, x = (1 - cos 60) / sin 60 = 1 / sqrt 3, 60 degrees apart. The build moves both
+        // sheets' edges onto that line: an L from y = -50 to 50, listed made like a square one.
+        let (sin, cos) = (3.0_f64.sqrt() / 2.0, 0.5);
+        let p = |x: f64, z: f64| Vec2::new(x, -z);
+        // The front plane's sketch y runs down: -z.
+        let section = Loop2::polygon(&[
+            p(0.0, 0.0),
+            p(40.0, 0.0),
+            p(40.0, 2.0),
+            p((2.0 - 2.0 * cos) / sin, 2.0),
+            p((2.0 - 30.0 * cos) / sin, 30.0),
+            p(-30.0 * cos / sin, 30.0),
+        ]);
+        let part = extrude(&Plane::XZ, &[Region2 { outer: section, holes: vec![] }], -50.0, 50.0).unwrap().pop().unwrap();
+        let a = analyze(&part, &opts(5.0)).unwrap();
+        assert_eq!(a.pairs.len(), 2, "{:?}", a.pairs);
+        assert!(!planes_angle(&a.pairs[0].mid, &a.pairs[1].mid).unwrap().square);
+        let listed = flat_joints_as_built(&part, &a);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let x = 1.0 / 3.0_f64.sqrt();
+        assert_eq!(made_between(&listed, [x, -50.0, 1.0], [x, 50.0, 1.0]), (WallsMeet::Corner, vec![0, 1]));
+    }
+
     /// A plate 40 tall standing on XY, its profile a wedge: the face y = 0 and a face from (0, 2)
     /// to (`len`, 2 + `len` tan `deg`), drafted `deg` against it.
     fn wedge(len: f64, deg: f64) -> Body {
-        let rise = len * deg.to_radians().tan();
+        let rise = len * deg.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(len, 0.0), Vec2::new(len, 2.0 + rise), Vec2::new(0.0, 2.0)];
         extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap()
     }
@@ -5069,8 +6502,8 @@ mod tests {
         assert_eq!(a.pairs.len(), 1, "{a:?}");
         let p = &a.pairs[0];
         let d = deg.to_radians();
-        let (big_d, c, h) = (2.0 / d.tan(), (d / 2.0).cos(), (d / 2.0).tan());
-        let (s0, s1) = (big_d * c / d.cos(), (len + big_d) * c);
+        let (big_d, c, h) = (2.0 / d.det_tan(), (d / 2.0).det_cos(), (d / 2.0).det_tan());
+        let (s0, s1) = (big_d * c / d.det_cos(), (len + big_d) * c);
         assert!((p.draft - deg).abs() < 1e-9, "{p:?}");
         assert!((p.thinnest - 2.0 * s0 * h).abs() < 1e-6, "{p:?}");
         assert!((p.thickest - 2.0 * s1 * h).abs() < 1e-6, "{p:?}");
@@ -5090,14 +6523,14 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         assert!((area(&s[0].corners) - p.overlap_area).abs() < 1e-3, "{s:?}");
         let n = s[0].normal;
-        assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).sin()).abs() < 1e-9, "{n:?}");
+        assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).det_sin()).abs() < 1e-9, "{n:?}");
         assert!((s[0].thickness - p.thickness).abs() < 1e-12);
         assert!(s[0].notes.iter().any(|x| x.starts_with("a drafted wall")), "{s:?}");
         let said = report(&a, &s);
         assert_eq!(said.iter().filter(|n| n.contains("is a drafted wall (3.00 degrees between its faces)")).count(), 1, "{said:?}");
         // Its corners are as far behind one face as behind the other.
         let behind_bottom = |q: [f64; 3]| q[1];
-        let behind_top = |q: [f64; 3]| (2.0 + q[0] * d.tan() - q[1]) * d.cos();
+        let behind_top = |q: [f64; 3]| (2.0 + q[0] * d.det_tan() - q[1]) * d.det_cos();
         for q in &s[0].corners {
             assert!((behind_bottom(*q) - behind_top(*q)).abs() < 1e-9, "{q:?}");
         }
@@ -5159,12 +6592,12 @@ mod tests {
         assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High), "{a:?}");
         let leg = a.pairs.iter().find(|p| p.draft > 0.0).unwrap();
         let base = a.pairs.iter().find(|p| p.draft == 0.0).unwrap();
-        let d = (1.0_f64 / 28.0).atan();
+        let d = (1.0_f64 / 28.0).det_atan();
         assert!((leg.draft - d.to_degrees()).abs() < 1e-9, "{leg:?}");
         // On the bisector the wall is twice the distance to x = 0 over cos(d / 2): 3 at the base's
         // top corner (3, 2), 2 at the leg's inner tip (2, 30), whose ends bound the sheet.
-        assert!((leg.thickest - 3.0 / (d / 2.0).cos()).abs() < 1e-6, "{leg:?}");
-        assert!((leg.thinnest - 2.0 / (d / 2.0).cos()).abs() < 1e-6, "{leg:?}");
+        assert!((leg.thickest - 3.0 / (d / 2.0).det_cos()).abs() < 1e-6, "{leg:?}");
+        assert!((leg.thinnest - 2.0 / (d / 2.0).det_cos()).abs() < 1e-6, "{leg:?}");
         assert!((base.thickness - 2.0).abs() < 1e-9);
         // The base's halfway plane y = 1 meets the leg's bisector, -x = (28 (x - 3) + (y - 2)) /
         // sqrt 785, at x = 85 / (28 + sqrt 785). Both sheets reach that line.
@@ -5184,7 +6617,7 @@ mod tests {
     fn a_frame_with_one_drafted_wall_joins_all_four_sheets_at_its_corners() {
         // A frame 60 x 40, 3 thick, 20 deep, its top wall's inner face drafted from (57, 37) to
         // (3, 37 - 54 tan 2 degrees): 3 thick at the right, about 4.9 at the left.
-        let t = 2.0_f64.to_radians().tan();
+        let t = 2.0_f64.to_radians().det_tan();
         let outer = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 40.0), Vec2::new(0.0, 40.0)];
         let inner = [Vec2::new(3.0, 3.0), Vec2::new(3.0, 37.0 - 54.0 * t), Vec2::new(57.0, 37.0), Vec2::new(57.0, 3.0)];
         let region = Region2 { outer: Loop2::polygon(&outer).ccw(), holes: vec![Loop2::polygon(&inner).ccw().reversed()] };
@@ -5217,7 +6650,7 @@ mod tests {
         // (x = 200) the drafted plane is about 12.5 away, past three times the 3 mm limit; the
         // drafted face's (x = -190) lies below the bottom's plane, with no material between. The
         // first look must read the faces' whole extents, not one point of either.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5262,8 +6695,8 @@ mod tests {
         let p = drafted[0];
         assert_eq!(p.confidence, Confidence::High, "{p:?}");
         let half = 1.5_f64.to_radians();
-        let d = (2.0 + 30.0 * 3.0_f64.to_radians().tan()) * half.sin();
-        let lens = PI * 16.0 * half.cos() - 2.0 * 4.0 * d;
+        let d = (2.0 + 30.0 * 3.0_f64.to_radians().det_tan()) * half.det_sin();
+        let lens = PI * 16.0 * half.det_cos() - 2.0 * 4.0 * d;
         assert!((whole - p.overlap_area - lens).abs() < 0.1, "{whole} - {} against {lens}", p.overlap_area);
         let s = sheets(&drilled, std::slice::from_ref(p)).unwrap();
         assert_eq!(s.len(), 1, "{s:?}");
@@ -5321,7 +6754,7 @@ mod tests {
         // round edge and skips the first look. Where they come closest (x = 0 and x = -1) they
         // stand 2 apart: past the thinnest asked for (1), so they are a gap without overlap, not
         // a wall too thin.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5351,7 +6784,7 @@ mod tests {
         // closest, beside a 4 mm plate, analysed up to 5. The two faces are said as a miss at
         // 5.5 (past the limit), but no limit could make them a wall: the suggested limit is the
         // plate's, 4 x 1.5 = 6, not halfway to 5.5 (4.75).
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 5.5 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5369,7 +6802,7 @@ mod tests {
         let drafted = face_at(&body, [-200.0, y(-200.0), 20.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == drafted).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::OutOfRange { gap }) if (gap - 5.5).abs() < 0.1), "{reason:?}");
-        assert!(a.beyond.is_some_and(|b| b > 6.0), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|b| *b > 6.0), "{:?}", a.beyond);
         let c = thickness_clusters(&a);
         assert!(c.len() == 1 && (c[0].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
     }
@@ -5381,12 +6814,12 @@ mod tests {
         // like one drafted wall 4 to 6.1 thick, past a limit of 5. The probe finds the plates'
         // inner faces between them: said as too thick, but no limit could make it one wall, so
         // the thinnest wall left out is no longer 6.1.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let lower = cuboid([0.0, 0.0, 0.0], [40.0, 1.0, 40.0]);
         let pts = [Vec2::new(0.0, 3.0), Vec2::new(40.0, 3.0), Vec2::new(40.0, 4.0 + 40.0 * t), Vec2::new(0.0, 4.0)];
         let upper = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&union(&lower, &upper), &opts(5.0)).unwrap();
-        assert!(a.beyond.is_some_and(|b| b > 6.5), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|b| *b > 6.5), "{:?}", a.beyond);
     }
 
     #[test]
@@ -5395,7 +6828,7 @@ mod tests {
         // straight-edged, analysed up to 5: past three times the limit, the first look passes
         // them over before their overlap (none) is read. They are said as too far, but the
         // thinnest wall left out is the part's own 30 between its bottom and top, not 16.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 16.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5412,7 +6845,7 @@ mod tests {
         let drafted = face_at(&part, [-200.0, y(-200.0), 20.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == drafted).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::OutOfRange { .. })), "{reason:?}");
-        assert!(a.beyond.is_some_and(|b| b > 20.0), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|b| *b > 20.0), "{:?}", a.beyond);
     }
 
     #[test]
@@ -5423,7 +6856,7 @@ mod tests {
         // thickest at the sheet's two ends, a distance (thickest - thinnest) / 2 tan 1.5 apart.
         let p = analyze(&wedge(60.0, 3.0), &opts(10.0)).unwrap().pairs[0].clone();
         let g = Vec3::new(p.thickness_gradient[0], p.thickness_gradient[1], p.thickness_gradient[2]);
-        let rate = 2.0 * 1.5_f64.to_radians().tan();
+        let rate = 2.0 * 1.5_f64.to_radians().det_tan();
         assert!((g.len() - rate).abs() < 1e-9 && g.z.abs() < 1e-12 && g.x > 0.0, "{g:?}");
         // The centroid lies halfway across the sheet's length, where the linear thickness is the
         // mean of its ends.
@@ -5511,7 +6944,7 @@ mod tests {
         // own edges out leaves no room, so it says so, and the pair needs a decision. The same
         // wedge from 2 thick is checked everywhere.
         let loose = Options { tolerance: 0.03, ..opts(10.0) };
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         for (start, unchecked) in [(0.1, true), (2.0, false)] {
             let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, start + 60.0 * t), Vec2::new(0.0, start)];
             let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
@@ -5528,7 +6961,7 @@ mod tests {
         // 0.1201 thick at its thinnest (the wedge 0.1197 at x = 0; the faces share from a little
         // in) is thicker than twice the margin (0.12), but the insets leave it no room there.
         let loose = Options { tolerance: 0.03, ..opts(15.0) };
-        let t = 9.5_f64.to_radians().tan();
+        let t = 9.5_f64.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 0.1197 + 60.0 * t), Vec2::new(0.0, 0.1197)];
         let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&body, &loose).unwrap();
@@ -5545,7 +6978,7 @@ mod tests {
         // tolerances (0.5) leaves no room for. Nothing was looked for between the faces, so
         // whether they bound one wall is not known: unchecked, not too steep.
         let loose = Options { tolerance: 0.125, ..opts(1.0) };
-        let t = 11.0_f64.to_radians().tan();
+        let t = 11.0_f64.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 0.1 + 2.0 * t), Vec2::new(0.0, 0.1)];
         let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&body, &loose).unwrap();
@@ -5577,7 +7010,7 @@ mod tests {
         // would span void inside the wall there: the sphere's edges inside the wall are read, and
         // the pair needs a decision.
         let plate = wedge(60.0, 3.0);
-        let middle = 0.5 * (2.0 + 30.0 * 3.0_f64.to_radians().tan());
+        let middle = 0.5 * (2.0 + 30.0 * 3.0_f64.to_radians().det_tan());
         let ball = solidcraft_kernel::sphere(Vec3::new(30.0, middle, 20.0), 6.0).unwrap();
         let cut = solidcraft_kernel::boolean(&plate, &ball, BoolOp::Cut).unwrap().unwrap();
         let a = analyze(&cut, &opts(10.0)).unwrap();
@@ -5593,7 +7026,7 @@ mod tests {
         // underside, drafted 3 degrees (y = 2 + x tan 3), runs x = -390 to -1 over air: the two face
         // each other across air and share nothing. Joined by a spine and a base so the part is one
         // solid. With a thinnest of 1 they are no wall, not a wall too thin.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(-400.0, -40.0),
@@ -5631,7 +7064,7 @@ mod tests {
         // plate's top lean 15 degrees apart within the limits (2 to 20), but the plates' own faces
         // and the air lie between them: not one steep wall. Each plate is 1 thick, under the
         // thinnest asked for.
-        let (t, c) = (15.0_f64.to_radians().tan(), 15.0_f64.to_radians().cos());
+        let (t, c) = (15.0_f64.to_radians().det_tan(), 15.0_f64.to_radians().det_cos());
         let low = |x: f64| 3.0 + x * t;
         let high = |x: f64| low(x) + 1.0 / c;
         // Plane::XZ reads (u, v) as (x, -z) and extrudes along +y.
@@ -5721,7 +7154,7 @@ mod tests {
         // The suggested limit is the plate's, 4 x 1.5 = 6, not halfway to 7.4 (5.7).
         let body = union(&wedge(20.0, 15.0), &cuboid([40.0, 0.0, 0.0], [80.0, 4.0, 40.0]));
         let a = analyze(&body, &opts(5.0)).unwrap();
-        assert!(a.beyond.is_some_and(|t| (t - 20.0).abs() < 1e-9), "{:?}", a.beyond);
+        assert!(a.beyond.first().is_some_and(|t| (t - 20.0).abs() < 1e-9), "{:?}", a.beyond);
         let c = thickness_clusters(&a);
         assert!(c.len() == 1 && (c[0].suggested_limit - 6.0).abs() < 1e-9, "{c:?}");
     }
@@ -5737,7 +7170,7 @@ mod tests {
         let body = solidcraft_kernel::boolean(&wedge(20.0, 15.0), &ring, BoolOp::Cut).unwrap().unwrap();
         let a = analyze(&body, &opts(10.0)).unwrap();
         assert!(a.pairs.is_empty(), "{:?}", a.pairs);
-        for at in [[10.0, 0.0, 10.0], [10.0, 2.0 + 10.0 * 15.0_f64.to_radians().tan(), 10.0]] {
+        for at in [[10.0, 0.0, 10.0], [10.0, 2.0 + 10.0 * 15.0_f64.to_radians().det_tan(), 10.0]] {
             let f = face_at(&body, at).unwrap();
             let reason = a.leftovers.iter().find(|l| l.face == f).map(|l| l.reason.clone());
             assert!(matches!(&reason, Some(Reason::Unchecked { why }) if why.contains("could not be tested")), "{at:?}: {reason:?}");
@@ -5777,5 +7210,410 @@ mod tests {
         let bottom = face_at(&body, [10.0, 0.0, 20.0]).unwrap();
         let reason = a.leftovers.iter().find(|l| l.face == bottom).map(|l| l.reason.clone());
         assert!(matches!(reason, Some(Reason::Steep { draft, .. }) if (draft - 15.0).abs() < 1e-9), "{reason:?}");
+    }
+
+    // round_joints asks the kernel whether faces meet tangentially once for all the edges a joint is
+    // read on (#28137): the joints and the round ends are those of the old code, which asked once
+    // for every joint read on every edge, bit for bit; the asks are counted.
+
+    thread_local! {
+        /// How many times [`old_round_joints`] has asked the kernel on this thread.
+        static OLD_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The old [`round_joints`], as it was but for counting its asks: the reference.
+    fn old_round_joints(body: &Body, q: &Query, pairs: &[Pair]) -> (Vec<Joint>, Vec<RoundEnd>) {
+        let mut joints: Vec<Joint> = Vec::new();
+        let mut ends: Vec<RoundEnd> = Vec::new();
+        let tol = (body.size() * 1e-6).max(1e-6);
+        for e in 0..body.edge_count() {
+            let on = q.edge_faces(e);
+            let [fa, fb] = on.as_slice() else { continue };
+            let middle = q.edge_interval(e).and_then(|[t0, t1]| q.edge_at(e, 0.5 * (t0 + t1))).map(|(m, _)| m);
+            for (flat_face, round_face) in [(*fa, *fb), (*fb, *fa)] {
+                for (fi, pf) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_none() && p.faces.contains(&flat_face)) {
+                    for (ri, pr) in pairs.iter().enumerate().filter(|(_, p)| p.faces.contains(&round_face)) {
+                        let (Some(round), Wall::Round { axis_point, axis, inner, outer }) = (&pr.round, pr.wall) else { continue };
+                        // The kernel decides whether the two faces meet tangentially along the edge.
+                        let tangent = middle.is_some_and(|m| {
+                            OLD_ASKS.set(OLD_ASKS.get() + 1);
+                            smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true))
+                        });
+                        let radius = 0.5 * (inner + outer);
+                        let met = plane_meets_cylinder(&pf.mid, axis_point, axis, radius);
+                        let kind = match (&met, tangent) {
+                            (_, true) => JointKind::Tangent,
+                            // A circle joint needs a wall that goes all the way round: `whole` says
+                            // only that its two faces cover the same part of it.
+                            (Ok(Some(PlaneCylinder::Ellipse { ellipse, square: true, .. })), false) if round.whole && round.full => {
+                                JointKind::Circle { centre: ellipse.centre, radius }
+                            }
+                            (Ok(Some(PlaneCylinder::Ellipse { square: true, .. })), false) if round.whole => JointKind::Open(
+                                "the round wall does not go all the way round its axis (the joint is an arc of a circle): not joined yet".to_string(),
+                            ),
+                            (Ok(Some(PlaneCylinder::Ellipse { square: true, .. })), false) => {
+                                JointKind::Open("the round wall is not built (see its pair's notes)".to_string())
+                            }
+                            (Ok(Some(PlaneCylinder::Ellipse { .. })), false) => JointKind::Open(
+                                "they meet at an angle, the flat wall across the round wall's axis at a slant (the joint is an ellipse): not joined yet".to_string(),
+                            ),
+                            (Ok(Some(PlaneCylinder::Lines(_))), false) => JointKind::Open(
+                                "they meet at an angle, the flat wall along the round wall's axis (the joint is a straight line on the round sheet): not joined yet".to_string(),
+                            ),
+                            (Ok(None), false) => JointKind::Open("they meet at an angle, and their halfway surfaces do not meet".to_string()),
+                            (Err(err), false) => JointKind::Open(format!("they meet at an angle, and where their halfway surfaces meet could not be read: {err}")),
+                        };
+                        // The sheet face's edge on the flat wall is an end of the round sheet: carried
+                        // along the axis to the flat wall's halfway plane.
+                        if let (JointKind::Circle { .. }, Some(m)) = (&kind, middle)
+                            && round_face == round.sheet_face
+                        {
+                            let distance = along_axis_to_plane(&pf.mid, array(m), axis).ok().flatten();
+                            let at = onto_cylinder(axis_point, axis, radius, array(m)).ok();
+                            // One end per flat wall: two flat pairs sharing the face on this edge (a
+                            // plate stepped underneath) each keep theirs, and the build carries the
+                            // end only to the one its sheet is joined to.
+                            if let (Some(distance), Some(at)) = (distance, at)
+                                && distance.abs() > tol
+                                && !ends.iter().any(|x| x.round == ri && x.flat == fi && near(x.at, at, tol * 100.0))
+                            {
+                                ends.push(RoundEnd { round: ri, flat: fi, at, distance: distance.abs() });
+                            }
+                        }
+                        record(&mut joints, [fi, ri], kind);
+                    }
+                }
+            }
+            // Two round walls meeting on this edge (a branch pipe on a tube): not joined yet, and
+            // said so, each two walls once (the lower index first). Pairs sharing a face are one wall
+            // split along it (a tube's outside cut in two by a ring), not two walls meeting.
+            if fa == fb {
+                continue;
+            }
+            for (ia, pa) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fa)) {
+                for (ib, pb) in pairs.iter().enumerate().filter(|(_, p)| p.round.is_some() && p.faces.contains(fb)) {
+                    if ia == ib || pa.faces.iter().any(|f| pb.faces.contains(f)) {
+                        continue;
+                    }
+                    // The kernel decides whether the two faces meet tangentially along the edge.
+                    let tangent = middle.is_some_and(|m| {
+                        OLD_ASKS.set(OLD_ASKS.get() + 1);
+                        smooth_picks(body, &[m]).is_ok_and(|s| s.first() == Some(&true))
+                    });
+                    let kind = if tangent {
+                        JointKind::Tangent
+                    } else {
+                        JointKind::Open("two round walls meet (the joint is a curve on both round sheets): not joined yet".to_string())
+                    };
+                    record(&mut joints, [ia.min(ib), ia.max(ib)], kind);
+                }
+            }
+        }
+        (joints, ends)
+    }
+
+    /// A disc of radius `r` about `o` from `z0` to `z1`.
+    fn disc_at(o: Vec2, r: f64, z0: f64, z1: f64) -> Body {
+        extrude(&Plane::XY, &[Region2 { outer: Loop2::circle(o, r), holes: vec![] }], z0, z1).unwrap().pop().unwrap()
+    }
+
+    /// A tube of radii `inner` and `outer` about `o` from `z0` to `z1`.
+    fn tube_at(o: Vec2, inner: f64, outer: f64, z0: f64, z1: f64) -> Body {
+        let ring = Region2 { outer: Loop2::circle(o, outer), holes: vec![Loop2::circle(o, inner)] };
+        extrude(&Plane::XY, &[ring], z0, z1).unwrap().pop().unwrap()
+    }
+
+    /// A plate 4 thick (z 0..4) from `lo` to `hi` and a tube of radii 8 and 10 standing on it at each
+    /// of `centres` up to z = 40, its bore of radius 8 running on through the plate.
+    fn tubes_on_plate(lo: [f64; 2], hi: [f64; 2], centres: &[Vec2]) -> Body {
+        let mut part = cuboid([lo[0], lo[1], 0.0], [hi[0], hi[1], 4.0]);
+        for &o in centres {
+            part = union(&part, &tube_at(o, 8.0, 10.0, 2.0, 40.0));
+        }
+        for &o in centres {
+            part = cut(&part, &disc_at(o, 8.0, -1.0, 41.0));
+        }
+        part
+    }
+
+    /// `k` by `k` tubes 30 apart on a plate 30 `k` square.
+    fn grid(k: usize) -> Body {
+        let half = 15.0 * k as f64;
+        let centres: Vec<Vec2> = (0..k * k).map(|i| Vec2::new(30.0 * (i % k) as f64 + 15.0 - half, 30.0 * (i / k) as f64 + 15.0 - half)).collect();
+        tubes_on_plate([-half, -half], [half, half], &centres)
+    }
+
+    /// A tube of radii 8 and 10 along z (z 0..40) and a branch of radii 3 and 5 along x at z = 20:
+    /// two round walls meeting.
+    fn branch_on_tube() -> Body {
+        let branch_axis = Vec3::new(1.0, 0.0, 0.0);
+        let outer = solidcraft_kernel::cylinder(Vec3::new(8.5, 0.0, 20.0), branch_axis, 5.0, 21.5).unwrap();
+        let inner = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, 20.0), branch_axis, 3.0, 31.0).unwrap();
+        cut(&union(&tube(8.0, 10.0, 0.0, 40.0), &outer), &inner)
+    }
+
+    /// A fixed-seed generator (xorshift64*): the same inputs on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn step(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// A number in `0..n` (`n` > 0).
+        fn below(&mut self, n: usize) -> usize {
+            (self.step() % n as u64) as usize
+        }
+
+        /// A number in `[-1, 1)`.
+        fn signed(&mut self) -> f64 {
+            (self.step() >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+        }
+    }
+
+    /// One to three tubes on a plate 90 x 60, each in a cell of its own, moved about in it.
+    fn random_tubes(rng: &mut Rng) -> Body {
+        let cells = [Vec2::new(-30.0, -15.0), Vec2::new(0.0, -15.0), Vec2::new(30.0, -15.0), Vec2::new(-30.0, 15.0), Vec2::new(0.0, 15.0)];
+        let count = 1 + rng.below(3);
+        let first = rng.below(cells.len());
+        let centres: Vec<Vec2> = (0..count)
+            .map(|i| {
+                let c = cells[(first + 2 * i) % cells.len()];
+                Vec2::new(c.x + 2.0 * rng.signed(), c.y + 2.0 * rng.signed())
+            })
+            .collect();
+        tubes_on_plate([-45.0, -30.0], [45.0, 30.0], &centres)
+    }
+
+    /// The pairs as read, and read otherwise: reversed, shuffled, some left out, each twice, none,
+    /// and hostile (a round pair read as flat, a flat one as round, a round pair with a flat wall,
+    /// faces swapped, a face past the body's).
+    fn readings(pairs: &[Pair], rng: &mut Rng) -> Vec<Vec<Pair>> {
+        let mut out = vec![pairs.to_vec(), pairs.iter().rev().cloned().collect(), Vec::new()];
+        let mut shuffled = pairs.to_vec();
+        for i in (1..shuffled.len()).rev() {
+            shuffled.swap(i, rng.below(i + 1));
+        }
+        out.push(shuffled);
+        for _ in 0..3 {
+            out.push(pairs.iter().filter(|_| rng.below(2) == 0).cloned().collect());
+        }
+        out.push(pairs.iter().chain(pairs).cloned().collect());
+        let flat_wall = pairs.iter().find(|p| p.round.is_none()).map(|p| p.wall);
+        let round_pair = pairs.iter().find(|p| p.round.is_some()).cloned();
+        for _ in 0..3 {
+            let mut odd = pairs.to_vec();
+            for p in &mut odd {
+                match rng.below(6) {
+                    0 => p.round = None,
+                    1 => p.faces.swap(0, 1),
+                    2 => p.faces = [usize::MAX, p.faces[0]],
+                    3 => {
+                        if let Some(w) = flat_wall {
+                            p.wall = w;
+                        }
+                    }
+                    4 => {
+                        if let Some(r) = &round_pair {
+                            p.round = r.round.clone();
+                            p.wall = r.wall;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out.push(odd);
+        }
+        out
+    }
+
+    type JointKey = ([usize; 2], String, Vec<u64>);
+
+    /// The joints, their numbers as bits.
+    fn joint_keys(joints: &[Joint]) -> Vec<JointKey> {
+        joints
+            .iter()
+            .map(|j| match &j.kind {
+                JointKind::Circle { centre, radius } => {
+                    (j.pairs, "circle".to_string(), vec![centre[0].to_bits(), centre[1].to_bits(), centre[2].to_bits(), radius.to_bits()])
+                }
+                JointKind::Tangent => (j.pairs, "tangent".to_string(), Vec::new()),
+                JointKind::Open(why) => (j.pairs, format!("open: {why}"), Vec::new()),
+            })
+            .collect()
+    }
+
+    /// The round ends, their numbers as bits.
+    fn end_keys(ends: &[RoundEnd]) -> Vec<(usize, usize, [u64; 3], u64)> {
+        ends.iter().map(|x| (x.round, x.flat, x.at.map(f64::to_bits), x.distance.to_bits())).collect()
+    }
+
+    /// Runs the old code and the new on `pairs` of `body`, checks they agree bit for bit, and gives
+    /// how many times each asked the kernel.
+    fn agree(body: &Body, pairs: &[Pair]) -> (usize, usize) {
+        let q = Query::new(body.record());
+        OLD_ASKS.set(0);
+        let (old_joints, old_ends) = old_round_joints(body, &q, pairs);
+        let before = OLD_ASKS.get();
+        SMOOTH_ASKS.set(0);
+        let (joints, ends) = round_joints(body, &q, pairs);
+        let after = SMOOTH_ASKS.get();
+        assert_eq!(joint_keys(&joints), joint_keys(&old_joints));
+        assert_eq!(format!("{joints:?}"), format!("{old_joints:?}"));
+        assert_eq!(end_keys(&ends), end_keys(&old_ends));
+        (before, after)
+    }
+
+    #[test]
+    fn joints_and_round_ends_match_the_old_code_on_every_reading_of_the_pairs() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut parts = vec![tube_on_plate(), tube_on_stepped_plate(Vec2::new(0.0, 0.0)), tube_on_stepped_plate(Vec2::new(60.0, 0.0))];
+        parts.extend([leg_bend_leg(), branch_on_tube()]);
+        for _ in 0..3 {
+            parts.push(random_tubes(&mut rng));
+        }
+        let (mut circles, mut tangents, mut rounds_meeting) = (0, 0, 0);
+        for part in &parts {
+            let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
+            let q = Query::new(part.record());
+            for j in round_joints(part, &q, &pairs).0 {
+                match &j.kind {
+                    JointKind::Circle { .. } => circles += 1,
+                    JointKind::Tangent => tangents += 1,
+                    JointKind::Open(why) if why.contains("two round walls meet") => rounds_meeting += 1,
+                    JointKind::Open(_) => {}
+                }
+            }
+            for reading in readings(&pairs, &mut rng) {
+                let (before, after) = agree(part, &reading);
+                // One ask where the old code asked at all, and none where it did not: the edges
+                // asked together are exactly those it asked about.
+                assert_eq!(after, usize::from(before > 0), "{before} asks before");
+            }
+        }
+        // Every kind of joint the kernel's answer decides was read.
+        assert!(circles > 0 && tangents > 0 && rounds_meeting > 0, "{circles} {tangents} {rounds_meeting}");
+    }
+
+    #[test]
+    fn nothing_is_asked_where_no_joint_is_read() {
+        let part = tube_on_plate();
+        assert_eq!(agree(&part, &[]), (0, 0));
+        let plate = cuboid([0.0, 0.0, 0.0], [40.0, 30.0, 3.0]);
+        let pairs = analyze(&plate, &opts(5.0)).unwrap().pairs;
+        assert_eq!(agree(&plate, &pairs), (0, 0));
+    }
+
+    #[test]
+    fn the_kernel_is_asked_once_for_all_the_edges_of_many_tubes() {
+        // Four tubes on a plate: each tube's foot and its bore's mouth under the plate are edges
+        // between the plate's flat pair and the tube's round pair. The old code asked for each of
+        // them, the body's whole mesh and kernel form taken each time; now once for all.
+        let part = grid(2);
+        let pairs = analyze(&part, &opts(5.0)).unwrap().pairs;
+        let (before, after) = agree(&part, &pairs);
+        assert!(before >= 8, "{before}");
+        assert_eq!(after, 1);
+    }
+
+    #[test]
+    #[ignore = "bench: cargo test -p solidcraft-doc --lib midsurface::tests::bench_round_joints_asks -- --ignored --nocapture"]
+    fn bench_round_joints_asks() {
+        let scenarios: Vec<(&str, Body)> = vec![
+            ("tube on plate", tube_on_plate()),
+            ("tube on stepped plate", tube_on_stepped_plate(Vec2::new(0.0, 0.0))),
+            ("branch on tube", branch_on_tube()),
+            ("2 x 2 tubes", grid(2)),
+            ("3 x 3 tubes", grid(3)),
+            ("4 x 4 tubes", grid(4)),
+        ];
+        println!("| Scenario | Before | After | Speedup |");
+        println!("|---|---|---|---|");
+        let mut times = Vec::new();
+        for (name, part) in &scenarios {
+            let pairs = analyze(part, &opts(5.0)).unwrap().pairs;
+            let q = Query::new(part.record());
+            let start = std::time::Instant::now();
+            let _ = old_round_joints(part, &q, &pairs);
+            let old_time = start.elapsed();
+            let start = std::time::Instant::now();
+            let _ = round_joints(part, &q, &pairs);
+            let new_time = start.elapsed();
+            let (before, after) = agree(part, &pairs);
+            println!("| {name} (kernel asks) | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
+            times.push((name, old_time, new_time));
+        }
+        println!();
+        println!("| Scenario | Before (ms) | After (ms) |");
+        println!("|---|---|---|");
+        for (name, old_time, new_time) in times {
+            println!("| {name} | {:.1} | {:.1} |", old_time.as_secs_f64() * 1e3, new_time.as_secs_f64() * 1e3);
+        }
+    }
+
+    /// A plate 100 x 100 x 4 with 4 x 4 through holes of radius 3, centred 20 apart from (20, 20).
+    fn plate_with_16_holes() -> Body {
+        let holes = (0..16_u32).map(|i| Loop2::circle(Vec2::new(20.0 + 20.0 * f64::from(i % 4), 20.0 + 20.0 * f64::from(i / 4)), 3.0)).collect();
+        extrude(&Plane::XY, &[Region2 { outer: rect(100.0, 100.0).outer, holes }], 0.0, 4.0).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn the_middles_of_the_openings_get_the_class_each_point_gets_on_its_own() {
+        let plate = plate_with_16_holes();
+        let mut seed = 29_924_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // Random points in and around the plate (in a hole, in the material, outside), a hole's
+        // middle, points on the top face, on a side face and on a hole's wall, a duplicate, and
+        // no point at all.
+        let mut points: Vec<Option<[f64; 3]>> = (0..40).map(|_| Some([110.0 * unit() - 5.0, 110.0 * unit() - 5.0, 6.0 * unit() - 1.0])).collect();
+        points.extend([
+            Some([20.0, 20.0, 2.0]),
+            Some([30.0, 30.0, 4.0]),
+            Some([0.0, 50.0, 2.0]),
+            Some([23.0, 20.0, 2.0]),
+            Some([20.0, 20.0, 2.0]),
+            None,
+        ]);
+        let airs = Airs::of(&plate, points.clone());
+        assert!(airs.batch.is_some(), "the batch answered");
+        let answers: Vec<Option<bool>> = (0..points.len()).map(|i| airs.at(i)).collect();
+        let one_by_one: Vec<Option<bool>> = points.iter().map(|p| p.and_then(|p| air_at(&plate, p))).collect();
+        assert_eq!(answers, one_by_one);
+        assert!(answers.contains(&Some(true)) && answers.contains(&Some(false)) && answers.contains(&None), "{answers:?}");
+        // A point the kernel refuses fails the batch as a whole: every point is then asked alone,
+        // with the same answers.
+        points.insert(7, Some([f64::NAN, 50.0, 2.0]));
+        let airs = Airs::of(&plate, points.clone());
+        assert!(airs.batch.is_none());
+        let answers: Vec<Option<bool>> = (0..points.len()).map(|i| airs.at(i)).collect();
+        assert_eq!(answers, points.iter().map(|p| p.and_then(|p| air_at(&plate, p))).collect::<Vec<_>>());
+        assert_eq!(answers[7], None);
+    }
+
+    #[test]
+    fn a_plate_with_a_grid_of_holes_classifies_its_openings_in_one_call_and_builds_the_same_sheet() {
+        let plate = plate_with_16_holes();
+        let run = |one_by_one: bool| {
+            AIR_ONE_BY_ONE.with(|s| s.set(one_by_one));
+            AIR_ASKS.with(|n| n.set(0));
+            let a = analyze(&plate, &opts(5.0)).unwrap();
+            let asks = AIR_ASKS.with(std::cell::Cell::get);
+            AIR_ONE_BY_ONE.with(|s| s.set(false));
+            let built = sheets(&plate, &a.pairs).unwrap();
+            (format!("{a:?}"), format!("{built:?}"), asks)
+        };
+        let (before, before_sheets, asks_before) = run(true);
+        let (now, now_sheets, asks_now) = run(false);
+        println!("classifications of the 16 openings' middles: {asks_before} before, {asks_now} now");
+        assert_eq!(now, before);
+        assert_eq!(now_sheets, before_sheets);
+        assert!(now.contains("High"), "{now}");
+        assert_eq!((asks_before, asks_now), (16, 1));
     }
 }
