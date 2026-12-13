@@ -19,7 +19,9 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::eval::SurfaceEval;
 use solidcore::math::det;
+use solidcore::Vec3;
 
 #[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
 mod solidcraft_fixes;
@@ -27,8 +29,8 @@ mod solidcraft_fixes;
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::sweep::controlled::{sweep_controlled, ControlledSweep, Piece, SweptFaces};
 use solidcore_ops::sweep::Curve;
-use solidcore_ops::{make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
-use solidcore_record::brep::{Brep as Record, Loop};
+use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
+use solidcore_record::brep::{Brep as Record, Curve2, Loop, Surface};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 const L: f64 = 10.0;
@@ -292,6 +294,97 @@ fn opposite_axial_twists_cut_a_profile_touching_the_cylinder() {
         },
     ];
     opposite_twist_cuts(&profile, 4.0);
+}
+
+/// One side of a square has a smooth change of parameter speed at x = -1/4.
+/// Twisting the square carries that knot through the stock's side x = 0.
+#[test]
+fn twisted_sweep_cuts_across_a_smooth_knot() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let mut profile = square();
+    profile[0] = Curve::Nurbs {
+        degree: 1,
+        points: vec![
+            [-1.0, -1.0, 0.0, 1.0],
+            [-0.25, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+    };
+    let twist = PI / 6.0;
+    let (tool, _) = sweep_controlled(
+        &profile,
+        [0.0, 0.0, 1.0],
+        &up(L),
+        &ControlledSweep {
+            twist,
+            ..ControlledSweep::default()
+        },
+    )
+    .unwrap();
+    let knot_height = L * det::atan2(0.25, 1.0) / twist;
+    assert!(1.0 < knot_height && knot_height < 9.0);
+
+    let stock = make_box([-3.0, -3.0, 1.0], [3.0, 6.0, 8.0]).unwrap();
+    let cut = boolean(stock, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(cut.is_manifold_solid().unwrap());
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    // The slot splits the stock's side into two faces, contributes three tool walls,
+    // and adds four vertices on each of the two ends. Euler's formula gives 24 edges.
+    assert_eq!(cut.counts().unwrap(), [10, 24, 16]);
+    let (record, _) = cut.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let crossing = Vec3::new(0.0, -det::sqrt(1.0 + 0.25 * 0.25), knot_height);
+    assert!(
+        has_trim_knot_at(&record, crossing),
+        "expected a trim knot at {crossing:?}"
+    );
+    // Rotation preserves area and central symmetry. The stock contains exactly half of
+    // the square at each height, so the cut removes 2 mm² throughout its 8 mm height.
+    let expected = 3.0 * 6.0 * 8.0 - 2.0 * 8.0;
+    let volume = cut.volume(1e-8).unwrap();
+    assert!(
+        (volume - expected).abs() <= 1e-5,
+        "volume {volume}, expected {expected}"
+    );
+}
+
+fn has_trim_knot_at(record: &Record, crossing: Vec3) -> bool {
+    for face in &record.faces {
+        if !matches!(
+            &face.surface,
+            Surface::Spline { .. } | Surface::RationalSpline { .. }
+        ) {
+            continue;
+        }
+        let surface =
+            solidcore_convert::surface(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap();
+        let evaluator = SurfaceEval::new(&surface).unwrap();
+        for lp in &face.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for edge in edges {
+                let [lo, hi] = record.edges[edge.edge as usize].interval;
+                let (knots, count) = match &edge.pcurve {
+                    Curve2::Spline { knots, points } => (knots, points.len()),
+                    Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
+                };
+                let degree = knots.len() - count - 1;
+                let pcurve = solidcore_convert::curve2(&edge.pcurve).evaluator().unwrap();
+                for repeated in knots.windows(degree) {
+                    let t = repeated[0];
+                    if lo < t && t < hi && repeated[degree - 1] == t {
+                        let point = evaluator.point(pcurve.eval(t).unwrap()).unwrap();
+                        if point.distance(crossing) <= 1e-5 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 #[test]
