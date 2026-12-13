@@ -706,6 +706,11 @@ pub struct FilletExecutive<O> {
     /// rail runs off its face across convex rims is trimmed by the planar walls beyond them
     /// (`FilletSession::set_concave_overflow_trim`).
     pub concave_overflow_trim: bool,
+    /// A lone round bigger than a face beside its edge keeps that face's far edge, ending on
+    /// it, where it rolled past it on the face continued and swallowed it (#30466); off (the
+    /// default, so a session nobody asks rolls past, as designs saved before the option do):
+    /// rolls past (`FilletSession::set_keep_edges`).
+    pub keep_edges: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
@@ -2725,6 +2730,15 @@ pub trait FaceConstructionAccess<O: ClassObject + SolutionObject + Ord>:
     /// # Errors
     /// Actual solver resolution errors.
     fn faces_solver_tolerance(&self, solver: O) -> Result<f64>;
+    /// Upper bound on the intermediate B-rep's tolerance derived from any concave
+    /// bevel-gap patch's `OnEdge` length so its endpoint tolerance balls stay disjoint
+    /// through stitching, target trimming, and validation.
+    ///
+    /// # Errors
+    /// Actual corner or curve evaluation errors.
+    fn faces_bevel_gap_tolerance_cap(&self, _k: &Kernel, _corners: &[O]) -> Result<Option<f64>> {
+        Ok(None)
+    }
     /// Resolve the indexed entry in the actual solver's retained geometry list.
     ///
     /// # Errors
@@ -4691,10 +4705,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             }
             index += 1;
         }
+        let target_tol = access.faces_tolerance(k, target)?;
+        let gap_cap = access.faces_bevel_gap_tolerance_cap(k, &self.corners)?;
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             k.check_cancelled(OP)?;
-            let tolerance = access.faces_solver_tolerance(solver)?;
+            let mut tolerance = access.faces_solver_tolerance(solver)?;
+            if let Some(cap) = gap_cap {
+                tolerance = tolerance.min(cap.max(target_tol));
+            }
             if access.faces_tolerance(k, fillet)? < tolerance
                 && access.faces_tolerance(k, fillet)? < tolerance
             {
