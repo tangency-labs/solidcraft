@@ -2256,10 +2256,17 @@ fn read_surfaces(
     }
     refuse_unread()?;
     // Measuring: the body's own thickness, each modelled bend's inside radius, and the face the
-    // walk started on, whose side is the sheet's surface.
+    // walk started on, whose side is the sheet's surface. The point given is inside that face, off
+    // its edges: given back as the face, it names that face and no other (a point of an edge
+    // names whichever of the two faces there rounding puts first).
     let Some(rule) = rule.as_ref() else {
         let radii = modelled.iter().map(|m| m.inside).collect();
-        let surface = crate::apply_point(to_world, face_point(&q, start).unwrap_or_default());
+        let inner = || -> Option<Vec3> {
+            let (chart, _) = charts.get(start)?.as_ref()?;
+            let shape = probe(start)?;
+            Some(chart_point(&shape.surface(), &shape.frame()?, chart.interior_point()))
+        };
+        let surface = crate::apply_point(to_world, inner().or_else(|| face_point(&q, start)).unwrap_or_default());
         return Ok(Reading::Measured(SheetMeasure { thickness: t, radii, surface }));
     };
 

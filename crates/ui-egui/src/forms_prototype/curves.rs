@@ -99,6 +99,9 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
         "error":ready.as_ref().and_then(|result|result.as_ref().err()),
         "edges":edges})
 }
+pub(super) fn busy(app: &SolveApp) -> bool {
+    app.forms_prototype.curves.pending.is_some()
+}
 pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     if source(app).is_some() && !current(app) {
         ui.horizontal(|ui| {
