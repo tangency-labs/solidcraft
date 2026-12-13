@@ -199,6 +199,42 @@ fn a_sweep_twists_scales_and_follows_rails_through_stations() {
     }
 }
 
+/// A half turn carries the square's smooth knot across the side of the stock.
+#[test]
+fn a_twisted_sweep_cut_passes_the_decoded_body_check() {
+    use solidcore_ops::sweep::{
+        Curve,
+        controlled::{ControlledSweep, Piece, sweep_controlled},
+    };
+
+    let stock = crate::box_solid(Vec3::new(-3.0, -3.0, 1.0), Vec3::new(0.0, 3.0, 9.0)).unwrap();
+    let profile = [
+        Curve::Nurbs {
+            degree: 1,
+            points: vec![[-1.0, -1.0, 0.0, 1.0], [-0.25, -1.0, 0.0, 1.0], [1.0, -1.0, 0.0, 1.0]],
+            knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        },
+        Curve::Line { start: [1.0, -1.0, 0.0], end: [1.0, 1.0, 0.0] },
+        Curve::Line { start: [1.0, 1.0, 0.0], end: [-1.0, 1.0, 0.0] },
+        Curve::Line { start: [-1.0, 1.0, 0.0], end: [-1.0, -1.0, 0.0] },
+    ];
+    let path = [Piece::Line { a: [0.0; 3], b: [0.0, 0.0, 10.0] }];
+    let (tool, _) = sweep_controlled(&profile, [0.0, 0.0, 1.0], &path, &ControlledSweep { twist: PI, ..Default::default() }).unwrap();
+    let tool = Body::from_record(tool.to_record().unwrap().0).unwrap();
+
+    let (cut, _) = crate::validating(crate::Validation::EachStep, || crate::boolean(&stock, &tool, crate::BoolOp::Cut));
+    let cut = cut.unwrap().expect("the sweep leaves part of the stock");
+    match crate::validation::check_decoded("twisted sweep cut", cut.record()).unwrap() {
+        crate::validation::DecodedCheck::Valid => {}
+        crate::validation::DecodedCheck::Refused(detail) => panic!("{detail}"),
+    }
+    assert_eq!(cut.shell_count(), 1);
+    // At every z of the stock, its side x = 0 bisects the square by symmetry.
+    let expected = 3.0 * 6.0 * 8.0 - 2.0 * 8.0;
+    let measured = volume(&cut);
+    assert!((measured - expected).abs() <= 1e-5, "volume {measured}, expected {expected}");
+}
+
 /// An 8 x 5 rectangle on the xy plane, centred on the path's start.
 fn bar_section() -> Region2 {
     region(Loop2::polygon(&[Vec2::new(-4.0, -2.5), Vec2::new(4.0, -2.5), Vec2::new(4.0, 2.5), Vec2::new(-4.0, 2.5)]))
