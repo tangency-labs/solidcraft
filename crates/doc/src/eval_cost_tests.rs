@@ -12552,6 +12552,93 @@ fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
     assert_eq!(state.threads, eval_fresh_no_cache(&doc).state().threads);
 }
 
+/// [`threaded_copy_plate`] with its thread modelled: cut into the plate, recorded in
+/// `modelled_threads`.
+fn modelled_copy_plate() -> Document {
+    let mut doc = threaded_copy_plate();
+    for f in &mut doc.features {
+        if let FeatureKind::Hole { modeled, .. } = &mut f.kind {
+            *modeled = true;
+        }
+    }
+    doc
+}
+
+/// The modelled threads a feature recorded, in the state.
+fn modelled_of(st: &ModelState, feature: u64) -> Vec<ThreadInfo> {
+    st.modelled_threads.values().flatten().filter(|t| t.feature == feature).cloned().collect()
+}
+
+/// A body mirror's copy of a modelled thread follows the placed part when the mirror's result is
+/// reused for the new pose, past an unrelated feature, as a cosmetic one does.
+#[test]
+fn mirrored_modelled_threads_follow_occurrence_past_unrelated_feature() {
+    let mut doc = modelled_copy_plate();
+    let part = doc.add_component(Some("Source"), 0).unwrap();
+    for f in &mut doc.features {
+        f.component = part;
+    }
+    let occurrence = doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+    let mirror = doc
+        .add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Plate".into()],
+                combine: false,
+                placements: vec![vec![occurrence]],
+            },
+            None,
+        )
+        .unwrap();
+    block(&mut doc, "Unrelated", Vec3::new(200.0, 0.0, 0.0), [5.0; 3]);
+    let mut model = built(&doc);
+    let before = modelled_of(&model.state(), mirror);
+    assert_eq!(before.len(), 1, "{:?}", model.state().modelled_threads);
+    place(&mut doc, part, rigid(Vec3::new(7.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let after = modelled_of(&model.state(), mirror);
+    let fresh = modelled_of(&eval_fresh_no_cache(&doc).state(), mirror);
+    assert!(after[0].axis_point.dist(before[0].axis_point) > 1e-6, "the mirrored modelled thread didn't move: {before:?}");
+    assert_eq!(after, fresh);
+}
+
+/// Listing a body twice in a combined mirror copies its modelled thread once per site, as it
+/// does a cosmetic one. The plate touches the mirror plane, so each mirror joins its copy.
+#[test]
+fn repeated_combined_mirror_has_no_duplicate_modelled_threads() {
+    let mut doc = Document::new("modelled body copies");
+    block(&mut doc, "Plate", Vec3::ZERO, [30.0, 30.0, 10.0]);
+    let mut hole = m8_hole(Vec3::new(20.0, 10.0, 10.0), true);
+    if let FeatureKind::Hole { thread, thread_depth, .. } = &mut hole {
+        *thread = Some("M8".into());
+        *thread_depth = Some("6".into());
+    }
+    doc.add_feature(hole, None).unwrap();
+    doc.add_feature(
+        FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies: vec!["Plate".into(), "Plate".into()],
+            combine: true,
+            placements: Vec::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let model = built(&doc);
+    let state = model.state();
+    let all: Vec<&ThreadInfo> = state.modelled_threads.values().flatten().collect();
+    for (k, a) in all.iter().enumerate() {
+        for b in &all[k + 1..] {
+            assert!(!(a.body == b.body && a.axis_point.dist(b.axis_point) < 1e-8), "duplicate modelled thread on {}: {all:?}", a.body);
+        }
+    }
+    assert!(all.iter().any(|t| (t.axis_point.x - 20.0).abs() < 1e-8), "{all:?}");
+    assert!(all.iter().any(|t| (t.axis_point.x + 20.0).abs() < 1e-8), "{all:?}");
+}
+
 #[test]
 fn repeated_combined_mirror_has_no_duplicate_threads() {
     let mut doc = threaded_copy_plate();

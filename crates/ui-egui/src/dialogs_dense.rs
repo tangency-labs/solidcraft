@@ -2338,6 +2338,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Thicken { .. })) {
                 enter |= crate::dialogs_new_component::name_row(d, host);
             }
+            if d.legacy_closed_sheet {
+                keep_as_surface_row(host, &mut d.extra);
+            }
         }
         Kind::Sheet(k) => enter |= crate::dialogs_sheet::rows(app, host, k, &mut d.inputs, &d.extra),
         Kind::Plastic(k) => enter |= crate::dialogs_plastic::rows(app, host, k, &d.inputs),
@@ -2411,6 +2414,22 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         enter |= crate::loft_handles::rows(app, host, d);
     }
     enter
+}
+
+/// Keep as Surface (#21969), on a surface feature saved while a result that closed became a
+/// solid: ticked, the feature saves `stays_surface: true` and its closed result is a surface body.
+/// Unticked, the feature keeps the solid it made.
+fn keep_as_surface_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    let mut keep = extra.get("stays_surface").and_then(Value::as_bool).unwrap_or(false);
+    let before = keep;
+    render(host, [Field::toggle("keep_as_surface", "ui.keep_as_surface", &mut keep)]);
+    if keep != before {
+        if keep {
+            extra.insert("stays_surface".into(), json!(true));
+        } else {
+            extra.remove("stays_surface");
+        }
+    }
 }
 
 /// What the saved-sections list keeps between frames: the name being typed, the saved section

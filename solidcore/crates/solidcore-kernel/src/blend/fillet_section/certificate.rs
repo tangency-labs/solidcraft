@@ -3216,9 +3216,12 @@ struct FeetCtx<'a, 'l> {
     order: usize,
     law: Option<&'a GnLaw<'l>>,
     rows_vary: bool,
-    /// Whether the feet's Taylor models are taken at all (NURBS faces, not a blend's
-    /// definition, and a thumbweight that does not vary).
+    /// Whether the feet's Taylor models are taken at all (a thumbweight that does not
+    /// vary).
     on: bool,
+    /// The blends by their definition among the faces, for their partials' models (their
+    /// own copy: the pieces' stations they solve are cached there).
+    defs: Option<core::cell::RefCell<GnDefs<'a>>>,
 }
 
 /// The lesser of two upper bounds (a NaN is no bound).
@@ -3300,7 +3303,17 @@ fn meet_rows(a: &GnRowTerms, b: &GnRowTerms) -> GnRowTerms {
 /// cannot be for the same feet), the piece keeps its interval terms; either way there is
 /// nothing more to take.
 fn take_tight(p: &mut CertifiedPiece, fc: &FeetCtx<'_, '_>) -> Result<()> {
-    take_tight_with(p, fc, |inp| feet_tm(fc.k, &FeetTm::of(fc), inp))
+    take_tight_with(p, fc, |inp| {
+        let mut held = fc.defs.as_ref().map(core::cell::RefCell::borrow_mut);
+        let defs = match held.as_deref_mut() {
+            Some(d) => {
+                let [a, b] = &mut d.faces;
+                [a.as_mut(), b.as_mut()]
+            }
+            None => [None, None],
+        };
+        feet_tm(fc.k, &FeetTm::of(fc), inp, defs)
+    })
 }
 
 /// What [`feet_tm`] reads of a span's [`FeetCtx`] (all of it but the kernel).
@@ -3329,8 +3342,14 @@ impl<'a, 'l> FeetTm<'a, 'l> {
     }
 }
 
-/// A piece's feet Taylor models over its inputs ([`super::feet_tm::gn_enclose_tm`]), on `k`.
-fn feet_tm(k: &Kernel, ft: &FeetTm<'_, '_>, inp: &PieceInputs) -> Result<Option<Enclosure>> {
+/// A piece's feet Taylor models over its inputs ([`super::feet_tm::gn_enclose_tm`]), on `k`;
+/// `defs`: the faces that are blends by their definition, their partials' models from it.
+fn feet_tm(
+    k: &Kernel,
+    ft: &FeetTm<'_, '_>,
+    inp: &PieceInputs,
+    defs: [Option<&mut GnDefFace<'_>>; 2],
+) -> Result<Option<Enclosure>> {
     super::feet_tm::gn_enclose_tm(
         k,
         ft.faces_n,
@@ -3343,6 +3362,7 @@ fn feet_tm(k: &Kernel, ft: &FeetTm<'_, '_>, inp: &PieceInputs) -> Result<Option<
         ft.law,
         inp.mid,
         &inp.e4.x,
+        defs,
     )
 }
 
@@ -3404,8 +3424,11 @@ struct FeetAhead<'a, 'l> {
 }
 
 impl<'a, 'l> FeetAhead<'a, 'l> {
-    fn new(k: &'a Kernel, fc: &FeetCtx<'a, 'l>, which: Vec<usize>) -> Self {
-        let on = which.len() >= PIECES_AHEAD_FROM && !crate::beside::declines(k);
+    fn new<'c: 'a>(k: &'a Kernel, fc: &FeetCtx<'c, 'l>, which: Vec<usize>) -> Self {
+        // a blend by its definition caches the stations it solves in its own copy, one
+        // for the span: its models are taken in the level's order, not ahead
+        let on =
+            which.len() >= PIECES_AHEAD_FROM && fc.defs.is_none() && !crate::beside::declines(k);
         Self {
             k,
             ft: FeetTm::of(fc),
@@ -3433,7 +3456,7 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
         let ft = self.ft;
         let made = crate::beside::work_beside(self.k, batch.len(), |wk, b| {
             let inp = pieces.get(*batch.get(b)?)?.inputs.as_deref()?;
-            Some(feet_tm(wk, &ft, inp))
+            Some(feet_tm(wk, &ft, inp, [None, None]))
         });
         let Some(made) = made else {
             self.on = false;
@@ -4584,14 +4607,11 @@ pub fn gn_certify_span_reusing(
     };
     // the touch circle of a varying ball takes the centre's s-derivative: one order more
     let extra = usize::from(arc && touch);
-    // the feet's Taylor models (#14405) enclose NURBS faces only, not a blend by its
-    // definition; and not where the thumbweight varies, whose rows' interval terms, not the
-    // feet's, keep its levels over the target (the tilted pipe's round of
-    // wr698_gn_round_is_its_definition took 2.7 times as long with them)
-    let tm_faces = vary.is_none()
-        && defs
-            .as_deref()
-            .is_none_or(|d| d.faces.iter().all(Option::is_none));
+    // the feet's Taylor models (#14405), on a blend by its definition from its partials'
+    // Taylor expansion (`definition_partials_tm`); not where the thumbweight varies, whose
+    // rows' interval terms, not the feet's, keep its levels over the target (the tilted
+    // pipe's round of wr698_gn_round_is_its_definition took 2.7 times as long with them)
+    let tm_faces = vary.is_none();
     let feet = FeetCtx {
         k,
         faces_n,
@@ -4603,6 +4623,10 @@ pub fn gn_certify_span_reusing(
         law,
         rows_vary,
         on: tm_faces,
+        defs: defs
+            .as_deref()
+            .filter(|d| d.faces.iter().any(Option::is_some))
+            .map(|d| core::cell::RefCell::new(d.clone())),
     };
     let sc = SpanCtx {
         a,
@@ -6415,6 +6439,7 @@ mod tests {
                 None,
                 m,
                 &e4.x,
+                [None, None],
             )
             .unwrap()
             .unwrap_or_else(|| panic!("{case}: the models over [{sa}, {sb}] not proved"));
