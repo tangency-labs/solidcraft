@@ -1,6 +1,30 @@
 use super::*;
 use crate::{scenario::Harness, ui_kit::LayoutMode};
 
+use crate::ui_kit::toast::{
+    self, Action as ToastKind, Lead as ToastLead, action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing,
+    countdown_arc,
+};
+
+fn paint_toast(ui: &egui::Ui, free: Rect, text: String, error: bool, computing: bool) -> Option<Rect> {
+    let lead = if computing { ToastLead::Spinner } else { ToastLead::Dot(error) };
+    paint_toast_with(ui, free, text, lead, &[]).map(|(rect, _, _)| rect)
+}
+
+fn paint_toast_with(
+    ui: &egui::Ui,
+    free: Rect,
+    text: String,
+    lead: ToastLead,
+    actions: &[(&str, ToastKind)],
+) -> Option<(Rect, Option<usize>, Vec<Rect>)> {
+    let place = match ToastPlace::current(ui.ctx()) {
+        ToastPlace::Corner => toast::Place::Corner,
+        ToastPlace::Centre => toast::Place::Centre,
+    };
+    toast::show(ui, free, place, text, lead, actions, Default::default()).map(|shown| (shown.rect, shown.clicked, shown.buttons))
+}
+
 fn any_popup_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx)
 }
@@ -2348,7 +2372,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
         // One tap, like ui.key, rather than a held Escape that makes the next press a repeat.
         let mut escape = crate::test_support::key(egui::Key::Escape);
         escape.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
-        let _output = h.ctx.run_ui(
+        let mut output = h.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(h.ctx.content_rect()),
                 time: Some(h.ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2365,6 +2389,7 @@ fn analysis_status_escape_owner_survives_egui_layout_repasses() {
                 }
             },
         );
+        output.textures_delta.clear();
         assert!(passes >= 2, "the frame must actually repeat its layout");
         assert_eq!(h.app.session.status_items(), before, "{owner} owns one Escape over every pass");
         assert!(!h.app.prefs_window.shell.open && h.app.dialog.is_none() && h.app.tool.is_none() && !h.app.ui.palette_open);
@@ -2487,7 +2512,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
     let mut tap = crate::test_support::key(egui::Key::Escape);
     tap.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() });
     let mut passes = 0;
-    let _output = ctx.run_ui(
+    let mut output = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(ctx.content_rect()),
             time: Some(ctx.input(|input| input.time) + 1.0 / 60.0),
@@ -2505,6 +2530,7 @@ fn analysis_escape_relayout_frame(h: &mut Harness, mut first_pass: impl FnMut(&c
             }
         },
     );
+    output.textures_delta.clear();
     assert!(passes >= 2, "the policy transition must actually cross a layout re-pass");
 }
 
@@ -3709,4 +3735,52 @@ fn a_curve_picked_from_another_sketch_stays_lit() {
     assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "the picked curve is lit");
     h.app.tool.as_mut().unwrap().picks.push("|".into());
     assert!(paint(&h).shapes.iter().any(|s| lit(&s.shape, sel, middle)), "and stays lit after the right-click");
+}
+
+#[test]
+fn notices_stack_status_above_safe_graphics_in_both_placements() {
+    for place in [ToastPlace::Corner, ToastPlace::Centre] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.toast_place = place;
+        h.app.safe_graphics = true;
+        h.frames(3);
+        let alone = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        h.app.set_status("Opened", false);
+        h.frames(2);
+        let bottom = crate::scenario::rect_of("toast:safe_graphics").unwrap();
+        let top = crate::scenario::rect_of("toast").unwrap();
+        assert_eq!(alone, bottom);
+        assert!((bottom.top() - top.bottom() - Tokens::get().space_8).abs() < 0.01);
+        let alignment = match place {
+            ToastPlace::Corner => bottom.right() - top.right(),
+            ToastPlace::Centre => bottom.center().x - top.center().x,
+        };
+        assert!(alignment.abs() < 0.01);
+    }
+}
+
+#[test]
+fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.viewport_analysis_status = true;
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    crate::viewport_status_fixture::control(&mut h.app, &json!({"preset":"row"})).unwrap();
+    h.app.viewport.gpu_preparing = true;
+    let reply = h.call("ui.describe", json!({"module":"viewport_overlay"}));
+    let module = &reply["result"]["modules"][0];
+    assert_eq!(module["role"], "viewport_overlay");
+    let children = module["root"]["kind"]["group"]["children"].as_array().unwrap();
+    let zebra = children.iter().find(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/status/")).unwrap();
+    assert_eq!(zebra["kind"]["status_item"]["value"]["msg"]["id"], "ui.viewport_status_stripes");
+    assert_eq!(zebra["hints"]["anchor"], json!({"viewport":"top_centre"}));
+    let statuses: Vec<_> = children.iter().filter(|n| n["id"].as_str().unwrap().starts_with("viewport_overlay/fixture/")).collect();
+    assert_eq!(statuses.len(), 2);
+    assert_eq!(statuses[0]["id"], "viewport_overlay/fixture/zebra");
+    assert_eq!(statuses[1]["kind"]["status_item"]["value"]["user"], "Z 20 mm");
+    assert!(statuses.iter().all(|n| n["hints"]["anchor"] == json!({"viewport":"top_centre"})));
+    let preparing = children.iter().find(|n| n["id"] == "viewport_overlay/preparing").unwrap();
+    assert_eq!(preparing["kind"]["text"]["text"]["msg"]["id"], "starting.view");
+    assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
 }

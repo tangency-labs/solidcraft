@@ -9,6 +9,13 @@ macro_rules! created_doc {
     };
 }
 
+/// The params-doc note of a sketch tool that takes `sketch` (see `CommandSpec::allowed_for`).
+macro_rules! sketch_target_doc {
+    () => {
+        "; sketch?: id or name (the sketch to work in; with it the command works with no sketch open; default: the sketch being edited). A snap (\"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", a model vertex or edge) is taken only in the sketch being edited, so give [x,y] in another sketch. While a drawing's sheet sketch is edited, `sketch` may only be that sketch's exact id. `enabled` in engine.commands describes the window's state: it is false while no sketch is open, and a call that names `sketch` still works"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
@@ -20,6 +27,7 @@ macro_rules! planned {
     };
 }
 
+pub mod also_export;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;
@@ -53,6 +61,7 @@ mod drawing;
 mod drawing_auto_mark;
 mod drawing_balloon;
 mod drawing_break;
+mod drawing_centre_circle;
 mod drawing_centre_line;
 mod drawing_centre_mark;
 mod drawing_check;
@@ -80,6 +89,7 @@ mod envelopes;
 mod export_stamp;
 mod extrude_component;
 mod face;
+mod face_dxf;
 mod fastener_rationalize;
 mod features;
 mod features_more;
@@ -102,7 +112,7 @@ pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
-pub(crate) use config::put_row;
+pub(crate) use config::{Failures, put_row};
 pub(crate) use construct::GeoForm;
 pub(crate) use construct::GeoFormError;
 pub(crate) use construct::REF as GEO_REF_FORMS;
@@ -111,9 +121,9 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
-pub(crate) use construct::picked_axis;
+pub(crate) use construct::picked_axis_in;
 pub use construct::picked_axis_refs;
-pub(crate) use construct::picked_plane;
+pub(crate) use construct::picked_plane_in;
 pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
@@ -175,6 +185,7 @@ pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
+pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;
 pub(crate) use features_more::SketchFrameId;
 pub(crate) use features_more::axes_mask;
@@ -293,7 +304,11 @@ mod motion_simulate;
 pub mod motion_warm;
 mod named_selection;
 mod notes;
+#[cfg(test)]
+mod open_kept_tests;
 pub(crate) mod open_saved_model;
+#[cfg(test)]
+mod open_saved_model_pass_tests;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -340,6 +355,8 @@ pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
 #[cfg(test)]
+mod save_refresh_tests;
+#[cfg(test)]
 mod script_tests;
 mod sheet;
 pub(crate) use sheet::DxfCurves;
@@ -379,6 +396,7 @@ pub(crate) use sketch::PLANE_REF_FORMS;
 pub use sketch::SNAP_PREFIXES;
 pub(crate) use sketch::author_path_for_rebind;
 pub(crate) use sketch::collapse_reason;
+pub(crate) use sketch::conflict_probe;
 pub(crate) use sketch::created as sketch_created;
 pub(crate) use sketch::custom_plane_form;
 pub(crate) use sketch::is_snap;
@@ -410,6 +428,7 @@ mod sketch_pierce;
 mod sketch_project;
 pub(crate) use sketch_project::MAX_PROJECTED_ENTITIES;
 pub(crate) use sketch_project::RefForm;
+pub use sketch_project::dimension_operands;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
@@ -466,6 +485,16 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
             let error = r.error.as_ref()?;
             worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
+        .collect()
+}
+
+/// [`newly_failing_features`] with the history rolled back: the features after the marker are
+/// not built, so the whole history is checked, as it was (`before_doc`, its model `before`) and as
+/// it is now (#3471).
+pub(crate) fn newly_failing_in_history(s: &Session, before_doc: &solidcraft_doc::Document, before: &solidcraft_doc::Model) -> Vec<FailingFeature> {
+    edit::newly_broken_in_history(before_doc, before, &s.doc, &s.model)
+        .into_iter()
+        .map(|(feature, error)| FailingFeature { feature, error })
         .collect()
 }
 
@@ -961,11 +990,13 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(generator::COMMANDS.iter());
     v.extend(view_pick::COMMANDS.iter());
     v.extend(view_dxf::COMMANDS.iter());
+    v.extend(face_dxf::COMMANDS.iter());
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
+    v.extend(drawing_centre_circle::COMMANDS.iter());
     v.extend(drawing_centre_line::COMMANDS.iter());
     v.extend(drawing_centre_mark::COMMANDS.iter());
     v.extend(drawing_check::COMMANDS.iter());
@@ -1043,6 +1074,11 @@ pub fn normalize_command_id(id: &str) -> Option<&str> {
 /// letters away (`solid.extrud` → `solid.extrude`) come before ids that end in the same word
 /// (`file.open` → `doc.open`). The command an MCP tool of that name stands for comes first
 /// (`set_parameter` → `parameters.change`). Empty when nothing is close.
+///
+/// An id that is the start of real ids (`sketch.rectangle`, of `sketch.rectangle.center`) names
+/// those first, the shortest first: nothing is a few letters from it, and it ends in another word
+/// (#31963). An MCP tool that is no command (`body_topology`) says so, with the commands a script
+/// uses in its place where there are some.
 pub(crate) fn did_you_mean(id: &str) -> String {
     let id = id.to_ascii_lowercase();
     if id.len() > 64 {
@@ -1050,22 +1086,30 @@ pub(crate) fn did_you_mean(id: &str) -> String {
     }
     let tool_name = id.replace(['-', ' '], "_");
     let tool = crate::agent_tools::tool_command(&tool_name);
+    if tool.is_none() && crate::agent_tools::MESSAGE_TOOLS.contains(&tool_name.as_str()) {
+        return match tool_name.as_str() {
+            "body_topology" => " (`body_topology` is an MCP tool, not a command: use `model.edges` {body} and `model.faces` {body})".to_string(),
+            _ => format!(" (`{tool_name}` is an MCP tool, not a command)"),
+        };
+    }
     let last = |s: &str| s.rsplit('.').next().unwrap_or(s).to_string();
     let near = (id.chars().count() / 4).max(2);
-    let mut found: Vec<(bool, bool, usize, &str)> = command_specs()
+    let longer = |c: &str| c.strip_prefix(id.as_str()).is_some_and(|rest| rest.starts_with('.'));
+    let mut found: Vec<(bool, bool, bool, usize, &str)> = command_specs()
         .iter()
         .filter_map(|c| {
             let d = edit_distance(&id, c.id);
             let alternative = command_verb_alternative(&id, c.id);
-            (alternative || d <= near || last(&id) == last(c.id)).then_some((!alternative, d > near, d, c.id))
+            let longer = longer(c.id);
+            (alternative || longer || d <= near || last(&id) == last(c.id)).then_some((!alternative, !longer, d > near, d, c.id))
         })
         .collect();
     if let Some(c) = tool {
-        found.push((false, false, 0, c));
+        found.push((false, false, false, 0, c));
     }
     found.sort();
-    found.dedup_by_key(|(_, _, _, c)| *c);
-    let ids: Vec<String> = found.iter().take(3).map(|(_, _, _, c)| format!("`{c}`")).collect();
+    found.dedup_by_key(|(_, _, _, _, c)| *c);
+    let ids: Vec<String> = found.iter().take(3).map(|(_, _, _, _, c)| format!("`{c}`")).collect();
     match ids.as_slice() {
         [] => String::new(),
         [one] => format!(" (did you mean {one}?)"),
