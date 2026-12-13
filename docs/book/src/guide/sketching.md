@@ -696,7 +696,8 @@ far within the edge it lies. Click the side of the circle that faces away from t
 measure to that far edge instead. Where you place the dimension picks the direction, as for two
 points: above or below them, the horizontal distance; beside them, the vertical distance. A
 horizontal distance goes to the circle's leftmost or rightmost point, whichever side of the
-centre you clicked, and a vertical one to its lowest or highest. In scripts, `far` lists the
+centre you clicked, and a vertical one to its lowest or highest. The same holds for a round
+edge of a body, such as a hole's rim, clicked straight in the view. In scripts, `far` lists the
 circles measured to their far edge:
 `{"command": "sketch.dimension", "params": {"entities": ["origin", "c1"], "far": ["c1"], "type": "horizontal"}}`.
 

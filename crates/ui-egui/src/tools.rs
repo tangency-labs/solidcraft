@@ -823,6 +823,13 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
             let joins = typed.is_none_or(|typed| !typed) && tool.picks.len() < 2;
             let hit = hit.or_else(|| {
                 let (id, curve) = if joins { project_pick(app, &hits)? } else { return None };
+                // The side of another sketch's circle that was clicked counts as one of this sketch.
+                if curve
+                    && fresh(&tool, &id)
+                    && let Some(at) = crate::sketch_tools::foreign_curve_place(app, &hits)
+                {
+                    crate::dim_view::note_pick(&id, at);
+                }
                 let sketch = app.session.active_sketch.and_then(|sid| app.session.doc.sketch(sid).ok());
                 let line = sketch
                     .and_then(|sk| sk.curve_index(&id).and_then(|l| sk.shape(l)))
