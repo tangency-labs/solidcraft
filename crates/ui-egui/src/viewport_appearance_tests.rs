@@ -474,6 +474,31 @@ fn an_appearance_edit_resolves_only_the_bodies_it_changes() {
 }
 
 #[test]
+fn hovering_and_clearing_selection_reuses_the_cached_face_appearances() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("appearance.assign", json!({"faces": [[10, 7.5, 10]], "color": "#cc3344"})).unwrap();
+    let _ = build_scene(&app);
+    let resolved = app.viewport.appearance.lock().unwrap().resolved;
+    for index in 0..6 {
+        app.viewport.hover = Some(super::Hit::Face { body: "Part".into(), index, point: Vec3::new(10.0, 7.5, 10.0) });
+        let _ = super::build_highlight(&app);
+    }
+    app.run("select.set", json!({"items": [{"type": "face", "body": "Part", "index": 0}]})).unwrap();
+    let _ = super::build_highlight(&app);
+    app.run("select.clear", json!({})).unwrap();
+    app.viewport.hover = None;
+    let _ = super::build_highlight(&app);
+    assert_eq!(
+        app.viewport.appearance.lock().unwrap().resolved,
+        resolved,
+        "hovering faces and clearing selection must not resolve appearances again",
+    );
+}
+
+#[test]
 fn a_colour_edit_reuses_every_block_vertex() {
     let mut app = SolveApp::new(Session::default(), Services::default());
     app.ui.ground_shadow = false;
