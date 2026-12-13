@@ -6075,6 +6075,10 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 o.remove("if_redundant");
                 o.remove("value");
             }
+            // As in `entities`, a model edge is by now the curve it projects to.
+            if !far_ids.is_empty() {
+                q["far"] = json!(far_ids);
+            }
             let mut out = dimension_result(s, &q)?;
             out.redundant = Some(true);
             out.determined_by = Some(by);

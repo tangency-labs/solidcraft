@@ -845,7 +845,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                         match crate::dim_view::begin_live(app, picks.clone(), Some(pos), tool.dimension_orientation) {
                             Ok(live) => {
                                 if !live {
-                                    crate::dim_view::cancel();
+                                    crate::dim_view::close_live();
                                 }
                                 tool.picks = picks;
                                 if let Some(midpoint) = midpoint {
@@ -1405,7 +1405,7 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
             if tool.picks.len() == 2 {
                 match crate::dim_view::begin_live(app, tool.picks.clone(), None, tool.dimension_orientation) {
                     Ok(true) => {}
-                    Ok(false) => crate::dim_view::cancel(),
+                    Ok(false) => crate::dim_view::close_live(),
                     Err(error) => app.set_status(error, true),
                 }
             }
@@ -1635,17 +1635,28 @@ pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<H
         return hits;
     }
     let st = crate::open_meshing::session_world(&app.session);
+    // Where the cursor is on each edge under it: the side of the circle that was clicked.
+    let on_edges: Vec<(String, usize, cad_values::Vec3)> = hits
+        .iter()
+        .filter_map(|h| match h {
+            Hit::Edge { body, index, point, .. } => Some((body.clone(), *index, *point)),
+            _ => None,
+        })
+        .collect();
     for h in &mut hits {
         let Hit::Vertex { body, point } = h else { continue };
         let Some(b) = st.body(body) else { continue };
         let mesh = b.mesh();
-        let mut ending = mesh.edges.iter().enumerate().filter(|(i, e)| {
-            mesh.edge_pickable(*i) && [e.first(), e.last()].into_iter().flatten().any(|p| p.dist(*point) < 1e-9 * (1.0 + point.len()))
-        });
+        let mut ending = mesh
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| mesh.edge_pickable(*i) && [e.first(), e.last()].into_iter().flatten().any(|p| p.dist(*point) < 1e-6));
         let (Some((index, e)), None) = (ending.next(), ending.next()) else { continue };
-        let whole = solidcraft_engine::kernel::edge_circle(&b.body, index).is_some_and(|c| c.start.dist(c.end) < 1e-9 * (1.0 + c.radius));
+        let whole = solidcraft_engine::kernel::edge_circle(&b.body, index).is_some_and(|c| c.angle >= std::f64::consts::TAU - 1e-9);
         if whole {
-            *h = Hit::Edge { body: body.clone(), index, mid: crate::viewport::polyline_mid(e), point: *point };
+            let at = on_edges.iter().find(|(b, i, _)| b == body && *i == index).map_or(*point, |(_, _, at)| *at);
+            *h = Hit::Edge { body: body.clone(), index, mid: crate::viewport::polyline_mid(e), point: at };
         }
     }
     hits

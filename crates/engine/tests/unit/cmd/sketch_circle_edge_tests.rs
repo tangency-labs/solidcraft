@@ -631,4 +631,11 @@ fn far_names_a_bodys_round_edge_as_entities_does() {
     let refused = s.execute("sketch.dimension", &json!({"entities": ["pt", rim], "far": [other]})).unwrap_err().to_string();
     assert!(refused.contains("not one of the `entities`"), "{refused}");
     assert_eq!(s.doc.to_json(), before);
+    // Held at the origin, the point leaves nothing to drive: a reference dimension, to the far
+    // edge all the same.
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "pt", "b": "origin"}));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["pt", rim], "far": [rim], "if_redundant": "driven"}));
+    assert_eq!(r["redundant"], json!(true), "{r}");
+    let measured = solidcraft_sketch::measure_dimension(&sketch(&s), &last(&s)).unwrap();
+    assert!((measured - 30.0).abs() < 1e-6, "{measured}");
 }

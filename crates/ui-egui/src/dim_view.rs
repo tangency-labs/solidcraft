@@ -330,7 +330,15 @@ fn shown_error(id: &str, e: &str) -> String {
     crate::friendly_error(id, e).replacen(&format!("{label}: value: "), &format!("{label}: "), 1)
 }
 
+/// The Dimension tool ends, or drops what it was dimensioning: where its picks were clicked goes
+/// too, so that a later dimension of the same curves does not take their side from here.
 pub fn cancel() {
+    close_live();
+    PICKED_AT.with(|picked| picked.borrow_mut().clear());
+}
+
+/// Close the value box of a dimension being made; the tool keeps its picks.
+pub(crate) fn close_live() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
     name_prompt::close_alone();
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);

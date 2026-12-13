@@ -1730,7 +1730,10 @@ fn clicks_pick_the_edge_of_a_body_and_of_another_sketch_by_their_side() {
             }
         }
     }
+    // Cancelled, the places of the clicks are forgotten.
+    crate::dim_view::note_pick("c1", cad_values::Vec2::new(25.0, 15.0));
     crate::dim_view::cancel();
+    assert!(crate::dim_view::picked_at("c1").is_none());
 }
 
 /// A value typed before the text is placed stays, and where the text then goes still picks the
