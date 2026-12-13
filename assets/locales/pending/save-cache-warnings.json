@@ -119,8 +119,8 @@
     "diagnostic.save_cache_reason.no_evaluated_bodies": "캐시할 평가된 본문이 없습니다",
     "diagnostic.save_cache_reason.sketch_being_edited": "스케치를 편집하고 있습니다",
     "diagnostic.save_cache_reason.temporary_placements": "임시 부품 배치가 활성화되어 있습니다(예: 분해 보기)",
-    "diagnostic.save_limit_on_disk": "저장했지만 설계 크기가 {size}MB로 \"열 수 있는 가장 큰 파일\" 제한 {limit}MB를 초과했습니다:{guidance}",
-    "diagnostic.save_limit_raise_desktop": "\"환경설정 > 일반 > 열 수 있는 가장 큰 파일\"에서 제한을 높이거나, SolidCraft를 --max-file-size 옵션으로 시작하세요(예: --max-file-size 2GB).",
+    "diagnostic.save_limit_on_disk": "저장했지만 설계 크기가 {size}MB로 \"열 수 있는 최대 파일 크기\" 제한 {limit}MB를 초과했습니다:{guidance}",
+    "diagnostic.save_limit_raise_desktop": "\"환경설정 > 일반 > 열 수 있는 최대 파일 크기\"에서 제한을 높이거나, SolidCraft를 --max-file-size 옵션으로 시작하세요(예: --max-file-size 2GB).",
     "diagnostic.save_limit_unpacked": "설계를 저장했습니다. 다시 열려면 압축 해제된 내용에 대해 더 높은 파일 크기 제한이 필요합니다.{guidance}",
     "diagnostic.save_limit_web_desktop": "웹 앱은 더 큰 파일을 열 수 없습니다. 데스크톱 앱에서 제한을 높일 수 있습니다.",
     "diagnostic.save_limit_web_tab": "웹 앱은 더 큰 파일을 열 수 없습니다. 브라우저 탭에 담을 수 없습니다."
