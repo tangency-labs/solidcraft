@@ -27,7 +27,14 @@ pub struct Entity3 {
 /// The 3D wire geometry of an ASCII DXF: the points and polylines of its ENTITIES section with
 /// their Z kept. Arcs, circles, splines, text and block inserts are left out.
 pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
+    read_dxf_3d_counting(text).map(|(entities, _)| entities)
+}
+
+/// [`read_dxf_3d`], and the entities it left out: their DXF type names (`ARC`, `CIRCLE`, `INSERT`,
+/// ...) with how many of each, sorted by name.
+pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, usize)>)> {
     let groups = groups(text);
+    let mut skipped: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut at = 0;
     // Skip to the ENTITIES section.
     let mut found = false;
@@ -40,7 +47,7 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
         at += 1;
     }
     if !found {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut out: Vec<Entity3> = Vec::new();
     let push = |out: &mut Vec<Entity3>, g: Entity3| -> Result<()> {
@@ -132,7 +139,13 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
                     finish_polyline(&mut out, pts, closed, &|o, g| push(o, on(g)))?;
                 }
             }
-            _ => at = end,
+            other => {
+                // The end marker and vertices of a polyline are part of it, not entities left out.
+                if !matches!(other, "SEQEND" | "VERTEX") {
+                    *skipped.entry(other.to_string()).or_insert(0) += 1;
+                }
+                at = end;
+            }
         }
     }
     // Millimetres, as the 2D reader gives them: `$INSUNITS` says what the file's unit is.
@@ -140,7 +153,7 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
     if k != 1.0 {
         cad_geom::placement3::scale_points(points_mut(&mut out), k);
     }
-    Ok(out)
+    Ok((out, skipped.into_iter().collect()))
 }
 
 /// An entity's extrusion direction (groups 210, 220, 230), (0, 0, 1) when it has none.
@@ -294,6 +307,15 @@ mod tests {
         let pts = points_of(&read_dxf_3d(&dxf(e)).unwrap()[0].geom);
         assert_eq!(pts.len(), 4, "{pts:?}");
         assert_eq!(pts.first(), pts.last(), "{pts:?}");
+    }
+
+    #[test]
+    fn what_is_left_out_is_counted_by_type() {
+        let e = "0\nARC\n10\n0\n20\n0\n40\n1\n50\n0\n51\n90\n0\nCIRCLE\n10\n0\n20\n0\n40\n1\n0\nCIRCLE\n10\n5\n20\n0\n40\n1\n\
+                 0\nINSERT\n2\nB\n10\n0\n20\n0\n0\nLINE\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n";
+        let (read, skipped) = read_dxf_3d_counting(&dxf(e)).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(skipped, vec![("ARC".to_string(), 1), ("CIRCLE".to_string(), 2), ("INSERT".to_string(), 1)]);
     }
 
     #[test]

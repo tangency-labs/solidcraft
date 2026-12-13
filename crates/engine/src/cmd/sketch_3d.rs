@@ -1728,7 +1728,7 @@ pub(super) fn insert_drawing_3d(s: &mut Session, p: &Value, cmd: &str, geom: &[s
             info,
             created: None,
             layers,
-            warnings: vec!["3D import: lines, polylines and points are read; arcs, circles, splines, text and blocks are not".into()],
+            warnings: Vec::new(),
             param_warnings: Vec::new(),
         },
     )

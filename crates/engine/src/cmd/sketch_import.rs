@@ -555,7 +555,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             return Err(bad(cmd, "`simplify` does not apply with `three_d`: every segment comes in as drawn"));
         }
         let text = source_text(p, cmd, false)?;
-        let mut geom3 = solidcraft_io::read_dxf_3d(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+        let (mut geom3, skipped) = solidcraft_io::read_dxf_3d_counting(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
         if let Some(names) = layer_names(p, cmd)? {
             let have = solidcraft_io::layers_3d(&geom3);
             let mut keep = Vec::new();
@@ -595,12 +595,28 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
-        if flattened + left > 0
-            && let Some(w) = reply.get_mut("warnings").and_then(Value::as_array_mut)
-        {
-            w.push(json!(format!(
+        let mut notes: Vec<String> = Vec::new();
+        if !skipped.is_empty() {
+            let parts: Vec<String> = skipped.iter().map(|(name, n)| format!("{n} {name}")).collect();
+            let list = match parts.split_last() {
+                Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+                _ => parts.join(""),
+            };
+            notes.push(format!("{list} entities are not read in 3D (only lines, polylines and points are)"));
+        }
+        if flattened + left > 0 {
+            notes.push(format!(
                 "{flattened} closed loops were snapped onto their best-fit plane (within {flatten} mm); {left} deviate more or do not settle on a plane and stay as measured"
-            )));
+            ));
+        }
+        // The reply has a `warnings` list only when it has something to say.
+        if let Some(map) = reply.as_object_mut()
+            && !notes.is_empty()
+        {
+            let list = map.entry("warnings").or_insert_with(|| json!([]));
+            if let Some(list) = list.as_array_mut() {
+                list.extend(notes.into_iter().map(Value::from));
+            }
         }
         return Ok(reply);
     }
@@ -1380,6 +1396,15 @@ mod tests {
         assert_eq!(r["curves"], 3, "{r}");
         let id = r["sketch"].as_u64().unwrap();
         assert!(super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
+        // What a 3D import leaves out is counted by type in the reply.
+        let with_extras = dxf.replace(
+            "0\nPOINT",
+            "0\nARC\n10\n0\n20\n0\n40\n1\n50\n0\n51\n90\n0\nCIRCLE\n10\n0\n20\n0\n40\n1\n0\nCIRCLE\n10\n5\n20\n0\n40\n1\n0\nPOINT",
+        );
+        let r = Session::default().execute("sketch.insert_dxf", &json!({"text": with_extras, "three_d": true})).unwrap();
+        assert_eq!(r["curves"], 3, "{r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.contains("1 ARC and 2 CIRCLE entities are not read in 3D")), "{words:?}");
         // Without it the drawing is flattened onto the plane as before, and the reply says so.
         let mut s = Session::default();
         let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
