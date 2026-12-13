@@ -4775,8 +4775,8 @@ fn right_click_on_a_parts_list_renumbers_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
 }
 
-/// Renumber from a parts list's own menu says in the status line why it was refused; the menu's
-/// generic way of running a command drops a refusal, so the list's menu row has its own arm (#3874).
+/// Renumber from a parts list's own menu says in the status line why it was refused: the menu runs
+/// it as it runs any command, and a command that fails puts its reason there (#3874).
 /// Here a file makes the list name a linked design while its menu is open.
 #[test]
 fn right_click_renumber_on_a_refused_list_says_why() {
