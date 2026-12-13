@@ -34,6 +34,7 @@ fn kept(text: &str) -> ImportRecords {
         .collect();
     let tree = vec![StepNode {
         name: "part".into(),
+        occurrence: None,
         transform: IDENTITY,
         metadata: StepMetadata::default(),
         bodies: (0..bodies.len()).collect(),
@@ -594,6 +595,7 @@ fn parallel_records_import_preserves_order_geometry_copies_and_placements() {
 
     let tree = vec![StepNode {
         name: "Asm".into(),
+        occurrence: None,
         transform: IDENTITY,
         metadata: StepMetadata::default(),
         bodies: (0..8).collect(),
@@ -767,6 +769,7 @@ fn parallel_records_import_matches_serial_and_respects_cancellation() {
     indices.push(broken_idx);
     combined.tree.push(StepNode {
         name: "assembly".into(),
+        occurrence: None,
         transform: IDENTITY,
         metadata: StepMetadata::default(),
         bodies: indices,

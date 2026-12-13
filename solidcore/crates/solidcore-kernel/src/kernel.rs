@@ -251,7 +251,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 74;
+const COUNTERS: usize = 78;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -269,6 +269,7 @@ pub(crate) struct Counted(Vec<(u8, u64)>);
 /// and are [`Cell`]s, so operations that take `&Kernel` can add to them and the kernel
 /// stays `Send`. Only [`WorkCounters::reset`] zeroes them.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct WorkCounters {
     face_pairs: Cell<u64>,
     ssi_leaf_pairs_apart: Cell<u64>,
@@ -344,6 +345,10 @@ pub struct WorkCounters {
     fit_gap_calcs: Cell<u64>,
     ball_sections: Cell<u64>,
     geometry_owner_visits: Cell<u64>,
+    blend_knot_line_checks: Cell<u64>,
+    surface_control_net_weight_passes: Cell<u64>,
+    rational_surface_approximation_rounds: Cell<u64>,
+    boundary_solve_cache_copies: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -898,6 +903,13 @@ impl WorkCounters {
         self.volume_sign_decisions.get()
     }
 
+    /// Calls that test whether a support's knot line turns while placing a blend's
+    /// crossing stations.
+    #[must_use]
+    pub fn blend_knot_line_checks(&self) -> u64 {
+        self.blend_knot_line_checks.get()
+    }
+
     /// Bisection pieces evaluated while certifying trim-image gaps across rigid moves
     /// (`topology::edgeuse::p3::cover_moved_trims`, through `query::curve_surface_gap`),
     /// so a far-origin boolean test can catch regressions back to `MAX_PIECES` pole-trim
@@ -958,6 +970,28 @@ impl WorkCounters {
     #[must_use]
     pub fn geometry_owner_visits(&self) -> u64 {
         self.geometry_owner_visits.get()
+    }
+
+    /// Full passes to give missing weights a value in measured surface control-point edits.
+    #[must_use]
+    pub fn surface_control_net_weight_passes(&self) -> u64 {
+        self.surface_control_net_weight_passes.get()
+    }
+
+    /// Rounds that fit Bézier patches to a rational starter surface.
+    #[must_use]
+    pub fn rational_surface_approximation_rounds(&self) -> u64 {
+        self.rational_surface_approximation_rounds.get()
+    }
+
+    /// Whole copies of a surface cache (its tree, patches and surface) made for the solves
+    /// of a surface/surface intersection's boundary start points
+    /// (`SurfaceIntersector::find_boundary_start_points`), which upstream runs on the
+    /// surface's one cache: each a pass over the surface's whole decomposition. Not the
+    /// fork's (#26359).
+    #[must_use]
+    pub fn boundary_solve_cache_copies(&self) -> u64 {
+        self.boundary_solve_cache_copies.get()
     }
 
     /// Zeroes every count (`SmWorkCounters::Reset`).
@@ -1036,6 +1070,10 @@ impl WorkCounters {
         self.fit_gap_calcs.set(0);
         self.ball_sections.set(0);
         self.geometry_owner_visits.set(0);
+        self.blend_knot_line_checks.set(0);
+        self.surface_control_net_weight_passes.set(0);
+        self.rational_surface_approximation_rounds.set(0);
+        self.boundary_solve_cache_copies.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1125,6 +1163,12 @@ impl WorkCounters {
     pub(crate) fn add_volume_sign_decision(&self) {
         self.volume_sign_decisions
             .set(self.volume_sign_decisions.get().saturating_add(1));
+    }
+
+    /// Counts one support knot-line check in the blend's crossing-station walk.
+    pub(crate) fn add_blend_knot_line_check(&self) {
+        self.blend_knot_line_checks
+            .set(self.blend_knot_line_checks.get().saturating_add(1));
     }
 
     /// Counts one UV trim curve built.
@@ -1279,6 +1323,28 @@ impl WorkCounters {
             .set(self.geometry_owner_visits.get().saturating_add(visits));
     }
 
+    pub(crate) fn add_surface_control_net_weight_pass(&self) {
+        self.surface_control_net_weight_passes.set(
+            self.surface_control_net_weight_passes
+                .get()
+                .saturating_add(1),
+        );
+    }
+
+    pub(crate) fn add_rational_surface_approximation_round(&self) {
+        self.rational_surface_approximation_rounds.set(
+            self.rational_surface_approximation_rounds
+                .get()
+                .saturating_add(1),
+        );
+    }
+
+    /// Counts one whole copy of a surface cache made for a boundary start-point solve.
+    pub(crate) fn add_boundary_solve_cache_copy(&self) {
+        self.boundary_solve_cache_copies
+            .set(self.boundary_solve_cache_copies.get().saturating_add(1));
+    }
+
     /// Counts `visits` slots and keys visited for a list operand merge's records.
     pub(crate) fn add_merge_record_visits(&self, visits: u64) {
         self.merge_record_visits
@@ -1387,6 +1453,10 @@ impl WorkCounters {
             fit_gap_calcs,
             ball_sections,
             geometry_owner_visits,
+            blend_knot_line_checks,
+            surface_control_net_weight_passes,
+            rational_surface_approximation_rounds,
+            boundary_solve_cache_copies,
         } = self;
         [
             face_pairs,
@@ -1463,6 +1533,10 @@ impl WorkCounters {
             fit_gap_calcs,
             ball_sections,
             geometry_owner_visits,
+            blend_knot_line_checks,
+            surface_control_net_weight_passes,
+            rational_surface_approximation_rounds,
+            boundary_solve_cache_copies,
         ]
     }
 
@@ -1919,6 +1993,16 @@ impl CancelToken {
             .map(|p| p.made.load(Ordering::Relaxed))
     }
 
+    /// Whether a skipped geometric query could conceal a pending stop or
+    /// change a counted work budget, including either component of a token.
+    pub(crate) fn requires_work_polls(&self) -> bool {
+        std::iter::successors(Some(self), |token| token.also.as_deref()).any(|token| {
+            token.flag.load(Ordering::Relaxed)
+                || token.polls.is_some()
+                || token.proof_observer.is_some()
+        })
+    }
+
     /// Not upstream: a token that is cancelled when `self` or `other` is. Cancelling it
     /// cancels `self` and not `other`.
     #[must_use]
@@ -2035,6 +2119,12 @@ impl CancelToken {
     }
 }
 
+/// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest wrote,
+/// with that key ([`Kernel::memo_key_text`]). Opaque: only the memo digests read or fill it;
+/// the key is held as `Any`, so this base layer names no curve type.
+#[derive(Debug, Default)]
+pub struct MemoKeyText(pub(crate) RefCell<Option<(Box<dyn core::any::Any + Send>, String)>>);
+
 /// Per-session kernel state passed to operations (upstream `SmContext`).
 ///
 /// A `Kernel` is `Send` (it can move between threads) and holds no global state, so
@@ -2140,6 +2230,12 @@ pub struct Kernel {
     /// ([`crate::geom::check_memo::CheckMemo`]), on with [`Kernel::memoize_curve_caches`]. A [`RefCell`]: it is never borrowed across a
     /// computation, and a hit returns what working it out again returns.
     pub check_memo: RefCell<crate::geom::check_memo::CheckMemo>,
+    /// Not upstream: the derived (`Debug`) text of the last curve memo key a memo digest
+    /// wrote, with that key ([`crate::curve::curve::p5::CurveMemoKey::write_debug`]): the
+    /// model check digests the same key for every edge. A [`RefCell`]: it is never borrowed
+    /// across a computation, and the text is reused only for a key equal to it bit for bit,
+    /// so a digest is the same bytes as formatting the key again.
+    pub memo_key_text: MemoKeyText,
     /// Not upstream (check-once): the kernel's certificates, one store for every proof whose
     /// answer is a fact about content ([`crate::geom::certificates`]): a blend or offset face's
     /// record recertified, an offset net's distance from its offset. Each answer is kept by the
@@ -2350,6 +2446,7 @@ impl Kernel {
             check_memo: RefCell::new(crate::geom::check_memo::CheckMemo::sharing(
                 &k.check_memo.borrow().clean_digests(),
             )),
+            memo_key_text: MemoKeyText::default(),
             // (shared with the parent: a hit returns what recertifying the same blend again
             // returns, so the certificates the parent finished serve the copy's workers too)
             certificates: Arc::clone(&k.certificates),
@@ -2480,6 +2577,7 @@ impl Kernel {
             blend_w_memo: RefCell::default(),
             loop_area_memo: RefCell::default(),
             check_memo: RefCell::default(),
+            memo_key_text: MemoKeyText::default(),
             certificates: Arc::default(),
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),

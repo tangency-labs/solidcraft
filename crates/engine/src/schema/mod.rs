@@ -246,6 +246,7 @@ pub use check::TypedContract;
 pub use check::input_schema_for;
 pub use check::issues;
 pub use check::output_schema_for;
+pub use check::published_output_schema;
 pub(crate) use check::read;
 pub use check::run_checked;
 pub use check::run_checked_as;

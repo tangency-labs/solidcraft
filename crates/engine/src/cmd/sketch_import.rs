@@ -938,6 +938,14 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`layer` must be a string"));
     }
     let custom_layer = str_(p, "layer").map(str::trim).filter(|s| !s.is_empty());
+    if let Some(name) = custom_layer
+        && let Some(c) = solidcraft_io::DxfLayer::name_refusal(name)
+    {
+        return Err(bad(
+            cmd,
+            format!("`layer` {name:?} cannot be a DXF layer name: it holds {c:?}; use letters, digits, spaces and - _ . $ ( ) # +"),
+        ));
+    }
 
     let layers_val = p.get("layers").filter(|v| !v.is_null());
     if let Some(v) = layers_val
@@ -1914,6 +1922,34 @@ EOF
         assert!(worst < 1e-9, "{worst}");
     }
 
+    /// Bounds count source geometry records, including text and edges collapsed by welding.
+    #[test]
+    fn dxf_block_ellipse_arcs_text_and_welded_lines_account_for_bounds() {
+        // A quarter ellipse needs one exact conic; a whole ellipse stays an ellipse.
+        // The isolated 0.00001 mm line collapses at the default 0.0001 mm weld tolerance.
+        let dxf = format!(
+            "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\nPROFILE\n10\n0\n20\n0\n\
+             0\nELLIPSE\n10\n0\n20\n0\n11\n10\n21\n0\n40\n0.5\n41\n0\n42\n{}\n\
+             0\nELLIPSE\n10\n30\n20\n0\n11\n10\n21\n0\n40\n0.5\n41\n0\n42\n{}\n\
+             0\nLINE\n10\n50\n20\n0\n11\n50.00001\n21\n0\n\
+             0\nTEXT\n10\n60\n20\n0\n40\n2\n1\nNote\n\
+             0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n\
+             0\nINSERT\n2\nPROFILE\n10\n7\n20\n9\n0\nENDSEC\n0\nEOF\n",
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::TAU,
+        );
+        let mut s = Session::default();
+        let bounds = s.execute("sketch.drawing_bounds", &json!({"text": dxf, "format": "dxf"})).unwrap();
+        assert_eq!(bounds["edges"], 4);
+        let inserted = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert_eq!(inserted["curves"], 2);
+        assert_eq!(inserted["texts"], 1);
+        let state = s.model.state();
+        let sk = &state.sketch(inserted["sketch"].as_u64().unwrap()).unwrap().sketch;
+        assert!(sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Conic { .. })));
+        assert!(sk.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Ellipse { .. })));
+    }
+
     const PLATE: &str =
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect x="0" y="0" width="20" height="10"/></svg>"#;
 
@@ -2787,6 +2823,13 @@ EOF
         assert!(s.execute("sketch.export_dxf", &json!({"units": 123})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"units": "unknown_unit"})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"layer": 456})).is_err());
+        // A line break in a layer name ends its group value early (the rest is read as the next
+        // group code), and a character DXF keeps for itself makes a layer DXF readers refuse.
+        for layer in ["CUT\nOUTER", "CUT/OUTER", "A:B", "Laser*", "CUT,OUTER"] {
+            let e = s.execute("sketch.export_dxf", &json!({"layer": layer})).unwrap_err().to_string();
+            assert!(e.contains("cannot be a DXF layer name"), "{layer:?}: {e}");
+        }
+        assert!(s.execute("sketch.export_dxf", &json!({"layer": "Laser cut (3 mm)"})).is_ok());
         assert!(s.execute("sketch.export_dxf", &json!({"layers": 123})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"layers": "all"})).is_err());
         assert!(s.execute("sketch.export_dxf", &json!({"join": "true"})).is_err());

@@ -104,7 +104,7 @@ pub struct CableRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lengths: Option<Vec<f64>>,
     /// The installation the user accepted (`route.accept`): the cable's solved shape where the
-    /// parts were placed when it was accepted (`format/pending/route-accepted-shape.rs`), kept
+    /// parts were placed when it was accepted (`format/v86/route-accepted-shape.rs`), kept
     /// so a later solve follows the cable the user installed instead of starting cold — a fold
     /// with two mirror shapes comes up on whichever side the solver lands. `None`: none was
     /// accepted, or the route was edited past it (its anchors or lengths changed).

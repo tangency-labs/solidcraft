@@ -532,6 +532,10 @@ pub(crate) fn center_arc_sweep(t: &Tool, end: Vec2) -> f64 {
 }
 
 pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
+    crate::sketch_tools::with_clicked_tool(app, |app| click(app, proj, pos, shift));
+}
+
+fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
     // A click away dismisses the inline editor; it must not also pick the first entity of
     // the next dimension before that cancellation has been processed. The type-first value
     // of the Dimension tool takes clicks itself (a second pick, or where its text goes).
@@ -793,6 +797,16 @@ pub fn on_click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                 });
             let fresh = |tool: &Tool, id: &String| !tool.picks.contains(id) && tool.picks.len() < 2;
+            // Where on a circle or arc it was clicked chooses its near or far edge (#26202): only
+            // a click that adds it to the dimension, not one that places the text of a dimension
+            // whose picks are already made, nor one once its value is being typed.
+            if let Some((id, true, _)) = &hit
+                && fresh(&tool, id)
+                && crate::dim_view::live() != Some(true)
+                && let Some(at) = crate::sketch_tools::hit_place(app, &hits, id)
+            {
+                crate::dim_view::note_pick(id, at);
+            }
             // Before a new dimension is under way, a click on an existing one edits its value;
             // the tool stays on for the next dimension.
             if crate::dim_view::live().is_none()
@@ -949,6 +963,12 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
                     // The chain needs only its current endpoint, even after many segments.
                     tool.pts = vec![tool.pts[last].clone()];
                     tool.chain.placed(id, a.clone());
+                    // The chain closed on its first point: the outline is done, and the tool waits
+                    // for a new chain.
+                    if crate::sketch_line_arc::closed(app, &tool) {
+                        tool.pts.clear();
+                        tool.chain = Default::default();
+                    }
                 }
                 crate::sketch_dims::reset(&mut tool);
             } else {
@@ -1137,9 +1157,10 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
 }
 
 /// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
-/// to another line (`relation_3d`) for Parallel and Perpendicular only.
+/// to another line (`relation_3d`) for Parallel and Perpendicular, and holds a 3D point on one
+/// (`coincident_3d`) for Coincident (#30208).
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular")
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.coincident")
 }
 
 /// Whether the constraint `cmd` takes a node of a drawn 3D curve as a point operand: the wire
@@ -1534,6 +1555,12 @@ fn held_projection(app: &SolveApp, active: u64, r: &Value, frozen: bool) -> Opti
     projected_curve.filter(|_| curve.is_some()).or_else(projected_point)
 }
 
+/// What a constraint command had to say about a call it took, at the top of its reply or in its
+/// `result` (#30210).
+pub(crate) fn result_note(reply: &Value) -> Option<&str> {
+    reply["note"].as_str().or_else(|| reply["result"]["note"].as_str())
+}
+
 fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
     // An entity id, or a model edge's or vertex's reference.
     let k: Vec<Value> = t.picks.iter().map(|pick| serde_json::from_str(pick).ok().filter(Value::is_object).unwrap_or_else(|| json!(pick))).collect();
@@ -1565,13 +1592,13 @@ fn run_pick(app: &mut SolveApp, t: &Tool) -> bool {
         }
         _ => json!({"a": k[0], "b": k[1]}),
     };
-    // A command that changed nothing says why (Fix on projected geometry).
+    // What the command had to say ([`result_note`]) comes first.
     let ran = app.run(t.cmd, params);
     if let Ok(v) = &ran {
         // Another sketch's curve or point went in as its reference ([`foreign_pick`]): the
         // status tells what the command projected, as a pick projected by itself does.
         let projected = k.iter().find(|pick| pick.get("sketch").is_some()).map(|pick| if pick.get("curve").is_some() { "curve" } else { "vertex" });
-        if let Some(note) = v["result"]["note"].as_str() {
+        if let Some(note) = result_note(v) {
             app.set_status(note, false);
         } else if let Some(what) = projected {
             app.set_status(solidcraft_ui_text::tr_by_id(&format!("sketch.projected_{what}")), false);
@@ -1878,6 +1905,23 @@ pub(crate) fn preview_curve(
                 None,
             )
             .ok()?;
+        }
+        // The 3-Point Rectangle's second step previews the whole rectangle about to be made:
+        // the corners a click at the shown point would commit (#29733).
+        ("sketch.rectangle.three_point", [a, b]) => {
+            if a.dist(*b) <= 1e-9 || b.dist(hover) <= 1e-9 {
+                return None;
+            }
+            let corners = solidcraft_engine::kernel::affine::rectangle_three_point(
+                [a.x, a.y],
+                [b.x, b.y],
+                [hover.x, hover.y],
+                crate::sketch_dims::square_rectangle(t),
+            )?;
+            let corners = corners.map(Vec2::from);
+            for i in 0..4 {
+                sk.add_line(corners[i], corners[(i + 1) % 4], None, None, None).ok()?;
+            }
         }
         _ => return None,
     }

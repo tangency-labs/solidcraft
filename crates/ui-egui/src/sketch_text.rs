@@ -528,6 +528,21 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
     if !bold_enabled {
         k.style.bold = false;
     }
+    let font_arg = (!k.font.trim().is_empty()).then_some(k.font.trim());
+    let font_note = (!k.text.trim_start().starts_with(FORMULA))
+        .then(|| solidcraft_engine::sketch::sketch_text_font_note(font_arg, &k.text, k.style.bold, k.style.italic))
+        .flatten();
+    let font_status = font_note.as_ref().and_then(|note| {
+        if !note.missing_scripts.is_empty() {
+            let scripts = note.missing_scripts.join(", ");
+            Some(("font_missing_script", tr!("sketch_text.missing_script_font", scripts = scripts.as_str())))
+        } else if !note.fallback_families.is_empty() {
+            let families = note.fallback_families.join(", ");
+            Some(("font_fallback", tr!("sketch_text.fallback_font", families = families.as_str())))
+        } else {
+            None
+        }
+    });
     let mut fields = vec![
         Field::control(
             "content",
@@ -553,6 +568,11 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
                 chosen: &mut chosen_font,
             },
         ),
+    ];
+    if let Some((id, text)) = &font_status {
+        fields.push(Field::status(id, text));
+    }
+    fields.extend([
         Field::control(
             "style",
             Control::Emphasis {
@@ -583,7 +603,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
                 targets: &["dialog:Vertical baseline", "dialog:Vertical top", "dialog:Vertical middle", "dialog:Vertical bottom"],
             },
         ),
-    ];
+    ]);
     let on_path = k.style.path.is_some();
     let (xy, rest) = k.values.split_at_mut(2);
     if let [x, y] = xy {
@@ -1451,6 +1471,44 @@ mod tests {
         assert!(matches!(&h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source, LinkSource::Text { text, .. } if text == "A\nB"));
     }
 
+    /// #29737: words that start with `=` are built from parameters, and the Text box lists their
+    /// names as a value field does: `=p_S` offers the text parameter `p_SerialNo`, Tab takes it, and
+    /// OK gives the text its words, `x038-007`, kept as the expression. Plain words list nothing.
+    #[test]
+    fn the_text_box_lists_parameters_once_its_words_start_with_equals() {
+        let (mut h, link, _) = setup();
+        h.app.run("parameters.add", json!({"name": "p_SerialNo", "unit": "text", "expression": "x038-007"})).unwrap();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        h.step(&json!({"text": "p_S"})).unwrap();
+        h.frames(2);
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "plain words list no names");
+        for _ in 0..3 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
+        // Words in quotes are text, not a name (#29737 review).
+        h.step(&json!({"text": "='p_S"})).unwrap();
+        h.frames(2);
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "`='p_S` lists no names");
+        for _ in 0..5 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
+        h.step(&json!({"text": "=p_S"})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).text, "=p_S");
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_some(), "`=p_S` lists p_SerialNo");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).text, "=p_SerialNo");
+        assert!(editing(&h.app), "taking the name leaves the dialog open");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(!editing(&h.app), "{:?}", h.app.session.log);
+        let sid = h.app.session.active_sketch.unwrap();
+        let source = &h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source;
+        assert!(matches!(source, LinkSource::Text { text, .. } if text == "x038-007"), "{source:?}");
+    }
+
     /// The hint is there while the Text box is being typed in, and gone once the focus is elsewhere
     /// (#17121 review). The rest of the dialog stays where it is when it goes.
     #[test]
@@ -1698,5 +1756,21 @@ mod tests {
         assert_eq!(style_of(&h, &link).path, None);
         h.step(&json!({"widget":"Cancel"})).unwrap();
         assert_eq!(style_of(&h, &link), TextStyle::default());
+    }
+
+    #[test]
+    fn indic_text_uses_fallback_without_error_in_edit_text() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "नमस्ते");
+        h.frames(3);
+        assert!(h.app.dialog.as_ref().unwrap().error.is_none());
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        let sid = h.app.session.active_sketch.unwrap();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(matches!(&sk.link(&link).unwrap().source, LinkSource::Text { text, font: None, .. } if text == "नमस्ते"));
+        assert!(!h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.is_empty());
     }
 }
