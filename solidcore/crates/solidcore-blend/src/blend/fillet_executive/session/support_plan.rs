@@ -27,6 +27,7 @@ use crate::blend::fillet_corner::p3::FilletCornerKind;
 use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use crate::blend::fillet_geom::p1::FilletSolverId;
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover_at;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
@@ -39,7 +40,7 @@ use crate::topology::face::p2 as face2;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
-/// The tolerance the edges' curves are recognised as lines within.
+/// The tolerance within which an edge's curve is proved to lie on a line.
 const CURVE_TOL: f64 = 1.0e-8;
 
 /// The sine of the angle below which two directions count as parallel.
@@ -379,9 +380,41 @@ fn same_surface(a: &BlendQuadric, b: &BlendQuadric, tol: f64) -> bool {
     }
 }
 
+/// The line `curve` lies on, as a point of it and a vector along it, where that is proved: an
+/// analytic line, or a B-spline of positive weights whose control points all lie within
+/// [`CURVE_TOL`] of the line through its first and last ones (the curve is in their hull).
+/// `None` for any other curve: samples of a curve do not show it straight between them.
+///
+/// # Errors
+///
+/// Those of the spline's control polygon.
+fn proven_line(curve: &Curve) -> Result<Option<(Point3, Vec3)>> {
+    match curve.kind() {
+        CurveKind::Line(line) => Ok(Some(line.is_line())),
+        CurveKind::BSpline(spline) => {
+            let (points, weights) = spline.control_polygon()?;
+            let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+                return Ok(None);
+            };
+            let chord = last - first;
+            if chord.length() <= CURVE_TOL || weights.iter().any(|w| w.is_nan() || *w <= 0.0) {
+                return Ok(None);
+            }
+            let Ok(dir) = chord.unitize() else {
+                return Ok(None);
+            };
+            let straight = points
+                .iter()
+                .all(|p| across(*p - first, dir).length() <= CURVE_TOL);
+            Ok(straight.then_some((first, chord)))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The centres of the balls that touch `rolling` at a point of the curve of `edge`, one of its
-/// face's edges: a line for a straight edge, the section of a cylinder by a plane for an edge
-/// between one of each. `None` for any other edge.
+/// face's edges: a line for an edge proved straight ([`proven_line`]), the section of a
+/// cylinder by a plane for an edge between one of each. `None` for any other edge.
 fn edge_locus(
     k: &Kernel,
     b: &Brep,
@@ -392,7 +425,7 @@ fn edge_locus(
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(None);
     };
-    if let Some((point, vector)) = curve.is_line(k, 3, CURVE_TOL)? {
+    if let Some((point, vector)) = proven_line(curve)? {
         let Ok(dir) = vector.unitize() else {
             return Ok(None);
         };
@@ -1662,6 +1695,40 @@ mod tests {
         let middle = 1.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2;
         assert!((cut.highest - middle).abs() < 1e-15, "{cut:?}");
         assert!(cut.highest > cut.side_foot + 0.29 && cut.clear(2.0e-5));
+    }
+
+    /// A quintic Bezier curve from (0, 0, 0) to (1, 0, 0) with `y = t (t - 1/2)^2 (t - 1)^2`:
+    /// it is on its chord at both ends and the middle, with the chord's direction at the
+    /// middle and the end, which is all a line test of three samples looks at, and 0.0115 off
+    /// the chord at `t = 0.2`. It is not proved a line; the same control points flattened
+    /// onto the chord are.
+    #[test]
+    fn a_spline_that_bows_between_the_samples_of_a_line_test_is_not_proved_a_line() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
+        let quintic = |bow: f64| {
+            let pw: Vec<CPoint> = [0.0, 0.05, -0.05, 0.025, 0.0, 0.0]
+                .iter()
+                .zip([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
+                .map(|(y, x)| CPoint::new(x, bow * y, 0.0, NOW))
+                .collect();
+            let u = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+            Curve::from(BSplineCurve::from_data(3, 5, 11, 5, &pw, &u).unwrap())
+        };
+        let bowed = quintic(1.0);
+        let off = bowed.evaluate_point(&k, 0.2).unwrap();
+        assert!((off.x - 0.2).abs() < 1e-14 && (off.y - 0.2 * 0.09 * 0.64).abs() < 1e-14);
+        // the sampled test takes it for a line
+        assert!(bowed.is_line(&k, 3, CURVE_TOL).unwrap().is_some());
+        assert_eq!(proven_line(&bowed).unwrap(), None);
+        // within the tolerance of the chord, by its control points: a line
+        for bow in [0.0, 1.0e-7] {
+            let (point, vector) = proven_line(&quintic(bow)).unwrap().unwrap();
+            assert_eq!(point, Point3::new(0.0, 0.0, 0.0));
+            assert_eq!(vector, Vec3::new(1.0, 0.0, 0.0));
+        }
+        assert_eq!(proven_line(&quintic(1.0e-6)).unwrap(), None);
     }
 
     /// The end face square to the strip: `r_e = 1 / (5/13 + sqrt 2)`, `r1 = 1 / (5/13 + 1 /
