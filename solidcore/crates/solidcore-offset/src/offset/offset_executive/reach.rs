@@ -2201,6 +2201,77 @@ fn radical_piece(
     found
 }
 
+/// (solidcore#3710) Whether two cylinders on parallel axes, tangent along the old edge
+/// through `at` and now crossing, meet on two rulings proved to lie one on each side of
+/// that edge: farther than `tolerance` from it along `across`, a binormal at `at` (square
+/// to the axis). Both supports are proved on their cylinders ([`exact_class`]), the axis
+/// stored at unit length exactly and the same line direction for both
+/// ([`quadric::Radical::of`]). Two such cylinders meet on the rulings through the points
+/// where their radical plane's trace in the section at `at` meets either of them; the
+/// section is the same at every point of the axis, so one section decides the side of both
+/// rulings along their whole length. `false` for any other pair, or where the two sides are
+/// not decided in rounded interval arithmetic.
+#[allow(clippy::float_cmp)] // a cylinder's slope is zero exactly
+pub(crate) fn cylinders_cross_apart(
+    k: &Kernel,
+    first: &Surface,
+    second: &Surface,
+    at: Vec3,
+    across: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    let Some(Exact::Quadric(
+        first @ Implicit::Cone {
+            axis, tan_angle, ..
+        },
+    )) = exact_class(k, first, tolerance)?
+    else {
+        return Ok(false);
+    };
+    let Some(Exact::Quadric(
+        second @ Implicit::Cone {
+            tan_angle: slope, ..
+        },
+    )) = exact_class(k, second, tolerance)?
+    else {
+        return Ok(false);
+    };
+    // a cylinder's slope is zero exactly; the axis of unit length exactly
+    if tan_angle != 0.0 || slope != 0.0 {
+        return Ok(false);
+    }
+    if !quadric::norm_defect(axis).is_some_and(|d| d.lo == 0.0 && d.hi == 0.0) {
+        return Ok(false);
+    }
+    let Some(radical) = quadric::Radical::of(&first, &second) else {
+        return Ok(false);
+    };
+    let at = Dv::constant(at);
+    let axis = Dv::constant(axis);
+    let across = Dv::constant(across);
+    let (normal, height) = radical.over(at);
+    let Some(line) = section_trace(at, axis, normal, height) else {
+        return Ok(false);
+    };
+    let Some(along) = along_line(radical.quadric(), &line) else {
+        return Ok(false);
+    };
+    if !discriminant(&along).v.is_positive() {
+        return Ok(false);
+    }
+    let [Some(a), Some(b)] = roots(&along, None) else {
+        return Ok(false);
+    };
+    // a root's height along `across` over `at`, square to the axis
+    let side = |t: Di| {
+        let d = line.x0.add(line.u.scale(t)).sub(at);
+        d.sub(axis.scale(d.dot(axis))).dot(across).v
+    };
+    let margin = (across.dot(across).v.sqrt() * Ivl::from(tolerance)).hi;
+    let (a, b) = (side(a), side(b));
+    Ok((a.lo > margin && b.hi < -margin) || (b.lo > margin && a.hi < -margin))
+}
+
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section

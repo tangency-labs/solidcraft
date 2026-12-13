@@ -587,7 +587,13 @@ radii, the centre on the axis line, the axis of unit length exactly) meet, once 
 moved apart with the sphere's the larger, on two circles square to the axis, one on each side of
 the old one (`quadric::Radical::planes`), crossing at an angle; the reach bounds both, and the
 cut is on the sphere's side, where the cylinder runs on along its rulings past its edge, as a
-plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused. An edge mated next to such a tangent edge, once that one is
+plane does. A sphere moved inside the cylinder, or a pair not proved coaxial, stays refused.
+Two cylinders on parallel axes tangent along a ruling (two rounds meeting across an S-bend), one
+of them moved so that they cross, meet on two rulings, where their radical plane cuts the
+section; where these are proved one on each side of the old ruling by more than the edge's
+tolerance (`reach::cylinders_cross_apart`), the cut is on the kept face's side, and the moved
+face runs on past its old edge to meet it, so none of the moved face is cut away. Any other
+pair of curved faces stays refused (`OffsetFailure::TangentBranchUncertified`). An edge mated next to such a tangent edge, once that one is
 mated, ends at its new vertex (a lamina edge still ends at its vertex's image); where that vertex
 is not on the edge's curve, the mate is refused (`OffsetFailure::TangentEndOffCurve`).
 
