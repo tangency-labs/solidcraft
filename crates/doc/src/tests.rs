@@ -1695,6 +1695,8 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
                 bodies: Vec::new(),
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             Some("Mirrored"),
         )
@@ -1734,6 +1736,7 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             Some("Patterned"),

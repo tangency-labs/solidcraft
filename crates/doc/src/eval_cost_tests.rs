@@ -12700,6 +12700,8 @@ fn mirrored_modelled_threads_follow_occurrence_past_unrelated_feature() {
                 bodies: vec!["Plate".into()],
                 combine: false,
                 placements: vec![vec![occurrence]],
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -12736,6 +12738,8 @@ fn repeated_combined_mirror_has_no_duplicate_modelled_threads() {
             bodies: vec!["Plate".into(), "Plate".into()],
             combine: true,
             placements: Vec::new(),
+            components: Vec::new(),
+            occurrences: Vec::new(),
         },
         None,
     )
